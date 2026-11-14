@@ -38,7 +38,7 @@ struct AdaCLI: AsyncParsableCommand {
         subcommands: [CacheStatsCommand.self, SubscriptionCommand.self, Chat.self, Setup.self, MenuCommand.self, QuickSetup.self, SetupAPI.self, Daemon.self, Doctor.self, Upgrade.self,
                       AdaService.self, Trigger.self, MediaSelftest.self, BundleCheck.self,
                       ToolchainCommand.self, ToolchainPrefixSelftest.self,
-                      PhoneLinkBuildProbe.self,
+                      PhoneLinkBuildProbe.self, PhoneLinkSelftest.self,
                       SetsidExec.self, GateExec.self, TTYHandoffSelftest.self, GateTTYSelftest.self, BashPipelineSelftest.self, BashFloodSelftest.self,
                       BashGoldenSelftest.self, BashJobsSelftest.self, AmbientStatusSelftest.self, CacheBoundarySelftest.self,
                       TriggerSelftest.self, WatcherTriageSelftest.self, LaneSelftest.self,

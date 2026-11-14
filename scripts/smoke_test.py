@@ -448,6 +448,28 @@ def main():
               result.returncode == 0 and not created,
               f"exit {result.returncode}; created: {created[:8]}")
 
+    # Phone channel stage S2 (BrigliaLink crypto): the official BIP-340 and
+    # NIP-44 vectors, the RFC 8439 ChaCha20 vectors, the NIPs' worked
+    # examples and the second implementation's messages. The checks live in
+    # BrigliaLink; the command reads the vector files and nothing else.
+    vectors_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "BrigliaLink", "Vectors")
+    with tempfile.TemporaryDirectory(prefix="phonelink-") as roots:
+        link_env = dict(os.environ, HOME=os.path.join(roots, "home"),
+                        XDG_CONFIG_HOME=os.path.join(roots, "config"),
+                        XDG_DATA_HOME=os.path.join(roots, "data"),
+                        BRIGLIA_EXPERIMENTAL_PROFILES="1")
+        link_env.pop("BRIGLIA_PROFILE", None)
+        result = subprocess.run([ADA, "__phonelink-selftest", "--vectors", vectors_dir], capture_output=True,
+                                text=True, timeout=300, env=link_env)
+        created = sorted(os.path.relpath(os.path.join(dp, n), roots)
+                         for dp, dns, fns in os.walk(roots) for n in dns + fns)
+        failed = [line for line in result.stdout.splitlines() if line.startswith("✖")]
+        check("phonelink-selftest", result.returncode == 0 and not failed
+              and "phone link checks passed" in result.stdout,
+              ("\n".join(failed[:6]) or (result.stdout + result.stderr).strip()[-400:]))
+        check("phonelink-selftest creates nothing with coordination active", not created,
+              f"created: {created[:8]}")
+
     # 3c1a. secret store cross-process durability (field incident
     # 2026-08-29): a warm-cached writer must not revert another process's
     # keys, keys saved externally must be visible without restart, and the

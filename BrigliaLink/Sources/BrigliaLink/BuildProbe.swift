@@ -46,7 +46,7 @@ public enum BrigliaLinkBuildProbe {
             + "25f66a4a85ea8b71e482a74f382d2ce5ebeee8fdb2172f477df4900d310536c0"
         do {
             let key = try P256K.Schnorr.PrivateKey(dataRepresentation: scalar(3))
-            checks.append(Check(name: "bip340 public key", ok: hex(key.xonly.bytes) == expectedPublic))
+            checks.append(Check(name: "bip340 public key", ok: hex(key.xonly.dataRepresentation) == expectedPublic))
             let signature = try key.signature(message: zero32, auxiliaryRand: zero32)
             checks.append(Check(name: "bip340 signature", ok: hex(signature.dataRepresentation) == expectedSignature))
             checks.append(Check(name: "bip340 verify", ok: key.xonly.isValid(signature, for: zero32)))
@@ -64,7 +64,7 @@ public enum BrigliaLinkBuildProbe {
             func sharedX(_ mine: UInt8, _ theirs: UInt8) throws -> [UInt8] {
                 let secret = try P256K.KeyAgreement.PrivateKey(dataRepresentation: scalar(mine))
                 let other = try P256K.Schnorr.PrivateKey(dataRepresentation: scalar(theirs))
-                let peer = try P256K.KeyAgreement.PublicKey(dataRepresentation: [0x02] + other.xonly.bytes, format: .compressed)
+                let peer = try P256K.KeyAgreement.PublicKey(dataRepresentation: [0x02] + Array(other.xonly.dataRepresentation), format: .compressed)
                 let point = secret.sharedSecretFromKeyAgreement(with: peer, format: .compressed)
                 return Array(point.withUnsafeBytes { Array($0) }.dropFirst())
             }

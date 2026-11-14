@@ -74,6 +74,10 @@ enum MemberEntry {
             // loopback echo). It joins no assistant and takes no lease, so
             // it creates nothing even with coordination active.
             return nil
+        case "__phonelink-selftest":
+            // Stage S2: BrigliaLink against its vector files. It reads those
+            // files and computes; no state, no assistant, no lease.
+            return nil
         case "__member-probe":
             // Selftest probe: an assistant only in development builds.
             return words.contains("--assistant") && adaCLIVersion.hasSuffix("-dev")

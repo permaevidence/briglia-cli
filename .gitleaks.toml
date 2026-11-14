@@ -22,3 +22,12 @@ regexes = [
     # pinned as hex in the client and its static test.
     '''^b7bb6f1ae500feab9eb6e5a974466f02124e70431eb93dc97a8be4c80e1eb761$''',
 ]
+# Published cryptographic test vectors and fixtures of the phone link
+# (BrigliaLink/Vectors): BIP-340 and NIP-44 test keys, the example keys
+# printed in NIP-59 and NIP-17, and keys derived from labels by SHA-256.
+# None is a credential. The files cannot be used to smuggle one either: the
+# selftest pins the SHA-256 of every file there (SelfCheck+Pins.swift), so
+# any change to them fails `__phonelink-selftest` and smoke.
+paths = [
+    '''^BrigliaLink/Vectors/''',
+]
