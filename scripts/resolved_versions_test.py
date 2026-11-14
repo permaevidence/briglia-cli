@@ -47,6 +47,9 @@ TRANSITIVE = {"swift-asn1": "swift-crypto",
 # a newer Swift resolves newer transitive packages whose manifests it rejects
 # (swift-collections 1.7.x declares tools 6.4), and release builds force the file.
 RELEASE_TOOLS = (6, 1)
+# …and its full version: SwiftPM compares patch levels too, both when it picks
+# a version-specific manifest by file name and when it reads the tools version.
+RELEASE_TOOLCHAIN = (6, 1, 3)
 
 
 def norm(url):
@@ -113,8 +116,8 @@ def check_resolved(manifest, resolved_text):
 
 
 def tools_version(manifest_text):
-    m = re.match(r"\s*//\s*swift-tools-version:\s*(\d+)\.(\d+)", manifest_text)
-    return (int(m.group(1)), int(m.group(2))) if m else None
+    m = re.match(r"\s*//\s*swift-tools-version:\s*(\d+)\.(\d+)(?:\.(\d+))?", manifest_text)
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)) if m else None
 
 
 def selected_manifest(package_dir, toolchain=None):
@@ -122,14 +125,15 @@ def selected_manifest(package_dir, toolchain=None):
     version it declares: the version-specific Package@swift-X[.Y[.Z]].swift
     with the highest X.Y.Z not above the toolchain, else Package.swift. (The
     FILE NAME selects the manifest; what it declares inside is checked after.)"""
-    toolchain = toolchain or RELEASE_TOOLS
+    toolchain = tuple(toolchain or RELEASE_TOOLCHAIN) + (0, 0)
+    toolchain = toolchain[:3]
     best = None
     for name in os.listdir(package_dir):
         m = re.match(r"^Package@swift-(\d+)(?:\.(\d+))?(?:\.(\d+))?\.swift$", name)
         if not m:
             continue
         v = tuple(int(x or 0) for x in m.groups())
-        if v[:2] <= tuple(toolchain) and (best is None or v > best[0]):
+        if v <= toolchain and (best is None or v > best[0]):
             best = (v, name)
     name = best[1] if best else "Package.swift"
     path = os.path.join(package_dir, name)
@@ -153,12 +157,16 @@ def manifest_selection_breaks():
         ({"Package.swift": "5.9", "Package@swift-6.1.swift": "6.1", "Package@swift-6.0.swift": "6.0"}, "Package@swift-6.1.swift", True),
         ({"Package.swift": "6.1"}, "Package.swift", True),
         ({"Package.swift": "6.2"}, "Package.swift", False),
+        # patch levels count (Codex S0 r2 note 3): 6.1.99 is above the 6.1.3 toolchain
+        ({"Package.swift": "6.4", "Package@swift-6.1.99.swift": "6.1"}, "Package.swift", False),
+        ({"Package.swift": "6.4", "Package@swift-6.1.3.swift": "6.1.3"}, "Package@swift-6.1.3.swift", True),
+        ({"Package.swift": "6.1.4"}, "Package.swift", False),
     ]
     wrong = []
     for files, want_name, want_ok in cases:
         d = make(files)
         name, tools = selected_manifest(d)
-        ok = tools is not None and tools <= RELEASE_TOOLS
+        ok = tools is not None and tools <= RELEASE_TOOLCHAIN
         if name != want_name or ok != want_ok:
             wrong.append(f"{files}: selected {name} (tools {tools}), acceptable={ok}")
         shutil.rmtree(d, ignore_errors=True)
@@ -181,7 +189,7 @@ def check_checkout_tools(resolved_text, checkouts):
             errs.append(f"{ident}: checkout is at {have[:10]}, Package.resolved pins {str(want)[:10]}")
             continue
         name, tools = selected_manifest(d)
-        if tools is None or tools > RELEASE_TOOLS:
+        if tools is None or tools > RELEASE_TOOLCHAIN:
             errs.append(f"{ident} {pin['state'].get('version')}: Swift {RELEASE_TOOLS[0]}.{RELEASE_TOOLS[1]} would read {name}, "
                         f"which declares tools version {tools} (Package.resolved was probably produced by a newer toolchain)")
     return errs
