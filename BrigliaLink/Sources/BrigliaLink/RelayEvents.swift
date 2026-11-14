@@ -86,8 +86,33 @@ public enum RelayAuth {
     /// Parsed on bytes, not with Foundation's URL types, which read odd
     /// ports differently and differ between the two platforms.
     static func canonicalRelay(_ text: String) -> String? {
+        RelayAddress(text)?.canonical
+    }
+}
+
+/// A relay address in the profile of `RelayAuth.canonicalRelay`, taken
+/// apart: what the host's transport needs to open the connection (the
+/// scheme, the host name it dials and verifies, the port, the path and
+/// query of the upgrade request). There is one parser for the address a
+/// NIP-42 answer names and the address a socket is opened to.
+public struct RelayAddress: Sendable, Equatable {
+    /// `wss://` (true) or `ws://`.
+    public let secure: Bool
+    /// Lower-cased: a DNS name or an IPv4 address.
+    public let host: String
+    public let port: Int
+    /// The path and query, starting with `/`.
+    public let resource: String
+    /// `scheme://host:port/path`, the form two addresses are compared in.
+    public let canonical: String
+
+    public static func == (one: RelayAddress, other: RelayAddress) -> Bool {
+        LinkText.same(one.canonical, other.canonical)
+    }
+
+    public init?(_ text: String) {
         let bytes = Array(text.utf8)
-        guard !bytes.isEmpty, bytes.count <= maximumRelayURLBytes else { return nil }
+        guard !bytes.isEmpty, bytes.count <= RelayAuth.maximumRelayURLBytes else { return nil }
         func lowered(_ byte: UInt8) -> UInt8 { (0x41...0x5a).contains(byte) ? byte + 0x20 : byte }
         func isDigit(_ byte: UInt8) -> Bool { (0x30...0x39).contains(byte) }
         func isLetter(_ byte: UInt8) -> Bool { (0x61...0x7a).contains(lowered(byte)) }
@@ -139,7 +164,11 @@ public enum RelayAuth {
         }
         if tail.first != 0x2f { tail.insert(0x2f, at: 0) }
         let canonical = Array((secure ? "wss://" : "ws://").utf8) + host.map(lowered) + Array(":\(port)".utf8) + tail
-        return String(decoding: canonical, as: UTF8.self)
+        self.secure = secure
+        self.host = String(decoding: host.map(lowered), as: UTF8.self)
+        self.port = port
+        self.resource = String(decoding: tail, as: UTF8.self)
+        self.canonical = String(decoding: canonical, as: UTF8.self)
     }
 }
 

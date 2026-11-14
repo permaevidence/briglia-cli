@@ -32,4 +32,11 @@ regexes = [
 # that directory; the pins are not a scan for credentials.
 paths = [
     '''^BrigliaLink/Vectors/(bip340-test-vectors\.csv|nip44\.vectors\.json|rfc8439-chacha20\.json|nip-examples\.json|cross-python\.json|cross-swift\.json)$''',
+    # The TLS fixtures of `__phone-transport-selftest` (phone channel stage
+    # S4): three server keys made by scripts/phone_tls_fixtures.py for a
+    # loopback TLS server inside that selftest. They protect nothing, and the
+    # authority that signed their certificates is trusted only by that
+    # selftest (its own key was never written anywhere). This one file, by
+    # its exact path.
+    '''^TelegramConcierge/CLI/PhoneTransportSelftest\+TLSFixtures\.swift$''',
 ]

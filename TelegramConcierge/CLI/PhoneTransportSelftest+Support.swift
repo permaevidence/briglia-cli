@@ -1,0 +1,635 @@
+import BrigliaLink
+import Foundation
+import NIOCore
+import NIOPosix
+
+// The laboratory of `__phone-transport-selftest` (phone channel stage S4):
+// stores in memory that can fail, an assistant's end hosted the way stage
+// S5a will host it, and the world the checks run in (fake relay servers on
+// loopback sockets, the assistant, simulated phones, one clock).
+
+/// The results of the checks, printed as they come.
+final class TransportLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var total = 0
+    private var failed = 0
+
+    func check(_ name: String, _ ok: Bool, _ detail: @autoclosure () -> String = "") {
+        lock.lock()
+        total += 1
+        if !ok { failed += 1 }
+        lock.unlock()
+        let extra = ok ? "" : " — " + detail()
+        print("\(ok ? "✔" : "✖") \(name)\(extra)")
+        fflush(stdout)
+    }
+
+    var counts: (total: Int, failed: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (total, failed)
+    }
+}
+
+/// Waits until the condition holds. False: it did not within the time.
+func transportEventually(_ seconds: Double = 30, _ condition: () async -> Bool) async -> Bool {
+    let deadline = Date().addingTimeInterval(seconds)
+    while true {
+        if await condition() { return true }
+        if Date() >= deadline { return false }
+        try? await Task.sleep(nanoseconds: 15_000_000)
+    }
+}
+
+func transportPause(_ seconds: Double) async {
+    try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+}
+
+/// The files of one end, in memory. They outlive a host that "restarts".
+final class TransportDisk: @unchecked Sendable {
+    enum Fault {
+        /// The save fails and the file is unchanged.
+        case before
+        /// The save fails after it replaced the file.
+        case after
+    }
+
+    struct Failed: Error {}
+
+    private let lock = NSLock()
+    private var files: [LinkFile: [UInt8]] = [:]
+    private var unreadable: Set<LinkFile> = []
+    private var failNext: [(file: LinkFile, fault: Fault)] = []
+    private var saves = 0
+
+    func load(_ file: LinkFile) -> LinkStored {
+        lock.lock()
+        defer { lock.unlock() }
+        if unreadable.contains(file) { return .unreadable }
+        return files[file].map { .bytes($0) } ?? .absent
+    }
+
+    func save(_ file: LinkFile, _ bytes: [UInt8]) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        saves += 1
+        if let index = failNext.firstIndex(where: { $0.file == file }) {
+            if failNext[index].fault == .after { files[file] = bytes }
+            failNext.remove(at: index)
+            throw Failed()
+        }
+        files[file] = bytes
+    }
+
+    func fail(_ file: LinkFile, _ fault: Fault) {
+        lock.lock()
+        failNext.append((file, fault))
+        lock.unlock()
+    }
+
+    var pendingFaults: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return failNext.count
+    }
+
+    func text(_ file: LinkFile) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return String(decoding: files[file] ?? [], as: UTF8.self)
+    }
+}
+
+struct TransportStorage: LinkStorage {
+    let disk: TransportDisk
+
+    func load(_ file: LinkFile) -> LinkStored { disk.load(file) }
+    mutating func save(_ file: LinkFile, _ bytes: [UInt8]) throws { try disk.save(file, bytes) }
+}
+
+/// The simulated app's store, in memory, with the failures a real one has.
+final class TransportSimStore: PhoneSimStore, @unchecked Sendable {
+    struct Failed: Error {}
+
+    let disk = TransportDisk()
+    private let lock = NSLock()
+    private var key: LinkSecretKey?
+    private var chats: [String: [Int64: PhoneSimEntry]] = [:]
+    private var storeFailures = 0
+    private var eraseFailures = 0
+    private var eraseCount = 0
+    private var storeCalls = 0
+
+    var linkStorage: any LinkStorage { TransportStorage(disk: disk) }
+
+    func loadKey() -> PhoneSimStored<LinkSecretKey> {
+        lock.lock()
+        defer { lock.unlock() }
+        return key.map { .value($0) } ?? .absent
+    }
+
+    func saveKey(_ key: LinkSecretKey) throws {
+        lock.lock()
+        self.key = key
+        lock.unlock()
+    }
+
+    func storeEntry(_ entry: PhoneSimEntry, assistant: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        storeCalls += 1
+        if storeFailures > 0 {
+            storeFailures -= 1
+            throw Failed()
+        }
+        if chats[assistant]?[entry.number] == nil { chats[assistant, default: [:]][entry.number] = entry }
+    }
+
+    func chat(of assistant: String) -> PhoneSimStored<[PhoneSimEntry]> {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let chat = chats[assistant] else { return .absent }
+        return .value(chat.values.sorted { $0.number < $1.number })
+    }
+
+    func eraseChat(of assistant: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        if eraseFailures > 0 {
+            eraseFailures -= 1
+            throw Failed()
+        }
+        eraseCount += 1
+        chats[assistant] = nil
+    }
+
+    func failStores(_ count: Int) {
+        lock.lock()
+        storeFailures = count
+        lock.unlock()
+    }
+
+    func failErases(_ count: Int) {
+        lock.lock()
+        eraseFailures = count
+        lock.unlock()
+    }
+
+    var erases: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return eraseCount
+    }
+
+    /// The texts of an assistant's chat, in number order.
+    func texts(_ assistant: String?) -> [String] {
+        guard let assistant, case .value(let entries) = chat(of: assistant) else { return [] }
+        return entries.map { $0.text }
+    }
+
+    func numbers(_ assistant: String?) -> [Int64] {
+        guard let assistant, case .value(let entries) = chat(of: assistant) else { return [] }
+        return entries.map { $0.number }
+    }
+}
+
+/// What the assistant's host keeps outside the link: it outlives a host
+/// that "restarts".
+final class TransportAssistantStores: @unchecked Sendable {
+    let disk = TransportDisk()
+    let secret: LinkSecretKey
+    private let lock = NSLock()
+    private var history: [String: String] = [:]
+    private var accepted: [String] = []
+    private var runs: [String: Int] = [:]
+
+    init() {
+        var entropy = SystemEntropy()
+        secret = LinkSecretKey.generate(entropy: &entropy)
+    }
+
+    /// Saves a carrier. False: it was there already.
+    func saveCarrier(_ id: String, _ text: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard history[id] == nil else { return false }
+        history[id] = text
+        accepted.append(text)
+        return true
+    }
+
+    func hasCarrier(_ id: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return history[id] != nil
+    }
+
+    func ran(_ id: String) {
+        lock.lock()
+        runs[id, default: 0] += 1
+        lock.unlock()
+    }
+
+    /// The texts accepted, in order.
+    var texts: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return accepted
+    }
+
+    var effectRuns: [String: Int] {
+        lock.lock()
+        defer { lock.unlock() }
+        return runs
+    }
+}
+
+/// The assistant's end over real relay connections, hosted the way stage
+/// S5a will host it: one owner (this actor), recovery before anything
+/// else, carriers saved before their outcome is reported, effects begun
+/// before they run, processed wraps deleted from the relays, publishes to
+/// an unpaired phone withdrawn.
+actor TransportAssistant {
+    struct Snapshot: Sendable {
+        var phase: AssistantLink.Phase
+        var devices: [LinkDevice]
+        var wipeGeneration: Int64
+        var relaysUp: Int
+        var counted: [String: Int]
+        var paired: Int
+        var unpaired: Int
+        var unknownWraps: Int
+    }
+
+    private let stores: TransportAssistantStores
+    private let loop: EventLoop
+    private let clock: PhoneLinkClock
+    private let timing: RelayTiming
+    private let tickMilliseconds: Int64
+
+    private var machine: AssistantLink
+    private var intake = LinkIntake()
+    private var entropy = SystemEntropy()
+    private var set: RelaySet?
+    private var pump: Task<Void, Never>?
+    private var ticker: Task<Void, Never>?
+    private var relaysUp = 0
+    private var counted: [String: Int] = [:]
+    private var paired = 0
+    private var unpaired = 0
+    /// Requests are held here instead of being run (to end them later).
+    private var holdRequests = false
+    private var held: [LinkInboundItem] = []
+
+    init(stores: TransportAssistantStores, loop: EventLoop, clock: PhoneLinkClock, timing: RelayTiming, tickMilliseconds: Int64 = 40) {
+        self.stores = stores
+        self.loop = loop
+        self.clock = clock
+        self.timing = timing
+        self.tickMilliseconds = tickMilliseconds
+        machine = AssistantLink(assistant: stores.secret.publicKey, storage: TransportStorage(disk: stores.disk))
+    }
+
+    /// Starts (or starts again): recovery first, then the relays.
+    func start(relays: [RelayEndpoint]) {
+        machine = AssistantLink(assistant: stores.secret.publicKey, storage: TransportStorage(disk: stores.disk))
+        intake = LinkIntake()
+        held = []
+        let lookups = machine.beginRecovery()
+        let results = lookups.map { ($0.receipt, stores.hasCarrier($0.carrierID) ? LookupResult.found(.message) : LookupResult.absent) }
+        let effects = machine.finishRecovery(results, now: clock.now(), entropy: &entropy)
+        let set = RelaySet(endpoints: relays, identity: stores.secret, loop: loop, timing: timing, clock: clock)
+        self.set = set
+        relaysUp = 0
+        pump = Task { [weak self] in
+            while let event = await set.next() { await self?.handle(event, from: set) }
+        }
+        set.start()
+        run(effects)
+        let pause = UInt64(max(tickMilliseconds, 10)) * 1_000_000
+        ticker = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: pause)
+                await self?.tick()
+            }
+        }
+    }
+
+    /// The process ends: what was in memory is gone.
+    func stop() async {
+        ticker?.cancel()
+        ticker = nil
+        guard let set else { return }
+        self.set = nil
+        await set.stop()
+        _ = await pump?.value
+        pump = nil
+    }
+
+    /// A pairing code for a phone to scan.
+    func pairingCode(relays: [String], name: String = "Bree") -> String? {
+        guard let secret = try? machine.startPairing(now: clock.now(), entropy: &entropy),
+              let offer = try? PairingOffer(
+                assistant: stores.secret.publicKey, relays: relays, secret: secret, name: name,
+                expiresAt: clock.now().seconds + PairingOffer.lifetimeSeconds) else { return nil }
+        return try? offer.payload()
+    }
+
+    @discardableResult
+    func post(_ text: String) -> Bool {
+        guard let effects = try? machine.post(.chat(text), role: .assistant, to: .everyDevice, now: clock.now(), entropy: &entropy) else {
+            return false
+        }
+        run(effects)
+        return true
+    }
+
+    @discardableResult
+    func unpair(_ device: LinkPublicKey) -> Bool {
+        guard let effects = try? machine.unpair(device, now: clock.now()) else { return false }
+        run(effects)
+        return true
+    }
+
+    @discardableResult
+    func wipe() -> Bool {
+        guard let effects = try? machine.wipe(now: clock.now(), entropy: &entropy) else { return false }
+        run(effects)
+        return true
+    }
+
+    func hold(_ on: Bool) {
+        holdRequests = on
+        guard !on else { return }
+        let waiting = held
+        held = []
+        for item in waiting { run(finish(item)) }
+    }
+
+    func snapshot() -> Snapshot {
+        Snapshot(
+            phase: machine.currentPhase, devices: machine.devices, wipeGeneration: machine.wipeGeneration, relaysUp: relaysUp,
+            counted: counted, paired: paired, unpaired: unpaired, unknownWraps: intake.unknownWraps)
+    }
+
+    func relayStatus() async -> RelaySet.Status? {
+        await set?.status()
+    }
+
+    func currentSet() -> RelaySet? { set }
+
+    private func handle(_ event: RelaySetEvent, from source: RelaySet) {
+        guard let set, set === source else { return }
+        switch event {
+        case .connectivity(let up):
+            relaysUp = up
+        case .wrap(let wrap, _):
+            let now = clock.now()
+            let gate = machine
+            switch intake.take(wrap, recipient: stores.secret, now: now, admits: { gate.admitsSigner($0, now: now) }) {
+            case .opened(let opened):
+                run(machine.receive(opened, now: now, entropy: &entropy))
+                if opened.stored { set.requestDeletion(of: [opened.wrapID]) }
+            case .refused(.duplicate):
+                if wrap.kind == GiftWrap.durableKind { set.requestDeletion(of: [wrap.id]) }
+            case .refused:
+                break
+            }
+        }
+    }
+
+    private func tick() {
+        run(machine.tick(now: clock.now(), entropy: &entropy))
+    }
+
+    private func run(_ effects: [AssistantEffect]) {
+        // A phone that was unpaired gets nothing more: what waited for it
+        // is withdrawn before its farewell is handed over.
+        for effect in effects {
+            if case .unpaired(let key) = effect { set?.cancel(recipient: key) }
+        }
+        var queue = effects
+        while !queue.isEmpty {
+            switch queue.removeFirst() {
+            case .transmit(let transmission):
+                set?.transmit(transmission)
+            case .process(let item):
+                queue += process(item)
+            case .lookup(let lookup):
+                let result: LookupResult = stores.hasCarrier(lookup.carrierID) ? .found(.message) : .absent
+                queue += machine.lookupResult(lookup.receipt, result, now: clock.now())
+            case .notice:
+                break
+            case .paired:
+                paired += 1
+            case .unpaired:
+                unpaired += 1
+            case .counted(let counter):
+                counted[counter.rawValue, default: 0] += 1
+            }
+        }
+    }
+
+    private func process(_ item: LinkInboundItem) -> [AssistantEffect] {
+        switch item.kind {
+        case .chat(let text):
+            if Array(text.utf8).starts(with: Array("signin:".utf8)), !item.receipts.isEmpty {
+                // A sign-in address: an effect, begun before it runs.
+                guard (try? machine.beginEffect(item)) != nil else { return [] }
+                stores.ran(item.itemID)
+                return machine.finishEffect(item, outcome: .signIn, now: clock.now(), entropy: &entropy)
+            }
+            return carrier(item, text)
+        case .file(let description, _):
+            return carrier(item, "file " + description.url)
+        case .request(let message):
+            if item.requestClass == .inquiry || item.requestClass == .secretInquiry {
+                guard let reply = try? ControlMessage(.state, [
+                    .init("id", .string(item.itemID)), .init("v", .integer(1)), .init("sections", .object([])),
+                ]) else { return [] }
+                return (try? machine.unnumbered(reply, to: item.device, now: clock.now())) ?? []
+            }
+            if holdRequests {
+                held.append(item)
+                return []
+            }
+            _ = message
+            return finish(item)
+        }
+    }
+
+    private func carrier(_ item: LinkInboundItem, _ text: String) -> [AssistantEffect] {
+        guard let id = item.carrierID else { return [] }
+        _ = stores.saveCarrier(id, text)
+        return machine.carrierOutcome(item, .saved(.message), now: clock.now())
+    }
+
+    private func finish(_ item: LinkInboundItem) -> [AssistantEffect] {
+        stores.ran(item.itemID)
+        let outcome = ItemOutcome.result(ok: true, code: "done")
+        if !item.receipts.isEmpty {
+            let reply = try? ControlMessage(.result, [
+                .init("id", .string(item.itemID)), .init("ok", .bool(true)), .init("code", .string("done")),
+                .init("lines", .array([.string("ran")])),
+            ])
+            return machine.finishEffect(item, outcome: outcome, reply: reply, now: clock.now(), entropy: &entropy)
+        }
+        let reply = try? ControlMessage(.providerResult, [
+            .init("id", .string(item.itemID)), .init("ok", .bool(true)), .init("code", .string("done")),
+            .init("status", .string("applied")),
+        ])
+        return machine.finishRequest(item, outcome: outcome, reply: reply, now: clock.now(), entropy: &entropy)
+    }
+}
+
+/// What a simulated phone reported, for the checks.
+final class TransportReports: @unchecked Sendable {
+    private let lock = NSLock()
+    private var all: [PhoneSimulator.Report] = []
+
+    func add(_ report: PhoneSimulator.Report) {
+        lock.lock()
+        all.append(report)
+        lock.unlock()
+    }
+
+    var reports: [PhoneSimulator.Report] {
+        lock.lock()
+        defer { lock.unlock() }
+        return all
+    }
+
+    /// The states reported for our items and requests, in order.
+    var outcomes: [String] {
+        reports.compactMap {
+            if case .outcome(_, let state, _, _, _) = $0 { return state }
+            return nil
+        }
+    }
+
+    var shown: [PhoneSimEntry] {
+        reports.compactMap {
+            if case .shown(let entry) = $0 { return entry }
+            return nil
+        }
+    }
+
+    var problems: [String] {
+        reports.compactMap {
+            if case .problem(let what) = $0 { return what }
+            return nil
+        }
+    }
+
+    func count(_ matches: (PhoneSimulator.Report) -> Bool) -> Int {
+        reports.filter(matches).count
+    }
+}
+
+/// A simulated phone with its store and what it reported.
+struct TransportPhone {
+    let store: TransportSimStore
+    let reports: TransportReports
+    var simulator: PhoneSimulator
+}
+
+/// Everything a check runs in.
+final class TransportWorld {
+    let log: TransportLog
+    let group: MultiThreadedEventLoopGroup
+    let clock = PhoneLinkClock()
+    var servers: [FakeRelayServer] = []
+    var addresses: [String] = []
+    let stores = TransportAssistantStores()
+    var assistant: TransportAssistant
+    var phones: [TransportPhone] = []
+
+    static var timing: RelayTiming { RelayTiming.forTests }
+
+    init(log: TransportLog, group: MultiThreadedEventLoopGroup) {
+        self.log = log
+        self.group = group
+        assistant = TransportAssistant(stores: stores, loop: group.next(), clock: clock, timing: TransportWorld.timing)
+    }
+
+    var endpoints: [RelayEndpoint] { addresses.compactMap { try? RelayEndpoint(loopback: $0) } }
+
+    /// Starts `relays` fake relay servers and the assistant.
+    func start(relays: Int = 2) async {
+        for _ in 0..<relays {
+            guard let server = try? FakeRelayServer(loop: group.next(), clock: clock), (try? await server.start()) != nil else { continue }
+            servers.append(server)
+            addresses.append(await server.address())
+        }
+        await assistant.start(relays: endpoints)
+    }
+
+    func makePhone(spacing: Int64 = 0, store: TransportSimStore = TransportSimStore()) -> TransportPhone {
+        let reports = TransportReports()
+        var configuration = PhoneSimulator.Configuration()
+        configuration.tickMilliseconds = 40
+        configuration.sessionSpacing = spacing
+        configuration.timing = TransportWorld.timing
+        let simulator = PhoneSimulator(store: store, loop: group.next(), clock: clock, configuration: configuration) { reports.add($0) }
+        return TransportPhone(store: store, reports: reports, simulator: simulator)
+    }
+
+    /// A new phone, paired with the assistant the way the product pairs.
+    @discardableResult
+    func pairPhone(spacing: Int64 = 0) async -> Bool {
+        let phone = makePhone(spacing: spacing)
+        phones.append(phone)
+        await phone.simulator.start()
+        guard let code = await assistant.pairingCode(relays: addresses), (try? await phone.simulator.pair(payload: code)) != nil else {
+            return false
+        }
+        return await transportEventually { await phone.simulator.snapshot().reconciled }
+    }
+
+    /// The assistant process ends and starts again over the same files.
+    func restartAssistant() async {
+        await assistant.stop()
+        assistant = TransportAssistant(stores: stores, loop: group.next(), clock: clock, timing: TransportWorld.timing)
+        await assistant.start(relays: endpoints)
+    }
+
+    /// The app of a phone is killed and started again over the same store.
+    func restartPhone(_ index: Int = 0, spacing: Int64 = 0) async {
+        await phones[index].simulator.stop()
+        let fresh = makePhone(spacing: spacing, store: phones[index].store)
+        phones[index] = fresh
+        await fresh.simulator.start()
+    }
+
+    /// The relays become unreachable: no new connection, the open ones end.
+    func relaysDown() async {
+        for server in servers {
+            await server.pauseListening()
+            await server.dropConnections()
+        }
+    }
+
+    func relaysUp() async {
+        for server in servers { try? await server.resumeListening() }
+    }
+
+    func stored() async -> Int {
+        var total = 0
+        for server in servers { total += await server.withRelay { $0.storedCount } ?? 0 }
+        return total
+    }
+
+    func stop() async {
+        for phone in phones { await phone.simulator.stop() }
+        await assistant.stop()
+        for server in servers { await server.stop() }
+    }
+
+    /// The assistant's view of the first phone's stream: (counter, acknowledged).
+    func stream(_ index: Int = 0) async -> (counter: Int64, acknowledged: Int64) {
+        let snapshot = await assistant.snapshot()
+        let key = await phones[index].simulator.snapshot().device
+        guard let device = snapshot.devices.first(where: { $0.key.hex == key }) else { return (-1, -1) }
+        return (device.counter, device.acknowledged)
+    }
+}

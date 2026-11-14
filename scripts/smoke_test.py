@@ -470,6 +470,35 @@ def main():
         check("phonelink-selftest creates nothing with coordination active", not created,
               f"created: {created[:8]}")
 
+    # Phone channel stage S4 (relay transport): the WebSocket client, the
+    # relay set, both ends of the link and `briglia __phone-sim` over
+    # loopback sockets, against fake relay servers in this process. It dials
+    # 127.0.0.1 only and writes only to a temporary directory of its own.
+    with tempfile.TemporaryDirectory(prefix="phonetransport-") as roots:
+        transport_env = dict(os.environ, HOME=os.path.join(roots, "home"),
+                             XDG_CONFIG_HOME=os.path.join(roots, "config"),
+                             XDG_DATA_HOME=os.path.join(roots, "data"),
+                             BRIGLIA_EXPERIMENTAL_PROFILES="1")
+        transport_env.pop("BRIGLIA_PROFILE", None)
+        transport_env.pop("BRIGLIA_EXPERIMENTAL_PHONE", None)
+        result = subprocess.run([ADA, "__phone-transport-selftest"], capture_output=True, text=True,
+                                timeout=900, env=transport_env)
+        created = sorted(os.path.relpath(os.path.join(dp, n), roots)
+                         for dp, dns, fns in os.walk(roots) for n in dns + fns)
+        failed = [line for line in result.stdout.splitlines() if line.startswith("✖")]
+        check("phone-transport-selftest", result.returncode == 0 and not failed
+              and "phone transport checks passed" in result.stdout,
+              ("\n".join(failed[:6]) or (result.stdout + result.stderr).strip()[-400:]))
+        check("phone-transport-selftest creates nothing with coordination active", not created,
+              f"created: {created[:8]}")
+        # The two tools that open sockets exist only behind the switch.
+        for tool in (["__phone-sim", "--state", os.path.join(roots, "sim")], ["__phone-relay"]):
+            result = subprocess.run([ADA] + tool, capture_output=True, text=True, timeout=60, env=transport_env,
+                                    stdin=subprocess.DEVNULL)
+            check(f"{tool[0]} refuses without BRIGLIA_EXPERIMENTAL_PHONE=1",
+                  result.returncode == 2 and not result.stdout and not os.path.exists(os.path.join(roots, "sim")),
+                  f"exit {result.returncode}: {(result.stdout + result.stderr).strip()[-200:]}")
+
     # 3c1a. secret store cross-process durability (field incident
     # 2026-08-29): a warm-cached writer must not revert another process's
     # keys, keys saved externally must be visible without restart, and the

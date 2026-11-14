@@ -78,6 +78,12 @@ enum MemberEntry {
             // Stage S2: BrigliaLink against its vector files. It reads those
             // files and computes; no state, no assistant, no lease.
             return nil
+        case "__phone-transport-selftest", "__phone-sim", "__phone-relay":
+            // Stage S4: the relay transport's selftest, the phone simulator
+            // and the fake relay. They use loopback sockets, memory and (the
+            // simulator) a directory the caller names; none reads or writes
+            // an assistant's state, so none joins one or takes a lease.
+            return nil
         case "__member-probe":
             // Selftest probe: an assistant only in development builds.
             return words.contains("--assistant") && adaCLIVersion.hasSuffix("-dev")

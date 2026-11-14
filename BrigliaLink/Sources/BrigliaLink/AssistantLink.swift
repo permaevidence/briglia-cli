@@ -16,6 +16,12 @@ public struct Transmission: Sendable {
     public let recipient: LinkPublicKey
     public let rumor: NostrRumor
     public let delivery: GiftWrap.Delivery
+
+    public init(recipient: LinkPublicKey, rumor: NostrRumor, delivery: GiftWrap.Delivery) {
+        self.recipient = recipient
+        self.rumor = rumor
+        self.delivery = delivery
+    }
 }
 
 /// A paired phone, as the host sees it.
@@ -31,6 +37,11 @@ public struct LinkDevice: Sendable {
     public let cutoff: Int64
     public let wipeAcknowledged: Int64
 }
+
+/// `InboundItem` under a name a host can always write: the CLI has a type
+/// called `InboundItem` of its own, and this module's name cannot be used
+/// to tell them apart (the module has a type of its own name).
+public typealias LinkInboundItem = InboundItem
 
 /// An input a phone sent, ready for the host.
 public struct InboundItem: Sendable {

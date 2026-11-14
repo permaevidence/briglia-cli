@@ -245,7 +245,7 @@ public struct LinkTime: Sendable, Equatable, Comparable {
 
     public static func < (one: LinkTime, other: LinkTime) -> Bool { one.milliseconds < other.milliseconds }
 
-    func adding(seconds: Int64) -> LinkTime {
+    public func adding(seconds: Int64) -> LinkTime {
         let (span, tooLong) = seconds.multipliedReportingOverflow(by: 1000)
         let (sum, overflow) = milliseconds.addingReportingOverflow(span)
         return LinkTime(milliseconds: tooLong || overflow ? LinkNumber.maximum : sum)

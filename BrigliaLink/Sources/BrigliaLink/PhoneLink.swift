@@ -235,6 +235,13 @@ public struct PhoneLink {
 
     public var currentPhase: Phase { phase }
     public var isReconciled: Bool { reconciled }
+    /// A session is being opened: our `hello` is out (and repeated by
+    /// `tick`) and the assistant has not answered it yet. A paired link
+    /// that is neither reconciled nor opening a session has no session at
+    /// all; the host opens one (`beginSession`) when a relay is reachable.
+    /// `tick` alone does not: after a failed save the link starts again
+    /// from its file and waits for the host.
+    public var isOpeningSession: Bool { challenge != nil }
     /// The app must erase the chats of `chatsToErase` and call `erased`
     /// for each.
     public var mustErase: Bool { !document.duties.isEmpty }
