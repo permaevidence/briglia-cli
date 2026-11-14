@@ -140,6 +140,59 @@ def swift_packages():
     return out
 
 
+# C libraries that a pinned Swift package carries inside itself. They have no
+# pin of their own: the revision follows the package version, so the table is
+# keyed by it and generation FAILS when Package.resolved moves to a version
+# that is not listed (the new vendored revision then gets looked up and
+# reviewed: swift-nio-ssl `Sources/CNIOBoringSSL/hash.txt`, swift-secp256k1
+# `vendir.lock.yml`).
+VENDORED_IN_SWIFT_PACKAGES = {
+    # BoringSSL has no releases and no advisory feed of its own that matches a
+    # revision; what reaches us is the carrying package, so the watch reads
+    # that repository's published advisories (in addition to the OSV watch of
+    # the swift:swift-nio-ssl entry).
+    "swift-nio-ssl": {
+        "id": "vendored:boringssl:swift-nio-ssl", "name": "apple/swift-nio-ssl",
+        "label": "BoringSSL (CNIOBoringSSL), a second copy next to the one inside swift-crypto",
+        "upstream_version": None,
+        "revisions": {"2.37.6": "8eb25be6fa18d475291122887a7bccd3762ff236"},
+        "exposure": "TLS for the phone channel's relay connections (experimental, off by default)",
+    },
+    # libsecp256k1 does have releases; the watch reads its own repository.
+    "swift-secp256k1": {
+        "id": "vendored:libsecp256k1:swift-secp256k1", "name": "bitcoin-core/secp256k1",
+        "label": "libsecp256k1",
+        "upstream_version": {"0.25.1": "0.7.1"},
+        "revisions": {"0.25.1": "1a53f4961f337b4d166c25fce72ef0dc88806618"},
+        "exposure": "signatures and key agreement of the phone channel (experimental, off by default)",
+    },
+}
+
+
+def vendored_in_swift_packages():
+    data = json.loads(read("Package.resolved"))
+    versions = {pin["identity"]: (pin.get("state") or {}).get("version") for pin in data.get("pins", [])}
+    out = []
+    for package, spec in sorted(VENDORED_IN_SWIFT_PACKAGES.items()):
+        version = versions.get(package)
+        if version is None:
+            continue   # the package is not a dependency (any more)
+        revision = spec["revisions"].get(version)
+        if not revision:
+            raise InventoryError(
+                f"{package} {version}: the vendored library's revision is not recorded in "
+                "VENDORED_IN_SWIFT_PACKAGES; look it up in the pinned checkout and add it")
+        upstream = (spec["upstream_version"] or {}).get(version) if spec["upstream_version"] else version
+        if not upstream:
+            raise InventoryError(f"{package} {version}: the vendored library's upstream version is not recorded")
+        out.append(entry(
+            id=spec["id"], group="B2 Swift packages (compiled in)", ecosystem=None, name=spec["name"],
+            version=upstream, pin=f"{spec['label']} at revision {revision}, as vendored by {package} {version}",
+            pin_kind="exact", owner=PRIVATE, scope="compiled-in", source="Package.resolved",
+            watch="github-repo-advisories", converges="bundle", exposure=spec["exposure"]))
+    return out
+
+
 def playwright_tree():
     rel = f"{SRC}/Resources/MCPBundles/playwright/package-lock.json"
     lock = json.loads(read(rel))
@@ -412,7 +465,7 @@ def hand_written():
 
 
 def generate():
-    comps = (swift_packages() + playwright_tree() + agentmail() + node_runtime() + python_venv() + toolchain_specs() + homebrew_python()
+    comps = (swift_packages() + vendored_in_swift_packages() + playwright_tree() + agentmail() + node_runtime() + python_venv() + toolchain_specs() + homebrew_python()
              + userdata_toolchain() + workflows() + hand_written())
     ids = [c["id"] for c in comps]
     dup = sorted({i for i in ids if ids.count(i) > 1})

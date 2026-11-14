@@ -22,6 +22,11 @@ in a scratch copy of the manifest, `swift package resolve
 FAIL on a stale one (a removed pin, an added dependency), while the
 same stale copies WITHOUT the flag resolve silently (positive control: the
 flag is what makes the difference).
+
+Checkout check (--checkouts <dir>, e.g. .build/checkouts): every pinned
+package, at its pinned revision, offers a manifest the release toolchain
+(Swift 6.1) accepts. Package.resolved must be produced by that toolchain: a
+newer Swift picks newer transitive versions that 6.1 rejects.
 """
 import json
 import os
@@ -35,7 +40,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORKFLOW = os.path.join(ROOT, ".github", "workflows", "release-signed.yml")
 FLAG = "--force-resolved-versions"
 # transitive pins a pinned package declares itself (checked against the resolved file only)
-TRANSITIVE = {"swift-asn1": "swift-crypto"}
+TRANSITIVE = {"swift-asn1": "swift-crypto",
+              # phone channel: swift-nio's own dependencies (swift-nio-ssl needs no others)
+              "swift-atomics": "swift-nio", "swift-collections": "swift-nio", "swift-system": "swift-nio"}
+# The release image's Swift. Package.resolved must come from this toolchain:
+# a newer Swift resolves newer transitive packages whose manifests it rejects
+# (swift-collections 1.7.x declares tools 6.4), and release builds force the file.
+RELEASE_TOOLS = (6, 1)
 
 
 def norm(url):
@@ -70,9 +81,11 @@ def check_resolved(manifest, resolved_text):
         return [f"Package.resolved is not JSON: {e}"]
     if res.get("version") != 3 or not re.match(r"^[0-9a-f]{64}$", res.get("originHash") or ""):
         errs.append("Package.resolved must be version 3 with an originHash")
-    deps = re.findall(r'\.package\(url:\s*"([^"]+)",\s*from:\s*"([^"]+)"\)', manifest)
-    if not deps or re.search(r"\.package\((?!url:\s*\"[^\"]+\",\s*from:)", manifest):
-        errs.append("Package.swift dependencies must all be `.package(url:, from:)` (others are not checked)")
+    found = re.findall(r'\.package\(url:\s*"([^"]+)",\s*(from|exact):\s*"([^"]+)"\)', manifest)
+    deps = [(url, req) for url, _, req in found]
+    exact = {norm(url) for url, kind, _ in found if kind == "exact"}
+    if not deps or re.search(r"\.package\((?!url:\s*\"[^\"]+\",\s*(?:from|exact):)", manifest):
+        errs.append("Package.swift dependencies must all be `.package(url:, from:)` or `.package(url:, exact:)` (others are not checked)")
     pins = {norm(p.get("location", "")): p for p in res.get("pins", [])}
     for url, req in deps:
         pin = pins.get(norm(url))
@@ -84,7 +97,10 @@ def check_resolved(manifest, resolved_text):
         if not have or not re.match(r"^[0-9a-f]{40}$", st.get("revision") or "") or "branch" in st:
             errs.append(f"{url}: pin must be an exact version + 40-hex revision (got {st})")
             continue
-        if not want or have[0] != want[0] or have < want:
+        if norm(url) in exact:
+            if have != want:
+                errs.append(f"{url}: pinned {st.get('version')} is not the exact: {req} the manifest requires")
+        elif not want or have[0] != want[0] or have < want:
             errs.append(f"{url}: pinned {st.get('version')} does not satisfy from: {req}")
     manifest_ids = {norm(u).rsplit("/", 1)[-1] for u, _ in deps}
     for p in res.get("pins", []):
@@ -93,6 +109,38 @@ def check_resolved(manifest, resolved_text):
             continue
         if TRANSITIVE.get(ident) not in manifest_ids:
             errs.append(f"unexpected pin {ident!r} (not a manifest dependency or a known transitive one)")
+    return errs
+
+
+def tools_version(manifest_text):
+    m = re.match(r"\s*//\s*swift-tools-version:\s*(\d+)\.(\d+)", manifest_text)
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def check_checkout_tools(resolved_text, checkouts):
+    """Every pinned package, at its pinned revision, must offer a manifest the
+    release toolchain accepts: Package.swift itself, or a version-specific
+    Package@swift-X.Y.swift at or below RELEASE_TOOLS."""
+    errs = []
+    for pin in json.loads(resolved_text).get("pins", []):
+        ident, want = pin.get("identity"), (pin.get("state") or {}).get("revision")
+        d = os.path.join(checkouts, norm(pin.get("location", "")).rsplit("/", 1)[-1])
+        if not os.path.isdir(d):
+            errs.append(f"{ident}: no checkout in {checkouts}")
+            continue
+        have = subprocess.run(["git", "-C", d, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        if have != want:
+            errs.append(f"{ident}: checkout is at {have[:10]}, Package.resolved pins {str(want)[:10]}")
+            continue
+        usable = []
+        for name in sorted(os.listdir(d)):
+            if name == "Package.swift" or re.match(r"^Package@swift-[\d.]+\.swift$", name):
+                v = tools_version(open(os.path.join(d, name), encoding="utf-8").read())
+                if v and v <= RELEASE_TOOLS:
+                    usable.append(name)
+        if not usable:
+            errs.append(f"{ident} {pin['state'].get('version')}: no manifest usable by Swift {RELEASE_TOOLS[0]}.{RELEASE_TOOLS[1]} "
+                        "(Package.resolved was probably produced by a newer toolchain)")
     return errs
 
 
@@ -127,6 +175,8 @@ def static_checks():
         ("branch pin", lambda: check_resolved(manifest, set_state("opencombine", branch="main", revision="8576f0d579b27020beccbccc3ea6844f3ddfc2c2"))),
         ("unknown extra pin", lambda: check_resolved(manifest, json.dumps(dict(res, pins=res["pins"] + [{"identity": "evil", "location": "https://example.com/evil", "state": {"version": "1.0.0", "revision": "0" * 40}}])))),
         ("no originHash", lambda: check_resolved(manifest, json.dumps({k: v for k, v in res.items() if k != "originHash"}))),
+        ("exact: dependency pinned at another version", lambda: check_resolved(manifest, set_state("swift-secp256k1", version="0.25.2", revision="0" * 40))),
+        ("transitive pin whose parent is not a dependency", lambda: check_resolved(manifest.replace("apple/swift-nio.git", "apple/swift-nio-renamed.git"), resolved)),
     ]
     return results, breaks
 
@@ -184,6 +234,16 @@ def main(argv):
     results, breaks = static_checks()
     if "--live" in argv:
         results += live_checks()
+    if "--checkouts" in argv:
+        # Opt-in (needs the fetched packages, e.g. .build/checkouts after
+        # `swift package resolve --force-resolved-versions`).
+        checkouts = argv[argv.index("--checkouts") + 1]
+        resolved = open(os.path.join(ROOT, "Package.resolved"), encoding="utf-8").read()
+        results.append((f"every pin offers a manifest for Swift {RELEASE_TOOLS[0]}.{RELEASE_TOOLS[1]}",
+                        check_checkout_tools(resolved, checkouts)))
+        moved = json.loads(resolved)
+        moved["pins"][0]["state"]["revision"] = "0" * 40
+        breaks.append(("checkout at another revision than the pin", lambda: check_checkout_tools(json.dumps(moved), checkouts)))
     failed = 0
     for label, errs in results:
         print(f"{'✔' if not errs else '✖'} {label}" + ("" if not errs else " — " + "; ".join(map(str, errs))))

@@ -33,6 +33,43 @@ FUNC = re.compile(r"^\s*(?:@\w+\s+)*(?:(?:private|fileprivate|internal|public|st
 SKIP_FILE = re.compile(r"Selftest|selftest|SessionAffinity\.swift$", re.IGNORECASE)
 UNREVIEWED = "unreviewed"
 
+# BrigliaLink (shared with the iOS app) makes no request and opens no
+# connection of any kind; the host supplies the transport. Not allowlistable.
+LINK = os.path.join(ROOT, "BrigliaLink")
+LINK_FORBIDDEN = re.compile(
+    r"\bURLRequest\b|\bURLSession\b|\bNWConnection\b|\bsocket\(|"
+    r"^\s*import\s+(?:NIO\w*|Network|FoundationNetworking)\b")
+
+
+def link_violations(root=None):
+    out = []
+    for dirpath, _, names in os.walk(root or LINK):
+        for name in sorted(names):
+            if not name.endswith(".swift"):
+                continue
+            path = os.path.join(dirpath, name)
+            with open(path, encoding="utf-8") as f:
+                for lineno, line in enumerate(f, 1):
+                    stripped = line.strip()
+                    if not stripped.startswith("//") and LINK_FORBIDDEN.search(stripped):
+                        out.append((os.path.relpath(path, ROOT), lineno, stripped))
+    return out
+
+
+def link_selfcheck():
+    import tempfile
+    missed = []
+    samples = ["var r = URLRequest(url: u)", "import NIOCore", "let s = URLSession.shared", "import Network"]
+    with tempfile.TemporaryDirectory() as d:
+        for i, sample in enumerate(samples):
+            path = os.path.join(d, f"S{i}.swift")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(sample + "\n")
+            if not any(v[2] == sample for v in link_violations(d)):
+                missed.append(sample)
+            os.remove(path)
+    return missed
+
 
 def source_files():
     for dirpath, _, names in os.walk(SRC):
@@ -148,6 +185,12 @@ def main():
     for k in sorted(stale):
         print(f"STALE       {k[0]}: {k[1]} (allowlisted but no longer an undecorated site)")
     problems += len(stale)
+    for rel, lineno, code in link_violations():
+        problems += 1
+        print(f"BRIGLIALINK-NET {rel}:{lineno}: {code} (BrigliaLink opens no connection; not allowlistable)")
+    for sample in link_selfcheck():
+        problems += 1
+        print(f"BRIGLIALINK-SELFCHECK not caught: {sample}")
     decorated_total = 0
     for rel, path in source_files():
         with open(path, encoding="utf-8") as f:

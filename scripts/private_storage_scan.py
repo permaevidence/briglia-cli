@@ -37,6 +37,53 @@ PATTERN = re.compile(
 SKIP_FILE = re.compile(r"Selftest|PrivateStorage\.swift$|selftest", re.IGNORECASE)
 UNREVIEWED = "unreviewed"
 
+# BrigliaLink (the phone link's crypto and wire protocol, shared with the iOS
+# app) does NO I/O at all: no file, no process, no stdout. Any hit there is a
+# problem and cannot be allowlisted; the host (the CLI, the app) supplies I/O.
+LINK = os.path.join(ROOT, "BrigliaLink")
+LINK_FORBIDDEN = re.compile(
+    PATTERN.pattern + r"|\bFileManager\b|\bFileHandle\b|contentsOf(?:File)?:|\bprint\(|\bNSLog\(|\bfputs\(|"
+    r"^\s*(?:@testable\s+)?import\s+(?:briglia|ArgumentParser)\b")
+
+
+def link_violations(root=None):
+    """[(rel, lineno, stripped)] for every forbidden line under BrigliaLink/."""
+    out = []
+    for dirpath, _, names in os.walk(root or LINK):
+        for name in sorted(names):
+            if not name.endswith(".swift"):
+                continue
+            path = os.path.join(dirpath, name)
+            with open(path, encoding="utf-8") as f:
+                for lineno, line in enumerate(f, 1):
+                    stripped = line.strip()
+                    if stripped.startswith("//"):
+                        continue
+                    if LINK_FORBIDDEN.search(stripped):
+                        out.append((os.path.relpath(path, ROOT), lineno, stripped))
+    return out
+
+
+def link_selfcheck():
+    """Deliberate breaks: each forbidden construct must be caught."""
+    import tempfile
+    missed = []
+    samples = ["try data.write(to: url)", "let p = Process()", "FileManager.default.fileExists(atPath: x)",
+               "print(secret)", "import ArgumentParser", "let d = try Data(contentsOf: url)"]
+    with tempfile.TemporaryDirectory() as d:
+        for i, sample in enumerate(samples):
+            path = os.path.join(d, f"S{i}.swift")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("// header\n" + sample + "\n")
+            if not any(v[2] == sample for v in link_violations(d)):
+                missed.append(sample)
+            os.remove(path)
+        with open(os.path.join(d, "Clean.swift"), "w", encoding="utf-8") as f:
+            f.write("public enum X { static let v = 1 }\n// print(x) in a comment\n")
+        if link_violations(d):
+            missed.append("clean file flagged")
+    return missed
+
 
 def source_files():
     for dirpath, _, names in os.walk(SRC):
@@ -130,6 +177,12 @@ def main():
     stale = [k for k in entries if k not in sites]
     for rel, code in sorted(stale):
         print(f"STALE     {rel}  {code}")
+        problems += 1
+    for rel, lineno, code in link_violations():
+        print(f"BRIGLIALINK-IO  {rel}:{lineno}  {code}  (BrigliaLink does no I/O; not allowlistable)")
+        problems += 1
+    for sample in link_selfcheck():
+        print(f"BRIGLIALINK-SELFCHECK  not caught: {sample}")
         problems += 1
     print(f"{len(sites)} call sites, {len(entries)} allowlist entries, {problems} problem(s)")
     sys.exit(1 if problems else 0)

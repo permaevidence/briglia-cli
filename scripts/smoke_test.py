@@ -425,6 +425,14 @@ def main():
     check("trigger-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-1500:])
 
+    # Phone channel stage S0 (build proof): swift-nio, swift-nio-ssl and
+    # secp256k1 (through BrigliaLink) link into this binary and run here.
+    # No outside connection: published test vectors, a TLS client context
+    # from the system trust store, one loopback echo.
+    result = run_selftest([ADA, "__phonelink-build-probe"], capture_output=True, text=True, timeout=120)
+    check("phonelink-build-probe", result.returncode == 0 and "PHONELINK BUILD PROBE: ALL OK" in result.stdout,
+          (result.stdout + result.stderr).strip()[-300:])
+
     # 3c1a. secret store cross-process durability (field incident
     # 2026-08-29): a warm-cached writer must not revert another process's
     # keys, keys saved externally must be visible without restart, and the
