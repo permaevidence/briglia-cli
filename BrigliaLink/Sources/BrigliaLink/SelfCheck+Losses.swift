@@ -342,6 +342,47 @@ extension BrigliaLinkSelfCheck {
                   phone.machine.currentPhase == .unpaired && phone.erased >= 1 && phone.stored.isEmpty && !phone.machine.mustErase
                       && phone.disk.text(.app).contains("\"erase\":[]"),
                   "phase \(phone.machine.currentPhase) erased \(phone.erased) stored \(phone.stored)")
+        // The fourth review's case: the same save, and from then on the
+        // file cannot be read. A fresh instance is paused with an empty
+        // document in memory, and the user taps "forget".
+        let blind = Lab("ls-erase-unreadable")
+        let lost = blind.phones[0]
+        blind.pair()
+        blind.post("vecchio")
+        lost.holdErase = true
+        var struck = false
+        blind.passes = { end, transmission in
+            if end == 0, !struck, Lab.isControl(transmission, .hello, echoing: true),
+               let message = try? ControlMessage(content: transmission.rumor.content), message.number("wipe") == 1 {
+                struck = true
+                lost.disk.failNext = [(.app, .after)]
+                lost.disk.unreadable.insert(.app)
+            }
+            return true
+        }
+        _ = try? blind.assistant.run(blind.assistant.machine.wipe(now: blind.now, entropy: &blind.entropy), blind)
+        blind.settle()
+        blind.passes = { _, _ in true }
+        lost.start(blind)
+        let paused = lost.machine.currentPhase == .paused && !lost.machine.mustErase
+        let before = lost.disk.files[.app]
+        lost.run(lost.machine.forget(now: blind.now), blind)
+        log.check("LS73 a phone whose file cannot be read is paused and writes nothing, whatever it is asked: 'forget' leaves the file, and the erase it records, as they are",
+                  struck && paused && lost.disk.files[.app] == before
+                      && lost.disk.text(.app).contains("\"erase\":[\"" + blind.assistant.secret.publicKey.hex + "\"]") && lost.unpairedCount == 0,
+                  "struck \(struck) paused \(paused) file kept \(lost.disk.files[.app] == before)")
+        lost.disk.unreadable = []
+        lost.holdErase = false
+        lost.start(blind)
+        for _ in 0..<3 { blind.advance(300) }
+        log.check("LS74 when the file can be read again the erase is found and carried out",
+                  lost.erased == 1 && lost.stored.isEmpty && !lost.machine.mustErase && lost.machine.wipeGeneration == 1,
+                  "erased \(lost.erased) stored \(lost.stored) duty \(lost.machine.mustErase)")
+        let untouched = PhoneLink(device: lost.key, storage: LabStorage(disk: lost.disk))
+        var fresh = untouched
+        let kept = lost.disk.files[.app]
+        _ = fresh.forget(now: blind.now)
+        log.check("LS75 nor does a link that has not read its file yet write anything", fresh.currentPhase == .idle && lost.disk.files[.app] == kept)
         // A save that fails and leaves the file as it was changes nothing.
         let calm = Lab("ls-save-before")
         calm.pair()
@@ -700,7 +741,8 @@ extension BrigliaLinkSelfCheck {
         lab.say(text)
         let done = lab.assistant.disk.text(.receipts)
         log.check("LS71 a text in three parts that the host takes as an effect is one effect: it runs once and its three receipts are settled together",
-                  lab.assistant.processed.last?.receipts.count == 3 && lab.assistant.effectRuns.count == 1 && lab.assistant.texts.isEmpty
+                  lab.assistant.processed.last?.receipts.count == 3 && lab.assistant.effectRuns.count == 1
+                      && lab.assistant.effectRuns.values.allSatisfy { $0 == 1 } && lab.assistant.texts.isEmpty
                       && done.contains("\"accepted\":3,\"admitted\":3,\"receipts\":[]") && phone.machine.unanswered == 0
                       && phone.outcomes.suffix(3).allSatisfy { $0.state == "signin" }, String(done.prefix(300)))
         // The process dies right after the receipts were marked as begun.

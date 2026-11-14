@@ -265,7 +265,13 @@ public struct PhoneLink {
     /// happened. Otherwise the link starts again from what the file
     /// says (the session ends; what is owed is named at the next
     /// attempt to open one); a file that cannot be read pauses it.
+    ///
+    /// Nothing is ever saved before the file was read, or while it cannot
+    /// be read (`idle`, `paused`): what memory holds then is not what the
+    /// file holds, and a save would write over it. This is the one gate
+    /// for every writer of this type.
     mutating func save(_ next: Document) -> Bool {
+        guard phase != .idle, phase != .paused else { return false }
         do {
             try storage.save(.app, next.encoded())
             document = next

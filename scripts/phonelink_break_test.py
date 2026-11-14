@@ -420,6 +420,8 @@ BREAKS = [
     ('bLS60 a pairing is taken however many erases are owed', 'LS69', PHONE, '        guard document.duties.count < Document.maximumDuties else { throw LinkFailure.busy }\n', '', 'losses'),
     ("bLS61 the phone's file may name something that is not a key as a chat to erase", 'LS61b', PHONE, '                guard let key = value.stringValue, (try? LinkPublicKey(hex: key)) != nil else { throw LinkRecord.Failure() }\n                return key\n            }\n            guard duties.count', '                guard let key = value.stringValue else { throw LinkRecord.Failure() }\n                return key\n            }\n            guard duties.count', 'losses'),
     ('bLS62 the effect of a text in parts settles only its first receipt', 'LS71', AIN, '        return effects + settle(item.receipts, outcome, now: now)\n    }\n\n    /// Settles receipts with one outcome', '        return effects + settle(Array(item.receipts.prefix(1)), outcome, now: now)\n    }\n\n    /// Settles receipts with one outcome', 'losses'),
+    # ---- Stage S3, correction of the fourth review
+    ('bLS63 a phone that could not read its file saves over it', 'LS73', PHONE, '        guard phase != .idle, phase != .paused else { return false }\n        do {\n            try storage.save(.app, next.encoded())', '        do {\n            try storage.save(.app, next.encoded())', 'losses'),
 ]
 
 # K3 needs a constructor that skips the curve check; it is appended to the
