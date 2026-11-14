@@ -26,10 +26,16 @@ all seen. The rules:
     never module-qualified (libc `remove(path)`);
   * `contentsOf` only as `append(contentsOf:` / `insert(contentsOf:`.
 
+  * a bare call (`name(`, not through `.`) must be to something declared in
+    BrigliaLink or on the CALLABLE allowlist. The C library is too large to
+    list, so every C function is refused by default when called directly.
+
 What a text check cannot do (stated so nobody mistakes it for a sandbox): it
-does not resolve types, so I/O reached through a name that is not on the list
-(a Foundation API nobody thought of) passes; the list is reviewed whenever
-BrigliaLink gains an import. The compensating controls are the import and
+does not resolve types or scopes. A member of an allowed type that does I/O
+under a name not on the forbidden list would pass; so would a C function
+passed around as a bare reference under a name not on the list, or called
+under a name that BrigliaLink also declares somewhere (a decoy). The lists
+are reviewed whenever BrigliaLink gains an import. The compensating controls are the import and
 attribute allowlists, which close the generic escape routes (other modules,
 foreign symbols, the Objective-C runtime), and the stage reviews of every
 BrigliaLink diff.
@@ -66,7 +72,11 @@ FORBIDDEN = {
     # Swift standard library output and input
     "print", "debugPrint", "dump", "readLine",
     # C library
-    "fputs", "puts", "printf", "fprintf", "vprintf", "fopen", "fdopen", "freopen", "fwrite", "fread", "fgets",
+    "fputs", "puts", "printf", "fprintf", "vprintf", "vfprintf", "dprintf", "getchar", "putchar", "getc", "putc",
+    "fgetc", "fputc", "gets", "getline", "getdelim", "scanf", "fscanf", "perror", "tmpfile", "tmpnam", "mktemp",
+    "mkstemp", "rewind", "fseek", "ftell", "ungetc", "getw", "putw", "getchar_unlocked", "putchar_unlocked",
+    "getc_unlocked", "putc_unlocked", "lseek", "fsync", "sync", "kill", "signal", "raise", "exit", "_exit",
+    "atexit", "fopen", "fdopen", "freopen", "fwrite", "fread", "fgets",
     "fclose", "fflush", "open", "openat", "creat", "read", "write", "pread", "pwrite", "readv", "writev",
     "close", "dup", "dup2", "pipe", "fileno", "socket", "socketpair", "connect", "bind", "listen", "accept",
     "recv", "recvfrom", "recvmsg", "send", "sendto", "sendmsg", "getaddrinfo", "gethostbyname", "mkdir",
@@ -80,6 +90,31 @@ FORBIDDEN = {
     "forWritingAtPath", "forReadingAtPath", "checkResourceIsReachable", "resourceValues", "bookmarkData",
     "toFile", "atomically",
 }
+# A BARE CALL (`name(` not reached through `.`) is an allowlist, because the C
+# library is far too large to enumerate: the name must be declared somewhere
+# in BrigliaLink or be one of these Swift / Foundation / crypto names.
+CALLABLE = {
+    # Swift standard library functions
+    "min", "max", "abs", "zip", "stride", "swap", "precondition", "preconditionFailure", "assert",
+    "assertionFailure", "fatalError", "withUnsafeBytes", "withUnsafeMutableBytes", "withUnsafePointer",
+    "withUnsafeMutablePointer", "withExtendedLifetime", "type", "sequence", "repeatElement", "numericCast",
+    # types constructed by a bare call
+    "String", "Substring", "Character", "Int", "Int8", "Int16", "Int32", "Int64", "UInt", "UInt8", "UInt16",
+    "UInt32", "UInt64", "Double", "Float", "Bool", "Array", "ArraySlice", "ContiguousArray", "Dictionary",
+    "Set", "Range", "ClosedRange", "Data", "Date", "UUID", "URLComponents", "JSONEncoder", "JSONDecoder",
+    "CharacterSet", "SymmetricKey", "SystemRandomNumberGenerator", "HMAC", "SHA256", "Self",
+    # compiler conditions and checks written with parentheses
+    "canImport", "os", "arch", "swift", "compiler", "targetEnvironment", "hasFeature", "available", "unavailable",
+}
+KEYWORDS_BEFORE_PAREN = {
+    "if", "guard", "while", "switch", "return", "catch", "in", "case", "for", "where", "throw", "try", "await",
+    "init", "subscript", "some", "any", "is", "as", "else", "repeat", "let", "var", "inout", "throws", "rethrows",
+    "async", "self", "super", "nil", "true", "false", "func", "do", "defer", "default", "break", "continue",
+    "fallthrough", "consume", "copy", "borrowing", "consuming", "sending", "each",
+}
+DECLARING = {"func", "struct", "class", "enum", "actor", "protocol", "typealias", "associatedtype", "case",
+             "let", "var", "for", "extension"}
+
 MEMBER_ONLY = {"remove"}                       # allowed as `value.remove(…)` only
 CONTENTS_OF_CALLERS = {"append", "insert"}     # `x.append(contentsOf:` / `x.insert(contentsOf:`
 
@@ -91,7 +126,17 @@ def tokenize(text, line=1):
     text are dropped; string interpolations are tokenized as code; an
     identifier in backticks is yielded without them."""
     out = []
-    i, n = 0, len(text)
+    _lex(text, 0, line, out, until_close_paren=False)
+    return out
+
+
+def _lex(text, i, line, out, until_close_paren):
+    """The one lexer. With `until_close_paren` it lexes an interpolation's
+    expression: it stops after the parenthesis that closes it, and because it
+    is the same lexer, a `)` inside a comment or a nested string is not that
+    parenthesis. Returns (next index, line)."""
+    n = len(text)
+    depth = 1
     while i < n:
         c = text[i]
         two = text[i:i + 2]
@@ -104,12 +149,12 @@ def tokenize(text, line=1):
             j = text.find("\n", i)
             i = n if j < 0 else j
         elif two == "/*":
-            depth, j = 1, i + 2
-            while j < n and depth:
+            nest, j = 1, i + 2
+            while j < n and nest:
                 if text[j:j + 2] == "/*":
-                    depth, j = depth + 1, j + 2
+                    nest, j = nest + 1, j + 2
                 elif text[j:j + 2] == "*/":
-                    depth, j = depth - 1, j + 2
+                    nest, j = nest - 1, j + 2
                 else:
                     line += text[j] == "\n"
                     j += 1
@@ -132,14 +177,21 @@ def tokenize(text, line=1):
                 m = re.match(r"[0-9][0-9A-Za-z_.]*", text[i:])
                 i += len(m.group(0))
             else:
+                if until_close_paren:
+                    if c == "(":
+                        depth += 1
+                    elif c == ")":
+                        depth -= 1
+                        if depth == 0:
+                            return i + 1, line
                 out.append((c, line))
                 i += 1
-    return out
+    return n, line
 
 
 def _string(text, i, line, out):
-    """Consume one string literal starting at text[i]; tokenize its
-    interpolations into `out`. Returns (next index, line)."""
+    """Consume one string literal starting at text[i]; its interpolations are
+    lexed as code into `out`. Returns (next index, line)."""
     n = len(text)
     hashes = len(re.match(r"#*", text[i:]).group(0))
     start = i + hashes
@@ -151,23 +203,7 @@ def _string(text, i, line, out):
         if text.startswith(close, j):
             return j + len(close), line
         if text.startswith(escape + "(", j):
-            # interpolation: balanced parentheses, nested literals included
-            k = j + len(escape) + 1
-            begin, depth, inner_line = k, 1, line
-            while k < n and depth:
-                ch = text[k]
-                if ch == '"' or (ch == "#" and re.match(r'#+"', text[k:])):
-                    k, line = _string(text, k, line, [])
-                    continue
-                if ch == "(":
-                    depth += 1
-                elif ch == ")":
-                    depth -= 1
-                elif ch == "\n":
-                    line += 1
-                k += 1
-            out.extend(tokenize(text[begin:k - 1], inner_line))
-            j = k
+            j, line = _lex(text, j + len(escape) + 1, line, out, until_close_paren=True)
             continue
         if text.startswith(escape, j) and j + len(escape) < n:
             j += len(escape) + 1
@@ -180,9 +216,29 @@ def _string(text, i, line, out):
     return n, line
 
 
-def check_source(text):
-    """[(line number, kind, text)] for one Swift source."""
+def declared_names(toks):
+    """Names a source declares: after a declaring keyword, before a `:`
+    (parameters, typed bindings), and closure parameters before `in`. This is
+    deliberately generous; it only decides which bare calls are BrigliaLink's
+    own. A forbidden name stays forbidden even when it is declared."""
+    names = set()
+    for k, (tok, _) in enumerate(toks):
+        nxt = toks[k + 1][0] if k + 1 < len(toks) else ""
+        prev = toks[k - 1][0] if k >= 1 else ""
+        if tok in DECLARING and IDENT.fullmatch(nxt):
+            names.add(nxt)
+        if IDENT.fullmatch(tok) and nxt in (":", "in", ","):
+            names.add(tok)
+        if IDENT.fullmatch(tok) and prev in ("{", ",", "(") and nxt in ("in", ",", ":"):
+            names.add(tok)
+    return names
+
+
+def check_source(text, declared=None):
+    """[(line number, kind, text)] for one Swift source. `declared` is the
+    set of names declared anywhere in BrigliaLink (default: in this source)."""
     toks = tokenize(text)
+    declared = declared_names(toks) if declared is None else declared
     found = []
     for k, (tok, line) in enumerate(toks):
         prev = toks[k - 1][0] if k >= 1 else ""
@@ -210,20 +266,30 @@ def check_source(text):
         elif tok == "contentsOf":
             if not (prev == "(" and prev2 in CONTENTS_OF_CALLERS and nxt == ":"):
                 found.append((line, "name", "contentsOf (only append(contentsOf:) / insert(contentsOf:))"))
+        elif (nxt == "(" and prev not in (".", "@", "#") and IDENT.fullmatch(tok)
+              and tok not in KEYWORDS_BEFORE_PAREN and not tok.startswith("$")
+              and tok not in declared and tok not in CALLABLE):
+            found.append((line, "call", tok + "( is neither declared in BrigliaLink nor an allowed Swift/Foundation call"))
     return sorted(set(found))
 
 
 def violations(root=None):
     """[(relative path, line, kind, text)] for every Swift file under BrigliaLink/."""
     root = root or LINK
-    out = []
+    sources = []
     for dirpath, _, names in os.walk(root):
         for name in sorted(names):
             if name.endswith(".swift"):
                 path = os.path.join(dirpath, name)
                 with open(path, encoding="utf-8") as f:
-                    for line, kind, text in check_source(f.read()):
-                        out.append((os.path.relpath(path, ROOT if root == LINK else root), line, kind, text))
+                    sources.append((path, f.read()))
+    declared = set()
+    for _, text in sources:
+        declared |= declared_names(tokenize(text))
+    out = []
+    for path, text in sources:
+        for line, kind, what in check_source(text, declared):
+            out.append((os.path.relpath(path, ROOT if root == LINK else root), line, kind, what))
     return out
 
 
@@ -239,6 +305,14 @@ BREAKS = [
     ("call inside a string interpolation (Codex S0 r2)", r'let message = "side effect: \(print(42))"'),
     ("bare function reference (Codex S0 r2)", "let transmit = send\n_ = transmit(-1, nil, 0, 0)"),
     ("backtick-escaped call (Codex S0 r2)", "`print`(42)"),
+    ("comment with a parenthesis inside an interpolation (Codex S0 r3)", r'let message = "side effect: \(/* ) */print(42))"'),
+    ("the same in a raw string (Codex S0 r3)", r'let message = #"side effect: \#(/* ) */Swift.print(42))"#'),
+    ("nested block comment inside an interpolation", r'let message = "x \(/* a /* ) */ b ) */ getenv("HOME"))"'),
+    ("line comment inside a multi-line interpolation", 'let m = """\n  \\(1 // )\n  + Int(getchar()))\n  """'),
+    ("C standard input (Codex S0 r3)", "let byte = getchar()"),
+    ("C standard output (Codex S0 r3)", "_ = putchar(65)"),
+    ("a C function nobody listed", "let t = clock_gettime_nsec_np(1)"),
+    ("another C function nobody listed", "_ = tcgetattr(0, &state)"),
     ("interpolation inside a multi-line string", 'let m = """\n  a \\(FileManager.default.currentDirectoryPath)\n  """'),
     ("interpolation inside a raw string", 'let m = #"x \\#(getenv("HOME"))"#'),
     ("nested interpolation", r'let m = "a \("b \(readLine() ?? "")")"'),
