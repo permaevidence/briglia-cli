@@ -374,7 +374,7 @@ BREAKS = [
     ("D25 the invitation is not marked as sent", "invitation: sent once in Telegram", S + "ConversationManager+SIWC.swift",
      "            await SIWCSurface.markInvited(origin: \"telegram\")", "            _ = invite", "d-telegram"),
     ("D26 a finishing paste is answered twice", "telegram: the right paste signs in; one result message", S + "ConversationManager+SIWC.swift",
-     "        if hadNotifier, !SIWCFlow.shared.isWaiting, SIWCFlow.shared.lastFinishNotified { return }", "", "d-telegram"),
+     "        if taken.reportedBySignIn { return }", "", "d-telegram"),
     ("D27 the terminal and app chat inputs are not intercepted", "interceptor: terminal and app chat inputs hold a callback back", S + "ConversationManager+Channels.swift",
      "        if CallbackPaste.looksLikeCallback(trimmed) {", "        if false, CallbackPaste.looksLikeCallback(trimmed) {", "d-telegram"),
     ("D28 the flow misses an attempt cancelled by quiescence", "flow: an attempt cancelled by quiescence ends the flow", W + "SIWCLifecycle.swift",
@@ -494,6 +494,7 @@ def main():
     for name in ("Package.swift", "Package.resolved"):
         shutil.copy2(ROOT / name, tree / name)
     shutil.copytree(ROOT / "TelegramConcierge", tree / "TelegramConcierge")
+    shutil.copytree(ROOT / "BrigliaLink", tree / "BrigliaLink")  # second target of Package.swift since phone stage S0
     scratch = Path(args.keep_build) if args.keep_build else work / "build"
     failures = executed = 0
     try:

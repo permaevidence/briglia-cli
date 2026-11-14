@@ -392,6 +392,7 @@ def main():
     for name in ("Package.swift", "Package.resolved"):
         shutil.copy2(ROOT / name, tree / name)
     shutil.copytree(ROOT / "TelegramConcierge", tree / "TelegramConcierge")
+    shutil.copytree(ROOT / "BrigliaLink", tree / "BrigliaLink")  # second target of Package.swift since phone stage S0
     scratch = Path(args.keep_build) if args.keep_build else work / "build"
     failures = executed = 0
     try:
