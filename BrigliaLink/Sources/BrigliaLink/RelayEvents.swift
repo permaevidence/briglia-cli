@@ -67,22 +67,31 @@ public enum RelayAuth {
         return signer
     }
 
-    /// Scheme, host, port, path and query in one canonical text. `ws` or
-    /// `wss` only (any case), host lower-cased, the default port filled in,
-    /// an empty path read as `/`. Nil for anything that is not a relay
-    /// address: user information, a fragment, a character outside printable
-    /// ASCII, a host that is not a name, an IPv4 address or a bracketed IPv6
-    /// address, or **a port that is not a number in 1...65,535** (a port
-    /// that cannot be read is never taken for the default). Parsed here on
-    /// bytes, not with Foundation's URL types, whose handling of odd ports
-    /// differs and which differ between the two platforms.
+    /// The canonical text of a relay address, or nil when the text is not
+    /// one. This is a **restricted address profile, not a URL parser**: it
+    /// accepts what a relay address of this protocol looks like and refuses
+    /// everything else.
+    ///
+    /// - `ws://` or `wss://`, in any case;
+    /// - a host that is a DNS name or an IPv4 address: labels of letters,
+    ///   digits and hyphens separated by dots, no empty label, no label that
+    ///   starts or ends with a hyphen, at most 253 bytes. Lower-cased. No
+    ///   bracketed IPv6 literal, no user information;
+    /// - an optional port: 1 to 5 digits, 1...65,535. A port that cannot be
+    ///   read makes the address invalid; it is never taken for the default;
+    /// - an optional path and query in RFC 3986 syntax: unreserved
+    ///   characters, sub-delimiters, `:`, `@`, `/`, `?`, and `%` only before
+    ///   two hex digits. Kept as given (an absent path is `/`). No fragment.
+    ///
+    /// Parsed on bytes, not with Foundation's URL types, which read odd
+    /// ports differently and differ between the two platforms.
     static func canonicalRelay(_ text: String) -> String? {
         let bytes = Array(text.utf8)
-        guard !bytes.isEmpty, bytes.count <= maximumRelayURLBytes,
-              bytes.allSatisfy({ $0 > 0x20 && $0 < 0x7f && $0 != 0x23 }) else { return nil }
+        guard !bytes.isEmpty, bytes.count <= maximumRelayURLBytes else { return nil }
         func lowered(_ byte: UInt8) -> UInt8 { (0x41...0x5a).contains(byte) ? byte + 0x20 : byte }
         func isDigit(_ byte: UInt8) -> Bool { (0x30...0x39).contains(byte) }
         func isLetter(_ byte: UInt8) -> Bool { (0x61...0x7a).contains(lowered(byte)) }
+        func isHexDigit(_ byte: UInt8) -> Bool { isDigit(byte) || (0x61...0x66).contains(lowered(byte)) }
         let start = bytes.prefix(6).map(lowered)
         let secure: Bool
         if start.starts(with: Array("wss://".utf8)) {
@@ -95,29 +104,18 @@ public enum RelayAuth {
         let rest = Array(bytes.dropFirst(secure ? 6 : 5))
         let authorityLength = rest.firstIndex(where: { $0 == 0x2f || $0 == 0x3f }) ?? rest.count
         let authority = Array(rest[..<authorityLength])
-        guard !authority.isEmpty else { return nil }
-        var host: [UInt8]
+        var host = authority
         var portText: [UInt8]?
-        if authority[0] == 0x5b {
-            guard let end = authority.firstIndex(of: 0x5d), end > 1 else { return nil }
-            host = Array(authority[...end])
-            let inner = host.dropFirst().dropLast()
-            guard inner.allSatisfy({ isDigit($0) || (0x61...0x66).contains(lowered($0)) || $0 == 0x3a || $0 == 0x2e }) else { return nil }
-            let after = Array(authority[(end + 1)...])
-            if !after.isEmpty {
-                guard after[0] == 0x3a else { return nil }
-                portText = Array(after.dropFirst())
-            }
-        } else {
-            if let colon = authority.lastIndex(of: 0x3a) {
-                host = Array(authority[..<colon])
-                portText = Array(authority[(colon + 1)...])
-            } else {
-                host = authority
-            }
-            // Letters, digits, hyphen and dot only: this is also what refuses
-            // user information (`@`) and a second colon.
-            guard !host.isEmpty, host.allSatisfy({ isDigit($0) || isLetter($0) || $0 == 0x2d || $0 == 0x2e }) else { return nil }
+        if let colon = authority.lastIndex(of: 0x3a) {
+            host = Array(authority[..<colon])
+            portText = Array(authority[(colon + 1)...])
+        }
+        // Letters, digits, hyphen and dot only: this is also what refuses
+        // user information (`@`), a second colon and a bracketed literal.
+        guard !host.isEmpty, host.count <= 253,
+              host.allSatisfy({ isDigit($0) || isLetter($0) || $0 == 0x2d || $0 == 0x2e }) else { return nil }
+        for label in host.split(separator: 0x2e, omittingEmptySubsequences: false) {
+            guard !label.isEmpty, label.count <= 63, label.first != 0x2d, label.last != 0x2d else { return nil }
         }
         var port = secure ? 443 : 80
         if let portText {
@@ -126,6 +124,19 @@ public enum RelayAuth {
             port = value
         }
         var tail = Array(rest[authorityLength...])
+        // unreserved, sub-delims, ":", "@", "/", "?"; "%" only as %HH.
+        let allowed = Array("-._~!$&'()*+,;=:@/?".utf8)
+        var index = 0
+        while index < tail.count {
+            let byte = tail[index]
+            if byte == 0x25 {
+                guard index + 2 < tail.count, isHexDigit(tail[index + 1]), isHexDigit(tail[index + 2]) else { return nil }
+                index += 3
+            } else {
+                guard isDigit(byte) || isLetter(byte) || allowed.contains(byte) else { return nil }
+                index += 1
+            }
+        }
         if tail.first != 0x2f { tail.insert(0x2f, at: 0) }
         let canonical = Array((secure ? "wss://" : "ws://").utf8) + host.map(lowered) + Array(":\(port)".utf8) + tail
         return String(decoding: canonical, as: UTF8.self)

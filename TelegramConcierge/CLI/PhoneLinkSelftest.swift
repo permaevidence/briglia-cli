@@ -40,9 +40,16 @@ struct PhoneLinkSelftest: ParsableCommand {
         // Everything else in the directory is handed over by name only, so
         // the `pins` group can refuse a file nobody pinned. Dot files (the
         // Finder's) are not vector files.
-        for name in (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
-        where files[name] == nil && !name.hasPrefix(".") {
-            files[name] = []
+        var listingFailure: String?
+        do {
+            for name in try FileManager.default.contentsOfDirectory(atPath: directory.path)
+            where files[name] == nil && !name.hasPrefix(".") {
+                files[name] = []
+            }
+        } catch {
+            // Readable files in a directory that cannot be listed: the
+            // "no other file" check would pass without having looked.
+            listingFailure = "\(type(of: error))"
         }
         if files.isEmpty {
             print("✖ no vector file found in \(directory.path) (pass --vectors <repository>/BrigliaLink/Vectors)")
@@ -51,6 +58,11 @@ struct PhoneLinkSelftest: ParsableCommand {
         let groups = only.map { $0.split(separator: ",").map(String.init) } ?? BrigliaLinkSelfCheck.groups
         var total = 0
         var failures = 0
+        if groups.contains("pins") {
+            total += 1
+            if listingFailure != nil { failures += 1 }
+            print("\(listingFailure == nil ? "✔" : "✖") PIN the vector directory can be listed\(listingFailure.map { " — \($0)" } ?? "")")
+        }
         for group in groups {
             print("— \(group)")
             for check in BrigliaLinkSelfCheck.run(group: group, files: files) {

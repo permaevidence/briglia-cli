@@ -55,6 +55,8 @@ RUMOR_THEN_GATE = """        let rumorText: String
         guard acceptSigner(signer) else { throw Failure.signerNotAccepted }
 """
 
+CHMOD = object()   # as `old`: the break is a permission change of the directory `rel`, to the octal mode in `new`
+
 # (label, code of the check that must fail, file, old, new, group)
 BREAKS = [
     # ---- ChaCha20
@@ -132,7 +134,10 @@ BREAKS = [
      "                  let value = Int(String(decoding: portText, as: UTF8.self)), value >= 1, value <= 65_535 else { return nil }\n            port = value",
      "                  let value = Int(String(decoding: portText, as: UTF8.self)), value >= 1, value <= 65_535 else { return String(decoding: Array((secure ? \"wss://\" : \"ws://\").utf8) + host.map(lowered) + Array(\":\\(port)/\".utf8), as: UTF8.self) }\n            port = value", "events"),
     ("A10 a second challenge tag is passed over", "AU17", RELAY, "            case .malformed: throw Failure.malformedTag(name)\n            }\n        }\n        let claimedChallenge", "            case .malformed: return event.tagValues(name).first ?? \"\"\n            }\n        }\n        let claimedChallenge", "events"),
-    ("A11 the host's characters are not checked (user information is accepted)", "AU15", RELAY, "guard !host.isEmpty, host.allSatisfy({ isDigit($0) || isLetter($0) || $0 == 0x2d || $0 == 0x2e }) else { return nil }", "guard !host.isEmpty else { return nil }", "events"),
+    ("A11 the host's characters are not checked (user information is accepted)", "AU15", RELAY, "              host.allSatisfy({ isDigit($0) || isLetter($0) || $0 == 0x2d || $0 == 0x2e }) else { return nil }", "              host.allSatisfy({ $0 != 0x2e || $0 == 0x2e }) else { return nil }", "events"),
+    ("A12 a percent sign need not start an escape", "AU16", RELAY, "guard index + 2 < tail.count, isHexDigit(tail[index + 1]), isHexDigit(tail[index + 2]) else { return nil }", "guard index + 2 < tail.count else { return nil }", "events"),
+    ("A13 any printable character is accepted in the path", "AU16", RELAY, "guard isDigit(byte) || isLetter(byte) || allowed.contains(byte) else { return nil }", "guard byte > 0x20, byte < 0x7f, byte != 0x23 else { return nil }", "events"),
+    ("A14 empty host labels are accepted", "AU16", RELAY, "guard !label.isEmpty, label.count <= 63, label.first != 0x2d, label.last != 0x2d else { return nil }", "guard label.count <= 63, label.first != 0x2d, label.last != 0x2d else { return nil }", "events"),
     ("A7 the port is not part of the relay's identity", "AU6", RELAY, 'host.map(lowered) + Array(":\\(port)".utf8) + tail', 'host.map(lowered) + Array(":\\(port - port)".utf8) + tail', "events"),
     ("D1 the deletion request has no k tag", "DL1", RELAY, 'let tags = eventIDs.map { ["e", $0] } + [["k", String(deletedKind)]]', 'let tags = eventIDs.map { ["e", $0] } + (deletedKind < 0 ? [["k", ""]] : [])', "events"),
     ("X1 a malformed expiration is read as none", "XR4", WRAP, "              let value = Int64(text) else { throw GiftWrap.Failure.malformedExpiration }\n        return value", "              let value = Int64(text) else { return nil }\n        return value", "events"),
@@ -191,7 +196,8 @@ BREAKS = [
     ("V5 a changed pin", "PIN nip-examples.json", PINS, "fc4d22381ca8358d", "fc4d22381ca8358e", "pins"),
     ("V6 a changed RFC 8439 vector file is not used", "CH0 vector file rfc8439-chacha20.json", VEC + "rfc8439-chacha20.json", '"name": "2.3.2"', '"name": "2.3.3"', "primitives"),
     ("V8 a changed Swift-made fixture is not used", "XS0 vector file cross-swift.json", VEC + "cross-swift.json", '"madeBy": "briglia', '"madeBy":  "briglia', "cross"),
-    ("V9 a file nobody pinned is put into the vector directory", "PIN the vector directory holds the pinned files and nothing else", VEC + "extra.json", None, '{"sec": "0000000000000000000000000000000000000000000000000000000000000001"}\n', "pins"),
+    ("V9 a file nobody pinned is put into the vector directory", "PIN the vector directory holds the pinned files and no other visible file", VEC + "extra.json", None, '{"sec": "0000000000000000000000000000000000000000000000000000000000000001"}\n', "pins"),
+    ("V10 the vector directory cannot be listed (its files stay readable)", "PIN the vector directory can be listed", VEC, CHMOD, "0111", "pins"),
     ("V7 a changed NIP example file is not used", "EX0 vector file nip-examples.json", VEC + "nip-examples.json", "NIP-59 example wrap", "NIP-59 example  wrap", "examples"),
 ]
 
@@ -248,6 +254,9 @@ def selftest(binary, tree, group):
 
 def mutate(tree, rel, old, new, label):
     path = tree / rel
+    if old is CHMOD:                     # the break is a directory that cannot be listed
+        path.chmod(int(new, 8))
+        return CHMOD
     if old is None:                      # the break is a new file
         if path.exists():
             raise RuntimeError(f"{rel} already exists")
@@ -278,6 +287,8 @@ def main():
     if args.check_anchors:
         bad = 0
         for label, _, rel, old, new, _ in BREAKS:
+            if old is CHMOD:
+                continue
             if old is None:
                 if (ROOT / rel).exists():
                     bad += 1
@@ -357,7 +368,9 @@ def main():
                 failures += 1
                 print(f"✖ {label}: {str(e)[:1500]}", flush=True)
             finally:
-                if original is None:
+                if original is CHMOD:
+                    (tree / rel).chmod(0o755)
+                elif original is None:
                     (tree / rel).unlink()
                 else:
                     (tree / rel).write_text(original, encoding="utf-8")

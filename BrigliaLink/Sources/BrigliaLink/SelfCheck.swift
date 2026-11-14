@@ -26,7 +26,8 @@ public enum BrigliaLinkSelfCheck {
     /// that as its failure. The host passes every file of its vector
     /// directory (bytes for the names in `vectorFileNames`, the bare name
     /// for anything else): the `pins` group refuses a file that is not
-    /// pinned.
+    /// pinned. A host that cannot list the directory must report that as a
+    /// failure of its own; the library cannot see it.
     public static func run(group: String, files: [String: [UInt8]]) -> [Check] {
         let log = CheckLog(files: files)
         switch group {

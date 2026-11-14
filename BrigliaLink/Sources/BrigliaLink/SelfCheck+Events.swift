@@ -228,6 +228,14 @@ extension BrigliaLinkSelfCheck {
             "wss://relay.example:", "wss://relay.example:44a", "wss://relay.example:-1", "wss://relay.example:+443",
             "wss://relay.example:443:443", "wss://relay.example/#x", "wss://relay.example/a b", "wss://rel\u{e9}.example/",
             "wss:///path", "wss://[::1", "wss://[::1]x", "wss://[zz]/", "http://relay.example/", "wss:relay.example",
+            // no bracketed literal at all (the profile has no IPv6), and the review's cases
+            "wss://[::1]:7777/", "ws://[2001:db8::1]", "wss://[abc]", "wss://[:::]", "wss://[1:2:3]",
+            // path and query must be RFC 3986 syntax
+            "wss://relay.example/%GG", "wss://relay.example/%2", "wss://relay.example/a%", "wss://relay.example/a\\b",
+            "wss://relay.example/a|b", "wss://relay.example/?q=\"x\"", "wss://relay.example/<x>", "wss://relay.example/[x]",
+            // host labels
+            "wss://-relay.example/", "wss://relay-.example/", "wss://relay..example/", "wss://relay.example./", "wss://.relay.example/",
+            "wss://" + String(repeating: "a", count: 64) + ".example/",
         ]
         for (index, address) in refusedAddresses.enumerated() {
             log.check("AU16 not a relay address, case \(index + 1): \(address.prefix(40))", RelayAuth.canonicalRelay(address) == nil)
@@ -235,8 +243,10 @@ extension BrigliaLinkSelfCheck {
         log.check("AU16 accepted relay addresses and their canonical form",
                   RelayAuth.canonicalRelay("wss://relay.example:65535") == "wss://relay.example:65535/"
                       && RelayAuth.canonicalRelay("wss://relay.example:0443/") == "wss://relay.example:443/"
-                      && RelayAuth.canonicalRelay("wss://[::1]:7777/") == "wss://[::1]:7777/"
-                      && RelayAuth.canonicalRelay("WS://[2001:DB8::1]") == "ws://[2001:db8::1]:80/"
+                      && RelayAuth.canonicalRelay("ws://127.0.0.1:7777") == "ws://127.0.0.1:7777/"
+                      && RelayAuth.canonicalRelay("WS://Relay-1.Example") == "ws://relay-1.example:80/"
+                      && RelayAuth.canonicalRelay("wss://relay.example/a%2Fb/~c_d.e?x=%20&y=(1)!") == "wss://relay.example:443/a%2Fb/~c_d.e?x=%20&y=(1)!"
+                      && RelayAuth.canonicalRelay("wss://" + String(repeating: "a", count: 63) + ".example/") != nil
                       && RelayAuth.canonicalRelay("wss://relay.example?x=1") == "wss://relay.example:443/?x=1"
                       && RelayAuth.canonicalRelay("wss://relay.example/Path/X") == "wss://relay.example:443/Path/X")
         // The review's reproduction: a port that cannot be read must not

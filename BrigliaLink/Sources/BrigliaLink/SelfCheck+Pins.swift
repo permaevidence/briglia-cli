@@ -23,7 +23,7 @@ extension BrigliaLinkSelfCheck {
             log.check("PIN \(name) is the pinned file", actual == digest, "SHA-256 \(actual)")
         }
         let unexpected = log.files.keys.filter { name in !pinnedFiles.contains { LinkText.same($0.0, name) } }.sorted()
-        log.check("PIN the vector directory holds the pinned files and nothing else", unexpected.isEmpty,
+        log.check("PIN the vector directory holds the pinned files and no other visible file", unexpected.isEmpty,
                   "not pinned: \(unexpected.joined(separator: ", "))")
     }
 }
