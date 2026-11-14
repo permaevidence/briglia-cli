@@ -33,7 +33,9 @@ public enum PhoneEffect: Sendable {
     /// `ControlWords.settled` or `.unsettled`.
     case outcome(itemID: String, state: String, ok: Bool?, code: String?, text: String?)
     /// The assistant was wiped: erase the local chat, drafts and cached
-    /// results for it.
+    /// results for it, durably, then call `erased`. Until then nothing is
+    /// shown and the wipe is not acknowledged; the effect comes again at
+    /// every attempt to open a session, also after the app started again.
     case erase
     /// Numbers up to this one were dropped undelivered ("some messages
     /// were not delivered").
@@ -46,8 +48,9 @@ public enum PhoneEffect: Sendable {
 }
 
 /// The phone's end of the link (the iOS app, the command-line simulator).
-/// It keeps one file: the pairing, its positions and the items the
-/// assistant has not answered. The chat itself is the app's to store.
+/// It keeps one file: the pairing, its positions, the items the
+/// assistant has not answered, and a wipe it has learned of and the app
+/// has not yet carried out. The chat itself is the app's to store.
 public struct PhoneLink {
     public enum Phase: Sendable, Equatable {
         case idle
@@ -99,6 +102,13 @@ public struct PhoneLink {
             tags = try LinkRecord.tags(record.maybe("tags") ?? .null)
             at = try record.whole("at")
             guard number >= 1, LinkText.isToken(itemID, maximumBytes: 64) else { throw LinkRecord.Failure() }
+            // The item must still be something this build can transmit,
+            // and be what its record says it is.
+            guard let rumor = try? LinkEnvelope.rumor(
+                kind: kind, content: content, sharedTags: tags + [["ack", "0"]], number: number, sentAt: LinkTime(milliseconds: at),
+                from: LinkEnvelope.probeKey, to: LinkEnvelope.probeKey),
+                let envelope = try? LinkEnvelope(rumor: rumor, recipient: LinkEnvelope.probeKey),
+                envelope.generation == generation, LinkText.same(envelope.messageID, itemID) else { throw LinkRecord.Failure() }
         }
     }
 
@@ -116,6 +126,10 @@ public struct PhoneLink {
         var nextNumber: Int64 = 1
         /// How many sessions were opened: each hello carries the next number.
         var session: Int64 = 0
+        /// The assistant was wiped and the app has not yet confirmed that
+        /// it erased its chat: `generation` is already the new one, and
+        /// nothing else happens until `erased`.
+        var erasePending = false
         var items: [Item] = []
 
         func encoded() -> [UInt8] {
@@ -124,7 +138,7 @@ public struct PhoneLink {
             members += [
                 .text("name", name), .init("relays", .array(relays.map { .string($0) })), .flag("paired", paired),
                 .number("pairing", pairing), .number("gen", generation), .number("have", have), .number("next", nextNumber),
-                .number("session", session),
+                .number("session", session), .flag("erase", erasePending),
                 .init("items", .array(items.map { $0.json })),
             ]
             return LinkJSON.object(members).encodedBytes()
@@ -133,7 +147,7 @@ public struct PhoneLink {
         init() {}
 
         init(bytes: [UInt8]) throws {
-            let record = try LinkRecord.document(bytes, ["assistant", "name", "relays", "paired", "pairing", "gen", "have", "next", "session", "items"])
+            let record = try LinkRecord.document(bytes, ["assistant", "name", "relays", "paired", "pairing", "gen", "have", "next", "session", "erase", "items"])
             assistant = record.maybe("assistant") == nil ? nil : try record.key("assistant")
             name = try record.text("name")
             relays = try record.items("relays").map { value in
@@ -147,9 +161,14 @@ public struct PhoneLink {
             have = try record.whole("have")
             nextNumber = try record.whole("next")
             session = try record.whole("session")
+            guard case .bool(let erase)? = record.maybe("erase") else { throw LinkRecord.Failure() }
+            erasePending = erase
             items = try record.items("items").map { try Item($0) }
+            // Items are of the current generation, below the next number,
+            // and in number order (so no number is there twice).
             guard nextNumber >= 1, items.allSatisfy({ $0.generation == generation && $0.number < nextNumber }),
-                  !paired || assistant != nil else { throw LinkRecord.Failure() }
+                  zip(items, items.dropFirst()).allSatisfy({ $0.number < $1.number }),
+                  !paired || assistant != nil, !erasePending || (paired && items.isEmpty) else { throw LinkRecord.Failure() }
         }
     }
 
@@ -162,6 +181,12 @@ public struct PhoneLink {
     /// Our challenge of the session being opened; nil once answered.
     var challenge: String?
     var reconciled = false
+    /// Our challenge of the session that was reconciled: the assistant's
+    /// `sync` must echo it.
+    var answered: String?
+    /// Our `sync` until the assistant's confirms it: the assistant's
+    /// challenge it echoes, how often it went out, and when last.
+    var unconfirmed: (echo: String, count: Int, at: LinkTime)?
     var helloAt: LinkTime?
     var helloAttempts = 0
     /// When a hello that answered nothing last made us open a session,
@@ -180,8 +205,10 @@ public struct PhoneLink {
     var assembler = ChunkAssembler()
     var attempts: [Int64: (count: Int, at: LinkTime)] = [:]
     /// Unnumbered mutations, by request id: in memory only, because they
-    /// carry a secret (plan §3.9).
-    var pendingRequests: [String: (message: ControlMessage, count: Int, at: LinkTime)] = [:]
+    /// carry a secret (plan §3.9). `issuedAt` is the time every copy of
+    /// the request carries: the assistant runs none of them a lifetime
+    /// after it, and we stop repeating it then.
+    var pendingRequests: [String: (message: ControlMessage, issuedAt: LinkTime, count: Int, at: LinkTime)] = [:]
 
     public init(device: LinkPublicKey, storage: any LinkStorage) {
         self.device = device
@@ -190,6 +217,8 @@ public struct PhoneLink {
 
     public var currentPhase: Phase { phase }
     public var isReconciled: Bool { reconciled }
+    /// The app must erase its chat for this assistant and call `erased`.
+    public var mustErase: Bool { document.erasePending }
     public var assistant: LinkPublicKey? { document.assistant.flatMap { try? LinkPublicKey(hex: $0) } }
     public var relays: [String] { document.relays }
     public var assistantName: String { document.name }
@@ -221,6 +250,8 @@ public struct PhoneLink {
     public mutating func start() {
         challenge = nil
         reconciled = false
+        answered = nil
+        unconfirmed = nil
         helloAt = nil
         helloAttempts = 0
         promptedAt = nil
@@ -251,12 +282,16 @@ public struct PhoneLink {
 
     // MARK: Building what is transmitted
 
-    func transmission(_ message: ControlMessage, now: LinkTime, acknowledging: Bool = false) -> PhoneEffect? {
+    /// `issuedAt`: the time a request was first transmitted, which every
+    /// later copy of it repeats.
+    func transmission(
+        _ message: ControlMessage, now: LinkTime, issuedAt: LinkTime? = nil, acknowledging: Bool = false
+    ) -> PhoneEffect? {
         // A mutation outside the numbered stream names the generation it
         // is issued under, as a numbered item does.
         guard let assistant, let transport = message.transport(sentBy: .phone), transport != .numbered,
               let rumor = try? LinkEnvelope(
-                body: .control(message), sentAt: now,
+                body: .control(message), sentAt: issuedAt ?? now,
                 generation: message.requestClass == .secretMutation ? document.generation : nil,
                 acknowledges: acknowledging && transport == .durable ? document.have : nil
               ).rumor(from: device, to: assistant) else { return nil }
@@ -319,6 +354,8 @@ public struct PhoneLink {
     /// (plan §4.7 item 2). A session that was open ends here.
     public mutating func beginSession(now: LinkTime, entropy: inout some LinkEntropySource) -> [PhoneEffect] {
         guard phase == .paired, document.session < LinkNumber.maximum else { return [] }
+        // A wipe that was learned and not carried out comes first.
+        guard !document.erasePending else { return [.erase] }
         // The session's number is saved first: it must never be given twice.
         var next = document
         next.session += 1
@@ -326,6 +363,8 @@ public struct PhoneLink {
         let fresh = LinkHex.encode(entropy.nextBytes(16))
         challenge = fresh
         reconciled = false
+        answered = nil
+        unconfirmed = nil
         helloAt = now
         helloAttempts = 1
         return helloEffects(now: now)
@@ -338,6 +377,42 @@ public struct PhoneLink {
     public mutating func linkDown() {
         challenge = nil
         reconciled = false
+        answered = nil
+        unconfirmed = nil
+    }
+
+    /// The app has erased its chat for this assistant, durably (the
+    /// answer to `.erase`). Only now is a session opened under the new
+    /// generation, whose `sync` acknowledges the wipe.
+    public mutating func erased(now: LinkTime, entropy: inout some LinkEntropySource) -> [PhoneEffect] {
+        guard phase == .paired, document.erasePending else { return [] }
+        var next = document
+        next.erasePending = false
+        guard save(next) else { return [] }
+        return beginSession(now: now, entropy: &entropy)
+    }
+
+    /// Our `sync`, with what is stored now.
+    func closing(echo: String, now: LinkTime) -> PhoneEffect? {
+        guard let message = try? ControlMessage(.reconcile, [
+            .text("echo", echo), .number("have", document.have), .number("wipe", document.generation),
+        ]) else { return nil }
+        return transmission(message, now: now)
+    }
+
+    /// The assistant gave a reason to open a session: it asked for one,
+    /// it announced a wipe, it called an item of ours stale. At most one
+    /// session is opened this way in five seconds, so that nothing the
+    /// assistant says, or a relay repeats, can keep the two ends busy with
+    /// each other; a reason that comes too soon is honoured when the five
+    /// seconds are over.
+    mutating func prompted(now: LinkTime, entropy: inout some LinkEntropySource) -> [PhoneEffect] {
+        if let promptedAt, promptedAt.adding(seconds: PhoneLink.helloSpacingSeconds) > now {
+            promptDeferred = true
+            return []
+        }
+        promptedAt = now
+        return beginSession(now: now, entropy: &entropy)
     }
 
     func helloEffects(now: LinkTime) -> [PhoneEffect] {
@@ -348,11 +423,15 @@ public struct PhoneLink {
     }
 
     /// The assistant's `hello`. One that echoes our current challenge is
-    /// fresh: what it says is applied, in this order: the wipe, the
-    /// numbers that no longer exist, what the assistant has accepted from
-    /// us. Then `sync` answers the assistant's challenge. Any other hello
-    /// (an old one a relay replayed, or the assistant asking for a
-    /// session) only makes us open a new session.
+    /// fresh. If it tells of a wipe, that is all it does: the new
+    /// generation is saved together with the duty to erase, the app is
+    /// told to erase, and the session ends there; `erased` opens the next
+    /// one. Otherwise what it says is applied (the numbers that no longer
+    /// exist, what the assistant has accepted from us), and `sync` answers
+    /// the assistant's challenge, again and again until the assistant's
+    /// own `sync` confirms it. Any other hello (an old one a relay
+    /// replayed, or the assistant asking for a session) only makes us open
+    /// a new session.
     mutating func hello(_ message: ControlMessage, now: LinkTime, entropy: inout some LinkEntropySource) -> [PhoneEffect] {
         guard let echo = message.text("echo"), let mine = challenge, LinkText.same(echo, mine),
               let theirs = message.text("n"), let wipe = message.number("wipe"), let floor = message.number("floor"),
@@ -360,16 +439,8 @@ public struct PhoneLink {
               let accepted = message.number("accepted") else {
             // An answer to a challenge that is not ours any more: nothing.
             guard !message.has("echo") else { return [.counted(.staleReconcile)] }
-            // The assistant asks for a session (it started again, or was
-            // wiped). At most one is opened this way in five seconds, so
-            // replayed requests cannot keep the phone busy; one that comes
-            // too soon is honoured when the five seconds are over.
-            if let promptedAt, promptedAt.adding(seconds: PhoneLink.helloSpacingSeconds) > now {
-                promptDeferred = true
-                return []
-            }
-            promptedAt = now
-            return beginSession(now: now, entropy: &entropy)
+            // The assistant asks for a session (it started again, or was wiped).
+            return prompted(now: now, entropy: &entropy)
         }
         // Fresh, and still not to be believed if it makes no sense: a
         // generation or a counter that went backwards, or more of our
@@ -379,12 +450,25 @@ public struct PhoneLink {
         var next = document
         var effects: [PhoneEffect] = []
         if wipe > next.generation {
+            // One commit: the generation and the duty to erase. A crash
+            // after it finds the duty in the file; nothing of the new
+            // generation is shown, and the wipe is not acknowledged,
+            // before the app has confirmed.
             next.generation = wipe
             next.items = []
             next.nextNumber = 1
+            next.erasePending = true
+            guard save(next) else { return [] }
+            challenge = nil
+            reconciled = false
+            answered = nil
+            unconfirmed = nil
+            helloAttempts = 0
             attempts = [:]
             pendingRequests = [:]
-            effects.append(.erase)
+            waiting = [:]
+            assembler.reset()
+            return [.erase]
         }
         let gone = max(floor, cutoff)
         if gone > next.have {
@@ -392,9 +476,10 @@ public struct PhoneLink {
             next.have = gone
         }
         // What the assistant has accepted needs no resend.
-        let answered = next.items.filter { $0.number <= accepted }
+        let done = next.items.filter { $0.number <= accepted }
         next.items.removeAll { $0.number <= accepted }
         guard save(next) else { return [] }
+        answered = mine
         challenge = nil
         reconciled = true
         helloAttempts = 0
@@ -403,15 +488,12 @@ public struct PhoneLink {
             assembler.reset()
         }
         waiting = waiting.filter { $0.key > delivered }
-        for item in answered {
+        for item in done {
             attempts[item.number] = nil
             effects.append(.outcome(itemID: item.itemID, state: "accepted", ok: nil, code: nil, text: nil))
         }
-        if let answer = try? ControlMessage(.reconcile, [
-            .text("echo", theirs), .number("have", document.have), .number("wipe", document.generation),
-        ]), let effect = transmission(answer, now: now) {
-            effects.append(effect)
-        }
+        unconfirmed = (echo: theirs, count: 1, at: now)
+        if let effect = closing(echo: theirs, now: now) { effects.append(effect) }
         // Everything still unanswered goes out again, as new wraps.
         for item in document.items {
             attempts[item.number] = (count: 1, at: now)
@@ -442,10 +524,10 @@ public struct PhoneLink {
             if message.type == .wipe {
                 // Not believed by itself: a session tells the truth.
                 guard (message.number("gen") ?? 0) > document.generation else { return [] }
-                promptedAt = now
-                return beginSession(now: now, entropy: &entropy)
+                return prompted(now: now, entropy: &entropy)
             }
             guard reconciled else { return [.counted(.notReconciled)] }
+            if message.type == .reconcile { return confirmed(message) }
             if message.type == .ack { return answerReceived(message, now: now, entropy: &entropy) }
             return [.notice(message)]
         }
@@ -459,8 +541,34 @@ public struct PhoneLink {
             // Seen before: the acknowledgement is repeated.
             return reconciled ? acknowledgement(now: now) + [.counted(.duplicate)] : [.counted(.duplicate)]
         }
-        if waiting[number] == nil, waiting.count < PhoneLink.maximumWaiting { waiting[number] = envelope }
+        if waiting[number] == nil {
+            // Full: the entry farthest ahead makes room for a nearer one,
+            // so the next number in order always finds a place.
+            if waiting.count >= PhoneLink.maximumWaiting, let farthest = waiting.keys.max() {
+                guard number < farthest else { return drain() }
+                waiting[farthest] = nil
+            }
+            waiting[number] = envelope
+        }
         return drain()
+    }
+
+    /// The assistant's `sync`: it echoes our challenge of the session
+    /// that is reconciled, so our own `sync` arrived and need not be
+    /// repeated. It also says what the assistant has accepted from us.
+    private mutating func confirmed(_ message: ControlMessage) -> [PhoneEffect] {
+        guard let echo = message.text("echo"), LinkText.same(echo, answered), message.number("wipe") == document.generation,
+              let accepted = message.number("have"), accepted < document.nextNumber else { return [.counted(.staleReconcile)] }
+        unconfirmed = nil
+        let done = document.items.filter { $0.number <= accepted }
+        guard !done.isEmpty else { return [] }
+        var next = document
+        next.items.removeAll { $0.number <= accepted }
+        guard save(next) else { return [] }
+        return done.map { item in
+            attempts[item.number] = nil
+            return .outcome(itemID: item.itemID, state: "accepted", ok: nil, code: nil, text: nil)
+        }
     }
 
     private mutating func pairOK(_ message: ControlMessage, now: LinkTime, entropy: inout some LinkEntropySource) -> [PhoneEffect] {
@@ -536,22 +644,33 @@ public struct PhoneLink {
     /// the numbered stream and never stored; an inquiry is transmitted once.
     public mutating func request(_ message: ControlMessage, now: LinkTime) throws -> [PhoneEffect] {
         guard phase == .paired, let transport = message.transport(sentBy: .phone) else { throw LinkFailure.transport }
+        guard !document.erasePending else { throw LinkFailure.notReady }
         if transport == .numbered {
             guard let requestID = message.requestID else { throw LinkFailure.transport }
             return try enqueue(.control(message), itemID: requestID, attachedTo: nil, now: now)
         }
-        guard let effect = transmission(message, now: now, acknowledging: true) else { throw LinkFailure.transport }
         if message.requestClass == .secretMutation, let requestID = message.requestID {
-            guard pendingRequests[requestID] != nil || pendingRequests.count < PhoneLink.maximumPendingRequests else {
-                throw LinkFailure.busy
+            // An id is one request with one issue time: asking again with
+            // the same id is a resend of the one that is waiting.
+            if let pending = pendingRequests[requestID] {
+                guard let effect = transmission(pending.message, now: now, issuedAt: pending.issuedAt, acknowledging: true) else {
+                    throw LinkFailure.transport
+                }
+                return [effect]
             }
-            pendingRequests[requestID] = (message: message, count: 1, at: now)
+            guard pendingRequests.count < PhoneLink.maximumPendingRequests else { throw LinkFailure.busy }
+            guard let effect = transmission(message, now: now, issuedAt: now, acknowledging: true) else { throw LinkFailure.transport }
+            pendingRequests[requestID] = (message: message, issuedAt: now, count: 1, at: now)
+            return [effect]
         }
+        guard let effect = transmission(message, now: now, acknowledging: true) else { throw LinkFailure.transport }
         return [effect]
     }
 
     private mutating func enqueue(_ body: LinkEnvelope.Body, itemID: String, attachedTo: String?, now: LinkTime) throws -> [PhoneEffect] {
-        guard phase == .paired else { throw LinkFailure.notReady }
+        // Nothing is written while a wipe waits to be carried out: the
+        // erase would take it with the old chat.
+        guard phase == .paired, !document.erasePending else { throw LinkFailure.notReady }
         var envelope = LinkEnvelope(body: body, sentAt: now, messageID: itemID, generation: document.generation, attachedTo: attachedTo)
         var next = document
         var added: [Item] = []
@@ -608,15 +727,15 @@ public struct PhoneLink {
                 // Issued under a generation the assistant has left: the
                 // session tells which one it is in now.
                 pendingRequests[itemID] = nil
-                return [report] + beginSession(now: now, entropy: &entropy)
+                return [report] + prompted(now: now, entropy: &entropy)
             }
-            if final || LinkText.same(state, "conflict") { pendingRequests[itemID] = nil }
+            if final || LinkText.same(state, "conflict") || LinkText.same(state, "expired") { pendingRequests[itemID] = nil }
             return [report]
         }
         if LinkText.same(state, "stale") {
             // The assistant is in a newer generation than we know.
             guard generation == document.generation else { return [] }
-            return beginSession(now: now, entropy: &entropy)
+            return prompted(now: now, entropy: &entropy)
         }
         guard generation == document.generation,
               document.items.contains(where: { $0.number == number && LinkText.same($0.itemID, itemID) }) else { return [] }
@@ -654,16 +773,31 @@ public struct PhoneLink {
             helloAttempts += 1
             effects += helloEffects(now: now)
         }
+        // Our `sync` goes out again until the assistant confirms it: one
+        // that was lost would leave the assistant without a session.
+        if reconciled, let pending = unconfirmed, pending.at.adding(seconds: LinkRetry.delay(afterAttempt: pending.count)) <= now {
+            unconfirmed = (echo: pending.echo, count: pending.count + 1, at: now)
+            if let effect = closing(echo: pending.echo, now: now) { effects.append(effect) }
+        }
         for item in document.items {
             let attempt = attempts[item.number] ?? (count: 0, at: LinkTime(milliseconds: 0))
             guard attempt.count == 0 || attempt.at.adding(seconds: LinkRetry.delay(afterAttempt: attempt.count)) <= now else { continue }
             attempts[item.number] = (count: attempt.count + 1, at: now)
             if let effect = transmit(item) { effects.append(effect) }
         }
-        for (requestID, pending) in pendingRequests.sorted(by: { $0.key < $1.key })
-        where pending.at.adding(seconds: LinkRetry.delay(afterAttempt: pending.count)) <= now {
-            pendingRequests[requestID] = (message: pending.message, count: pending.count + 1, at: now)
-            if let effect = transmission(pending.message, now: now, acknowledging: true) { effects.append(effect) }
+        for (requestID, pending) in pendingRequests.sorted(by: { $0.key < $1.key }) {
+            // Past its deadline the assistant runs no copy of it: it is
+            // given up, and the app is told.
+            guard pending.issuedAt.adding(seconds: AssistantLink.requestLifetimeSeconds) > now else {
+                pendingRequests[requestID] = nil
+                effects.append(.outcome(itemID: requestID, state: "expired", ok: nil, code: nil, text: nil))
+                continue
+            }
+            guard pending.at.adding(seconds: LinkRetry.delay(afterAttempt: pending.count)) <= now else { continue }
+            pendingRequests[requestID] = (message: pending.message, issuedAt: pending.issuedAt, count: pending.count + 1, at: now)
+            if let effect = transmission(pending.message, now: now, issuedAt: pending.issuedAt, acknowledging: true) {
+                effects.append(effect)
+            }
         }
         return effects
     }

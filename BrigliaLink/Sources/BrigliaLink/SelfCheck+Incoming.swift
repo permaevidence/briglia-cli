@@ -146,7 +146,7 @@ extension BrigliaLinkSelfCheck {
         log.refused("IC26 until the lookups are answered nothing is posted", LinkFailure.notReady) {
             _ = try fresh.post(.chat("x"), to: .everyDevice, now: lab.now, entropy: &lab.entropy)
         }
-        log.check("IC27 and nothing is taken in or removed", fresh.removalGate() == .unknown && fresh.tick(now: lab.now).isEmpty)
+        log.check("IC27 and nothing is taken in or removed", fresh.removalGate() == .unknown && fresh.tick(now: lab.now, entropy: &lab.entropy).isEmpty)
         _ = fresh.finishRecovery(lookups.map { ($0.receipt, .found(.message)) }, now: lab.now, entropy: &lab.entropy)
         log.check("IC28 a carrier that is found settles its receipt as accepted", fresh.currentPhase == .ready && fresh.removalGate() == .clear && ledger(lab).contains("\"accepted\":2"))
         // Absent and unreadable at recovery.
@@ -394,7 +394,10 @@ extension BrigliaLinkSelfCheck {
         // A part that does not continue its group.
         let next = Int64(2 * sent) + 1
         lab.inject(LinkEnvelope(body: .chat("b"), sentAt: lab.now, messageID: "g1", number: next, generation: 0, part: .init(index: 2, count: 2, group: "g1")))
-        log.check("IC65 a part that opens no group is refused for good, with the reason", phone.count(.duplicate) >= 0 && ledger(lab).contains("\"accepted\":\(next)") && lab.assistant.texts.count == 2)
+        let refusal = Lab.controls(lab.assistant.transmitted, .ack).last
+        log.check("IC65 a part that opens no group is refused for good, and the phone is told why",
+                  sameBytes(refusal?.text("mid"), "g1") && sameBytes(refusal?.text("state"), "refused") && sameBytes(refusal?.text("code"), "parts")
+                      && refusal?.number("seq") == next && ledger(lab).contains("\"accepted\":\(next)") && lab.assistant.texts.count == 2)
         lab.inject(LinkEnvelope(body: .chat("a"), sentAt: lab.now, messageID: "g2", number: next + 1, generation: 0, part: .init(index: 1, count: 2, group: "g2")))
         lab.inject(item(lab, "in between", number: next + 2, id: "plain"))
         log.check("IC66 an ordinary item in the middle of a group ends the group: its part is refused, the item is accepted",

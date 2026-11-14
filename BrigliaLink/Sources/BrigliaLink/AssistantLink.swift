@@ -96,7 +96,7 @@ public enum RemovalGate: Sendable, Equatable {
 /// Things counted for `doctor`; none is answered to its sender.
 public enum LinkCounter: String, Sendable {
     case notReady, unknownSender, refusedShape, staleGeneration, gap, conflict, staleReconcile, ackBeyondCounter
-    case pairWrong, pairClosed, notReconciled, duplicate
+    case pairWrong, pairClosed, notReconciled, duplicate, expired
 }
 
 public enum AssistantEffect: Sendable {
@@ -176,6 +176,11 @@ enum LinkIdentity {
 ///   receipts. A crash in between is finished at the next start;
 /// - an unpairing: the device record, then its entries and receipts.
 ///
+/// One thing is adopted in memory even when its save fails: a wrong
+/// pairing secret costs one of the five tries whether or not the file
+/// could be written, so a disk that fails cannot be used to try without
+/// limit. (A restart then reads the file, which may still allow the try.)
+///
 /// A file that cannot be read is never taken for empty: the link pauses.
 public struct AssistantLink {
     public enum Phase: Sendable, Equatable {
@@ -201,6 +206,25 @@ public struct AssistantLink {
     public static let resendSeconds: Int64 = 20
     /// A phone counts as present this long after it was last heard.
     public static let presenceSeconds: Int64 = 120
+    /// How long an unnumbered mutation may be run after the phone issued
+    /// it, and how far ahead of our clock its issue time may be. Every
+    /// copy of a request carries the same issue time inside its seal, so
+    /// this is one deadline for all of them, whenever a relay delivers
+    /// them: its record is kept until then and no copy is run after.
+    public static let requestLifetimeSeconds: Int64 = LinkLimits.durableLifetimeSeconds
+    /// A phone that is heard while it has no session with us is asked for
+    /// one at most this often.
+    static let nudgeSpacingSeconds: Int64 = 5
+    /// A phone that is not heard is asked this many times after its last
+    /// hello (at the start or the wipe, then after 5 s, 15 s, 60 s and 5
+    /// minutes): a request that was lost is repeated, a phone that is off
+    /// is not written to for ever.
+    static let maximumNudges = 5
+    /// A hello we answered counts as a session being opened for this
+    /// long when the phone says something else, and for this long when it
+    /// says nothing (it repeats a hello that got no answer after 5 s and
+    /// 15 s by itself).
+    static let handshakeGraceSeconds: (heard: Int64, quiet: Int64) = (5, 20)
 
     public let assistant: LinkPublicKey
     var storage: any LinkStorage
@@ -219,6 +243,20 @@ public struct AssistantLink {
         /// The number of the newest session the phone opened with us: an
         /// older hello (a relay's replay) never replaces a newer session.
         var number: Int64 = 0
+        /// The phone's challenge of that session. Its hello is answered
+        /// again, with the same challenge of ours, while the session is
+        /// not reconciled; our `sync` echoes it once it is.
+        var theirs: String?
+        /// Our challenge once the phone's `sync` used it: the same `sync`
+        /// arriving again (ours was lost) is confirmed again and changes
+        /// nothing.
+        var used: String?
+        /// When its hello was last answered.
+        var answeredAt: LinkTime?
+        /// When the phone was last asked to open a session, and how often
+        /// since it last had one.
+        var nudgedAt: LinkTime?
+        var nudges = 0
     }
     var sessions: [String: Session] = [:]
     /// Receipts whose handler is alive in this process.
@@ -314,8 +352,15 @@ public struct AssistantLink {
             pairings.index(of: key).map { pairings.devices[$0].pairing == pairing } ?? false
         }
         receipts.devices.removeAll { !paired($0.key, $0.pairing) }
-        receipts.requests.removeAll { !paired($0.key, $0.pairing) }
-        if receipts.devices.count != ledgers || receipts.requests.count != requests { changed.receipts = true }
+        // A request record goes with its device, and with a wipe: the
+        // record names the generation it was made under, so the wipe's
+        // commit (the generation in the pairings file) is all it takes.
+        receipts.requests.removeAll { !paired($0.key, $0.pairing) || $0.generation < pairings.wipe }
+        let marks = receipts.marks.count
+        receipts.marks.removeAll { !paired($0.key, $0.pairing) }
+        if receipts.devices.count != ledgers || receipts.requests.count != requests || receipts.marks.count != marks {
+            changed.receipts = true
+        }
         for index in receipts.devices.indices where receipts.devices[index].generation < pairings.wipe {
             receipts.devices[index] = DeviceLedger(
                 key: receipts.devices[index].key, pairing: receipts.devices[index].pairing, generation: pairings.wipe)
@@ -368,8 +413,10 @@ public struct AssistantLink {
             phase = .paused(.receipts)
             return []
         }
-        // A ledger ahead of the wipe generation cannot come from this code.
-        guard receipts.devices.allSatisfy({ $0.generation <= pairings.wipe }) else {
+        // A ledger or a request record ahead of the wipe generation cannot
+        // come from this code.
+        guard receipts.devices.allSatisfy({ $0.generation <= pairings.wipe }),
+              receipts.requests.allSatisfy({ $0.generation <= pairings.wipe }) else {
             phase = .paused(.receipts)
             return []
         }
@@ -453,7 +500,11 @@ public struct AssistantLink {
         }
         receipts = next
         phase = .ready
-        return pairings.devices.compactMap { nudge($0.key, now: now, entropy: &entropy) }
+        return pairings.devices.compactMap { device in
+            sessions[device.key, default: Session()].nudgedAt = now
+            sessions[device.key]?.nudges = 1
+            return nudge(device.key, now: now, entropy: &entropy)
+        }
     }
 
     /// Whether carriers may be removed from the host's stores.

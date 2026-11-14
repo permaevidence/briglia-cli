@@ -282,6 +282,9 @@ struct OutboxEntry: Sendable {
         let number: Int64
     }
 
+    /// A message id, or `<message id>.<part>` for a part of a split text.
+    static let maximumIDBytes = 80
+
     let id: String
     /// When it was written, milliseconds: the rumor's time on every resend.
     let at: Int64
@@ -314,6 +317,7 @@ struct OutboxEntry: Sendable {
     init(_ value: LinkJSON) throws {
         let record = try LinkRecord(value, ["id", "at", "kind", "content", "tags", "to"])
         id = try record.text("id")
+        guard LinkText.isToken(id, maximumBytes: OutboxEntry.maximumIDBytes) else { throw LinkRecord.Failure() }
         at = try record.whole("at")
         kind = Int(try record.whole("kind"))
         content = try record.text("content")
@@ -323,6 +327,12 @@ struct OutboxEntry: Sendable {
             let number = try inner.whole("seq")
             guard number >= 1 else { throw LinkRecord.Failure() }
             return Recipient(key: try inner.key("key"), pairing: try inner.whole("pairing"), number: number)
+        }
+        // A pairing of a device is in the set once.
+        for (offset, recipient) in recipients.enumerated() {
+            guard !recipients[..<offset].contains(where: { LinkText.same($0.key, recipient.key) && $0.pairing == recipient.pairing }) else {
+                throw LinkRecord.Failure()
+            }
         }
         // The entry must still be something this build can transmit.
         guard let rumor = try? LinkEnvelope.rumor(
@@ -349,6 +359,18 @@ struct OutboxDocument: Sendable {
     init(bytes: [UInt8]) throws {
         let record = try LinkRecord.document(bytes, ["entries"])
         entries = try record.items("entries").map { try OutboxEntry($0) }
+        // An id names one entry, and a number of a device's stream names
+        // one entry: two entries that claim the same one cannot both be
+        // transmitted.
+        var ids: [[UInt8]] = []
+        var slots: [[UInt8]] = []
+        for entry in entries {
+            ids.append(Array(entry.id.utf8))
+            for recipient in entry.recipients {
+                slots.append(Array("\(recipient.key)/\(recipient.pairing)/\(recipient.number)".utf8))
+            }
+        }
+        guard Set(ids).count == ids.count, Set(slots).count == slots.count else { throw LinkRecord.Failure() }
     }
 }
 
@@ -479,13 +501,20 @@ struct RequestRecord: Sendable {
     let id: String
     let type: String
     var state: Receipt.State
-    /// The latest expiration of a wrap that carried the request: the
-    /// record is kept until no stored copy can arrive any more.
-    var expiresAt: Int64
+    /// The wipe generation the request was run under: a wipe drops the
+    /// records of every older generation (plan §11.5), whichever of its
+    /// files a crash left behind.
+    let generation: Int64
+    /// The request's deadline, in seconds: the time the phone issued it
+    /// (the same in every copy, inside the seal) plus the request
+    /// lifetime. From then on no copy is run, so from then on the record
+    /// is not needed. It never changes.
+    let deadline: Int64
 
     var json: LinkJSON {
         var members: [LinkJSON.Member] = [
-            .text("key", key), .number("pairing", pairing), .text("id", id), .text("type", type), .number("expires", expiresAt),
+            .text("key", key), .number("pairing", pairing), .text("id", id), .text("type", type), .number("gen", generation),
+            .number("deadline", deadline),
         ]
         if case .settled(let outcome) = state {
             members.append(.text("state", "settled"))
@@ -496,22 +525,24 @@ struct RequestRecord: Sendable {
         return .object(members)
     }
 
-    init(key: String, pairing: Int64, id: String, type: String, state: Receipt.State, expiresAt: Int64) {
+    init(key: String, pairing: Int64, id: String, type: String, state: Receipt.State, generation: Int64, deadline: Int64) {
         self.key = key
         self.pairing = pairing
         self.id = id
         self.type = type
         self.state = state
-        self.expiresAt = expiresAt
+        self.generation = generation
+        self.deadline = deadline
     }
 
     init(_ value: LinkJSON) throws {
-        let record = try LinkRecord(value, ["key", "pairing", "id", "type", "expires", "state", "outcome"])
+        let record = try LinkRecord(value, ["key", "pairing", "id", "type", "gen", "deadline", "state", "outcome"])
         key = try record.key("key")
         pairing = try record.whole("pairing")
         id = try record.text("id")
         type = try record.text("type")
-        expiresAt = try record.whole("expires")
+        generation = try record.whole("gen")
+        deadline = try record.whole("deadline")
         state = try Receipt.state(record)
         guard LinkText.isToken(id, maximumBytes: 64), ControlType.named(type) != nil, state != .admitted else {
             throw LinkRecord.Failure()
@@ -519,27 +550,71 @@ struct RequestRecord: Sendable {
     }
 }
 
+/// How far a phone's request records have been dropped: the latest
+/// deadline among them. A request of that phone whose deadline is not
+/// later may have had a record that is gone, so it is never run; one that
+/// was issued after every request already forgotten has a later deadline.
+/// No clock is involved. Saved in the same write as the dropping.
+struct RequestMark: Sendable {
+    let key: String
+    let pairing: Int64
+    var through: Int64
+
+    var json: LinkJSON {
+        .object([.text("key", key), .number("pairing", pairing), .number("through", through)])
+    }
+}
+
 struct ReceiptsDocument: Sendable {
     var devices: [DeviceLedger] = []
     var requests: [RequestRecord] = []
+    var marks: [RequestMark] = []
 
     func encoded() -> [UInt8] {
         LinkJSON.object([
             .number("v", 1), .init("devices", .array(devices.map { $0.json })),
-            .init("requests", .array(requests.map { $0.json })),
+            .init("requests", .array(requests.map { $0.json })), .init("dropped", .array(marks.map { $0.json })),
         ]).encodedBytes()
+    }
+
+    /// The mark of this pairing of this device; 0 when nothing was dropped.
+    func droppedThrough(_ key: String, _ pairing: Int64) -> Int64 {
+        marks.first { LinkText.same($0.key, key) && $0.pairing == pairing }?.through ?? 0
+    }
+
+    mutating func raiseMark(_ key: String, _ pairing: Int64, to deadline: Int64) {
+        if let index = marks.firstIndex(where: { LinkText.same($0.key, key) && $0.pairing == pairing }) {
+            marks[index].through = max(marks[index].through, deadline)
+        } else {
+            marks.append(RequestMark(key: key, pairing: pairing, through: deadline))
+        }
     }
 
     init() {}
 
     init(bytes: [UInt8]) throws {
-        let record = try LinkRecord.document(bytes, ["devices", "requests"])
+        let record = try LinkRecord.document(bytes, ["devices", "requests", "dropped"])
         devices = try record.items("devices").map { try DeviceLedger($0) }
         requests = try record.items("requests").map { try RequestRecord($0) }
+        marks = try record.items("dropped").map { item in
+            let inner = try LinkRecord(item, ["key", "pairing", "through"])
+            return RequestMark(key: try inner.key("key"), pairing: try inner.whole("pairing"), through: try inner.whole("through"))
+        }
+        for (offset, mark) in marks.enumerated() {
+            guard !marks[..<offset].contains(where: { LinkText.same($0.key, mark.key) && $0.pairing == mark.pairing }) else {
+                throw LinkRecord.Failure()
+            }
+        }
         var keys: [String] = []
         for ledger in devices {
             guard !LinkText.list(keys, has: ledger.key) else { throw LinkRecord.Failure() }
             keys.append(ledger.key)
+        }
+        // One record for a request id of a device.
+        for (offset, request) in requests.enumerated() {
+            guard !requests[..<offset].contains(where: { LinkText.same($0.key, request.key) && LinkText.same($0.id, request.id) }) else {
+                throw LinkRecord.Failure()
+            }
         }
     }
 

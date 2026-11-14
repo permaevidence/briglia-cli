@@ -12,9 +12,14 @@ extension AssistantLink {
         var effects: [AssistantEffect] = []
         if let upto = opened.envelope.acknowledges { effects += acknowledge(at: index, upto: upto) }
         if let number = opened.envelope.number {
-            return effects + numbered(opened, at: index, number: number, now: now)
+            effects += numbered(opened, at: index, number: number, now: now)
+        } else {
+            effects += unnumberedItem(opened, now: now, entropy: &entropy)
         }
-        return effects + unnumberedItem(opened, now: now, entropy: &entropy)
+        // A phone that is heard and has no session is asked to open one
+        // (a phone still waiting for its `pair_ok` opens one by itself).
+        if case .control(let message) = opened.envelope.body, message.type == .pairRequest { return effects }
+        return effects + nudgeIfAdrift(device, now: now, entropy: &entropy)
     }
 
     // MARK: Numbered items
@@ -111,7 +116,15 @@ extension AssistantLink {
         var effects: [AssistantEffect] = []
         var assembler = assemblers[key.device] ?? ChunkAssembler()
         defer { assemblers[key.device] = assembler }
-        if !fresh, let part = envelope.part, part.index > 1, !assembler.continues(part, number: key.number) {
+        // A later part whose group is not being put together here. Either
+        // the parts before it are admitted and have no handler in this
+        // process (we started again in the middle of the group, or this
+        // part is processed again ahead of them): it waits, unsettled, and
+        // the group is rebuilt in order from the phone's resends. Or the
+        // number just before it is held and it does not follow: it goes on
+        // to be refused with the group, below.
+        if let part = envelope.part, part.index > 1, !assembler.continues(part, number: key.number),
+           assembler.held.last != key.number - 1, !fresh || interrupted(part, at: key, itemID: itemID) {
             return answer(key, itemID: itemID, state: "in_progress", now: now)
         }
         live.insert(key)
@@ -147,6 +160,21 @@ extension AssistantLink {
             effects.append(.process(item(.request(message), [key.number], carrier: false, requestClass: message.requestClass)))
         }
         return effects
+    }
+
+    /// Whether the parts before `part` are all admitted, unsettled, of the
+    /// same text, and without a handler: the group was cut by a restart,
+    /// not broken by the phone.
+    private func interrupted(_ part: LinkEnvelope.Part, at key: ReceiptKey, itemID: String) -> Bool {
+        guard let ledger = receipts.index(of: key.device), part.index > 1 else { return false }
+        for back in 1..<part.index {
+            let number = key.number - Int64(back)
+            guard number >= 1, let index = receipts.devices[ledger].index(of: number) else { return false }
+            let receipt = receipts.devices[ledger].receipts[index]
+            guard receipt.state == .admitted, receipt.hasCarrier, LinkText.same(receipt.itemID, itemID),
+                  !live.contains(ReceiptKey(device: key.device, generation: key.generation, number: number)) else { return false }
+        }
+        return true
     }
 
     /// The parts of a group that can no longer be completed are refused,
@@ -321,53 +349,66 @@ extension AssistantLink {
         guard opened.envelope.generation == pairings.wipe else {
             return answer(device, itemID: requestID, generation: nil, number: nil, state: "stale", now: now) + [.counted(.staleGeneration)]
         }
-        return recordedRequest(item, type: message.type, expiresAt: opened.expiresAt ?? 0, now: now)
+        // The deadline all copies of the request share: the time the
+        // phone issued it, which every resend repeats, plus the lifetime.
+        let issued = opened.envelope.sentAt.seconds
+        let (deadline, overflow) = issued.addingReportingOverflow(AssistantLink.requestLifetimeSeconds)
+        return recordedRequest(item, type: message.type, deadline: overflow ? Int64.max : deadline, now: now)
     }
 
     /// An unnumbered mutation: replay-protected by its request id (plan
     /// §4.7 item 14). The record holds the id, the type and the outcome.
     private mutating func recordedRequest(
-        _ item: InboundItem, type: ControlType, expiresAt: Int64, now: LinkTime
+        _ item: InboundItem, type: ControlType, deadline: Int64, now: LinkTime
     ) -> [AssistantEffect] {
         let device = item.device.hex
         let liveKey = device + "/" + item.itemID
         if let index = receipts.request(device, item.itemID) {
             let record = receipts.requests[index]
-            guard LinkText.same(record.type, type.rawValue) else {
+            // The same id with another type or another issue time is not
+            // the request that was recorded.
+            guard LinkText.same(record.type, type.rawValue), record.deadline == deadline else {
                 return answer(device, itemID: item.itemID, generation: nil, number: nil, state: "conflict", now: now) + [.counted(.conflict)]
             }
-            // A later copy keeps the record alive longer. That is taken
-            // into memory at once: forgetting it could only shorten the
-            // record's life.
-            receipts.requests[index].expiresAt = max(record.expiresAt, expiresAt)
-            var next = receipts
             let outcome: ItemOutcome
             switch record.state {
             case .settled(let settled):
                 outcome = settled
             case .started, .admitted:
                 if liveRequests.contains(liveKey) {
-                    _ = save(.receipts, next.encoded())
                     return answer(device, itemID: item.itemID, generation: nil, number: nil, state: "in_progress", now: now)
                 }
                 // Begun, and no handler is alive: never run again.
                 outcome = replyOutcome(device: device, requestID: item.itemID) ?? .uncertain
+                var next = receipts
                 next.requests[index].state = .settled(outcome)
-            }
-            if save(.receipts, next.encoded()) {
-                receipts = next
-                settleFiles()
+                if save(.receipts, next.encoded()) {
+                    receipts = next
+                    settleFiles()
+                }
             }
             return answer(device, itemID: item.itemID, generation: nil, number: nil, state: outcome.word, outcome: outcome, now: now)
+        }
+        // No record. It is run only if it was issued after every request
+        // of this phone whose record has been dropped (its deadline is
+        // later than the mark): otherwise nothing could tell a copy of a
+        // request that already ran from a new one. That holds whatever
+        // any clock does. By our clock, it must also not be past its
+        // deadline (a first copy that arrives a week late is not run),
+        // nor dated further ahead than a lifetime (its record would have
+        // to be kept that much longer).
+        guard let paired = pairings.index(of: device) else { return [] }
+        guard deadline > receipts.droppedThrough(device, pairings.devices[paired].pairing), deadline > now.seconds,
+              deadline - AssistantLink.requestLifetimeSeconds <= now.seconds + AssistantLink.requestLifetimeSeconds else {
+            return answer(device, itemID: item.itemID, generation: nil, number: nil, state: "expired", now: now) + [.counted(.expired)]
         }
         guard receipts.requests.filter({ LinkText.same($0.key, device) }).count < AssistantLink.maximumRequestRecords else {
             return answer(device, itemID: item.itemID, generation: nil, number: nil, state: "not_saved", now: now)
         }
         var next = receipts
-        guard let paired = pairings.index(of: device) else { return [] }
         next.requests.append(RequestRecord(
             key: device, pairing: pairings.devices[paired].pairing, id: item.itemID, type: type.rawValue, state: .started,
-            expiresAt: expiresAt))
+            generation: pairings.wipe, deadline: deadline))
         guard save(.receipts, next.encoded()) else {
             return answer(device, itemID: item.itemID, generation: nil, number: nil, state: "not_saved", now: now)
         }

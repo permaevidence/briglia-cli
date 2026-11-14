@@ -115,11 +115,23 @@ extension AssistantLink {
             return [.counted(.refusedShape)]
         }
         // Sessions are numbered by the phone: only a newer one replaces
-        // the current one, in whatever order relays deliver.
-        guard number > (sessions[device]?.number ?? 0) else { return [.counted(.staleReconcile)] }
+        // the current one, in whatever order relays deliver. The hello of
+        // the current one, again (the phone did not get our answer), is
+        // answered again with the same challenge while the session is not
+        // reconciled: an answer that was lost must not strand it.
+        let current = sessions[device]
+        let mine: String
+        if number > (current?.number ?? 0) {
+            mine = LinkHex.encode(entropy.nextBytes(16))
+            sessions[device] = Session(challenge: mine, reconciled: false, lastHeard: now, number: number, theirs: theirs)
+            sessions[device]?.answeredAt = now
+        } else if number == current?.number, LinkText.same(current?.theirs, theirs), let pending = current?.challenge {
+            mine = pending
+            sessions[device]?.answeredAt = now
+        } else {
+            return [.counted(.staleReconcile)]
+        }
         let record = pairings.devices[index]
-        let mine = LinkHex.encode(entropy.nextBytes(16))
-        sessions[device] = Session(challenge: mine, reconciled: false, lastHeard: now, number: number)
         let accepted = receipts.index(of: device).map { receipts.devices[$0].accepted } ?? 0
         guard let answer = try? ControlMessage(.hello, [
             .text("n", mine), .text("echo", theirs), .number("wipe", pairings.wipe), .number("floor", record.floor),
@@ -134,8 +146,16 @@ extension AssistantLink {
     /// acknowledgement, and everything after it is transmitted again.
     mutating func reconcile(_ message: ControlMessage, from device: String, now: LinkTime) -> [AssistantEffect] {
         guard let echo = message.text("echo"), let have = message.number("have"), let wipe = message.number("wipe"),
-              let index = pairings.index(of: device), let challenge = sessions[device]?.challenge,
-              LinkText.same(echo, challenge) else { return [.counted(.staleReconcile)] }
+              let index = pairings.index(of: device) else { return [.counted(.staleReconcile)] }
+        guard let challenge = sessions[device]?.challenge, LinkText.same(echo, challenge) else {
+            // The `sync` that reconciled the current session, again: the
+            // phone did not get our confirmation. It is confirmed again
+            // and nothing else happens: the challenge was used once.
+            if sessions[device]?.reconciled == true, LinkText.same(sessions[device]?.used, echo), wipe == pairings.wipe {
+                return [.counted(.staleReconcile)] + confirmation(to: device, now: now)
+            }
+            return [.counted(.staleReconcile)]
+        }
         // It answered our hello, which named the wipe generation: it must
         // have applied it. And it cannot have more than was ever numbered.
         guard wipe == pairings.wipe, have <= pairings.devices[index].counter else { return [.counted(.staleReconcile)] }
@@ -145,12 +165,54 @@ extension AssistantLink {
         guard save(.pairings, next.encoded()) else { return [] }
         pairings = next
         sessions[device]?.challenge = nil
+        sessions[device]?.used = challenge
         sessions[device]?.reconciled = true
         settleFiles()
-        return owed(to: device).map { entry in
+        return confirmation(to: device, now: now) + owed(to: device).map { entry in
             lastTransmitted[entry.id + "/" + device] = now
             return transmit(entry, to: device)
         }.compactMap { $0 }
+    }
+
+    /// Our `sync`: it closes the handshake. It echoes the phone's
+    /// challenge of this session, so no other session's can stand in for
+    /// it, and tells the phone to stop repeating its own.
+    func confirmation(to device: String, now: LinkTime) -> [AssistantEffect] {
+        guard let theirs = sessions[device]?.theirs,
+              let message = try? ControlMessage(.reconcile, [
+                .text("echo", theirs), .number("have", receipts.index(of: device).map { receipts.devices[$0].accepted } ?? 0),
+                .number("wipe", pairings.wipe),
+              ]) else { return [] }
+        return [transmission(message, to: device, now: now)].compactMap { $0 }
+    }
+
+    /// Something arrived from a paired phone that has no session with us
+    /// and is not opening one: we started again, or were wiped, and what
+    /// asked it for a session was lost; or the hello we last answered is
+    /// one the phone is done with (after a restart a relay hands us the
+    /// phone's stored hello again, and the phone does not answer our
+    /// answer to it a second time). It is asked for a session, at most
+    /// once in five seconds.
+    ///
+    /// `heard` is false when only time has passed: then the request is
+    /// repeated on the retry schedule, a bounded number of times.
+    mutating func nudgeIfAdrift(
+        _ device: String, heard: Bool = true, now: LinkTime, entropy: inout some LinkEntropySource
+    ) -> [AssistantEffect] {
+        guard pairings.index(of: device) != nil else { return [] }
+        let session = sessions[device] ?? Session()
+        guard !session.reconciled else { return [] }
+        let grace = heard ? AssistantLink.handshakeGraceSeconds.heard : AssistantLink.handshakeGraceSeconds.quiet
+        if session.challenge != nil, let answered = session.answeredAt, answered.adding(seconds: grace) > now { return [] }
+        if heard {
+            if let asked = session.nudgedAt, asked.adding(seconds: AssistantLink.nudgeSpacingSeconds) > now { return [] }
+        } else {
+            guard session.nudges < AssistantLink.maximumNudges else { return [] }
+            if let asked = session.nudgedAt, asked.adding(seconds: LinkRetry.delay(afterAttempt: session.nudges)) > now { return [] }
+        }
+        sessions[device, default: Session()].nudgedAt = now
+        sessions[device]?.nudges += 1
+        return [nudge(device, now: now, entropy: &entropy)].compactMap { $0 }
     }
 
     // MARK: Acknowledgements (plan §4.7 item 5)
@@ -269,10 +331,10 @@ extension AssistantLink {
     }
 
     /// Time passes: the pairing secret runs out, entries older than the
-    /// retention are dropped with a floor, request records whose last
-    /// stored copy has expired are forgotten, and a present phone is sent
-    /// again what it has not acknowledged.
-    public mutating func tick(now: LinkTime) -> [AssistantEffect] {
+    /// retention are dropped with a floor, request records whose deadline
+    /// has passed are forgotten, and a present phone is sent again what
+    /// it has not acknowledged.
+    public mutating func tick(now: LinkTime, entropy: inout some LinkEntropySource) -> [AssistantEffect] {
         guard phase == .ready else { return [] }
         if let pending = pairings.pending, !pending.isOpen(now: now) { cancelPairing() }
         // The 30-day rule: first the floor, then the removal.
@@ -289,14 +351,20 @@ extension AssistantLink {
             pairings = next
             settleFiles()
         }
-        // A settled record is kept until the last stored copy of its
-        // request has expired: after that the door refuses the copy.
+        // A settled record is kept until its request's deadline: from
+        // then on no copy of the request is run, whenever it arrives.
         func spent(_ record: RequestRecord) -> Bool {
-            if case .settled = record.state { return record.expiresAt < now.seconds }
+            if case .settled = record.state { return record.deadline <= now.seconds }
             return false
         }
         if receipts.requests.contains(where: spent) {
             var nextReceipts = receipts
+            // In the same save: how far each phone's records have been
+            // dropped. That, not a clock, is what keeps a copy of a
+            // dropped request from looking new.
+            for record in receipts.requests where spent(record) {
+                nextReceipts.raiseMark(record.key, record.pairing, to: record.deadline)
+            }
             nextReceipts.requests.removeAll(where: spent)
             if save(.receipts, nextReceipts.encoded()) { receipts = nextReceipts }
         }
@@ -304,6 +372,10 @@ extension AssistantLink {
         let slots = Set(outbox.entries.flatMap { entry in entry.recipients.map { entry.id + "/" + $0.key } })
         lastTransmitted = lastTransmitted.filter { slots.contains($0.key) }
         var effects: [AssistantEffect] = []
+        // A phone without a session is asked for one again, a few times.
+        for device in pairings.devices {
+            effects += nudgeIfAdrift(device.key, heard: false, now: now, entropy: &entropy)
+        }
         for device in pairings.devices {
             guard let session = sessions[device.key], session.reconciled, let heard = session.lastHeard,
                   heard.adding(seconds: AssistantLink.presenceSeconds) >= now else { continue }
@@ -335,15 +407,17 @@ extension AssistantLink {
         assemblers = [:]
         early = [:]
         awaitingLookup = [:]
-        // The outgoing log and the receipts of the old generation follow
-        // from the commit; request records go with them.
-        receipts.requests = []
+        // The outgoing log, the receipts and the request records of the
+        // old generation follow from the commit: here, or at the next
+        // start if the process dies first.
         settleFiles()
-        _ = save(.receipts, receipts.encoded())
         var effects: [AssistantEffect] = []
         for device in pairings.devices {
             sessions[device.key]?.reconciled = false
             sessions[device.key]?.challenge = nil
+            sessions[device.key, default: Session()].used = nil
+            sessions[device.key]?.nudgedAt = now
+            sessions[device.key]?.nudges = 1
             if let message = try? ControlMessage(.wipe, [.number("gen", pairings.wipe)]),
                let effect = transmission(message, to: device.key, now: now) {
                 effects.append(effect)

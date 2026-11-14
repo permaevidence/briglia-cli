@@ -18,7 +18,7 @@ public enum BrigliaLinkSelfCheck {
         "cross",
         // Stage S3: the protocol.
         "wire", "envelope", "control", "chunks", "pairing", "intake", "outgoing", "incoming", "sessions",
-        "unnumbered", "relay", "restart",
+        "unnumbered", "losses", "relay", "restart",
     ]
 
     /// The vector files the host must supply, by file name.
@@ -55,6 +55,7 @@ public enum BrigliaLinkSelfCheck {
         case "incoming": checkIncoming(log)
         case "sessions": checkSessions(log)
         case "unnumbered": checkUnnumbered(log)
+        case "losses": checkLosses(log)
         case "relay": checkRelay(log)
         case "restart": checkRestart(log)
         default: log.check("?? unknown group \(group)", false)

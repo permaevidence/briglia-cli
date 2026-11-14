@@ -127,10 +127,27 @@ extension BrigliaLinkSelfCheck {
             ("a sign-in finish without the address", "{\"t\":\"siwc\",\"id\":\"w\",\"action\":\"finish\"}", "siwc address"),
             ("a sign-in start with an address", "{\"t\":\"siwc\",\"id\":\"w\",\"action\":\"start\",\"address\":\"http://localhost/x\"}", "siwc address"),
             ("a route change that changes nothing", "{\"t\":\"route_set\",\"id\":\"r\",\"expect\":{}}", "route change"),
+            ("a key for OpenAI without a model", "{\"t\":\"key_add\",\"id\":\"k\",\"provider\":\"openai\",\"key\":\"sk-synthetic\"}", "key model"),
+            ("a new key for OpenCode without a model", "{\"t\":\"key_replace\",\"id\":\"k\",\"provider\":\"opencode\",\"key\":\"sk-synthetic\",\"expect\":{\"revision\":\"r\"}}", "key model"),
+            ("a sign-in 'use' that does not say which login", "{\"t\":\"siwc\",\"id\":\"w\",\"action\":\"use\"}", "siwc expect"),
+            ("a sign-in 'logout' that names the route only", "{\"t\":\"siwc\",\"id\":\"w\",\"action\":\"logout\",\"expect\":{\"route\":\"official\"}}", "siwc expect"),
+            ("a sign-in 'cancel' that does not say which attempt", "{\"t\":\"siwc\",\"id\":\"w\",\"action\":\"cancel\"}", "siwc expect"),
+            ("a sign-in finish that names a login, not its attempt", "{\"t\":\"siwc\",\"id\":\"w\",\"action\":\"finish\",\"address\":\"http://localhost/x\",\"expect\":{\"route\":\"official\",\"client\":\"c\",\"generation\":1}}", "siwc expect"),
+            ("a sign-in start that expects something", "{\"t\":\"siwc\",\"id\":\"w\",\"action\":\"start\",\"expect\":{\"attempt\":\"a\"}}", "siwc expect"),
         ]
         for (index, (what, text, rule)) in cases.enumerated() {
             log.refused("CT10 \(what) is refused (case \(index + 1))", ControlFailure.rule(rule)) { _ = try ControlMessage(content: text) }
         }
+        let whole = [
+            "{\"t\":\"key_add\",\"id\":\"k\",\"provider\":\"openai\",\"key\":\"sk-synthetic\",\"model\":\"gpt-6-luna\"}",
+            "{\"t\":\"key_add\",\"id\":\"k\",\"provider\":\"openrouter\",\"key\":\"sk-or-synthetic\"}",
+            "{\"t\":\"siwc\",\"id\":\"w\",\"action\":\"use\",\"expect\":{\"route\":\"official\",\"client\":\"c\",\"generation\":1}}",
+            "{\"t\":\"siwc\",\"id\":\"w\",\"action\":\"logout\",\"expect\":{\"generation\":2,\"client\":\"c\",\"route\":\"official\"}}",
+            "{\"t\":\"siwc\",\"id\":\"w\",\"action\":\"cancel\",\"expect\":{\"attempt\":\"a\"}}",
+            "{\"t\":\"siwc\",\"id\":\"w\",\"action\":\"status\"}",
+        ]
+        log.check("CT18 the same requests with what the plan requires are accepted: a model for OpenAI, none needed for OpenRouter, the login or the attempt a sign-in action was issued against",
+                  whole.allSatisfy { (try? ControlMessage(content: $0)) != nil })
     }
 
     private static func controlTransport(_ log: CheckLog) {
@@ -142,7 +159,7 @@ extension BrigliaLinkSelfCheck {
         // (type, sample index, from the phone, from the assistant)
         let table: [(ControlType, Int, ControlTransport?, ControlTransport?)] = [
             (.pairRequest, 0, .durable, nil), (.pairOK, 0, nil, .durable), (.hello, 0, .durable, .durable),
-            (.reconcile, 0, .durable, nil), (.ack, 0, .ephemeral, nil), (.ack, 1, nil, .durable), (.ack, 2, nil, .durable),
+            (.reconcile, 0, .durable, .durable), (.ack, 0, .ephemeral, nil), (.ack, 1, nil, .durable), (.ack, 2, nil, .durable),
             (.status, 0, nil, .ephemeral), (.presence, 0, .ephemeral, nil), (.menu, 0, nil, .numbered),
             (.command, 0, .numbered, nil), (.routeSet, 0, .numbered, nil), (.stop, 0, .numbered, nil),
             (.result, 0, nil, .numbered), (.stateGet, 0, .durable, nil), (.state, 0, nil, .durable),
@@ -195,7 +212,10 @@ extension BrigliaLinkSelfCheck {
         let canary = "sk-or-CANARY-7f3a9c"
         let messages = [
             try? ControlMessage(.keyAdd, [.text("id", "k"), .text("provider", "openrouter"), .text("key", canary)]),
-            try? ControlMessage(.signIn, [.text("id", "w"), .text("action", "finish"), .text("address", "http://localhost/" + canary)]),
+            try? ControlMessage(.signIn, [
+                .text("id", "w"), .text("action", "finish"), .text("address", "http://localhost/" + canary),
+                .init("expect", .object([.text("attempt", "a-1")])),
+            ]),
             try? ControlMessage(.pairRequest, [.text("secret", "CANARYAAAAAAAAAAAAAAAA"), .text("name", "x"), .text("app", "1"), .text("platform", "ios")]),
         ].compactMap { $0 }
         log.check("CT16 the summary of a message names its fields and shows no value",

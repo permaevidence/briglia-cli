@@ -284,6 +284,11 @@ final class LabPhone {
     var outcomes: [(itemID: String, state: String)] = []
     var notices: [ControlMessage] = []
     var erased = 0
+    /// The app was told to erase and did not get to it.
+    var holdErase = false
+    var eraseAsked = 0
+    /// Called when the app is told to erase, before it does.
+    var beforeErase: () -> Void = {}
     var lost: [Int64] = []
     var pairedCount = 0
     var unpairedCount = 0
@@ -345,8 +350,15 @@ final class LabPhone {
             case .outcome(let itemID, let state, _, _, _):
                 outcomes.append((itemID, state))
             case .erase:
-                erased += 1
-                chat = [:]
+                eraseAsked += 1
+                beforeErase()
+                if holdErase { continue }
+                // The app erases its chat, durably, and only then says so.
+                guard disk.hostSave({
+                    self.erased += 1
+                    self.chat = [:]
+                }) else { return }
+                queue += machine.erased(now: lab.now, entropy: &lab.entropy)
             case .lost(let through):
                 lost.append(through)
             case .paired:
@@ -384,6 +396,9 @@ final class Lab {
     /// A filter on what the relays are handed: return false to lose a wrap
     /// on its way (before any relay sees it).
     var carries: (Int, NostrEvent) -> Bool = { _, _ in true }
+    /// The same filter on what an end transmits, before it is wrapped
+    /// (where its type can still be seen): return false to lose it.
+    var passes: (Int, Transmission) -> Bool = { _, _ in true }
     /// Without relays and without gift wraps: what one end transmits is
     /// handed to the other as the door would hand it over. For the checks
     /// that are about the state machines and their files only, and run
@@ -462,6 +477,7 @@ final class Lab {
 
     /// Wraps and publishes to every relay.
     func publish(_ transmission: Transmission, author: LinkSecretKey, from end: Int, anyway: Bool = false) {
+        guard anyway || passes(end, transmission) else { return }
         if direct {
             let target = LinkText.same(transmission.recipient.hex, assistant.secret.publicKey.hex)
                 ? 0 : (phones.firstIndex { LinkText.same($0.key.hex, transmission.recipient.hex) } ?? -1) + 1
@@ -532,7 +548,7 @@ final class Lab {
 
     func advance(_ seconds: Int64) {
         now = now.adding(seconds: seconds)
-        assistant.run(assistant.machine.tick(now: now), self)
+        assistant.run(assistant.machine.tick(now: now, entropy: &entropy), self)
         for phone in phones { phone.run(phone.machine.tick(now: now, entropy: &entropy), self) }
         settle()
     }
@@ -617,6 +633,19 @@ final class Lab {
         assistant.start(self)
         plugIn(0)
         settle()
+    }
+
+    /// Whether a transmission is a control message of this type (and,
+    /// for a hello, one that answers a challenge or one that does not).
+    static func isControl(_ transmission: Transmission, _ type: ControlType, echoing: Bool? = nil) -> Bool {
+        guard transmission.rumor.kind == LinkEnvelope.controlKind, let message = try? ControlMessage(content: transmission.rumor.content),
+              message.type == type else { return false }
+        return echoing.map { message.has("echo") == $0 } ?? true
+    }
+
+    /// The control messages of a type among what an end transmitted.
+    static func controls(_ transmissions: [Transmission], _ type: ControlType, echoing: Bool? = nil) -> [ControlMessage] {
+        transmissions.filter { isControl($0, type, echoing: echoing) }.compactMap { try? ControlMessage(content: $0.rumor.content) }
     }
 
     static func command(_ id: String, _ line: String = "/prune") -> ControlMessage? {

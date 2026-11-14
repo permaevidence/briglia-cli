@@ -52,7 +52,7 @@ enum ControlWords {
     /// What became of an item (plan §4.7 item 8) and the answers that
     /// settle nothing.
     static let settled = ["message", "queued", "held", "buffered", "signin", "refused", "result", "uncertain"]
-    static let unsettled = ["in_progress", "not_saved", "unresolved", "accepted", "stale", "conflict"]
+    static let unsettled = ["in_progress", "not_saved", "unresolved", "accepted", "stale", "conflict", "expired"]
     static let signInActions = ["start", "finish", "status", "cancel", "use", "logout"]
     static let numberedSignInActions = ["start", "cancel", "use", "logout"]
 }
@@ -169,13 +169,35 @@ extension ControlType {
             guard data.isEmpty || (data.count == 6 && message.has("echo")) else { throw ControlFailure.rule("hello data") }
             // A phone's hello numbers its session; an answer echoes instead.
             guard !(message.has("s") && message.has("echo")) else { throw ControlFailure.rule("hello session") }
+        case .keyAdd, .keyReplace:
+            // A key alone does not configure these two providers (plan §3.9).
+            let provider = message.text("provider") ?? ""
+            if LinkText.same(provider, "openai") || LinkText.same(provider, "opencode") {
+                guard message.has("model") else { throw ControlFailure.rule("key model") }
+            }
         case .serverSave:
             guard message.has("server") == message.has("expect") else { throw ControlFailure.rule("server expect") }
         case .removal:
             guard message.has("provider") != message.has("server") else { throw ControlFailure.rule("remove target") }
         case .signIn:
-            let finish = LinkText.same(message.text("action"), "finish")
+            let action = message.text("action") ?? ""
+            let finish = LinkText.same(action, "finish")
             guard message.has("address") == finish else { throw ControlFailure.rule("siwc address") }
+            // What each action was issued against (plan §3.9): the login
+            // for `use` and `logout`, the attempt for `cancel` and
+            // `finish`, nothing for `start` and `status`.
+            let present = message.value("expect")?.members.map { $0.map { $0.name } }
+            func exactly(_ wanted: [String]) -> Bool {
+                guard let present, present.count == wanted.count else { return false }
+                return wanted.allSatisfy { LinkText.list(present, has: $0) }
+            }
+            if LinkText.same(action, "use") || LinkText.same(action, "logout") {
+                guard exactly(["route", "client", "generation"]) else { throw ControlFailure.rule("siwc expect") }
+            } else if finish || LinkText.same(action, "cancel") {
+                guard exactly(["attempt"]) else { throw ControlFailure.rule("siwc expect") }
+            } else {
+                guard present == nil else { throw ControlFailure.rule("siwc expect") }
+            }
         case .routeSet:
             guard message.has("provider") || message.has("server") || message.has("model") || message.has("effort")
                 || message.has("host") else { throw ControlFailure.rule("route change") }
@@ -191,7 +213,8 @@ extension ControlType {
         case (.pairRequest, .phone), (.reconcile, .phone), (.unpair, .phone), (.stateGet, .phone),
              (.keyAdd, .phone), (.keyReplace, .phone), (.serverCheck, .phone):
             return .durable
-        case (.pairOK, .assistant), (.unpaired, .assistant), (.wipe, .assistant), (.state, .assistant):
+        case (.pairOK, .assistant), (.unpaired, .assistant), (.wipe, .assistant), (.state, .assistant),
+             (.reconcile, .assistant):
             return .durable
         case (.hello, _):
             return .durable

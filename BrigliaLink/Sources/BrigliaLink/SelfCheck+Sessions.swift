@@ -200,6 +200,8 @@ extension BrigliaLinkSelfCheck {
         let notice = (try? ControlMessage(.wipe, [.number("gen", 9)])).flatMap { lab.assistant.machine.transmission($0, to: phone.key.hex, now: lab.now) }
         if case .transmit(let transmission)? = notice { lab.publish(transmission, author: lab.assistant.secret, from: 0, anyway: true) }
         lab.settle()
+        // (A session the assistant prompts is opened at most once in five seconds.)
+        lab.advance(5)
         log.check("SE27 a wipe notice by itself erases nothing: it makes the phone open a session, and only the session's answer is believed",
                   phone.erased == 1 && phone.machine.wipeGeneration == 1 && !phone.machine.isReconciled)
         lab.mend(0)
@@ -260,6 +262,7 @@ extension BrigliaLinkSelfCheck {
         lab.pair()
         var seenAtHandover = ""
         lab.assistant.watch = { _ in seenAtHandover = lab.assistant.disk.text(.receipts) }
+        let first = lab.now
         lab.ask(Lab.keyAdd("k1", key: "sk-or-synthetic-a"))
         lab.assistant.watch = { _ in }
         log.check("UN8 an unnumbered mutation is recorded as started, by its request id, before it runs",
@@ -286,16 +289,20 @@ extension BrigliaLinkSelfCheck {
         lab.advance(15)
         log.check("UN13 a record found with only 'started' after a restart is 'uncertain': the request is not run again",
                   phone.states(of: "k3").last == "uncertain" && lab.assistant.effectRuns["k3"] == nil)
-        lab.ask(try? ControlMessage(.keyReplace, [
+        // The id of k1, issued at the same moment, as another type.
+        if let other = try? ControlMessage(.keyReplace, [
             .text("id", "k1"), .text("provider", "openrouter"), .text("key", "sk-or-synthetic-d"), .init("expect", .object([.text("revision", "r")])),
-        ]))
+        ]) {
+            lab.inject(LinkEnvelope(body: .control(other), sentAt: first, generation: 0))
+        }
         log.check("UN14 the same request id under another type is a conflict, not a run", lab.assistant.count(.conflict) == 1 && lab.assistant.effectRuns.count == 2)
-        // The record outlives every stored copy of the request, and no longer.
+        // The record lives until the request's deadline, and no longer
+        // (what a late copy then meets is in the "losses" group).
         lab.advance(LinkLimits.durableLifetimeSeconds - 120)
-        log.check("UN15 a record is kept while a stored copy of its request can still arrive", lab.assistant.disk.text(.receipts).contains("\"id\":\"k2\""))
+        log.check("UN15 a record is kept until its request's deadline, seven days after the phone issued it", lab.assistant.disk.text(.receipts).contains("\"id\":\"k2\""))
         let stale = lab.published.filter { $0.end == 1 }.map { $0.wrap }
         lab.advance(300)
-        log.check("UN16 and dropped when the last copy has expired", !lab.assistant.disk.text(.receipts).contains("\"id\":\"k2\""))
+        log.check("UN16 and dropped after it", !lab.assistant.disk.text(.receipts).contains("\"id\":\"k2\""))
         // A relay hands the old copies over again (a relay that honours
         // expirations would not; the door must not depend on that).
         lab.assistant.intake = LinkIntake()
@@ -329,7 +336,10 @@ extension BrigliaLinkSelfCheck {
         lab.ask(Lab.keyAdd("k1", key: canary))
         lab.assistant.holdRequests = true
         lab.ask(Lab.keyAdd("k2", key: canary + "-two"))
-        lab.ask(try? ControlMessage(.signIn, [.text("id", "w1"), .text("action", "finish"), .text("address", "http://localhost:1455/cb?code=" + canary)]))
+        lab.ask(try? ControlMessage(.signIn, [
+            .text("id", "w1"), .text("action", "finish"), .text("address", "http://localhost:1455/cb?code=" + canary),
+            .init("expect", .object([.text("attempt", "a-1")])),
+        ]))
         lab.advance(5)
         var seen = lab.assistant.processed.contains { item in
             if case .request(let message) = item.kind { return message.text("key") == canary }
