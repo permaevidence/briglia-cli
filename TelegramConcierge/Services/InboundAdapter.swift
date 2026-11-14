@@ -107,10 +107,13 @@ enum InboundAcceptance: Equatable {
     /// not established: the file still holds it (a write can fail after it
     /// replaced the file), the file cannot be read, or — with the carrier
     /// rule off — it was not checked. The item is not in memory and nothing
-    /// was started in this process. The file may still hold it: the next
-    /// rewrite of that store drops it; a restart before that loads it like
-    /// any stored message. It must be reconciled by looking the item up
-    /// (`InboundItem.message.id`), never sent again blind.
+    /// was started in this process. The file may still hold it, and what
+    /// becomes of that copy depends on what touches the store next: a
+    /// rewrite from memory drops it; a restart loads it like any stored
+    /// message; and while history is unreadable, the next hold reads the
+    /// queue file first and so takes the copy back into the held queue. It
+    /// must be reconciled by looking the item up (`InboundItem.message.id`),
+    /// never sent again blind.
     case saveUncertain
     /// Only with the carrier rule on, whose items keep their id across
     /// resends: history or the queue already holds this item (it was accepted

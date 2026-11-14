@@ -580,9 +580,11 @@ extension ConversationManager {
             if !persisted {
                 // A transport without re-delivery (`requireSavedCarrier`):
                 // the addition is taken back out, in memory and — because a
-                // write can fail after it replaced the file — on disk, so it
-                // can never be consumed later. The outcome is decided by
-                // reading the file back, not by the rewrite's own result.
+                // write can fail after it replaced the file — on disk. The
+                // outcome is decided by reading the file back, not by the
+                // rewrite's own result: only a verified rejection
+                // (`.notSaved`) can never be consumed later; `.saveUncertain`
+                // says the file may still hold the item.
                 if item.requireSavedCarrier {
                     pendingMidTurnMessages.removeAll { $0.id == userMessage.id }
                     persistPendingMidTurnQueue()

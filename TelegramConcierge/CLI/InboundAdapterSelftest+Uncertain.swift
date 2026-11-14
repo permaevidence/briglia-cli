@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Glibc)
+import Glibc
+#else
+import Darwin
+#endif
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
@@ -242,6 +247,37 @@ extension MidturnHarness {
         }
     }
 
+    // MARK: uncertain — an empty queue whose file cannot be removed
+
+    /// IU10: the only queued item is rejected after its write replaced the
+    /// file. The rollback of an empty queue removes the file and reports
+    /// success without checking; here the removal fails. The read-back must
+    /// decide: the file still holds the item → saveUncertain. Skipped as
+    /// root, where a read-only directory does not stop the removal.
+    func inboundUncertainEmptyQueueSection() async throws {
+        defer { inboundClearFaults() }
+        guard geteuid() != 0 else {
+            print("– IU10 skipped as root (a read-only directory does not stop a removal)")
+            return
+        }
+        let manager = await freshManager(history: [user("IU10 earlier exchange")])
+        manager._testSetActiveRunPlaceholder(true)
+        let directory = StoragePaths.dataRoot.path
+        let fault = InboundOneShot()
+        fault.also = { chmod(directory, 0o500) }
+        ConversationManager.heldQueuePostWriteFaultForTesting = { try fault.fire() }
+        let log = InboundTransportLog()
+        let item = InboundItem(content: "IU10 the only queued item, rejected", origin: Self.inboundOrigin, requireSavedCarrier: true)
+        let outcome = await manager.acceptInbound(item, via: log.transport())
+        chmod(directory, 0o700)
+        inboundClearFaults()
+        check("IU10 the queue file could not be removed although the rollback reported success: saveUncertain, read from the file",
+              outcome == .saveUncertain && log.events == ["notDurablyAccepted"] && manager._testQueue.isEmpty
+                && inboundStoredQueueIds() == [item.message.id], "\(outcome) \(String(describing: inboundStoredQueueIds()))")
+        manager._testSetActiveRunPlaceholder(false)
+        try? FileManager.default.removeItem(at: inboundQueueURL)
+    }
+
     // MARK: uncertain — the hold path (history unreadable, the queue file)
 
     func inboundUncertainHeldSection() async throws {
@@ -268,6 +304,21 @@ extension MidturnHarness {
             check("IU8b uncertain: not held in memory, no request, while the held file has both",
                   manager._testQueue.map(\.id) == [first.message.id] && server.completeRequests.isEmpty
                     && inboundStoredQueueIds() == [first.message.id, item.message.id])
+            // The third thing that can happen to an uncertain copy: while
+            // history is unreadable the next hold reads the queue file
+            // first, so the copy comes back into the held queue (it is not
+            // dropped by that write). The caller was told saveUncertain; a
+            // resend then finds it stored.
+            let later = InboundItem(content: "IU8 a later message, held", origin: origin, requireSavedCarrier: true)
+            let laterOutcome = await manager.acceptInbound(later, via: InboundTransportLog().transport())
+            check("IU8c the next hold reads the file first: the uncertain copy is back in the held queue, once, in file order",
+                  laterOutcome == .heldUntilHistoryLoads
+                    && manager._testQueue.map(\.id) == [first.message.id, item.message.id, later.message.id]
+                    && queuedIds(manager) == [first.message.id, item.message.id, later.message.id])
+            let again = await manager.acceptInbound(item, via: InboundTransportLog().transport())
+            check("IU8d sent again after that: alreadyStored, still one copy, no request",
+                  again == .alreadyStored && manager._testQueue.filter { $0.id == item.message.id }.count == 1
+                    && server.completeRequests.isEmpty, "\(again)")
         }
         // IU9: rule on, the hold write fails after replacing the file and the
         // hold's own rollback works: read back absent → notSaved.

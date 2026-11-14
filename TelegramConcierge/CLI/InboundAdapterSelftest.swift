@@ -173,6 +173,7 @@ extension MidturnHarness {
         if section("core") { try await inboundCoreHeldSection() }
         if section("uncertain") { try await inboundUncertainIdleSection() }
         if section("uncertain") { try await inboundUncertainBusySection() }
+        if section("uncertain") { try await inboundUncertainEmptyQueueSection() }
         if section("uncertain") { try await inboundUncertainHeldSection() }
         if section("telegram") { try await inboundTelegramAcceptSection() }
         if section("telegram") { try await inboundTelegramHeldSection() }
