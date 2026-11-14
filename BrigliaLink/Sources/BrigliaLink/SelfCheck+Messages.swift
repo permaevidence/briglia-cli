@@ -100,6 +100,57 @@ extension BrigliaLinkSelfCheck {
             let wrong = DirectMessage.FileDescription(url: description.url, mimeType: "a/b", keyHex: "00", nonceHex: description.nonceHex, encryptedSHA256: hash)
             _ = try DirectMessage.file(wrong, from: author, to: recipient, createdAt: 1)
         }
+        if let chatWithFileTags = try? NostrRumor(kind: 14, tags: rumor.tags, content: rumor.content, createdAt: 200, author: author) {
+            log.refused("DF10 a rumor of another kind is not a file message, whatever its tags", DirectMessage.Failure.wrongKind) {
+                _ = try DirectMessage.fileDescription(of: chatWithFileTags, recipient: recipient)
+            }
+        }
+        func withFallbacks(_ count: Int) -> DirectMessage.FileDescription {
+            DirectMessage.FileDescription(url: description.url, mimeType: "a/b", keyHex: description.keyHex, nonceHex: description.nonceHex,
+                                          encryptedSHA256: hash, fallbackURLs: (0..<count).map { "https://f\($0).example/x" })
+        }
+        log.check("DF11 eight fallback addresses are accepted", (try? DirectMessage.file(withFallbacks(8), from: author, to: recipient, createdAt: 1)) != nil)
+        log.refused("DF11 nine fallback addresses are refused when building", DirectMessage.Failure.fileTag("fallback")) {
+            _ = try DirectMessage.file(withFallbacks(9), from: author, to: recipient, createdAt: 1)
+        }
+        if let nine = variant({ tags in for index in 0..<8 { tags.append(["fallback", "https://g\(index).example/x"]) } }) {
+            log.refused("DF11 nine fallback addresses are refused when reading", DirectMessage.Failure.fileTag("fallback")) {
+                _ = try DirectMessage.fileDescription(of: nine, recipient: recipient)
+            }
+        }
+        // A tag of a known name without a value is refused, never skipped
+        // (so it cannot hide beside a well-formed one).
+        let valueless: [(String, String)] = [
+            ("a second, valueless decryption-key", "decryption-key"), ("a second, valueless x", "x"),
+            ("a second, valueless file-type", "file-type"), ("a valueless size", "size"), ("a valueless fallback", "fallback"),
+            ("a second, valueless ox", "ox"), ("a second, valueless dim", "dim"),
+        ]
+        for (index, (what, tag)) in valueless.enumerated() {
+            guard let changed = variant({ $0.append([tag]) }) else { continue }
+            log.refused("DF12 a file rumor with \(what) tag is refused (case \(index + 1))", DirectMessage.Failure.fileTag(tag)) {
+                _ = try DirectMessage.fileDescription(of: changed, recipient: recipient)
+            }
+        }
+        let composed = DirectMessage.FileDescription(url: "https://blobs.example/caf\u{e9}", mimeType: "a/b", keyHex: description.keyHex, nonceHex: description.nonceHex, encryptedSHA256: hash)
+        let decomposed = DirectMessage.FileDescription(url: "https://blobs.example/cafe\u{301}", mimeType: "a/b", keyHex: description.keyHex, nonceHex: description.nonceHex, encryptedSHA256: hash)
+        log.check("DF13 descriptions whose URLs differ only in Unicode normalization are different", composed != decomposed
+            && composed == composed && composed.url == decomposed.url)
+        let largest = DirectMessage.FileDescription(url: description.url, mimeType: "a/b", keyHex: description.keyHex, nonceHex: description.nonceHex,
+                                                    encryptedSHA256: hash, encryptedSize: 9_007_199_254_740_991)
+        log.check("DF14 the largest size the builder accepts is read back",
+                  (try? DirectMessage.file(largest, from: author, to: recipient, createdAt: 1)).flatMap { try? DirectMessage.fileDescription(of: $0, recipient: recipient) } == largest)
+        for (index, size) in [Int64(9_007_199_254_740_992), Int64.max, -1].enumerated() {
+            log.refused("DF14 a size the reader would refuse is not built (case \(index + 1))", DirectMessage.Failure.fileTag("size")) {
+                let wrong = DirectMessage.FileDescription(url: description.url, mimeType: "a/b", keyHex: description.keyHex, nonceHex: description.nonceHex,
+                                                          encryptedSHA256: hash, encryptedSize: size)
+                _ = try DirectMessage.file(wrong, from: author, to: recipient, createdAt: 1)
+            }
+        }
+        if let tooLarge = variant({ $0[7] = ["size", "9007199254740992"] }) {
+            log.refused("DF14 a size above the limit is refused when reading", DirectMessage.Failure.fileTag("size")) {
+                _ = try DirectMessage.fileDescription(of: tooLarge, recipient: recipient)
+            }
+        }
         let minimal = DirectMessage.FileDescription(url: description.url, mimeType: "a/b", keyHex: description.keyHex, nonceHex: description.nonceHex, encryptedSHA256: hash)
         log.check("DF9 the optional tags may be absent",
                   (try? DirectMessage.file(minimal, from: author, to: recipient, createdAt: 1)).flatMap { try? DirectMessage.fileDescription(of: $0, recipient: recipient) } == minimal)

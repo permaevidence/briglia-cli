@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Deliberate breaks for BrigliaLink's crypto (phone channel stage S2).
 
-Each entry changes ONE place in BrigliaLink (or one byte of a vector file)
-and names the self-check that must report it: a line `✖ <code> …` in the
+Each entry changes ONE place in BrigliaLink (or one byte of a vector file, or
+adds a file to the vector directory, or changes the host's loader) and names
+the self-check that must report it: a line `✖ <code> …` in the
 output of the selftest, not merely a non-zero exit.
 
 BrigliaLink is its own module with no I/O, so the breaks are built in a small
@@ -28,6 +29,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+HOST = ROOT / "TelegramConcierge" / "CLI" / "PhoneLinkSelftest.swift"   # copied to Host/ in the scratch package
 SRC = "BrigliaLink/Sources/BrigliaLink/"
 VEC = "BrigliaLink/Vectors/"
 CHACHA, DIGEST, KEYS, NIP44, JSON_, EVENT = (SRC + n for n in (
@@ -125,7 +127,13 @@ BREAKS = [
     ("A4 any kind is accepted as an AUTH response", "AU10", RELAY, "        guard event.kind == kind else { throw Failure.wrongKind }\n        let signer: LinkPublicKey", "        let signer: LinkPublicKey", "events"),
     ("A5 the AUTH response is not verified", "AU12", RELAY, "            signer = try event.verify()\n        } catch let failure as NostrFailure {\n            throw Failure.invalid(failure)", "            signer = try LinkPublicKey(hex: event.pubkey)\n        } catch let failure as NostrFailure {\n            throw Failure.invalid(failure)", "events"),
     ("A6 the AUTH response has another kind", "AU1", RELAY, "public static let kind = 22242", "public static let kind = 22243", "events"),
-    ("A7 the port is not part of the relay's identity", "AU6", RELAY, 'return "\\(scheme)://\\(host):\\(port)\\(path)\\(query)"', 'return "\\(scheme)://\\(host)\\(path)\\(query)" + (port > 0 ? "" : "")', "events"),
+    ("A8 a port above 65,535 is accepted", "AU16", RELAY, "value >= 1, value <= 65_535 else { return nil }", "value >= 1 else { return nil }", "events"),
+    ("A9 a port that cannot be read is taken for the default port", "AU16", RELAY,
+     "                  let value = Int(String(decoding: portText, as: UTF8.self)), value >= 1, value <= 65_535 else { return nil }\n            port = value",
+     "                  let value = Int(String(decoding: portText, as: UTF8.self)), value >= 1, value <= 65_535 else { return String(decoding: Array((secure ? \"wss://\" : \"ws://\").utf8) + host.map(lowered) + Array(\":\\(port)/\".utf8), as: UTF8.self) }\n            port = value", "events"),
+    ("A10 a second challenge tag is passed over", "AU17", RELAY, "            case .malformed: throw Failure.malformedTag(name)\n            }\n        }\n        let claimedChallenge", "            case .malformed: return event.tagValues(name).first ?? \"\"\n            }\n        }\n        let claimedChallenge", "events"),
+    ("A11 the host's characters are not checked (user information is accepted)", "AU15", RELAY, "guard !host.isEmpty, host.allSatisfy({ isDigit($0) || isLetter($0) || $0 == 0x2d || $0 == 0x2e }) else { return nil }", "guard !host.isEmpty else { return nil }", "events"),
+    ("A7 the port is not part of the relay's identity", "AU6", RELAY, 'host.map(lowered) + Array(":\\(port)".utf8) + tail', 'host.map(lowered) + Array(":\\(port - port)".utf8) + tail', "events"),
     ("D1 the deletion request has no k tag", "DL1", RELAY, 'let tags = eventIDs.map { ["e", $0] } + [["k", String(deletedKind)]]', 'let tags = eventIDs.map { ["e", $0] } + (deletedKind < 0 ? [["k", ""]] : [])', "events"),
     ("X1 a malformed expiration is read as none", "XR4", WRAP, "              let value = Int64(text) else { throw GiftWrap.Failure.malformedExpiration }\n        return value", "              let value = Int64(text) else { return nil }\n        return value", "events"),
     ("X2 a wrap is still accepted at its expiration", "GR2", WRAP, "if let expiresAt, expiresAt <= now { throw Failure.expired }", "if let expiresAt, expiresAt < now { throw Failure.expired }", "giftwrap"),
@@ -153,6 +161,8 @@ BREAKS = [
     ("G18 stored and ephemeral kinds are swapped", "GW2", WRAP, "kind: delivery == .durable ? durableKind : ephemeralKind", "kind: delivery == .durable ? ephemeralKind : durableKind", "giftwrap"),
     ("G19 an event of any kind is opened as a gift wrap", "GR5", WRAP, "        guard wrap.kind == durableKind || wrap.kind == ephemeralKind else { throw Failure.notAGiftWrap }\n", "", "giftwrap"),
     ("G20 a rumor by someone else is sealed under the author's name", "GW11", WRAP, "        guard LinkText.same(rumor.pubkey, author.publicKey.hex) else { throw Failure.rumorAuthorMismatch }\n", "", "giftwrap"),
+    ("G24 a wrap one byte over the limit is accepted on arrival", "LM13", WRAP, "        guard wrap.encodedByteCount <= LinkLimits.wrapBytes else { throw Failure.wrapTooLarge }\n        let addressees", "        guard wrap.encodedByteCount <= LinkLimits.wrapBytes + 1 else { throw Failure.wrapTooLarge }\n        let addressees", "limits"),
+    ("G25 the wrap limit is 60,001 bytes", "LM12", WRAP, "public static let wrapBytes = 60_000", "public static let wrapBytes = 60_001", "limits"),
     ("G21 the wrap limit is 600,000 bytes", "LM3", WRAP, "public static let wrapBytes = 60_000", "public static let wrapBytes = 600_000", "limits"),
     ("G22 the clock bound leaves no room for the expiration", "GT6", WRAP, "guard now >= 0, now <= EventBody.maximumTimestamp - LinkLimits.durableLifetimeSeconds else { throw Failure.clock }", "guard now >= 0, now <= EventBody.maximumTimestamp else { throw Failure.clock }", "giftwrap"),
     ("G23 a negative clock is accepted", "GT6", WRAP, "guard now >= 0, now <= EventBody.maximumTimestamp - LinkLimits.durableLifetimeSeconds else { throw Failure.clock }", "guard now >= -1, now <= EventBody.maximumTimestamp - LinkLimits.durableLifetimeSeconds else { throw Failure.clock }", "giftwrap"),
@@ -162,6 +172,17 @@ BREAKS = [
     ("M3 reserved tags can be added again", "DM4", DM, "            if LinkText.list(reserved, has: name) { throw Failure.reservedTag(name) }\n", "            _ = name\n", "messages"),
     ("M4 the file key's shape is not checked", "DF4", DM, '            guard LinkHex.isLowerHex(keyHex, count: 64) else { throw Failure.fileTag("decryption-key") }\n', "", "messages"),
     ("M5 a rumor of another kind is read as a chat message", "DM6", DM, "        guard rumor.kind == chatKind else { throw Failure.wrongKind }\n", "", "messages"),
+    ("M6 a rumor of another kind is read as a file message", "DF10", DM, "        guard rumor.kind == fileKind else { throw Failure.wrongKind }\n", "", "messages"),
+    ("M7 800 fallback addresses are allowed", "DF11", DM, "static let maximumFallbacks = 8", "static let maximumFallbacks = 800", "messages"),
+    ("M8 a valueless tag of a known name is skipped (required tags)", "DF12", DM,
+     "            guard case .one(let value) = LinkText.singleValue(rumor.tags, named: name) else { throw Failure.fileTag(name) }\n            return value",
+     "            guard let value = rumor.tagValues(name).first, rumor.tagValues(name).count == 1 else { throw Failure.fileTag(name) }\n            return value", "messages"),
+    ("M9 a valueless fallback tag is skipped", "DF12", DM,
+     'guard let fallbacks = LinkText.allValues(rumor.tags, named: "fallback") else { throw Failure.fileTag("fallback") }',
+     'let fallbacks = rumor.tagValues("fallback")', "messages"),
+    ("M10 file descriptions are compared the way Swift compares strings", "DF13", DM, "LinkText.same(one.url, other.url) && LinkText.same(one.mimeType, other.mimeType)", "one.url == other.url && LinkText.same(one.mimeType, other.mimeType)", "messages"),
+    ("M11 the builder accepts a size the reader refuses", "DF14", DM, "if let encryptedSize, encryptedSize < 0 || encryptedSize > DirectMessage.maximumFileSize {", "if let encryptedSize, encryptedSize < 0 {", "messages"),
+    ("M12 a second optional tag without a value is skipped", "DF12", BYTES, "        guard found.count == 1, found[0].count >= 2 else { return .malformed }\n        return .one(found[0][1])", "        guard let first = found.first(where: { $0.count >= 2 }) else { return .malformed }\n        return .one(first[1])", "messages"),
     # ---- vector files and pins
     ("V1 one changed character in the official NIP-44 vectors (pins)", "PIN nip44.vectors.json", VEC + "nip44.vectors.json", '"plaintext": "a",', '"plaintext": "b",', "pins"),
     ("V2 one changed character in the official NIP-44 vectors (the group refuses the file)", "N0 vector file nip44.vectors.json", VEC + "nip44.vectors.json", '"plaintext": "a",', '"plaintext": "b",', "nip44"),
@@ -170,6 +191,7 @@ BREAKS = [
     ("V5 a changed pin", "PIN nip-examples.json", PINS, "fc4d22381ca8358d", "fc4d22381ca8358e", "pins"),
     ("V6 a changed RFC 8439 vector file is not used", "CH0 vector file rfc8439-chacha20.json", VEC + "rfc8439-chacha20.json", '"name": "2.3.2"', '"name": "2.3.3"', "primitives"),
     ("V8 a changed Swift-made fixture is not used", "XS0 vector file cross-swift.json", VEC + "cross-swift.json", '"madeBy": "briglia', '"madeBy":  "briglia', "cross"),
+    ("V9 a file nobody pinned is put into the vector directory", "PIN the vector directory holds the pinned files and nothing else", VEC + "extra.json", None, '{"sec": "0000000000000000000000000000000000000000000000000000000000000001"}\n', "pins"),
     ("V7 a changed NIP example file is not used", "EX0 vector file nip-examples.json", VEC + "nip-examples.json", "NIP-59 example wrap", "NIP-59 example  wrap", "examples"),
 ]
 
@@ -226,6 +248,11 @@ def selftest(binary, tree, group):
 
 def mutate(tree, rel, old, new, label):
     path = tree / rel
+    if old is None:                      # the break is a new file
+        if path.exists():
+            raise RuntimeError(f"{rel} already exists")
+        path.write_text(new, encoding="utf-8")
+        return None
     text = path.read_text(encoding="utf-8")
     if text.count(old) != 1:
         raise RuntimeError(f"break anchor moved: {rel}: {old[:80]!r} (found {text.count(old)})")
@@ -251,7 +278,13 @@ def main():
     if args.check_anchors:
         bad = 0
         for label, _, rel, old, new, _ in BREAKS:
-            n = (ROOT / rel).read_text(encoding="utf-8").count(old)
+            if old is None:
+                if (ROOT / rel).exists():
+                    bad += 1
+                    print(f"✖ {label}: {rel} exists")
+                continue
+            source = HOST if rel.startswith("Host/") else ROOT / rel
+            n = source.read_text(encoding="utf-8").count(old)
             if n != 1 or old == new:
                 bad += 1
                 print(f"✖ {label}: anchor found {n} time(s)" + (" (no-op)" if old == new else ""))
@@ -269,7 +302,7 @@ def main():
     tree.mkdir(parents=True)
     shutil.copytree(ROOT / "BrigliaLink", tree / "BrigliaLink")
     (tree / "Host").mkdir()
-    shutil.copy2(ROOT / "TelegramConcierge" / "CLI" / "PhoneLinkSelftest.swift", tree / "Host" / "PhoneLinkSelftest.swift")
+    shutil.copy2(HOST, tree / "Host" / "PhoneLinkSelftest.swift")
     (tree / "Host" / "main.swift").write_text("PhoneLinkSelftest.main()\n")
     linux = sys.platform != "darwin"
     (tree / "Package.swift").write_text(MANIFEST % {
@@ -324,7 +357,10 @@ def main():
                 failures += 1
                 print(f"✖ {label}: {str(e)[:1500]}", flush=True)
             finally:
-                (tree / rel).write_text(original, encoding="utf-8")
+                if original is None:
+                    (tree / rel).unlink()
+                else:
+                    (tree / rel).write_text(original, encoding="utf-8")
         print(f"\n{executed - failures}/{executed} deliberate breaks caught", flush=True)
         return 1 if failures else 0
     finally:

@@ -1,7 +1,8 @@
-# BrigliaLink test vectors: where each file comes from
+# BrigliaLink test vectors (`BrigliaLink/Vectors/`): where each file comes from
 
 `briglia __phonelink-selftest` checks BrigliaLink against these files. The SHA-256 of every file is pinned in
-`BrigliaLink/Sources/BrigliaLink/SelfCheck+Pins.swift`; a file that differs is not used and the selftest fails.
+`BrigliaLink/Sources/BrigliaLink/SelfCheck+Pins.swift`; a file that differs is not used and the selftest fails, and
+so does any other file in that directory (which is why this note lives next to it, not in it).
 `python3 scripts/phonelink_vectors.py verify` compares the pins with the files and re-derives the generated ones.
 
 Every key in these files is a published test key, an example key printed in a NIP, or derived from a label by

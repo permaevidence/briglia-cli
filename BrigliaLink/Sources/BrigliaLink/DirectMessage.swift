@@ -25,11 +25,25 @@ public enum DirectMessage {
         "fallback",
     ]
     static let maximumURLBytes = 2_048
+    static let maximumFallbacks = 8
+    /// 2^53 - 1, as for timestamps: every JSON implementation carries it.
+    static let maximumFileSize: Int64 = 9_007_199_254_740_991
 
     /// What a kind 15 rumor says about a file. Key and nonce are lower-case
     /// hex (AES-256-GCM: 32 and 12 bytes); `encryptedSHA256` is the hash of
     /// the stored (encrypted) bytes, `originalSHA256` of the file itself.
     public struct FileDescription: Sendable, Equatable {
+        /// Byte-exact (see `LinkText`): two URLs that differ only in Unicode
+        /// normalization are different files.
+        public static func == (one: FileDescription, other: FileDescription) -> Bool {
+            LinkText.same(one.url, other.url) && LinkText.same(one.mimeType, other.mimeType)
+                && LinkText.same(one.keyHex, other.keyHex) && LinkText.same(one.nonceHex, other.nonceHex)
+                && LinkText.same(one.encryptedSHA256, other.encryptedSHA256)
+                && LinkText.same(one.originalSHA256, other.originalSHA256)
+                && one.encryptedSize == other.encryptedSize && LinkText.same(one.dimensions, other.dimensions)
+                && LinkText.same(one.fallbackURLs, other.fallbackURLs)
+        }
+
         public let url: String
         public let mimeType: String
         public let keyHex: String
@@ -63,9 +77,11 @@ public enum DirectMessage {
             guard LinkHex.isLowerHex(nonceHex, count: 24) else { throw Failure.fileTag("decryption-nonce") }
             guard LinkHex.isLowerHex(encryptedSHA256, count: 64) else { throw Failure.fileTag("x") }
             if let originalSHA256, !LinkHex.isLowerHex(originalSHA256, count: 64) { throw Failure.fileTag("ox") }
-            if let encryptedSize, encryptedSize < 0 { throw Failure.fileTag("size") }
+            if let encryptedSize, encryptedSize < 0 || encryptedSize > DirectMessage.maximumFileSize {
+                throw Failure.fileTag("size")
+            }
             if let dimensions, !DirectMessage.plausibleDimensions(dimensions) { throw Failure.fileTag("dim") }
-            guard fallbackURLs.count <= 8, fallbackURLs.allSatisfy(DirectMessage.plausibleURL) else {
+            guard fallbackURLs.count <= DirectMessage.maximumFallbacks, fallbackURLs.allSatisfy(DirectMessage.plausibleURL) else {
                 throw Failure.fileTag("fallback")
             }
         }
@@ -127,21 +143,24 @@ public enum DirectMessage {
     }
 
     /// The file a kind 15 rumor addressed to `recipient` describes. Every
-    /// required tag must be there exactly once and well formed; an
-    /// encryption algorithm other than AES-GCM is refused.
+    /// required tag must be there exactly once and well formed, an optional
+    /// one at most once; a tag of a known name without a value is refused,
+    /// not skipped; an encryption algorithm other than AES-GCM is refused.
     public static func fileDescription(of rumor: NostrRumor, recipient: LinkPublicKey) throws -> FileDescription {
         guard rumor.kind == fileKind else { throw Failure.wrongKind }
         try requireRecipient(rumor, recipient)
         func single(_ name: String) throws -> String {
-            let values = rumor.tagValues(name)
-            guard values.count == 1 else { throw Failure.fileTag(name) }
-            return values[0]
+            guard case .one(let value) = LinkText.singleValue(rumor.tags, named: name) else { throw Failure.fileTag(name) }
+            return value
         }
         func atMostOne(_ name: String) throws -> String? {
-            let values = rumor.tagValues(name)
-            guard values.count <= 1 else { throw Failure.fileTag(name) }
-            return values.first
+            switch LinkText.singleValue(rumor.tags, named: name) {
+            case .absent: return nil
+            case .one(let value): return value
+            case .malformed: throw Failure.fileTag(name)
+            }
         }
+        guard let fallbacks = LinkText.allValues(rumor.tags, named: "fallback") else { throw Failure.fileTag("fallback") }
         guard LinkText.same(try single("encryption-algorithm"), fileEncryption) else {
             throw Failure.fileTag("encryption-algorithm")
         }
@@ -155,7 +174,7 @@ public enum DirectMessage {
             url: rumor.content, mimeType: try single("file-type"), keyHex: try single("decryption-key"),
             nonceHex: try single("decryption-nonce"), encryptedSHA256: try single("x"),
             originalSHA256: try atMostOne("ox"), encryptedSize: size, dimensions: try atMostOne("dim"),
-            fallbackURLs: rumor.tagValues("fallback"))
+            fallbackURLs: fallbacks)
         try description.validate()
         return description
     }

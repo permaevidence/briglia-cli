@@ -223,6 +223,42 @@ extension BrigliaLinkSelfCheck {
         log.refused("AU14 an address that is not ws or wss is not signed", RelayAuth.Failure.relayURL) {
             _ = try RelayAuth.response(challenge: "c", relayURL: "https://relay.example/", secret: secret, now: now, entropy: &entropy)
         }
+        let refusedAddresses = [
+            "wss://relay.example:65536", "wss://relay.example:0", "wss://relay.example:99999999999999999999999999",
+            "wss://relay.example:", "wss://relay.example:44a", "wss://relay.example:-1", "wss://relay.example:+443",
+            "wss://relay.example:443:443", "wss://relay.example/#x", "wss://relay.example/a b", "wss://rel\u{e9}.example/",
+            "wss:///path", "wss://[::1", "wss://[::1]x", "wss://[zz]/", "http://relay.example/", "wss:relay.example",
+        ]
+        for (index, address) in refusedAddresses.enumerated() {
+            log.check("AU16 not a relay address, case \(index + 1): \(address.prefix(40))", RelayAuth.canonicalRelay(address) == nil)
+        }
+        log.check("AU16 accepted relay addresses and their canonical form",
+                  RelayAuth.canonicalRelay("wss://relay.example:65535") == "wss://relay.example:65535/"
+                      && RelayAuth.canonicalRelay("wss://relay.example:0443/") == "wss://relay.example:443/"
+                      && RelayAuth.canonicalRelay("wss://[::1]:7777/") == "wss://[::1]:7777/"
+                      && RelayAuth.canonicalRelay("WS://[2001:DB8::1]") == "ws://[2001:db8::1]:80/"
+                      && RelayAuth.canonicalRelay("wss://relay.example?x=1") == "wss://relay.example:443/?x=1"
+                      && RelayAuth.canonicalRelay("wss://relay.example/Path/X") == "wss://relay.example:443/Path/X")
+        // The review's reproduction: a port that cannot be read must not
+        // become the default port.
+        if let odd = try? NostrEvent.signed(kind: 22242, tags: [["relay", "wss://relay.example:99999999999999999999999999"], ["challenge", "c-123"]],
+                                             content: "", createdAt: now, secret: secret, entropy: &entropy) {
+            log.refused("AU16 a response naming an unreadable port does not verify for the default port", RelayAuth.Failure.relayMismatch) {
+                _ = try RelayAuth.verify(odd, challenge: "c-123", relayURL: "wss://relay.example", now: now)
+            }
+        }
+        let repeated: [(String, [[String]], RelayAuth.Failure)] = [
+            ("two challenge tags", [["relay", relay], ["challenge", "c-123"], ["challenge", "c-124"]], .malformedTag("challenge")),
+            ("a valueless challenge tag before the real one", [["relay", relay], ["challenge"], ["challenge", "c-123"]], .malformedTag("challenge")),
+            ("two relay tags", [["relay", relay], ["relay", "wss://other.example/"], ["challenge", "c-123"]], .malformedTag("relay")),
+            ("no relay tag", [["challenge", "c-123"]], .missingTag("relay")),
+        ]
+        for (index, (what, tags, expected)) in repeated.enumerated() {
+            guard let event = try? NostrEvent.signed(kind: 22242, tags: tags, content: "", createdAt: now, secret: secret, entropy: &entropy) else { continue }
+            log.refused("AU17 a response with \(what) is refused (case \(index + 1))", expected) {
+                _ = try RelayAuth.verify(event, challenge: "c-123", relayURL: relay, now: now)
+            }
+        }
         log.check("AU15 canonical relay addresses",
                   RelayAuth.canonicalRelay("wss://Relay.Example") == "wss://relay.example:443/"
                       && RelayAuth.canonicalRelay("ws://127.0.0.1:7777/x?y=1") == "ws://127.0.0.1:7777/x?y=1"

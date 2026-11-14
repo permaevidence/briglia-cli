@@ -1,5 +1,6 @@
 extension BrigliaLinkSelfCheck {
-    /// SHA-256 of every vector file (BrigliaLink/Vectors). The first two are
+    /// SHA-256 of every vector file (BrigliaLink/Vectors; where each comes
+    /// from is in BrigliaLink/VECTORS.md). The first two are
     /// the official files, unchanged: BIP-340's `test-vectors.csv`
     /// (bitcoin/bips) and `nip44.vectors.json` (paulmillr/nip44), whose
     /// checksum is the one printed in NIP-44 itself. The others are produced
@@ -21,6 +22,8 @@ extension BrigliaLinkSelfCheck {
             let actual = log.files[name].map { LinkHex.encode(LinkDigest.sha256($0)) } ?? "missing"
             log.check("PIN \(name) is the pinned file", actual == digest, "SHA-256 \(actual)")
         }
-        log.check("PIN no unexpected vector file", log.files.keys.allSatisfy { name in pinnedFiles.contains { $0.0 == name } })
+        let unexpected = log.files.keys.filter { name in !pinnedFiles.contains { LinkText.same($0.0, name) } }.sorted()
+        log.check("PIN the vector directory holds the pinned files and nothing else", unexpected.isEmpty,
+                  "not pinned: \(unexpected.joined(separator: ", "))")
     }
 }

@@ -146,8 +146,46 @@ public enum LinkText {
         tags.filter { tag in tag.first.map { same($0, name) } ?? false }
     }
 
-    /// The second element of every tag named `name` that has one.
+    /// The second element of every tag named `name` that has one. A tag
+    /// without a value is skipped: a reader that must refuse such a tag uses
+    /// `singleValue` or `allValues`.
     static func values(_ tags: [[String]], named name: String) -> [String] {
         LinkText.tags(tags, named: name).filter { $0.count >= 2 }.map { $0[1] }
+    }
+
+    enum Occurrence: Equatable {
+        case absent
+        /// Exactly one tag with that name, and it has a value.
+        case one(String)
+        /// Repeated, or present without a value.
+        case malformed
+    }
+
+    /// How the tag named `name` occurs. A second tag of that name is never
+    /// overlooked, with or without a value.
+    static func singleValue(_ tags: [[String]], named name: String) -> Occurrence {
+        let found = LinkText.tags(tags, named: name)
+        if found.isEmpty { return .absent }
+        guard found.count == 1, found[0].count >= 2 else { return .malformed }
+        return .one(found[0][1])
+    }
+
+    /// The values of all tags named `name`; nil if one of them has no value.
+    static func allValues(_ tags: [[String]], named name: String) -> [String]? {
+        let found = LinkText.tags(tags, named: name)
+        guard found.allSatisfy({ $0.count >= 2 }) else { return nil }
+        return found.map { $0[1] }
+    }
+
+    static func same(_ one: String?, _ other: String?) -> Bool {
+        switch (one, other) {
+        case (nil, nil): return true
+        case (let one?, let other?): return same(one, other)
+        default: return false
+        }
+    }
+
+    static func same(_ one: [String], _ other: [String]) -> Bool {
+        one.count == other.count && zip(one, other).allSatisfy { same($0, $1) }
     }
 }

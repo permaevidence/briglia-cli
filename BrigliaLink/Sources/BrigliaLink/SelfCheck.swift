@@ -23,7 +23,10 @@ public enum BrigliaLinkSelfCheck {
 
     /// Runs one group. `files` maps a vector file name to its bytes. A file
     /// whose SHA-256 is not the pinned one is not used: the group reports
-    /// that as its failure.
+    /// that as its failure. The host passes every file of its vector
+    /// directory (bytes for the names in `vectorFileNames`, the bare name
+    /// for anything else): the `pins` group refuses a file that is not
+    /// pinned.
     public static func run(group: String, files: [String: [UInt8]]) -> [Check] {
         let log = CheckLog(files: files)
         switch group {

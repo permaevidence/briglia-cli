@@ -1,5 +1,3 @@
-import Foundation
-
 /// NIP-42: the signed answer to a relay's `["AUTH", <challenge>]`.
 /// Kind 22242 is never published or stored; it only proves to that relay,
 /// on that connection, that the client holds the key.
@@ -15,6 +13,8 @@ public enum RelayAuth {
         case relayURL
         case wrongKind
         case missingTag(String)
+        /// A tag that is repeated or has no value.
+        case malformedTag(String)
         case challengeMismatch
         case relayMismatch
         case stale
@@ -46,8 +46,17 @@ public enum RelayAuth {
         } catch let failure as NostrFailure {
             throw Failure.invalid(failure)
         }
-        guard let claimedChallenge = event.tagValues("challenge").first else { throw Failure.missingTag("challenge") }
-        guard let claimedRelay = event.tagValues("relay").first else { throw Failure.missingTag("relay") }
+        // Exactly one of each, with a value: a second `challenge` or `relay`
+        // tag is refused, never passed over.
+        func single(_ name: String) throws -> String {
+            switch LinkText.singleValue(event.tags, named: name) {
+            case .one(let value): return value
+            case .absent: throw Failure.missingTag(name)
+            case .malformed: throw Failure.malformedTag(name)
+            }
+        }
+        let claimedChallenge = try single("challenge")
+        let claimedRelay = try single("relay")
         guard LinkText.same(claimedChallenge, challenge) else { throw Failure.challengeMismatch }
         guard let mine = canonicalRelay(relayURL), let theirs = canonicalRelay(claimedRelay), LinkText.same(mine, theirs) else {
             throw Failure.relayMismatch
@@ -58,19 +67,68 @@ public enum RelayAuth {
         return signer
     }
 
-    /// Scheme, host and port in one canonical text, with the path: `ws` or
-    /// `wss` only, host lower-cased, the default port filled in, an empty
-    /// path read as `/`. Nil for anything that is not a relay address.
+    /// Scheme, host, port, path and query in one canonical text. `ws` or
+    /// `wss` only (any case), host lower-cased, the default port filled in,
+    /// an empty path read as `/`. Nil for anything that is not a relay
+    /// address: user information, a fragment, a character outside printable
+    /// ASCII, a host that is not a name, an IPv4 address or a bracketed IPv6
+    /// address, or **a port that is not a number in 1...65,535** (a port
+    /// that cannot be read is never taken for the default). Parsed here on
+    /// bytes, not with Foundation's URL types, whose handling of odd ports
+    /// differs and which differ between the two platforms.
     static func canonicalRelay(_ text: String) -> String? {
-        guard !text.isEmpty, text.utf8.count <= maximumRelayURLBytes,
-              let components = URLComponents(string: text),
-              let scheme = components.scheme?.lowercased(), LinkText.same(scheme, "ws") || LinkText.same(scheme, "wss"),
-              let host = components.host?.lowercased(), !host.isEmpty,
-              components.user == nil, components.password == nil, components.fragment == nil else { return nil }
-        let port = components.port ?? (LinkText.same(scheme, "wss") ? 443 : 80)
-        let path = components.percentEncodedPath.isEmpty ? "/" : components.percentEncodedPath
-        let query = components.percentEncodedQuery.map { "?" + $0 } ?? ""
-        return "\(scheme)://\(host):\(port)\(path)\(query)"
+        let bytes = Array(text.utf8)
+        guard !bytes.isEmpty, bytes.count <= maximumRelayURLBytes,
+              bytes.allSatisfy({ $0 > 0x20 && $0 < 0x7f && $0 != 0x23 }) else { return nil }
+        func lowered(_ byte: UInt8) -> UInt8 { (0x41...0x5a).contains(byte) ? byte + 0x20 : byte }
+        func isDigit(_ byte: UInt8) -> Bool { (0x30...0x39).contains(byte) }
+        func isLetter(_ byte: UInt8) -> Bool { (0x61...0x7a).contains(lowered(byte)) }
+        let start = bytes.prefix(6).map(lowered)
+        let secure: Bool
+        if start.starts(with: Array("wss://".utf8)) {
+            secure = true
+        } else if start.starts(with: Array("ws://".utf8)) {
+            secure = false
+        } else {
+            return nil
+        }
+        let rest = Array(bytes.dropFirst(secure ? 6 : 5))
+        let authorityLength = rest.firstIndex(where: { $0 == 0x2f || $0 == 0x3f }) ?? rest.count
+        let authority = Array(rest[..<authorityLength])
+        guard !authority.isEmpty else { return nil }
+        var host: [UInt8]
+        var portText: [UInt8]?
+        if authority[0] == 0x5b {
+            guard let end = authority.firstIndex(of: 0x5d), end > 1 else { return nil }
+            host = Array(authority[...end])
+            let inner = host.dropFirst().dropLast()
+            guard inner.allSatisfy({ isDigit($0) || (0x61...0x66).contains(lowered($0)) || $0 == 0x3a || $0 == 0x2e }) else { return nil }
+            let after = Array(authority[(end + 1)...])
+            if !after.isEmpty {
+                guard after[0] == 0x3a else { return nil }
+                portText = Array(after.dropFirst())
+            }
+        } else {
+            if let colon = authority.lastIndex(of: 0x3a) {
+                host = Array(authority[..<colon])
+                portText = Array(authority[(colon + 1)...])
+            } else {
+                host = authority
+            }
+            // Letters, digits, hyphen and dot only: this is also what refuses
+            // user information (`@`) and a second colon.
+            guard !host.isEmpty, host.allSatisfy({ isDigit($0) || isLetter($0) || $0 == 0x2d || $0 == 0x2e }) else { return nil }
+        }
+        var port = secure ? 443 : 80
+        if let portText {
+            guard !portText.isEmpty, portText.count <= 5, portText.allSatisfy(isDigit),
+                  let value = Int(String(decoding: portText, as: UTF8.self)), value >= 1, value <= 65_535 else { return nil }
+            port = value
+        }
+        var tail = Array(rest[authorityLength...])
+        if tail.first != 0x2f { tail.insert(0x2f, at: 0) }
+        let canonical = Array((secure ? "wss://" : "ws://").utf8) + host.map(lowered) + Array(":\(port)".utf8) + tail
+        return String(decoding: canonical, as: UTF8.self)
     }
 }
 

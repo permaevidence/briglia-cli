@@ -37,6 +37,13 @@ struct PhoneLinkSelftest: ParsableCommand {
         for name in BrigliaLinkSelfCheck.vectorFileNames {
             if let data = try? Data(contentsOf: directory.appendingPathComponent(name)) { files[name] = Array(data) }
         }
+        // Everything else in the directory is handed over by name only, so
+        // the `pins` group can refuse a file nobody pinned. Dot files (the
+        // Finder's) are not vector files.
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        where files[name] == nil && !name.hasPrefix(".") {
+            files[name] = []
+        }
         if files.isEmpty {
             print("✖ no vector file found in \(directory.path) (pass --vectors <repository>/BrigliaLink/Vectors)")
             throw ExitCode(1)

@@ -25,9 +25,11 @@ regexes = [
 # Published cryptographic test vectors and fixtures of the phone link
 # (BrigliaLink/Vectors): BIP-340 and NIP-44 test keys, the example keys
 # printed in NIP-59 and NIP-17, and keys derived from labels by SHA-256.
-# None is a credential. The files cannot be used to smuggle one either: the
-# selftest pins the SHA-256 of every file there (SelfCheck+Pins.swift), so
-# any change to them fails `__phonelink-selftest` and smoke.
+# None is a credential. The exclusion names the six files exactly, not the
+# directory: a new file there is scanned like any other. The selftest pins the
+# SHA-256 of these six (SelfCheck+Pins.swift), so a change to one of them
+# fails `__phonelink-selftest` and smoke, and it refuses any other file in
+# that directory; the pins are not a scan for credentials.
 paths = [
-    '''^BrigliaLink/Vectors/''',
+    '''^BrigliaLink/Vectors/(bip340-test-vectors\.csv|nip44\.vectors\.json|rfc8439-chacha20\.json|nip-examples\.json|cross-python\.json|cross-swift\.json)$''',
 ]
