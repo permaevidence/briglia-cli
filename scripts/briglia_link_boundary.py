@@ -28,13 +28,19 @@ all seen. The rules:
 
   * a bare call (`name(`, not through `.`) must be to something declared in
     BrigliaLink or on the CALLABLE allowlist. The C library is too large to
-    list, so every C function is refused by default when called directly.
+    list, so every C function is refused by default when called directly;
+  * a name reached through a module (`Foundation.x`, `Swift.x`, …) is held
+    to the same allowlist, called or not: module qualification is not a way
+    around the bare-call rule;
+  * a capitalized name that is not a member must be declared in BrigliaLink
+    or be an allowed type: an unlisted Foundation type is refused by default.
 
 What a text check cannot do (stated so nobody mistakes it for a sandbox): it
-does not resolve types or scopes. A member of an allowed type that does I/O
-under a name not on the forbidden list would pass; so would a C function
-passed around as a bare reference under a name not on the list, or called
-under a name that BrigliaLink also declares somewhere (a decoy). The lists
+does not resolve types or scopes. Three things would pass: a member of an
+ALLOWED type that does I/O under a name not on the forbidden list; a
+lower-case C function that is only referenced, not called (`let f = name`),
+under a name not on the list; and a call under a name that BrigliaLink also
+declares somewhere (a decoy). The lists
 are reviewed whenever BrigliaLink gains an import. The compensating controls are the import and
 attribute allowlists, which close the generic escape routes (other modules,
 foreign symbols, the Objective-C runtime), and the stage reviews of every
@@ -76,7 +82,8 @@ FORBIDDEN = {
     "fgetc", "fputc", "gets", "getline", "getdelim", "scanf", "fscanf", "perror", "tmpfile", "tmpnam", "mktemp",
     "mkstemp", "rewind", "fseek", "ftell", "ungetc", "getw", "putw", "getchar_unlocked", "putchar_unlocked",
     "getc_unlocked", "putc_unlocked", "lseek", "fsync", "sync", "kill", "signal", "raise", "exit", "_exit",
-    "atexit", "fopen", "fdopen", "freopen", "fwrite", "fread", "fgets",
+    "atexit", "putwchar", "getwchar", "fputwc", "fgetwc", "putwc", "getwc", "wprintf", "fwprintf", "wscanf",
+    "tcdrain", "tcflush", "tcflow", "tcsetattr", "tcgetattr", "tcsendbreak", "isatty", "ttyname", "fopen", "fdopen", "freopen", "fwrite", "fread", "fgets",
     "fclose", "fflush", "open", "openat", "creat", "read", "write", "pread", "pwrite", "readv", "writev",
     "close", "dup", "dup2", "pipe", "fileno", "socket", "socketpair", "connect", "bind", "listen", "accept",
     "recv", "recvfrom", "recvmsg", "send", "sendto", "sendmsg", "getaddrinfo", "gethostbyname", "mkdir",
@@ -113,7 +120,34 @@ KEYWORDS_BEFORE_PAREN = {
     "fallthrough", "consume", "copy", "borrowing", "consuming", "sending", "each",
 }
 DECLARING = {"func", "struct", "class", "enum", "actor", "protocol", "typealias", "associatedtype", "case",
-             "let", "var", "for", "extension"}
+             "let", "var", "for"}
+
+# A name reached through a MODULE (`Foundation.x`, `Swift.x`, `CryptoKit.x`) is
+# a global of that module, not a member of a value, so it is held to the same
+# allowlist as a bare call, whether it is called or only referenced. P256K is
+# exempt: it is also the name of that package's namespace type, and the
+# package is pure computation.
+QUALIFYING_MODULES = (MODULE_NAMES | {"Darwin", "Glibc", "Musl"}) - {"P256K"}
+QUALIFIED_OK = {"SHA256", "SHA384", "SHA512", "HMAC", "HKDF", "SymmetricKey", "AES", "ChaChaPoly"}
+
+# TYPE NAMES are an allowlist too. A capitalized identifier that is not a
+# member (`x.Name`) must be declared in BrigliaLink, be an allowed module, or
+# be on this list. So a Foundation type nobody listed (FileWrapper,
+# NotificationCenter, Timer, …) is refused by default, also when it only
+# appears in a type annotation.
+TYPE_OK = {
+    "Error", "Sendable", "Equatable", "Hashable", "Comparable", "Codable", "Encodable", "Decodable", "CodingKey",
+    "Identifiable", "CustomStringConvertible", "Sequence", "Collection", "RandomAccessCollection",
+    "MutableCollection", "BidirectionalCollection", "RangeReplaceableCollection", "IteratorProtocol",
+    "ContiguousBytes", "DataProtocol", "FixedWidthInteger", "BinaryInteger", "UnsignedInteger", "RawRepresentable",
+    "CaseIterable", "OptionSet", "Never", "Void", "Any", "AnyObject", "AnyHashable", "Optional", "Result",
+    "Unicode", "UTF8", "StaticString", "MemoryLayout", "RandomNumberGenerator", "TimeInterval",
+    "UnsafeRawBufferPointer", "UnsafeMutableRawBufferPointer", "UnsafeBufferPointer", "UnsafeMutableBufferPointer",
+    "UnsafePointer", "UnsafeMutablePointer", "UnsafeRawPointer", "UnsafeMutableRawPointer",
+    "JSONSerialization", "NSNull", "NSNumber", "DecodingError", "EncodingError", "CryptoKitError",
+    "Element", "Index", "Key", "Value", "Iterator", "SubSequence", "T", "U", "V", "D", "S", "E", "Bytes",
+    "DEBUG",
+}
 
 MEMBER_ONLY = {"remove"}                       # allowed as `value.remove(…)` only
 CONTENTS_OF_CALLERS = {"append", "insert"}     # `x.append(contentsOf:` / `x.insert(contentsOf:`
@@ -258,6 +292,10 @@ def check_source(text, declared=None):
             if prev == "@":
                 continue    # reported by the attribute rule
             found.append((line, "name", tok))
+        elif (prev == "." and prev2 in QUALIFYING_MODULES and IDENT.fullmatch(tok)
+              and tok not in CALLABLE and tok not in QUALIFIED_OK
+              and not (prev2 == "BrigliaLink" and tok in declared)):
+            found.append((line, "qualified", f"{prev2}.{tok} is not an allowed name of that module"))
         elif tok in MEMBER_ONLY:
             on_value = (prev == "." and prev2 not in MODULE_NAMES
                         and (IDENT.fullmatch(prev2 or "") is not None or prev2 in (")", "]", "?", "!")))
@@ -266,6 +304,9 @@ def check_source(text, declared=None):
         elif tok == "contentsOf":
             if not (prev == "(" and prev2 in CONTENTS_OF_CALLERS and nxt == ":"):
                 found.append((line, "name", "contentsOf (only append(contentsOf:) / insert(contentsOf:))"))
+        elif (tok[:1].isupper() and prev not in (".", "@", "#") and tok not in declared and tok not in CALLABLE
+              and tok not in TYPE_OK and tok not in QUALIFIED_OK and tok not in ALLOWED_IMPORTS and tok != "Swift"):
+            found.append((line, "type", tok + " is neither declared in BrigliaLink nor an allowed type"))
         elif (nxt == "(" and prev not in (".", "@", "#") and IDENT.fullmatch(tok)
               and tok not in KEYWORDS_BEFORE_PAREN and not tok.startswith("$")
               and tok not in declared and tok not in CALLABLE):
@@ -309,6 +350,17 @@ BREAKS = [
     ("the same in a raw string (Codex S0 r3)", r'let message = #"side effect: \#(/* ) */Swift.print(42))"#'),
     ("nested block comment inside an interpolation", r'let message = "x \(/* a /* ) */ b ) */ getenv("HOME"))"'),
     ("line comment inside a multi-line interpolation", 'let m = """\n  \\(1 // )\n  + Int(getchar()))\n  """'),
+    ("module-qualified wide-character output (Codex S0 r4)", "_ = Foundation.putwchar(65)"),
+    ("module-qualified wide-character input (Codex S0 r4)", "let byte = Foundation.getwchar()"),
+    ("module-qualified terminal call (Codex S0 r4)", "_ = Foundation.tcdrain(0)"),
+    ("module-qualified C function nobody listed", "let t = Foundation.clock_gettime_nsec_np(1)"),
+    ("module-qualified reference to a C function nobody listed", "let f = Foundation.mach_absolute_time"),
+    ("module-qualified type nobody listed", "let c = Foundation.NotificationCenter.default"),
+    ("unlisted type in an annotation, used through implicit members", "let w: FileWrapper = try .init(url: u, options: [])\nlet d = w.regularFileContents"),
+    ("unlisted type as a bare reference", "let c: NotificationCenter = .default"),
+    ("unlisted type in a generic argument", "var t: Array<Timer> = []"),
+    ("unlisted type behind a typealias", "typealias W = FileWrapper"),
+    ("extension of an unlisted type", "extension FileWrapper { }"),
     ("C standard input (Codex S0 r3)", "let byte = getchar()"),
     ("C standard output (Codex S0 r3)", "_ = putchar(65)"),
     ("a C function nobody listed", "let t = clock_gettime_nsec_np(1)"),
@@ -350,6 +402,8 @@ import Crypto
 // print(x), FileManager and import NIOCore in a comment
 /* open("/tmp/x") in a block comment
    spanning lines */
+protocol Connection { func transmit(_ frame: [UInt8]); func shut() }
+extension Array where Element == UInt8 { var hexText: String { map { String(format: "%02x", $0) }.joined() } }
 public enum Sample {
     static let note = "print(secret) and URLSession inside a string"
     static let text = """
@@ -367,6 +421,8 @@ public enum Sample {
     @available(macOS 14, *)
     func label(_ value: [UInt8]) -> String { "hex \(value.map { String(format: "%02x", $0) }.joined())" }
     func relay(_ c: Connection) { c.transmit(frame); c.shut() }
+    func digest(_ d: Foundation.Data) -> Int { Swift.max(CryptoKit.SHA256.byteCount, Swift.min(1, 2)) }
+    func key() throws -> P256K.Schnorr.PrivateKey { try P256K.Schnorr.PrivateKey(dataRepresentation: [1]) }
 }
 '''
 
