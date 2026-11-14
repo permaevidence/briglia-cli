@@ -52,7 +52,9 @@ public enum RelayAuth {
         guard let mine = canonicalRelay(relayURL), let theirs = canonicalRelay(claimedRelay), LinkText.same(mine, theirs) else {
             throw Failure.relayMismatch
         }
-        guard abs(event.createdAt - now) <= toleranceSeconds else { throw Failure.stale }
+        // No overflow whatever clock value the caller passes.
+        let (difference, overflow) = event.createdAt.subtractingReportingOverflow(now)
+        guard !overflow, difference.magnitude <= UInt64(toleranceSeconds) else { throw Failure.stale }
         return signer
     }
 

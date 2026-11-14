@@ -122,6 +122,12 @@ extension BrigliaLinkSelfCheck {
         let nearZero = try? GiftWrap.wrap(rumor, author: parcel.author, recipient: parcel.recipient.publicKey, delivery: .ephemeral, now: 100, entropy: &early)
         log.check("GT4 the date never goes below zero", nearZero?.createdAt == 0)
         log.check("GT5 the rumor keeps the real time", (try? parcel.unwrap(wrap))?.rumor.createdAt == parcel.now)
+        var entropyAgain = SystemEntropy()
+        for (index, clock) in [Int64(-1), Int64.max, Int64.min, EventBody.maximumTimestamp].enumerated() {
+            log.refused("GT6 a clock value no event can carry is refused, not computed with (case \(index + 1))", GiftWrap.Failure.clock) {
+                _ = try GiftWrap.wrap(rumor, author: parcel.author, recipient: parcel.recipient.publicKey, delivery: .durable, now: clock, entropy: &entropyAgain)
+            }
+        }
     }
 
     private static func checkWrapRefusals(_ log: CheckLog, _ parcel: CheckParcel) {

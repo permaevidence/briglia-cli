@@ -59,6 +59,8 @@ public enum GiftWrap {
 
     public enum Failure: Error, Equatable, Sendable {
         // building
+        /// `now` is negative or beyond what an event can carry.
+        case clock
         case rumorAuthorMismatch
         case rumorTooLarge
         case sealTooLarge
@@ -122,6 +124,7 @@ public enum GiftWrap {
         _ rumor: NostrRumor, author: LinkSecretKey, recipient: LinkPublicKey, delivery: Delivery,
         now: Int64, entropy: inout some LinkEntropySource
     ) throws -> NostrEvent {
+        guard now >= 0, now <= EventBody.maximumTimestamp - LinkLimits.durableLifetimeSeconds else { throw Failure.clock }
         let seal = try makeSeal(rumor, author: author, recipient: recipient, now: now, entropy: &entropy)
         let sealText = seal.encoded()
         guard sealText.utf8.count <= LinkLimits.layerPlaintextBytes else { throw Failure.sealTooLarge }

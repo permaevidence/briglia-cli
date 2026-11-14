@@ -194,6 +194,11 @@ extension BrigliaLinkSelfCheck {
         log.refused("AU8 a response from more than ten minutes ahead is refused", RelayAuth.Failure.stale) {
             _ = try RelayAuth.verify(response, challenge: "c-123", relayURL: relay, now: now - 601)
         }
+        for (index, clock) in [Int64.min, Int64.max].enumerated() {
+            log.refused("AU8 an absurd clock value is refused without overflow (case \(index + 1))", RelayAuth.Failure.stale) {
+                _ = try RelayAuth.verify(response, challenge: "c-123", relayURL: relay, now: clock)
+            }
+        }
         log.accepted("AU9 exactly ten minutes is still accepted") {
             try RelayAuth.verify(response, challenge: "c-123", relayURL: relay, now: now + 600) == secret.publicKey
         }

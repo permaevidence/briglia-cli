@@ -117,7 +117,7 @@ BREAKS = [
     # ---- AUTH, deletion, expiration
     ("A1 the challenge is not compared", "AU4", RELAY, "        guard LinkText.same(claimedChallenge, challenge) else { throw Failure.challengeMismatch }\n", "        _ = claimedChallenge\n", "events"),
     ("A2 the relay address is not compared", "AU5", RELAY, "let theirs = canonicalRelay(claimedRelay), LinkText.same(mine, theirs) else {", "let theirs = canonicalRelay(claimedRelay), !mine.isEmpty, !theirs.isEmpty else {", "events"),
-    ("A3 an old AUTH response is accepted", "AU7", RELAY, "        guard abs(event.createdAt - now) <= toleranceSeconds else { throw Failure.stale }\n", "", "events"),
+    ("A3 an old AUTH response is accepted", "AU7", RELAY, "        guard !overflow, difference.magnitude <= UInt64(toleranceSeconds) else { throw Failure.stale }\n", "        _ = (difference, overflow)\n", "events"),
     ("A4 any kind is accepted as an AUTH response", "AU10", RELAY, "        guard event.kind == kind else { throw Failure.wrongKind }\n        let signer: LinkPublicKey", "        let signer: LinkPublicKey", "events"),
     ("A5 the AUTH response is not verified", "AU12", RELAY, "            signer = try event.verify()\n        } catch let failure as NostrFailure {\n            throw Failure.invalid(failure)", "            signer = try LinkPublicKey(hex: event.pubkey)\n        } catch let failure as NostrFailure {\n            throw Failure.invalid(failure)", "events"),
     ("A6 the AUTH response has another kind", "AU1", RELAY, "public static let kind = 22242", "public static let kind = 22243", "events"),
@@ -150,6 +150,8 @@ BREAKS = [
     ("G19 an event of any kind is opened as a gift wrap", "GR5", WRAP, "        guard wrap.kind == durableKind || wrap.kind == ephemeralKind else { throw Failure.notAGiftWrap }\n", "", "giftwrap"),
     ("G20 a rumor by someone else is sealed under the author's name", "GW11", WRAP, "        guard LinkText.same(rumor.pubkey, author.publicKey.hex) else { throw Failure.rumorAuthorMismatch }\n", "", "giftwrap"),
     ("G21 the wrap limit is 600,000 bytes", "LM3", WRAP, "public static let wrapBytes = 60_000", "public static let wrapBytes = 600_000", "limits"),
+    ("G22 the clock bound leaves no room for the expiration", "GT6", WRAP, "guard now >= 0, now <= EventBody.maximumTimestamp - LinkLimits.durableLifetimeSeconds else { throw Failure.clock }", "guard now >= 0, now <= EventBody.maximumTimestamp else { throw Failure.clock }", "giftwrap"),
+    ("G23 a negative clock is accepted", "GT6", WRAP, "guard now >= 0, now <= EventBody.maximumTimestamp - LinkLimits.durableLifetimeSeconds else { throw Failure.clock }", "guard now >= -1, now <= EventBody.maximumTimestamp - LinkLimits.durableLifetimeSeconds else { throw Failure.clock }", "giftwrap"),
     # ---- NIP-17 rumors
     ("M1 a chat rumor for someone else is read", "DM3", DM, "        guard rumor.kind == chatKind else { throw Failure.wrongKind }\n        try requireRecipient(rumor, recipient)\n", "        guard rumor.kind == chatKind else { throw Failure.wrongKind }\n", "messages"),
     ("M2 any file encryption algorithm is accepted", "DF4", DM, '        guard LinkText.same(try single("encryption-algorithm"), fileEncryption) else {', '        guard !(try single("encryption-algorithm")).isEmpty else {', "messages"),
