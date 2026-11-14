@@ -57,6 +57,13 @@ extension MidturnHarness {
             await manager._testDispatchUser(user("IT2 no message id"))
             try? await Task.sleep(nanoseconds: 300_000_000)
             check("IT2d a queued message without a Telegram message id gets no 👀", tg.reactions.isEmpty && manager._testQueue.count == 3)
+            // The carrier rule is off for Telegram: the same built message
+            // given twice is queued twice, as before (no id check).
+            let dup = user("IT2 the same message twice")
+            await manager._testDispatchUser(dup)
+            await manager._testDispatchUser(dup)
+            check("IT2e rule off: the same message given twice is queued twice (no id check on Telegram's path)",
+                  manager._testQueue.filter { $0.id == dup.id }.count == 2 && manager._testQueue.count == 5)
             manager._testSetActiveRunPlaceholder(false)
         }
         // IT3: idle, the history save fails: Telegram processes the message

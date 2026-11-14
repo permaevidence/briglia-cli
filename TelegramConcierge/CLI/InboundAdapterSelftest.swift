@@ -18,6 +18,9 @@ import FoundationNetworking
 ///   is saved" on and off, and no Telegram request from the core.
 /// - `telegram`: the same points through the real Telegram update handler
 ///   (answered in process): Telegram's behaviour before S1, pinned.
+/// - `uncertain`: a write that fails after it replaced the file. The item is
+///   taken back out on disk too and the outcome follows what the file holds
+///   when read back; what a restart does with an item left in a file.
 /// - `voice`, `signin`: the neutral halves send nothing themselves.
 /// - `hostile`: a queued item carrying the reserved prefix reaches the
 ///   provider neutralized.
@@ -153,6 +156,9 @@ extension MidturnHarness {
             TelegramBotService.transportOverrideForTesting = nil
             OpenAITranscriptionService.overrideForTesting = nil
             ConversationManager.heldQueueWriteFaultForTesting = false
+            ConversationManager.heldQueuePostWriteFaultForTesting = nil
+            ConversationManager.historyWriteFaultForTesting = nil
+            ConversationManager.historyPostWriteFaultForTesting = nil
         }
         try configureProvider()
         // No manager of this battery polls. A manager auto-starts its poller
@@ -165,6 +171,9 @@ extension MidturnHarness {
         if section("core") { try await inboundCoreIdleSection() }
         if section("core") { try await inboundCoreBusySection() }
         if section("core") { try await inboundCoreHeldSection() }
+        if section("uncertain") { try await inboundUncertainIdleSection() }
+        if section("uncertain") { try await inboundUncertainBusySection() }
+        if section("uncertain") { try await inboundUncertainHeldSection() }
         if section("telegram") { try await inboundTelegramAcceptSection() }
         if section("telegram") { try await inboundTelegramHeldSection() }
         if section("voice") { try await inboundVoiceSection() }

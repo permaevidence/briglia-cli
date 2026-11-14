@@ -11,6 +11,10 @@ behaviour was already pinned before S1. The repository is never modified;
 every selftest runs offline with temporary XDG roots.
 
 Usage: python3 scripts/inbound_adapter_break_test.py [--keep-build DIR] [--only B1,B2] [--check-anchors]
+
+B39-B47 cover the correction after Codex S1 round 1: a write that fails after
+it replaced the file, the read-back that decides the outcome, and the
+stored-copy check for items under the carrier rule.
 """
 import argparse
 import os
@@ -31,10 +35,10 @@ NEW = "__inbound-adapter-selftest"
 
 IDLE_ON = """            if item.requireSavedCarrier {
                 messages.removeAll { $0.id == userMessage.id }
+                saveConversation()
                 transport.notDurablyAccepted()
-                return .notSaved
-            }
-            transport.notDurablyAccepted()
+"""
+IDLE_OFF = """            transport.notDurablyAccepted()
         }
 
         statusMessage = "Generating response..."
@@ -43,11 +47,15 @@ BUSY_ON = """                if item.requireSavedCarrier {
                     pendingMidTurnMessages.removeAll { $0.id == userMessage.id }
                     persistPendingMidTurnQueue()
                     transport.notDurablyAccepted()
-                    return .notSaved
-                }
-                transport.notDurablyAccepted()
+"""
+BUSY_OFF = """                transport.notDurablyAccepted()
             }
             DebugTelemetry.log(
+"""
+HOLD_FAILED = "                return item.requireSavedCarrier ? outcomeAfterFailedQueueWrite(of: userMessage) : .saveUncertain\n"
+STORED_GUARD = """        if item.requireSavedCarrier,
+           pendingMidTurnMessages.contains(where: { $0.id == userMessage.id })
+            || (historyLoadFailure == nil && messages.contains(where: { $0.id == userMessage.id })) {
 """
 
 # (label, failing check label prefix, file, old, new, selftest, group)
@@ -62,16 +70,16 @@ BREAKS = [
     ("B4 rule on, busy: the unsaved item is left in the queue", "IC7b", CORE,
      BUSY_ON, BUSY_ON.replace("                    pendingMidTurnMessages.removeAll { $0.id == userMessage.id }\n", ""), NEW, "core"),
     ("B5 rule on, idle: the transport is not told", "IC3a", CORE,
-     IDLE_ON, IDLE_ON.replace("                transport.notDurablyAccepted()\n                return .notSaved", "                return .notSaved"), NEW, "core"),
+     IDLE_ON, IDLE_ON.replace("                transport.notDurablyAccepted()\n", ""), NEW, "core"),
     # --- the carrier rule OFF is Telegram's contract and must not change
     ("B6 rule off, idle: a failed save no longer starts the turn (Telegram would change)", "IT3b", CORE,
      IDLE_ON, IDLE_ON.replace("if item.requireSavedCarrier {", "if true {"), NEW, "telegram"),
     ("B7 rule off, busy: a failed queue write drops the message (Telegram would change)", "IT4b", CORE,
      BUSY_ON, BUSY_ON.replace("if item.requireSavedCarrier {", "if true {"), NEW, "telegram"),
     ("B8 idle: a failed save no longer blocks the update confirmation", "IT3a", CORE,
-     IDLE_ON, IDLE_ON.replace("            transport.notDurablyAccepted()\n        }\n", "        }\n"), NEW, "telegram"),
+     IDLE_OFF, IDLE_OFF.replace("            transport.notDurablyAccepted()\n", ""), NEW, "telegram"),
     ("B9 busy: a failed queue write no longer blocks the update confirmation", "IT4a", CORE,
-     BUSY_ON, BUSY_ON.replace("                transport.notDurablyAccepted()\n            }\n", "            }\n"), NEW, "telegram"),
+     BUSY_OFF, BUSY_OFF.replace("                transport.notDurablyAccepted()\n", ""), NEW, "telegram"),
     ("B10 a failed hold no longer blocks the update confirmation", "IT6", CORE,
      "            guard holdInboundWhileHistoryUnreadable(userMessage) else {\n                transport.notDurablyAccepted()\n",
      "            guard holdInboundWhileHistoryUnreadable(userMessage) else {\n", NEW, "telegram"),
@@ -151,6 +159,27 @@ BREAKS = [
     ("B38 sign-in core: every paste is reported as taken by a sign-in (no reply)", "IS1a", SIWC,
      "            reportedBySignIn: hadNotifier && !SIWCFlow.shared.isWaiting && SIWCFlow.shared.lastFinishNotified)",
      "            reportedBySignIn: true)", NEW, "signin"),
+    # --- a write that fails after it replaced the file (Codex S1 round 1)
+    ("B39 rule on, idle: the rejected item is not taken back out of the file", "IU1a", CORE,
+     IDLE_ON, IDLE_ON.replace("                saveConversation()\n", ""), NEW, "uncertain"),
+    ("B40 rule on, busy: the rejected item is not taken back out of the queue file", "IU5a", CORE,
+     BUSY_ON, BUSY_ON.replace("                    persistPendingMidTurnQueue()\n", ""), NEW, "uncertain"),
+    ("B41 a store file that cannot be read back is read as absent", "IU4", CORE,
+     "              let stored = try? JSONDecoder().decode([Stored].self, from: data) else { return nil }",
+     "              let stored = try? JSONDecoder().decode([Stored].self, from: data) else { return [] }", NEW, "uncertain"),
+    ("B42 the outcome ignores what the file holds: always notSaved", "IU2a", CORE,
+     "        return storedIds.contains(message.id) ? .saveUncertain : .notSaved",
+     "        return .notSaved", NEW, "uncertain"),
+    ("B43 rule on, failed hold: notSaved without reading the queue file back", "IU8a", CORE,
+     HOLD_FAILED, "                return .notSaved\n", NEW, "uncertain"),
+    ("B44 rule on, failed hold: always uncertain, the queue file is never read back", "IC8c rule on", CORE,
+     HOLD_FAILED, "                return .saveUncertain\n", NEW, "core"),
+    ("B45 rule on: an item a store already holds is taken a second time", "IU7c", CORE,
+     STORED_GUARD, STORED_GUARD.replace("if item.requireSavedCarrier,", "if false,"), NEW, "uncertain"),
+    ("B46 rule on: only the queue is checked for a stored copy, not history", "IU3c", CORE,
+     STORED_GUARD, STORED_GUARD.replace("(historyLoadFailure == nil && messages.contains(where: { $0.id == userMessage.id }))", "false"), NEW, "uncertain"),
+    ("B47 the stored-copy check also applies with the rule off (Telegram would change)", "IT2e", CORE,
+     STORED_GUARD, STORED_GUARD.replace("if item.requireSavedCarrier,", "if true,"), NEW, "telegram"),
 ]
 
 

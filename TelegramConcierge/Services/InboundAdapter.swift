@@ -30,8 +30,9 @@ struct InboundItem {
     /// "Nothing starts before the carrier is saved." Off (Telegram): a failed
     /// save is reported through `InboundTransport.notDurablyAccepted` and the
     /// item is processed anyway, because the transport re-delivers it. On: a
-    /// failed save takes the item back out and nothing starts; the outcome is
-    /// `.notSaved`.
+    /// failed save takes the item back out, in memory and on disk, and
+    /// nothing starts; the outcome is `.notSaved` when the store's file was
+    /// read back without the item and `.saveUncertain` otherwise.
     let requireSavedCarrier: Bool
 
     /// Where the item came from. Never inferred by the core.
@@ -98,9 +99,24 @@ enum InboundAcceptance: Equatable {
     case queuedForRunningTurn(saved: Bool)
     /// Held in the durable queue until history can be read again.
     case heldUntilHistoryLoads
-    /// A needed write failed; the item was taken back out and nothing was
-    /// started or kept.
+    /// A needed write failed and the item is verifiably in no store: it is
+    /// not in memory, and its store's file was read back without it. Nothing
+    /// was started. Sending the same item again is safe.
     case notSaved
+    /// A needed write failed and the item's absence from its store's file is
+    /// not established: the file still holds it (a write can fail after it
+    /// replaced the file), the file cannot be read, or — with the carrier
+    /// rule off — it was not checked. The item is not in memory and nothing
+    /// was started in this process. The file may still hold it: the next
+    /// rewrite of that store drops it; a restart before that loads it like
+    /// any stored message. It must be reconciled by looking the item up
+    /// (`InboundItem.message.id`), never sent again blind.
+    case saveUncertain
+    /// Only with the carrier rule on, whose items keep their id across
+    /// resends: history or the queue already holds this item (it was accepted
+    /// before, or a restart loaded a copy whose save had been uncertain).
+    /// Nothing was added or started; the stored copy is the item.
+    case alreadyStored
     /// Refused; nothing was started or kept.
     case refused(InboundRefusal)
 }

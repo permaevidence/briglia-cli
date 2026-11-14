@@ -47,11 +47,12 @@ extension MidturnHarness {
                   server.completeRequests.count == 1 && manager._testMessages.contains { $0.id == item.message.id },
                   "requests \(server.completeRequests.count)")
         }
-        // IC3: idle, the save fails, carrier rule ON; then storage is
-        // repaired and the same item is sent again.
+        // IC3: idle, the save fails before the file is touched, carrier
+        // rule ON; then storage works again and the same item is sent again.
         do {
             let manager = await freshManager()
-            try inboundBreakHistory()
+            ConversationManager.historyWriteFaultForTesting = { throw CocoaError(.fileWriteUnknown) }
+            defer { ConversationManager.historyWriteFaultForTesting = nil }
             server.script([Self.chatText("IC3 answered once")])
             let log = InboundTransportLog()
             let item = InboundItem(content: "IC3 must be saved first", origin: origin, requireSavedCarrier: true)
@@ -62,14 +63,18 @@ extension MidturnHarness {
             check("IC3b rule on, failed save: nothing starts — no turn, no model request",
                   !manager._testIsActive && server.completeRequests.isEmpty,
                   "active \(manager._testIsActive) requests \(server.completeRequests.count)")
-            check("IC3c rule on, failed save: the item is taken back out of history",
-                  !manager._testMessages.contains { $0.id == item.message.id })
-            inboundRepairHistory()
+            check("IC3c rule on, failed save: the item is taken back out of history, and the file was read back without it",
+                  !manager._testMessages.contains { $0.id == item.message.id }
+                    && ConversationManager.storedMessageIds(at: inboundHistoryURL)?.contains(item.message.id) == false)
+            ConversationManager.historyWriteFaultForTesting = nil
             let retry = InboundTransportLog()
             let second = await manager.acceptInbound(item, via: retry.transport())
             _ = await manager._testAwaitIdle()
             check("IC3d after repair the same item is accepted: startedTurn(saved), no callback",
                   second == .startedTurn(saved: true) && retry.events.isEmpty, "\(second) \(retry.events)")
+            let third = await manager.acceptInbound(item, via: InboundTransportLog().transport())
+            check("IC3f the same item once more after it was accepted: alreadyStored, nothing starts",
+                  third == .alreadyStored && !manager._testIsActive, "\(third)")
             check("IC3e save fails → resend ends in exactly one acceptance: one request, one saved copy",
                   server.completeRequests.count == 1
                     && inboundSavedHistory().filter { $0.id == item.message.id }.count == 1
@@ -112,6 +117,16 @@ extension MidturnHarness {
                     && manager.midTurnGeneration[item.message.id] != nil)
             check("IC5c busy: the core sends no Telegram reaction or message itself",
                   tg.adapterCalls.isEmpty && server.completeRequests.isEmpty, "\(tg.adapterCalls)")
+            // The same message again: rule off (Telegram's contract) takes
+            // it as given; an item under the carrier rule that the queue
+            // already holds is never taken twice.
+            let twice = InboundTransportLog()
+            let kept = InboundItem(content: "IC5 safely queued once", origin: origin, requireSavedCarrier: true)
+            let firstTime = await manager.acceptInbound(kept, via: InboundTransportLog().transport())
+            let secondTime = await manager.acceptInbound(kept, via: twice.transport())
+            check("IC5d rule on, the same item again while it is queued: alreadyStored, no callback, one copy",
+                  firstTime == .queuedForRunningTurn(saved: true) && secondTime == .alreadyStored && twice.events.isEmpty
+                    && manager._testQueue.filter { $0.id == kept.message.id }.count == 1, "\(secondTime) \(twice.events)")
             manager._testSetActiveRunPlaceholder(false)
         }
         // IC6: busy, the queue write fails, carrier rule OFF.
@@ -186,8 +201,10 @@ extension MidturnHarness {
             let lost = InboundItem(content: "IC8 cannot even be held", origin: origin, requireSavedCarrier: on)
             let second = await manager.acceptInbound(lost, via: failing.transport())
             ConversationManager.heldQueueWriteFaultForTesting = false
-            check("IC8c rule \(rule), the hold write fails: notSaved, the transport is told, nothing else is called",
-                  second == .notSaved && failing.events == ["notDurablyAccepted"], "\(second) \(failing.events)")
+            // Rule on: the queue file is read back (it holds only the
+            // earlier message) → notSaved. Rule off: not checked → uncertain.
+            check("IC8c rule \(rule), the hold write fails: \(on ? "notSaved (read back)" : "saveUncertain (not checked)"), the transport is told, nothing else is called",
+                  second == (on ? .notSaved : .saveUncertain) && failing.events == ["notDurablyAccepted"], "\(second) \(failing.events)")
             check("IC8d rule \(rule), the hold write fails: the earlier held message is still the only one",
                   manager._testQueue.map(\.id) == [item.message.id] && queuedIds(manager) == [item.message.id])
         }

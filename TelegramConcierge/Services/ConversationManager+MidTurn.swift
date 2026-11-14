@@ -352,6 +352,7 @@ extension ConversationManager {
             if Self.heldQueueWriteFaultForTesting { throw CocoaError(.fileWriteUnknown) }
             let data = try JSONEncoder().encode(pendingMidTurnMessages)
             try PrivateStorage.writeAtomically(data, to: pendingMidTurnFileURL)
+            try Self.heldQueuePostWriteFaultForTesting?()
             return true
         } catch {
             print("[ConversationManager] FAILED to mirror mid-turn queue to disk: \(error)")

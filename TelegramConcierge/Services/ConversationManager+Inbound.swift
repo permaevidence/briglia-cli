@@ -538,6 +538,15 @@ extension ConversationManager {
     /// through `dispatchUserTurn` (ConversationManager+TelegramInbound.swift).
     func acceptInbound(_ item: InboundItem, via transport: InboundTransport) async -> InboundAcceptance {
         let userMessage = item.message
+        // An item under the carrier rule keeps its id across resends, and a
+        // copy whose save was uncertain can come back from disk at a
+        // restart: one that the queue or (readable) history already holds is
+        // never taken a second time.
+        if item.requireSavedCarrier,
+           pendingMidTurnMessages.contains(where: { $0.id == userMessage.id })
+            || (historyLoadFailure == nil && messages.contains(where: { $0.id == userMessage.id })) {
+            return .alreadyStored
+        }
         // Unreadable history (1a round 4): hold, never run. The message goes
         // to the durable mid-turn queue file — the update is then confirmed
         // like any queued message, so polling (and /status, /restart,
@@ -547,7 +556,10 @@ extension ConversationManager {
         if historyLoadFailure != nil {
             guard holdInboundWhileHistoryUnreadable(userMessage) else {
                 transport.notDurablyAccepted()
-                return .notSaved
+                // The hold rolled itself back; whether the queue file still
+                // has the item is read back only for a transport without
+                // re-delivery.
+                return item.requireSavedCarrier ? outcomeAfterFailedQueueWrite(of: userMessage) : .saveUncertain
             }
             await transport.heldUntilHistoryLoads(userMessage)
             return .heldUntilHistoryLoads
@@ -567,13 +579,15 @@ extension ConversationManager {
             let persisted = persistPendingMidTurnQueue()
             if !persisted {
                 // A transport without re-delivery (`requireSavedCarrier`):
-                // the addition is taken back out and can never be consumed
-                // later — the app socket's rule (`sendFromApp`).
+                // the addition is taken back out, in memory and — because a
+                // write can fail after it replaced the file — on disk, so it
+                // can never be consumed later. The outcome is decided by
+                // reading the file back, not by the rewrite's own result.
                 if item.requireSavedCarrier {
                     pendingMidTurnMessages.removeAll { $0.id == userMessage.id }
                     persistPendingMidTurnQueue()
                     transport.notDurablyAccepted()
-                    return .notSaved
+                    return outcomeAfterFailedQueueWrite(of: userMessage)
                 }
                 transport.notDurablyAccepted()
             }
@@ -596,10 +610,14 @@ extension ConversationManager {
         let saved = saveConversation()
         if !saved {
             // `requireSavedCarrier`: no turn starts on an unsaved message.
+            // It is taken back out of memory and, with a second save, out
+            // of the file the failed write may already have replaced; the
+            // outcome is decided by reading the file back.
             if item.requireSavedCarrier {
                 messages.removeAll { $0.id == userMessage.id }
+                saveConversation()
                 transport.notDurablyAccepted()
-                return .notSaved
+                return outcomeAfterFailedSave(storedIds: Self.storedMessageIds(at: conversationFileURL), of: userMessage)
             }
             transport.notDurablyAccepted()
         }
@@ -607,6 +625,30 @@ extension ConversationManager {
         statusMessage = "Generating response..."
         startActiveProcessing(for: userMessage)
         return .startedTurn(saved: saved)
+    }
+
+    /// After a failed save with the carrier rule on: `.notSaved` only when
+    /// the store's file was read back (or does not exist) and does not hold
+    /// the item; a file that holds it, or cannot be read, is `.saveUncertain`.
+    private func outcomeAfterFailedSave(storedIds: Set<UUID>?, of message: Message) -> InboundAcceptance {
+        guard let storedIds else { return .saveUncertain }
+        return storedIds.contains(message.id) ? .saveUncertain : .notSaved
+    }
+
+    private func outcomeAfterFailedQueueWrite(of message: Message) -> InboundAcceptance {
+        outcomeAfterFailedSave(storedIds: Self.storedMessageIds(at: pendingMidTurnFileURL), of: message)
+    }
+
+    /// The ids of the messages a store's file holds right now: empty when
+    /// the file does not exist, nil when it exists and cannot be read or
+    /// decoded. Reads only; the ids are all it decodes.
+    static func storedMessageIds(at url: URL) -> Set<UUID>? {
+        struct Stored: Decodable { let id: UUID }
+        var st = stat()
+        if lstat(url.path, &st) != 0 { return errno == ENOENT ? [] : nil }
+        guard let data = try? Data(contentsOf: url),
+              let stored = try? JSONDecoder().decode([Stored].self, from: data) else { return nil }
+        return Set(stored.map(\.id))
     }
 
     /// Transcribe an inbound voice note that the transport has already

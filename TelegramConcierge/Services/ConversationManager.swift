@@ -1032,6 +1032,9 @@ class ConversationManager: ObservableObject {
     /// Selftest seam: while set, the non-empty queue write fails before
     /// touching the file (as a failed atomic write does).
     nonisolated(unsafe) static var heldQueueWriteFaultForTesting = false
+    /// Selftest seam: throw AFTER the queue file was replaced (a failed
+    /// post-rename fsync: the disk holds the new queue, the call fails).
+    nonisolated(unsafe) static var heldQueuePostWriteFaultForTesting: (() throws -> Void)?
 
     // MARK: - Pending attachment buffer persistence
 
