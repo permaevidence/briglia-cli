@@ -680,6 +680,16 @@ def main():
     check("telegram-audio-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-2500:])
 
+    # 3c5-quater-ter-bis. The inbound adapter (phone channel stage S1): the
+    # transport-neutral core (outcomes, callback points, "nothing starts
+    # before the carrier is saved" on and off, no Telegram request from the
+    # core) and Telegram's unchanged use of it, through the real update
+    # handler. Hermetic; private scratch home and preference domain.
+    result = run_selftest([os.path.abspath(ADA), "__inbound-adapter-selftest"], capture_output=True,
+                          text=True, timeout=600)
+    check("inbound-adapter-selftest", result.returncode == 0,
+          (result.stdout + result.stderr)[-2500:])
+
     # 3c5-quater-quater. /status never lists unknown-charge incidents; one
     # "Paid work paused" line only with a spending limit while paid work is
     # paused; /spend keeps the full list. Private scratch home.

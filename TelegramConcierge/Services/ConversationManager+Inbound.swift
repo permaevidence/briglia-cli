@@ -524,13 +524,20 @@ extension ConversationManager {
         }
     }
 
-    /// Route a fully-built user message: start a turn when idle, or queue it
-    /// for mid-turn delivery when one is already running. Queued messages are
+    /// The transport-neutral inbound core. Route a normalized inbound item:
+    /// start a turn when idle, or queue it for mid-turn delivery when one is
+    /// already running. Queued messages are
     /// NOT appended to history here — they enter `messages` at the moment they
     /// are actually shown to the model (next tool-round boundary, or the
     /// follow-up turn launched when this one ends), so history order always
     /// matches what the model saw.
-    func dispatchUserTurn(_ userMessage: Message, telegramMessageId: Int? = nil) async {
+    ///
+    /// Nothing here knows the transport: what the transport does at each
+    /// point is an `InboundTransport` callback, and the returned
+    /// `InboundAcceptance` says what became of the item. Telegram enters
+    /// through `dispatchUserTurn` (ConversationManager+TelegramInbound.swift).
+    func acceptInbound(_ item: InboundItem, via transport: InboundTransport) async -> InboundAcceptance {
+        let userMessage = item.message
         // Unreadable history (1a round 4): hold, never run. The message goes
         // to the durable mid-turn queue file — the update is then confirmed
         // like any queued message, so polling (and /status, /restart,
@@ -539,17 +546,11 @@ extension ConversationManager {
         // re-delivers it after a restart. No history append, no marker.
         if historyLoadFailure != nil {
             guard holdInboundWhileHistoryUnreadable(userMessage) else {
-                inboundDurabilityFailure = true
-                return
+                transport.notDurablyAccepted()
+                return .notSaved
             }
-            if !historyHoldNoticeSent {
-                historyHoldNoticeSent = true
-                try? await sendText(Self.historyHoldNotice)
-            } else if userMessage.kind == .userText, let telegramMessageId, let chatId = pairedChatId {
-                let service = telegramService
-                Task { try? await service.setMessageReaction(chatId: chatId, messageId: telegramMessageId, emoji: "👀") }
-            }
-            return
+            await transport.heldUntilHistoryLoads(userMessage)
+            return .heldUntilHistoryLoads
         }
         // Unreadable held-message file with readable history (1a round 6):
         // the same refusal as round 5 — the update stays unconfirmed (the
@@ -557,18 +558,24 @@ extension ConversationManager {
         // restart); nothing reaches history, the queue file or a turn. One
         // explanation per process.
         if heldQueueFileProblem != nil {
-            inboundDurabilityFailure = true
-            if !heldQueueRefusalNoticeSent {
-                heldQueueRefusalNoticeSent = true
-                try? await sendText(Self.heldQueueRefusalNotice)
-            }
-            return
+            transport.notDurablyAccepted()
+            await transport.refusedHeldQueueUnreadable()
+            return .refused(.heldQueueUnreadable)
         }
         if activeRunId != nil || activeProcessingTask != nil {
             pendingMidTurnMessages.append(userMessage)
             let persisted = persistPendingMidTurnQueue()
             if !persisted {
-                inboundDurabilityFailure = true
+                // A transport without re-delivery (`requireSavedCarrier`):
+                // the addition is taken back out and can never be consumed
+                // later — the app socket's rule (`sendFromApp`).
+                if item.requireSavedCarrier {
+                    pendingMidTurnMessages.removeAll { $0.id == userMessage.id }
+                    persistPendingMidTurnQueue()
+                    transport.notDurablyAccepted()
+                    return .notSaved
+                }
+                transport.notDurablyAccepted()
             }
             DebugTelemetry.log(
                 .info,
@@ -577,24 +584,69 @@ extension ConversationManager {
             )
             // Mid-turn early wake (§3.1, §3.8): mint the generation and fire
             // the wake after the append and persist. No text acknowledgement
-            // (owner decision): a silent 👀 reaction on Telegram, one attempt,
-            // errors ignored, never parked.
+            // (owner decision): the transport's silent acknowledgement (a 👀
+            // reaction on Telegram, one attempt, errors ignored, never parked).
             noteMidTurnEnqueued(userMessage)
-            if userMessage.kind == .userText, let telegramMessageId, let chatId = pairedChatId {
-                let service = telegramService
-                Task { try? await service.setMessageReaction(chatId: chatId, messageId: telegramMessageId, emoji: "👀") }
-            }
+            transport.queuedForRunningTurn(userMessage)
             statusMessage = "Message queued for in-flight turn"
-            return
+            return .queuedForRunningTurn(saved: persisted)
         }
 
         messages.append(userMessage)
-        if !saveConversation() {
-            inboundDurabilityFailure = true
+        let saved = saveConversation()
+        if !saved {
+            // `requireSavedCarrier`: no turn starts on an unsaved message.
+            if item.requireSavedCarrier {
+                messages.removeAll { $0.id == userMessage.id }
+                transport.notDurablyAccepted()
+                return .notSaved
+            }
+            transport.notDurablyAccepted()
         }
 
         statusMessage = "Generating response..."
         startActiveProcessing(for: userMessage)
+        return .startedTurn(saved: saved)
+    }
+
+    /// Transcribe an inbound voice note that the transport has already
+    /// stored at `audioURL`, with the provider the caller resolved before it
+    /// fetched the file. Transport-neutral: a failure comes back as the
+    /// notice the sender must be told; sending it is the transport's.
+    func transcribeInboundVoice(at audioURL: URL, provider transcriptionProvider: VoiceTranscriptionProvider) async -> InboundVoiceResult {
+        let transcription: String?
+        var transcriptionFailureReason: String?
+        switch transcriptionProvider {
+        case .openAI:
+            let transcriptionRoute = MediaRouting.transcription
+            let apiKey = transcriptionRoute.key
+            guard !apiKey.isEmpty else {
+                self.error = "OpenAI API key not set. Run `briglia setup` (section 2) to add it."
+                statusMessage = "OpenAI API key missing"
+                return .failed(notice: "⚠️ I couldn't process your voice message: the OpenAI transcription key isn't configured (run `briglia setup`, step 2). Type the message as text, or fix the key.")
+            }
+            do {
+                transcription = try await OpenAITranscriptionService.shared.transcribeAudioFile(url: audioURL, apiKey: apiKey, prompt: TranscriptionVocabulary.chatHint(), endpoint: .init(transcriptionRoute))
+            } catch {
+                transcription = nil
+                transcriptionFailureReason = error.localizedDescription
+            }
+        case .local:
+            guard WhisperKitService.shared.isModelReady else {
+                self.error = "Voice model not ready. Please download it in Settings."
+                statusMessage = "Voice model not ready"
+                return .failed(notice: "⚠️ I couldn't process your voice message: local transcription isn't available in Briglia CLI — switch to OpenAI transcription (run `briglia setup`, step 2), or type the message as text.")
+            }
+            transcription = await WhisperKitService.shared.transcribeAudioFile(url: audioURL)
+        }
+
+        if let transcription {
+            return .transcribed(transcription)
+        } else {
+            self.error = "Failed to transcribe audio"
+            statusMessage = "Transcription failed"
+            return .failed(notice: "⚠️ I couldn't transcribe your voice message (\(transcriptionFailureReason ?? "transcription failed")). Try again, or type it as text.")
+        }
     }
 
     /// Hold an inbound message while history is unreadable: append to the

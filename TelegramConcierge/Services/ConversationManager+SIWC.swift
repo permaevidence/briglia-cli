@@ -138,13 +138,24 @@ extension ConversationManager {
     /// whether or not a sign-in is waiting. Replies with a fixed text and
     /// deletes the pasted message where Telegram allows.
     func interceptSIWCPaste(_ text: String, chatId: Int, messageId: Int) async {
+        let taken = await takeSignInPaste(text)
+        Task { [telegramService] in try? await telegramService.deleteMessage(chatId: chatId, messageId: messageId) }
+        if taken.reportedBySignIn { return }
+        try? await telegramService.sendMessageNoPreview(chatId: chatId, text: taken.reply)
+    }
+
+    /// The transport-neutral part of the interception: the pasted address is
+    /// handed to the sign-in (waiting or not) and never goes further. Returns
+    /// the fixed reply for the sender; what is done with it, and with the
+    /// pasted message, is the transport's.
+    func takeSignInPaste(_ text: String) async -> SignInPasteOutcome {
         let hadNotifier = SIWCFlow.shared.isWaiting
         let reply = await SIWCFlow.shared.paste(text)
-        Task { [telegramService] in try? await telegramService.deleteMessage(chatId: chatId, messageId: messageId) }
         // A paste that finished a sign-in this chat started is reported by
         // that sign-in's own result message; anything else gets the reply.
-        if hadNotifier, !SIWCFlow.shared.isWaiting, SIWCFlow.shared.lastFinishNotified { return }
-        try? await telegramService.sendMessageNoPreview(chatId: chatId, text: reply)
+        return SignInPasteOutcome(
+            reply: reply,
+            reportedBySignIn: hadNotifier && !SIWCFlow.shared.isWaiting && SIWCFlow.shared.lastFinishNotified)
     }
 
     // MARK: Plan-state notices (§5.1, D23) and the invitation (D2)

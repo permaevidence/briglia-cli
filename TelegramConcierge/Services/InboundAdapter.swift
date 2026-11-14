@@ -1,0 +1,122 @@
+import Foundation
+
+// MARK: - The inbound adapter contract
+//
+// A transport (Telegram today) turns whatever it received into an
+// `InboundItem` and hands it to the transport-neutral core
+// (`ConversationManager.acceptInbound`). Everything that belongs to the
+// transport stays with it and reaches the core only as an `InboundTransport`
+// callback, called at a fixed point of the core. The core never asks which
+// channel an item came from: the item states its origin.
+//
+// What stays in the Telegram adapter (`ConversationManager+TelegramInbound.swift`,
+// `interceptSIWCPaste`, and the update loop of `startPolling`): update parsing
+// and offsets, the per-update confirmation and the persistence of captionless
+// buffered media, the paired-chat/sender gate and the bot filter, callback
+// queries, managed-bot messages, forward and reply context, file downloads and
+// their failure texts, attachment accumulation and the trigger rule, the
+// silent 👀 reaction, and the deletion and no-preview reply of an intercepted
+// sign-in address. The pending-media and forward/reply buffers are Telegram's.
+
+/// A user input, normalized by its transport adapter: the content the model
+/// will see, the files already stored for it, and an explicit origin.
+struct InboundItem {
+    typealias File = (fileName: String, fileSize: Int)
+
+    /// The user message this item becomes. Built once, when the item is
+    /// created, so its id and timestamp belong to the moment of receipt.
+    let message: Message
+
+    /// "Nothing starts before the carrier is saved." Off (Telegram): a failed
+    /// save is reported through `InboundTransport.notDurablyAccepted` and the
+    /// item is processed anyway, because the transport re-delivers it. On: a
+    /// failed save takes the item back out and nothing starts; the outcome is
+    /// `.notSaved`.
+    let requireSavedCarrier: Bool
+
+    /// Where the item came from. Never inferred by the core.
+    var origin: ChannelAddress? { message.originChannel }
+
+    init(content: String,
+         images: [File] = [],
+         documents: [File] = [],
+         referencedImages: [File] = [],
+         referencedDocuments: [File] = [],
+         origin: ChannelAddress?,
+         requireSavedCarrier: Bool = false) {
+        self.message = Message(
+            role: .user,
+            content: content,
+            imageFileNames: images.map { $0.fileName },
+            documentFileNames: documents.map { $0.fileName },
+            imageFileSizes: images.map { $0.fileSize },
+            documentFileSizes: documents.map { $0.fileSize },
+            referencedImageFileNames: referencedImages.map { $0.fileName },
+            referencedDocumentFileNames: referencedDocuments.map { $0.fileName },
+            referencedDocumentFileSizes: referencedDocuments.map { $0.fileSize },
+            originChannel: origin
+        )
+        self.requireSavedCarrier = requireSavedCarrier
+    }
+
+    /// An item for a message its adapter has already built; the origin is
+    /// the one the message states.
+    init(message: Message, requireSavedCarrier: Bool = false) {
+        self.message = message
+        self.requireSavedCarrier = requireSavedCarrier
+    }
+}
+
+/// What a transport does at the fixed points of the core. Every callback is
+/// the transport's own business; the core only says when.
+struct InboundTransport {
+    /// The item is not durably accepted (a write failed, or it was refused):
+    /// the transport must not confirm it to its sender's side.
+    var notDurablyAccepted: @MainActor () -> Void
+    /// The item was put in the durable held queue because history cannot be
+    /// read; no turn starts until it loads.
+    var heldUntilHistoryLoads: @MainActor (Message) async -> Void
+    /// The item was refused because the held-message file cannot be read.
+    var refusedHeldQueueUnreadable: @MainActor () async -> Void
+    /// The item joined the queue of the running turn.
+    var queuedForRunningTurn: @MainActor (Message) -> Void
+}
+
+/// Why an item was refused outright.
+enum InboundRefusal: Equatable {
+    /// The file of earlier held messages cannot be read; nothing may be
+    /// written over it and no work may start ahead of it.
+    case heldQueueUnreadable
+}
+
+/// What became of an inbound item.
+enum InboundAcceptance: Equatable {
+    /// Appended to history and its turn was started. `saved` is false only
+    /// when the item allowed that (`requireSavedCarrier` off).
+    case startedTurn(saved: Bool)
+    /// Joined the running turn's queue. `saved` as above.
+    case queuedForRunningTurn(saved: Bool)
+    /// Held in the durable queue until history can be read again.
+    case heldUntilHistoryLoads
+    /// A needed write failed; the item was taken back out and nothing was
+    /// started or kept.
+    case notSaved
+    /// Refused; nothing was started or kept.
+    case refused(InboundRefusal)
+}
+
+/// The result of transcribing an inbound voice note.
+enum InboundVoiceResult: Equatable {
+    case transcribed(String)
+    /// Not transcribed; `notice` is the text the sender must be told.
+    case failed(notice: String)
+}
+
+/// What became of a pasted sign-in address.
+struct SignInPasteOutcome: Equatable {
+    /// The fixed reply for the sender.
+    let reply: String
+    /// True when the paste finished a sign-in that reports its own result;
+    /// the reply is then not sent.
+    let reportedBySignIn: Bool
+}

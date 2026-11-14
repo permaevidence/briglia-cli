@@ -401,41 +401,12 @@ extension ConversationManager {
                 let audioURL = try await telegramService.downloadVoiceFile(fileId: voice.fileId)
                 defer { try? FileManager.default.removeItem(at: audioURL) }
 
-                let transcription: String?
-                var transcriptionFailureReason: String?
-                switch transcriptionProvider {
-                case .openAI:
-                    let transcriptionRoute = MediaRouting.transcription
-                    let apiKey = transcriptionRoute.key
-                    guard !apiKey.isEmpty else {
-                        self.error = "OpenAI API key not set. Run `briglia setup` (section 2) to add it."
-                        statusMessage = "OpenAI API key missing"
-                        try? await sendText("⚠️ I couldn't process your voice message: the OpenAI transcription key isn't configured (run `briglia setup`, step 2). Type the message as text, or fix the key.")
-                        return
-                    }
-                    do {
-                        transcription = try await OpenAITranscriptionService.shared.transcribeAudioFile(url: audioURL, apiKey: apiKey, prompt: TranscriptionVocabulary.chatHint(), endpoint: .init(transcriptionRoute))
-                    } catch {
-                        transcription = nil
-                        transcriptionFailureReason = error.localizedDescription
-                    }
-                case .local:
-                    guard WhisperKitService.shared.isModelReady else {
-                        self.error = "Voice model not ready. Please download it in Settings."
-                        statusMessage = "Voice model not ready"
-                        try? await sendText("⚠️ I couldn't process your voice message: local transcription isn't available in Briglia CLI — switch to OpenAI transcription (run `briglia setup`, step 2), or type the message as text.")
-                        return
-                    }
-                    transcription = await WhisperKitService.shared.transcribeAudioFile(url: audioURL)
-                }
-
-                if let transcription {
+                switch await transcribeInboundVoice(at: audioURL, provider: transcriptionProvider) {
+                case .transcribed(let transcription):
                     triggerText = transcription
                     print("[ConversationManager] Transcribed voice: \(transcription)")
-                } else {
-                    self.error = "Failed to transcribe audio"
-                    statusMessage = "Transcription failed"
-                    try? await sendText("⚠️ I couldn't transcribe your voice message (\(transcriptionFailureReason ?? "transcription failed")). Try again, or type it as text.")
+                case .failed(let notice):
+                    try? await sendText(notice)
                     return
                 }
             } catch {
@@ -586,18 +557,15 @@ extension ConversationManager {
             messageContent = pendingAttachmentNotes.joined(separator: "\n") + "\n\n" + messageContent
         }
         
-        // Combine all pending media into the message
-        let userMessage = Message(
-            role: .user,
+        // Combine all pending media into the normalized item; its origin is
+        // stated here, by the adapter.
+        let item = InboundItem(
             content: messageContent,
-            imageFileNames: pendingImages.map { $0.fileName },
-            documentFileNames: pendingDocuments.map { $0.fileName },
-            imageFileSizes: pendingImages.map { $0.fileSize },
-            documentFileSizes: pendingDocuments.map { $0.fileSize },
-            referencedImageFileNames: pendingReferencedImages.map { $0.fileName },
-            referencedDocumentFileNames: pendingReferencedDocuments.map { $0.fileName },
-            referencedDocumentFileSizes: pendingReferencedDocuments.map { $0.fileSize },
-            originChannel: telegramAddress
+            images: pendingImages,
+            documents: pendingDocuments,
+            referencedImages: pendingReferencedImages,
+            referencedDocuments: pendingReferencedDocuments,
+            origin: telegramAddress
         )
         
         // Clear all buffers
@@ -609,6 +577,46 @@ extension ConversationManager {
         pendingReplyContext = nil
         pendingAttachmentNotes.removeAll()
         
-        await dispatchUserTurn(userMessage, telegramMessageId: telegramMessage.messageId)
+        _ = await acceptInbound(item, via: telegramInboundTransport(messageId: telegramMessage.messageId))
+    }
+
+    /// Telegram's entry to the transport-neutral core for a message that is
+    /// already built (the selftest seam `_testDispatchUser`).
+    func dispatchUserTurn(_ userMessage: Message, telegramMessageId: Int? = nil) async {
+        _ = await acceptInbound(InboundItem(message: userMessage),
+                                via: telegramInboundTransport(messageId: telegramMessageId))
+    }
+
+    /// What Telegram does at the fixed points of the core (`acceptInbound`).
+    func telegramInboundTransport(messageId telegramMessageId: Int?) -> InboundTransport {
+        InboundTransport(
+            // The update stays unconfirmed: the polling loop reads this flag
+            // after `processUpdate` and enters the durability stall.
+            notDurablyAccepted: { [self] in
+                inboundDurabilityFailure = true
+            },
+            heldUntilHistoryLoads: { [self] userMessage in
+                if !historyHoldNoticeSent {
+                    historyHoldNoticeSent = true
+                    try? await sendText(Self.historyHoldNotice)
+                } else if userMessage.kind == .userText, let telegramMessageId, let chatId = pairedChatId {
+                    let service = telegramService
+                    Task { try? await service.setMessageReaction(chatId: chatId, messageId: telegramMessageId, emoji: "👀") }
+                }
+            },
+            refusedHeldQueueUnreadable: { [self] in
+                if !heldQueueRefusalNoticeSent {
+                    heldQueueRefusalNoticeSent = true
+                    try? await sendText(Self.heldQueueRefusalNotice)
+                }
+            },
+            // A silent 👀 reaction, one attempt, errors ignored, never parked.
+            queuedForRunningTurn: { [self] userMessage in
+                if userMessage.kind == .userText, let telegramMessageId, let chatId = pairedChatId {
+                    let service = telegramService
+                    Task { try? await service.setMessageReaction(chatId: chatId, messageId: telegramMessageId, emoji: "👀") }
+                }
+            }
+        )
     }
 }
