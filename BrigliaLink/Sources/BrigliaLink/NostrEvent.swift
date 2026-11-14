@@ -148,7 +148,17 @@ public struct NostrEvent: Sendable, Equatable {
     /// Strict: exactly the seven members of NIP-01, each of the right type.
     /// Says nothing about the id or the signature; see `verify()`.
     public init(json text: String, maximumBytes: Int) throws {
-        let members = try LinkJSON.parseObject(text, maximumBytes: maximumBytes)
+        try self.init(members: try LinkJSON.parseObject(text, maximumBytes: maximumBytes))
+    }
+
+    /// The same strict reading for an event that arrived inside a larger
+    /// JSON text (a relay frame): `value` must be the event's object.
+    init(value: LinkJSON) throws {
+        guard let members = value.members else { throw NostrFailure.notAnObject }
+        try self.init(members: members)
+    }
+
+    private init(members: [LinkJSON.Member]) throws {
         for member in members where !LinkText.list(NostrEvent.memberNames, has: member.name) {
             throw NostrFailure.unexpected(member.name)
         }

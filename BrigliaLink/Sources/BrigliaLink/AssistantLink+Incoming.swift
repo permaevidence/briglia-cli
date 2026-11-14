@@ -1,0 +1,402 @@
+/// What arrives from phones (plan §4.7 items 7 to 14).
+extension AssistantLink {
+    /// An opened gift wrap. The sender is `opened.signer` and nothing else:
+    /// `dev` and `role` tags are never consulted.
+    public mutating func receive(
+        _ opened: LinkIntake.Opened, now: LinkTime, entropy: inout some LinkEntropySource
+    ) -> [AssistantEffect] {
+        guard phase == .ready else { return [.counted(.notReady)] }
+        let device = opened.signer.hex
+        guard let index = pairings.index(of: device) else { return pairingAttempt(opened, now: now) }
+        sessions[device, default: Session()].lastHeard = now
+        var effects: [AssistantEffect] = []
+        if let upto = opened.envelope.acknowledges { effects += acknowledge(at: index, upto: upto) }
+        if let number = opened.envelope.number {
+            return effects + numbered(opened, at: index, number: number, now: now)
+        }
+        return effects + unnumberedItem(opened, now: now, entropy: &entropy)
+    }
+
+    // MARK: Numbered items
+
+    private mutating func numbered(_ opened: LinkIntake.Opened, at index: Int, number: Int64, now: LinkTime) -> [AssistantEffect] {
+        let device = opened.signer.hex
+        let envelope = opened.envelope
+        // A numbered item is a text, a file or a mutation without a
+        // secret, in a stored wrap, and names its generation.
+        if case .control(let message) = envelope.body, message.transport(sentBy: .phone) != .numbered {
+            return [.counted(.refusedShape)]
+        }
+        guard opened.stored, let generation = envelope.generation, let itemID = envelope.messageID else {
+            return [.counted(.refusedShape)]
+        }
+        let key = ReceiptKey(device: device, generation: generation, number: number)
+        // An item of another generation is refused, never relabelled.
+        guard generation == pairings.wipe else {
+            return answer(key, itemID: itemID, state: "stale", now: now) + [.counted(.staleGeneration)]
+        }
+        let ledger = receipts.index(of: device).map { receipts.devices[$0] }
+            ?? DeviceLedger(key: device, pairing: pairings.devices[index].pairing, generation: pairings.wipe)
+        if number <= ledger.accepted {
+            // Inside the compacted prefix only the number is left.
+            return answer(key, itemID: itemID, state: "accepted", now: now)
+        }
+        if let index = ledger.index(of: number) {
+            return resent(opened, key: key, receipt: ledger.receipts[index], now: now)
+        }
+        guard number == ledger.admitted + 1 else {
+            // A gap waits for the resend; a few items ahead of it are kept.
+            if early[device, default: [:]].count < AssistantLink.maximumEarlyItems { early[device, default: [:]][number] = opened }
+            return [.counted(.gap)]
+        }
+        guard ledger.receipts.count < AssistantLink.maximumOpenReceipts else {
+            // Too much is unsettled ahead of the accepted number: wait.
+            return answer(key, itemID: itemID, state: "not_saved", now: now)
+        }
+        var effects = admit(opened, key: key, itemID: itemID, fresh: true, now: now)
+        // Items that arrived ahead of this one follow in order.
+        var following = number + 1
+        while let waiting = early[device]?[following] {
+            early[device]?[following] = nil
+            guard receipts.index(of: device).map({ receipts.devices[$0].admitted }) == following - 1,
+                  let nextID = waiting.envelope.messageID, waiting.envelope.generation == pairings.wipe else { break }
+            effects += admit(
+                waiting, key: ReceiptKey(device: device, generation: generation, number: following), itemID: nextID,
+                fresh: true, now: now)
+            following += 1
+        }
+        // Nothing at or below what is admitted now is kept waiting.
+        if let admitted = receipts.index(of: device).map({ receipts.devices[$0].admitted }) {
+            early[device] = early[device]?.filter { $0.key > admitted }
+        }
+        return effects
+    }
+
+    /// The first time a number is seen, in order: the receipt is saved
+    /// before anything is handed on (plan §4.7 item 8).
+    private mutating func admit(
+        _ opened: LinkIntake.Opened, key: ReceiptKey, itemID: String, fresh: Bool, now: LinkTime
+    ) -> [AssistantEffect] {
+        var isEffect = false
+        if case .control = opened.envelope.body { isEffect = true }
+        var next = receipts
+        let ledger: Int
+        if let found = next.index(of: key.device) {
+            ledger = found
+        } else {
+            guard let device = pairings.index(of: key.device) else { return [] }
+            next.devices.append(DeviceLedger(key: key.device, pairing: pairings.devices[device].pairing, generation: pairings.wipe))
+            ledger = next.devices.count - 1
+        }
+        // An effect is recorded as begun before it begins; a carrier item
+        // as admitted until its carrier is saved.
+        next.devices[ledger].receipts.append(
+            Receipt(number: key.number, itemID: itemID, state: isEffect ? .started : .admitted, hasCarrier: !isEffect))
+        next.devices[ledger].admitted = key.number
+        guard save(.receipts, next.encoded()) else {
+            return answer(key, itemID: itemID, state: "not_saved", now: now)
+        }
+        receipts = next
+        return handOn(opened, key: key, itemID: itemID, fresh: fresh, now: now)
+    }
+
+    /// Hands an admitted item to the host: at once, or with its group when
+    /// it is a part. `fresh` is false for an item that is processed again
+    /// after a lookup found its carrier absent: such a part may arrive out
+    /// of order (the group is rebuilt from resends), and then simply waits.
+    private mutating func handOn(
+        _ opened: LinkIntake.Opened, key: ReceiptKey, itemID: String, fresh: Bool, now: LinkTime
+    ) -> [AssistantEffect] {
+        let envelope = opened.envelope
+        var effects: [AssistantEffect] = []
+        var assembler = assemblers[key.device] ?? ChunkAssembler()
+        defer { assemblers[key.device] = assembler }
+        if !fresh, let part = envelope.part, part.index > 1, !assembler.continues(part, number: key.number) {
+            return answer(key, itemID: itemID, state: "in_progress", now: now)
+        }
+        live.insert(key)
+        func item(_ kind: InboundItem.Kind, _ numbers: [Int64], carrier: Bool, requestClass: RequestClass? = nil) -> InboundItem {
+            InboundItem(
+                device: opened.signer, kind: kind, itemID: itemID, sentAt: envelope.sentAt,
+                receipts: numbers.map { ReceiptKey(device: key.device, generation: key.generation, number: $0) },
+                carrierID: carrier ? LinkIdentity.carrierID(device: key.device, generation: key.generation, itemID: itemID) : nil,
+                requestClass: requestClass)
+        }
+        if case .chat(let text) = envelope.body, let part = envelope.part {
+            let before = assembler.held
+            switch assembler.take(part, text: text, number: key.number) {
+            case .incomplete:
+                // A first part replaces whatever group was open.
+                if part.index == 1 { effects += refuseParts(key, numbers: before, now: now) }
+            case .complete(let whole, let numbers):
+                effects.append(.process(item(.chat(whole), numbers, carrier: true)))
+            case .broken:
+                effects += refuseParts(key, numbers: before + [key.number], now: now)
+            }
+            return effects
+        }
+        // Anything else ends a group that was open.
+        effects += refuseParts(key, numbers: assembler.held, now: now)
+        assembler.reset()
+        switch envelope.body {
+        case .chat(let text):
+            effects.append(.process(item(.chat(text), [key.number], carrier: true)))
+        case .file(let description):
+            effects.append(.process(item(.file(description, attachedTo: envelope.attachedTo), [key.number], carrier: true)))
+        case .control(let message):
+            effects.append(.process(item(.request(message), [key.number], carrier: false, requestClass: message.requestClass)))
+        }
+        return effects
+    }
+
+    /// The parts of a group that can no longer be completed are refused,
+    /// for good: the phone shows the text as not delivered.
+    private mutating func refuseParts(_ key: ReceiptKey, numbers: [Int64], now: LinkTime) -> [AssistantEffect] {
+        guard !numbers.isEmpty else { return [] }
+        let keys = numbers.map { ReceiptKey(device: key.device, generation: key.generation, number: $0) }
+        return settle(keys, .refused(code: "parts"), now: now)
+    }
+
+    /// A number that already has a receipt (plan §4.7 item 12): answered
+    /// from the receipt, never run again.
+    private mutating func resent(
+        _ opened: LinkIntake.Opened, key: ReceiptKey, receipt: Receipt, now: LinkTime
+    ) -> [AssistantEffect] {
+        guard let itemID = opened.envelope.messageID, LinkText.same(itemID, receipt.itemID) else {
+            // The same number with another id: not the item that was admitted.
+            return answer(key, itemID: opened.envelope.messageID ?? receipt.itemID, state: "conflict", now: now) + [.counted(.conflict)]
+        }
+        switch receipt.state {
+        case .settled(let outcome):
+            return settledAnswer(key, itemID: itemID, outcome, now: now)
+        case .started:
+            if live.contains(key) { return answer(key, itemID: itemID, state: "in_progress", now: now) }
+            // No handler is alive: it is not run again.
+            return settle([key], replyOutcome(device: key.device, requestID: itemID) ?? .uncertain, now: now)
+        case .admitted:
+            if live.contains(key) { return answer(key, itemID: itemID, state: "in_progress", now: now) }
+            // Its carrier may or may not be stored: the host looks.
+            awaitingLookup[key] = opened
+            return [.lookup(CarrierLookup(
+                receipt: key, itemID: itemID,
+                carrierID: LinkIdentity.carrierID(device: key.device, generation: key.generation, itemID: itemID)))]
+        }
+    }
+
+    /// The host's answer to a lookup asked for a resent item.
+    public mutating func lookupResult(_ key: ReceiptKey, _ result: LookupResult, now: LinkTime) -> [AssistantEffect] {
+        guard phase == .ready, let opened = awaitingLookup.removeValue(forKey: key), let itemID = opened.envelope.messageID,
+              let ledger = receipts.index(of: key.device), receipts.devices[ledger].generation == key.generation,
+              let index = receipts.devices[ledger].index(of: key.number),
+              receipts.devices[ledger].receipts[index].state == .admitted, !live.contains(key) else { return [] }
+        switch result {
+        case .found(let outcome):
+            return settle([key], outcome, now: now)
+        case .unreadable:
+            return answer(key, itemID: itemID, state: "unresolved", now: now)
+        case .absent:
+            // Readably absent and no handler alive: it is processed now, once.
+            return handOn(opened, key: key, itemID: itemID, fresh: false, now: now)
+        }
+    }
+
+    /// What became of the carrier of an item handed on with `.process`.
+    public mutating func carrierOutcome(_ item: InboundItem, _ outcome: CarrierOutcome, now: LinkTime) -> [AssistantEffect] {
+        guard phase == .ready, let last = item.receipts.last, item.receipts.allSatisfy({ live.contains($0) }) else { return [] }
+        switch outcome {
+        case .saved(let settled):
+            return settle(item.receipts, settled, now: now)
+        case .notSaved:
+            for key in item.receipts { live.remove(key) }
+            return answer(last, itemID: item.itemID, state: "not_saved", now: now)
+        case .uncertain:
+            for key in item.receipts { live.remove(key) }
+            return answer(last, itemID: item.itemID, state: "unresolved", now: now)
+        }
+    }
+
+    /// A text turned out to be an effect without a carrier (a sign-in
+    /// address): its receipt is marked as begun before the effect runs. If
+    /// this throws, the effect must not run.
+    public mutating func beginEffect(_ key: ReceiptKey) throws {
+        guard phase == .ready, live.contains(key), let ledger = receipts.index(of: key.device),
+              let index = receipts.devices[ledger].index(of: key.number),
+              receipts.devices[ledger].receipts[index].state == .admitted else { throw LinkFailure.unknownReceipt }
+        var next = receipts
+        next.devices[ledger].receipts[index].state = .started
+        next.devices[ledger].receipts[index].hasCarrier = false
+        guard save(.receipts, next.encoded()) else { throw LinkFailure.storage(.receipts) }
+        receipts = next
+    }
+
+    /// An effect ended. Its reply, if it has one (`result`,
+    /// `provider_result`), goes into the requesting phone's numbered
+    /// stream first, then the receipt is settled: a crash in between is
+    /// settled from the saved reply at the next start, and the effect is
+    /// not run again.
+    public mutating func finishEffect(
+        _ key: ReceiptKey, outcome: ItemOutcome, reply: ControlMessage? = nil, now: LinkTime,
+        entropy: inout some LinkEntropySource
+    ) -> [AssistantEffect] {
+        guard phase == .ready, live.contains(key), let recipient = try? LinkPublicKey(hex: key.device) else { return [] }
+        var effects: [AssistantEffect] = []
+        if let reply {
+            guard let posted = try? post(.control(reply), to: .only(recipient), now: now, entropy: &entropy) else {
+                // The reply could not be saved: the effect did happen, and
+                // the receipt says so without the reply's lines.
+                return settle([key], outcome, now: now)
+            }
+            effects += posted
+        }
+        return effects + settle([key], outcome, now: now)
+    }
+
+    /// Settles receipts with one outcome, in one save, and answers the
+    /// phone. If the save fails the receipts stay as they were and the
+    /// handler is over: a resend finds them and asks again.
+    mutating func settle(_ keys: [ReceiptKey], _ outcome: ItemOutcome, now: LinkTime) -> [AssistantEffect] {
+        guard let first = keys.first, let ledger = receipts.index(of: first.device),
+              receipts.devices[ledger].generation == first.generation else { return [] }
+        var next = receipts
+        var answers: [(ReceiptKey, String)] = []
+        for key in keys {
+            guard let index = next.devices[ledger].index(of: key.number) else { continue }
+            if case .settled = next.devices[ledger].receipts[index].state { continue }
+            next.devices[ledger].receipts[index].state = .settled(outcome.sanitized)
+            answers.append((key, next.devices[ledger].receipts[index].itemID))
+        }
+        next.devices[ledger].advance()
+        for key in keys { live.remove(key) }
+        guard save(.receipts, next.encoded()) else {
+            return answers.suffix(1).flatMap { answer($0.0, itemID: $0.1, state: "unresolved", now: now) }
+        }
+        receipts = next
+        // A reply that was kept as this receipt's evidence can go now.
+        settleFiles()
+        return answers.flatMap { settledAnswer($0.0, itemID: $0.1, outcome, now: now) }
+    }
+
+    // MARK: Unnumbered traffic
+
+    private mutating func unnumberedItem(
+        _ opened: LinkIntake.Opened, now: LinkTime, entropy: inout some LinkEntropySource
+    ) -> [AssistantEffect] {
+        let device = opened.signer.hex
+        // Texts and files are always numbered; a control message travels
+        // the way its type says, and a numbered type never arrives bare.
+        guard case .control(let message) = opened.envelope.body, opened.envelope.messageID == nil,
+              let transport = message.transport(sentBy: .phone), transport != .numbered,
+              (transport == .durable) == opened.stored else { return [.counted(.refusedShape)] }
+        // Only a mutation names the generation it was issued under.
+        guard (opened.envelope.generation != nil) == (message.requestClass == .secretMutation) else { return [.counted(.refusedShape)] }
+        switch message.type {
+        case .hello:
+            return hello(message, from: device, now: now, entropy: &entropy)
+        case .reconcile:
+            return reconcile(message, from: device, now: now)
+        case .ack:
+            guard let upto = message.number("upto"), let index = pairings.index(of: device) else { return [] }
+            return acknowledge(at: index, upto: upto)
+        case .presence:
+            return [.notice(opened.signer, message)]
+        case .pairRequest:
+            // A paired phone that did not get its `pair_ok`.
+            return pairedAgain(device, now: now)
+        case .unpair:
+            return (try? unpair(opened.signer, now: now)) ?? []
+        default:
+            break
+        }
+        guard let requestClass = message.requestClass, let requestID = message.requestID else { return [.counted(.refusedShape)] }
+        let item = InboundItem(
+            device: opened.signer, kind: .request(message), itemID: requestID, sentAt: opened.envelope.sentAt, receipts: [],
+            carrierID: nil, requestClass: requestClass)
+        guard requestClass == .secretMutation else {
+            // Asking twice is harmless: no record.
+            return [.process(item)]
+        }
+        // A mutation issued under another generation is refused: the
+        // records of that generation went with the wipe, so a stored copy
+        // of an old request must not look new.
+        guard opened.envelope.generation == pairings.wipe else {
+            return answer(device, itemID: requestID, generation: nil, number: nil, state: "stale", now: now) + [.counted(.staleGeneration)]
+        }
+        return recordedRequest(item, type: message.type, expiresAt: opened.expiresAt ?? 0, now: now)
+    }
+
+    /// An unnumbered mutation: replay-protected by its request id (plan
+    /// §4.7 item 14). The record holds the id, the type and the outcome.
+    private mutating func recordedRequest(
+        _ item: InboundItem, type: ControlType, expiresAt: Int64, now: LinkTime
+    ) -> [AssistantEffect] {
+        let device = item.device.hex
+        let liveKey = device + "/" + item.itemID
+        if let index = receipts.request(device, item.itemID) {
+            let record = receipts.requests[index]
+            guard LinkText.same(record.type, type.rawValue) else {
+                return answer(device, itemID: item.itemID, generation: nil, number: nil, state: "conflict", now: now) + [.counted(.conflict)]
+            }
+            // A later copy keeps the record alive longer. That is taken
+            // into memory at once: forgetting it could only shorten the
+            // record's life.
+            receipts.requests[index].expiresAt = max(record.expiresAt, expiresAt)
+            var next = receipts
+            let outcome: ItemOutcome
+            switch record.state {
+            case .settled(let settled):
+                outcome = settled
+            case .started, .admitted:
+                if liveRequests.contains(liveKey) {
+                    _ = save(.receipts, next.encoded())
+                    return answer(device, itemID: item.itemID, generation: nil, number: nil, state: "in_progress", now: now)
+                }
+                // Begun, and no handler is alive: never run again.
+                outcome = replyOutcome(device: device, requestID: item.itemID) ?? .uncertain
+                next.requests[index].state = .settled(outcome)
+            }
+            if save(.receipts, next.encoded()) {
+                receipts = next
+                settleFiles()
+            }
+            return answer(device, itemID: item.itemID, generation: nil, number: nil, state: outcome.word, outcome: outcome, now: now)
+        }
+        guard receipts.requests.filter({ LinkText.same($0.key, device) }).count < AssistantLink.maximumRequestRecords else {
+            return answer(device, itemID: item.itemID, generation: nil, number: nil, state: "not_saved", now: now)
+        }
+        var next = receipts
+        guard let paired = pairings.index(of: device) else { return [] }
+        next.requests.append(RequestRecord(
+            key: device, pairing: pairings.devices[paired].pairing, id: item.itemID, type: type.rawValue, state: .started,
+            expiresAt: expiresAt))
+        guard save(.receipts, next.encoded()) else {
+            return answer(device, itemID: item.itemID, generation: nil, number: nil, state: "not_saved", now: now)
+        }
+        receipts = next
+        liveRequests.insert(liveKey)
+        return [.process(item)]
+    }
+
+    /// An unnumbered mutation ended; as `finishEffect`.
+    public mutating func finishRequest(
+        _ item: InboundItem, outcome: ItemOutcome, reply: ControlMessage? = nil, now: LinkTime,
+        entropy: inout some LinkEntropySource
+    ) -> [AssistantEffect] {
+        let device = item.device.hex
+        let liveKey = device + "/" + item.itemID
+        guard phase == .ready, item.receipts.isEmpty, liveRequests.contains(liveKey) else { return [] }
+        var effects: [AssistantEffect] = []
+        if let reply, let posted = try? post(.control(reply), to: .only(item.device), now: now, entropy: &entropy) {
+            effects += posted
+        }
+        liveRequests.remove(liveKey)
+        guard let index = receipts.request(device, item.itemID) else { return effects }
+        var next = receipts
+        next.requests[index].state = .settled(outcome.sanitized)
+        guard save(.receipts, next.encoded()) else {
+            return effects + answer(device, itemID: item.itemID, generation: nil, number: nil, state: "unresolved", now: now)
+        }
+        receipts = next
+        settleFiles()
+        return effects + answer(device, itemID: item.itemID, generation: nil, number: nil, state: outcome.word, outcome: outcome, now: now)
+    }
+}

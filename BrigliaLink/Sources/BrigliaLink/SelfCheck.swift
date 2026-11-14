@@ -16,6 +16,9 @@ public enum BrigliaLinkSelfCheck {
     public static let groups = [
         "pins", "primitives", "bip340", "nip44", "json", "events", "messages", "giftwrap", "limits", "examples",
         "cross",
+        // Stage S3: the protocol.
+        "wire", "envelope", "control", "chunks", "pairing", "intake", "outgoing", "incoming", "sessions",
+        "unnumbered", "relay", "restart",
     ]
 
     /// The vector files the host must supply, by file name.
@@ -42,6 +45,18 @@ public enum BrigliaLinkSelfCheck {
         case "limits": checkLimits(log)
         case "examples": checkExamples(log)
         case "cross": checkCross(log)
+        case "wire": checkWire(log)
+        case "envelope": checkEnvelope(log)
+        case "control": checkControl(log)
+        case "chunks": checkChunks(log)
+        case "pairing": checkPairing(log)
+        case "intake": checkIntake(log)
+        case "outgoing": checkOutgoing(log)
+        case "incoming": checkIncoming(log)
+        case "sessions": checkSessions(log)
+        case "unnumbered": checkUnnumbered(log)
+        case "relay": checkRelay(log)
+        case "restart": checkRestart(log)
         default: log.check("?? unknown group \(group)", false)
         }
         return log.checks

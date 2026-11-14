@@ -2,8 +2,10 @@ import ArgumentParser
 import BrigliaLink
 import Foundation
 
-/// Stage S2 of the phone channel (BrigliaLink crypto, plan §14.1): runs the
-/// checks that live inside BrigliaLink against the vector files in
+/// Stages S2 and S3 of the phone channel (BrigliaLink crypto and protocol,
+/// plan §14.1): runs the checks that live inside BrigliaLink. The protocol
+/// groups need no file: both ends, their storage and the relays between
+/// them are in memory. The crypto groups run against the vector files in
 /// `BrigliaLink/Vectors`: the official BIP-340 and NIP-44 vectors, the RFC
 /// 8439 ChaCha20 vectors, the worked examples of NIP-59 and NIP-17, and the
 /// messages exchanged with a second implementation. BrigliaLink does no I/O, so this

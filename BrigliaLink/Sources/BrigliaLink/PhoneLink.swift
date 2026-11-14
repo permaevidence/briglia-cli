@@ -1,0 +1,670 @@
+/// When something unanswered is transmitted again (plan §4.3): after 5 s,
+/// 15 s, 60 s, then every 5 minutes.
+enum LinkRetry {
+    static func delay(afterAttempt attempt: Int) -> Int64 {
+        switch attempt {
+        case ...1: return 5
+        case 2: return 15
+        case 3: return 60
+        default: return 300
+        }
+    }
+}
+
+/// An entry of the app chat, complete and in order, for the app to store
+/// and show.
+public struct ShownEntry: Sendable {
+    public let body: LinkEnvelope.Body
+    public let messageID: String
+    public let role: LinkEnvelope.Role?
+    /// The short id of the phone a copied message was typed on.
+    public let originDevice: String?
+    public let attachedTo: String?
+    public let sentAt: LinkTime
+    /// The entry's number (its last, for a text that came in parts). The
+    /// app stores the entry under it and reports it with `stored`.
+    public let number: Int64
+}
+
+public enum PhoneEffect: Sendable {
+    case transmit(Transmission)
+    case show(ShownEntry)
+    /// What the assistant said about an item or request of ours: a word of
+    /// `ControlWords.settled` or `.unsettled`.
+    case outcome(itemID: String, state: String, ok: Bool?, code: String?, text: String?)
+    /// The assistant was wiped: erase the local chat, drafts and cached
+    /// results for it.
+    case erase
+    /// Numbers up to this one were dropped undelivered ("some messages
+    /// were not delivered").
+    case lost(through: Int64)
+    case paired
+    case unpaired
+    /// Unnumbered traffic for the app: `status`, `state`, `state_changed`.
+    case notice(ControlMessage)
+    case counted(LinkCounter)
+}
+
+/// The phone's end of the link (the iOS app, the command-line simulator).
+/// It keeps one file: the pairing, its positions and the items the
+/// assistant has not answered. The chat itself is the app's to store.
+public struct PhoneLink {
+    public enum Phase: Sendable, Equatable {
+        case idle
+        case unpaired
+        /// A `pair_request` was transmitted and not answered yet.
+        case pairing
+        case paired
+        case paused
+    }
+
+    public static let maximumWaiting = 256
+    /// Secret-bearing requests waiting for their answer, in memory.
+    public static let maximumPendingRequests = 32
+    static let helloSpacingSeconds: Int64 = 5
+
+    struct Item: Sendable {
+        let generation: Int64
+        let number: Int64
+        let itemID: String
+        let kind: Int
+        let content: String
+        let tags: [[String]]
+        let at: Int64
+
+        var json: LinkJSON {
+            .object([
+                .number("gen", generation), .number("seq", number), .text("mid", itemID), .number("kind", Int64(kind)),
+                .text("content", content), .init("tags", EventBody.json(tags: tags)), .number("at", at),
+            ])
+        }
+
+        init(generation: Int64, number: Int64, itemID: String, kind: Int, content: String, tags: [[String]], at: Int64) {
+            self.generation = generation
+            self.number = number
+            self.itemID = itemID
+            self.kind = kind
+            self.content = content
+            self.tags = tags
+            self.at = at
+        }
+
+        init(_ value: LinkJSON) throws {
+            let record = try LinkRecord(value, ["gen", "seq", "mid", "kind", "content", "tags", "at"])
+            generation = try record.whole("gen")
+            number = try record.whole("seq")
+            itemID = try record.text("mid")
+            kind = Int(try record.whole("kind"))
+            content = try record.text("content")
+            tags = try LinkRecord.tags(record.maybe("tags") ?? .null)
+            at = try record.whole("at")
+            guard number >= 1, LinkText.isToken(itemID, maximumBytes: 64) else { throw LinkRecord.Failure() }
+        }
+    }
+
+    struct Document: Sendable {
+        var assistant: String?
+        var name = ""
+        var relays: [String] = []
+        var paired = false
+        var pairing: Int64 = 0
+        /// The wipe generation this phone has applied.
+        var generation: Int64 = 0
+        /// Everything up to this number of the assistant's stream is stored.
+        var have: Int64 = 0
+        /// The next number of our own stream, in `generation`.
+        var nextNumber: Int64 = 1
+        /// How many sessions were opened: each hello carries the next number.
+        var session: Int64 = 0
+        var items: [Item] = []
+
+        func encoded() -> [UInt8] {
+            var members: [LinkJSON.Member] = [.number("v", 1)]
+            if let assistant { members.append(.text("assistant", assistant)) }
+            members += [
+                .text("name", name), .init("relays", .array(relays.map { .string($0) })), .flag("paired", paired),
+                .number("pairing", pairing), .number("gen", generation), .number("have", have), .number("next", nextNumber),
+                .number("session", session),
+                .init("items", .array(items.map { $0.json })),
+            ]
+            return LinkJSON.object(members).encodedBytes()
+        }
+
+        init() {}
+
+        init(bytes: [UInt8]) throws {
+            let record = try LinkRecord.document(bytes, ["assistant", "name", "relays", "paired", "pairing", "gen", "have", "next", "session", "items"])
+            assistant = record.maybe("assistant") == nil ? nil : try record.key("assistant")
+            name = try record.text("name")
+            relays = try record.items("relays").map { value in
+                guard let text = value.stringValue else { throw LinkRecord.Failure() }
+                return text
+            }
+            guard case .bool(let paired)? = record.maybe("paired") else { throw LinkRecord.Failure() }
+            self.paired = paired
+            pairing = try record.whole("pairing")
+            generation = try record.whole("gen")
+            have = try record.whole("have")
+            nextNumber = try record.whole("next")
+            session = try record.whole("session")
+            items = try record.items("items").map { try Item($0) }
+            guard nextNumber >= 1, items.allSatisfy({ $0.generation == generation && $0.number < nextNumber }),
+                  !paired || assistant != nil else { throw LinkRecord.Failure() }
+        }
+    }
+
+    public let device: LinkPublicKey
+    var storage: any LinkStorage
+    var phase: Phase = .idle
+    var document = Document()
+
+    // Memory only.
+    /// Our challenge of the session being opened; nil once answered.
+    var challenge: String?
+    var reconciled = false
+    var helloAt: LinkTime?
+    var helloAttempts = 0
+    /// When a hello that answered nothing last made us open a session,
+    /// and whether one is waiting for its turn.
+    var promptedAt: LinkTime?
+    var promptDeferred = false
+    /// The pairing secret, until `pair_ok`: never stored.
+    var pairRequest: ControlMessage?
+    var pairAt: LinkTime?
+    var pairAttempts = 0
+    /// Entries that arrived ahead of the next number, or before the
+    /// session was reconciled.
+    var waiting: [Int64: LinkEnvelope] = [:]
+    /// The highest number handed to the app or consumed.
+    var delivered: Int64 = 0
+    var assembler = ChunkAssembler()
+    var attempts: [Int64: (count: Int, at: LinkTime)] = [:]
+    /// Unnumbered mutations, by request id: in memory only, because they
+    /// carry a secret (plan §3.9).
+    var pendingRequests: [String: (message: ControlMessage, count: Int, at: LinkTime)] = [:]
+
+    public init(device: LinkPublicKey, storage: any LinkStorage) {
+        self.device = device
+        self.storage = storage
+    }
+
+    public var currentPhase: Phase { phase }
+    public var isReconciled: Bool { reconciled }
+    public var assistant: LinkPublicKey? { document.assistant.flatMap { try? LinkPublicKey(hex: $0) } }
+    public var relays: [String] { document.relays }
+    public var assistantName: String { document.name }
+    public var wipeGeneration: Int64 { document.generation }
+    /// Everything up to this number of the assistant's stream is stored.
+    public var storedThrough: Int64 { document.have }
+    /// How many of our items the assistant has not answered.
+    public var unanswered: Int { document.items.count }
+    public var currentStorage: any LinkStorage { storage }
+
+    /// The gate for `GiftWrap.unwrap`: only the assistant this phone is
+    /// paired (or pairing) with.
+    public func admitsSigner(_ key: LinkPublicKey) -> Bool {
+        LinkText.same(document.assistant, key.hex)
+    }
+
+    mutating func save(_ next: Document) -> Bool {
+        do {
+            try storage.save(.app, next.encoded())
+            document = next
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// Loads the file. One that cannot be read pauses the link; it is
+    /// never taken for "not paired".
+    public mutating func start() {
+        challenge = nil
+        reconciled = false
+        helloAt = nil
+        helloAttempts = 0
+        promptedAt = nil
+        promptDeferred = false
+        pairRequest = nil
+        waiting = [:]
+        assembler.reset()
+        attempts = [:]
+        pendingRequests = [:]
+        switch storage.load(.app) {
+        case .absent:
+            document = Document()
+            phase = .unpaired
+        case .unreadable:
+            phase = .paused
+        case .bytes(let bytes):
+            guard let loaded = try? Document(bytes: bytes) else {
+                phase = .paused
+                return
+            }
+            document = loaded
+            // An unanswered pairing does not survive the app: its secret
+            // was never stored.
+            phase = loaded.paired ? .paired : .unpaired
+        }
+        delivered = document.have
+    }
+
+    // MARK: Building what is transmitted
+
+    func transmission(_ message: ControlMessage, now: LinkTime, acknowledging: Bool = false) -> PhoneEffect? {
+        // A mutation outside the numbered stream names the generation it
+        // is issued under, as a numbered item does.
+        guard let assistant, let transport = message.transport(sentBy: .phone), transport != .numbered,
+              let rumor = try? LinkEnvelope(
+                body: .control(message), sentAt: now,
+                generation: message.requestClass == .secretMutation ? document.generation : nil,
+                acknowledges: acknowledging && transport == .durable ? document.have : nil
+              ).rumor(from: device, to: assistant) else { return nil }
+        return .transmit(Transmission(recipient: assistant, rumor: rumor, delivery: transport == .durable ? .durable : .ephemeral))
+    }
+
+    func transmit(_ item: Item) -> PhoneEffect? {
+        guard let assistant else { return nil }
+        // The cumulative acknowledgement rides on every stored thing we transmit.
+        let tags = item.tags + [["ack", String(document.have)]]
+        guard let rumor = try? LinkEnvelope.rumor(
+            kind: item.kind, content: item.content, sharedTags: tags, number: item.number,
+            sentAt: LinkTime(milliseconds: item.at), from: device, to: assistant) else { return nil }
+        return .transmit(Transmission(recipient: assistant, rumor: rumor, delivery: .durable))
+    }
+
+    // MARK: Pairing
+
+    /// The app scanned a pairing code: remember the assistant and ask to
+    /// be paired. The secret is kept in memory until the answer.
+    public mutating func pair(
+        with offer: PairingOffer, deviceName: String, app: String, platform: String, now: LinkTime
+    ) throws -> [PhoneEffect] {
+        guard phase == .unpaired || phase == .pairing else { throw LinkFailure.notReady }
+        guard offer.expiresAt > now.seconds else { throw LinkFailure.transport }
+        let request: ControlMessage
+        do {
+            request = try ControlMessage(.pairRequest, [
+                .text("secret", LinkBase64URL.encode(offer.secret)), .text("name", deviceName), .text("app", app),
+                .text("platform", platform),
+            ])
+        } catch let failure as ControlFailure {
+            throw LinkFailure.envelope(.control(failure))
+        }
+        var next = Document()
+        next.assistant = offer.assistant.hex
+        next.name = offer.name
+        next.relays = offer.relays
+        guard save(next) else { throw LinkFailure.storage(.app) }
+        phase = .pairing
+        pairRequest = request
+        pairAt = now
+        pairAttempts = 1
+        delivered = 0
+        return [transmission(request, now: now)].compactMap { $0 }
+    }
+
+    /// "Forget this assistant": tells it, then erases the pairing.
+    public mutating func forget(now: LinkTime) -> [PhoneEffect] {
+        let farewell = phase == .paired ? (try? ControlMessage(.unpair)).flatMap { transmission($0, now: now) } : nil
+        guard save(Document()) else { return [] }
+        start()
+        return [farewell, .unpaired].compactMap { $0 }
+    }
+
+    // MARK: Sessions
+
+    /// Opens a session: a fresh challenge the assistant's `hello` must
+    /// echo. Until it does, nothing from the assistant is shown or used
+    /// (plan §4.7 item 2). A session that was open ends here.
+    public mutating func beginSession(now: LinkTime, entropy: inout some LinkEntropySource) -> [PhoneEffect] {
+        guard phase == .paired, document.session < LinkNumber.maximum else { return [] }
+        // The session's number is saved first: it must never be given twice.
+        var next = document
+        next.session += 1
+        guard save(next) else { return [] }
+        let fresh = LinkHex.encode(entropy.nextBytes(16))
+        challenge = fresh
+        reconciled = false
+        helloAt = now
+        helloAttempts = 1
+        return helloEffects(now: now)
+    }
+
+    /// Every relay connection is gone. Whatever arrives after the next
+    /// connection is held until a new session is reconciled: the assistant
+    /// may have been wiped meanwhile. (A reconnect to one relay while
+    /// another connection lived needs nothing.)
+    public mutating func linkDown() {
+        challenge = nil
+        reconciled = false
+    }
+
+    func helloEffects(now: LinkTime) -> [PhoneEffect] {
+        guard let challenge, let message = try? ControlMessage(.hello, [.text("n", challenge), .number("s", document.session)]) else {
+            return []
+        }
+        return [transmission(message, now: now)].compactMap { $0 }
+    }
+
+    /// The assistant's `hello`. One that echoes our current challenge is
+    /// fresh: what it says is applied, in this order: the wipe, the
+    /// numbers that no longer exist, what the assistant has accepted from
+    /// us. Then `sync` answers the assistant's challenge. Any other hello
+    /// (an old one a relay replayed, or the assistant asking for a
+    /// session) only makes us open a new session.
+    mutating func hello(_ message: ControlMessage, now: LinkTime, entropy: inout some LinkEntropySource) -> [PhoneEffect] {
+        guard let echo = message.text("echo"), let mine = challenge, LinkText.same(echo, mine),
+              let theirs = message.text("n"), let wipe = message.number("wipe"), let floor = message.number("floor"),
+              let cutoff = message.number("cutoff"), let high = message.number("high"),
+              let accepted = message.number("accepted") else {
+            // An answer to a challenge that is not ours any more: nothing.
+            guard !message.has("echo") else { return [.counted(.staleReconcile)] }
+            // The assistant asks for a session (it started again, or was
+            // wiped). At most one is opened this way in five seconds, so
+            // replayed requests cannot keep the phone busy; one that comes
+            // too soon is honoured when the five seconds are over.
+            if let promptedAt, promptedAt.adding(seconds: PhoneLink.helloSpacingSeconds) > now {
+                promptDeferred = true
+                return []
+            }
+            promptedAt = now
+            return beginSession(now: now, entropy: &entropy)
+        }
+        // Fresh, and still not to be believed if it makes no sense: a
+        // generation or a counter that went backwards, or more of our
+        // numbers accepted than we ever gave out.
+        guard wipe >= document.generation, floor <= high, cutoff <= high, document.have <= high,
+              accepted < (wipe > document.generation ? 1 : document.nextNumber) else { return [.counted(.refusedShape)] }
+        var next = document
+        var effects: [PhoneEffect] = []
+        if wipe > next.generation {
+            next.generation = wipe
+            next.items = []
+            next.nextNumber = 1
+            attempts = [:]
+            pendingRequests = [:]
+            effects.append(.erase)
+        }
+        let gone = max(floor, cutoff)
+        if gone > next.have {
+            if floor > next.have, floor > cutoff { effects.append(.lost(through: floor)) }
+            next.have = gone
+        }
+        // What the assistant has accepted needs no resend.
+        let answered = next.items.filter { $0.number <= accepted }
+        next.items.removeAll { $0.number <= accepted }
+        guard save(next) else { return [] }
+        challenge = nil
+        reconciled = true
+        helloAttempts = 0
+        if delivered < next.have {
+            delivered = next.have
+            assembler.reset()
+        }
+        waiting = waiting.filter { $0.key > delivered }
+        for item in answered {
+            attempts[item.number] = nil
+            effects.append(.outcome(itemID: item.itemID, state: "accepted", ok: nil, code: nil, text: nil))
+        }
+        if let answer = try? ControlMessage(.reconcile, [
+            .text("echo", theirs), .number("have", document.have), .number("wipe", document.generation),
+        ]), let effect = transmission(answer, now: now) {
+            effects.append(effect)
+        }
+        // Everything still unanswered goes out again, as new wraps.
+        for item in document.items {
+            attempts[item.number] = (count: 1, at: now)
+            if let effect = transmit(item) { effects.append(effect) }
+        }
+        return effects + drain()
+    }
+
+    // MARK: Receiving
+
+    public mutating func receive(
+        _ opened: LinkIntake.Opened, now: LinkTime, entropy: inout some LinkEntropySource
+    ) -> [PhoneEffect] {
+        // Only the assistant, whatever a tag says.
+        guard phase == .paired || phase == .pairing, admitsSigner(opened.signer) else { return [.counted(.unknownSender)] }
+        let envelope = opened.envelope
+        if case .control(let message) = envelope.body, envelope.number == nil {
+            guard let transport = message.transport(sentBy: .assistant), transport != .numbered,
+                  (transport == .durable) == opened.stored else { return [.counted(.refusedShape)] }
+            if message.type == .pairOK { return pairOK(message, now: now, entropy: &entropy) }
+            guard phase == .paired else { return [.counted(.notReconciled)] }
+            if message.type == .hello { return hello(message, now: now, entropy: &entropy) }
+            if message.type == .unpaired {
+                guard save(Document()) else { return [] }
+                start()
+                return [.unpaired]
+            }
+            if message.type == .wipe {
+                // Not believed by itself: a session tells the truth.
+                guard (message.number("gen") ?? 0) > document.generation else { return [] }
+                promptedAt = now
+                return beginSession(now: now, entropy: &entropy)
+            }
+            guard reconciled else { return [.counted(.notReconciled)] }
+            if message.type == .ack { return answerReceived(message, now: now, entropy: &entropy) }
+            return [.notice(message)]
+        }
+        // A numbered entry of the app chat, in a stored wrap.
+        guard phase == .paired, opened.stored, let number = envelope.number, envelope.generation == nil,
+              envelope.acknowledges == nil else { return [.counted(.refusedShape)] }
+        if case .control(let message) = envelope.body, message.transport(sentBy: .assistant) != .numbered {
+            return [.counted(.refusedShape)]
+        }
+        guard number > delivered else {
+            // Seen before: the acknowledgement is repeated.
+            return reconciled ? acknowledgement(now: now) + [.counted(.duplicate)] : [.counted(.duplicate)]
+        }
+        if waiting[number] == nil, waiting.count < PhoneLink.maximumWaiting { waiting[number] = envelope }
+        return drain()
+    }
+
+    private mutating func pairOK(_ message: ControlMessage, now: LinkTime, entropy: inout some LinkEntropySource) -> [PhoneEffect] {
+        guard phase == .pairing, let pairing = message.number("pairing"), let wipe = message.number("wipe") else { return [] }
+        var next = document
+        next.paired = true
+        next.pairing = pairing
+        // Provisional: the first session's hello is what is believed.
+        next.generation = wipe
+        guard save(next) else { return [] }
+        phase = .paired
+        pairRequest = nil
+        return [.paired] + beginSession(now: now, entropy: &entropy)
+    }
+
+    /// Hands the app every complete entry that is next in order. Nothing
+    /// is handed over before the session is reconciled.
+    mutating func drain() -> [PhoneEffect] {
+        guard reconciled else { return [] }
+        var effects: [PhoneEffect] = []
+        while let envelope = waiting[delivered + 1] {
+            let number = delivered + 1
+            waiting[number] = nil
+            delivered = number
+            guard let messageID = envelope.messageID else { continue }
+            func entry(_ body: LinkEnvelope.Body) -> PhoneEffect {
+                .show(ShownEntry(
+                    body: body, messageID: messageID, role: envelope.role, originDevice: envelope.originDevice,
+                    attachedTo: envelope.attachedTo, sentAt: envelope.sentAt, number: number))
+            }
+            if case .chat(let text) = envelope.body, let part = envelope.part {
+                if case .complete(let whole, _) = assembler.take(part, text: text, number: number) {
+                    effects.append(entry(.chat(whole)))
+                }
+                continue
+            }
+            assembler.reset()
+            effects.append(entry(envelope.body))
+        }
+        return effects
+    }
+
+    /// The app has stored everything up to `number`: the position is
+    /// saved, then acknowledged. Only numbers of entries that were shown.
+    public mutating func stored(through number: Int64, now: LinkTime) throws -> [PhoneEffect] {
+        guard phase == .paired, number <= delivered else { throw LinkFailure.unknownReceipt }
+        guard number > document.have else { return [] }
+        var next = document
+        next.have = number
+        guard save(next) else { throw LinkFailure.storage(.app) }
+        return acknowledgement(now: now)
+    }
+
+    func acknowledgement(now: LinkTime) -> [PhoneEffect] {
+        guard let message = try? ControlMessage(.ack, [.number("upto", document.have)]) else { return [] }
+        return [transmission(message, now: now)].compactMap { $0 }
+    }
+
+    // MARK: Sending
+
+    /// A text or a file from the user: numbered in the current
+    /// generation, saved, then transmitted, and transmitted again until
+    /// the assistant answers.
+    public mutating func compose(
+        _ body: LinkEnvelope.Body, attachedTo: String? = nil, now: LinkTime, entropy: inout some LinkEntropySource
+    ) throws -> [PhoneEffect] {
+        if case .control = body { throw LinkFailure.transport }
+        return try enqueue(body, itemID: LinkHex.encode(entropy.nextBytes(8)), attachedTo: attachedTo, now: now)
+    }
+
+    /// A typed request. A mutation without a secret is numbered and kept
+    /// until answered; one that carries a secret is transmitted outside
+    /// the numbered stream and never stored; an inquiry is transmitted once.
+    public mutating func request(_ message: ControlMessage, now: LinkTime) throws -> [PhoneEffect] {
+        guard phase == .paired, let transport = message.transport(sentBy: .phone) else { throw LinkFailure.transport }
+        if transport == .numbered {
+            guard let requestID = message.requestID else { throw LinkFailure.transport }
+            return try enqueue(.control(message), itemID: requestID, attachedTo: nil, now: now)
+        }
+        guard let effect = transmission(message, now: now, acknowledging: true) else { throw LinkFailure.transport }
+        if message.requestClass == .secretMutation, let requestID = message.requestID {
+            guard pendingRequests[requestID] != nil || pendingRequests.count < PhoneLink.maximumPendingRequests else {
+                throw LinkFailure.busy
+            }
+            pendingRequests[requestID] = (message: message, count: 1, at: now)
+        }
+        return [effect]
+    }
+
+    private mutating func enqueue(_ body: LinkEnvelope.Body, itemID: String, attachedTo: String?, now: LinkTime) throws -> [PhoneEffect] {
+        guard phase == .paired else { throw LinkFailure.notReady }
+        var envelope = LinkEnvelope(body: body, sentAt: now, messageID: itemID, generation: document.generation, attachedTo: attachedTo)
+        var next = document
+        var added: [Item] = []
+        do {
+            var pieces: [String?] = [nil]
+            if case .chat(let text) = body {
+                // Measured with the acknowledgement tag every transmission adds, at its widest.
+                var measured = envelope
+                measured.acknowledges = LinkNumber.maximum
+                pieces = try LinkMeasure.pieces(of: text, envelope: measured)
+            }
+            for (offset, piece) in pieces.enumerated() {
+                if let piece {
+                    envelope.body = .chat(piece)
+                    envelope.part = pieces.count > 1 ? LinkEnvelope.Part(index: offset + 1, count: pieces.count, group: itemID) : nil
+                }
+                let tags = try envelope.sharedTags()
+                guard LinkMeasure.fits(kind: envelope.kind, content: envelope.content, sharedTags: tags + [["ack", String(LinkNumber.maximum)]]) else {
+                    throw LinkFailure.tooLarge
+                }
+                guard next.nextNumber < LinkNumber.maximum else { throw LinkFailure.numbersExhausted }
+                added.append(Item(
+                    generation: next.generation, number: next.nextNumber, itemID: itemID, kind: envelope.kind,
+                    content: envelope.content, tags: tags, at: now.milliseconds))
+                next.nextNumber += 1
+            }
+        } catch let failure as LinkEnvelope.Failure {
+            throw LinkFailure.envelope(failure)
+        } catch let failure as LinkChunks.Failure {
+            throw LinkFailure.chunks(failure)
+        }
+        next.items += added
+        guard save(next) else { throw LinkFailure.storage(.app) }
+        var effects: [PhoneEffect] = []
+        for item in added {
+            attempts[item.number] = (count: 1, at: now)
+            if let effect = transmit(item) { effects.append(effect) }
+        }
+        return effects
+    }
+
+    /// The assistant's answer about one of our items or requests.
+    private mutating func answerReceived(
+        _ message: ControlMessage, now: LinkTime, entropy: inout some LinkEntropySource
+    ) -> [PhoneEffect] {
+        guard let itemID = message.text("mid"), let state = message.text("state") else { return [] }
+        let final = LinkText.list(ControlWords.settled, has: state) || LinkText.same(state, "accepted")
+        let report = PhoneEffect.outcome(
+            itemID: itemID, state: state, ok: message.flag("ok"), code: message.text("code"), text: message.text("text"))
+        guard let generation = message.number("gen"), let number = message.number("seq") else {
+            // About an unnumbered request.
+            guard pendingRequests[itemID] != nil else { return [] }
+            if LinkText.same(state, "stale") {
+                // Issued under a generation the assistant has left: the
+                // session tells which one it is in now.
+                pendingRequests[itemID] = nil
+                return [report] + beginSession(now: now, entropy: &entropy)
+            }
+            if final || LinkText.same(state, "conflict") { pendingRequests[itemID] = nil }
+            return [report]
+        }
+        if LinkText.same(state, "stale") {
+            // The assistant is in a newer generation than we know.
+            guard generation == document.generation else { return [] }
+            return beginSession(now: now, entropy: &entropy)
+        }
+        guard generation == document.generation,
+              document.items.contains(where: { $0.number == number && LinkText.same($0.itemID, itemID) }) else { return [] }
+        guard final else { return [report] }
+        var next = document
+        next.items.removeAll { $0.number == number }
+        guard save(next) else { return [] }
+        attempts[number] = nil
+        return [report]
+    }
+
+    /// Time passes: whatever is unanswered and due is transmitted again,
+    /// each time as a new wrap.
+    public mutating func tick(now: LinkTime, entropy: inout some LinkEntropySource) -> [PhoneEffect] {
+        var effects: [PhoneEffect] = []
+        if phase == .pairing, let pairRequest, let pairAt,
+           pairAt.adding(seconds: LinkRetry.delay(afterAttempt: pairAttempts)) <= now {
+            self.pairAt = now
+            pairAttempts += 1
+            if let effect = transmission(pairRequest, now: now) { effects.append(effect) }
+        }
+        guard phase == .paired else { return effects }
+        if promptDeferred, let promptedAt, promptedAt.adding(seconds: PhoneLink.helloSpacingSeconds) <= now {
+            promptDeferred = false
+            self.promptedAt = now
+            return effects + beginSession(now: now, entropy: &entropy) + tickItems(now: now)
+        }
+        return effects + tickItems(now: now)
+    }
+
+    private mutating func tickItems(now: LinkTime) -> [PhoneEffect] {
+        var effects: [PhoneEffect] = []
+        if challenge != nil, let helloAt, helloAt.adding(seconds: LinkRetry.delay(afterAttempt: helloAttempts)) <= now {
+            self.helloAt = now
+            helloAttempts += 1
+            effects += helloEffects(now: now)
+        }
+        for item in document.items {
+            let attempt = attempts[item.number] ?? (count: 0, at: LinkTime(milliseconds: 0))
+            guard attempt.count == 0 || attempt.at.adding(seconds: LinkRetry.delay(afterAttempt: attempt.count)) <= now else { continue }
+            attempts[item.number] = (count: attempt.count + 1, at: now)
+            if let effect = transmit(item) { effects.append(effect) }
+        }
+        for (requestID, pending) in pendingRequests.sorted(by: { $0.key < $1.key })
+        where pending.at.adding(seconds: LinkRetry.delay(afterAttempt: pending.count)) <= now {
+            pendingRequests[requestID] = (message: pending.message, count: pending.count + 1, at: now)
+            if let effect = transmission(pending.message, now: now, acknowledging: true) { effects.append(effect) }
+        }
+        return effects
+    }
+}

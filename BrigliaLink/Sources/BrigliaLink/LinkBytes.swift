@@ -189,3 +189,108 @@ public enum LinkText {
         one.count == other.count && zip(one, other).allSatisfy { same($0, $1) }
     }
 }
+
+extension LinkText {
+    /// A plain decimal number as this protocol writes it in tags and
+    /// addresses: digits only, no sign, no leading zero (except `0`), at
+    /// most 16 digits, inside `range`. Anything else is nil: `007` and `7`
+    /// are different bytes and only one of them is the number 7.
+    static func decimal(_ text: String, _ low: Int64, _ high: Int64) -> Int64? {
+        let digits = Array(text.utf8)
+        guard !digits.isEmpty, digits.count <= 16, digits.allSatisfy({ (0x30...0x39).contains($0) }) else { return nil }
+        if digits.count > 1, digits[0] == 0x30 { return nil }
+        guard let value = Int64(text), value >= low, value <= high else { return nil }
+        return value
+    }
+
+    /// 1...`maximumBytes` bytes of `A-Z a-z 0-9 _ . -`: ids and names this
+    /// protocol makes itself.
+    static func isToken(_ text: String, maximumBytes: Int) -> Bool {
+        let bytes = text.utf8
+        guard !bytes.isEmpty, bytes.count <= maximumBytes else { return false }
+        return bytes.allSatisfy { byte in
+            (0x30...0x39).contains(byte) || (0x41...0x5a).contains(byte) || (0x61...0x7a).contains(byte)
+                || byte == 0x5f || byte == 0x2e || byte == 0x2d
+        }
+    }
+
+    /// 1...`maximumBytes` bytes of printable ASCII without the space.
+    static func isLabel(_ text: String, maximumBytes: Int) -> Bool {
+        let bytes = text.utf8
+        guard !bytes.isEmpty, bytes.count <= maximumBytes else { return false }
+        return bytes.allSatisfy { (0x21...0x7e).contains($0) }
+    }
+}
+
+/// 2^53 - 1: the largest whole number every JSON implementation carries
+/// exactly. The bound of every counter, number and time of this protocol.
+enum LinkNumber {
+    static let maximum: Int64 = 9_007_199_254_740_991
+}
+
+/// The host's clock reading, in milliseconds since 1970. BrigliaLink has no
+/// clock of its own.
+public struct LinkTime: Sendable, Equatable, Comparable {
+    public let milliseconds: Int64
+
+    public init(milliseconds: Int64) {
+        self.milliseconds = min(max(milliseconds, 0), LinkNumber.maximum)
+    }
+
+    public init(seconds: Int64) {
+        self.init(milliseconds: seconds > LinkNumber.maximum / 1000 ? LinkNumber.maximum : seconds * 1000)
+    }
+
+    public var seconds: Int64 { milliseconds / 1000 }
+
+    public static func < (one: LinkTime, other: LinkTime) -> Bool { one.milliseconds < other.milliseconds }
+
+    func adding(seconds: Int64) -> LinkTime {
+        let (span, tooLong) = seconds.multipliedReportingOverflow(by: 1000)
+        let (sum, overflow) = milliseconds.addingReportingOverflow(span)
+        return LinkTime(milliseconds: tooLong || overflow ? LinkNumber.maximum : sum)
+    }
+}
+
+/// Base64url without padding (RFC 4648 §5), strict: only the 64 characters,
+/// no padding, and the text must be the canonical encoding of the bytes it
+/// decodes to (unused bits zero).
+public enum LinkBase64URL {
+    private static let alphabet: [UInt8] = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".utf8)
+
+    public static func encode(_ bytes: [UInt8]) -> String {
+        var out: [UInt8] = []
+        var index = 0
+        while index < bytes.count {
+            let one = UInt32(bytes[index])
+            let two = index + 1 < bytes.count ? UInt32(bytes[index + 1]) : 0
+            let three = index + 2 < bytes.count ? UInt32(bytes[index + 2]) : 0
+            let group = one << 16 | two << 8 | three
+            out.append(alphabet[Int(group >> 18 & 63)])
+            out.append(alphabet[Int(group >> 12 & 63)])
+            if index + 1 < bytes.count { out.append(alphabet[Int(group >> 6 & 63)]) }
+            if index + 2 < bytes.count { out.append(alphabet[Int(group & 63)]) }
+            index += 3
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    public static func decode(_ text: String) -> [UInt8]? {
+        let characters = Array(text.utf8)
+        guard characters.count % 4 != 1 else { return nil }
+        var out: [UInt8] = []
+        var buffer: UInt32 = 0
+        var bits = 0
+        for character in characters {
+            guard let value = alphabet.firstIndex(of: character) else { return nil }
+            buffer = buffer << 6 | UInt32(value)
+            bits += 6
+            if bits >= 8 {
+                bits -= 8
+                out.append(UInt8(buffer >> UInt32(bits) & 0xff))
+            }
+        }
+        guard LinkText.same(encode(out), text) else { return nil }
+        return out
+    }
+}
