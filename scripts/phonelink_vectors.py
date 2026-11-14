@@ -8,6 +8,7 @@ BrigliaLink/Vectors/ holds what `briglia __phonelink-selftest` checks against:
   rfc8439-chacha20.json     the ChaCha20 vectors of RFC 8439, extracted from the RFC text by `rfc8439`
   nip-examples.json         the worked examples of NIP-59 and NIP-17, extracted by `nip-examples`
   cross-python.json         valid messages built by the SECOND implementation in this file, by `cross-python`
+  cross-swift.json          gift wraps built by BrigliaLink and opened by the second implementation, by `cross-swift`
 
 The second implementation is deliberately unrelated to BrigliaLink's code:
 BIP-340 in pure Python (the BIP's reference algorithm, big integers), HMAC and
@@ -19,19 +20,23 @@ Both directions:
   * Python -> Swift: `cross-python.json` is checked in. The selftest decrypts
     every message AND, replaying the recorded random bytes, must rebuild every
     payload, event and gift wrap byte for byte.
-  * Swift -> Python: `live <briglia>` asks the binary for gift wraps made with
-    fresh system randomness and opens them here.
+  * Swift -> Python: `cross-swift <briglia>` asks the binary for gift wraps
+    made with fresh system randomness, opens them here, and only then writes
+    them to `cross-swift.json` (checked in; the selftest opens them again, so
+    wraps of this build stay readable by later ones). `live <briglia>` does
+    the same check at any time without writing anything.
 
 Usage:
   phonelink_vectors.py rfc8439 <rfc8439.txt>          write rfc8439-chacha20.json
   phonelink_vectors.py nip-examples <59.md> <17.md>   write nip-examples.json
   phonelink_vectors.py cross-python                   write cross-python.json
+  phonelink_vectors.py cross-swift <briglia>          write cross-swift.json (Swift-made wraps this file could open)
   phonelink_vectors.py live <briglia> [N]             open N Swift-made wraps here (default 8)
   phonelink_vectors.py verify [<briglia>]             fixtures reproduce, pins match, and `live` when a binary is given
   phonelink_vectors.py pins                           print the checksums the selftest must pin
 
-`rfc8439`, `nip-examples` (decryption of the examples), `cross-python`, `live`
-and `verify` need the `cryptography` package. The selftest itself does not.
+`rfc8439`, `nip-examples` (decryption of the examples), `cross-python`,
+`cross-swift`, `live` and `verify` need the `cryptography` package. The selftest itself does not.
 """
 import base64
 import hashlib
@@ -48,7 +53,7 @@ VECTORS = os.path.join(ROOT, "BrigliaLink", "Vectors")
 PINS_SWIFT = os.path.join(ROOT, "BrigliaLink", "Sources", "BrigliaLink", "SelfCheck+Pins.swift")
 RFC8439_SHA256 = "25bef70fbf7a07ff45c2fe4cb7c6ce954eac687413d8610603268b4e4415324c"
 FILES = ["bip340-test-vectors.csv", "nip44.vectors.json", "rfc8439-chacha20.json", "nip-examples.json",
-         "cross-python.json"]
+         "cross-python.json", "cross-swift.json"]
 
 
 def sha256_hex(data):
@@ -530,11 +535,29 @@ def nip_examples(path59, path17):
 
 
 # ---------------------------------------------------------------- live: Swift -> Python
-def live(binary, count=8):
+def emit(binary, count):
     result = subprocess.run([binary, "__phonelink-selftest", "--emit-wraps", str(count)], capture_output=True,
                             text=True, timeout=300)
     assert result.returncode == 0, result.stdout[-400:] + result.stderr[-400:]
-    return live_check(json.loads(result.stdout), count)
+    return json.loads(result.stdout)
+
+
+def live(binary, count=8):
+    return live_check(emit(binary, count), count)
+
+
+def cross_swift(binary):
+    cases = emit(binary, 4)
+    live_check(cases, 4)
+    version = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=60).stdout.strip()
+    out = {
+        "about": "Gift wraps built by BrigliaLink with fresh system randomness and throwaway keys "
+                 "(briglia __phonelink-selftest --emit-wraps), written here only after the second implementation "
+                 "(scripts/phonelink_vectors.py) verified and opened every one. None of the keys is a real secret.",
+        "madeBy": f"briglia {version} ({sys.platform})",
+        "wraps": cases,
+    }
+    return json.dumps(out, indent=1, ensure_ascii=False) + "\n"
 
 
 def live_check(cases, count):
@@ -569,6 +592,8 @@ def main(argv):
         open(os.path.join(VECTORS, "nip-examples.json"), "w", encoding="utf-8").write(text)
     elif len(argv) >= 2 and argv[1] == "cross-python":
         open(os.path.join(VECTORS, "cross-python.json"), "w", encoding="utf-8").write(cross_python())
+    elif len(argv) >= 3 and argv[1] == "cross-swift":
+        open(os.path.join(VECTORS, "cross-swift.json"), "w", encoding="utf-8").write(cross_swift(argv[2]))
     elif len(argv) >= 3 and argv[1] == "live":
         n = live(argv[2], int(argv[3]) if len(argv) > 3 else 8)
         print(f"live: {n} gift wraps made by {argv[2]} opened by the second implementation")
@@ -588,6 +613,11 @@ def main(argv):
             ordered = {k: rumor[k] for k in ("id", "pubkey", "created_at", "kind", "tags", "content")}
             if compact(ordered) != case["rumor_json"] or seal["pubkey"] != case["seal_pubkey"]:
                 problems.append(f"nip-examples: {case['name']}")
+        swift_made = json.load(open(os.path.join(VECTORS, "cross-swift.json"), encoding="utf-8"))
+        try:
+            live_check(swift_made["wraps"], 4)
+        except AssertionError as error:
+            problems.append(f"cross-swift.json: the second implementation cannot open a wrap ({error})")
         chacha = json.load(open(os.path.join(VECTORS, "rfc8439-chacha20.json")))
         for v in chacha["encryption"]:
             if chacha20(bytes.fromhex(v["key"]), bytes.fromhex(v["nonce"]), bytes.fromhex(v["plaintext"]),

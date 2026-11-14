@@ -163,6 +163,7 @@ BREAKS = [
     ("V4 a changed cross-implementation fixture is not used", "XP0 vector file cross-python.json", VEC + "cross-python.json", '"name": "one byte"', '"name": "one  byte"', "cross"),
     ("V5 a changed pin", "PIN nip-examples.json", PINS, "fc4d22381ca8358d", "fc4d22381ca8358e", "pins"),
     ("V6 a changed RFC 8439 vector file is not used", "CH0 vector file rfc8439-chacha20.json", VEC + "rfc8439-chacha20.json", '"name": "2.3.2"', '"name": "2.3.3"', "primitives"),
+    ("V8 a changed Swift-made fixture is not used", "XS0 vector file cross-swift.json", VEC + "cross-swift.json", '"madeBy": "briglia', '"madeBy":  "briglia', "cross"),
     ("V7 a changed NIP example file is not used", "EX0 vector file nip-examples.json", VEC + "nip-examples.json", "NIP-59 example wrap", "NIP-59 example  wrap", "examples"),
 ]
 

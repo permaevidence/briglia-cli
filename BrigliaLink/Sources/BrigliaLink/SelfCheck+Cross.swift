@@ -31,6 +31,31 @@ extension BrigliaLinkSelfCheck {
         checkCrossPayloads(log, file.list("payloads"))
         checkCrossEvents(log, file.list("events"))
         checkCrossWraps(log, file.list("wraps"))
+        checkSwiftMade(log)
+    }
+
+    /// Gift wraps this module made with fresh randomness and that the
+    /// second implementation opened before they were written to the file.
+    /// Opening them again here keeps wraps of that build readable.
+    private static func checkSwiftMade(_ log: CheckLog) {
+        guard let file = log.pinnedJSON("cross-swift.json", code: "XS0") else { return }
+        let wraps = file.list("wraps")
+        log.check("XS0 the fixture has its 4 wraps", wraps.count == 4, "\(wraps.count)")
+        for (index, vector) in wraps.enumerated() {
+            let number = index + 1
+            guard let recipient = try? LinkSecretKey(hex: vector.text("recipient_secret")),
+                  let wrap = try? NostrEvent(json: vector.text("wrap_json"), maximumBytes: 100_000) else {
+                log.check("XS1 wrap \(number): reads", false)
+                continue
+            }
+            let durable = vector.text("delivery") == "durable"
+            log.check("XS1 wrap \(number): is the \(durable ? "stored" : "ephemeral") kind and verifies",
+                      wrap.kind == (durable ? GiftWrap.durableKind : GiftWrap.ephemeralKind) && (try? wrap.verify()) != nil)
+            let opened = try? GiftWrap.unwrap(wrap, recipient: recipient, now: wrap.createdAt) { $0.hex == vector.text("author_pubkey") }
+            log.check("XS2 wrap \(number): opens to the text the second implementation read",
+                      sameBytes(opened?.rumor.content, vector.text("text")) && opened?.rumor.kind == Int(vector.number("kind")))
+            log.check("XS3 wrap \(number): the seal's signer is the recorded author", opened?.signer.hex == vector.text("author_pubkey"))
+        }
     }
 
     private static func checkCrossPayloads(_ log: CheckLog, _ payloads: [LinkJSON]) {

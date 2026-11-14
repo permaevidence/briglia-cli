@@ -6,7 +6,7 @@ import Foundation
 /// checks that live inside BrigliaLink against the vector files in
 /// `BrigliaLink/Vectors`: the official BIP-340 and NIP-44 vectors, the RFC
 /// 8439 ChaCha20 vectors, the worked examples of NIP-59 and NIP-17, and the
-/// messages of a second implementation. BrigliaLink does no I/O, so this
+/// messages exchanged with a second implementation. BrigliaLink does no I/O, so this
 /// command only hands it the files' bytes and prints the result.
 ///
 /// State-free: it reads the vector files and nothing else, writes nothing,
@@ -14,8 +14,8 @@ import Foundation
 ///
 /// `--emit-wraps N` prints N gift wraps made with fresh system randomness
 /// (and the throwaway keys that open them) as JSON, for
-/// `scripts/phonelink_vectors.py live`, where the second implementation
-/// opens them.
+/// `scripts/phonelink_vectors.py live` and `cross-swift`, where the second
+/// implementation opens them.
 struct PhoneLinkSelftest: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "__phonelink-selftest",
