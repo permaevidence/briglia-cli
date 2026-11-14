@@ -196,11 +196,11 @@ final class LabAssistant {
     private func handle(_ item: InboundItem, _ lab: Lab) -> [AssistantEffect] {
         switch item.kind {
         case .chat(let text):
-            if Array(text.utf8).starts(with: Array("signin:".utf8)), let key = item.receipts.first {
+            if Array(text.utf8).starts(with: Array("signin:".utf8)), !item.receipts.isEmpty {
                 // A sign-in address: an effect, not a carrier.
-                guard (try? machine.beginEffect(key)) != nil else { return [] }
+                guard (try? machine.beginEffect(item)) != nil else { return [] }
                 guard disk.hostSave({ self.effectRuns[item.itemID, default: 0] += 1 }) else { return [] }
-                return machine.finishEffect(key, outcome: .signIn, now: lab.now, entropy: &lab.entropy)
+                return machine.finishEffect(item, outcome: .signIn, now: lab.now, entropy: &lab.entropy)
             }
             return carrier(item, text, lab)
         case .file(let description, _):
@@ -246,12 +246,12 @@ final class LabAssistant {
     func finish(_ item: InboundItem, _ lab: Lab, running type: ControlType) -> [AssistantEffect] {
         guard disk.hostSave({ self.effectRuns[item.itemID, default: 0] += 1 }) else { return [] }
         let outcome = ItemOutcome.result(ok: true, code: "done")
-        if let key = item.receipts.first {
+        if !item.receipts.isEmpty {
             let reply = try? ControlMessage(.result, [
                 .text("id", item.itemID), .flag("ok", true), .text("code", "done"),
                 .init("lines", .array([.string("ran " + type.rawValue)])),
             ])
-            return machine.finishEffect(key, outcome: outcome, reply: reply, now: lab.now, entropy: &lab.entropy)
+            return machine.finishEffect(item, outcome: outcome, reply: reply, now: lab.now, entropy: &lab.entropy)
         }
         let reply = try? ControlMessage(.providerResult, [
             .text("id", item.itemID), .flag("ok", true), .text("code", "done"), .text("status", "applied"),

@@ -394,8 +394,8 @@ struct Receipt: Sendable {
     /// For a part of a split text: which part of how many. The parts of
     /// a text have consecutive numbers and one item id, so the receipts
     /// alone say which numbers make a group, whatever is in memory.
-    let part: Int?
-    let partCount: Int?
+    var part: Int?
+    var partCount: Int?
 
     var json: LinkJSON {
         var members: [LinkJSON.Member] = [.number("n", number), .text("mid", itemID), .flag("carrier", hasCarrier)]

@@ -300,8 +300,83 @@ extension BrigliaLinkSelfCheck {
         returning.machine.start()
         log.check("LS61 a phone file that names a chat to erase twice, or something that is not a key, is not read",
                   text.contains("\"erase\":[]") && returning.machine.currentPhase == .paused)
+        returning.disk.files[.app] = Array(text.replacingOccurrences(of: "\"erase\":[]", with: "\"erase\":[\"non una chiave\"]").utf8)
+        returning.machine.start()
+        log.check("LS61b nor one that names something that is not a key", returning.machine.currentPhase == .paused)
         returning.disk.files[.app] = Array(text.utf8)
         returning.machine.start()
+        uncertainSave(log)
+        dutyCapacity(log)
+    }
+
+    /// The third review's case: the save that records a wipe and its duty
+    /// replaces the file and reports failure, and the process goes on.
+    private static func uncertainSave(_ log: CheckLog) {
+        let lab = Lab("ls-erase-uncertain")
+        let phone = lab.phones[0]
+        lab.pair()
+        lab.post("vecchio")
+        var armed = false
+        lab.passes = { end, transmission in
+            if end == 0, !armed, Lab.isControl(transmission, .hello, echoing: true),
+               let message = try? ControlMessage(content: transmission.rumor.content), message.number("wipe") == 1 {
+                armed = true
+                phone.disk.failNext = [(.app, .after)]
+            }
+            return true
+        }
+        phone.holdErase = true
+        _ = try? lab.assistant.run(lab.assistant.machine.wipe(now: lab.now, entropy: &lab.entropy), lab)
+        lab.settle()
+        log.check("LS65 the save that records a wipe replaces the file and reports failure, and the process goes on: the link reads the file back, so what it knows is what the file says",
+                  armed && phone.disk.failNext.isEmpty && phone.disk.text(.app).contains("\"erase\":[\"" + lab.assistant.secret.publicKey.hex + "\"]")
+                      && phone.machine.mustErase && phone.machine.wipeGeneration == 1 && !phone.machine.isReconciled,
+                  "armed \(armed) duty \(phone.machine.mustErase) generation \(phone.machine.wipeGeneration)")
+        phone.holdErase = false
+        lab.passes = { _, _ in true }
+        lab.assistant.run((try? lab.assistant.machine.unpair(phone.key, now: lab.now)) ?? [], lab)
+        lab.settle()
+        phone.start(lab)
+        for _ in 0..<3 { lab.advance(300) }
+        log.check("LS66 the phone is then unpaired: the erase that reached the file is still owed, and is carried out",
+                  phone.machine.currentPhase == .unpaired && phone.erased >= 1 && phone.stored.isEmpty && !phone.machine.mustErase
+                      && phone.disk.text(.app).contains("\"erase\":[]"),
+                  "phase \(phone.machine.currentPhase) erased \(phone.erased) stored \(phone.stored)")
+        // A save that fails and leaves the file as it was changes nothing.
+        let calm = Lab("ls-save-before")
+        calm.pair()
+        calm.phones[0].disk.failNext = [(.app, .before)]
+        let refused = (try? calm.phones[0].machine.compose(.chat("non salvato"), now: calm.now, entropy: &calm.entropy)) == nil
+        log.check("LS67 a save that fails and leaves the file as it was changes nothing: the session stays, the text was not taken",
+                  refused && calm.phones[0].machine.isReconciled && calm.phones[0].machine.unanswered == 0)
+    }
+
+    private static func dutyCapacity(_ log: CheckLog) {
+        let lab = Lab("ls-erase-capacity")
+        let phone = lab.phones[0]
+        let keys = (0..<PhoneLink.Document.maximumDuties).map { "\"" + CheckKeys.secret("ls-duty-\($0)").publicKey.hex + "\"" }
+        let empty = "{\"v\":1,\"name\":\"\",\"relays\":[],\"paired\":false,\"pairing\":0,\"gen\":0,\"have\":0,\"next\":1,\"session\":0,\"erase\":[],\"items\":[]}"
+        func offer() -> PairingOffer? {
+            guard let secret = try? lab.assistant.machine.startPairing(now: lab.now, entropy: &lab.entropy) else { return nil }
+            return try? PairingOffer(
+                assistant: lab.assistant.secret.publicKey, relays: lab.relays.map { $0.address }, secret: secret, name: "Bree",
+                expiresAt: lab.now.seconds + PairingOffer.lifetimeSeconds)
+        }
+        phone.disk.files[.app] = Array(empty.replacingOccurrences(of: "\"erase\":[]", with: "\"erase\":[" + keys.joined(separator: ",") + "]").utf8)
+        let owed = phone.machine.start().count
+        log.check("LS68 a phone that owes \(PhoneLink.Document.maximumDuties) erases reads its file and names them all",
+                  phone.machine.currentPhase == .unpaired && owed == PhoneLink.Document.maximumDuties)
+        log.refused("LS69 and takes no new pairing until some are done: the list cannot outgrow what its reader takes", LinkFailure.busy) {
+            guard let offer = offer() else { return }
+            _ = try phone.machine.pair(with: offer, deviceName: "iPhone", app: "1.0", platform: "sim", now: lab.now)
+        }
+        phone.disk.files[.app] = Array(empty.replacingOccurrences(of: "\"erase\":[]", with: "\"erase\":[" + keys.dropLast().joined(separator: ",") + "]").utf8)
+        phone.machine.start()
+        log.accepted("LS70 with one fewer it pairs") {
+            guard let offer = offer() else { return false }
+            _ = try phone.machine.pair(with: offer, deviceName: "iPhone", app: "1.0", platform: "sim", now: lab.now)
+            return phone.machine.currentPhase == .pairing && phone.machine.chatsToErase.count == PhoneLink.Document.maximumDuties - 1
+        }
     }
 
     // MARK: A copy of an unnumbered mutation that arrives late
@@ -611,6 +686,42 @@ extension BrigliaLinkSelfCheck {
                       && slow.assistant.disk.text(.receipts).contains("\"accepted\":3,\"admitted\":3,\"receipts\":[]"))
         threeParts(log)
         tooLong(log)
+        partsAsEffect(log)
+    }
+
+    /// The third review's case: a text in parts that the host takes as
+    /// an effect (the laboratory's host does for a text that begins
+    /// "signin:").
+    private static func partsAsEffect(_ log: CheckLog) {
+        let text = "signin:" + String(repeating: "x", count: 60_000)
+        let lab = Lab("ls-parts-effect", direct: true)
+        let phone = lab.phones[0]
+        lab.pair()
+        lab.say(text)
+        let done = lab.assistant.disk.text(.receipts)
+        log.check("LS71 a text in three parts that the host takes as an effect is one effect: it runs once and its three receipts are settled together",
+                  lab.assistant.processed.last?.receipts.count == 3 && lab.assistant.effectRuns.count == 1 && lab.assistant.texts.isEmpty
+                      && done.contains("\"accepted\":3,\"admitted\":3,\"receipts\":[]") && phone.machine.unanswered == 0
+                      && phone.outcomes.suffix(3).allSatisfy { $0.state == "signin" }, String(done.prefix(300)))
+        // The process dies right after the receipts were marked as begun.
+        let crashed = Lab("ls-parts-effect-crash", direct: true)
+        crashed.pair()
+        var between = ""
+        crashed.assistant.watch = { item in
+            guard item.receipts.count == 3 else { return }
+            crashed.assistant.disk.crashAt = crashed.assistant.disk.points + 1
+            crashed.assistant.disk.crashFault = .after
+        }
+        crashed.say(text)
+        between = crashed.assistant.disk.text(.receipts)
+        for seconds in [5, 15, 60] as [Int64] { crashed.advance(seconds) }
+        let after = crashed.assistant.disk.text(.receipts)
+        log.check("LS72 the process dies right after the three receipts were marked as begun: the next start reads the file, runs nothing again, and settles all three as begun and not finished (the phone is told 'uncertain', or 'accepted' once they are behind the accepted number); none is refused as a part",
+                  crashed.assistant.machine.currentPhase == .ready && crashed.assistant.effectRuns.isEmpty && crashed.assistant.texts.isEmpty
+                      && after.contains("\"accepted\":3,\"admitted\":3,\"receipts\":[]") && !between.contains("refused") && !after.contains("refused")
+                      && crashed.phones[0].machine.unanswered == 0 && crashed.phones[0].outcomes.suffix(3).allSatisfy { $0.state == "uncertain" || $0.state == "accepted" }
+                      && crashed.assistant.machine.removalGate() == .clear,
+                  "phase \(crashed.assistant.machine.currentPhase) runs \(crashed.assistant.effectRuns) \(String(after.prefix(300)))")
     }
 
     /// The second review's case: a text in three parts composed by the

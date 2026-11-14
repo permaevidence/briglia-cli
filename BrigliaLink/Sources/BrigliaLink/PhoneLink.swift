@@ -141,7 +141,9 @@ public struct PhoneLink {
         var duties: [String] = []
         var items: [Item] = []
 
-        static let maximumDuties = 256
+        /// A new pairing is refused while this many erases are owed, so
+        /// the list can never outgrow what its reader takes.
+        static let maximumDuties = 16
 
         func encoded() -> [UInt8] {
             var members: [LinkJSON.Member] = [.number("v", 1)]
@@ -255,12 +257,23 @@ public struct PhoneLink {
         LinkText.same(document.assistant, key.hex)
     }
 
+    /// Saves, then adopts. A save that reports failure may still have
+    /// replaced the file (the storage promises durability on success and
+    /// nothing on failure): memory must never stay behind the file, or
+    /// the next save would write over something that was committed, an
+    /// owed erase for one. So the file is read back. Unchanged: nothing
+    /// happened. Otherwise the link starts again from what the file
+    /// says (the session ends; what is owed is named at the next
+    /// attempt to open one); a file that cannot be read pauses it.
     mutating func save(_ next: Document) -> Bool {
         do {
             try storage.save(.app, next.encoded())
             document = next
             return true
         } catch {
+            if case .bytes(let bytes) = storage.load(.app), bytes == document.encoded() { return false }
+            if case .absent = storage.load(.app), !document.paired, document.assistant == nil, document.duties.isEmpty { return false }
+            start()
             return false
         }
     }
@@ -339,6 +352,8 @@ public struct PhoneLink {
         with offer: PairingOffer, deviceName: String, app: String, platform: String, now: LinkTime
     ) throws -> [PhoneEffect] {
         guard phase == .unpaired || phase == .pairing else { throw LinkFailure.notReady }
+        // Every pairing can add one erase to what is owed.
+        guard document.duties.count < Document.maximumDuties else { throw LinkFailure.busy }
         guard offer.expiresAt > now.seconds else { throw LinkFailure.transport }
         let request: ControlMessage
         do {
@@ -384,9 +399,9 @@ public struct PhoneLink {
     /// echo. Until it does, nothing from the assistant is shown or used
     /// (plan §4.7 item 2). A session that was open ends here.
     public mutating func beginSession(now: LinkTime, entropy: inout some LinkEntropySource) -> [PhoneEffect] {
+        // Erasing that is owed comes first, paired or not.
+        if phase != .idle, phase != .paused, !document.duties.isEmpty { return eraseEffects() }
         guard phase == .paired, document.session < LinkNumber.maximum else { return [] }
-        // Erasing that is owed comes first.
-        guard document.duties.isEmpty else { return eraseEffects() }
         // The session's number is saved first: it must never be given twice.
         var next = document
         next.session += 1

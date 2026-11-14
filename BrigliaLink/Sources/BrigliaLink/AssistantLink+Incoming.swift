@@ -284,15 +284,25 @@ extension AssistantLink {
     }
 
     /// A text turned out to be an effect without a carrier (a sign-in
-    /// address): its receipt is marked as begun before the effect runs. If
-    /// this throws, the effect must not run.
-    public mutating func beginEffect(_ key: ReceiptKey) throws {
-        guard phase == .ready, live.contains(key), let ledger = receipts.index(of: key.device),
-              let index = receipts.devices[ledger].index(of: key.number),
-              receipts.devices[ledger].receipts[index].state == .admitted else { throw LinkFailure.unknownReceipt }
+    /// address): its receipts are marked as begun before the effect runs.
+    /// If this throws, the effect must not run. A text that came in
+    /// parts is one effect: every receipt of the item is converted in the
+    /// same save, and from then on they are receipts of an effect, not
+    /// parts of a group (a crash before the effect ends settles each of
+    /// them `uncertain` at the next start, and nothing is run again).
+    public mutating func beginEffect(_ item: InboundItem) throws {
+        guard phase == .ready, let first = item.receipts.first, let ledger = receipts.index(of: first.device),
+              receipts.devices[ledger].generation == first.generation else { throw LinkFailure.unknownReceipt }
         var next = receipts
-        next.devices[ledger].receipts[index].state = .started
-        next.devices[ledger].receipts[index].hasCarrier = false
+        for key in item.receipts {
+            guard live.contains(key), LinkText.same(key.device, first.device), key.generation == first.generation,
+                  let index = next.devices[ledger].index(of: key.number),
+                  next.devices[ledger].receipts[index].state == .admitted else { throw LinkFailure.unknownReceipt }
+            next.devices[ledger].receipts[index].state = .started
+            next.devices[ledger].receipts[index].hasCarrier = false
+            next.devices[ledger].receipts[index].part = nil
+            next.devices[ledger].receipts[index].partCount = nil
+        }
         guard save(.receipts, next.encoded()) else { throw LinkFailure.storage(.receipts) }
         receipts = next
     }
@@ -303,20 +313,20 @@ extension AssistantLink {
     /// settled from the saved reply at the next start, and the effect is
     /// not run again.
     public mutating func finishEffect(
-        _ key: ReceiptKey, outcome: ItemOutcome, reply: ControlMessage? = nil, now: LinkTime,
+        _ item: InboundItem, outcome: ItemOutcome, reply: ControlMessage? = nil, now: LinkTime,
         entropy: inout some LinkEntropySource
     ) -> [AssistantEffect] {
-        guard phase == .ready, live.contains(key), let recipient = try? LinkPublicKey(hex: key.device) else { return [] }
+        guard phase == .ready, !item.receipts.isEmpty, item.receipts.allSatisfy({ live.contains($0) }) else { return [] }
         var effects: [AssistantEffect] = []
         if let reply {
-            guard let posted = try? post(.control(reply), to: .only(recipient), now: now, entropy: &entropy) else {
+            guard let posted = try? post(.control(reply), to: .only(item.device), now: now, entropy: &entropy) else {
                 // The reply could not be saved: the effect did happen, and
-                // the receipt says so without the reply's lines.
-                return settle([key], outcome, now: now)
+                // the receipts say so without the reply's lines.
+                return settle(item.receipts, outcome, now: now)
             }
             effects += posted
         }
-        return effects + settle([key], outcome, now: now)
+        return effects + settle(item.receipts, outcome, now: now)
     }
 
     /// Settles receipts with one outcome, in one save, and answers the
