@@ -32,11 +32,13 @@ public enum PhoneEffect: Sendable {
     /// What the assistant said about an item or request of ours: a word of
     /// `ControlWords.settled` or `.unsettled`.
     case outcome(itemID: String, state: String, ok: Bool?, code: String?, text: String?)
-    /// The assistant was wiped: erase the local chat, drafts and cached
-    /// results for it, durably, then call `erased`. Until then nothing is
-    /// shown and the wipe is not acknowledged; the effect comes again at
-    /// every attempt to open a session, also after the app started again.
-    case erase
+    /// Erase the local chat, drafts and cached results of this assistant,
+    /// durably, then call `erased`: the assistant was wiped, or the user
+    /// forgot it. Until then no session is opened (nothing is shown, a
+    /// wipe is not acknowledged). The duty is in the phone's file and
+    /// outlives the pairing: the effect comes again at every start and
+    /// at every attempt to open a session, whatever happened in between.
+    case erase(LinkPublicKey)
     /// Numbers up to this one were dropped undelivered ("some messages
     /// were not delivered").
     case lost(through: Int64)
@@ -109,6 +111,10 @@ public struct PhoneLink {
                 from: LinkEnvelope.probeKey, to: LinkEnvelope.probeKey),
                 let envelope = try? LinkEnvelope(rumor: rumor, recipient: LinkEnvelope.probeKey),
                 envelope.generation == generation, LinkText.same(envelope.messageID, itemID) else { throw LinkRecord.Failure() }
+            // And something a phone transmits in its numbered stream.
+            if case .control(let message) = envelope.body {
+                guard message.transport(sentBy: .phone) == .numbered else { throw LinkRecord.Failure() }
+            }
         }
     }
 
@@ -126,11 +132,16 @@ public struct PhoneLink {
         var nextNumber: Int64 = 1
         /// How many sessions were opened: each hello carries the next number.
         var session: Int64 = 0
-        /// The assistant was wiped and the app has not yet confirmed that
-        /// it erased its chat: `generation` is already the new one, and
-        /// nothing else happens until `erased`.
-        var erasePending = false
+        /// The assistants whose local chat the app must erase and has
+        /// not yet confirmed erasing (their keys). A wipe adds the current
+        /// assistant, in the same save as the new generation; "forget"
+        /// adds the assistant that is forgotten, in the save that ends the
+        /// pairing. An entry leaves only through `erased`: not when the
+        /// pairing ends, not when another begins.
+        var duties: [String] = []
         var items: [Item] = []
+
+        static let maximumDuties = 256
 
         func encoded() -> [UInt8] {
             var members: [LinkJSON.Member] = [.number("v", 1)]
@@ -138,7 +149,7 @@ public struct PhoneLink {
             members += [
                 .text("name", name), .init("relays", .array(relays.map { .string($0) })), .flag("paired", paired),
                 .number("pairing", pairing), .number("gen", generation), .number("have", have), .number("next", nextNumber),
-                .number("session", session), .flag("erase", erasePending),
+                .number("session", session), .init("erase", .array(duties.map { .string($0) })),
                 .init("items", .array(items.map { $0.json })),
             ]
             return LinkJSON.object(members).encodedBytes()
@@ -161,14 +172,19 @@ public struct PhoneLink {
             have = try record.whole("have")
             nextNumber = try record.whole("next")
             session = try record.whole("session")
-            guard case .bool(let erase)? = record.maybe("erase") else { throw LinkRecord.Failure() }
-            erasePending = erase
+            duties = try record.items("erase").map { value in
+                guard let key = value.stringValue, (try? LinkPublicKey(hex: key)) != nil else { throw LinkRecord.Failure() }
+                return key
+            }
+            guard duties.count <= Document.maximumDuties, Set(duties.map { Array($0.utf8) }).count == duties.count else {
+                throw LinkRecord.Failure()
+            }
             items = try record.items("items").map { try Item($0) }
             // Items are of the current generation, below the next number,
             // and in number order (so no number is there twice).
             guard nextNumber >= 1, items.allSatisfy({ $0.generation == generation && $0.number < nextNumber }),
                   zip(items, items.dropFirst()).allSatisfy({ $0.number < $1.number }),
-                  !paired || assistant != nil, !erasePending || (paired && items.isEmpty) else { throw LinkRecord.Failure() }
+                  !paired || assistant != nil, duties.isEmpty || items.isEmpty else { throw LinkRecord.Failure() }
         }
     }
 
@@ -217,8 +233,12 @@ public struct PhoneLink {
 
     public var currentPhase: Phase { phase }
     public var isReconciled: Bool { reconciled }
-    /// The app must erase its chat for this assistant and call `erased`.
-    public var mustErase: Bool { document.erasePending }
+    /// The app must erase the chats of `chatsToErase` and call `erased`
+    /// for each.
+    public var mustErase: Bool { !document.duties.isEmpty }
+    public var chatsToErase: [LinkPublicKey] { document.duties.compactMap { try? LinkPublicKey(hex: $0) } }
+
+    func eraseEffects() -> [PhoneEffect] { chatsToErase.map { .erase($0) } }
     public var assistant: LinkPublicKey? { document.assistant.flatMap { try? LinkPublicKey(hex: $0) } }
     public var relays: [String] { document.relays }
     public var assistantName: String { document.name }
@@ -246,8 +266,10 @@ public struct PhoneLink {
     }
 
     /// Loads the file. One that cannot be read pauses the link; it is
-    /// never taken for "not paired".
-    public mutating func start() {
+    /// never taken for "not paired". Returns the erasing the app still
+    /// owes, paired or not.
+    @discardableResult
+    public mutating func start() -> [PhoneEffect] {
         challenge = nil
         reconciled = false
         answered = nil
@@ -270,7 +292,7 @@ public struct PhoneLink {
         case .bytes(let bytes):
             guard let loaded = try? Document(bytes: bytes) else {
                 phase = .paused
-                return
+                return []
             }
             document = loaded
             // An unanswered pairing does not survive the app: its secret
@@ -278,6 +300,7 @@ public struct PhoneLink {
             phase = loaded.paired ? .paired : .unpaired
         }
         delivered = document.have
+        return phase == .paused ? [] : eraseEffects()
     }
 
     // MARK: Building what is transmitted
@@ -330,21 +353,29 @@ public struct PhoneLink {
         next.assistant = offer.assistant.hex
         next.name = offer.name
         next.relays = offer.relays
+        // Erasing that is still owed stays owed, and comes first: no
+        // session of the new pairing is opened before it is done.
+        next.duties = document.duties
         guard save(next) else { throw LinkFailure.storage(.app) }
         phase = .pairing
         pairRequest = request
         pairAt = now
         pairAttempts = 1
         delivered = 0
-        return [transmission(request, now: now)].compactMap { $0 }
+        return [transmission(request, now: now)].compactMap { $0 } + eraseEffects()
     }
 
-    /// "Forget this assistant": tells it, then erases the pairing.
+    /// "Forget this assistant": tells it, and ends the pairing. The local
+    /// chat goes with it: the duty to erase it is saved in the same write
+    /// that ends the pairing, so a crash right after cannot leave the
+    /// chat behind.
     public mutating func forget(now: LinkTime) -> [PhoneEffect] {
         let farewell = phase == .paired ? (try? ControlMessage(.unpair)).flatMap { transmission($0, now: now) } : nil
-        guard save(Document()) else { return [] }
-        start()
-        return [farewell, .unpaired].compactMap { $0 }
+        var next = Document()
+        next.duties = document.duties
+        if document.paired, let chat = document.assistant, !LinkText.list(next.duties, has: chat) { next.duties.append(chat) }
+        guard save(next) else { return [] }
+        return [farewell, .unpaired].compactMap { $0 } + start()
     }
 
     // MARK: Sessions
@@ -354,8 +385,8 @@ public struct PhoneLink {
     /// (plan §4.7 item 2). A session that was open ends here.
     public mutating func beginSession(now: LinkTime, entropy: inout some LinkEntropySource) -> [PhoneEffect] {
         guard phase == .paired, document.session < LinkNumber.maximum else { return [] }
-        // A wipe that was learned and not carried out comes first.
-        guard !document.erasePending else { return [.erase] }
+        // Erasing that is owed comes first.
+        guard document.duties.isEmpty else { return eraseEffects() }
         // The session's number is saved first: it must never be given twice.
         var next = document
         next.session += 1
@@ -381,14 +412,16 @@ public struct PhoneLink {
         unconfirmed = nil
     }
 
-    /// The app has erased its chat for this assistant, durably (the
-    /// answer to `.erase`). Only now is a session opened under the new
-    /// generation, whose `sync` acknowledges the wipe.
-    public mutating func erased(now: LinkTime, entropy: inout some LinkEntropySource) -> [PhoneEffect] {
-        guard phase == .paired, document.erasePending else { return [] }
+    /// The app has erased the chat of `chat`, durably (the answer to
+    /// `.erase`). When nothing more is owed and the phone is paired, a
+    /// session is opened: after a wipe, the one whose `sync` acknowledges
+    /// it.
+    public mutating func erased(_ chat: LinkPublicKey, now: LinkTime, entropy: inout some LinkEntropySource) -> [PhoneEffect] {
+        guard phase != .paused, phase != .idle, LinkText.list(document.duties, has: chat.hex) else { return [] }
         var next = document
-        next.erasePending = false
+        next.duties.removeAll { LinkText.same($0, chat.hex) }
         guard save(next) else { return [] }
+        guard next.duties.isEmpty, phase == .paired else { return [] }
         return beginSession(now: now, entropy: &entropy)
     }
 
@@ -457,7 +490,7 @@ public struct PhoneLink {
             next.generation = wipe
             next.items = []
             next.nextNumber = 1
-            next.erasePending = true
+            if let chat = next.assistant, !LinkText.list(next.duties, has: chat) { next.duties.append(chat) }
             guard save(next) else { return [] }
             challenge = nil
             reconciled = false
@@ -468,7 +501,7 @@ public struct PhoneLink {
             pendingRequests = [:]
             waiting = [:]
             assembler.reset()
-            return [.erase]
+            return eraseEffects()
         }
         let gone = max(floor, cutoff)
         if gone > next.have {
@@ -517,9 +550,11 @@ public struct PhoneLink {
             guard phase == .paired else { return [.counted(.notReconciled)] }
             if message.type == .hello { return hello(message, now: now, entropy: &entropy) }
             if message.type == .unpaired {
-                guard save(Document()) else { return [] }
-                start()
-                return [.unpaired]
+                // The pairing ends; erasing that is owed stays owed.
+                var next = Document()
+                next.duties = document.duties
+                guard save(next) else { return [] }
+                return [.unpaired] + start()
             }
             if message.type == .wipe {
                 // Not believed by itself: a session tells the truth.
@@ -644,7 +679,7 @@ public struct PhoneLink {
     /// the numbered stream and never stored; an inquiry is transmitted once.
     public mutating func request(_ message: ControlMessage, now: LinkTime) throws -> [PhoneEffect] {
         guard phase == .paired, let transport = message.transport(sentBy: .phone) else { throw LinkFailure.transport }
-        guard !document.erasePending else { throw LinkFailure.notReady }
+        guard document.duties.isEmpty else { throw LinkFailure.notReady }
         if transport == .numbered {
             guard let requestID = message.requestID else { throw LinkFailure.transport }
             return try enqueue(.control(message), itemID: requestID, attachedTo: nil, now: now)
@@ -668,9 +703,9 @@ public struct PhoneLink {
     }
 
     private mutating func enqueue(_ body: LinkEnvelope.Body, itemID: String, attachedTo: String?, now: LinkTime) throws -> [PhoneEffect] {
-        // Nothing is written while a wipe waits to be carried out: the
-        // erase would take it with the old chat.
-        guard phase == .paired, !document.erasePending else { throw LinkFailure.notReady }
+        // Nothing is written while erasing is owed: the erase would take
+        // it with the old chat.
+        guard phase == .paired, document.duties.isEmpty else { throw LinkFailure.notReady }
         var envelope = LinkEnvelope(body: body, sentAt: now, messageID: itemID, generation: document.generation, attachedTo: attachedTo)
         var next = document
         var added: [Item] = []
@@ -786,8 +821,11 @@ public struct PhoneLink {
             if let effect = transmit(item) { effects.append(effect) }
         }
         for (requestID, pending) in pendingRequests.sorted(by: { $0.key < $1.key }) {
-            // Past its deadline the assistant runs no copy of it: it is
-            // given up, and the app is told.
+            // At its deadline by our clock we stop repeating it and tell
+            // the app. That cancels nothing: a copy still on its way runs
+            // if it arrives before the assistant's clock passes the
+            // deadline, and a handler that is running ends when it ends.
+            // The app reads `state` again to learn what became of it.
             guard pending.issuedAt.adding(seconds: AssistantLink.requestLifetimeSeconds) > now else {
                 pendingRequests[requestID] = nil
                 effects.append(.outcome(itemID: requestID, state: "expired", ok: nil, code: nil, text: nil))

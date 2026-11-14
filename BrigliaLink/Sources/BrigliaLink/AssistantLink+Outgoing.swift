@@ -93,7 +93,7 @@ extension AssistantLink {
         guard save(.pairings, next.encoded()) else { throw LinkFailure.storage(.pairings) }
         pairings = next
         sessions[device.hex] = nil
-        assemblers[device.hex] = nil
+        pieces[device.hex] = nil
         early[device.hex] = nil
         live = live.filter { !LinkText.same($0.device, device.hex) }
         liveRequests = liveRequests.filter { !Array($0.utf8).starts(with: Array((device.hex + "/").utf8)) }
@@ -404,7 +404,7 @@ extension AssistantLink {
         for index in next.devices.indices { next.devices[index].cutoff = next.devices[index].counter }
         guard save(.pairings, next.encoded()) else { throw LinkFailure.storage(.pairings) }
         pairings = next
-        assemblers = [:]
+        pieces = [:]
         early = [:]
         awaitingLookup = [:]
         // The outgoing log, the receipts and the request records of the

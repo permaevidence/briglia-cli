@@ -30,6 +30,11 @@ public enum ControlType: String, CaseIterable, Sendable {
     case unpaired
     case wipe
 
+    /// The types a request outside the numbered stream that changes
+    /// something can have (it carries a secret): the only types a request
+    /// record is ever made for.
+    static let recorded: [ControlType] = [.keyAdd, .keyReplace, .serverSave, .signIn]
+
     /// The type with this wire name, compared by bytes.
     static func named(_ name: String) -> ControlType? {
         allCases.first { LinkText.same($0.rawValue, name) }

@@ -271,7 +271,7 @@ final class LabAssistant {
 
 /// A phone end with its app.
 final class LabPhone {
-    let secret: LinkSecretKey
+    var secret: LinkSecretKey
     let disk = LabDisk()
     var machine: PhoneLink
     var intake = LinkIntake()
@@ -302,6 +302,16 @@ final class LabPhone {
     }
 
     var key: LinkPublicKey { secret.publicKey }
+
+    /// The app makes a new key, as it does for every pairing, over the
+    /// same files. Returns what the link says at its start.
+    func newKey(label: String) -> [PhoneEffect] {
+        secret = CheckKeys.secret(label)
+        machine = PhoneLink(device: secret.publicKey, storage: LabStorage(disk: disk))
+        intake = LinkIntake()
+        return machine.start()
+    }
+
     func count(_ counter: LinkCounter) -> Int { counted.filter { $0 == counter }.count }
     func states(of itemID: String) -> [String] { outcomes.filter { $0.itemID == itemID }.map { $0.state } }
     /// The texts in the app's store, in number order.
@@ -311,9 +321,11 @@ final class LabPhone {
         disk.dead = false
         disk.crashAt = nil
         machine = PhoneLink(device: secret.publicKey, storage: LabStorage(disk: disk))
-        machine.start()
+        // The app starts: erasing it owes comes first (and opens the
+        // session itself when it is done); otherwise it opens a session.
+        let owed = machine.start()
         intake = LinkIntake()
-        run(machine.beginSession(now: lab.now, entropy: &lab.entropy), lab)
+        run(owed.isEmpty ? machine.beginSession(now: lab.now, entropy: &lab.entropy) : owed, lab)
     }
 
     func incoming(_ wrap: NostrEvent, _ lab: Lab) {
@@ -349,7 +361,7 @@ final class LabPhone {
                 queue += (try? machine.stored(through: entry.number, now: lab.now)) ?? []
             case .outcome(let itemID, let state, _, _, _):
                 outcomes.append((itemID, state))
-            case .erase:
+            case .erase(let assistant):
                 eraseAsked += 1
                 beforeErase()
                 if holdErase { continue }
@@ -358,7 +370,7 @@ final class LabPhone {
                     self.erased += 1
                     self.chat = [:]
                 }) else { return }
-                queue += machine.erased(now: lab.now, entropy: &lab.entropy)
+                queue += machine.erased(assistant, now: lab.now, entropy: &lab.entropy)
             case .lost(let through):
                 lost.append(through)
             case .paired:

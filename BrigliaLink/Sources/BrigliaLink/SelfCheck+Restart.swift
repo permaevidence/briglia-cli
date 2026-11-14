@@ -154,6 +154,7 @@ extension BrigliaLinkSelfCheck {
         if assistant.texts.count != Set(assistant.texts).count { problems.append("a text accepted twice") }
         if !crashed, assistant.texts != ["prima", "nuova"] { problems.append("texts \(assistant.texts)") }
         if !crashed, assistant.effectRuns["k0"] != 1 || assistant.effectRuns["k1"] != 1 { problems.append("effects \(assistant.effectRuns)") }
+        problems += leftovers(phone)
         if phone.machine.unanswered != 0 { problems.append("\(phone.machine.unanswered) item(s) of the phone unanswered") }
         if !assistant.machine.outbox.entries.isEmpty { problems.append("\(assistant.machine.outbox.entries.count) entr(ies) never acknowledged") }
         if assistant.machine.removalGate() != .clear { problems.append("a receipt is still unsettled") }
@@ -228,6 +229,17 @@ extension BrigliaLinkSelfCheck {
         for seconds in [5, 15, 60, 300, 300, 300, 300] as [Int64] { lab.advance(seconds) }
     }
 
+    /// What the phone still holds in memory that should be gone at the
+    /// end: a request waiting for its answer, a `sync` waiting to be
+    /// confirmed, an entry waiting for an earlier one.
+    private static func leftovers(_ phone: LabPhone) -> [String] {
+        var problems: [String] = []
+        if !phone.machine.pendingRequests.isEmpty { problems.append("\(phone.machine.pendingRequests.count) request(s) still waiting on the phone") }
+        if phone.machine.unconfirmed != nil { problems.append("the phone's sync was never confirmed") }
+        if !phone.machine.waiting.isEmpty { problems.append("\(phone.machine.waiting.count) entr(ies) waiting out of order on the phone") }
+        return problems
+    }
+
     /// What is wrong with the end state; empty when nothing is.
     private static func verdict(_ lab: Lab, crashed: Bool) -> [String] {
         var problems: [String] = []
@@ -250,6 +262,7 @@ extension BrigliaLinkSelfCheck {
         if assistant.texts.count != Set(assistant.texts).count { problems.append("a text accepted twice") }
         for (id, runs) in assistant.effectRuns where runs > 1 { problems.append("effect \(id) ran \(runs) times") }
         // Nothing waits for ever.
+        problems += leftovers(phone)
         if phone.machine.unanswered != 0 { problems.append("\(phone.machine.unanswered) item(s) of the phone unanswered") }
         if !assistant.machine.outbox.entries.isEmpty { problems.append("\(assistant.machine.outbox.entries.count) entr(ies) never acknowledged") }
         if assistant.machine.removalGate() != .clear { problems.append("a receipt is still unsettled") }

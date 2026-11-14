@@ -262,7 +262,11 @@ public struct AssistantLink {
     /// Receipts whose handler is alive in this process.
     var live: Set<ReceiptKey> = []
     var liveRequests: Set<String> = []
-    var assemblers: [String: ChunkAssembler] = [:]
+    /// The texts of parts that are admitted and wait for the rest of
+    /// their group, by device and number. Which numbers make a group is
+    /// in the receipts; only the texts are here, and after a restart the
+    /// phone's resends bring them back, in whatever order.
+    var pieces: [String: [Int64: String]] = [:]
     /// Items that arrived ahead of a gap, by device and number.
     var early: [String: [Int64: LinkIntake.Opened]] = [:]
     /// Resent items waiting for the host's lookup.
@@ -323,6 +327,30 @@ public struct AssistantLink {
                 changed.pairings = true
             }
         }
+        // First the receipts: they belong to a paired device and to the
+        // current wipe generation. A request record goes with its device,
+        // and with a wipe: the record names the generation it was made
+        // under, so the wipe's commit (the generation in the pairings
+        // file) is all it takes. This comes before the outgoing log is
+        // looked at, because a receipt that is dropped here must not keep
+        // a reply there: one pass must reach the state a second pass
+        // would leave alone.
+        func paired(_ key: String, _ pairing: Int64) -> Bool {
+            pairings.index(of: key).map { pairings.devices[$0].pairing == pairing } ?? false
+        }
+        func dropObsoleteReceipts() {
+            let before = (receipts.devices.count, receipts.requests.count, receipts.marks.count)
+            receipts.devices.removeAll { !paired($0.key, $0.pairing) }
+            receipts.requests.removeAll { !paired($0.key, $0.pairing) || $0.generation < pairings.wipe }
+            receipts.marks.removeAll { !paired($0.key, $0.pairing) }
+            if before != (receipts.devices.count, receipts.requests.count, receipts.marks.count) { changed.receipts = true }
+            for index in receipts.devices.indices where receipts.devices[index].generation < pairings.wipe {
+                receipts.devices[index] = DeviceLedger(
+                    key: receipts.devices[index].key, pairing: receipts.devices[index].pairing, generation: pairings.wipe)
+                changed.receipts = true
+            }
+        }
+        dropObsoleteReceipts()
         // An entry stays while it is owed to someone: a device of its set
         // that is still paired and has not been given, or lost, its number.
         // Its set of devices and their numbers is never changed. A reply
@@ -344,27 +372,6 @@ public struct AssistantLink {
         if entries.count != outbox.entries.count {
             outbox.entries = entries
             changed.outbox = true
-        }
-        // Receipts belong to a paired device and to the current wipe generation.
-        let ledgers = receipts.devices.count
-        let requests = receipts.requests.count
-        func paired(_ key: String, _ pairing: Int64) -> Bool {
-            pairings.index(of: key).map { pairings.devices[$0].pairing == pairing } ?? false
-        }
-        receipts.devices.removeAll { !paired($0.key, $0.pairing) }
-        // A request record goes with its device, and with a wipe: the
-        // record names the generation it was made under, so the wipe's
-        // commit (the generation in the pairings file) is all it takes.
-        receipts.requests.removeAll { !paired($0.key, $0.pairing) || $0.generation < pairings.wipe }
-        let marks = receipts.marks.count
-        receipts.marks.removeAll { !paired($0.key, $0.pairing) }
-        if receipts.devices.count != ledgers || receipts.requests.count != requests || receipts.marks.count != marks {
-            changed.receipts = true
-        }
-        for index in receipts.devices.indices where receipts.devices[index].generation < pairings.wipe {
-            receipts.devices[index] = DeviceLedger(
-                key: receipts.devices[index].key, pairing: receipts.devices[index].pairing, generation: pairings.wipe)
-            changed.receipts = true
         }
         return changed
     }
@@ -391,7 +398,7 @@ public struct AssistantLink {
         sessions = [:]
         live = []
         liveRequests = []
-        assemblers = [:]
+        pieces = [:]
         early = [:]
         awaitingLookup = [:]
         lastTransmitted = [:]

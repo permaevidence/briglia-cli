@@ -391,9 +391,18 @@ struct Receipt: Sendable {
     /// True when the evidence is a stored message or media-buffer entry;
     /// false for an effect (a request, an intercepted sign-in address).
     var hasCarrier: Bool
+    /// For a part of a split text: which part of how many. The parts of
+    /// a text have consecutive numbers and one item id, so the receipts
+    /// alone say which numbers make a group, whatever is in memory.
+    let part: Int?
+    let partCount: Int?
 
     var json: LinkJSON {
         var members: [LinkJSON.Member] = [.number("n", number), .text("mid", itemID), .flag("carrier", hasCarrier)]
+        if let part, let partCount {
+            members.append(.number("part", Int64(part)))
+            members.append(.number("of", Int64(partCount)))
+        }
         switch state {
         case .admitted: members.append(.text("state", "admitted"))
         case .started: members.append(.text("state", "started"))
@@ -404,15 +413,27 @@ struct Receipt: Sendable {
         return .object(members)
     }
 
-    init(number: Int64, itemID: String, state: State, hasCarrier: Bool) {
+    init(number: Int64, itemID: String, state: State, hasCarrier: Bool, part: Int? = nil, partCount: Int? = nil) {
         self.number = number
         self.itemID = itemID
         self.state = state
         self.hasCarrier = hasCarrier
+        self.part = part
+        self.partCount = partCount
     }
 
     init(_ value: LinkJSON) throws {
-        let record = try LinkRecord(value, ["n", "mid", "carrier", "state", "outcome"])
+        let record = try LinkRecord(value, ["n", "mid", "carrier", "part", "of", "state", "outcome"])
+        if record.maybe("part") != nil || record.maybe("of") != nil {
+            let index = try record.whole("part")
+            let count = try record.whole("of")
+            guard index >= 1, count >= 2, index <= count, count <= Int64(LinkEnvelope.maximumParts) else { throw LinkRecord.Failure() }
+            part = Int(index)
+            partCount = Int(count)
+        } else {
+            part = nil
+            partCount = nil
+        }
         number = try record.whole("n")
         itemID = try record.text("mid")
         guard number >= 1, LinkText.isToken(itemID, maximumBytes: 64), case .bool(let carrier)? = record.maybe("carrier") else {
@@ -420,6 +441,8 @@ struct Receipt: Sendable {
         }
         hasCarrier = carrier
         state = try Receipt.state(record)
+        // Only a text is split, and a text has a carrier.
+        guard part == nil || carrier else { throw LinkRecord.Failure() }
     }
 
     static func state(_ record: LinkRecord) throws -> State {
@@ -544,7 +567,10 @@ struct RequestRecord: Sendable {
         generation = try record.whole("gen")
         deadline = try record.whole("deadline")
         state = try Receipt.state(record)
-        guard LinkText.isToken(id, maximumBytes: 64), ControlType.named(type) != nil, state != .admitted else {
+        // A record is of a request that can be one outside the numbered
+        // stream, and was at least begun.
+        guard LinkText.isToken(id, maximumBytes: 64), let known = ControlType.named(type), ControlType.recorded.contains(known),
+              state != .admitted else {
             throw LinkRecord.Failure()
         }
     }

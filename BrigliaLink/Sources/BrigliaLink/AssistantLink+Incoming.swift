@@ -58,16 +58,14 @@ extension AssistantLink {
             // Too much is unsettled ahead of the accepted number: wait.
             return answer(key, itemID: itemID, state: "not_saved", now: now)
         }
-        var effects = admit(opened, key: key, itemID: itemID, fresh: true, now: now)
+        var effects = admit(opened, key: key, itemID: itemID, now: now)
         // Items that arrived ahead of this one follow in order.
         var following = number + 1
         while let waiting = early[device]?[following] {
             early[device]?[following] = nil
             guard receipts.index(of: device).map({ receipts.devices[$0].admitted }) == following - 1,
                   let nextID = waiting.envelope.messageID, waiting.envelope.generation == pairings.wipe else { break }
-            effects += admit(
-                waiting, key: ReceiptKey(device: device, generation: generation, number: following), itemID: nextID,
-                fresh: true, now: now)
+            effects += admit(waiting, key: ReceiptKey(device: device, generation: generation, number: following), itemID: nextID, now: now)
             following += 1
         }
         // Nothing at or below what is admitted now is kept waiting.
@@ -80,7 +78,7 @@ extension AssistantLink {
     /// The first time a number is seen, in order: the receipt is saved
     /// before anything is handed on (plan §4.7 item 8).
     private mutating func admit(
-        _ opened: LinkIntake.Opened, key: ReceiptKey, itemID: String, fresh: Bool, now: LinkTime
+        _ opened: LinkIntake.Opened, key: ReceiptKey, itemID: String, now: LinkTime
     ) -> [AssistantEffect] {
         var isEffect = false
         if case .control = opened.envelope.body { isEffect = true }
@@ -94,40 +92,31 @@ extension AssistantLink {
             ledger = next.devices.count - 1
         }
         // An effect is recorded as begun before it begins; a carrier item
-        // as admitted until its carrier is saved.
-        next.devices[ledger].receipts.append(
-            Receipt(number: key.number, itemID: itemID, state: isEffect ? .started : .admitted, hasCarrier: !isEffect))
+        // as admitted until its carrier is saved. A part's receipt says
+        // which part it is.
+        let part = isEffect ? nil : opened.envelope.part
+        next.devices[ledger].receipts.append(Receipt(
+            number: key.number, itemID: itemID, state: isEffect ? .started : .admitted, hasCarrier: !isEffect,
+            part: part?.index, partCount: part?.count))
         next.devices[ledger].admitted = key.number
         guard save(.receipts, next.encoded()) else {
             return answer(key, itemID: itemID, state: "not_saved", now: now)
         }
         receipts = next
-        return handOn(opened, key: key, itemID: itemID, fresh: fresh, now: now)
+        // The number before it may be a part that this item does not
+        // continue: that group can never be completed now.
+        var effects = refuseBroken(around: ReceiptKey(device: key.device, generation: key.generation, number: key.number - 1), now: now)
+        effects += handOn(opened, key: key, itemID: itemID, now: now)
+        return effects
     }
 
-    /// Hands an admitted item to the host: at once, or with its group when
-    /// it is a part. `fresh` is false for an item that is processed again
-    /// after a lookup found its carrier absent: such a part may arrive out
-    /// of order (the group is rebuilt from resends), and then simply waits.
+    /// Hands an admitted item to the host: at once, or with its group
+    /// when it is a part. Also for an item that is processed again after a
+    /// lookup found its carrier absent.
     private mutating func handOn(
-        _ opened: LinkIntake.Opened, key: ReceiptKey, itemID: String, fresh: Bool, now: LinkTime
+        _ opened: LinkIntake.Opened, key: ReceiptKey, itemID: String, now: LinkTime
     ) -> [AssistantEffect] {
         let envelope = opened.envelope
-        var effects: [AssistantEffect] = []
-        var assembler = assemblers[key.device] ?? ChunkAssembler()
-        defer { assemblers[key.device] = assembler }
-        // A later part whose group is not being put together here. Either
-        // the parts before it are admitted and have no handler in this
-        // process (we started again in the middle of the group, or this
-        // part is processed again ahead of them): it waits, unsettled, and
-        // the group is rebuilt in order from the phone's resends. Or the
-        // number just before it is held and it does not follow: it goes on
-        // to be refused with the group, below.
-        if let part = envelope.part, part.index > 1, !assembler.continues(part, number: key.number),
-           assembler.held.last != key.number - 1, !fresh || interrupted(part, at: key, itemID: itemID) {
-            return answer(key, itemID: itemID, state: "in_progress", now: now)
-        }
-        live.insert(key)
         func item(_ kind: InboundItem.Kind, _ numbers: [Int64], carrier: Bool, requestClass: RequestClass? = nil) -> InboundItem {
             InboundItem(
                 device: opened.signer, kind: kind, itemID: itemID, sentAt: envelope.sentAt,
@@ -135,53 +124,98 @@ extension AssistantLink {
                 carrierID: carrier ? LinkIdentity.carrierID(device: key.device, generation: key.generation, itemID: itemID) : nil,
                 requestClass: requestClass)
         }
-        if case .chat(let text) = envelope.body, let part = envelope.part {
-            let before = assembler.held
-            switch assembler.take(part, text: text, number: key.number) {
-            case .incomplete:
-                // A first part replaces whatever group was open.
-                if part.index == 1 { effects += refuseParts(key, numbers: before, now: now) }
-            case .complete(let whole, let numbers):
-                effects.append(.process(item(.chat(whole), numbers, carrier: true)))
+        if case .chat(let text) = envelope.body, envelope.part != nil {
+            // A part: its text is kept until every part of its group is
+            // there, in whatever order they come (after a restart the
+            // texts come back with the phone's resends). A handler exists
+            // only from the moment the whole text is handed over.
+            switch groupVerdict(of: key) {
             case .broken:
-                effects += refuseParts(key, numbers: before + [key.number], now: now)
+                return refuseBroken(around: key, now: now)
+            case .possible(let numbers):
+                pieces[key.device, default: [:]][key.number] = text
+                let held = numbers.compactMap { pieces[key.device]?[$0] }
+                guard held.reduce(0, { $0 + $1.utf8.count }) <= LinkChunks.maximumGroupBytes else {
+                    // Too long to be one text: refused whole.
+                    for number in numbers { pieces[key.device]?[number] = nil }
+                    let keys = numbers.map { ReceiptKey(device: key.device, generation: key.generation, number: $0) }
+                    return settle(keys, .refused(code: "parts"), now: now)
+                }
+                guard let ledger = receipts.index(of: key.device), let last = numbers.last, receipts.devices[ledger].admitted >= last,
+                      held.count == numbers.count else {
+                    return answer(key, itemID: itemID, state: "in_progress", now: now)
+                }
+                for number in numbers {
+                    pieces[key.device]?[number] = nil
+                    live.insert(ReceiptKey(device: key.device, generation: key.generation, number: number))
+                }
+                return [.process(item(.chat(held.joined()), numbers, carrier: true))]
             }
-            return effects
         }
-        // Anything else ends a group that was open.
-        effects += refuseParts(key, numbers: assembler.held, now: now)
-        assembler.reset()
+        live.insert(key)
         switch envelope.body {
         case .chat(let text):
-            effects.append(.process(item(.chat(text), [key.number], carrier: true)))
+            return [.process(item(.chat(text), [key.number], carrier: true))]
         case .file(let description):
-            effects.append(.process(item(.file(description, attachedTo: envelope.attachedTo), [key.number], carrier: true)))
+            return [.process(item(.file(description, attachedTo: envelope.attachedTo), [key.number], carrier: true))]
         case .control(let message):
-            effects.append(.process(item(.request(message), [key.number], carrier: false, requestClass: message.requestClass)))
+            return [.process(item(.request(message), [key.number], carrier: false, requestClass: message.requestClass))]
         }
-        return effects
     }
 
-    /// Whether the parts before `part` are all admitted, unsettled, of the
-    /// same text, and without a handler: the group was cut by a restart,
-    /// not broken by the phone.
-    private func interrupted(_ part: LinkEnvelope.Part, at key: ReceiptKey, itemID: String) -> Bool {
-        guard let ledger = receipts.index(of: key.device), part.index > 1 else { return false }
-        for back in 1..<part.index {
-            let number = key.number - Int64(back)
-            guard number >= 1, let index = receipts.devices[ledger].index(of: number) else { return false }
-            let receipt = receipts.devices[ledger].receipts[index]
-            guard receipt.state == .admitted, receipt.hasCarrier, LinkText.same(receipt.itemID, itemID),
-                  !live.contains(ReceiptKey(device: key.device, generation: key.generation, number: number)) else { return false }
-        }
-        return true
+    enum GroupVerdict {
+        /// The numbers of the group; every receipt of it that exists so
+        /// far is where it belongs.
+        case possible([Int64])
+        /// The group can never be completed.
+        case broken
     }
 
-    /// The parts of a group that can no longer be completed are refused,
-    /// for good: the phone shows the text as not delivered.
-    private mutating func refuseParts(_ key: ReceiptKey, numbers: [Int64], now: LinkTime) -> [AssistantEffect] {
-        guard !numbers.isEmpty else { return [] }
+    /// Whether the part receipt at `key` belongs to a group that can
+    /// still be completed, from the receipts alone: every number of the
+    /// group that has been admitted must be an unsettled part of the same
+    /// text, in its place.
+    func groupVerdict(of key: ReceiptKey) -> GroupVerdict {
+        guard let ledger = receipts.index(of: key.device), receipts.devices[ledger].generation == key.generation,
+              let index = receipts.devices[ledger].index(of: key.number) else { return .broken }
+        let receipt = receipts.devices[ledger].receipts[index]
+        guard let part = receipt.part, let count = receipt.partCount else { return .broken }
+        let first = key.number - Int64(part - 1)
+        let numbers = (0..<count).map { first + Int64($0) }
+        for (offset, number) in numbers.enumerated() where number <= receipts.devices[ledger].admitted {
+            guard partInPlace(number, offset: offset, of: receipt, in: receipts.devices[ledger]) else { return .broken }
+        }
+        return .possible(numbers)
+    }
+
+    /// Whether `number` holds the part at `offset` of the group `receipt`
+    /// belongs to, admitted and not settled.
+    private func partInPlace(_ number: Int64, offset: Int, of receipt: Receipt, in ledger: DeviceLedger) -> Bool {
+        guard let index = ledger.index(of: number) else { return false }
+        let other = ledger.receipts[index]
+        return other.state == .admitted && other.hasCarrier && LinkText.same(other.itemID, receipt.itemID)
+            && other.part == offset + 1 && other.partCount == receipt.partCount
+    }
+
+    /// If the receipt at `key` is a part whose group can no longer be
+    /// completed, the parts of that group that are in their place (and
+    /// the part itself) are refused, for good: the phone shows the text
+    /// as not delivered. (A group that is being handled is whole, and a
+    /// whole group is never broken.)
+    private mutating func refuseBroken(around key: ReceiptKey, now: LinkTime) -> [AssistantEffect] {
+        guard let ledger = receipts.index(of: key.device), receipts.devices[ledger].generation == key.generation,
+              let index = receipts.devices[ledger].index(of: key.number) else { return [] }
+        let receipt = receipts.devices[ledger].receipts[index]
+        guard receipt.state == .admitted, let part = receipt.part, let count = receipt.partCount,
+              case .broken = groupVerdict(of: key) else { return [] }
+        let first = key.number - Int64(part - 1)
+        var numbers: [Int64] = []
+        for offset in 0..<count {
+            let number = first + Int64(offset)
+            if number == key.number || partInPlace(number, offset: offset, of: receipt, in: receipts.devices[ledger]) { numbers.append(number) }
+        }
         let keys = numbers.map { ReceiptKey(device: key.device, generation: key.generation, number: $0) }
+        for refused in keys { pieces[key.device]?[refused.number] = nil }
         return settle(keys, .refused(code: "parts"), now: now)
     }
 
@@ -190,8 +224,11 @@ extension AssistantLink {
     private mutating func resent(
         _ opened: LinkIntake.Opened, key: ReceiptKey, receipt: Receipt, now: LinkTime
     ) -> [AssistantEffect] {
-        guard let itemID = opened.envelope.messageID, LinkText.same(itemID, receipt.itemID) else {
-            // The same number with another id: not the item that was admitted.
+        // The same number with another id, or as another part: not the
+        // item that was admitted.
+        let part = receipt.hasCarrier ? opened.envelope.part : nil
+        guard let itemID = opened.envelope.messageID, LinkText.same(itemID, receipt.itemID),
+              part?.index == receipt.part, part?.count == receipt.partCount else {
             return answer(key, itemID: opened.envelope.messageID ?? receipt.itemID, state: "conflict", now: now) + [.counted(.conflict)]
         }
         switch receipt.state {
@@ -202,7 +239,10 @@ extension AssistantLink {
             // No handler is alive: it is not run again.
             return settle([key], replyOutcome(device: key.device, requestID: itemID) ?? .uncertain, now: now)
         case .admitted:
-            if live.contains(key) { return answer(key, itemID: itemID, state: "in_progress", now: now) }
+            // Being handled, or a part whose text is held for its group.
+            if live.contains(key) || pieces[key.device]?[key.number] != nil {
+                return answer(key, itemID: itemID, state: "in_progress", now: now)
+            }
             // Its carrier may or may not be stored: the host looks.
             awaitingLookup[key] = opened
             return [.lookup(CarrierLookup(
@@ -224,7 +264,7 @@ extension AssistantLink {
             return answer(key, itemID: itemID, state: "unresolved", now: now)
         case .absent:
             // Readably absent and no handler alive: it is processed now, once.
-            return handOn(opened, key: key, itemID: itemID, fresh: false, now: now)
+            return handOn(opened, key: key, itemID: itemID, now: now)
         }
     }
 

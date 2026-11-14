@@ -9,8 +9,10 @@ extension BrigliaLinkSelfCheck {
         lostHandshake(log)
         adrift(log)
         eraseDuty(log)
+        eraseOutlivesPairing(log)
         requestDeadline(log)
         wipeRecords(log)
+        wipeAfterFailedSettlement(log)
         partsAcrossRestart(log)
         reorderBuffer(log)
         strictFiles(log)
@@ -200,7 +202,7 @@ extension BrigliaLinkSelfCheck {
         lab.post("dopo")
         lab.advance(5)
         log.check("LS14 until the app says it has erased, the duty stays: in the file, and at every attempt to open a session",
-                  phone.machine.mustErase && phone.disk.text(.app).contains("\"erase\":true") && phone.eraseAsked >= 2 && phone.erased == 0,
+                  phone.machine.mustErase && phone.disk.text(.app).contains("\"erase\":[\"" + lab.assistant.secret.publicKey.hex + "\"]") && phone.eraseAsked >= 2 && phone.erased == 0,
                   "asked \(phone.eraseAsked)")
         log.check("LS15 meanwhile nothing is shown, the wipe is not acknowledged, and the phone's session is not reconciled",
                   phone.shown.map { $0.text } == ["vecchio"] && lab.assistant.machine.device(0).wipeAcknowledged == 0 && !phone.machine.isReconciled)
@@ -218,6 +220,88 @@ extension BrigliaLinkSelfCheck {
                   phone.erased == 2 && !phone.machine.mustErase && phone.machine.isReconciled
                       && lab.assistant.machine.device(0).wipeAcknowledged == 1 && phone.stored == ["dopo"],
                   "erased \(phone.erased) stored \(phone.stored)")
+    }
+
+    /// The second review's case: the duty to erase must outlive the
+    /// pairing it arose in.
+    private static func eraseOutlivesPairing(_ log: CheckLog) {
+        // The phone is removed from the computer while it owes an erase,
+        // and dies as it saves that it is no longer paired.
+        for fault in [LabDisk.Fault.after, .before] {
+            let lab = Lab("ls-erase-unpaired-\(fault)")
+            let phone = lab.phones[0]
+            lab.pair()
+            lab.post("vecchio")
+            phone.holdErase = true
+            _ = try? lab.assistant.run(lab.assistant.machine.wipe(now: lab.now, entropy: &lab.entropy), lab)
+            lab.settle()
+            let owed = phone.machine.mustErase && phone.stored == ["vecchio"]
+            phone.holdErase = false
+            phone.disk.crashAt = phone.disk.points + 1
+            phone.disk.crashFault = fault
+            lab.assistant.run((try? lab.assistant.machine.unpair(phone.key, now: lab.now)) ?? [], lab)
+            lab.settle()
+            lab.advance(5)
+            log.check("LS55 a phone that owes an erase is unpaired and dies as it saves that (the save \(fault == .after ? "took" : "did not take") effect): after the restart it is unpaired and the old chat is erased all the same",
+                      owed && phone.machine.currentPhase == .unpaired && phone.erased >= 1 && phone.stored.isEmpty && !phone.machine.mustErase,
+                      "owed \(owed) phase \(phone.machine.currentPhase) erased \(phone.erased) stored \(phone.stored) duty \(phone.machine.mustErase)")
+        }
+        // "Forget this assistant", and the process dies in the save that ends the pairing.
+        let lab = Lab("ls-erase-forget")
+        let phone = lab.phones[0]
+        lab.pair()
+        lab.post("vecchio")
+        phone.disk.crashAt = phone.disk.points + 1
+        phone.disk.crashFault = .before
+        phone.run(phone.machine.forget(now: lab.now), lab)
+        log.check("LS56 'forget' whose save did not take effect has done nothing: still paired, the chat still there",
+                  phone.disk.dead && phone.disk.text(.app).contains("\"paired\":true") && phone.stored == ["vecchio"])
+        lab.settle()
+        phone.disk.crashAt = phone.disk.points + 1
+        phone.disk.crashFault = .after
+        phone.run(phone.machine.forget(now: lab.now), lab)
+        let file = phone.disk.text(.app)
+        log.check("LS57 'forget' saves the end of the pairing and the duty to erase that assistant's chat in one write",
+                  phone.disk.dead && file.contains("\"paired\":false") && file.contains("\"erase\":[\"" + lab.assistant.secret.publicKey.hex + "\"]")
+                      && phone.stored == ["vecchio"], file)
+        lab.cut(0)
+        lab.settle()
+        log.check("LS58 the process died right there: after the restart the app is told to erase, unpaired as it is, and the duty ends when it has",
+                  phone.machine.currentPhase == .unpaired && phone.erased == 1 && phone.stored.isEmpty && !phone.machine.mustErase
+                      && phone.disk.text(.app).contains("\"erase\":[]"))
+        // A new pairing, with a new key as the app makes one each time,
+        // while the erase of the old chat is still owed.
+        let again = Lab("ls-erase-repair")
+        let returning = again.phones[0]
+        again.pair()
+        again.post("vecchio")
+        returning.holdErase = true
+        returning.run(returning.machine.forget(now: again.now), again)
+        again.settle()
+        returning.run(returning.newKey(label: "lab-phone-again"), again)
+        again.plugIn(1)
+        again.pair()
+        again.post("nuovo")
+        again.advance(5)
+        log.check("LS59 a phone pairs again while it still owes an erase: it is paired, and no session is opened and nothing shown until the erase is done",
+                  returning.machine.currentPhase == .paired && returning.machine.mustErase && !returning.machine.isReconciled
+                      && returning.shown.map { $0.text } == ["vecchio"] && returning.eraseAsked >= 2,
+                  "phase \(returning.machine.currentPhase) duty \(returning.machine.mustErase) shown \(returning.shown.map { $0.text })")
+        returning.holdErase = false
+        again.session()
+        again.advance(5)
+        log.check("LS60 once the app has erased, the session opens and the new chat starts empty of the old one",
+                  returning.erased == 1 && !returning.machine.mustErase && returning.machine.isReconciled && returning.stored == ["nuovo"],
+                  "erased \(returning.erased) stored \(returning.stored)")
+        // The duties in the file.
+        let text = returning.disk.text(.app)
+        let key = again.assistant.secret.publicKey.hex
+        returning.disk.files[.app] = Array(text.replacingOccurrences(of: "\"erase\":[]", with: "\"erase\":[\"" + key + "\",\"" + key + "\"]").utf8)
+        returning.machine.start()
+        log.check("LS61 a phone file that names a chat to erase twice, or something that is not a key, is not read",
+                  text.contains("\"erase\":[]") && returning.machine.currentPhase == .paused)
+        returning.disk.files[.app] = Array(text.utf8)
+        returning.machine.start()
     }
 
     // MARK: A copy of an unnumbered mutation that arrives late
@@ -390,7 +474,49 @@ extension BrigliaLinkSelfCheck {
             doubled = String(text[..<start.upperBound]) + records + "," + records + String(text[end.lowerBound...])
         }
         log.check("LS33 nor can a file with two records for one request id", doubled != text && phase(doubled) == .paused(.receipts))
+        let other = text.replacingOccurrences(of: "\"id\":\"new\",\"type\":\"key_add\"", with: "\"id\":\"new\",\"type\":\"hello\"")
+        log.check("LS33b nor one with a record of a type that never has a record", other != text && phase(other) == .paused(.receipts))
         log.check("LS34 the file as it was is read", phase(text) == .ready)
+    }
+
+    /// The second review's case: a settlement that could not be saved
+    /// leaves a request record "started", which keeps its reply in the
+    /// outgoing log; a wipe must take both.
+    private static func wipeAfterFailedSettlement(_ log: CheckLog) {
+        for crash in [false, true] {
+            let lab = Lab("ls-wipe-reply-\(crash)")
+            lab.pair()
+            lab.assistant.holdRequests = true
+            lab.ask(Lab.keyAdd("k1", key: "sk-or-synthetic"))
+            // The reply is saved; the record's settlement is not.
+            lab.assistant.disk.failNext = [(.receipts, .before)]
+            lab.assistant.release(lab)
+            lab.settle()
+            let pinned = lab.assistant.disk.failNext.isEmpty && lab.assistant.disk.text(.receipts).contains("\"id\":\"k1\"")
+                && lab.assistant.disk.text(.receipts).contains("\"state\":\"started\"")
+                && lab.assistant.machine.device(0).acknowledged == lab.assistant.machine.device(0).counter
+                && lab.assistant.disk.text(.outbox).contains("provider_result")
+            lab.cut(1)
+            if crash {
+                lab.assistant.disk.crashAt = lab.assistant.disk.points + 1
+                lab.assistant.disk.crashFault = .after
+            }
+            _ = try? lab.assistant.run(lab.assistant.machine.wipe(now: lab.now, entropy: &lab.entropy), lab)
+            lab.settle()
+            let name = crash ? "LS63 the same with the process dying right after the wipe's commit: the next start leaves both files clean, with the phone still away"
+                : "LS62 a reply kept as the evidence of a request whose settlement could not be saved goes with a wipe, like the request record: the log is empty before the phone returns"
+            log.check(name,
+                      pinned && lab.assistant.machine.wipeGeneration == 1 && lab.assistant.machine.receipts.requests.isEmpty
+                          && lab.assistant.machine.outbox.entries.isEmpty && !lab.assistant.disk.text(.outbox).contains("provider_result")
+                          && !lab.assistant.disk.text(.receipts).contains("\"id\":\"k1\""),
+                      "pinned \(pinned) outbox \(lab.assistant.machine.outbox.entries.count) requests \(lab.assistant.machine.receipts.requests.count)")
+            var pairings = lab.assistant.machine.pairings
+            var outbox = lab.assistant.machine.outbox
+            var receipts = lab.assistant.machine.receipts
+            let changed = AssistantLink.normalize(&pairings, &outbox, &receipts)
+            log.check("LS64 the repair rule leaves that state alone: one pass reached it (\(crash ? "after the crash" : "no crash"))",
+                      !changed.pairings && !changed.outbox && !changed.receipts)
+        }
     }
 
     // MARK: A restart between the parts of a text
@@ -440,11 +566,30 @@ extension BrigliaLinkSelfCheck {
         lab.inject(part(1, of: 3, number: 3))
         log.check("LS38 two of three parts admitted, a restart, and the first part again: the group is being rebuilt",
                   ledger().contains("\"accepted\":2,\"admitted\":4") && lab.assistant.machine.removalGate() != .clear)
+        let conflicts = lab.assistant.count(.conflict)
+        let waiting = ledger()
         lab.inject(part(3, of: 3, number: 4))
-        log.check("LS39 the next number comes back as another part than the one that follows: the group is refused whole, for good, and blocks nothing",
-                  ledger().contains("\"accepted\":4,\"admitted\":4,\"receipts\":[]") && lab.assistant.machine.removalGate() == .clear
-                      && lab.assistant.texts.count == 1,
+        log.check("LS39 a number that comes back as another part than the one that was admitted is a conflict: its text is not used and the receipts are as they were",
+                  lab.assistant.count(.conflict) == conflicts + 1 && ledger() == waiting && lab.assistant.texts.count == 1)
+        // The third part arrives for the first time, then the second again: out of order.
+        lab.inject(part(3, of: 3, number: 5))
+        log.check("LS39a the last part arrives before the one in the middle is back: all three are admitted and wait",
+                  ledger().contains("\"accepted\":2,\"admitted\":5") && !ledger().contains("refused") && lab.assistant.texts.count == 1)
+        lab.inject(part(2, of: 3, number: 4))
+        log.check("LS39a the part in the middle is transmitted again: the text is put together by number, whatever the order of arrival, and accepted once",
+                  lab.assistant.texts.count == 2 && sameBytes(lab.assistant.texts.last, "p1p2p3")
+                      && ledger().contains("\"accepted\":5,\"admitted\":5,\"receipts\":[]") && lab.assistant.machine.removalGate() == .clear,
                   ledger())
+        // A receipts file that says something no group can be.
+        let good = ledger()
+        lab.inject(part(1, of: 2, number: 6))
+        let started = ledger()
+        lab.assistant.disk.files[.receipts] = Array(started.replacingOccurrences(of: "\"part\":1,\"of\":2", with: "\"part\":3,\"of\":2").utf8)
+        lab.restartAssistant()
+        log.check("LS39g a receipt that says 'part 3 of 2' is not read", started != good && started.contains("\"part\":1,\"of\":2")
+                      && lab.assistant.machine.currentPhase == .paused(.receipts))
+        lab.assistant.disk.files[.receipts] = Array(started.utf8)
+        lab.restartAssistant()
         // No restart: the parts before it are admitted and their handler
         // is alive. A part that does not follow them is the phone's error.
         let slow = Lab("ls-parts-live", direct: true)
@@ -457,13 +602,68 @@ extension BrigliaLinkSelfCheck {
             part: .init(index: 2, count: 2, group: group)))
         let receipts = slow.assistant.disk.text(.receipts)
         log.check("LS39b a part that follows nothing while the text before it is being handled is refused at once: waiting is only for a group a restart cut",
-                  receipts.contains("\"admitted\":3") && receipts.contains("\"n\":3,\"mid\":\"" + group + "\",\"carrier\":true,\"state\":\"settled\"")
+                  receipts.contains("\"admitted\":3") && receipts.contains("\"n\":3,\"mid\":\"" + group + "\",\"carrier\":true,\"part\":2,\"of\":2,\"state\":\"settled\"")
                       && receipts.contains("\"code\":\"parts\"") && slow.assistant.texts.isEmpty, receipts)
         slow.assistant.release(slow)
         slow.settle()
         log.check("LS39c and the text before it is accepted whole when its handler ends",
                   slow.assistant.texts.count == 1 && sameBytes(slow.assistant.texts.first, long)
                       && slow.assistant.disk.text(.receipts).contains("\"accepted\":3,\"admitted\":3,\"receipts\":[]"))
+        threeParts(log)
+        tooLong(log)
+    }
+
+    /// The second review's case: a text in three parts composed by the
+    /// phone; two admitted, a restart, then the first again and the third
+    /// for the first time, before the second is back.
+    private static func threeParts(_ log: CheckLog) {
+        let lab = Lab("ls-parts-three", direct: true)
+        let phone = lab.phones[0]
+        lab.pair()
+        let long = String(repeating: "Parte di un testo lungo. ", count: 2_600)
+        func ledger() -> String { lab.assistant.disk.text(.receipts) }
+        func number(_ transmission: Transmission) -> Int64? {
+            (try? LinkEnvelope(rumor: transmission.rumor, recipient: lab.assistant.secret.publicKey))?.number
+        }
+        lab.passes = { end, transmission in end != 1 || (number(transmission) ?? 0) <= 2 }
+        lab.say(long)
+        let sent = phone.transmitted.filter { number($0) != nil }
+        log.check("LS51 a text in three parts: two are admitted, the third is still on its way",
+                  phone.machine.unanswered == 3 && sent.count == 3 && ledger().contains("\"accepted\":0,\"admitted\":2"))
+        // The assistant starts again; no numbered item is transmitted by itself for now.
+        lab.passes = { end, transmission in end != 1 || number(transmission) == nil }
+        lab.restartAssistant()
+        for transmission in sent where number(transmission) == 1 || number(transmission) == 3 {
+            lab.publish(transmission, author: phone.secret, from: 1, anyway: true)
+        }
+        lab.settle()
+        log.check("LS52 after the restart the first part arrives again and then the third for the first time: three receipts wait, none is refused, none is settled",
+                  ledger().contains("\"accepted\":0,\"admitted\":3") && !ledger().contains("settled") && lab.assistant.texts.isEmpty
+                      && !phone.outcomes.contains { $0.state == "refused" }, ledger())
+        lab.passes = { _, _ in true }
+        for seconds in [5, 15, 60] as [Int64] { lab.advance(seconds) }
+        log.check("LS53 the second part comes back with the phone's resends: the text is accepted once and whole, every receipt is settled, nothing blocks removal",
+                  lab.assistant.texts.count == 1 && sameBytes(lab.assistant.texts.first, long) && phone.machine.unanswered == 0
+                      && lab.assistant.machine.removalGate() == .clear && ledger().contains("\"accepted\":3,\"admitted\":3,\"receipts\":[]"),
+                  "texts \(lab.assistant.texts.count) unanswered \(phone.machine.unanswered) \(ledger().prefix(400))")
+    }
+
+    /// A group whose parts are each small enough and together too long.
+    private static func tooLong(_ log: CheckLog) {
+        let lab = Lab("ls-parts-long", direct: true)
+        lab.pair()
+        let piece = String(repeating: "x", count: 17_000)
+        let count = LinkEnvelope.maximumParts
+        for index in 1...count {
+            lab.inject(LinkEnvelope(
+                body: .chat(piece), sentAt: lab.now, messageID: "big", number: Int64(index), generation: 0,
+                part: .init(index: index, count: count, group: "big")))
+        }
+        log.check("LS54 \(count) parts of 17,000 bytes are more than a megabyte together: the group is refused whole, nothing is accepted, nothing waits",
+                  lab.assistant.texts.isEmpty && lab.assistant.processed.isEmpty && lab.assistant.machine.removalGate() == .clear
+                      && lab.assistant.disk.text(.receipts).contains("\"accepted\":\(count),\"admitted\":\(count),\"receipts\":[]")
+                      && (lab.assistant.machine.pieces.values.first?.isEmpty ?? true),
+                  String(lab.assistant.disk.text(.receipts).prefix(300)))
     }
 
     // MARK: The phone's buffer for entries that arrive early
@@ -514,6 +714,18 @@ extension BrigliaLinkSelfCheck {
         let renamed = good.replacingOccurrences(of: "\"seq\":2,\"mid\":\"" + second + "\"", with: "\"seq\":2,\"mid\":\"altro\"")
         log.check("LS43 nor with an item whose tags name another id than its record: an item must be what it would be transmitted as",
                   renamed != good && phonePhase(renamed) == .paused)
+        // An item that is a request which never travels in the numbered stream.
+        var secret = good
+        if let message = Lab.keyAdd("k9", key: "sk-or-synthetic"),
+           let tags = try? LinkEnvelope(body: .control(message), sentAt: lab.now, messageID: "k9", generation: 0).sharedTags() {
+            let item = LinkJSON.object([
+                .number("gen", 0), .number("seq", 3), .text("mid", "k9"), .number("kind", Int64(LinkEnvelope.controlKind)),
+                .text("content", message.encoded()), .init("tags", EventBody.json(tags: tags)), .number("at", lab.now.milliseconds),
+            ]).encoded()
+            secret = good.replacingOccurrences(of: "\"next\":3", with: "\"next\":4").replacingOccurrences(of: "}]}", with: "}," + item + "]}")
+        }
+        log.check("LS43b nor with a waiting item that is a request the phone never numbers (one that carries a key)",
+                  secret != good && secret.contains("\"mid\":\"k9\"") && phonePhase(secret) == .paused)
         log.check("LS44 the file as it was is read", phonePhase(good) == .paired && phone.machine.unanswered == 2)
         // The assistant's outgoing log.
         let two = Lab("ls-files-outbox", phones: 2)
