@@ -363,7 +363,7 @@ BREAKS = [
     ("D21 doctor prints the host ID", "doctor: no token, host ID or email in any line", W + "SIWCSurface.swift",
      "text: consistent ? \"Sign in with ChatGPT: computer app ID consistent with",
      "text: consistent ? \"Sign in with ChatGPT: computer app ID \\(id) consistent with", "d-surface"),
-    ("D22 the paste interceptor is bypassed", "interceptor: a callback paste with nothing waiting", S + "ConversationManager+Inbound.swift",
+    ("D22 the paste interceptor is bypassed", "interceptor: a callback paste with nothing waiting", S + "ConversationManager+TelegramInbound.swift",
      "        if let text = telegramMessage.text, CallbackPaste.looksLikeCallback(text) {",
      "        if false, let text = telegramMessage.text, CallbackPaste.looksLikeCallback(text) {", "d-telegram"),
     ("D23 the Telegram link is sent with a preview", "telegram: the sign-in link goes out with link previews disabled", S + "ConversationManager+SIWC.swift",
