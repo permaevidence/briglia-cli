@@ -69,6 +69,11 @@ enum MemberEntry {
             return adaCLIVersion.hasSuffix("-dev") ? .assistant(kind: "probe") : .session(kind: "probe")
         case "__upgrade-readiness-check":
             return adaCLIVersion.hasSuffix("-dev") ? .assistant(kind: "probe") : .session(kind: "probe")
+        case "__phonelink-build-probe":
+            // Stage S0 build proof: state-independent (published vectors, a
+            // loopback echo). It joins no assistant and takes no lease, so
+            // it creates nothing even with coordination active.
+            return nil
         case "__member-probe":
             // Selftest probe: an assistant only in development builds.
             return words.contains("--assistant") && adaCLIVersion.hasSuffix("-dev")

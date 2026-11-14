@@ -432,6 +432,21 @@ def main():
     result = run_selftest([ADA, "__phonelink-build-probe"], capture_output=True, text=True, timeout=120)
     check("phonelink-build-probe", result.returncode == 0 and "PHONELINK BUILD PROBE: ALL OK" in result.stdout,
           (result.stdout + result.stderr).strip()[-300:])
+    # ...and it is state-free even with assistants coordination active
+    # (Codex S0 r1): no lease, no sweep, nothing created under either root.
+    with tempfile.TemporaryDirectory(prefix="phoneprobe-") as roots:
+        probe_env = dict(os.environ, HOME=os.path.join(roots, "home"),
+                         XDG_CONFIG_HOME=os.path.join(roots, "config"),
+                         XDG_DATA_HOME=os.path.join(roots, "data"),
+                         BRIGLIA_EXPERIMENTAL_PROFILES="1")
+        probe_env.pop("BRIGLIA_PROFILE", None)
+        result = subprocess.run([ADA, "__phonelink-build-probe"], capture_output=True, text=True,
+                                timeout=120, env=probe_env)
+        created = sorted(os.path.relpath(os.path.join(dp, n), roots)
+                         for dp, dns, fns in os.walk(roots) for n in dns + fns)
+        check("phonelink-build-probe creates nothing with coordination active",
+              result.returncode == 0 and not created,
+              f"exit {result.returncode}; created: {created[:8]}")
 
     # 3c1a. secret store cross-process durability (field incident
     # 2026-08-29): a warm-cached writer must not revert another process's

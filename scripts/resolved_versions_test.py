@@ -117,10 +117,58 @@ def tools_version(manifest_text):
     return (int(m.group(1)), int(m.group(2))) if m else None
 
 
+def selected_manifest(package_dir, toolchain=None):
+    """The manifest SwiftPM's `toolchain` reads in `package_dir`, and the tools
+    version it declares: the version-specific Package@swift-X[.Y[.Z]].swift
+    with the highest X.Y.Z not above the toolchain, else Package.swift. (The
+    FILE NAME selects the manifest; what it declares inside is checked after.)"""
+    toolchain = toolchain or RELEASE_TOOLS
+    best = None
+    for name in os.listdir(package_dir):
+        m = re.match(r"^Package@swift-(\d+)(?:\.(\d+))?(?:\.(\d+))?\.swift$", name)
+        if not m:
+            continue
+        v = tuple(int(x or 0) for x in m.groups())
+        if v[:2] <= tuple(toolchain) and (best is None or v > best[0]):
+            best = (v, name)
+    name = best[1] if best else "Package.swift"
+    path = os.path.join(package_dir, name)
+    if not os.path.exists(path):
+        return name, None
+    return name, tools_version(open(path, encoding="utf-8").read())
+
+
+def manifest_selection_breaks():
+    """Deliberate breaks for the selection rule, on scratch directories."""
+    def make(files):
+        d = tempfile.mkdtemp(prefix="resolved-manifest-")
+        for name, tools in files.items():
+            with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+                f.write(f"// swift-tools-version:{tools}\n")
+        return d
+    cases = [
+        # (files, expected manifest, acceptable for 6.1?)
+        ({"Package.swift": "6.4", "Package@swift-6.4.swift": "6.1"}, "Package.swift", False),   # Codex S0 r1 note 4
+        ({"Package.swift": "6.4", "Package@swift-6.0.swift": "6.0"}, "Package@swift-6.0.swift", True),
+        ({"Package.swift": "5.9", "Package@swift-6.1.swift": "6.1", "Package@swift-6.0.swift": "6.0"}, "Package@swift-6.1.swift", True),
+        ({"Package.swift": "6.1"}, "Package.swift", True),
+        ({"Package.swift": "6.2"}, "Package.swift", False),
+    ]
+    wrong = []
+    for files, want_name, want_ok in cases:
+        d = make(files)
+        name, tools = selected_manifest(d)
+        ok = tools is not None and tools <= RELEASE_TOOLS
+        if name != want_name or ok != want_ok:
+            wrong.append(f"{files}: selected {name} (tools {tools}), acceptable={ok}")
+        shutil.rmtree(d, ignore_errors=True)
+    return wrong
+
+
 def check_checkout_tools(resolved_text, checkouts):
     """Every pinned package, at its pinned revision, must offer a manifest the
-    release toolchain accepts: Package.swift itself, or a version-specific
-    Package@swift-X.Y.swift at or below RELEASE_TOOLS."""
+    release toolchain accepts: the manifest SwiftPM selects for that toolchain
+    (`selected_manifest`) must declare a tools version at or below it."""
     errs = []
     for pin in json.loads(resolved_text).get("pins", []):
         ident, want = pin.get("identity"), (pin.get("state") or {}).get("revision")
@@ -132,15 +180,10 @@ def check_checkout_tools(resolved_text, checkouts):
         if have != want:
             errs.append(f"{ident}: checkout is at {have[:10]}, Package.resolved pins {str(want)[:10]}")
             continue
-        usable = []
-        for name in sorted(os.listdir(d)):
-            if name == "Package.swift" or re.match(r"^Package@swift-[\d.]+\.swift$", name):
-                v = tools_version(open(os.path.join(d, name), encoding="utf-8").read())
-                if v and v <= RELEASE_TOOLS:
-                    usable.append(name)
-        if not usable:
-            errs.append(f"{ident} {pin['state'].get('version')}: no manifest usable by Swift {RELEASE_TOOLS[0]}.{RELEASE_TOOLS[1]} "
-                        "(Package.resolved was probably produced by a newer toolchain)")
+        name, tools = selected_manifest(d)
+        if tools is None or tools > RELEASE_TOOLS:
+            errs.append(f"{ident} {pin['state'].get('version')}: Swift {RELEASE_TOOLS[0]}.{RELEASE_TOOLS[1]} would read {name}, "
+                        f"which declares tools version {tools} (Package.resolved was probably produced by a newer toolchain)")
     return errs
 
 
@@ -148,7 +191,8 @@ def static_checks():
     wf = open(WORKFLOW, encoding="utf-8").read()
     manifest = open(os.path.join(ROOT, "Package.swift"), encoding="utf-8").read()
     resolved = open(os.path.join(ROOT, "Package.resolved"), encoding="utf-8").read()
-    results = [("release-signed.yml: every release build forces Package.resolved", check_workflow(wf)),
+    results = [("manifest selection follows the file name, then checks the declared tools version", manifest_selection_breaks()),
+               ("release-signed.yml: every release build forces Package.resolved", check_workflow(wf)),
                ("Package.resolved pins every manifest dependency exactly", check_resolved(manifest, resolved))]
     res = json.loads(resolved)
 

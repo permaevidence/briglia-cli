@@ -10,8 +10,11 @@ import NIOSSL
 /// Stage S0 of the phone channel (build proof, plan §14.1): proves that the
 /// new dependencies (swift-nio, swift-nio-ssl, swift-secp256k1 through
 /// BrigliaLink) link into the real binary and run on this platform. It opens
-/// no outside connection: one loopback TCP echo, a TLS client context built
-/// from the system trust store, and one WebSocket frame encoded in memory.
+/// no outside connection and touches no state (it is exempt from member
+/// entry, so it takes no lease). What it does NOT prove, on purpose: a TLS
+/// handshake (it only builds the client context with full verification), a
+/// WebSocket upgrade or frame encoding (it only constructs a frame and an
+/// HTTP head), or a real relay connection. Those belong to stage S4.
 struct PhoneLinkBuildProbe: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "__phonelink-build-probe",
@@ -76,6 +79,9 @@ struct PhoneLinkBuildProbe: AsyncParsableCommand {
                 .bind(host: "127.0.0.1", port: 0).get()
             let port = server.localAddress?.port ?? 0
             let promise = group.next().makePromise(of: String.self)
+            struct EchoTimeout: Error {}
+            // Never hang the proof: a missing echo fails after five seconds.
+            group.next().scheduleTask(in: .seconds(5)) { promise.fail(EchoTimeout()) }
             let client = try await ClientBootstrap(group: group)
                 .channelInitializer { $0.pipeline.addHandler(CollectHandler(promise: promise)) }
                 .connect(host: "127.0.0.1", port: port).get()
