@@ -15,6 +15,10 @@ chain). The repository is never modified; the selftest reads the vector files
 of the scratch copy and writes nothing.
 
 Usage: python3 scripts/phonelink_break_test.py [--only C1,N3] [--check-anchors] [--verbose] [--keep DIR]
+                                               [--swiftpm-flag=--disable-sandbox]
+
+`--swiftpm-flag` (repeatable) is passed to `swift build`: inside another
+sandbox SwiftPM cannot start its own and needs `--disable-sandbox`.
 """
 import argparse
 import shutil
@@ -205,9 +209,12 @@ def run(cmd, cwd, timeout=1800):
     return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
 
 
+SWIFTPM_FLAGS = []
+
+
 def build(tree):
     extra = ["--build-system", "native"] if sys.platform == "darwin" else ["-j", "2"]
-    r = run(["swift", "build", "--product", "phonelink-check"] + extra, tree)
+    r = run(["swift", "build", "--product", "phonelink-check"] + extra + SWIFTPM_FLAGS, tree)
     if r.returncode != 0:
         raise RuntimeError("build failed:\n" + (r.stdout + r.stderr)[-2500:])
     return tree / ".build" / "debug" / "phonelink-check"
@@ -236,7 +243,9 @@ def main():
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--check-anchors", action="store_true")
     ap.add_argument("--keep")
+    ap.add_argument("--swiftpm-flag", action="append", default=[])
     args = ap.parse_args()
+    SWIFTPM_FLAGS.extend(args.swiftpm_flag)
     labels = [b[0].split()[0] for b in BREAKS]
     assert len(labels) == len(set(labels)), "duplicate break labels"
     if args.check_anchors:
