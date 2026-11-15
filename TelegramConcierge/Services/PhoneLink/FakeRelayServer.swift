@@ -41,6 +41,12 @@ final class FakeRelayServer: @unchecked Sendable {
         /// reach the relay only at `releaseHeld()`: a relay that gets a
         /// wrap later than the others.
         var holdStored = false
+        /// Every publish, of whatever kind, is dropped without an answer:
+        /// a relay that serves subscriptions and answers no `EVENT`.
+        var silentToPublishes = false
+        /// NIP-42 answers (`AUTH`) are kept back and reach the relay only
+        /// at `releaseAuth()`: a relay that takes its time to authenticate.
+        var holdAuth = false
     }
 
     struct Stats: Sendable {
@@ -65,8 +71,14 @@ final class FakeRelayServer: @unchecked Sendable {
         case fragments([String])
         case binary([UInt8])
         case ping
+        /// This many pings in one write, each with a payload of this many
+        /// bytes (at most 125) whose last byte is the ping's number.
+        case pings(count: Int, payloadBytes: Int)
         /// A WebSocket close frame.
         case close
+        /// Only the header of a text frame that announces a payload of
+        /// this many bytes. Not one byte of payload follows.
+        case headerOnly(payloadBytes: Int)
     }
 
     enum Failure: Error {
@@ -87,6 +99,7 @@ final class FakeRelayServer: @unchecked Sendable {
     /// Channel → the relay's client number.
     private var clients: [ObjectIdentifier: (channel: Channel, client: Int)] = [:]
     private var heldBack: [(bytes: [UInt8], client: Int)] = []
+    private var heldAuth: [(bytes: [UInt8], client: Int)] = []
     private var paused = false
 
     /// `tls`: a certificate chain and key (PEM) make it a `wss://` server.
@@ -221,6 +234,23 @@ final class FakeRelayServer: @unchecked Sendable {
         }.get()
     }
 
+    /// What `holdAuth` kept back reaches the relay now (for the clients
+    /// that are still connected).
+    func releaseAuth() async {
+        try? await loop.submit {
+            let waiting = self.heldAuth
+            self.heldAuth = []
+            for item in waiting {
+                self.deliver(self.relay.received(item.bytes, from: item.client, now: self.clock.now()).map { [$0.client: $0.frame] })
+            }
+        }.get()
+    }
+
+    /// How many NIP-42 answers are kept back.
+    func heldAuthCount() async -> Int {
+        (try? await loop.submit { self.heldAuth.count }.get()) ?? 0
+    }
+
     /// The address the listener is bound to.
     func boundHost() async -> String {
         (try? await loop.submit { self.listener?.localAddress?.ipAddress ?? "" }.get()) ?? ""
@@ -259,6 +289,24 @@ final class FakeRelayServer: @unchecked Sendable {
                     channel.writeAndFlush(WebSocketFrame(fin: true, opcode: .binary, data: data), promise: nil)
                 case .ping:
                     channel.writeAndFlush(WebSocketFrame(fin: true, opcode: .ping, data: channel.allocator.buffer(capacity: 0)), promise: nil)
+                case .pings(let count, let payloadBytes):
+                    let size = min(max(payloadBytes, 1), 125)
+                    for number in 0..<count {
+                        var data = channel.allocator.buffer(capacity: size)
+                        data.writeRepeatingByte(0x70, count: size - 1)
+                        data.writeInteger(UInt8(truncatingIfNeeded: number))
+                        channel.write(WebSocketFrame(fin: true, opcode: .ping, data: data), promise: nil)
+                    }
+                    channel.flush()
+                case .headerOnly(let payloadBytes):
+                    // Below the frame encoder: the bytes of a header, as
+                    // they are.
+                    var header = channel.allocator.buffer(capacity: 10)
+                    header.writeBytes([0x81, 0x7F])
+                    header.writeInteger(UInt64(max(payloadBytes, 0)))
+                    channel.pipeline.context(handlerType: WebSocketFrameEncoder.self).whenSuccess { context in
+                        context.writeAndFlush(NIOAny(header), promise: nil)
+                    }
                 case .close:
                     channel.writeAndFlush(WebSocketFrame(fin: true, opcode: .connectionClose, data: channel.allocator.buffer(capacity: 0)), promise: nil)
                 }
@@ -316,9 +364,14 @@ final class FakeRelayServer: @unchecked Sendable {
             }
             return
         }
+        if faults.holdAuth, case .authenticate? = try? ClientFrame(frame: bytes) {
+            heldAuth.append((bytes, entry.client))
+            return
+        }
         if case .publish(let event)? = try? ClientFrame(frame: bytes) {
             stats.publishedIDs.append(event.id)
             if stats.publishedIDs.count > 4_096 { stats.publishedIDs.removeFirst() }
+            if faults.silentToPublishes { return }
             if faults.refuseNext > 0 {
                 faults.refuseNext -= 1
                 deliver([[entry.client: RelayFrame.ok(eventID: event.id, accepted: false, message: faults.refuseMessage).encoded()]])

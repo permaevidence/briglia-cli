@@ -28,6 +28,10 @@ extension PhoneTransportSelftest {
         await linkParts(log, group)
         await linkLifecycle(log, group)
         await linkFailures(log, group)
+        await linkCleanup(log, group)
+        await linkForgetFailures(log, group)
+        await linkRecovery(log, group)
+        await linkAuth(log, group)
     }
 
     /// The assistant's chat texts in a phone's store.

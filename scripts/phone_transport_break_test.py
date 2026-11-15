@@ -42,11 +42,14 @@ COMMAND = C + "PhoneSimCommand.swift"
 PHONE = "BrigliaLink/Sources/BrigliaLink/PhoneLink.swift"
 EVENTS = "BrigliaLink/Sources/BrigliaLink/RelayEvents.swift"
 
+SUPPORT = C + "PhoneTransportSelftest+Support.swift"
+
 TRANSPORT = [ENDPOINT, LINE, SET, SERVER, SIM]
 HOST = [COMMAND] + [C + name for name in (
     "PhoneTransportSelftest.swift", "PhoneTransportSelftest+Support.swift", "PhoneTransportSelftest+Socket.swift",
     "PhoneTransportSelftest+Publish.swift", "PhoneTransportSelftest+Link.swift", "PhoneTransportSelftest+Sim.swift",
-    "PhoneTransportSelftest+TLSFixtures.swift")]
+    "PhoneTransportSelftest+TLSFixtures.swift", "PhoneTransportSelftest+Frames.swift", "PhoneTransportSelftest+Liveness.swift",
+    "PhoneTransportSelftest+Cleanup.swift")]
 
 LAUNCH = """        guard let wrap = wrapped(ticket.transmission) else {
             retire(key)
@@ -59,10 +62,40 @@ STORE_FAILED = """                    report(.problem("an entry could not be sto
                     continue
 """
 ERASE_FAILED = """                    report(.problem("a chat could not be erased"))
+                    postponeErasing()
                     continue
 """
 
-# (label, code of the check that must fail, file, old, new, group)
+SAY_QUEUED = """            guard machine.unanswered > before else {
+                upkeep()
+                throw error
+            }
+            report(.problem("the save reported a failure and the text is queued"))
+"""
+REQUEST_QUEUED = """            guard machine.unanswered > before else {
+                upkeep()
+                throw error
+            }
+            report(.problem("the save reported a failure and the request is queued"))
+"""
+EXPIRED_GUARD = "        guard running, let entry = handed[index][eventID], entry.serial == serial else { return }\n"
+PONG_GUARD = """            guard context.channel.isWritable else {
+                owedPong = bytes
+                line.withheldPong(attempt)
+                return
+            }
+"""
+CANCEL_HANDED = """            for index in self.handed.indices {
+                for (eventID, entry) in self.handed[index] where entry.recipient.map({ LinkText.same($0, recipient.hex) }) == true {
+                    self.withdraw(eventID, relay: index)
+                }
+            }
+"""
+ERASE_GATE = "        guard phase != .idle, phase != .paused, machine.mustErase else { return }\n"
+
+# (label, code of the check that must fail, file, old, new, group). `old`
+# and `new` may be tuples of the same length: several replacements in the
+# file, each anchor found exactly once (a guard that stands in two places).
 BREAKS = [
     # ---- which address may be dialled, and how (RelayEndpoint)
     ("E1 production accepts ws://", "PE2", ENDPOINT,
@@ -136,11 +169,10 @@ BREAKS = [
      LAUNCH.replace("guard let wrap = wrapped(ticket.transmission) else {", "guard let wrap = RelaySetStale.wraps[key] ?? wrapped(ticket.transmission) else {")
            .replace("        ticket.wraps += 1\n", "        RelaySetStale.wraps[key] = wrap\n        ticket.wraps += 1\n"), "publish"),
     ("P2 a refused publish is not made again", "PP4", SET,
-     "        ticket.awaiting[index] = nil\n        tickets[key] = ticket\n        if ticket.awaiting.isEmpty { reschedule(key) }\n",
-     "        ticket.awaiting[index] = nil\n        tickets[key] = ticket\n", "publish"),
+     "        guard ticket.awaiting.isEmpty else { return }\n        if silent { counters.unanswered += 1 }\n        reschedule(key)\n",
+     "        guard ticket.awaiting.isEmpty else { return }\n        if silent { counters.unanswered += 1 }\n", "publish"),
     ("P3 an unanswered publish is not made again", "PP3", SET,
-     "            if silences[index] >= RelaySet.silentPublishes { lines[index].drop(.silent) }\n        }\n        reschedule(key)\n",
-     "            if silences[index] >= RelaySet.silentPublishes { lines[index].drop(.silent) }\n        }\n", "publish"),
+     "        if let key = entry.ticket { released(key, eventID, relay: index, silent: true) }\n", "", "publish"),
     ("P4 a lost connection does not release its publishes", "PP7", SET,
      "            ticket.awaiting[index] = nil\n            tickets[key] = ticket\n            if ticket.awaiting.isEmpty { reschedule(key) }\n",
      "            tickets[key] = ticket\n", "publish"),
@@ -156,18 +188,18 @@ BREAKS = [
      "            for key in self.order {\n", "publish"),
     ("P10 rate-limited is an ordinary refusal", "PP5", SET, "            if reason == .rateLimited { lines[index].drop(.rateLimited) }\n", "", "publish"),
     ("P11 a relay that answers nothing keeps its connection", "PP14", SET,
-     "            if silences[index] >= RelaySet.silentPublishes { lines[index].drop(.silent) }\n", "", "publish"),
+     "        if silences[index] >= RelaySet.silentPublishes { lines[index].drop(.silent) }\n", "", "publish"),
     ("P12 a subscription the relay ended is left ended", "PP16", SET,
      "                lines[index].drop(reason == .rateLimited ? .rateLimited : .subscriptionEnded)\n", "                _ = reason\n", "publish"),
     ("P13 an unserved subscription is not noticed", "PP16b", SET,
-     "        watchSubscription(index, connections[index], seen: lines[index].health.framesIn)\n", "", "publish"),
+     "        watchSubscription(index, connections[index], seen: 0)\n", "", "publish"),
     ("P14 reading does not stop for a slow consumer", "PF1", SET,
      "                if inbox.push(.wrap(event, relay: index)) >= RelaySet.inboxHighWater { pauseReading() }\n",
      "                inbox.push(.wrap(event, relay: index))\n", "flow"),
     ("P15 reading never starts again", "PF2", SET,
      "            guard left <= RelaySet.inboxLowWater, let self else { return }\n", "            guard left < 0, let self else { return }\n", "flow"),
     ("P16 deletion requests are not transmitted", "PP17", SET,
-     "            for index in lines.indices where lines[index].isWritable { perform(sessions[index].publish(event), index) }\n",
+     "            for index in lines.indices where lines[index].isWritable { hand(event, to: index, ticket: nil, recipient: nil) }\n",
      "            _ = event\n", "publish"),
     ("P18 a refusal counts as an acceptance", "PP4", SET,
      "        if accepted {\n            // `duplicate:` too: the relay holds the wrap.\n", "        if accepted || !accepted {\n            // `duplicate:` too: the relay holds the wrap.\n", "publish"),
@@ -184,17 +216,17 @@ BREAKS = [
      "        loop.execute {\n            self.launching = false\n"
      "            guard self.running, !self.ready.isEmpty else { return }\n", "flow"),
     ("P21 a subscription that is still being served is ended after the first interval", "PP16c", SET,
-     "            if self.readingPaused || frames != seen {\n", "            if self.readingPaused {\n", "publish"),
+     "            if self.readingPaused || events != seen {\n", "            if self.readingPaused {\n", "publish"),
 
     # ---- the phone's host (PhoneSimulator)
     ("H1 no session is opened by the host", "PK11", SIM,
-     "        guard set != nil, relaysUp > 0, machine.currentPhase == .paired, !machine.isReconciled, !machine.isOpeningSession else { return }\n",
+     "        guard set != nil, relaysUp > 0, machine.currentPhase == .paired, !machine.mustErase, !machine.isReconciled,\n              !machine.isOpeningSession else { return }\n",
      "        guard false else { return }\n", "link-outages"),
     ("H2 the link is not told that every connection is gone", "PK11", SIM, "            if up == 0, before > 0 { machine.linkDown() }\n", "", "link-outages"),
     # Without this guard the host opens session after session and none is
     # ever reconciled: the group's pairing already fails.
     ("H3 a session is opened although one is being opened", "PK9", SIM,
-     "!machine.isReconciled, !machine.isOpeningSession else { return }", "!machine.isReconciled else { return }", "link-outages"),
+     "!machine.isReconciled,\n              !machine.isOpeningSession else { return }", "!machine.isReconciled else { return }", "link-outages"),
     ("H4 the link never says that it is opening a session", "PK9", PHONE,
      "    public var isOpeningSession: Bool { challenge != nil }\n", "    public var isOpeningSession: Bool { false }\n", "link-outages"),
     ("H5 no spacing between the sessions the host opens", "PK27", SIM,
@@ -218,13 +250,90 @@ BREAKS = [
     ("H13 a wrap a relay delivers again is not deleted again", "PK7b", SIM,
      "                if wrap.kind == GiftWrap.durableKind { set.requestDeletion(of: [wrap.id]) }\n", "                _ = wrap\n", "link-exchange"),
     ("H14 an unpaired phone keeps its connections", "PK19", SIM,
-     "                closeAt = clock.now().adding(seconds: 10)\n", "                closeAt = nil\n", "link-lifecycle"),
+     "            if set != nil { closeAt = clock.now().adding(seconds: 10) }\n", "            closeAt = nil\n", "link-lifecycle"),
     ("H15 forgetting leaves the phone's waiting publishes", "PK23b", SIM,
      "            set?.cancel(recipient: former)\n            paired = nil\n", "            paired = nil\n", "link-lifecycle"),
     ("H16 a failed save is always reported as a refusal", "PK26b", SIM,
-     "            guard machine.unanswered > before else {\n", "            guard false else {\n", "link-failures"),
+     SAY_QUEUED, SAY_QUEUED.replace("guard machine.unanswered > before else {", "guard false else {"), "link-failures"),
     ("H17 a paired phone without its key dials anyway", "PM8b", SIM,
      "        if machine.currentPhase == .paired, !hasKey {\n", "        if false {\n", "sim"),
+
+    # ---- corrections after the first review (R1 to R5 and what was found beside them)
+    # R5: what a line writes by itself obeys the rule of its text frames.
+    ("S15 a pong is queued for every ping, whatever the socket takes (in memory)", "PR2", LINE, PONG_GUARD, "", "frames"),
+    ("S16 a pong is queued for every ping, whatever the socket takes (over a socket)", "PS27", LINE, PONG_GUARD, "", "socket-control"),
+    ("S17 a pong that was owed is never written", "PR3", LINE,
+     "        if context.channel.isWritable, !closing, let payload = owedPong {\n            owedPong = nil\n            pong(context, payload)\n        }\n", "", "frames"),
+    ("S18 the line's own ping is written whatever the socket takes", "PR5", LINE,
+     "            guard channel.isWritable else {\n                self.health.pingsWithheld += 1\n                return\n            }\n", "", "frames"),
+    ("S19 a close frame is answered whatever the socket takes", "PR6", LINE,
+     "            guard context.channel.isWritable else {\n                context.close(promise: nil)\n                return\n            }\n", "", "frames"),
+    ("S20 pings after a close frame are answered", "PR7", LINE, "        guard !closing else { return }\n", "", "frames"),
+    ("S21 no limit on a frame's size (seen from the header alone)", "PS28", LINE,
+     "                        maxFrameSize: RelayWire.maximumFrameBytes, automaticErrorHandling: false\n",
+     "                        maxFrameSize: 1 << 24, automaticErrorHandling: false\n", "socket-control"),
+    # R3: every event a relay was handed has its own bounded life there.
+    ("P22 a relay's time to answer ends with the publish (an event another relay accepted is never given up)", "PP19", SET, EXPIRED_GUARD,
+     "        guard running, let entry = handed[index][eventID], entry.serial == serial, entry.ticket.map({ self.tickets[$0] != nil }) ?? false else { return }\n",
+     "publish-liveness"),
+    ("P23 the same, seen when the other relay is lost after 300 publishes", "PP22", SET, EXPIRED_GUARD,
+     "        guard running, let entry = handed[index][eventID], entry.serial == serial, entry.ticket.map({ self.tickets[$0] != nil }) ?? false else { return }\n",
+     "publish-liveness"),
+    ("P24 an event a relay left unanswered is not counted as its silence", "PP21", SET, "        silences[index] += 1\n", "", "publish-liveness"),
+    ("P25 an event given up at its deadline stays in the relay's session", "PP19", SET, "        sessions[index].abandon(eventID)\n", "", "publish-liveness"),
+    ("P26 ephemeral transmissions have no deadline at a relay", "PP23", SET,
+     "                if hand(wrap, to: index, ticket: nil, recipient: transmission.recipient.hex) { taken = true }\n",
+     "                perform(sessions[index].publish(wrap), index)\n                taken = true\n", "publish-liveness"),
+    ("P27 deletion requests have no deadline at a relay", "PP24", SET,
+     "            for index in lines.indices where lines[index].isWritable { hand(event, to: index, ticket: nil, recipient: nil) }\n",
+     "            for index in lines.indices where lines[index].isWritable { perform(sessions[index].publish(event), index) }\n", "publish-liveness"),
+    ("P28 any frame counts as progress of a subscription", "PP18b", SET,
+     "            let events = self.delivered[index]\n", "            let events = self.lines[index].health.framesIn\n", "publish-liveness"),
+    # R4: what ended without being accepted is given up at every relay's session.
+    ("P29 a withdrawn event stays in the relays' sessions", "PP25", SET,
+     "        if sessions[index].abandon(eventID) { counters.withdrawnAtRelays += 1 }\n", "        _ = sessions[index].kept\n", "publish-withdrawal"),
+    ("P30 a replaced publish's wrap is not given up", "PP26", SET,
+     "            if withdrawn {\n                for (index, wrapID) in ticket.awaiting { withdraw(wrapID, relay: index) }\n            }\n", "", "publish-withdrawal"),
+    ("P31 withdrawing a recipient leaves what the relays hold outside a waiting publish", "PP26b", SET, CANCEL_HANDED, "", "publish-withdrawal"),
+    ("P32 a wrap given up for lateness is transmitted after authentication", "PP27", SET, "        sessions[index].abandon(eventID)\n", "", "publish-withdrawal"),
+    ("H18 the phone's host does not withdraw what waits for a relay's authentication", "PK38", SIM,
+     "            set?.cancel(recipient: former)\n            paired = nil\n", "            paired = nil\n", "link-auth"),
+    ("H19 the assistant's host does not withdraw what waits for a relay's authentication", "PK39", SUPPORT,
+     "            set?.cancel(recipient: key)\n            known[hex] = nil\n", "            known[hex] = nil\n", "link-auth"),
+    # R1: an owed erase is done by the host by itself.
+    ("H20 an owed erase is not tried by the host by itself", "PK28", SIM, "        reconcile()\n        serviceErasures()\n        drive()\n",
+     "        reconcile()\n        drive()\n", "link-cleanup"),
+    ("H21 an owed erase waits for a relay (unpaired)", "PK29", SIM, ERASE_GATE,
+     "        guard phase != .idle, phase != .paused, machine.mustErase, relaysUp > 0 else { return }\n", "link-cleanup"),
+    ("H22 an owed erase waits for a relay (paired)", "PK30", SIM, ERASE_GATE,
+     "        guard phase != .idle, phase != .paused, machine.mustErase, relaysUp > 0 else { return }\n", "link-cleanup"),
+    ("H23 an owed erase is tried only while paired", "PK28", SIM, ERASE_GATE,
+     "        guard phase == .paired, machine.mustErase else { return }\n", "link-cleanup"),
+    ("H24 a failed erase is tried again at every tick, with no schedule", "PK30c", SIM, ERASE_FAILED,
+     "                    report(.problem(\"a chat could not be erased\"))\n                    continue\n", "link-cleanup"),
+    # R2: the end of a pairing is acted on from the link's state.
+    ("H25 the end of a pairing is seen only in the effects of an operation", "PK31", SIM,
+     ("        reconcile()\n        var queue = effects\n", "        reconcile()\n        serviceErasures()\n        drive()\n"),
+     ("        var queue = effects\n", "        serviceErasures()\n        drive()\n"), "link-forget"),
+    ("H26 a pairing that ended without an effect is not withdrawn from the relays", "PK31", SIM,
+     "            set?.cancel(recipient: former)\n            paired = nil\n", "            paired = nil\n", "link-forget"),
+    ("H27 a forget that failed is said to have succeeded", "PK32", SIM,
+     "        guard machine.currentPhase == .unpaired else {\n            report(.problem(\"the assistant could not be forgotten\"))\n            return false\n        }\n", "", "link-forget"),
+    ("H28 the app is not told of a pairing that ended", "PK33", SIM, "            report(.unpaired)\n", "", "link-forget"),
+    ("H29 the connections stay open after a pairing ended without an effect", "PK33", SIM,
+     "            if set != nil { closeAt = clock.now().adding(seconds: 10) }\n", "", "link-forget"),
+    # Beside the findings.
+    ("H30 a numbered request queued after a failed save is reported as refused", "PK34", SIM,
+     REQUEST_QUEUED, REQUEST_QUEUED.replace("guard machine.unanswered > before else {", "guard false else {"), "link-recovery"),
+    ("H31 a link file that could not be read is never read again", "PK35", SIM,
+     "        guard !keyRead || machine.currentPhase == .paused else { return }\n", "        guard !keyRead else { return }\n", "link-recovery"),
+    ("H32 the same at the start, with an erase owed", "PK36", SIM,
+     "        guard !keyRead || machine.currentPhase == .paused else { return }\n", "        guard !keyRead else { return }\n", "link-recovery"),
+    ("H33 a device key that could not be read is never read again", "PK37", SIM,
+     "        guard !keyRead || machine.currentPhase == .paused else { return }\n", "        guard keyRead, machine.currentPhase == .paused else { return }\n", "link-recovery"),
+    ("H34 a device key that cannot be read is taken for no key", "PK37", SIM,
+     "        case .unreadable:\n            keyRead = false\n            if readFailures == 0 { report(.problem(\"the device key cannot be read\")) }\n            postponeReading()\n            return\n",
+     "        case .unreadable:\n            hasKey = false\n", "link-recovery"),
 
     # ---- the simulator's files and the tools (PhoneSimCommand)
     ("F1 a file that cannot be read is an absent one", "PM10", COMMAND,
@@ -318,6 +427,7 @@ let package = Package(
             dependencies: [
                 "BrigliaLink", .product(name: "ArgumentParser", package: "swift-argument-parser"),
                 .product(name: "NIOCore", package: "swift-nio"), .product(name: "NIOPosix", package: "swift-nio"),
+                .product(name: "NIOEmbedded", package: "swift-nio"),
                 .product(name: "NIOHTTP1", package: "swift-nio"), .product(name: "NIOWebSocket", package: "swift-nio"),
                 .product(name: "NIOSSL", package: "swift-nio-ssl"),%(crypto_product)s
             ],
@@ -350,12 +460,22 @@ def selftest(binary, tree, group, stop_after=None):
     return run([str(binary), "__phone-transport-selftest", "--only", group] + extra, tree, timeout=900)
 
 
+def pairs(old, new):
+    """The replacements of one break: one, or several in the same file."""
+    if isinstance(old, tuple):
+        assert isinstance(new, tuple) and len(old) == len(new), "a break's old and new tuples differ in length"
+        return list(zip(old, new))
+    return [(old, new)]
+
+
 def mutate(tree, rel, old, new, label):
     path = tree / rel
     text = path.read_text(encoding="utf-8")
-    if text.count(old) != 1:
-        raise RuntimeError(f"break anchor moved: {rel}: {old[:80]!r} (found {text.count(old)})")
-    changed = text.replace(old, new)
+    changed = text
+    for one, other in pairs(old, new):
+        if changed.count(one) != 1:
+            raise RuntimeError(f"break anchor moved: {rel}: {one[:80]!r} (found {changed.count(one)})")
+        changed = changed.replace(one, other)
     extra = EXTRA.get(label.split()[0])
     if extra and extra[0] == rel:
         changed += extra[1]
@@ -377,10 +497,13 @@ def main():
     if args.check_anchors:
         bad = 0
         for label, _, rel, old, new, _ in BREAKS:
-            n = (ROOT / rel).read_text(encoding="utf-8").count(old)
-            if n != 1 or old == new:
-                bad += 1
-                print(f"✖ {label}: anchor found {n} time(s)" + (" (no-op)" if old == new else ""))
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            for one, other in pairs(old, new):
+                n = text.count(one)
+                if n != 1 or one == other:
+                    bad += 1
+                    print(f"✖ {label}: anchor found {n} time(s)" + (" (no-op)" if one == other else ""))
+                    break
         print(f"{len(BREAKS) - bad}/{len(BREAKS)} anchors unique")
         return 1 if bad else 0
     checkouts = ROOT / ".build" / "checkouts"

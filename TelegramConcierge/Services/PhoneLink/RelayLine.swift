@@ -76,7 +76,14 @@ struct RelayTiming: Sendable {
 /// What bounds it: a frame larger than `RelayWire.maximumFrameBytes` is
 /// refused by the frame decoder from its header, before its payload is
 /// read; fragments are put together up to the same size; nothing is queued
-/// for a socket that does not take bytes (`transmit` answers false).
+/// for a socket that does not take bytes. That holds for text (`transmit`
+/// answers false) and for control frames alike: a ping that arrives while
+/// the socket takes no bytes is answered when it takes bytes again, and
+/// only the newest one (one small pong is remembered, however many pings
+/// came); the line's own ping is not written; a close frame is not
+/// answered, the connection just ends. While the socket does take bytes,
+/// what waits to be written is bounded by the channel's own high-water
+/// mark: past it the socket "takes no bytes".
 final class RelayLine {
     enum Cause: String, Sendable {
         case connect, tls, upgrade, closed, protocolError = "protocol", oversize, pingTimeout = "ping", stalled
@@ -96,6 +103,13 @@ final class RelayLine {
         var binaryFrames = 0
         var pings = 0
         var pongs = 0
+        /// Pongs written in answer to the relay's pings.
+        var pongsOut = 0
+        /// Pings from the relay whose pong was not written when they came,
+        /// because the socket took no bytes.
+        var pongsWithheld = 0
+        /// Pings of our own that were not written for the same reason.
+        var pingsWithheld = 0
         var rests = 0
         /// The delay before the reconnection that is waiting, if one is.
         var waitingMilliseconds: Int64?
@@ -190,6 +204,17 @@ final class RelayLine {
         guard case .up(let channel) = state else { return }
         cause = reason
         channel.close(promise: nil)
+    }
+
+    /// Test seam (the transport selftest's `frames` group): the open
+    /// WebSocket's handler on a channel the check made, an in-memory one.
+    /// No socket is opened; the line takes the channel for its connection,
+    /// upgraded.
+    func adoptForTesting(_ channel: Channel) throws {
+        guard case .stopped = state else { return }
+        attempt += 1
+        state = .connecting
+        try channel.pipeline.syncOperations.addHandler(RelayFrameHandler(line: self, attempt: attempt))
     }
 
     /// Stops or resumes reading the socket: the relay then waits, which is
@@ -329,6 +354,12 @@ final class RelayLine {
                 self.drop(.pingTimeout)
                 return
             }
+            // Not queued for a socket that takes no bytes: the stall
+            // timer is what ends such a connection.
+            guard channel.isWritable else {
+                self.health.pingsWithheld += 1
+                return
+            }
             self.awaitingPong = true
             self.health.pings += 1
             let frame = WebSocketFrame(fin: true, opcode: .ping, maskKey: .random(), data: channel.allocator.buffer(capacity: 0))
@@ -382,6 +413,16 @@ final class RelayLine {
         guard number == attempt else { return }
         awaitingPong = false
         health.pongs += 1
+    }
+
+    fileprivate func answeredPing(_ number: Int) {
+        guard number == attempt else { return }
+        health.pongsOut += 1
+    }
+
+    fileprivate func withheldPong(_ number: Int) {
+        guard number == attempt else { return }
+        health.pongsWithheld += 1
     }
 
     fileprivate func binary(_ number: Int) {
@@ -466,6 +507,12 @@ private final class RelayFrameHandler: ChannelInboundHandler {
 
     private let line: RelayLine
     private let attempt: Int
+    /// The payload of the newest ping that came while the socket took no
+    /// bytes: its pong is written when the socket takes bytes again. One
+    /// at most, however many pings came (a pong answers the newest ping).
+    private var owedPong: [UInt8]?
+    /// The relay's close frame came: nothing after it is answered.
+    private var closing = false
 
     init(line: RelayLine, attempt: Int) {
         self.line = line
@@ -476,19 +523,44 @@ private final class RelayFrameHandler: ChannelInboundHandler {
         line.upgraded(context.channel, attempt)
     }
 
+    private func pong(_ context: ChannelHandlerContext, _ payload: [UInt8]) {
+        var data = context.channel.allocator.buffer(capacity: payload.count)
+        data.writeBytes(payload)
+        context.writeAndFlush(wrapOutboundOut(WebSocketFrame(fin: true, opcode: .pong, maskKey: .random(), data: data)), promise: nil)
+        line.answeredPing(attempt)
+    }
+
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
         let frame = unwrapInboundIn(data)
+        guard !closing else { return }
         switch frame.opcode {
         case .text:
             var payload = frame.unmaskedData
             line.text(payload.readBytes(length: payload.readableBytes) ?? [], attempt)
         case .ping:
-            let pong = WebSocketFrame(fin: true, opcode: .pong, maskKey: .random(), data: frame.unmaskedData)
-            context.writeAndFlush(wrapOutboundOut(pong), promise: nil)
+            var payload = frame.unmaskedData
+            let bytes = payload.readBytes(length: payload.readableBytes) ?? []
+            // Control output obeys the rule of `transmit`: nothing is
+            // queued for a socket that takes no bytes. A relay that sends
+            // pings and reads nothing would otherwise have a pong queued
+            // for every one of them.
+            guard context.channel.isWritable else {
+                owedPong = bytes
+                line.withheldPong(attempt)
+                return
+            }
+            pong(context, bytes)
         case .pong:
             line.pong(attempt)
         case .connectionClose:
             line.noted(.closed, attempt)
+            closing = true
+            // The answer is one frame; a socket that takes no bytes gets
+            // none, and the connection ends at once.
+            guard context.channel.isWritable else {
+                context.close(promise: nil)
+                return
+            }
             let answer = WebSocketFrame(fin: true, opcode: .connectionClose, maskKey: .random(), data: context.channel.allocator.buffer(capacity: 0))
             context.writeAndFlush(wrapOutboundOut(answer)).whenComplete { _ in context.close(promise: nil) }
         case .binary:
@@ -500,6 +572,10 @@ private final class RelayFrameHandler: ChannelInboundHandler {
 
     func channelWritabilityChanged(context: ChannelHandlerContext) {
         line.writable(context.channel.isWritable, attempt)
+        if context.channel.isWritable, !closing, let payload = owedPong {
+            owedPong = nil
+            pong(context, payload)
+        }
         context.fireChannelWritabilityChanged()
     }
 

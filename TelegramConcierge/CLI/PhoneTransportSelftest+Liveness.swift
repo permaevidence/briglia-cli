@@ -1,0 +1,326 @@
+import BrigliaLink
+import Foundation
+import NIOCore
+import NIOPosix
+
+// Groups `publish-liveness` and `publish-withdrawal` (stage S4, corrections
+// after the first review, findings R3 and R4): every event a relay was
+// handed has its own bounded life at that relay, whatever became of the
+// publish it was made for; and a publish that ended without being accepted
+// (cancelled, replaced, too late) is given up at every relay's session, so
+// that the session's retry after NIP-42 authentication cannot transmit it.
+
+extension PhoneTransportSelftest {
+    private static func relayServers(_ count: Int, _ group: MultiThreadedEventLoopGroup, _ clock: PhoneLinkClock) async -> (servers: [FakeRelayServer], endpoints: [RelayEndpoint]) {
+        var servers: [FakeRelayServer] = []
+        var endpoints: [RelayEndpoint] = []
+        for _ in 0..<count {
+            guard let server = try? FakeRelayServer(loop: group.next(), clock: clock), (try? await server.start()) != nil,
+                  let endpoint = try? RelayEndpoint(loopback: await server.address()) else { continue }
+            servers.append(server)
+            endpoints.append(endpoint)
+        }
+        return (servers, endpoints)
+    }
+
+    static func publishLiveness(_ log: TransportLog, _ group: MultiThreadedEventLoopGroup) async {
+        let clock = PhoneLinkClock()
+        let (servers, endpoints) = await relayServers(2, group, clock)
+        guard servers.count == 2 else {
+            log.check("PP19 two fake relay servers start", false)
+            return
+        }
+        var quick = TransportWorld.timing
+        quick.publishTimeout = .milliseconds(700)
+        let a = TransportPeer(endpoints, group.next(), clock, timing: quick)
+        let b = TransportPeer(endpoints, group.next(), clock, timing: quick)
+        a.start()
+        b.start()
+        _ = await transportEventually { await TransportPeer.connected([a, b], 2) }
+
+        // Progress of a subscription is what the subscription delivers:
+        // a relay that never serves it and sends notices is not kept.
+        let watcher = TransportPeer([endpoints[1]], group.next(), clock)
+        await servers[1].setFaults { $0.deafToRequests = true }
+        watcher.start()
+        _ = await transportEventually { await watcher.set.status().up == 1 }
+        var noticed = false
+        for _ in 0..<60 {
+            await servers[1].inject(.text(#"["NOTICE","still here"]"#))
+            await transportPause(0.1)
+            let relay = await watcher.set.status().relays[0]
+            if relay.line.lastCause == .subscriptionEnded && relay.line.failures >= 2 { noticed = true; break }
+        }
+        await servers[1].setFaults { $0.deafToRequests = false }
+        let servedThen = await transportEventually {
+            let relay = await watcher.set.status().relays[0]
+            return relay.up && relay.caughtUp
+        }
+        log.check("PP18b a relay that never serves the subscription and keeps sending notices is not taken for one that is serving it: its connection is made again",
+                  noticed && servedThen, "noticed \(noticed) served \(servedThen)")
+        await watcher.set.stop()
+        await servers[1].dropConnections()
+        _ = await transportEventually { await TransportPeer.connected([a, b], 2) }
+
+        // Relay 1 answers no stored wrap; relay 0 accepts each at once.
+        // An ephemeral transmission between the rounds, which relay 1
+        // does answer, keeps it from being silent three times in a row:
+        // what is seen is the giving up at the deadline, nothing else.
+        await servers[1].setFaults { $0.silentAfter = 0 }
+        let connectsBefore = await a.set.status().relays[1].line.connects
+        var released = true
+        for round in 0..<4 {
+            a.send("round-\(round)-first", to: b.key)
+            a.send("round-\(round)-second", to: b.key)
+            let done = await transportEventually(8) {
+                let status = await a.set.status()
+                return status.counters.published == 2 * (round + 1) && status.counters.relayTimeouts == 2 * (round + 1)
+                    && status.relays[1].kept == 0 && status.relays[1].handed == 0
+            }
+            a.send("between-\(round)", to: b.key, stored: false)
+            let answered = await transportEventually(8) {
+                let status = await a.set.status()
+                return status.relays[0].handed == 0 && status.relays[1].handed == 0
+            }
+            if !done || !answered { released = false }
+        }
+        var status = await a.set.status()
+        log.check("PP19 a wrap one relay leaves unanswered while the other accepted it is given up there when its time is over: the silent relay's session keeps nothing, on the same connection",
+                  released && status.relays[1].line.connects == connectsBefore && status.relays[1].up && status.relays[1].kept == 0
+                    && status.counters.published == 8 && status.counters.unanswered == 0 && status.waiting == 0,
+                  "released \(released), \(status.relays[1].line.connects) vs \(connectsBefore), kept \(status.relays[1].kept), \(status.counters)")
+
+        // The good relay is lost, the other one answers again: the next
+        // publish goes to it at once, with no new connection.
+        await servers[0].pauseListening()
+        await servers[0].dropConnections()
+        _ = await transportEventually { await TransportPeer.connected([a, b], 1) }
+        await servers[1].setFaults { $0.silentAfter = nil }
+        a.send("after the good relay was lost", to: b.key)
+        let carried = await transportEventually(8) {
+            let published = await a.counters().published
+            return published == 9 && b.texts.last == "after the good relay was lost"
+        }
+        status = await a.set.status()
+        log.check("PP20 and when the other relay is lost, the next publish goes to the one that was silent, on the connection it had",
+                  carried && status.relays[1].line.connects == connectsBefore && status.waiting == 0, "\(status.counters) \(status.relays[1].line)")
+        try? await servers[0].resumeListening()
+        _ = await transportEventually { await TransportPeer.connected([a, b], 2) }
+
+        // A relay that answers no publish at all while the other accepts
+        // everything: 300 publishes, more than a session holds.
+        await servers[1].setFaults { $0.silentToPublishes = true }
+        let silentBefore = await a.set.status().relays[1].line.connects
+        var entropy = SystemEntropy()
+        let nobody = LinkSecretKey.generate(entropy: &entropy).publicKey
+        for index in 0..<300 {
+            a.send("bulk-\(index)", to: nobody)
+            if index % 50 == 49 { _ = await transportEventually { await a.waiting() == 0 } }
+        }
+        let all = await transportEventually(60) {
+            let status = await a.set.status()
+            return status.counters.published == 309 && status.waiting == 0
+        }
+        let remade = await transportEventually(20) {
+            let relay = await a.set.status().relays[1]
+            return relay.line.connects > silentBefore && relay.line.failures >= 1
+        }
+        let emptied = await transportEventually(20) { await a.set.status().relays[1].handed == 0 }
+        status = await a.set.status()
+        let causes = status.relays[1].line.lastCause
+        log.check("PP21 a relay that answers no publish while the other accepts them all is silent all the same: after three in a row its connection is made again, and its session never holds more than it may",
+                  all && remade && emptied && causes == .silent && status.relays[1].peakKept <= RelaySession.maximumAwaiting
+                    && status.relays[1].kept == 0,
+                  "all \(all) remade \(remade) cause \(String(describing: causes)) peak \(status.relays[1].peakKept) kept \(status.relays[1].kept) \(status.counters)")
+        await servers[0].pauseListening()
+        await servers[0].dropConnections()
+        await servers[1].setFaults { $0.silentToPublishes = false }
+        a.send("through the relay that was silent", to: b.key)
+        let through = await transportEventually(20) { b.texts.last == "through the relay that was silent" }
+        status = await a.set.status()
+        log.check("PP22 and after 300 publishes it never answered, it takes the next one when the other relay is lost",
+                  through && status.counters.published == 310 && status.waiting == 0, "\(status.counters)")
+
+        // Ephemeral transmissions and deletion requests are events a
+        // relay was handed, like any other. (Relay 1 only.)
+        _ = await transportEventually { await a.set.status().relays[1].up }
+        await servers[1].setFaults { $0.silentToPublishes = true }
+        var before = await a.set.status()
+        for index in 0..<3 { a.send("ephemeral-\(index)", to: b.key, stored: false) }
+        let ephemeral = await transportEventually(20) {
+            let now = await a.set.status()
+            return now.counters.relayTimeouts == before.counters.relayTimeouts + 3 && now.relays[1].line.connects > before.relays[1].line.connects
+        }
+        status = await a.set.status()
+        log.check("PP23 ephemeral transmissions a relay leaves unanswered are given up when their time is over and count as its silence",
+                  ephemeral && status.relays[1].line.lastCause == .silent && status.relays[1].kept == 0, "\(status.counters) \(status.relays[1].line)")
+        _ = await transportEventually { await a.set.status().relays[1].up }
+        before = await a.set.status()
+        let ids = Array(await servers[1].currentStats().publishedIDs.suffix(3))
+        for (index, id) in ids.enumerated() {
+            a.set.requestDeletion(of: [id])
+            _ = await transportEventually(8) { await a.counters().deletionsRequested == before.counters.deletionsRequested + index + 1 }
+        }
+        let deletions = await transportEventually(20) {
+            let now = await a.set.status()
+            return now.counters.relayTimeouts == before.counters.relayTimeouts + 3 && now.relays[1].line.connects > before.relays[1].line.connects
+        }
+        status = await a.set.status()
+        log.check("PP24 and so are deletion requests", ids.count == 3 && deletions && status.relays[1].line.lastCause == .silent && status.relays[1].kept == 0,
+                  "\(ids.count) \(status.counters) \(status.relays[1].line)")
+        await a.set.stop()
+        await b.set.stop()
+        for server in servers { await server.stop() }
+    }
+
+    static func publishWithdrawal(_ log: TransportLog, _ group: MultiThreadedEventLoopGroup) async {
+        let clock = PhoneLinkClock()
+        let (servers, endpoints) = await relayServers(1, group, clock)
+        guard let server = servers.first else {
+            log.check("PP25 a fake relay server starts", false)
+            return
+        }
+        // Long times: nothing here ends because a relay took too long.
+        var patient = TransportWorld.timing
+        patient.publishTimeout = .seconds(60)
+        patient.subscribeTimeout = .seconds(60)
+        _ = await server.withRelay { $0.faults.requireAuth = true }
+        await server.setFaults { $0.holdAuth = true }
+        let a = TransportPeer(endpoints, group.next(), clock, timing: patient)
+        let b = TransportPeer(endpoints, group.next(), clock, timing: patient)
+        a.start()
+        b.start()
+        func ids() async -> [String] { await server.currentStats().publishedIDs }
+        func times(_ id: String) async -> Int { await ids().filter { $0 == id }.count }
+        /// The relay refused what `a` handed it (for authentication) and
+        /// `a`'s session keeps `count` events for later.
+        func waitingForAuth(_ count: Int) async -> Bool {
+            await transportEventually(8) {
+                let relay = await a.set.status().relays[0]
+                return relay.kept == count && relay.unanswered == 0
+            }
+        }
+        let challenged = await transportEventually {
+            let held = await server.heldAuthCount()
+            return held == 2
+        }
+
+        // Cancelled while the relay has not answered the authentication.
+        var mark = await ids().count
+        a.send("cancelled while authentication was pending", to: b.key)
+        let refused = await waitingForAuth(1)
+        let cancelledWrap = await ids().dropFirst(mark).first ?? ""
+        a.set.cancel(recipient: b.key)
+        let withdrawn = await transportEventually(8) {
+            let status = await a.set.status()
+            return status.counters.ticketsCancelled == 1 && status.waiting == 0 && status.relays[0].kept == 0
+        }
+        a.send("the farewell", to: b.key)
+        let farewellKept = await waitingForAuth(1)
+        await server.setFaults { $0.holdAuth = false }
+        await server.releaseAuth()
+        let farewell = await transportEventually(8) { b.texts == ["the farewell"] }
+        await transportPause(0.4)
+        var status = await a.set.status()
+        let cancelledTimes = await times(cancelledWrap)
+        let served = await b.set.status().relays[0]
+        log.check("PP25 a publish refused for authentication and then withdrawn is not transmitted when authentication succeeds; what is transmitted after the withdrawal is, and the subscription is served",
+                  challenged && refused && withdrawn && farewellKept && farewell && cancelledWrap.count == 64 && cancelledTimes == 1
+                    && !b.texts.contains("cancelled while authentication was pending") && status.relays[0].authenticated && served.caughtUp
+                    && status.counters.withdrawnAtRelays == 1 && status.counters.published == 1,
+                  "refused \(refused) withdrawn \(withdrawn) farewell \(farewell) times \(cancelledTimes) \(b.texts) \(status.counters)")
+
+        // The same rumor transmitted again while its first wrap waits for
+        // authentication: the first wrap is given up.
+        await server.setFaults { $0.holdAuth = true }
+        await server.dropConnections()
+        _ = await transportEventually {
+            let held = await server.heldAuthCount()
+            let up = await TransportPeer.connected([a, b], 1)
+            return held == 2 && up
+        }
+        mark = await ids().count
+        var replaced = false
+        if let again = a.transmission("transmitted twice", to: b.key) {
+            a.set.transmit(again)
+            let first = await waitingForAuth(1)
+            a.set.transmit(again)
+            let second = await transportEventually(8) {
+                let count = await ids().count
+                return count == mark + 2
+            }
+            let one = await waitingForAuth(1)
+            replaced = first && second && one
+        }
+        await server.setFaults { $0.holdAuth = false }
+        await server.releaseAuth()
+        let twice = await transportEventually(8) { b.texts.last == "transmitted twice" }
+        await transportPause(0.4)
+        let made = Array(await ids().dropFirst(mark))
+        let firstTimes = await times(made.first ?? "")
+        let secondTimes = await times(made.count > 1 ? made[1] : "")
+        log.check("PP26 a wrap whose publish was replaced while it waited for authentication is not transmitted afterwards: only the new wrap is",
+                  replaced && twice && firstTimes == 1 && secondTimes == 2 && b.got.filter { $0.text == "transmitted twice" }.count == 1,
+                  "replaced \(replaced) first \(firstTimes) second \(secondTimes) got \(b.got.filter { $0.text == "transmitted twice" }.count)")
+
+        // What a relay holds outside a waiting publish (an ephemeral
+        // transmission) is withdrawn with its recipient too.
+        await server.setFaults { $0.holdAuth = true }
+        await server.dropConnections()
+        _ = await transportEventually {
+            let held = await server.heldAuthCount()
+            let up = await TransportPeer.connected([a, b], 1)
+            return held == 2 && up
+        }
+        a.send("ephemeral, then its recipient was withdrawn", to: b.key, stored: false)
+        let keptEphemeral = await waitingForAuth(1)
+        a.set.cancel(recipient: b.key)
+        let gone = await transportEventually(8) { await a.set.status().relays[0].kept == 0 }
+        await server.setFaults { $0.holdAuth = false }
+        await server.releaseAuth()
+        _ = await transportEventually(8) {
+            let one = await a.set.status().relays[0].authenticated
+            let other = await b.set.status().relays[0]
+            return one && other.authenticated && other.caughtUp
+        }
+        a.send("after the ephemeral one", to: b.key)
+        let next = await transportEventually(8) { b.texts.last == "after the ephemeral one" }
+        log.check("PP26b an ephemeral transmission that waits for authentication is withdrawn with its recipient: it is not transmitted afterwards",
+                  keptEphemeral && gone && next && !b.texts.contains("ephemeral, then its recipient was withdrawn"),
+                  "kept \(keptEphemeral) gone \(gone) next \(next) \(b.texts.suffix(3))")
+
+        // Too late: the wraps of a publish whose relay took too long are
+        // given up one by one; authentication then transmits none of them.
+        var hasty = patient
+        hasty.publishTimeout = .milliseconds(300)
+        hasty.republishAfter = [.milliseconds(150)]
+        let c = TransportPeer(endpoints, group.next(), clock, timing: hasty)
+        await server.setFaults { $0.holdAuth = true }
+        c.start()
+        _ = await transportEventually {
+            let held = await server.heldAuthCount()
+            let up = await c.set.status().up
+            return held == 1 && up == 1
+        }
+        mark = await ids().count
+        c.send("made again while authentication was pending", to: b.key)
+        let late = await transportEventually(8) { await c.counters().relayTimeouts >= 2 }
+        await server.setFaults { $0.holdAuth = false }
+        await server.releaseAuth()
+        let arrived = await transportEventually(8) { b.texts.last == "made again while authentication was pending" }
+        _ = await transportEventually(8) { await c.waiting() == 0 }
+        await transportPause(0.4)
+        let wraps = Array(await ids().dropFirst(mark))
+        var early: [Int] = []
+        for id in Set(wraps.prefix(2)) { early.append(await times(id)) }
+        let delivered = b.got.filter { $0.text == "made again while authentication was pending" }.count
+        status = await c.set.status()
+        log.check("PP27 wraps given up because the relay took too long are not transmitted when authentication succeeds: the text arrives in one wrap",
+                  late && arrived && early.count == 2 && early.allSatisfy { $0 == 1 } && delivered == 1 && status.counters.published == 1,
+                  "late \(late) arrived \(arrived) early \(early) delivered \(delivered) \(status.counters)")
+        await a.set.stop()
+        await b.set.stop()
+        await c.set.stop()
+        await server.stop()
+    }
+}

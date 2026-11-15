@@ -73,6 +73,10 @@ public struct RelaySession: Sendable {
 
     /// Events transmitted and not yet answered by the relay.
     public var unanswered: Int { awaiting.count }
+    /// Everything the session keeps of what it was handed: the unanswered
+    /// events and those that wait for authentication. Never more than
+    /// `maximumAwaiting`.
+    public var kept: Int { awaiting.count + afterAuth.count }
 
     private func requestFrame() -> Output {
         .transmit(ClientFrame.request(subscription: subscription, filters: [filter]).encoded())
@@ -107,12 +111,27 @@ public struct RelaySession: Sendable {
     }
 
     /// Hands an event to the relay. Nothing is transmitted while the
-    /// connection is down or too many publishes are unanswered: the caller
-    /// keeps the event and resends it.
+    /// connection is down or the session keeps too many events (unanswered,
+    /// or waiting for authentication): the caller keeps the event and
+    /// resends it.
     public mutating func publish(_ event: NostrEvent) -> [Output] {
-        guard up, awaiting.count < RelaySession.maximumAwaiting else { return [] }
+        guard up, kept < RelaySession.maximumAwaiting else { return [] }
         awaiting.append(event)
         return [.transmit(ClientFrame.publish(event).encoded())]
+    }
+
+    /// The caller gives an event up (its publish was withdrawn or replaced,
+    /// or the relay took too long): the session forgets it. It is not
+    /// transmitted again after authentication, it no longer counts, and a
+    /// late answer to it reports nothing. The session never gives an event
+    /// up by itself while the connection lasts: whoever hands events over
+    /// bounds how long each one is kept. True: the session kept it.
+    @discardableResult
+    public mutating func abandon(_ eventID: String) -> Bool {
+        let before = kept
+        awaiting.removeAll { LinkText.same($0.id, eventID) }
+        afterAuth.removeAll { LinkText.same($0.id, eventID) }
+        return kept != before
     }
 
     /// A text frame arrived. `secret` signs the NIP-42 answer when the relay

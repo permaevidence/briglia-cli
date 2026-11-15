@@ -125,7 +125,18 @@ final class RelayInbox: @unchecked Sendable {
 /// exchange complete. That is also why everything kept here may be bounded
 /// and is lost with the process: at most `maximumTickets` publishes wait
 /// (the oldest gives way), a second transmission of the same rumor replaces
-/// the first, and whatever is dropped is transmitted again by the link.
+/// the first. What the link numbers and stores it transmits again by
+/// itself; a farewell or a request that is not stored is not.
+///
+/// **Who may transmit an event again.** Only a ticket, and only as a new
+/// wrap. Every event handed to a relay is also written down per relay
+/// (`handed`) until that relay answered it, `publishTimeout` passed, its
+/// connection ended, or the event was withdrawn; in each of the last three
+/// cases the relay's session is told to give the event up
+/// (`RelaySession.abandon`), so that nothing a session keeps for a retry
+/// after NIP-42 authentication outlives what the set still wants
+/// published, and no relay's session fills with events another relay has
+/// long accepted.
 ///
 /// The state lives on one event loop. The methods may be called from
 /// anywhere.
@@ -157,6 +168,12 @@ final class RelaySet: @unchecked Sendable {
         var refused = 0
         /// Publishes with no answer in time.
         var unanswered = 0
+        /// Events a relay left unanswered for `publishTimeout` (counted per
+        /// relay, also when another relay accepted the same event).
+        var relayTimeouts = 0
+        /// Events a relay's session was told to give up because they were
+        /// withdrawn (cancelled, replaced, given way).
+        var withdrawnAtRelays = 0
         /// Ephemeral transmissions with no relay to take them.
         var ephemeralUnsent = 0
         var deletionsRequested = 0
@@ -173,6 +190,15 @@ final class RelaySet: @unchecked Sendable {
         let caughtUp: Bool
         let line: RelayLine.Health
         let session: RelaySession.Health
+        /// Events the relay was handed and has not answered.
+        let handed: Int
+        /// Events its session keeps (unanswered, or waiting for
+        /// authentication).
+        let kept: Int
+        /// Of those, the ones transmitted and not answered.
+        let unanswered: Int
+        /// The most its session ever kept.
+        let peakKept: Int
     }
 
     struct Status: Sendable {
@@ -186,14 +212,24 @@ final class RelaySet: @unchecked Sendable {
 
     private struct Ticket {
         let transmission: Transmission
-        /// Launches so far (with or without a relay to take it): tells a
-        /// timeout which launch it belongs to.
-        var attempts = 0
         /// Wraps made of it so far.
         var wraps = 0
         /// Relay → the id of the wrap it was handed and has not answered.
         var awaiting: [Int: String] = [:]
+        /// The wait before its next wrap.
         var timer: Scheduled<Void>?
+    }
+
+    /// An event one relay was handed and has not answered.
+    private struct Handed {
+        /// Tells a deadline which handing-over it belongs to.
+        let serial: Int
+        let deadline: Scheduled<Void>
+        /// The ticket it was made for; none for an ephemeral transmission
+        /// and for a deletion request.
+        let ticket: String?
+        /// Whom it is for; none for a deletion request.
+        let recipient: String?
     }
 
     let loop: EventLoop
@@ -206,8 +242,16 @@ final class RelaySet: @unchecked Sendable {
     private var lines: [RelayLine] = []
     private var sessions: [RelaySession] = []
     private var caughtUp: [Bool] = []
-    /// Publishes in a row that a relay left without an answer.
+    /// Events in a row that a relay left without an answer.
     private var silences: [Int] = []
+    /// Per relay: event id → what it was handed and has not answered. At
+    /// most `RelaySession.maximumAwaiting` each (the session takes no more).
+    private var handed: [[String: Handed]] = []
+    private var handedSerial = 0
+    private var peakKept: [Int] = []
+    /// Per relay: the events its subscription has delivered on this
+    /// connection (what the subscription watch calls progress).
+    private var delivered: [Int] = []
     /// How many connections each relay has had (to tell them apart).
     private var connections: [Int] = []
     private var tickets: [String: Ticket] = [:]
@@ -241,6 +285,9 @@ final class RelaySet: @unchecked Sendable {
             caughtUp.append(false)
             silences.append(0)
             connections.append(0)
+            handed.append([:])
+            peakKept.append(0)
+            delivered.append(0)
         }
         inbox.whenTaken = { [weak self] left in
             guard left <= RelaySet.inboxLowWater, let self else { return }
@@ -264,6 +311,10 @@ final class RelaySet: @unchecked Sendable {
             self.running = false
             for line in self.lines { line.stop() }
             for key in self.order { self.tickets[key]?.timer?.cancel() }
+            for index in self.handed.indices {
+                for entry in self.handed[index].values { entry.deadline.cancel() }
+                self.handed[index] = [:]
+            }
             self.tickets = [:]
             self.order = []
             self.ready = []
@@ -279,12 +330,22 @@ final class RelaySet: @unchecked Sendable {
         loop.execute { self.submit(transmission) }
     }
 
-    /// Nothing more is published to this key (it was unpaired).
+    /// Nothing that was made for this key is published any more (it was
+    /// unpaired): its waiting publishes end, and no relay's session goes
+    /// on with an event for it, whether the event belonged to a waiting
+    /// publish, to one another relay had already accepted, or to an
+    /// ephemeral transmission. What is transmitted to the key after this
+    /// call (a farewell) is new work and is published.
     func cancel(recipient: LinkPublicKey) {
         loop.execute {
             for key in self.order where LinkText.same(self.tickets[key]?.transmission.recipient.hex ?? "", recipient.hex) {
                 self.retire(key)
                 self.counters.ticketsCancelled += 1
+            }
+            for index in self.handed.indices {
+                for (eventID, entry) in self.handed[index] where entry.recipient.map({ LinkText.same($0, recipient.hex) }) == true {
+                    self.withdraw(eventID, relay: index)
+                }
             }
             self.launchReady()
         }
@@ -316,7 +377,7 @@ final class RelaySet: @unchecked Sendable {
                 eventIDs: batch, ofKind: GiftWrap.durableKind, secret: identity, now: clock.now().seconds, entropy: &entropy)
             else { continue }
             counters.deletionsRequested += 1
-            for index in lines.indices where lines[index].isWritable { perform(sessions[index].publish(event), index) }
+            for index in lines.indices where lines[index].isWritable { hand(event, to: index, ticket: nil, recipient: nil) }
         }
     }
 
@@ -336,7 +397,9 @@ final class RelaySet: @unchecked Sendable {
             relays: lines.indices.map { index in
                 RelayStatus(
                     address: lines[index].endpoint.text, up: lines[index].isUp, authenticated: sessions[index].isAuthenticated,
-                    caughtUp: caughtUp[index], line: lines[index].health, session: sessions[index].health)
+                    caughtUp: caughtUp[index], line: lines[index].health, session: sessions[index].health,
+                    handed: handed[index].count, kept: sessions[index].kept, unanswered: sessions[index].unanswered,
+                    peakKept: peakKept[index])
             },
             counters: counters, waiting: tickets.count, inboxPeak: inbox.peak)
     }
@@ -352,7 +415,9 @@ final class RelaySet: @unchecked Sendable {
         caughtUp[index] = false
         silences[index] = 0
         connections[index] += 1
-        watchSubscription(index, connections[index], seen: lines[index].health.framesIn)
+        forgetHanded(index)
+        delivered[index] = 0
+        watchSubscription(index, connections[index], seen: 0)
         perform(sessions[index].connectionUp(), index)
         announce()
         // Whatever no relay holds goes out now, not when its timer says.
@@ -361,25 +426,36 @@ final class RelaySet: @unchecked Sendable {
 
     /// A connection whose subscription is not served delivers nothing and
     /// looks alive. Until the relay has said "that was everything stored",
-    /// the connection is looked at every `subscribeTimeout`: if not one
-    /// frame arrived since the last look, it is made again. A relay that
-    /// is still serving a long backlog is left to finish (ending it would
-    /// make the relay start over, for ever), and so is one whose frames
-    /// wait in the socket while reading is stopped for a slow consumer.
-    private func watchSubscription(_ index: Int, _ connection: Int, seen: Int = -1) {
+    /// the connection is looked at every `subscribeTimeout`: if the
+    /// subscription delivered not one event since the last look, it is
+    /// made again. A relay that is still serving a long backlog is left to
+    /// finish (ending it would make the relay start over, for ever), and
+    /// so is one whose frames wait in the socket while reading is stopped
+    /// for a slow consumer. Only events of the subscription count: a relay
+    /// that sends notices, or answers to publishes, and never serves the
+    /// subscription is not kept for them.
+    private func watchSubscription(_ index: Int, _ connection: Int, seen: Int) {
         loop.scheduleTask(in: timing.subscribeTimeout) { [weak self] in
             guard let self, self.running, self.connections[index] == connection, self.lines[index].isUp, !self.caughtUp[index] else { return }
-            let frames = self.lines[index].health.framesIn
-            if self.readingPaused || frames != seen {
-                self.watchSubscription(index, connection, seen: self.readingPaused ? seen : frames)
+            let events = self.delivered[index]
+            if self.readingPaused || events != seen {
+                self.watchSubscription(index, connection, seen: self.readingPaused ? seen : events)
             } else {
                 self.lines[index].drop(.subscriptionEnded)
             }
         }
     }
 
+    /// The connection ended (or a new one begins): nothing the relay was
+    /// handed on it is expected any more.
+    private func forgetHanded(_ index: Int) {
+        for entry in handed[index].values { entry.deadline.cancel() }
+        handed[index] = [:]
+    }
+
     private func lineDown(_ index: Int) {
         sessions[index].connectionDown()
+        forgetHanded(index)
         caughtUp[index] = false
         announce()
         for key in order {
@@ -404,6 +480,7 @@ final class RelaySet: @unchecked Sendable {
                 // connection ends instead.
                 if !lines[index].transmit(frame) { lines[index].drop(.stalled) }
             case .event(let event):
+                delivered[index] += 1
                 if inbox.push(.wrap(event, relay: index)) >= RelaySet.inboxHighWater { pauseReading() }
             case .published(let eventID, let accepted, let reason):
                 settle(eventID, accepted: accepted, reason: reason, relay: index)
@@ -441,12 +518,11 @@ final class RelaySet: @unchecked Sendable {
         guard running else { return }
         guard transmission.delivery == .durable else {
             guard let wrap = wrapped(transmission) else { return }
-            var handed = false
+            var taken = false
             for index in lines.indices where lines[index].isWritable {
-                perform(sessions[index].publish(wrap), index)
-                handed = true
+                if hand(wrap, to: index, ticket: nil, recipient: transmission.recipient.hex) { taken = true }
             }
-            if !handed { counters.ephemeralUnsent += 1 }
+            if !taken { counters.ephemeralUnsent += 1 }
             return
         }
         let key = RelaySet.key(of: transmission)
@@ -474,8 +550,74 @@ final class RelaySet: @unchecked Sendable {
         return wrap
     }
 
-    private func retire(_ key: String) {
-        tickets[key]?.timer?.cancel()
+    /// Hands an event to one relay and gives the relay `publishTimeout`
+    /// to answer it. False: the relay's session did not take it (its
+    /// connection is down, or it keeps too many events already).
+    @discardableResult
+    private func hand(_ event: NostrEvent, to index: Int, ticket: String?, recipient: String?) -> Bool {
+        let outputs = sessions[index].publish(event)
+        guard !outputs.isEmpty else { return false }
+        handedSerial += 1
+        let serial = handedSerial
+        let eventID = event.id
+        handed[index][eventID]?.deadline.cancel()
+        handed[index][eventID] = Handed(
+            serial: serial,
+            deadline: loop.scheduleTask(in: timing.publishTimeout) { [weak self] in self?.expired(eventID, index, serial) },
+            ticket: ticket, recipient: recipient)
+        peakKept[index] = max(peakKept[index], sessions[index].kept)
+        perform(outputs, index)
+        return true
+    }
+
+    /// The relay is no longer expected to answer this event, and its
+    /// session does not transmit it again (after authentication).
+    private func withdraw(_ eventID: String, relay index: Int) {
+        handed[index].removeValue(forKey: eventID)?.deadline.cancel()
+        if sessions[index].abandon(eventID) { counters.withdrawnAtRelays += 1 }
+    }
+
+    /// A relay left an event unanswered for `publishTimeout`: the event is
+    /// given up at that relay (its session keeps nothing of it), and the
+    /// relay has been silent once more. This happens whether or not the
+    /// event still belongs to a waiting publish: a relay that answers
+    /// nothing while another one accepts everything is silent all the
+    /// same, and must not be left with a session full of events nobody
+    /// waits for. A relay that keeps a connection and answers nothing has
+    /// its connection ended and made again.
+    private func expired(_ eventID: String, _ index: Int, _ serial: Int) {
+        guard running, let entry = handed[index][eventID], entry.serial == serial else { return }
+        handed[index][eventID] = nil
+        sessions[index].abandon(eventID)
+        counters.relayTimeouts += 1
+        silences[index] += 1
+        if let key = entry.ticket { released(key, eventID, relay: index, silent: true) }
+        if silences[index] >= RelaySet.silentPublishes { lines[index].drop(.silent) }
+    }
+
+    /// A relay no longer holds a waiting publish's wrap (it refused it,
+    /// it did not answer in time, it did not take it). When no relay holds
+    /// it, the publish is made again after its delay.
+    private func released(_ key: String, _ eventID: String, relay index: Int, silent: Bool) {
+        guard var ticket = tickets[key], let held = ticket.awaiting[index], LinkText.same(held, eventID) else { return }
+        ticket.awaiting[index] = nil
+        tickets[key] = ticket
+        guard ticket.awaiting.isEmpty else { return }
+        if silent { counters.unanswered += 1 }
+        reschedule(key)
+    }
+
+    /// Ends a ticket. `withdrawn` (cancelled, replaced, given way): no
+    /// relay goes on with its wrap. A ticket that ends because a relay
+    /// accepted its wrap leaves the other relays to answer theirs, each
+    /// within its own time.
+    private func retire(_ key: String, withdrawn: Bool = true) {
+        if let ticket = tickets[key] {
+            ticket.timer?.cancel()
+            if withdrawn {
+                for (index, wrapID) in ticket.awaiting { withdraw(wrapID, relay: index) }
+            }
+        }
         tickets[key] = nil
         order.removeAll { $0 == key }
         ready.removeAll { $0 == key }
@@ -517,9 +659,7 @@ final class RelaySet: @unchecked Sendable {
         guard running, var ticket = tickets[key], ticket.awaiting.isEmpty else { return }
         ticket.timer?.cancel()
         ticket.timer = nil
-        ticket.attempts += 1
-        let number = ticket.attempts
-        let takers = lines.indices.filter { lines[$0].isWritable && sessions[$0].unanswered < RelaySession.maximumAwaiting }
+        let takers = lines.indices.filter { lines[$0].isWritable && sessions[$0].kept < RelaySession.maximumAwaiting }
         guard !takers.isEmpty else {
             // Nothing was tried: the delay does not grow for it. (A relay
             // that comes back launches the ticket at once anyway.)
@@ -534,12 +674,16 @@ final class RelaySet: @unchecked Sendable {
         ticket.wraps += 1
         if ticket.wraps > 1 { counters.republished += 1 }
         for index in takers { ticket.awaiting[index] = wrap.id }
-        ticket.timer = loop.scheduleTask(in: timing.publishTimeout) { [weak self] in self?.unanswered(key, number) }
         tickets[key] = ticket
         counters.peakInFlight = max(counters.peakInFlight, inFlight)
         // The ticket is in place before a frame leaves: an answer that
-        // comes back at once finds it.
-        for index in takers { perform(sessions[index].publish(wrap), index) }
+        // comes back at once finds it. Each relay has `publishTimeout`
+        // to answer (`hand`); the publish is made again when none holds
+        // its wrap any more.
+        let recipient = ticket.transmission.recipient.hex
+        for index in takers where !hand(wrap, to: index, ticket: key, recipient: recipient) {
+            released(key, wrap.id, relay: index, silent: false)
+        }
     }
 
     /// The wait before the wrap after the `wraps`-th one.
@@ -552,6 +696,7 @@ final class RelaySet: @unchecked Sendable {
     private func reschedule(_ key: String) {
         guard var ticket = tickets[key] else { return }
         ticket.timer?.cancel()
+        for (index, wrapID) in ticket.awaiting { withdraw(wrapID, relay: index) }
         ticket.awaiting = [:]
         ticket.timer = loop.scheduleTask(in: delay(after: ticket.wraps)) { [weak self] in self?.attempt(key) }
         tickets[key] = ticket
@@ -559,36 +704,23 @@ final class RelaySet: @unchecked Sendable {
         launchReady()
     }
 
-    private func unanswered(_ key: String, _ number: Int) {
-        guard let ticket = tickets[key], ticket.attempts == number else { return }
-        counters.unanswered += 1
-        // A relay that keeps a connection and answers nothing would fill
-        // the session's list of unanswered publishes and then be skipped
-        // for ever: its connection is ended and made again instead.
-        for index in ticket.awaiting.keys.sorted() {
-            silences[index] += 1
-            if silences[index] >= RelaySet.silentPublishes { lines[index].drop(.silent) }
-        }
-        reschedule(key)
-    }
-
+    /// A relay answered an event it was handed.
     private func settle(_ eventID: String, accepted: Bool, reason: RelayWire.Reason, relay index: Int) {
         silences[index] = 0
+        let entry = handed[index].removeValue(forKey: eventID)
+        entry?.deadline.cancel()
         if !accepted {
             counters.refused += 1
             if reason == .rateLimited { lines[index].drop(.rateLimited) }
         }
-        guard let key = order.first(where: { tickets[$0]?.awaiting[index].map { LinkText.same($0, eventID) } == true }),
-              var ticket = tickets[key] else { return }
+        guard let key = entry?.ticket, let held = tickets[key]?.awaiting[index], LinkText.same(held, eventID) else { return }
         if accepted {
             // `duplicate:` too: the relay holds the wrap.
             counters.published += 1
-            retire(key)
+            retire(key, withdrawn: false)
             launchReady()
             return
         }
-        ticket.awaiting[index] = nil
-        tickets[key] = ticket
-        if ticket.awaiting.isEmpty { reschedule(key) }
+        released(key, eventID, relay: index, silent: false)
     }
 }

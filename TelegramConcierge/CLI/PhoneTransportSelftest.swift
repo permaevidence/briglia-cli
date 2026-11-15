@@ -11,8 +11,9 @@ import NIOSSL
 /// servers, an assistant's end, simulated phones. **No check dials
 /// anything but 127.0.0.1.**
 ///
-/// Groups: `endpoint` (which addresses may be dialled, and how), `socket`
-/// (one connection: upgrade, keep-alive, limits, reconnection), `tls`
+/// Groups: `endpoint` (which addresses may be dialled, and how), `frames`
+/// (what a line writes by itself, on an in-memory channel: no socket),
+/// `socket` (one connection: upgrade, keep-alive, limits, reconnection), `tls`
 /// (certificate and host-name verification against a loopback TLS
 /// server), `publish` (the relay set: publishes until a relay accepted
 /// them, as new wraps), `flow` (a slow consumer, a relay that does not
@@ -29,7 +30,7 @@ struct PhoneTransportSelftest: AsyncParsableCommand {
         shouldDisplay: false
     )
 
-    static let groups = ["endpoint", "socket", "tls", "publish", "flow", "link", "sim"]
+    static let groups = ["endpoint", "frames", "socket", "tls", "publish", "flow", "link", "sim"]
 
     @Option(name: .long, help: .hidden) var only: String?
     @Option(name: .long, help: .hidden) var stopAfter: String?
@@ -43,9 +44,19 @@ struct PhoneTransportSelftest: AsyncParsableCommand {
             print("— \(name)")
             switch name {
             case "endpoint": PhoneTransportSelftest.endpointChecks(log)
-            case "socket": await PhoneTransportSelftest.socketChecks(log, group)
+            // No socket at all: the line's frame handler on an in-memory channel.
+            case "frames": PhoneTransportSelftest.framesChecks(log)
+            case "socket":
+                await PhoneTransportSelftest.socketChecks(log, group)
+                await PhoneTransportSelftest.socketControl(log, group)
+            case "socket-control": await PhoneTransportSelftest.socketControl(log, group)
             case "tls": await PhoneTransportSelftest.tlsChecks(log, group)
-            case "publish": await PhoneTransportSelftest.publishChecks(log, group)
+            case "publish":
+                await PhoneTransportSelftest.publishChecks(log, group)
+                await PhoneTransportSelftest.publishLiveness(log, group)
+                await PhoneTransportSelftest.publishWithdrawal(log, group)
+            case "publish-liveness": await PhoneTransportSelftest.publishLiveness(log, group)
+            case "publish-withdrawal": await PhoneTransportSelftest.publishWithdrawal(log, group)
             case "flow": await PhoneTransportSelftest.flowChecks(log, group)
             case "link": await PhoneTransportSelftest.linkChecks(log, group)
             // The parts of `link`, one at a time (for the deliberate breaks).
@@ -54,6 +65,10 @@ struct PhoneTransportSelftest: AsyncParsableCommand {
             case "link-parts": await PhoneTransportSelftest.linkParts(log, group)
             case "link-lifecycle": await PhoneTransportSelftest.linkLifecycle(log, group)
             case "link-failures": await PhoneTransportSelftest.linkFailures(log, group)
+            case "link-cleanup": await PhoneTransportSelftest.linkCleanup(log, group)
+            case "link-forget": await PhoneTransportSelftest.linkForgetFailures(log, group)
+            case "link-recovery": await PhoneTransportSelftest.linkRecovery(log, group)
+            case "link-auth": await PhoneTransportSelftest.linkAuth(log, group)
             case "sim": await PhoneTransportSelftest.simChecks(log, group)
             default: log.check("PT0 unknown group \(name)", false)
             }

@@ -102,6 +102,13 @@ final class TransportDisk: @unchecked Sendable {
         return failNext.count
     }
 
+    /// The file is there and cannot be read (true), or can again.
+    func makeUnreadable(_ file: LinkFile, _ on: Bool) {
+        lock.lock()
+        if on { unreadable.insert(file) } else { unreadable.remove(file) }
+        lock.unlock()
+    }
+
     func text(_ file: LinkFile) -> String {
         lock.lock()
         defer { lock.unlock() }
@@ -128,13 +135,21 @@ final class TransportSimStore: PhoneSimStore, @unchecked Sendable {
     private var eraseFailures = 0
     private var eraseCount = 0
     private var storeCalls = 0
+    private var keyUnreadable = false
 
     var linkStorage: any LinkStorage { TransportStorage(disk: disk) }
 
     func loadKey() -> PhoneSimStored<LinkSecretKey> {
         lock.lock()
         defer { lock.unlock() }
+        if keyUnreadable { return .unreadable }
         return key.map { .value($0) } ?? .absent
+    }
+
+    func makeKeyUnreadable(_ on: Bool) {
+        lock.lock()
+        keyUnreadable = on
+        lock.unlock()
     }
 
     func saveKey(_ key: LinkSecretKey) throws {
@@ -286,6 +301,9 @@ actor TransportAssistant {
     private var counted: [String: Int] = [:]
     private var paired = 0
     private var unpaired = 0
+    /// The phones the host believes paired (the link forgets one at the
+    /// moment it is unpaired).
+    private var known: [String: LinkPublicKey] = [:]
     /// Requests are held here instead of being run (to end them later).
     private var holdRequests = false
     private var held: [LinkInboundItem] = []
@@ -408,15 +426,26 @@ actor TransportAssistant {
     }
 
     private func tick() {
+        // A tick that was asleep when the process "ended" does nothing.
+        guard set != nil else { return }
         run(machine.tick(now: clock.now(), entropy: &entropy))
     }
 
-    private func run(_ effects: [AssistantEffect]) {
-        // A phone that was unpaired gets nothing more: what waited for it
-        // is withdrawn before its farewell is handed over.
-        for effect in effects {
-            if case .unpaired(let key) = effect { set?.cancel(recipient: key) }
+    /// A phone that is no longer paired gets nothing more: what waited
+    /// for it is withdrawn, before its farewell is handed over. The link's
+    /// list of devices says it, with or without an `.unpaired` effect.
+    private func reconcile() {
+        guard machine.currentPhase == .ready else { return }
+        let now = machine.devices
+        for (hex, key) in known where !now.contains(where: { LinkText.same($0.key.hex, hex) }) {
+            set?.cancel(recipient: key)
+            known[hex] = nil
         }
+        for device in now { known[device.key.hex] = device.key }
+    }
+
+    private func run(_ effects: [AssistantEffect]) {
+        reconcile()
         var queue = effects
         while !queue.isEmpty {
             switch queue.removeFirst() {
@@ -552,13 +581,16 @@ final class TransportWorld {
     let stores = TransportAssistantStores()
     var assistant: TransportAssistant
     var phones: [TransportPhone] = []
+    /// The timings of this world's relay connections.
+    let timing: RelayTiming
 
     static var timing: RelayTiming { RelayTiming.forTests }
 
-    init(log: TransportLog, group: MultiThreadedEventLoopGroup) {
+    init(log: TransportLog, group: MultiThreadedEventLoopGroup, timing: RelayTiming = TransportWorld.timing) {
         self.log = log
         self.group = group
-        assistant = TransportAssistant(stores: stores, loop: group.next(), clock: clock, timing: TransportWorld.timing)
+        self.timing = timing
+        assistant = TransportAssistant(stores: stores, loop: group.next(), clock: clock, timing: timing)
     }
 
     var endpoints: [RelayEndpoint] { addresses.compactMap { try? RelayEndpoint(loopback: $0) } }
@@ -573,12 +605,13 @@ final class TransportWorld {
         await assistant.start(relays: endpoints)
     }
 
-    func makePhone(spacing: Int64 = 0, store: TransportSimStore = TransportSimStore()) -> TransportPhone {
+    func makePhone(spacing: Int64 = 0, store: TransportSimStore = TransportSimStore(), eraseRetry: [Int64] = [60, 120, 240]) -> TransportPhone {
         let reports = TransportReports()
         var configuration = PhoneSimulator.Configuration()
         configuration.tickMilliseconds = 40
         configuration.sessionSpacing = spacing
-        configuration.timing = TransportWorld.timing
+        configuration.timing = timing
+        configuration.eraseRetryMilliseconds = eraseRetry
         let simulator = PhoneSimulator(store: store, loop: group.next(), clock: clock, configuration: configuration) { reports.add($0) }
         return TransportPhone(store: store, reports: reports, simulator: simulator)
     }
@@ -598,7 +631,7 @@ final class TransportWorld {
     /// The assistant process ends and starts again over the same files.
     func restartAssistant() async {
         await assistant.stop()
-        assistant = TransportAssistant(stores: stores, loop: group.next(), clock: clock, timing: TransportWorld.timing)
+        assistant = TransportAssistant(stores: stores, loop: group.next(), clock: clock, timing: timing)
         await assistant.start(relays: endpoints)
     }
 

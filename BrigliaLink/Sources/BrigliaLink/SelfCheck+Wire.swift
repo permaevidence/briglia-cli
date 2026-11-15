@@ -193,5 +193,62 @@ extension BrigliaLinkSelfCheck {
         if let frame = deniedAnswer.first, case .authenticate(let signed)? = try? ClientFrame(frame: bytes(frame)) { deniedID = signed.id }
         _ = denied.received(bytes(RelayFrame.ok(eventID: deniedID, accepted: false, message: "invalid: no").encoded()), secret: secret, now: now, entropy: &entropy)
         log.check("RW31 a relay that refuses the AUTH event leaves the session unauthenticated", !denied.isAuthenticated)
+        wireSessionAbandon(log, event, secret)
+    }
+
+    /// Giving an event up, and the bound on what waits for authentication
+    /// (stage S4's corrections: the relay set bounds how long a relay may
+    /// keep each event unanswered, and withdraws what it cancelled).
+    private static func wireSessionAbandon(_ log: CheckLog, _ event: NostrEvent, _ secret: LinkSecretKey) {
+        var entropy = ScriptedEntropy(seed: "wire-abandon")
+        let now = LinkTime(seconds: 1_800_000_000)
+        let filter = RelayFilter(kinds: [1059], recipients: [secret.publicKey.hex])
+        func other(_ label: String) -> NostrEvent? {
+            try? NostrEvent.signed(kind: 1059, tags: [["p", secret.publicKey.hex]], content: label, createdAt: now.seconds, secret: secret, entropy: &entropy)
+        }
+        guard let second = other("second"), let third = other("third") else {
+            log.check("RW32 events for the abandon checks", false)
+            return
+        }
+        var session = RelaySession(address: "wss://relay.example", subscription: "bl", filter: filter)
+        _ = session.connectionUp()
+        func feed(_ frame: RelayFrame) -> [RelaySession.Output] {
+            session.received(bytes(frame.encoded()), secret: secret, now: now, entropy: &entropy)
+        }
+        _ = session.publish(event)
+        _ = session.publish(second)
+        let gave = session.abandon(event.id)
+        log.check("RW32 an unanswered event that is given up no longer counts; the others stay",
+                  gave && session.unanswered == 1 && session.kept == 1 && !session.abandon(event.id))
+        let late = feed(.ok(eventID: event.id, accepted: true, message: ""))
+        log.check("RW33 a late answer to an event that was given up reports nothing and counts nothing",
+                  late.isEmpty && session.health.accepted == 0 && session.unanswered == 1)
+        // Refused for authentication, then given up before authentication ends.
+        _ = feed(.ok(eventID: second.id, accepted: false, message: "auth-required: sign in"))
+        _ = session.publish(third)
+        _ = feed(.ok(eventID: third.id, accepted: false, message: "auth-required: sign in"))
+        let waiting = session.kept
+        let answer = transmits(feed(.challenge("challenge-9")))
+        var authID = ""
+        if let frame = answer.first, case .authenticate(let signed)? = try? ClientFrame(frame: bytes(frame)) { authID = signed.id }
+        let dropped = session.abandon(second.id)
+        let after = transmits(feed(.ok(eventID: authID, accepted: true, message: "")))
+        log.check("RW34 an event that waits for authentication and is given up is not transmitted when authentication succeeds; the other one is",
+                  waiting == 2 && session.unanswered == 1 && dropped && session.isAuthenticated
+                      && after.contains { sameBytes($0, ClientFrame.publish(third).encoded()) }
+                      && !after.contains { sameBytes($0, ClientFrame.publish(second).encoded()) } && session.kept == 1)
+        // What waits for authentication counts toward the bound.
+        var full = RelaySession(address: "wss://relay.example", subscription: "bl", filter: filter)
+        _ = full.connectionUp()
+        var handed = 0
+        for _ in 0..<(RelaySession.maximumAwaiting + 40) {
+            guard !full.publish(event).isEmpty else { break }
+            handed += 1
+            _ = full.received(bytes(RelayFrame.ok(eventID: event.id, accepted: false, message: "auth-required: sign in").encoded()), secret: secret, now: now, entropy: &entropy)
+        }
+        log.check("RW35 events that wait for authentication count toward the \(RelaySession.maximumAwaiting) the session keeps: no more are taken",
+                  handed == RelaySession.maximumAwaiting && full.kept == RelaySession.maximumAwaiting && full.unanswered == 0 && full.publish(event).isEmpty)
+        let freed = full.abandon(event.id)
+        log.check("RW36 giving them up makes room again", freed && full.kept == 0 && !full.publish(event).isEmpty)
     }
 }

@@ -45,9 +45,23 @@ struct PhoneSimEntry: Sendable, Equatable {
 ///   per `sessionSpacing`): at the start, when the connections come back,
 ///   and when the link started again from its file after a failed save.
 ///   When every connection is gone the link is told (`linkDown`).
-/// - **Erasing first.** What the link says must be erased (`.erase`, also
-///   from `start` and from `beginSession`, paired or not) is erased
-///   durably before `erased` is called.
+/// - **Erasing first, and by itself.** What the link says must be erased
+///   (`.erase`, also from `start` and from `beginSession`, paired or not)
+///   is erased durably before `erased` is called. Erasing is local work:
+///   whenever the link owes an erase (`mustErase`), whatever the phase
+///   and with or without a relay, it is tried, and tried again after a
+///   failure on a bounded schedule (`eraseRetryMilliseconds`), until it
+///   is done. No session is needed for it and none is opened before it.
+/// - **The link's state, not only its effects.** A save that reports a
+///   failure may have reached the file; the link then starts again from
+///   the file and the operation returns no effects. So after every
+///   operation the host compares what it believes with what the link
+///   says (`reconcile`): a pairing that ended is withdrawn from the relays
+///   and reported whether or not an `.unpaired` effect was seen, and a
+///   pairing that was confirmed is reported whether or not `.paired` was.
+/// - **Storage that cannot be read is tried again.** A key or a link file
+///   that cannot be read concludes nothing ("unreadable" is never "not
+///   paired"); the host reads again on the same schedule.
 /// - **Stored, then acknowledged.** An entry is stored before `stored`
 ///   moves the position; a failed store starts the link again from its
 ///   file, so the entry comes again.
@@ -64,6 +78,10 @@ actor PhoneSimulator {
         var timing = RelayTiming()
         /// `wss://` relays are dialled (never in a test).
         var allowLive = false
+        /// After a failed erase, or storage that could not be read, the
+        /// next try waits this long: one entry per failure in a row, the
+        /// last one for ever.
+        var eraseRetryMilliseconds: [Int64] = [1_000, 5_000, 15_000, 60_000]
     }
 
     enum Failure: Error, Equatable {
@@ -103,6 +121,8 @@ actor PhoneSimulator {
         var counted: [String: Int]
         var device: String?
         var assistant: String?
+        /// Erases that failed in a row.
+        var eraseFailures = 0
     }
 
     private let store: any PhoneSimStore
@@ -128,6 +148,18 @@ actor PhoneSimulator {
     /// The pairing ended: the connections close when nothing waits, or
     /// at this time.
     private var closeAt: LinkTime?
+    /// `.paired` was reported for the pairing there is.
+    private var announced = false
+    private var hasKey = false
+    /// The device key was read (it was there, or there is none).
+    private var keyRead = false
+    private var eraseFailures = 0
+    private var eraseNotBefore: LinkTime?
+    private var readFailures = 0
+    private var readNotBefore: LinkTime?
+    /// The app was stopped: a tick that was asleep then, and wakes
+    /// afterwards, does nothing.
+    private var stopped = false
 
     init(
         store: any PhoneSimStore, loop: EventLoop, clock: PhoneLinkClock, configuration: Configuration = Configuration(),
@@ -146,36 +178,9 @@ actor PhoneSimulator {
 
     // MARK: The app's life
 
-    /// The app starts: the key, the link's file, what must be erased, the
-    /// connections.
+    /// The app starts: the key, the link's file, the connections, what
+    /// must be erased.
     func start() async {
-        var hasKey = false
-        switch store.loadKey() {
-        case .value(let stored):
-            key = stored
-            hasKey = true
-        case .absent:
-            break
-        case .unreadable:
-            report(.problem("the device key cannot be read"))
-            return
-        }
-        machine = PhoneLink(device: key.publicKey, storage: store.linkStorage)
-        intake = LinkIntake()
-        let owed = machine.start()
-        if machine.currentPhase == .paused { report(.problem("the link's file cannot be read")) }
-        run(owed)
-        if machine.currentPhase == .paired, !hasKey {
-            // The pairing is in the link's file and its key is gone: no
-            // session could ever be reconciled with another key.
-            report(.problem("the phone is paired and its device key is missing"))
-        } else if machine.currentPhase == .paired {
-            do {
-                try plug(machine.relays)
-            } catch {
-                report(.problem("a relay of the pairing cannot be dialled: \(error)"))
-            }
-        }
         if ticker == nil {
             let pause = UInt64(max(configuration.tickMilliseconds, 10)) * 1_000_000
             ticker = Task { [weak self] in
@@ -185,9 +190,84 @@ actor PhoneSimulator {
                 }
             }
         }
+        stopped = false
+        boot()
+    }
+
+    /// Reads the device key, then the link's file. A key that cannot be
+    /// read concludes nothing; it is read again from `tick`.
+    private func boot() {
+        switch store.loadKey() {
+        case .value(let stored):
+            key = stored
+            hasKey = true
+        case .absent:
+            hasKey = false
+        case .unreadable:
+            keyRead = false
+            if readFailures == 0 { report(.problem("the device key cannot be read")) }
+            postponeReading()
+            return
+        }
+        keyRead = true
+        machine = PhoneLink(device: key.publicKey, storage: store.linkStorage)
+        intake = LinkIntake()
+        paired = nil
+        load()
+    }
+
+    /// Reads the link's file (again). One that cannot be read pauses the
+    /// link; it is read again from `tick`.
+    private func load() {
+        let owed = machine.start()
+        guard machine.currentPhase != .paused else {
+            if readFailures == 0 { report(.problem("the link's file cannot be read")) }
+            postponeReading()
+            return
+        }
+        readFailures = 0
+        readNotBefore = nil
+        // A pairing found in the file is not news.
+        if paired == nil { announced = machine.currentPhase == .paired }
+        if machine.currentPhase == .paired, !hasKey {
+            // The pairing is in the link's file and its key is gone: no
+            // session could ever be reconciled with another key.
+            report(.problem("the phone is paired and its device key is missing"))
+        } else if machine.currentPhase == .paired, set == nil {
+            do {
+                try plug(machine.relays)
+            } catch {
+                report(.problem("a relay of the pairing cannot be dialled: \(error)"))
+            }
+        }
+        run(owed)
+        upkeep()
+    }
+
+    private func wait(afterFailures failures: Int) -> Int64 {
+        let steps = configuration.eraseRetryMilliseconds
+        return steps.isEmpty ? 1_000 : steps[min(max(failures, 1) - 1, steps.count - 1)]
+    }
+
+    private func postponeReading() {
+        readFailures += 1
+        readNotBefore = LinkTime(milliseconds: clock.now().milliseconds + wait(afterFailures: readFailures))
+    }
+
+    private func postponeErasing() {
+        eraseFailures += 1
+        eraseNotBefore = LinkTime(milliseconds: clock.now().milliseconds + wait(afterFailures: eraseFailures))
+    }
+
+    /// The key or the link's file could not be read: it is read again.
+    private func recover(force: Bool = false) {
+        guard !keyRead || machine.currentPhase == .paused else { return }
+        if !force, let readNotBefore, readNotBefore > clock.now() { return }
+        if keyRead { load() } else { boot() }
     }
 
     func stop() async {
+        stopped = true
         ticker?.cancel()
         ticker = nil
         await unplug()
@@ -220,13 +300,26 @@ actor PhoneSimulator {
         }
         await unplug()
         key = fresh
+        hasKey = true
+        keyRead = true
         machine = PhoneLink(device: fresh.publicKey, storage: store.linkStorage)
         intake = LinkIntake()
+        // The connections of whatever was there before are gone, and with
+        // them everything that waited: nothing is left to withdraw.
+        paired = nil
+        announced = false
         run(machine.start())
-        let effects = try machine.pair(
-            with: offer, deviceName: configuration.deviceName, app: configuration.app, platform: configuration.platform, now: clock.now())
+        let effects: [PhoneEffect]
+        do {
+            effects = try machine.pair(
+                with: offer, deviceName: configuration.deviceName, app: configuration.app, platform: configuration.platform, now: clock.now())
+        } catch {
+            upkeep()
+            throw error
+        }
         connect(endpoints)
         run(effects)
+        upkeep()
     }
 
     /// The user typed a text. It throws when the text was not taken. A
@@ -240,37 +333,66 @@ actor PhoneSimulator {
             run(try machine.compose(.chat(text), now: clock.now(), entropy: &entropy))
         } catch {
             guard machine.unanswered > before else {
-                drive()
+                upkeep()
                 throw error
             }
             report(.problem("the save reported a failure and the text is queued"))
         }
-        drive()
+        upkeep()
         return machine.unanswered
     }
 
+    /// A request of the app. It throws when the request was not taken.
+    /// As for a text, a numbered request whose save reported a failure
+    /// may be queued after all: that is said as a problem, not thrown, so
+    /// that the app does not take for refused what the assistant will run.
     func request(_ message: ControlMessage) throws {
-        run(try machine.request(message, now: clock.now()))
-        drive()
+        let before = machine.unanswered
+        do {
+            run(try machine.request(message, now: clock.now()))
+        } catch {
+            guard machine.unanswered > before else {
+                upkeep()
+                throw error
+            }
+            report(.problem("the save reported a failure and the request is queued"))
+        }
+        upkeep()
     }
 
-    /// "Forget this assistant".
-    func forget() {
+    /// "Forget this assistant". False: the pairing is as it was (the save
+    /// failed before it changed the file, or the file cannot be read).
+    /// True also when the save reported a failure after it had replaced
+    /// the file: the pairing has ended then, and what follows from that
+    /// (withdrawing what waited, erasing the chat, closing the
+    /// connections) is done from the link's state. No farewell can be
+    /// sent in that case: the link had already forgotten the assistant.
+    @discardableResult
+    func forget() -> Bool {
         run(machine.forget(now: clock.now()))
-        drive()
+        upkeep()
+        guard machine.currentPhase == .unpaired else {
+            report(.problem("the assistant could not be forgotten"))
+            return false
+        }
+        return true
     }
 
-    /// The app came to the foreground: a new session.
+    /// The app came to the foreground: whatever waited for its time is
+    /// tried now, and a new session is opened.
     func openSession() {
         lastSessionAt = nil
+        eraseNotBefore = nil
+        recover(force: true)
         if machine.currentPhase == .paired, relaysUp > 0 { begin() }
+        upkeep()
     }
 
     func snapshot() -> Snapshot {
         Snapshot(
             phase: machine.currentPhase, reconciled: machine.isReconciled, opening: machine.isOpeningSession, mustErase: machine.mustErase,
             storedThrough: machine.storedThrough, unanswered: machine.unanswered, relaysUp: relaysUp, sessions: sessions,
-            counted: counted, device: key.publicKey.hex, assistant: machine.assistant?.hex)
+            counted: counted, device: key.publicKey.hex, assistant: machine.assistant?.hex, eraseFailures: eraseFailures)
     }
 
     func relayStatus() async -> RelaySet.Status? {
@@ -344,13 +466,15 @@ actor PhoneSimulator {
                 break
             }
         }
-        drive()
+        upkeep()
     }
 
     private func tick() {
+        guard !stopped else { return }
+        recover()
         let now = clock.now()
         run(machine.tick(now: now, entropy: &entropy))
-        drive()
+        upkeep()
         if let closeAt, let set {
             Task { [weak self] in
                 let waiting = await set.status().waiting
@@ -365,9 +489,56 @@ actor PhoneSimulator {
         await unplug()
     }
 
+    /// After every operation: what the link's state asks of the host,
+    /// whether or not an effect said so.
+    private func upkeep() {
+        reconcile()
+        serviceErasures()
+        drive()
+    }
+
+    /// The pairing, as the link's state has it now, against what the host
+    /// believed. An operation whose save reported a failure after it had
+    /// replaced the file returns no effects, and the link has started
+    /// again from the file: the end of a pairing (forgotten here, or
+    /// removed on the computer) is then seen only here. What still waited
+    /// to be published to that assistant is withdrawn, also from the
+    /// relays' sessions; the connections close when nothing waits. A link
+    /// whose file cannot be read says nothing about the pairing, and
+    /// nothing is concluded.
+    private func reconcile() {
+        let phase = machine.currentPhase
+        guard phase != .idle, phase != .paused else { return }
+        let current = phase == .paired || phase == .pairing ? machine.assistant : nil
+        if let former = paired, current.map({ LinkText.same($0.hex, former.hex) }) != true {
+            set?.cancel(recipient: former)
+            paired = nil
+            announced = false
+            report(.unpaired)
+            // The farewell, if there is one, gets a moment to leave.
+            if set != nil { closeAt = clock.now().adding(seconds: 10) }
+        }
+        if let current { paired = current }
+        if phase == .paired, !announced {
+            announced = true
+            report(.paired)
+        }
+    }
+
+    /// Erasing that is owed is local work: it needs no pairing, no relay
+    /// and no session. It is tried whenever it is owed and its time has
+    /// come, in every phase in which the link's file is readable.
+    private func serviceErasures() {
+        let phase = machine.currentPhase
+        guard phase != .idle, phase != .paused, machine.mustErase else { return }
+        if let eraseNotBefore, eraseNotBefore > clock.now() { return }
+        run(machine.chatsToErase.map { PhoneEffect.erase($0) })
+    }
+
     /// The session rule (see the type's comment).
     private func drive() {
-        guard set != nil, relaysUp > 0, machine.currentPhase == .paired, !machine.isReconciled, !machine.isOpeningSession else { return }
+        guard set != nil, relaysUp > 0, machine.currentPhase == .paired, !machine.mustErase, !machine.isReconciled,
+              !machine.isOpeningSession else { return }
         let now = clock.now()
         if let lastSessionAt, lastSessionAt.adding(seconds: configuration.sessionSpacing) > now { return }
         begin()
@@ -390,11 +561,8 @@ actor PhoneSimulator {
         // what still waited to be published to that assistant is withdrawn
         // before the farewell, if there is one, is handed over. A text
         // typed before "forget" does not reach the assistant after it.
-        if let assistant = machine.assistant { paired = assistant }
-        if effects.contains(where: { if case .unpaired = $0 { return true }; return false }), let former = paired {
-            set?.cancel(recipient: former)
-            paired = nil
-        }
+        // The link's state says it, with or without an `.unpaired` effect.
+        reconcile()
         var queue = effects
         while !queue.isEmpty {
             switch queue.removeFirst() {
@@ -421,24 +589,34 @@ actor PhoneSimulator {
             case .outcome(let itemID, let state, let ok, let code, let text):
                 report(.outcome(itemID: itemID, state: state, ok: ok, code: code, text: text))
             case .erase(let assistant):
+                // One schedule for all erasing: after a failure nothing
+                // is tried before its time (`serviceErasures` does then).
+                if let eraseNotBefore, eraseNotBefore > clock.now() { continue }
                 do {
                     try store.eraseChat(of: assistant.hex)
                 } catch {
-                    // Still owed: named again at the next attempt to open
-                    // a session.
+                    // Still owed, and tried again by this host, paired or
+                    // not, connected or not.
                     report(.problem("a chat could not be erased"))
+                    postponeErasing()
                     continue
                 }
                 report(.erased(assistant.hex))
                 queue += machine.erased(assistant, now: clock.now(), entropy: &entropy)
+                if machine.chatsToErase.contains(where: { LinkText.same($0.hex, assistant.hex) }) {
+                    // The chat is gone and the link could not write that
+                    // down: the duty stays, and is done again later.
+                    postponeErasing()
+                } else {
+                    eraseFailures = 0
+                    eraseNotBefore = nil
+                }
             case .lost(let through):
                 report(.lost(through: through))
-            case .paired:
-                report(.paired)
-            case .unpaired:
-                report(.unpaired)
-                // The farewell, if there is one, gets a moment to leave.
-                closeAt = clock.now().adding(seconds: 10)
+            case .paired, .unpaired:
+                // Reported from the link's state (`reconcile`), which
+                // also sees what a failed save left without an effect.
+                reconcile()
             case .notice(let message):
                 report(.notice(message.encoded()))
             case .counted(let counter):
