@@ -29,6 +29,8 @@ PHONE = S + "ConversationManager+Phone.swift"
 STOP = S + "ConversationManager+Stop.swift"
 MIDTURN = S + "ConversationManager+MidTurn.swift"
 PERSISTENCE = S + "ConversationManager+Persistence.swift"
+CHANNELS = S + "ConversationManager+Channels.swift"
+STORE = S + "PhoneLink/PhoneLinkStore.swift"
 COMMAND = "__phone-channel-selftest"
 
 ENTRY = "        guard started else { return .refused(.stopped) }\n        guard usable(), var link = machine else { return .refused(.filesNotKnown) }\n"
@@ -42,13 +44,17 @@ BREAKS = [
     ("H2 an unpairing after stop() is not said as stopped", "CS1", SERVICE,
      ENTRY + "        do {\n            let effects = try link.unpair", BARE + "        do {\n            let effects = try link.unpair", "host-stop"),
     ("H3 a wipe after stop() is not said as stopped", "CS1", SERVICE,
-     ENTRY + "        let before = link.wipeGeneration\n", BARE + "        let before = link.wipeGeneration\n", "host-stop"),
+     "    func wipe() -> PhoneLinkOutcome {\n        guard started else { return .refused(.stopped) }\n", "    func wipe() -> PhoneLinkOutcome {\n", "host-stop"),
     ("H4 a tick after stop() recovers the link", "CS2", SERVICE,
      "        ticks += 1\n        guard started else { return }\n", "        ticks += 1\n", "host-stop"),
     ("H5 stop() does not mark the instance stopped", "CS2", SERVICE,
      "    func stop() async {\n        started = false\n", "    func stop() async {\n", "host-stop"),
-    ("H6 the channel does not throw for a refusal no later try can change", "CS1", SERVICE,
-     "        case .refused(let why):\n            throw why\n", "        case .refused:\n            return\n", "host-stop"),
+    ("H6 the channel throws for a refusal no later try can change", "CS1", SERVICE,
+     "        } catch {\n            refusedSends += 1\n        }\n", "        } catch {\n            refusedSends += 1\n            throw error\n        }\n", "host-stop"),
+    ("H38 a pairing offer after stop() is not said as stopped", "CS1", SERVICE,
+     "        guard started else { return .failure(.stopped) }\n", "", "host-stop"),
+    ("H39 stop() does not end the relay set in its own step", "CS2", SERVICE,
+     "        let pump = self.pump\n        retire()\n        await ending?.stop()\n", "        let pump = self.pump\n        await ending?.stop()\n", "host-stop"),
     ("H7 a start while running keeps the former relay set", "CS4", SERVICE,
      "    private func revive() {\n        retire()\n", "    private func revive() {\n", "host-stop"),
     ("H8 a start while running keeps the former ticker", "CS4", SERVICE,
@@ -58,7 +64,7 @@ BREAKS = [
      "            let outcome = await carriers.savePhoneCarrier(id: carrierID, text: text)\n",
      "            let outcome = CarrierOutcome.saved(.message)\n            Task { _ = await carriers.savePhoneCarrier(id: carrierID, text: text) }\n", "host-exchange"),
     ("H10 the channel takes another chat id", "CX6", SERVICE,
-     "        guard chatId == Self.chatId else { throw PhoneLinkRefusal.address }\n", "", "host-exchange"),
+     "            guard chatId == Self.chatId else { throw PhoneLinkRefusal.address }\n", "", "host-exchange"),
     ("H11 with no key the gate is not clear", "CX1", SERVICE,
      "        if pause == .noKey { return .clear }\n", "", "host-exchange"),
     ("H12 a request runs as a text", "CX8", SERVICE,
@@ -122,6 +128,34 @@ BREAKS = [
     ("H35 an effect that returns into another link posts its reply", "CI4", SERVICE,
      "        guard started, mine == epoch, usable(), var after = machine else {\n            recoverSoon = true\n            return\n        }\n",
      "        guard started, usable(), var after = machine else {\n            recoverSoon = true\n            return\n        }\n", "host-resume"),
+    # ---- what a retired set delivers; what the host kept, at a stop
+    ("H51 what a retired relay set still delivers is handled", "CD1", SERVICE,
+     "        guard let set, set === source else {\n            retiredDeliveries += 1\n            return\n        }\n", "        guard let set else { return }\n", "host-retired"),
+    ("H40 the sends the host kept outlive stop()", "CD2", SERVICE,
+     "        lostSends += held.count\n        held = []\n", "", "host-retired"),
+    ("H50 the send whose outcome was not known outlives stop()", "CD2", SERVICE,
+     "        // (Whether this one was written is what the file says.)\n        undetermined = nil\n", "", "host-retired"),
+    ("H41 a tick after a stop in the middle of a flush recovers the link", "CD3", SERVICE,
+     "        ticks += 1\n        guard started else { return }\n", "        ticks += 1\n", "host-retired"),
+    # ---- the pairing offer
+    ("H42 a first offer makes a key without reading the key store again", "CK2", SERVICE,
+     "            switch keys.load() {\n            case .unreadable:\n                return .failure(.filesNotKnown)\n",
+     "            switch PhoneLinkStored<LinkSecretKey>.absent {\n            case .unreadable:\n                return .failure(.filesNotKnown)\n", "host-offer"),
+    ("H43 other relay addresses are taken while a phone is paired", "CK5", SERVICE,
+     "            guard before.devices.isEmpty else { return .failure(.relays) }\n", "", "host-offer"),
+    ("H44 the name is tried only after the key was saved", "CK1", SERVICE,
+     "            secret: [UInt8](repeating: 0, count: PairingOffer.secretBytes), name: name,\n",
+     "            secret: [UInt8](repeating: 0, count: PairingOffer.secretBytes), name: \"\",\n", "host-offer"),
+    ("H45 an address this build does not dial is not refused as such", "CK1", SERVICE,
+     "        guard relays.allSatisfy({ configuration.endpoint($0) != nil }) else { return .failure(.relays) }\n", "", "host-offer"),
+    # ---- between two effects; a wipe while the core holds a text; a file that cannot be read
+    ("H46 the files are not looked at between two effects of one call", "CV1", SERVICE,
+     "        while !queue.isEmpty {\n            suspendIfUnknown()\n            guard pause == nil else { return }\n", "        while !queue.isEmpty {\n", "host-effects"),
+    ("H47 a wipe goes on while the host's drain is inside the core", "CV2", SERVICE,
+     "        guard !draining, waiting.isEmpty else { return .refused(.link(.busy)) }\n", "", "host-effects"),
+    ("H49 a link file that cannot be read is an absent one", "CY1", STORE,
+     "        case .value(let bytes): return .bytes(bytes)\n        case .unreadable: return .unreadable\n",
+     "        case .value(let bytes): return .bytes(bytes)\n        case .unreadable: return .absent\n", "host-files"),
     # ---- the manager: the carrier, the lookup
     ("M1 a phone's text is accepted without a saved carrier", "CE2", PHONE,
      "InboundItem(message: message, requireSavedCarrier: true)", "InboundItem(message: message, requireSavedCarrier: false)", "manager-exchange"),
@@ -167,7 +201,19 @@ BREAKS = [
     ("M17 a phone turn's marker failure sets Telegram's flag", "CG8", MIDTURN,
      "            if userMessage.originChannel?.kind == .phone {\n                phoneLink?.noteMarkerFailure()\n            } else {\n                inboundDurabilityFailure = true\n            }\n",
      "            inboundDurabilityFailure = true\n", "manager-gate"),
+    ("M18 the phone's intake has no guard during a memory replacement", "CG9", PHONE,
+     "        guard !admissionPaused, !isRestoringMind else { return .uncertain }\n", "", "manager-gate"),
+    ("M23 the phone's intake has no guard during an update pause", "CG9", PHONE,
+     "        guard !admissionPaused, !isRestoringMind else { return .uncertain }\n", "        guard !isRestoringMind else { return .uncertain }\n", "manager-gate"),
+    ("M19 a lookup reads the stores while they are being replaced", "CT7", PHONE,
+     "        guard !isRestoringMind else { return .unreadable }\n", "", "manager-stores"),
+    ("M21 a send the host refuses for good is thrown to the manager, which parks it", "CE7", SERVICE,
+     "        } catch {\n            refusedSends += 1\n        }\n", "        } catch {\n            refusedSends += 1\n            throw error\n        }\n", "manager-exchange"),
+    ("M22 a link is made with no key, over whatever files are there", "CG10", PHONE,
+     "        if case .absent = PhoneLinkKeyStore.secretStore.load() { return }\n", "", "manager-gate"),
     # ---- the switch
+    ("M20 a saved latest channel of the phone's kind is adopted", "CO5", CHANNELS,
+     "        guard address.kind != .phone else { return }\n", "", "off"),
     ("O1 a phone link is made without the switch (both guards)", "CO1", PHONE,
      ("        guard PhoneExperiment.isEnabled() else { return }\n", "        guard PhoneExperiment.isEnabled() else { return nil }\n"), ("", ""), "off"),
     ("O2 a phone link can be asked for without the switch", "CO1", PHONE,
