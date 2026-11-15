@@ -260,7 +260,10 @@ final class PhoneManagerLab {
         _ = await transportEventually { await phone.simulator.snapshot().reconciled && (next.phoneLink?.snapshot().relaysUp ?? 0) > 0 }
         h.server.script([MidturnHarness.chatText("CE5 after the restart")])
         _ = try? await phone.simulator.say("CE5 typed after the restart")
-        let again = await transportEventually { self.shown.last == "CE5 after the restart" && self.outcomes.last == "message" }
+        // (Typed right after the assistant started again: when the phone's
+        // new session is not reconciled yet it ignores the first answer and
+        // learns the generic `accepted` from its resend, plan §27 row 6.)
+        let again = await transportEventually { self.shown.last == "CE5 after the restart" && PhoneChannelSelftest.dealt(self.outcomes.last) }
         _ = await next._testAwaitIdle()
         log.check("CE5 the exchange goes on after the restart; the earlier text is in history once and was not run again",
                   again && requests == 5 && savedHistory().filter { $0.content == "CE2 must be saved first" }.count == 1, "\(outcomes) \(shown)")
