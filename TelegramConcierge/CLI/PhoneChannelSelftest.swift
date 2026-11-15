@@ -20,10 +20,11 @@ import Darwin
 /// one loss or one failed save can be composed with a stop, a restart, a
 /// recovery, an unpairing): `host-exchange`, `host-lazy`, `host-stop`,
 /// `host-failures`, `host-uncertain`, `host-resume`, `host-crash`,
-/// `host-retired`, `host-offer`, `host-effects`, `host-files`.
+/// `host-retired`, `host-offer`, `host-effects`, `host-files`, `host-kept`.
 /// Manager groups (the real `ConversationManager` and the S1 core, the
 /// scripted model): `manager-inbound`, `manager-exchange`,
-/// `manager-hostile`, `manager-stores`, `manager-gate`, `manager-switch`.
+/// `manager-hostile`, `manager-stores`, `manager-gate`, `manager-switch`,
+/// `manager-custody`.
 /// `off`: the experimental switch unset, with phone files present.
 ///
 /// Re-executes itself in a private scratch home and preference domain,
@@ -37,9 +38,11 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
 
     static let hostGroups = [
         "host-exchange", "host-lazy", "host-stop", "host-failures", "host-uncertain", "host-resume", "host-crash",
-        "host-retired", "host-offer", "host-effects", "host-files",
+        "host-retired", "host-offer", "host-effects", "host-files", "host-kept",
     ]
-    static let managerGroups = ["manager-inbound", "manager-exchange", "manager-hostile", "manager-stores", "manager-gate", "manager-switch"]
+    static let managerGroups = [
+        "manager-inbound", "manager-exchange", "manager-hostile", "manager-stores", "manager-gate", "manager-switch", "manager-custody",
+    ]
     static let groups = hostGroups + managerGroups + ["off"]
 
     @Flag(name: .long, help: .hidden) var child = false
@@ -90,6 +93,7 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
             case "host-offer": await Self.hostOffer(log, group)
             case "host-effects": await Self.hostEffects(log, group)
             case "host-files": await Self.hostFiles(log, group)
+            case "host-kept": await Self.hostKept(log, group)
             case "off": await Self.switchOff(log, group)
             default: break
             }

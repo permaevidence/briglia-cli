@@ -182,18 +182,23 @@ final class ChannelWorld {
     let store = ChannelCarrierStore()
     var service: PhoneLinkService
     var phones: [TransportPhone] = []
+    let tick: Int64
 
-    static func configuration() -> PhoneLinkService.Configuration {
+    static func configuration(tick: Int64 = 40) -> PhoneLinkService.Configuration {
         var configuration = PhoneLinkService.Configuration()
         configuration.timing = RelayTiming.forTests
-        configuration.tickMilliseconds = 40
+        configuration.tickMilliseconds = tick
         configuration.endpoint = { try? RelayEndpoint(loopback: $0) }
         return configuration
     }
 
-    init(_ log: TransportLog, _ group: MultiThreadedEventLoopGroup) {
+    /// `tick`: the host's own tick. A check that composes something with
+    /// "before the next tick" gives a long one and asks for ticks itself
+    /// (`tickForTesting`).
+    init(_ log: TransportLog, _ group: MultiThreadedEventLoopGroup, tick: Int64 = 40) {
         self.log = log
         self.group = group
+        self.tick = tick
         // Under the child's own scratch root ($TMPDIR, which the parent
         // removes): a run ended at a named check (`--stop-after`) leaves
         // nothing behind. (`FileManager.temporaryDirectory` is not $TMPDIR
@@ -203,7 +208,7 @@ final class ChannelWorld {
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         disk = PhoneLinkDisk(directory: directory)
         service = PhoneLinkService(
-            disk: disk, keys: keys.store, loop: group.next(), clock: clock, configuration: ChannelWorld.configuration(), carriers: store)
+            disk: disk, keys: keys.store, loop: group.next(), clock: clock, configuration: ChannelWorld.configuration(tick: tick), carriers: store)
     }
 
     func startRelays(_ count: Int = 1) async {
@@ -247,7 +252,7 @@ final class ChannelWorld {
     func restart() async {
         await service.stop()
         service = PhoneLinkService(
-            disk: disk, keys: keys.store, loop: group.next(), clock: clock, configuration: ChannelWorld.configuration(), carriers: store)
+            disk: disk, keys: keys.store, loop: group.next(), clock: clock, configuration: ChannelWorld.configuration(tick: tick), carriers: store)
         service.start()
     }
 
@@ -265,6 +270,13 @@ final class ChannelWorld {
     func accepted() async -> Int {
         var total = 0
         for server in servers { total += await server.currentStats().accepted }
+        return total
+    }
+
+    /// How many events the relays were given to publish, by anyone.
+    func published() async -> Int {
+        var total = 0
+        for server in servers { total += await server.currentStats().publishedIDs.count }
         return total
     }
 
@@ -309,6 +321,29 @@ final class ChannelWorld {
             return nil
         }
         return find(json)
+    }
+
+    /// The number and the id of the first receipt the receipts file holds
+    /// now (a receipt that is not yet inside the accepted prefix).
+    func firstReceipt() -> (number: Int64, id: String)? {
+        guard let data = try? Data(contentsOf: directory.appendingPathComponent(LinkFile.receipts.rawValue)),
+              let json = try? JSONSerialization.jsonObject(with: data) else { return nil }
+        func find(_ value: Any) -> (Int64, String)? {
+            if let record = value as? [String: Any] {
+                if let id = record["mid"] as? String, let number = record["n"] as? NSNumber { return (number.int64Value, id) }
+                for inner in record.values { if let found = find(inner) { return found } }
+            } else if let list = value as? [Any] {
+                for inner in list { if let found = find(inner) { return found } }
+            }
+            return nil
+        }
+        return find(json).map { (number: $0.0, id: $0.1) }
+    }
+
+    /// Whether the outgoing log's file holds a text.
+    func outboxHolds(_ text: String) -> Bool {
+        guard let data = fileBytes(LinkFile.outbox.rawValue) else { return false }
+        return String(decoding: data, as: UTF8.self).contains(text)
     }
 
     /// The accepted number (the settled prefix) of the first ledger in

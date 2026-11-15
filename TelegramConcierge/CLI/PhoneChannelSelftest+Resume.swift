@@ -149,6 +149,8 @@ extension PhoneChannelSelftest {
         world.store.held = true
         _ = try? await phone.simulator.say("ends before the carrier")
         let admitted = await transportEventually { world.store.saveCalls["ends before the carrier"] == 1 }
+        // (The item's identity, read while its receipt is still a record.)
+        let identity = world.firstReceipt()
         await world.service.stop()
         world.store.release()
         await world.restart()
@@ -161,12 +163,28 @@ extension PhoneChannelSelftest {
                   admitted && lookups >= 1 && once && world.store.saveCalls["ends before the carrier"] == 2,
                   "\(world.store.saveCalls) lookups \(lookups) \(phone.reports.outcomes) \(world.store.order)")
 
-        // After the settlement: answered from the receipt.
+        // After the settlement: answered from the receipt. The phone has
+        // nothing pending any more, so the same item (its device, number
+        // and id) is wrapped again and handed to the new process's host.
         await world.restart()
-        world.resendDue()
-        await transportPause(0.5)
-        log.check("CP2 after the settlement a restart changes nothing: the text is not processed again",
-                  world.store.saveCalls["ends before the carrier"] == 2 && world.store.order.count == 1, "\(world.store.saveCalls)")
+        _ = await transportEventually { await phone.simulator.snapshot().reconciled && world.service.snapshot().relaysUp > 0 }
+        // (The clock is the test's: once the new session is reconciled
+        // nothing is sent by itself.)
+        await transportPause(0.6)
+        let sentBefore = await world.published()
+        var injected = false
+        if let identity, let again = world.handMade(.chat("ends before the carrier"), number: identity.number, id: identity.id),
+           let set = world.service.currentSetForTesting() {
+            world.service.deliverForTesting(.wrap(again, relay: 0), from: set)
+            injected = true
+        }
+        // (It reached the link: the link answered it, and the answer went
+        // to the relay.)
+        let answered = await transportEventually { await world.published() > sentBefore }
+        await transportPause(0.3)
+        log.check("CP2 after the settlement and a restart the same item, handed to the host again, is answered from its receipt and not processed again",
+                  injected && answered && world.store.saveCalls["ends before the carrier"] == 2 && world.store.order.count == 1,
+                  "injected \(injected) answered \(answered) \(world.store.saveCalls)")
 
         // Outgoing: written, and the process ends before a relay had it.
         await world.relaysDown()

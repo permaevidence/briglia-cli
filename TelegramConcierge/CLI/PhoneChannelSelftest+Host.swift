@@ -14,9 +14,10 @@ extension PhoneChannelSelftest {
         world.service.start()
         let quiet = world.service.snapshot()
         await transportPause(0.2)
-        log.check("CX1 started with nothing ever paired: no key, no phone file read or written, no relay set, the gate clear",
-                  quiet.pause == .noKey && !quiet.hasSet && world.disk.activity.saves == 0 && world.disk.activity.reads == 0
-                    && world.keys.counts.saves == 0 && world.filesInDirectory().isEmpty && world.service.removalGate() == .clear,
+        log.check("CX1 started with nothing ever paired: no key, no phone file read or written, no relay set, and no receipts to ask about (the gate says `unknown`; the manager applies its own rule)",
+                  quiet.pause == .noKey && !quiet.hasSet && !world.service.hasReceipts && world.service.removalGate() == .unknown
+                    && world.disk.activity.saves == 0 && world.disk.activity.reads == 0
+                    && world.keys.counts.saves == 0 && world.filesInDirectory().isEmpty,
                   "\(quiet.pause as Any) \(world.disk.activity) \(world.filesInDirectory())")
         let paired = await world.pairPhone()
         let after = world.service.snapshot()

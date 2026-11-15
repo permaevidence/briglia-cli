@@ -94,6 +94,7 @@ extension ConversationManager {
         restorePendingInboundBuffers()
         applyPersistedStopMarker()
         recoverPersistedMidTurnMessages()
+        midTurnQueueFileLeadsMemory = false
         reconcileJobRecords()
         if let trigger = recoveredWakeTrigger, activeRunId == nil, activeProcessingTask == nil, !stopIntent.isUnknown {
             recoveredWakeTrigger = nil

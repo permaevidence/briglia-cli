@@ -38,6 +38,7 @@ extension MidturnHarness {
                 await lab.withoutKey()
                 await lab.seeded()
             case "manager-switch": await lab.switchLimit()
+            case "manager-custody": await lab.custody()
             default: break
             }
         }
@@ -514,12 +515,37 @@ extension PhoneManagerLab {
         manager = made
         let old = Message(role: .user, content: "typed on the phone in an earlier experiment", originChannel: PhoneLinkService.address)
         made._testSeedHistory([old])
-        var threw = false
-        do { try made._testSettleBeforeRemoval([old]) } catch { threw = true }
+        let other = h.user("typed in the terminal")
+        func refused(_ removed: [Message]) -> Bool {
+            do { try made._testSettleBeforeRemoval(removed); return false } catch { return true }
+        }
+        let stays = refused([old]) && refused([other, old]) && made.phoneCarrierRemovalRefusal(of: [old]) == ConversationManager.phoneNoAuthorityRefusal
+        let othersLeave = !refused([other]) && made.phoneCarrierRemovalRefusal(of: [other]) == nil
+        let wipe = await made.deleteAllMemory()
+        let imported = await made.performMindImport(from: URL(fileURLWithPath: "/nonexistent/briglia.mind"))
+        let replacement = made.phoneReplacementRefusal() == ConversationManager.phoneNoAuthorityRefusal && wipe.count == 1
+            && (wipe.first ?? "").hasPrefix("ABORTED") && imported == .refusedGate && made._testMessages.contains { $0.id == old.id }
         let untouched = Self.phoneFiles.allSatisfy { (try? Data(contentsOf: StoragePaths.dataRoot.appendingPathComponent($0))) == left }
-        log.check("CG10 the switch on and no phone key: no phone link, whatever phone files are there (they cannot even be read as this build's); the removal sites, a wipe and a Mind import are not the phone's business, and the files are left as they were",
-                  made.phoneLink == nil && made.channels[.phone] == nil && !threw && made.phoneCarrierRemovalRefusal(of: [old]) == nil
-                    && made.phoneReplacementRefusal() == nil && untouched, "threw \(threw) untouched \(untouched)")
+        log.check("CG10 the switch on and no phone key: no phone link, whatever phone files are there (they cannot even be read as this build's), and they are left as they were. There are no receipts to ask, so a message a phone sent stays: the removal sites, a wipe and a Mind import refuse while one is loaded; another channel's message leaves as before",
+                  made.phoneLink == nil && made.channels[.phone] == nil && stays && othersLeave && replacement && untouched,
+                  "stays \(stays) others \(othersLeave) replacement \(replacement) untouched \(untouched) \(wipe.first ?? "")")
+        // With no message of a phone loaded there is nothing to keep.
+        made._testSeedHistory([other])
+        let queued = Message(role: .user, content: "queued from the phone in an earlier experiment", originChannel: PhoneLinkService.address)
+        let none = made.phoneReplacementRefusal() == nil
+        made._testPersistQueue([queued])
+        let inQueue = made.phoneReplacementRefusal() == ConversationManager.phoneNoAuthorityRefusal
+        made._testPersistQueue([])
+        log.check("CG12 without receipts to ask a replacement of the stores also counts a phone's message in the queue; a conversation with none is replaced as before",
+                  none && inQueue && made.phoneReplacementRefusal() == nil, "none \(none) inQueue \(inQueue)")
+        // A phone link that exists and has no key (a pairing was asked for
+        // in this process and no key was made yet) has no receipts either.
+        for name in Self.phoneFiles { try? FileManager.default.removeItem(at: StoragePaths.dataRoot.appendingPathComponent(name)) }
+        let service = made.ensurePhoneLink()
+        log.check("CG13 a phone link without a key is not asked about receipts: a phone's message stays for the same reason as with no link",
+                  service != nil && service?.snapshot().pause == .noKey
+                    && made.phoneCarrierRemovalRefusal(of: [old]) == ConversationManager.phoneNoAuthorityRefusal,
+                  "\(String(describing: service?.snapshot().pause)) \(made.phoneCarrierRemovalRefusal(of: [old]) ?? "nil")")
         for name in Self.phoneFiles { try? FileManager.default.removeItem(at: StoragePaths.dataRoot.appendingPathComponent(name)) }
     }
 
@@ -542,7 +568,7 @@ extension PhoneManagerLab {
         ConversationManager.phoneLinkConfigurationForTesting = ChannelWorld.configuration()
     }
 
-    // MARK: manager-switch: the stated limit of the switch (plan §27)
+    // MARK: manager-switch: the switch goes off with a receipt unsettled (plan §27 row 8)
 
     /// The switch as the next process finds it. (`PhoneExperiment` reads
     /// the environment each time it is asked.)
@@ -572,29 +598,34 @@ extension PhoneManagerLab {
         func bytes() -> [Data?] { Self.phoneFiles.map { try? Data(contentsOf: StoragePaths.dataRoot.appendingPathComponent($0)) } }
         let before = bytes()
         let carriers = off._testMessages.filter { $0.originChannel == PhoneLinkService.address && $0.content == typed }
+        // What an archive or a prune asks before it removes messages.
         var threw = false
         do { try off._testSettleBeforeRemoval(off._testMessages) } catch { threw = true }
-        // What an archive does next: the messages leave history.
-        off._testSeedHistory([])
-        _ = off._testSave()
-        let silent = !PhoneExperiment.isEnabled() && off.phoneLink == nil && carriers.count == 1 && !threw && bytes() == before
-            && savedHistory().isEmpty
+        var othersThrew = false
+        do { try off._testSettleBeforeRemoval(off._testMessages.filter { $0.originChannel?.kind != .phone }) } catch { othersThrew = true }
+        let wipe = await off.deleteAllMemory()
+        let imported = await off.performMindImport(from: URL(fileURLWithPath: "/nonexistent/briglia.mind"))
+        let stays = !PhoneExperiment.isEnabled() && off.phoneLink == nil && carriers.count == 1 && threw && !othersThrew
+            && (wipe.first ?? "").hasPrefix("ABORTED") && imported == .refusedGate && bytes() == before
+            && savedHistory().filter { $0.content == typed }.count == 1
 
-        // The switch is on again.
+        // The switch is on again: the receipt is settled from the carrier
+        // that stayed, and the phone's resend is answered from it.
         setSwitch(true)
         let on = await h.restart()
         self.manager = on
         h.server.script([MidturnHarness.chatText("CW1 answered a second time")])
-        var again = false
-        for seconds in [6, 16, 61, 301] as [Int64] where !again {
+        var learned = false
+        for seconds in [6, 16, 61] as [Int64] where !learned {
             clock.advance(seconds: seconds)
-            again = await transportEventually(6) { self.requests >= 2 }
+            learned = await transportEventually(6) { PhoneChannelSelftest.dealt(self.outcomes.last) }
         }
+        await transportPause(0.6)
         _ = await on._testAwaitIdle()
-        log.check("CW1 the stated limit of the switch, pinned: with the switch off there is no phone link, the removal sites ask nothing and the phone files are left as they were, so a receipt that was unsettled then is not protected; with the switch on again, and its carrier gone from history meanwhile, the phone's resend is processed a second time (answered twice, never lost)",
-                  unsettled && silent && again && on.phoneLink != nil && requests == 2
+        log.check("CW1 the switch goes off while a receipt is unsettled: with no phone link there are no receipts to ask, so the phone's message stays (the removal sites throw for it and for nothing else, a wipe and a Mind import refuse, the phone files are left as they were). With the switch on again the receipt is settled from the carrier that stayed: the phone's resend is answered and the text is not processed a second time",
+                  unsettled && stays && learned && on.phoneLink != nil && requests == 1
                     && savedHistory().filter { $0.content == typed }.count == 1,
-                  "unsettled \(unsettled) silent \(silent) again \(again) requests \(requests)")
+                  "unsettled \(unsettled) stays \(stays) (threw \(threw) others \(othersThrew) wipe \(wipe.first ?? "")) learned \(learned) requests \(requests) \(outcomes)")
     }
 }
 
@@ -637,8 +668,15 @@ extension PhoneChannelSelftest {
         manager._testSeedHistory([old])
         var threw = false
         do { try manager._testSettleBeforeRemoval([old]) } catch { threw = true }
-        log.check("CO2 a message of an earlier experiment loads, and the removal gate has no say",
-                  manager._testMessages.first?.originChannel?.kind == .phone && manager.phoneCarrierRemovalRefusal(of: [old]) == nil && !threw)
+        let other = Message(role: .user, content: "typed in the terminal")
+        var othersThrew = false
+        do { try manager._testSettleBeforeRemoval([other]) } catch { othersThrew = true }
+        log.check("CO2 a message of an earlier experiment loads. With the switch off there are no receipts to ask, so it stays: the removal sites throw for it, a replacement of the stores is refused while it is loaded; a message of another channel leaves as before",
+                  manager._testMessages.first?.originChannel?.kind == .phone && threw && !othersThrew
+                    && manager.phoneCarrierRemovalRefusal(of: [old]) == ConversationManager.phoneNoAuthorityRefusal
+                    && manager.phoneCarrierRemovalRefusal(of: [other]) == nil
+                    && manager.phoneReplacementRefusal() == ConversationManager.phoneNoAuthorityRefusal,
+                  "threw \(threw) others \(othersThrew)")
         var sent = true
         do { try await manager.sendText("to the app chat, with the switch off", to: PhoneLinkService.address) } catch { sent = false }
         await transportPause(0.6)
