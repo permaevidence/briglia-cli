@@ -3,6 +3,11 @@ import BrigliaLink
 import Foundation
 import NIOCore
 import NIOPosix
+#if canImport(Glibc)
+import Glibc
+#else
+import Darwin
+#endif
 
 /// The simulator's files, in one directory the caller names (never one of
 /// Briglia's roots): `device.key`, the link's `app-link.json`, and one

@@ -180,13 +180,15 @@ extension PhoneTransportSelftest {
         _ = await transportEventually { await a.set.status().up == 2 }
         mark = [await ids(0).count, await ids(1).count]
         let refusedBefore = counters.refused
+        let silentBefore = counters.unanswered
         for server in servers { await server.setFaults { $0.refuseNext = 1; $0.refuseMessage = "blocked: not today" } }
         a.send("four", to: b.key)
         let fourth = await transportEventually { b.texts.last == "four" }
         made = Array(await ids(0).dropFirst(mark[0]))
         counters = await a.counters()
-        log.check("PP4 a publish every relay refuses is made again as a new wrap",
-                  fourth && counters.refused == refusedBefore + 2 && made.count == 2 && made[0] != made[1] && counters.published == 4,
+        log.check("PP4 a publish every relay refuses is made again as a new wrap, after the delay, without waiting for a timeout",
+                  fourth && counters.refused == refusedBefore + 2 && made.count == 2 && made[0] != made[1] && counters.published == 4
+                    && counters.unanswered == silentBefore,
                   "\(made.count) \(counters)")
 
         // One relay says rate-limited: it is rested; the other one carries the publish.
@@ -327,11 +329,14 @@ extension PhoneTransportSelftest {
         log.check("PP16 a subscription the relay ended is asked again on a new connection", resubscribed && thirteenth)
 
         // A relay that takes the subscription request and never serves it.
+        let failuresBefore = await b.set.status().relays[0].line.failures
         await servers[0].setFaults { $0.deafToRequests = true }
         await servers[0].dropConnections()
+        // One failure is the dropped connection; the next ones are
+        // connections that were never served.
         let unserved = await transportEventually {
             let relay = await b.set.status().relays[0]
-            return relay.line.lastCause == .subscriptionEnded && relay.line.failures >= 2
+            return relay.line.lastCause == .subscriptionEnded && relay.line.failures >= failuresBefore + 2
         }
         await servers[0].setFaults { $0.deafToRequests = false }
         let served = await transportEventually {
@@ -401,6 +406,9 @@ extension PhoneTransportSelftest {
             let one = await servers[0].withRelay { $0.storedCount }, other = await servers[1].withRelay { $0.storedCount }
             return one == count && other == count
         }
+        let peak = await a.counters().peakInFlight
+        log.check("PF0 however many publishes are ready, at most 16 wait for their answer at a time",
+                  allStored && peak >= 2 && peak <= RelaySet.maximumInFlight, "\(peak)")
         b.hold(true)
         b.start()
         let paused = await transportEventually { await b.set.status().counters.readingPauses >= 1 }

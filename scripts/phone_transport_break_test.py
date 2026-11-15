@@ -1,0 +1,451 @@
+#!/usr/bin/env python3
+"""Deliberate breaks for the phone channel's relay transport (stage S4).
+
+Method (as scripts/phonelink_break_test.py): a scratch package is built from
+copies of BrigliaLink, the transport sources (TelegramConcierge/Services/
+PhoneLink, without the S0 build probe), the simulator command and the real
+`__phone-transport-selftest` sources, with the repository's dependency
+checkouts as path dependencies. The unmodified copy must pass every group
+used (positive control). Then one mutation at a time is applied, the package
+is rebuilt, and the NAMED check must be reported failed (a line starting
+with the mark and the check's code), not merely a non-zero exit. A mutation
+that does not compile, or whose anchor is not found exactly once, counts as
+a failure of this script.
+
+The scratch executable is the selftest, the simulator and the fake relay
+under one root command, so the `sim` group starts children of the scratch
+binary. `PrivateStorage` (the CLI's owner-only atomic writer, which needs the
+rest of the CLI) is replaced by a small stand-in with the same three calls;
+no break is about it.
+
+Everything runs on the loopback interface. The repository is never modified.
+
+Usage: python3 scripts/phone_transport_break_test.py [--only L1,L2] [--check-anchors] [--keep DIR] [--verbose]
+       [--swiftpm-flag=FLAG ...]
+"""
+import argparse
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+S = "TelegramConcierge/Services/PhoneLink/"
+C = "TelegramConcierge/CLI/"
+ENDPOINT = S + "RelayEndpoint.swift"
+LINE = S + "RelayLine.swift"
+SET = S + "RelaySet.swift"
+SERVER = S + "FakeRelayServer.swift"
+SIM = S + "PhoneSimulator.swift"
+COMMAND = C + "PhoneSimCommand.swift"
+PHONE = "BrigliaLink/Sources/BrigliaLink/PhoneLink.swift"
+EVENTS = "BrigliaLink/Sources/BrigliaLink/RelayEvents.swift"
+
+TRANSPORT = [ENDPOINT, LINE, SET, SERVER, SIM]
+HOST = [COMMAND] + [C + name for name in (
+    "PhoneTransportSelftest.swift", "PhoneTransportSelftest+Support.swift", "PhoneTransportSelftest+Socket.swift",
+    "PhoneTransportSelftest+Publish.swift", "PhoneTransportSelftest+Link.swift", "PhoneTransportSelftest+Sim.swift",
+    "PhoneTransportSelftest+TLSFixtures.swift")]
+
+LAUNCH = """        guard let wrap = wrapped(ticket.transmission) else {
+            retire(key)
+            return
+        }
+        ticket.wraps += 1
+"""
+STORE_FAILED = """                    report(.problem("an entry could not be stored"))
+                    queue = machine.start()
+                    continue
+"""
+ERASE_FAILED = """                    report(.problem("a chat could not be erased"))
+                    continue
+"""
+
+# (label, code of the check that must fail, file, old, new, group)
+BREAKS = [
+    # ---- which address may be dialled, and how (RelayEndpoint)
+    ("E1 production accepts ws://", "PE2", ENDPOINT,
+     "        guard let address = RelayAddress(text) else { throw Refusal.notAnAddress }\n        guard address.secure else { throw Refusal.plaintext }\n        self.address = address\n        trust = .system\n",
+     "        guard let address = RelayAddress(text) else { throw Refusal.notAnAddress }\n        self.address = address\n        trust = .system\n", "endpoint"),
+    ("E2 the loopback seam takes any host", "PE5", ENDPOINT,
+     "        guard RelayEndpoint.isLoopback(address.host) else { throw Refusal.notLoopback }\n", "", "endpoint"),
+    ("E3 the loopback seam dials the name it was given", "PE4", ENDPOINT,
+     "        // a hosts file that says otherwise.\n        dialHost = \"127.0.0.1\"\n", "        // a hosts file that says otherwise.\n        dialHost = address.host\n", "endpoint"),
+    ("E4 loopback is recognised by its beginning", "PE5", ENDPOINT,
+     "        LinkText.same(host, \"127.0.0.1\") || LinkText.same(host, \"localhost\")",
+     "        host.hasPrefix(\"127.\") || host.hasPrefix(\"localhost\")", "endpoint"),
+    ("E5 TLS without host-name verification (seen in the configuration)", "PE6", ENDPOINT,
+     "        configuration.certificateVerification = .fullVerification\n", "        configuration.certificateVerification = .noHostnameVerification\n", "endpoint"),
+    ("E6 TLS without host-name verification (seen on the wire)", "PL2", ENDPOINT,
+     "        configuration.certificateVerification = .fullVerification\n", "        configuration.certificateVerification = .noHostnameVerification\n", "tls"),
+    ("E7 TLS without any verification: an unknown authority passes", "PL5", ENDPOINT,
+     "        configuration.certificateVerification = .fullVerification\n", "        configuration.certificateVerification = .none\n", "tls"),
+    ("E8 TLS without any verification: an expired certificate passes", "PL4", ENDPOINT,
+     "        configuration.certificateVerification = .fullVerification\n", "        configuration.certificateVerification = .none\n", "tls"),
+    ("E9 no name is verified", "PE8", ENDPOINT, "        return numeric ? nil : address.host\n", "        return nil\n", "endpoint"),
+    ("E10 the test seam's TLS dials the address", "PE7", ENDPOINT,
+     "        trust = roots.map { .roots($0) } ?? .system\n        dialHost = \"127.0.0.1\"\n",
+     "        trust = roots.map { .roots($0) } ?? .system\n        dialHost = address.host\n", "endpoint"),
+    ("E11 the switch is on for any value", "PE10", ENDPOINT, "        environment[key] == \"1\"\n", "        environment[key] != nil\n", "endpoint"),
+    ("E12 the backoff has no cap", "PE9", LINE,
+     "        let raw = overflow ? backoffCap.nanoseconds : min(backoffCap.nanoseconds, product)\n",
+     "        let raw = overflow ? backoffCap.nanoseconds : product\n", "endpoint"),
+    ("E13 the address parser takes a port above 65535", "PE12", EVENTS, "value >= 1, value <= 65_535 else { return nil }", "value >= 1 else { return nil }", "endpoint"),
+
+    # ---- one connection (RelayLine)
+    ("S1 no limit on a frame's size", "PS19", LINE,
+     "                        maxFrameSize: RelayWire.maximumFrameBytes, automaticErrorHandling: false\n",
+     "                        maxFrameSize: 1 << 24, automaticErrorHandling: false\n", "socket"),
+    ("S2 no limit on a message put together from fragments", "PS20", LINE,
+     "                                    maxAccumulatedFrameSize: RelayWire.maximumFrameBytes),\n",
+     "                                    maxAccumulatedFrameSize: 1 << 24),\n", "socket"),
+    ("S3 no reconnection", "PS2", LINE,
+     "            guard let self, number == self.attempt, case .waiting = self.state else { return }\n            self.connect()\n",
+     "            guard let self, number == self.attempt, case .waiting = self.state else { return }\n            _ = self\n", "socket"),
+    ("S4 an unanswered ping ends nothing", "PS15", LINE,
+     "            if self.awaitingPong {\n                self.drop(.pingTimeout)\n                return\n            }\n",
+     "            if self.awaitingPong {\n                self.awaitingPong = false\n                return\n            }\n", "socket"),
+    ("S5 the keep-alive goes on while reading is stopped", "PF2", LINE,
+     "            guard self.reading else {\n                self.awaitingPong = false\n                return\n            }\n", "", "flow"),
+    ("S6 a socket that takes no bytes is never given up", "PS23", LINE,
+     "            guard let self, number == self.attempt else { return }\n            self.drop(.stalled)\n",
+     "            guard let self, number == self.attempt else { return }\n            _ = self\n", "socket"),
+    ("S7 frames are written to a socket that takes no bytes", "PS22", LINE,
+     "        guard case .up(let channel) = state, channel.isWritable else {\n            health.refusedWrites += 1\n",
+     "        guard case .up(let channel) = state else {\n            health.refusedWrites += 1\n", "socket"),
+    ("S8 no timeout for the upgrade", "PS11", LINE,
+     "        upgradeTask = loop.scheduleTask(in: timing.upgradeTimeout) { [weak self] in\n",
+     "        upgradeTask = loop.scheduleTask(in: .hours(1)) { [weak self] in\n", "socket"),
+    ("S9 a stable connection does not reset the backoff", "PS4", LINE,
+     "            guard let self, number == self.attempt else { return }\n            self.health.failuresInARow = 0\n",
+     "            guard let self, number == self.attempt else { return }\n            _ = self\n", "socket"),
+    ("S10 bytes that follow the answer to the upgrade are dropped", "PS24", LINE,
+     "leftOverBytesStrategy: .forwardBytes", "leftOverBytesStrategy: .dropBytes", "socket"),
+    ("S11 a stopped line connects again", "PS8", LINE,
+     "        state = .stopped\n        attempt += 1\n        cancelTimers()\n", "        cancelTimers()\n", "socket"),
+    ("S12 a rate-limited relay is not rested", "PP5", LINE, "            delay = max(delay, timing.restFor)\n", "", "publish"),
+    ("S13 reading is not stopped on the socket", "PS21", LINE,
+     "        _ = channel.setOption(ChannelOptions.autoRead, value: on)\n        if on { channel.read() }\n",
+     "        if on { channel.read() }\n", "socket"),
+    ("S14 the fake relay server listens on every interface", "PS25", SERVER,
+     "            .bind(host: \"127.0.0.1\", port: port).get()", "            .bind(host: \"0.0.0.0\", port: port).get()", "socket"),
+
+    # ---- publishes (RelaySet)
+    ("P1 a publish is made again with the same wrap", "PP3", SET, LAUNCH,
+     LAUNCH.replace("guard let wrap = wrapped(ticket.transmission) else {", "guard let wrap = RelaySetStale.wraps[key] ?? wrapped(ticket.transmission) else {")
+           .replace("        ticket.wraps += 1\n", "        RelaySetStale.wraps[key] = wrap\n        ticket.wraps += 1\n"), "publish"),
+    ("P2 a refused publish is not made again", "PP4", SET,
+     "        ticket.awaiting[index] = nil\n        tickets[key] = ticket\n        if ticket.awaiting.isEmpty { reschedule(key) }\n",
+     "        ticket.awaiting[index] = nil\n        tickets[key] = ticket\n", "publish"),
+    ("P3 an unanswered publish is not made again", "PP3", SET,
+     "            if silences[index] >= RelaySet.silentPublishes { lines[index].drop(.silent) }\n        }\n        reschedule(key)\n",
+     "            if silences[index] >= RelaySet.silentPublishes { lines[index].drop(.silent) }\n        }\n", "publish"),
+    ("P4 a lost connection does not release its publishes", "PP7", SET,
+     "            ticket.awaiting[index] = nil\n            tickets[key] = ticket\n            if ticket.awaiting.isEmpty { reschedule(key) }\n",
+     "            tickets[key] = ticket\n", "publish"),
+    ("P5 a relay's return does not send what waits", "PP2b", SET,
+     "        for key in order where tickets[key]?.awaiting.isEmpty == true { attempt(key) }\n", "", "publish"),
+    ("P6 the same rumor twice makes two tickets", "PP8", SET, "        if tickets[key] != nil {\n", "        if false {\n", "publish"),
+    ("P7 no bound on the publishes that wait", "PP9", SET,
+     "        if order.count >= RelaySet.maximumTickets, let oldest = order.first {\n", "        if false, let oldest = order.first {\n", "publish"),
+    ("P8 an ephemeral transmission is kept like a stored one", "PP10", SET,
+     "        guard transmission.delivery == .durable else {\n", "        guard true else {\n", "publish"),
+    ("P9 withdrawing a recipient withdraws everybody's", "PP11", SET,
+     "            for key in self.order where LinkText.same(self.tickets[key]?.transmission.recipient.hex ?? \"\", recipient.hex) {\n",
+     "            for key in self.order {\n", "publish"),
+    ("P10 rate-limited is an ordinary refusal", "PP5", SET, "            if reason == .rateLimited { lines[index].drop(.rateLimited) }\n", "", "publish"),
+    ("P11 a relay that answers nothing keeps its connection", "PP14", SET,
+     "            if silences[index] >= RelaySet.silentPublishes { lines[index].drop(.silent) }\n", "", "publish"),
+    ("P12 a subscription the relay ended is left ended", "PP16", SET,
+     "                lines[index].drop(reason == .rateLimited ? .rateLimited : .subscriptionEnded)\n", "                _ = reason\n", "publish"),
+    ("P13 an unserved subscription is not noticed", "PP16b", SET, "        watchSubscription(index, connections[index])\n", "", "publish"),
+    ("P14 reading does not stop for a slow consumer", "PF1", SET,
+     "                if inbox.push(.wrap(event, relay: index)) >= RelaySet.inboxHighWater { pauseReading() }\n",
+     "                inbox.push(.wrap(event, relay: index))\n", "flow"),
+    ("P15 reading never starts again", "PF2", SET,
+     "            guard left <= RelaySet.inboxLowWater, let self else { return }\n", "            guard left < 0, let self else { return }\n", "flow"),
+    ("P16 deletion requests are not transmitted", "PP17", SET,
+     "            for index in lines.indices where lines[index].isWritable { perform(sessions[index].publish(event), index) }\n",
+     "            _ = event\n", "publish"),
+    ("P18 a refusal counts as an acceptance", "PP4", SET,
+     "        if accepted {\n            // `duplicate:` too: the relay holds the wrap.\n", "        if accepted || !accepted {\n            // `duplicate:` too: the relay holds the wrap.\n", "publish"),
+    ("P19 a stopped set keeps publishing", "PP18", SET,
+     "    private func submit(_ transmission: Transmission) {\n        guard running else { return }\n",
+     "    private func submit(_ transmission: Transmission) {\n", "publish"),
+    ("P20 no window: every publish waits for its answer at once", "PF0", SET,
+     "        while !ready.isEmpty, inFlight < RelaySet.maximumInFlight {\n", "        while !ready.isEmpty {\n", "flow"),
+
+    # ---- the phone's host (PhoneSimulator)
+    ("H1 no session is opened by the host", "PK11", SIM,
+     "        guard set != nil, relaysUp > 0, machine.currentPhase == .paired, !machine.isReconciled, !machine.isOpeningSession else { return }\n",
+     "        guard false else { return }\n", "link-outages"),
+    ("H2 the link is not told that every connection is gone", "PK11", SIM, "            if up == 0, before > 0 { machine.linkDown() }\n", "", "link-outages"),
+    ("H3 a session is opened although one is being opened", "PK11", SIM,
+     "!machine.isReconciled, !machine.isOpeningSession else { return }", "!machine.isReconciled else { return }", "link-outages"),
+    ("H4 the link never says that it is opening a session", "PK11", PHONE,
+     "    public var isOpeningSession: Bool { challenge != nil }\n", "    public var isOpeningSession: Bool { false }\n", "link-outages"),
+    ("H5 no spacing between the sessions the host opens", "PK27", SIM,
+     "        if let lastSessionAt, lastSessionAt.adding(seconds: configuration.sessionSpacing) > now { return }\n", "", "link-failures"),
+    ("H6 a chat that could not be erased is reported erased", "PK22", SIM, ERASE_FAILED,
+     "                    report(.problem(\"a chat could not be erased\"))\n", "link-lifecycle"),
+    ("H7 an entry that could not be stored is acknowledged", "PK24", SIM, STORE_FAILED,
+     "                    report(.problem(\"an entry could not be stored\"))\n", "link-failures"),
+    ("H8 after a failed store the link is not started again", "PK24", SIM, STORE_FAILED,
+     "                    report(.problem(\"an entry could not be stored\"))\n                    continue\n", "link-failures"),
+    ("H9 a new pairing keeps the earlier pairing's chat", "PK20", SIM,
+     "        do {\n            try store.eraseChat(of: offer.assistant.hex)\n        } catch {\n            throw Failure.chat\n        }\n", "", "link-lifecycle"),
+    ("H10 a new pairing uses the old key", "PK20", SIM,
+     "        let fresh = LinkSecretKey.generate(entropy: &entropy)\n", "        let fresh = key\n", "link-lifecycle"),
+    ("H11 a wss:// relay is dialled without --live", "PM9", SIM,
+     "        guard configuration.allowLive else { throw Failure.liveRelay(address) }\n", "", "sim"),
+    ("H12 processed wraps are left on the relays", "PK7", SIM,
+     "                if opened.stored { set.requestDeletion(of: [opened.wrapID]) }\n", "", "link-exchange"),
+    ("H13 a wrap a relay delivers again is not deleted again", "PK7b", SIM,
+     "                if wrap.kind == GiftWrap.durableKind { set.requestDeletion(of: [wrap.id]) }\n", "                _ = wrap\n", "link-exchange"),
+    ("H14 an unpaired phone keeps its connections", "PK19", SIM,
+     "                closeAt = clock.now().adding(seconds: 10)\n", "                closeAt = nil\n", "link-lifecycle"),
+    ("H15 forgetting leaves the phone's waiting publishes", "PK23b", SIM,
+     "            set?.cancel(recipient: former)\n            paired = nil\n", "            paired = nil\n", "link-lifecycle"),
+    ("H16 a failed save is always reported as a refusal", "PK26b", SIM,
+     "            guard machine.unanswered > before else {\n", "            guard false else {\n", "link-failures"),
+
+    # ---- the simulator's files and the tools (PhoneSimCommand)
+    ("F1 a file that cannot be read is an absent one", "PM10", COMMAND,
+     "        guard let data = try? Data(contentsOf: url) else { return .unreadable }\n",
+     "        guard let data = try? Data(contentsOf: url) else { return .absent }\n", "sim"),
+    ("F2 the tools run without the switch", "PM1", COMMAND, "        guard PhoneExperiment.isEnabled() else {\n", "        guard true else {\n", "sim"),
+    ("F3 the device key is readable by others", "PM7", COMMAND,
+     "to: keyFile, mode: 0o600)", "to: keyFile, mode: 0o644)", "sim"),
+    ("F4 the chat is not kept across a restart", "PM6", COMMAND,
+     "        guard !entries.contains(where: { $0.number == entry.number }) else { return }\n        entries.append(entry)\n",
+     "        guard !entries.contains(where: { $0.number == entry.number }) else { return }\n        if entries.isEmpty { return }\n        entries.append(entry)\n", "sim"),
+]
+
+# Text appended to a file for one break (a declaration its new text needs).
+EXTRA = {
+    "P1": (SET, "\nenum RelaySetStale { nonisolated(unsafe) static var wraps: [String: NostrEvent] = [:] }\n"),
+}
+
+MAIN = """import ArgumentParser
+
+@main
+struct PhoneTransportCheck: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "phone-transport-check",
+        subcommands: [PhoneTransportSelftest.self, PhoneSimCommand.self, PhoneRelayCommand.self])
+}
+"""
+
+# Stands in for the CLI's PrivateStorage in the scratch package only.
+SHIM = """import Foundation
+#if canImport(Glibc)
+import Glibc
+#else
+import Darwin
+#endif
+
+enum PrivateStorage {
+    struct Failed: Error {}
+
+    @discardableResult
+    static func writeAtomicallyPhased(_ data: Data, to url: URL, mode explicitMode: mode_t? = nil) throws -> String {
+        let scratch = url.deletingLastPathComponent().appendingPathComponent(".tmp-" + UUID().uuidString)
+        let fd = open(scratch.path, O_WRONLY | O_CREAT | O_EXCL, explicitMode ?? 0o600)
+        guard fd >= 0 else { throw Failed() }
+        let written = data.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
+        fsync(fd)
+        close(fd)
+        guard written == data.count, rename(scratch.path, url.path) == 0 else {
+            unlink(scratch.path)
+            throw Failed()
+        }
+        try fsyncDirectory(url.deletingLastPathComponent().path)
+        return url.path
+    }
+
+    static func ensureDirectory(_ url: URL, mode: mode_t = 0o700) throws {
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: Int(mode)])
+    }
+
+    static func fsyncDirectory(_ path: String) throws {
+        let fd = open(path, O_RDONLY)
+        guard fd >= 0 else { throw Failed() }
+        fsync(fd)
+        close(fd)
+    }
+}
+"""
+
+MANIFEST = """// swift-tools-version:6.0
+import PackageDescription
+let package = Package(
+    name: "phone-transport-break",
+    platforms: [.macOS(.v14)],
+    dependencies: [
+        .package(path: "%(checkouts)s/swift-secp256k1"),
+        .package(path: "%(checkouts)s/swift-argument-parser"),
+        .package(path: "%(checkouts)s/swift-nio"),
+        .package(path: "%(checkouts)s/swift-nio-ssl"),
+        .package(path: "%(checkouts)s/swift-atomics"),
+        .package(path: "%(checkouts)s/swift-collections"),
+        .package(path: "%(checkouts)s/swift-system"),%(crypto_dependency)s
+    ],
+    targets: [
+        .target(
+            name: "BrigliaLink",
+            dependencies: [.product(name: "P256K", package: "swift-secp256k1"),%(crypto_product)s],
+            path: "BrigliaLink/Sources/BrigliaLink"
+        ),
+        .executableTarget(
+            name: "phone-transport-check",
+            dependencies: [
+                "BrigliaLink", .product(name: "ArgumentParser", package: "swift-argument-parser"),
+                .product(name: "NIOCore", package: "swift-nio"), .product(name: "NIOPosix", package: "swift-nio"),
+                .product(name: "NIOHTTP1", package: "swift-nio"), .product(name: "NIOWebSocket", package: "swift-nio"),
+                .product(name: "NIOSSL", package: "swift-nio-ssl"),%(crypto_product)s
+            ],
+            path: "TelegramConcierge",
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
+    ]
+)
+"""
+
+SWIFTPM_FLAGS = []
+
+
+def run(cmd, cwd, timeout=3600):
+    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+
+
+def build(tree):
+    extra = ["--build-system", "native"] if sys.platform == "darwin" else ["-j", "2"]
+    r = run(["swift", "build", "--product", "phone-transport-check"] + extra + SWIFTPM_FLAGS, tree)
+    if r.returncode != 0:
+        errors = [line for line in (r.stdout + r.stderr).splitlines() if "error:" in line]
+        raise RuntimeError("build failed:\n" + ("\n".join(errors[:12]) or (r.stdout + r.stderr)[-2500:]))
+    return tree / ".build" / "debug" / "phone-transport-check"
+
+
+def selftest(binary, tree, group, stop_after=None):
+    # A break waits for one named check: the run ends right after it.
+    extra = ["--stop-after", stop_after] if stop_after else []
+    return run([str(binary), "__phone-transport-selftest", "--only", group] + extra, tree, timeout=900)
+
+
+def mutate(tree, rel, old, new, label):
+    path = tree / rel
+    text = path.read_text(encoding="utf-8")
+    if text.count(old) != 1:
+        raise RuntimeError(f"break anchor moved: {rel}: {old[:80]!r} (found {text.count(old)})")
+    changed = text.replace(old, new)
+    extra = EXTRA.get(label.split()[0])
+    if extra and extra[0] == rel:
+        changed += extra[1]
+    path.write_text(changed, encoding="utf-8")
+    return text
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--only")
+    ap.add_argument("--verbose", action="store_true")
+    ap.add_argument("--check-anchors", action="store_true")
+    ap.add_argument("--keep")
+    ap.add_argument("--swiftpm-flag", action="append", default=[])
+    args = ap.parse_args()
+    SWIFTPM_FLAGS.extend(args.swiftpm_flag)
+    labels = [b[0].split()[0] for b in BREAKS]
+    assert len(labels) == len(set(labels)), "duplicate break labels"
+    if args.check_anchors:
+        bad = 0
+        for label, _, rel, old, new, _ in BREAKS:
+            n = (ROOT / rel).read_text(encoding="utf-8").count(old)
+            if n != 1 or old == new:
+                bad += 1
+                print(f"✖ {label}: anchor found {n} time(s)" + (" (no-op)" if old == new else ""))
+        print(f"{len(BREAKS) - bad}/{len(BREAKS)} anchors unique")
+        return 1 if bad else 0
+    checkouts = ROOT / ".build" / "checkouts"
+    linux = sys.platform != "darwin"
+    needed = ["swift-secp256k1", "swift-argument-parser", "swift-nio", "swift-nio-ssl", "swift-atomics", "swift-collections",
+              "swift-system"] + (["swift-crypto"] if linux else [])
+    for name in needed:
+        if not (checkouts / name).is_dir():
+            print(f"✖ {checkouts / name} is missing: build the repository once first")
+            return 1
+    work = Path(args.keep) if args.keep else Path(tempfile.mkdtemp(prefix="briglia-phonetransportbreak-"))
+    tree = work / "tree"
+    if tree.exists():
+        shutil.rmtree(tree)
+    tree.mkdir(parents=True)
+    shutil.copytree(ROOT / "BrigliaLink", tree / "BrigliaLink")
+    for rel in TRANSPORT + HOST:
+        (tree / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / rel, tree / rel)
+    (tree / "TelegramConcierge" / "Root.swift").write_text(MAIN)
+    (tree / "TelegramConcierge" / "PrivateStorageStandIn.swift").write_text(SHIM)
+    (tree / "Package.swift").write_text(MANIFEST % {
+        "checkouts": str(checkouts),
+        "crypto_dependency": f'\n        .package(path: "{checkouts}/swift-crypto"),' if linux else "",
+        "crypto_product": ' .product(name: "Crypto", package: "swift-crypto"),' if linux else "",
+    })
+    failures = executed = 0
+    try:
+        binary = build(tree)
+        groups = sorted({b[5] for b in BREAKS})
+        total = 0
+        for group in groups:
+            r = selftest(binary, tree, group)
+            ok = r.returncode == 0 and "✖" not in r.stdout
+            total += sum(1 for line in r.stdout.splitlines() if line.startswith("✔"))
+            print(("✔" if ok else "✖") + f" positive control: the unmodified copy passes --only {group}", flush=True)
+            if not ok:
+                print((r.stdout + r.stderr)[-3000:])
+                return 1
+        print(f"  ({total} checks in the groups used)", flush=True)
+        for label, check, rel, old, new, group in BREAKS:
+            if args.only and label.split()[0] not in args.only.split(","):
+                continue
+            executed += 1
+            try:
+                original = mutate(tree, rel, old, new, label)
+            except RuntimeError as e:
+                failures += 1
+                print(f"✖ {label}: {e}", flush=True)
+                continue
+            try:
+                binary = build(tree)
+                try:
+                    r = selftest(binary, tree, group, check)
+                except subprocess.TimeoutExpired:
+                    failures += 1
+                    print(f"✖ {label}: the selftest hung (timeout)", flush=True)
+                    continue
+                out = r.stdout + r.stderr
+                named = [line for line in out.splitlines() if line.startswith("✖ " + check + " ")]
+                if r.returncode != 0 and named:
+                    print(f"✔ caught: {label}  [{check}]", flush=True)
+                    if args.verbose:
+                        print("    " + named[0][:300])
+                else:
+                    failures += 1
+                    failed = [line[:12] for line in out.splitlines() if line.startswith("✖")]
+                    print(f"✖ NOT caught: {label}  [{check}] (exit {r.returncode}, named check failed: {bool(named)}; failed: {failed[:8]})", flush=True)
+                    if args.verbose:
+                        print(out[-2500:])
+            except RuntimeError as e:
+                failures += 1
+                print(f"✖ {label}: {str(e)[:1500]}", flush=True)
+            finally:
+                (tree / rel).write_text(original, encoding="utf-8")
+        print(f"\n{executed - failures}/{executed} deliberate breaks caught", flush=True)
+        return 1 if failures else 0
+    finally:
+        if not args.keep:
+            shutil.rmtree(work, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

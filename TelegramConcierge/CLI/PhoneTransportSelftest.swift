@@ -32,10 +32,12 @@ struct PhoneTransportSelftest: AsyncParsableCommand {
     static let groups = ["endpoint", "socket", "tls", "publish", "flow", "link", "sim"]
 
     @Option(name: .long, help: .hidden) var only: String?
+    @Option(name: .long, help: .hidden) var stopAfter: String?
 
     func run() async throws {
         let wanted = only.map { $0.split(separator: ",").map(String.init) } ?? PhoneTransportSelftest.groups
         let log = TransportLog()
+        log.stopAfter = stopAfter
         let group = MultiThreadedEventLoopGroup(numberOfThreads: 2)
         for name in wanted {
             print("— \(name)")

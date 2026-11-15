@@ -430,7 +430,6 @@ private final class RelayUpgradeRequest: ChannelInboundHandler, RemovableChannel
         var headers = HTTPHeaders()
         headers.add(name: "Host", value: address.port == standard ? address.host : "\(address.host):\(address.port)")
         headers.add(name: "Content-Length", value: "0")
-        headers.add(name: "User-Agent", value: "briglia")
         context.write(wrapOutboundOut(.head(HTTPRequestHead(version: .http1_1, method: .GET, uri: address.resource, headers: headers))), promise: nil)
         context.writeAndFlush(wrapOutboundOut(.end(nil)), promise: nil)
     }

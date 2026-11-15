@@ -384,6 +384,26 @@ extension PhoneTransportSelftest {
                   wiped && world.phones[0].store.erases == erasesBefore + 1 && assistant.wipeGeneration == 1
                     && world.phones[0].reports.shown.map { $0.text } == ["posted after the wipe"], "\(assistant) \(world.phones[0].reports.shown)")
 
+        // A wipe while a publish of the old generation still waits for a relay.
+        await world.relaysDown()
+        _ = await transportEventually { await world.assistant.snapshot().relaysUp == 0 }
+        await world.assistant.post("posted before the second wipe")
+        await transportPause(0.2)
+        let stale = await world.assistant.relayStatus()?.waiting ?? 0
+        await world.assistant.wipe()
+        await world.assistant.post("posted after the second wipe")
+        await world.relaysUp()
+        let again = await transportEventually {
+            let assistant = await world.assistant.snapshot()
+            let texts = await said(world.phones[0])
+            return assistant.devices.first?.wipeAcknowledged == 2 && texts == ["posted after the second wipe"]
+        }
+        await transportPause(0.5)
+        let shownAfter = world.phones[0].reports.shown.map { $0.text }
+        log.check("PK21b an entry of the old generation that was still waiting to be published when the wipe came is published late and never shown",
+                  stale >= 1 && again && !shownAfter.contains("posted before the second wipe")
+                    && shownAfter.filter { $0 == "posted after the second wipe" }.count == 1, "\(stale) \(shownAfter)")
+
         // A wipe whose erasing fails at first.
         let live = world.phones[0]
         live.store.failErases(2)
@@ -391,29 +411,34 @@ extension PhoneTransportSelftest {
         let second = await transportEventually {
             let assistant = await world.assistant.snapshot()
             let snapshot = await live.simulator.snapshot()
-            return assistant.devices.first?.wipeAcknowledged == 2 && snapshot.reconciled && !snapshot.mustErase
+            return assistant.devices.first?.wipeAcknowledged == 3 && snapshot.reconciled && !snapshot.mustErase
         }
         let failures = live.reports.problems.filter { $0.contains("erased") }.count
         texts = await said(live)
         log.check("PK22 erasing that fails stays owed: it is tried again, and the wipe is acknowledged only after the chat is gone",
-                  second && failures == 2 && texts.isEmpty && live.store.erases == erasesBefore + 2, "\(failures) \(texts) \(live.store.erases)")
+                  second && failures == 2 && texts.isEmpty && live.store.erases == erasesBefore + 3, "\(failures) \(texts) \(live.store.erases)")
 
         // "Forget this assistant" with no relay reachable.
         await world.assistant.post("last words")
         _ = await transportEventually { await said(live) == ["last words"] }
         await world.relaysDown()
         _ = await transportEventually { await live.simulator.snapshot().relaysUp == 0 }
+        _ = try? await live.simulator.say("typed, then forgotten")
+        let textsBefore = world.stores.texts.count
         await live.simulator.forget()
         let forgotten = await live.simulator.snapshot()
-        let chatGone = (await said(live)).isEmpty && live.store.erases == erasesBefore + 3
+        let chatGone = (await said(live)).isEmpty && live.store.erases == erasesBefore + 4
         assistant = await world.assistant.snapshot()
         let stillPaired = assistant.devices.count == 1
         await world.relaysUp()
         let told = await transportEventually { await world.assistant.snapshot().devices.isEmpty }
         let unplugged = await transportEventually { await live.simulator.relayStatus() == nil }
         status = await world.assistant.relayStatus()
+        await transportPause(0.4)
         log.check("PK23 forgetting ends the pairing and erases the chat at once; the farewell waits for a relay and reaches the assistant; then the connections close",
                   forgotten.phase == .unpaired && chatGone && stillPaired && told && unplugged, "\(forgotten) \(assistant.devices.count)")
+        log.check("PK23b a text that was typed and not yet published when the assistant was forgotten is withdrawn: it never reaches the assistant",
+                  world.stores.texts.count == textsBefore && !world.stores.texts.contains("typed, then forgotten"), "\(world.stores.texts.suffix(2))")
         await world.stop()
     }
 
@@ -470,6 +495,18 @@ extension PhoneTransportSelftest {
         }
         log.check("PK26 a text whose save failed is refused to the app and never transmitted; the next one goes through", refused && onlySaved,
                   "\(world.stores.texts)")
+
+        // A save that replaced the file and reported failure, for a text.
+        phone.store.disk.fail(.app, .after)
+        let queuedAfterAll = (try? await phone.simulator.say("queued although the save failed")) != nil
+        let told = phone.reports.problems.contains { $0.contains("queued") }
+        let once = await transportEventually {
+            let snapshot = await phone.simulator.snapshot()
+            return world.stores.texts == ["saved and sent", "queued although the save failed"] && snapshot.unanswered == 0 && snapshot.reconciled
+        }
+        await transportPause(0.3)
+        log.check("PK26b a text whose save failed after it replaced the file is queued after all: the app is told so, and the text is delivered once",
+                  queuedAfterAll && told && once && world.stores.texts.count == 2, "\(world.stores.texts) \(phone.reports.problems)")
 
         // Quick losses of every connection: sessions do not pile up.
         let spaced = world.makePhone(spacing: 3)

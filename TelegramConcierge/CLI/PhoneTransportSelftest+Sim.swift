@@ -2,6 +2,11 @@ import BrigliaLink
 import Foundation
 import NIOCore
 import NIOPosix
+#if canImport(Glibc)
+import Glibc
+#else
+import Darwin
+#endif
 
 /// A child process of this binary (`__phone-sim`, `__phone-relay`) with
 /// its standard input and the JSON lines of its standard output.
@@ -87,11 +92,9 @@ final class TransportChild: @unchecked Sendable {
         return events("status").last
     }
 
-    func kill() {
-        process.terminate()
-        #if canImport(Darwin) || canImport(Glibc)
-        Foundation.kill(process.processIdentifier, SIGKILL)
-        #endif
+    /// SIGKILL: the process gets no chance to save anything.
+    func killNow() {
+        if process.isRunning { kill(process.processIdentifier, SIGKILL) }
         process.waitUntilExit()
     }
 
@@ -99,7 +102,7 @@ final class TransportChild: @unchecked Sendable {
     func finish() async -> Int32? {
         try? input.fileHandleForWriting.close()
         guard await transportEventually(15, { !self.process.isRunning }) else {
-            kill()
+            killNow()
             return nil
         }
         return process.terminationStatus
@@ -107,7 +110,7 @@ final class TransportChild: @unchecked Sendable {
 
     func waitForExit() async -> Int32? {
         guard await transportEventually(15, { !self.process.isRunning }) else {
-            kill()
+            killNow()
             return nil
         }
         return process.terminationStatus
@@ -170,7 +173,7 @@ extension PhoneTransportSelftest {
         _ = await transportEventually { await child.status()?.member("relays")?.integerValue == 0 }
         child.send("say typed before the kill")
         let queued = await transportEventually { await child.status()?.member("unanswered")?.integerValue == 1 }
-        child.kill()
+        child.killNow()
         let second = TransportChild(simulator, enabled: true, roots: roots)
         _ = second.start()
         let resumed = await transportEventually {

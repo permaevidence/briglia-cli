@@ -120,6 +120,13 @@ extension PhoneTransportSelftest {
             return
         }
         let timing = TransportWorld.timing
+        // First of all: nothing but this machine can reach the server.
+        let host = await server.boundHost()
+        log.check("PS25 the fake relay server listens on the loopback interface only", host == "127.0.0.1", host)
+        guard host == "127.0.0.1" else {
+            await server.stop()
+            return
+        }
 
         // Upgrade and a round trip.
         let probe = TransportLineProbe(endpoint, group.next())
@@ -310,8 +317,6 @@ extension PhoneTransportSelftest {
         } else {
             log.check("PS24 an eager listener can be started", false)
         }
-        let host = await server.boundHost()
-        log.check("PS25 the fake relay server listens on the loopback interface only", host == "127.0.0.1", host)
         await server.stop()
     }
 }

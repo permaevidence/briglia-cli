@@ -121,6 +121,9 @@ actor PhoneSimulator {
     private var relaysUp = 0
     private var sessions = 0
     private var lastSessionAt: LinkTime?
+    /// The assistant of the pairing, while there is one (the link forgets
+    /// it at the moment the pairing ends).
+    private var paired: LinkPublicKey?
     private var counted: [String: Int] = [:]
     /// The pairing ended: the connections close when nothing waits, or
     /// at this time.
@@ -220,10 +223,22 @@ actor PhoneSimulator {
         run(effects)
     }
 
+    /// The user typed a text. It throws when the text was not taken. A
+    /// save that reported a failure may still have reached the file: the
+    /// text is then queued after all (the link has read its file again),
+    /// which is said as a problem, not as a refusal.
     @discardableResult
     func say(_ text: String) throws -> Int {
-        let effects = try machine.compose(.chat(text), now: clock.now(), entropy: &entropy)
-        run(effects)
+        let before = machine.unanswered
+        do {
+            run(try machine.compose(.chat(text), now: clock.now(), entropy: &entropy))
+        } catch {
+            guard machine.unanswered > before else {
+                drive()
+                throw error
+            }
+            report(.problem("the save reported a failure and the text is queued"))
+        }
         drive()
         return machine.unanswered
     }
@@ -236,6 +251,7 @@ actor PhoneSimulator {
     /// "Forget this assistant".
     func forget() {
         run(machine.forget(now: clock.now()))
+        drive()
     }
 
     /// The app came to the foreground: a new session.
@@ -364,6 +380,15 @@ actor PhoneSimulator {
     // MARK: Effects
 
     private func run(_ effects: [PhoneEffect]) {
+        // The pairing ended (forgotten here, or removed on the computer):
+        // what still waited to be published to that assistant is withdrawn
+        // before the farewell, if there is one, is handed over. A text
+        // typed before "forget" does not reach the assistant after it.
+        if let assistant = machine.assistant { paired = assistant }
+        if effects.contains(where: { if case .unpaired = $0 { return true }; return false }), let former = paired {
+            set?.cancel(recipient: former)
+            paired = nil
+        }
         var queue = effects
         while !queue.isEmpty {
             switch queue.removeFirst() {

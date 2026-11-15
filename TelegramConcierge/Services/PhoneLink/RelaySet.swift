@@ -162,6 +162,8 @@ final class RelaySet: @unchecked Sendable {
         var deletionsRequested = 0
         var unwrappable = 0
         var readingPauses = 0
+        /// The most publishes that ever waited for an answer at once.
+        var peakInFlight = 0
     }
 
     struct RelayStatus: Sendable {
@@ -321,14 +323,6 @@ final class RelaySet: @unchecked Sendable {
     /// The next thing the relays delivered; nil once the set was stopped.
     func next() async -> RelaySetEvent? {
         await inbox.next()
-    }
-
-    /// Test seam: ends one relay's connection as if the network had.
-    func sever(_ relay: Int) {
-        loop.execute {
-            guard self.lines.indices.contains(relay) else { return }
-            self.lines[relay].drop(.closed)
-        }
     }
 
     // MARK: On the loop
@@ -524,6 +518,7 @@ final class RelaySet: @unchecked Sendable {
         for index in takers { ticket.awaiting[index] = wrap.id }
         ticket.timer = loop.scheduleTask(in: timing.publishTimeout) { [weak self] in self?.unanswered(key, number) }
         tickets[key] = ticket
+        counters.peakInFlight = max(counters.peakInFlight, inFlight)
         // The ticket is in place before a frame leaves: an answer that
         // comes back at once finds it.
         for index in takers { perform(sessions[index].publish(wrap), index) }
