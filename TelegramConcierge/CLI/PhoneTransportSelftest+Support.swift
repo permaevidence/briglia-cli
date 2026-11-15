@@ -68,8 +68,9 @@ final class TransportDisk: @unchecked Sendable {
     private let lock = NSLock()
     private var files: [LinkFile: [UInt8]] = [:]
     private var unreadable: Set<LinkFile> = []
-    private var failNext: [(file: LinkFile, fault: Fault)] = []
+    private var failNext: [(file: LinkFile, fault: Fault, after: Int, unreadable: Bool)] = []
     private var saves = 0
+    private var failed = 0
 
     func load(_ file: LinkFile) -> LinkStored {
         lock.lock()
@@ -83,16 +84,35 @@ final class TransportDisk: @unchecked Sendable {
         defer { lock.unlock() }
         saves += 1
         if let index = failNext.firstIndex(where: { $0.file == file }) {
+            if failNext[index].after > 0 {
+                failNext[index].after -= 1
+                files[file] = bytes
+                return
+            }
             if failNext[index].fault == .after { files[file] = bytes }
+            if failNext[index].unreadable { unreadable.insert(file) }
             failNext.remove(at: index)
+            failed += 1
             throw Failed()
         }
         files[file] = bytes
     }
 
-    func fail(_ file: LinkFile, _ fault: Fault) {
+    /// Saves that reported a failure, ever. The owner of the files can
+    /// see this where the link above it cannot say it: a save that
+    /// reported a failure may have replaced the file.
+    var failedSaves: Int {
         lock.lock()
-        failNext.append((file, fault))
+        defer { lock.unlock() }
+        return failed
+    }
+
+    /// The next save of the file fails (`skipping`: the one after that
+    /// many successful saves of it; `unreadable`: and from that moment
+    /// the file cannot be read).
+    func fail(_ file: LinkFile, _ fault: Fault, skipping: Int = 0, unreadable: Bool = false) {
+        lock.lock()
+        failNext.append((file, fault, skipping, unreadable))
         lock.unlock()
     }
 
@@ -136,6 +156,7 @@ final class TransportSimStore: PhoneSimStore, @unchecked Sendable {
     private var eraseCount = 0
     private var storeCalls = 0
     private var keyUnreadable = false
+    private var whenStored: (() -> Void)?
 
     var linkStorage: any LinkStorage { TransportStorage(disk: disk) }
 
@@ -167,6 +188,17 @@ final class TransportSimStore: PhoneSimStore, @unchecked Sendable {
             throw Failed()
         }
         if chats[assistant]?[entry.number] == nil { chats[assistant, default: [:]][entry.number] = entry }
+        let then = whenStored
+        whenStored = nil
+        then?()
+    }
+
+    /// Runs once, when the next entry has been stored (to make what
+    /// follows that very store fail).
+    func afterNextStore(_ body: @escaping () -> Void) {
+        lock.lock()
+        whenStored = body
+        lock.unlock()
     }
 
     func chat(of assistant: String) -> PhoneSimStored<[PhoneSimEntry]> {
@@ -273,6 +305,19 @@ final class TransportAssistantStores: @unchecked Sendable {
 /// else, carriers saved before their outcome is reported, effects begun
 /// before they run, processed wraps deleted from the relays, publishes to
 /// an unpaired phone withdrawn.
+///
+/// **No transport while the files are not known** (the phone host's rule,
+/// here for the assistant's three files). `AssistantLink` keeps what it
+/// had in memory when a save reports a failure, and the save may have
+/// replaced the file: a removal or a wipe that did commit is then missing
+/// from the list of devices in memory, and the link cannot say so. The
+/// host can: it owns the storage and sees every save that reported a
+/// failure. After any call into the link during which one did, and
+/// whenever the link is not `ready` (a file cannot be read), this host
+/// ends its relay set at once (`RelaySet.shut`: nothing that waited is
+/// published, nothing is read, opened or deleted) and recovers the link
+/// from its files, receipts first, as at a start; the relays are dialled
+/// again only when that recovery ended `ready` with no failed save.
 actor TransportAssistant {
     struct Snapshot: Sendable {
         var phase: AssistantLink.Phase
@@ -307,6 +352,15 @@ actor TransportAssistant {
     /// Requests are held here instead of being run (to end them later).
     private var holdRequests = false
     private var held: [LinkInboundItem] = []
+    private var relays: [RelayEndpoint] = []
+    /// The saves that had reported a failure when the link was last
+    /// recovered from its files.
+    private var failuresSeen = 0
+    /// The files are not known (see the type's comment): no relay set,
+    /// and recovery is tried again at every tick.
+    private var dormant = false
+    private var recoveries = 0
+    private var setsMade = 0
 
     init(stores: TransportAssistantStores, loop: EventLoop, clock: PhoneLinkClock, timing: RelayTiming, tickMilliseconds: Int64 = 40) {
         self.stores = stores
@@ -319,20 +373,8 @@ actor TransportAssistant {
 
     /// Starts (or starts again): recovery first, then the relays.
     func start(relays: [RelayEndpoint]) {
-        machine = AssistantLink(assistant: stores.secret.publicKey, storage: TransportStorage(disk: stores.disk))
-        intake = LinkIntake()
-        held = []
-        let lookups = machine.beginRecovery()
-        let results = lookups.map { ($0.receipt, stores.hasCarrier($0.carrierID) ? LookupResult.found(.message) : LookupResult.absent) }
-        let effects = machine.finishRecovery(results, now: clock.now(), entropy: &entropy)
-        let set = RelaySet(endpoints: relays, identity: stores.secret, loop: loop, timing: timing, clock: clock)
-        self.set = set
-        relaysUp = 0
-        pump = Task { [weak self] in
-            while let event = await set.next() { await self?.handle(event, from: set) }
-        }
-        set.start()
-        run(effects)
+        self.relays = relays
+        revive()
         let pause = UInt64(max(tickMilliseconds, 10)) * 1_000_000
         ticker = Task { [weak self] in
             while !Task.isCancelled {
@@ -342,10 +384,64 @@ actor TransportAssistant {
         }
     }
 
+    /// Recovers the link from its files; the relays are dialled only when
+    /// that ended `ready` and no save reported a failure on the way.
+    private func revive() {
+        let failures = stores.disk.failedSaves
+        machine = AssistantLink(assistant: stores.secret.publicKey, storage: TransportStorage(disk: stores.disk))
+        intake = LinkIntake()
+        held = []
+        known = [:]
+        let lookups = machine.beginRecovery()
+        let results = lookups.map { ($0.receipt, stores.hasCarrier($0.carrierID) ? LookupResult.found(.message) : LookupResult.absent) }
+        let effects = machine.finishRecovery(results, now: clock.now(), entropy: &entropy)
+        guard machine.currentPhase == .ready, stores.disk.failedSaves == failures else {
+            dormant = true
+            return
+        }
+        dormant = false
+        failuresSeen = failures
+        recoveries += 1
+        setsMade += 1
+        let set = RelaySet(endpoints: relays, identity: stores.secret, loop: loop, timing: timing, clock: clock)
+        self.set = set
+        relaysUp = 0
+        pump = Task { [weak self] in
+            while let event = await set.next() { await self?.handle(event, from: set) }
+        }
+        set.start()
+        run(effects)
+    }
+
+    /// The files are known: the link is `ready` and no save has reported
+    /// a failure since it was recovered from them.
+    private var filesKnown: Bool {
+        machine.currentPhase == .ready && stores.disk.failedSaves == failuresSeen
+    }
+
+    /// See the type's comment. Called after every call into the link, and
+    /// between the effects of one.
+    private func suspendIfUnknown() {
+        guard !filesKnown, !dormant || set != nil else { return }
+        dormant = true
+        intake = LinkIntake()
+        guard let set else { return }
+        self.set = nil
+        relaysUp = 0
+        set.shut()
+    }
+
+    /// How often the link was recovered from its files.
+    func recoveryCount() -> Int { recoveries }
+
+    /// How many relay sets this host has made (each one dials).
+    func relaySetsMade() -> Int { setsMade }
+
     /// The process ends: what was in memory is gone.
     func stop() async {
         ticker?.cancel()
         ticker = nil
+        dormant = false
         guard let set else { return }
         self.set = nil
         await set.stop()
@@ -355,16 +451,22 @@ actor TransportAssistant {
 
     /// A pairing code for a phone to scan.
     func pairingCode(relays: [String], name: String = "Bree") -> String? {
-        guard let secret = try? machine.startPairing(now: clock.now(), entropy: &entropy),
+        guard !dormant, let secret = try? machine.startPairing(now: clock.now(), entropy: &entropy),
               let offer = try? PairingOffer(
                 assistant: stores.secret.publicKey, relays: relays, secret: secret, name: name,
-                expiresAt: clock.now().seconds + PairingOffer.lifetimeSeconds) else { return nil }
+                expiresAt: clock.now().seconds + PairingOffer.lifetimeSeconds) else {
+            suspendIfUnknown()
+            return nil
+        }
         return try? offer.payload()
     }
 
+    /// False: not taken, or (when a save reported a failure) not known:
+    /// the files say which after the recovery that follows.
     @discardableResult
     func post(_ text: String) -> Bool {
-        guard let effects = try? machine.post(.chat(text), role: .assistant, to: .everyDevice, now: clock.now(), entropy: &entropy) else {
+        guard !dormant, let effects = try? machine.post(.chat(text), role: .assistant, to: .everyDevice, now: clock.now(), entropy: &entropy) else {
+            suspendIfUnknown()
             return false
         }
         run(effects)
@@ -373,14 +475,20 @@ actor TransportAssistant {
 
     @discardableResult
     func unpair(_ device: LinkPublicKey) -> Bool {
-        guard let effects = try? machine.unpair(device, now: clock.now()) else { return false }
+        guard !dormant, let effects = try? machine.unpair(device, now: clock.now()) else {
+            suspendIfUnknown()
+            return false
+        }
         run(effects)
         return true
     }
 
     @discardableResult
     func wipe() -> Bool {
-        guard let effects = try? machine.wipe(now: clock.now(), entropy: &entropy) else { return false }
+        guard !dormant, let effects = try? machine.wipe(now: clock.now(), entropy: &entropy) else {
+            suspendIfUnknown()
+            return false
+        }
         run(effects)
         return true
     }
@@ -416,6 +524,8 @@ actor TransportAssistant {
             switch intake.take(wrap, recipient: stores.secret, now: now, admits: { gate.admitsSigner($0, now: now) }) {
             case .opened(let opened):
                 run(machine.receive(opened, now: now, entropy: &entropy))
+                // (When a save failed while the wrap was worked on, `run`
+                // has ended the set, and this request goes with it.)
                 if opened.stored { set.requestDeletion(of: [opened.wrapID]) }
             case .refused(.duplicate):
                 if wrap.kind == GiftWrap.durableKind { set.requestDeletion(of: [wrap.id]) }
@@ -426,6 +536,11 @@ actor TransportAssistant {
     }
 
     private func tick() {
+        // The files were not known: recovery is tried again.
+        if dormant, ticker != nil {
+            revive()
+            return
+        }
         // A tick that was asleep when the process "ended" does nothing.
         guard set != nil else { return }
         run(machine.tick(now: clock.now(), entropy: &entropy))
@@ -445,9 +560,14 @@ actor TransportAssistant {
     }
 
     private func run(_ effects: [AssistantEffect]) {
+        suspendIfUnknown()
         reconcile()
         var queue = effects
         while !queue.isEmpty {
+            // A save reported a failure: nothing more of what the link
+            // said from its memory is transmitted or run.
+            suspendIfUnknown()
+            guard !dormant else { return }
             switch queue.removeFirst() {
             case .transmit(let transmission):
                 set?.transmit(transmission)
@@ -466,6 +586,7 @@ actor TransportAssistant {
                 counted[counter.rawValue, default: 0] += 1
             }
         }
+        suspendIfUnknown()
     }
 
     private func process(_ item: LinkInboundItem) -> [AssistantEffect] {

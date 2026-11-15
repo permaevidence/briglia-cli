@@ -62,6 +62,29 @@ struct PhoneSimEntry: Sendable, Equatable {
 /// - **Storage that cannot be read is tried again.** A key or a link file
 ///   that cannot be read concludes nothing ("unreadable" is never "not
 ///   paired"); the host reads again on the same schedule.
+/// - **No pairing known, no transport.** While the key or the link's file
+///   cannot be read (`indeterminate`: at the start, or after a save that
+///   reported a failure and could not be read back) the host does not know
+///   whether there is a pairing, and what the link holds in memory is the
+///   document from before. It then concludes neither that the pairing
+///   ended nor that it still stands: **it has no relay connections at
+///   all** (`suspend`). Nothing that waited is published, no relay is
+///   dialled, no session transmits anything after a relay's
+///   authentication, nothing is read from a relay, opened or asked to be
+///   deleted, nothing is stored or erased, no session is opened, and what
+///   the link said before (the rest of its effects) is void. When the file
+///   can be read again the pairing is reconciled first (`reconcile`), and
+///   only a pairing that still stands gets connections again: new ones,
+///   over which the link's new session transmits again what its file
+///   holds. What is lost with the old connections is what the link does
+///   not keep in its file: a farewell, a request that carries a secret, an
+///   inquiry (plan §26 rows 3 and 21).
+/// - **Refused, taken, or not known yet.** An operation of the user whose
+///   save reported a failure and could not be read back is neither
+///   refused nor taken: it is `undetermined`, said so, and what became of
+///   it is reported once, when the file can be read (`.determined`). At
+///   most one operation can be in that state: while the file cannot be
+///   read every further one is refused before it writes (`unreadable`).
 /// - **Stored, then acknowledged.** An entry is stored before `stored`
 ///   moves the position; a failed store starts the link again from its
 ///   file, so the entry comes again.
@@ -93,6 +116,44 @@ actor PhoneSimulator {
         case key
         /// The chat of an earlier pairing could not be erased.
         case chat
+        /// The link's file (or the device key) could not be read when the
+        /// operation was asked. This call wrote nothing and transmitted
+        /// nothing: it is refused, and may be asked again later. (What the
+        /// pairing is, the host does not know either.)
+        case unreadable
+        /// The save reported a failure and the file could not be read
+        /// back: whether the operation was taken is **not known yet**.
+        /// This is not a refusal. The caller must not ask again in order
+        /// to retry (a text would be there twice; a request must keep its
+        /// id): the host reads the file again and reports what became of
+        /// the operation (`Report.determined`), once. If the app ends
+        /// before that, the link's state at the next start is the answer.
+        case undetermined
+    }
+
+    /// An operation of the user whose outcome was not known when it
+    /// returned.
+    enum Operation: Sendable, Equatable {
+        case text(String)
+        /// A numbered request, by its id.
+        case request(id: String)
+        case forget
+    }
+
+    /// What "forget this assistant" came to.
+    enum Forgetting: Sendable, Equatable {
+        /// The pairing has ended (also when the save reported a failure
+        /// after it had replaced the file, and the file said so).
+        case ended
+        /// Confirmed: the file is as it was, and so is the pairing.
+        case unchanged
+        /// The save reported a failure and the file could not be read
+        /// back: ended or not is not known yet. Reported later
+        /// (`.determined(.forget, taken:)`).
+        case undetermined
+        /// The link's file could not be read when it was asked: this call
+        /// wrote nothing.
+        case unreadable
     }
 
     enum Report: Sendable {
@@ -106,6 +167,10 @@ actor PhoneSimulator {
         case connectivity(up: Int)
         case session(Int)
         case problem(String)
+        /// What became of an operation that had returned `undetermined`:
+        /// taken (the text or the request is queued; the pairing has
+        /// ended) or not (nothing of it is in the file).
+        case determined(Operation, taken: Bool)
     }
 
     struct Snapshot: Sendable {
@@ -123,6 +188,11 @@ actor PhoneSimulator {
         var assistant: String?
         /// Erases that failed in a row.
         var eraseFailures = 0
+        /// The key or the link's file cannot be read: every other field
+        /// of the link here is what memory held before, not what is so.
+        var indeterminate = false
+        /// The operation whose outcome is not known yet.
+        var undetermined: Operation?
     }
 
     private let store: any PhoneSimStore
@@ -160,6 +230,11 @@ actor PhoneSimulator {
     /// The app was stopped: a tick that was asleep then, and wakes
     /// afterwards, does nothing.
     private var stopped = false
+    /// The one operation whose save reported a failure while the file
+    /// could not be read back, and how many items were unanswered before
+    /// it. No save happens while the file cannot be read, so when it can
+    /// be read again the count tells whether the operation was taken.
+    private var pending: (operation: Operation, unansweredBefore: Int)?
 
     init(
         store: any PhoneSimStore, loop: EventLoop, clock: PhoneLinkClock, configuration: Configuration = Configuration(),
@@ -221,14 +296,34 @@ actor PhoneSimulator {
     private func load() {
         let owed = machine.start()
         guard machine.currentPhase != .paused else {
+            // (Read again from `tick` or `openSession`, whose `upkeep`
+            // ends a relay set that was running.)
             if readFailures == 0 { report(.problem("the link's file cannot be read")) }
             postponeReading()
             return
         }
         readFailures = 0
         readNotBefore = nil
+        // The file says what became of the operation that was not known.
+        if let pending {
+            self.pending = nil
+            let taken: Bool
+            switch pending.operation {
+            case .text, .request: taken = machine.unanswered > pending.unansweredBefore
+            case .forget: taken = machine.currentPhase == .unpaired
+            }
+            report(.determined(pending.operation, taken: taken))
+        }
+        if !machine.mustErase {
+            // (An erase whose record could not be saved, and was.)
+            eraseFailures = 0
+            eraseNotBefore = nil
+        }
         // A pairing found in the file is not news.
         if paired == nil { announced = machine.currentPhase == .paired }
+        // Relays are dialled (again) only for a pairing the file has. One
+        // that ended while it could not be read gets no connection:
+        // `run` reconciles it first, with nothing left to withdraw.
         if machine.currentPhase == .paired, !hasKey {
             // The pairing is in the link's file and its key is gone: no
             // session could ever be reconciled with another key.
@@ -282,6 +377,8 @@ actor PhoneSimulator {
             throw Failure.relay("not a pairing code")
         }
         let endpoints = try offer.relays.map { try endpoint($0) }
+        // (A link whose file cannot be read is `paused`: nothing is
+        // erased and no key is replaced then; the file may hold a pairing.)
         guard machine.currentPhase == .unpaired || machine.currentPhase == .pairing else { throw Failure.notReady }
         // A new pairing starts an empty chat (plan §5.2): whatever an
         // earlier pairing with this assistant left is erased first. Its
@@ -314,6 +411,9 @@ actor PhoneSimulator {
             effects = try machine.pair(
                 with: offer, deviceName: configuration.deviceName, app: configuration.app, platform: configuration.platform, now: clock.now())
         } catch {
+            // Not paired, whatever the file holds now: a pairing request
+            // leaves only after its save succeeded, and an unanswered
+            // pairing does not outlive the link's start from its file.
             upkeep()
             throw error
         }
@@ -322,60 +422,92 @@ actor PhoneSimulator {
         upkeep()
     }
 
-    /// The user typed a text. It throws when the text was not taken. A
-    /// save that reported a failure may still have reached the file: the
-    /// text is then queued after all (the link has read its file again),
-    /// which is said as a problem, not as a refusal.
+    /// The user typed a text. Three outcomes:
+    /// - it returns: the text is queued. (A save that reported a failure
+    ///   may still have reached the file; when the file, read back, says
+    ///   so, the text is queued after all, which is said as a problem.)
+    /// - it throws `Failure.undetermined`: the save reported a failure and
+    ///   the file could not be read back. **Not a refusal**: see there.
+    /// - it throws anything else: the text was not taken, and the file
+    ///   says so (`Failure.unreadable`: the file could not be read to
+    ///   begin with, and nothing was written).
     @discardableResult
     func say(_ text: String) throws -> Int {
-        let before = machine.unanswered
-        do {
-            run(try machine.compose(.chat(text), now: clock.now(), entropy: &entropy))
-        } catch {
-            guard machine.unanswered > before else {
-                upkeep()
-                throw error
-            }
-            report(.problem("the save reported a failure and the text is queued"))
-        }
-        upkeep()
+        try submit(.text(text)) { machine, now, entropy in try machine.compose(.chat(text), now: now, entropy: &entropy) }
         return machine.unanswered
     }
 
-    /// A request of the app. It throws when the request was not taken.
-    /// As for a text, a numbered request whose save reported a failure
-    /// may be queued after all: that is said as a problem, not thrown, so
-    /// that the app does not take for refused what the assistant will run.
+    /// A request of the app, with the same three outcomes as a text. A
+    /// request that is not numbered (an inquiry, a request that carries a
+    /// secret) is never saved, so it is never `undetermined`.
     func request(_ message: ControlMessage) throws {
+        try submit(.request(id: message.requestID ?? "")) { machine, now, _ in try machine.request(message, now: now) }
+    }
+
+    private func submit(
+        _ operation: Operation, _ body: (inout PhoneLink, LinkTime, inout SystemEntropy) throws -> [PhoneEffect]
+    ) throws {
+        guard !indeterminate else {
+            upkeep()
+            throw Failure.unreadable
+        }
         let before = machine.unanswered
         do {
-            run(try machine.request(message, now: clock.now()))
+            run(try body(&machine, clock.now(), &entropy))
         } catch {
+            if indeterminate {
+                // The link was readable when the operation began and is
+                // not now: its own save reported the failure, and nothing
+                // says whether the file took it. Memory still shows the
+                // document from before, which proves nothing.
+                pending = (operation, before)
+                upkeep()
+                throw Failure.undetermined
+            }
             guard machine.unanswered > before else {
                 upkeep()
                 throw error
             }
-            report(.problem("the save reported a failure and the request is queued"))
+            switch operation {
+            case .text: report(.problem("the save reported a failure and the text is queued"))
+            default: report(.problem("the save reported a failure and the request is queued"))
+            }
         }
         upkeep()
     }
 
-    /// "Forget this assistant". False: the pairing is as it was (the save
-    /// failed before it changed the file, or the file cannot be read).
-    /// True also when the save reported a failure after it had replaced
-    /// the file: the pairing has ended then, and what follows from that
-    /// (withdrawing what waited, erasing the chat, closing the
-    /// connections) is done from the link's state. No farewell can be
-    /// sent in that case: the link had already forgotten the assistant.
+    /// "Forget this assistant". `ended` also when the save reported a
+    /// failure after it had replaced the file: the pairing has ended then,
+    /// and what follows from that (withdrawing what waited, erasing the
+    /// chat, closing the connections) is done from the link's state. No
+    /// farewell can be sent in that case: the link had already forgotten
+    /// the assistant. `undetermined` when the save reported a failure and
+    /// the file cannot be read back: the host then has no connections
+    /// until it can (nothing that waited for the assistant is published
+    /// meanwhile), and reports which it was.
     @discardableResult
-    func forget() -> Bool {
-        run(machine.forget(now: clock.now()))
-        upkeep()
-        guard machine.currentPhase == .unpaired else {
-            report(.problem("the assistant could not be forgotten"))
-            return false
+    func forget() -> Forgetting {
+        guard !indeterminate else {
+            upkeep()
+            return .unreadable
         }
-        return true
+        let effects = machine.forget(now: clock.now())
+        // What the save came to, before anything that follows it (the
+        // erase of the chat has a save of its own).
+        let phase = machine.currentPhase
+        if phase == .paused { pending = (.forget, machine.unanswered) }
+        run(effects)
+        upkeep()
+        switch phase {
+        case .unpaired:
+            return .ended
+        case .paused:
+            report(.problem("it is not known yet whether the assistant was forgotten"))
+            return .undetermined
+        default:
+            report(.problem("the assistant could not be forgotten"))
+            return .unchanged
+        }
     }
 
     /// The app came to the foreground: whatever waited for its time is
@@ -392,7 +524,8 @@ actor PhoneSimulator {
         Snapshot(
             phase: machine.currentPhase, reconciled: machine.isReconciled, opening: machine.isOpeningSession, mustErase: machine.mustErase,
             storedThrough: machine.storedThrough, unanswered: machine.unanswered, relaysUp: relaysUp, sessions: sessions,
-            counted: counted, device: key.publicKey.hex, assistant: machine.assistant?.hex, eraseFailures: eraseFailures)
+            counted: counted, device: key.publicKey.hex, assistant: machine.assistant?.hex, eraseFailures: eraseFailures,
+            indeterminate: indeterminate, undetermined: pending?.operation)
     }
 
     func relayStatus() async -> RelaySet.Status? {
@@ -440,6 +573,8 @@ actor PhoneSimulator {
 
     private func handle(_ event: RelaySetEvent, from source: RelaySet) {
         // What an earlier pairing's connections still deliver is not ours.
+        // (There is no set while the file cannot be read: every path that
+        // can find it unreadable ends in `upkeep`, which ends the set.)
         guard let set, set === source else { return }
         switch event {
         case .connectivity(let up):
@@ -447,7 +582,9 @@ actor PhoneSimulator {
             relaysUp = up
             report(.connectivity(up: up))
             // Every connection is gone: what arrives after the next one
-            // waits for a new session.
+            // waits for a new session. (Changes nobody took are handed
+            // over as their result, and a loss of every connection is
+            // always part of it: `RelayInbox`.)
             if up == 0, before > 0 { machine.linkDown() }
         case .wrap(let wrap, _):
             let now = clock.now()
@@ -456,7 +593,11 @@ actor PhoneSimulator {
             case .opened(let opened):
                 run(machine.receive(opened, now: now, entropy: &entropy))
                 // Processed (and stored, where there was something to
-                // store): the relays are asked to forget it.
+                // store): the relays are asked to forget it. (When the
+                // link stopped knowing its file while it worked on the
+                // wrap, the wrap is not dealt with: `upkeep` below ends
+                // the set, this request with it, and forgets that the
+                // wrap was seen.)
                 if opened.stored { set.requestDeletion(of: [opened.wrapID]) }
             case .refused(.duplicate):
                 // A relay still has a wrap that was dealt with (it may
@@ -492,9 +633,35 @@ actor PhoneSimulator {
     /// After every operation: what the link's state asks of the host,
     /// whether or not an effect said so.
     private func upkeep() {
+        suspend()
         reconcile()
         serviceErasures()
         drive()
+    }
+
+    /// The key or the link's file cannot be read: whether there is a
+    /// pairing is not known, and what the link holds in memory is the
+    /// document from before the last save.
+    private var indeterminate: Bool {
+        !keyRead || machine.currentPhase == .paused || machine.currentPhase == .idle
+    }
+
+    /// No pairing known, no transport (see the type's comment). The relay
+    /// set is ended at once and let go: its tickets, what its relays'
+    /// sessions kept for a retry, its deletion requests and whatever it
+    /// had read and not handed over yet go with it. Wraps seen so far are
+    /// forgotten too: one that was being worked on when the file stopped
+    /// being readable was not dealt with, and must not be taken for a
+    /// duplicate (and asked to be deleted) when a relay delivers it again.
+    private func suspend() {
+        guard indeterminate else { return }
+        intake = LinkIntake()
+        guard let set else { return }
+        self.set = nil
+        relaysUp = 0
+        closeAt = nil
+        set.shut()
+        report(.connectivity(up: 0))
     }
 
     /// The pairing, as the link's state has it now, against what the host
@@ -508,7 +675,7 @@ actor PhoneSimulator {
     /// nothing is concluded.
     private func reconcile() {
         let phase = machine.currentPhase
-        guard phase != .idle, phase != .paused else { return }
+        guard !indeterminate else { return }
         let current = phase == .paired || phase == .pairing ? machine.assistant : nil
         if let former = paired, current.map({ LinkText.same($0.hex, former.hex) }) != true {
             set?.cancel(recipient: former)
@@ -529,8 +696,8 @@ actor PhoneSimulator {
     /// and no session. It is tried whenever it is owed and its time has
     /// come, in every phase in which the link's file is readable.
     private func serviceErasures() {
-        let phase = machine.currentPhase
-        guard phase != .idle, phase != .paused, machine.mustErase else { return }
+        // Not from a document that may not be the file's any more.
+        guard !indeterminate, machine.mustErase else { return }
         if let eraseNotBefore, eraseNotBefore > clock.now() { return }
         run(machine.chatsToErase.map { PhoneEffect.erase($0) })
     }
@@ -565,6 +732,15 @@ actor PhoneSimulator {
         reconcile()
         var queue = effects
         while !queue.isEmpty {
+            // The link's file stopped being readable (a save of this very
+            // run reported a failure, and so did the reading back): what
+            // the link said before is void. Nothing of it is transmitted,
+            // stored, erased or reported; the file, when it can be read,
+            // says what is owed.
+            guard !indeterminate else {
+                suspend()
+                return
+            }
             switch queue.removeFirst() {
             case .transmit(let transmission):
                 set?.transmit(transmission)

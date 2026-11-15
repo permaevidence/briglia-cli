@@ -43,7 +43,7 @@ extension PhoneTransportSelftest {
         // The erase fails at "forget".
         var erasesBefore = phone.store.erases
         phone.store.failErases(1)
-        let forgotten = await phone.simulator.forget()
+        let forgotten = await phone.simulator.forget() == .ended
         var snapshot = await phone.simulator.snapshot()
         let owed = snapshot.phase == .unpaired && snapshot.mustErase && phone.store.texts(assistant) == ["old chat"]
             && phone.reports.problems.filter { $0.contains("erased") }.count == 1
@@ -157,7 +157,7 @@ extension PhoneTransportSelftest {
         let textsBefore = world.stores.texts
         var reportsBefore = unpairedReports(phone)
         phone.store.disk.fail(.app, .after)
-        let ended = await phone.simulator.forget()
+        let ended = await phone.simulator.forget() == .ended
         var snapshot = await phone.simulator.snapshot()
         let cleaned = await transportEventually(8) {
             let snapshot = await phone.simulator.snapshot()
@@ -189,7 +189,7 @@ extension PhoneTransportSelftest {
         reportsBefore = unpairedReports(phone)
         let erasesBefore = phone.store.erases
         phone.store.disk.fail(.app, .before)
-        let refused = !(await phone.simulator.forget())
+        let refused = await phone.simulator.forget() == .unchanged
         await transportPause(0.3)
         snapshot = await phone.simulator.snapshot()
         let waitingAfter = await phone.simulator.relayStatus()?.waiting ?? 0

@@ -15,6 +15,14 @@ enum RelaySetEvent: Sendable {
 /// pushes; one consumer takes with `next()`. It holds what was pushed until
 /// it is taken: the relay set stops reading its sockets when too much
 /// waits here, and reads again when the consumer has caught up.
+///
+/// Changes of connectivity that nobody has taken are kept as their result,
+/// not as their history: of a run of them with no wrap in between, at most
+/// two wait, "every connection was gone" (`up: 0`, if that happened in the
+/// run) and the count there is now. However often the connections come and
+/// go while the consumer is busy, the queue does not grow for it, and the
+/// consumer still learns that every connection was gone (what arrives
+/// after that waits for a new session).
 final class RelayInbox: @unchecked Sendable {
     private let lock = NSLock()
     private var items: [RelaySetEvent] = []
@@ -45,6 +53,15 @@ final class RelayInbox: @unchecked Sendable {
             lock.unlock()
             waiter.resume(returning: event)
             return 0
+        }
+        if case .connectivity(let up) = event {
+            // The run of connectivity changes at the end of the queue.
+            var wasDown = false
+            while case .connectivity(let earlier)? = items.last {
+                if earlier == 0 { wasDown = true }
+                items.removeLast()
+            }
+            if up > 0, wasDown { items.append(.connectivity(up: 0)) }
         }
         items.append(event)
         most = max(most, items.count)
@@ -128,8 +145,12 @@ final class RelayInbox: @unchecked Sendable {
 /// the first. What the link numbers and stores it transmits again by
 /// itself; a farewell or a request that is not stored is not.
 ///
-/// **Who may transmit an event again.** Only a ticket, and only as a new
-/// wrap. Every event handed to a relay is also written down per relay
+/// **Who may transmit an event again.** A ticket, as a new wrap; and, the
+/// one exception, a relay's session, which transmits the same event once
+/// more on the same connection after the relay asked for authentication
+/// (NIP-42) and accepted it. The session does that only for an event the
+/// set still wants at that relay: every event handed to a relay is written
+/// down per relay
 /// (`handed`) until that relay answered it, `publishTimeout` passed, its
 /// connection ended, or the event was withdrawn; in each of the last three
 /// cases the relay's session is told to give the event up
@@ -307,22 +328,36 @@ final class RelaySet: @unchecked Sendable {
 
     /// Ends every connection and the queue. What waited is gone.
     func stop() async {
-        try? await loop.submit {
-            self.running = false
-            for line in self.lines { line.stop() }
-            for key in self.order { self.tickets[key]?.timer?.cancel() }
-            for index in self.handed.indices {
-                for entry in self.handed[index].values { entry.deadline.cancel() }
-                self.handed[index] = [:]
-            }
-            self.tickets = [:]
-            self.order = []
-            self.ready = []
-            self.deletionTask?.cancel()
-            self.deletionTask = nil
-            self.deletions = []
-        }.get()
+        try? await loop.submit { self.end() }.get()
         inbox.finish()
+    }
+
+    /// The same, for an owner that cannot wait: when it returns, the end
+    /// is in the loop's queue behind what the loop was already doing, and
+    /// nothing the owner asks of the set afterwards is done. An owner that
+    /// no longer knows whether its pairing stands (its file cannot be
+    /// read) ends its set this way: no ticket is tried again, no relay is
+    /// dialled, no session transmits an event after authentication, no
+    /// deletion is requested, nothing more is read.
+    func shut() {
+        loop.execute { self.end() }
+        inbox.finish()
+    }
+
+    private func end() {
+        running = false
+        for line in lines { line.stop() }
+        for key in order { tickets[key]?.timer?.cancel() }
+        for index in handed.indices {
+            for entry in handed[index].values { entry.deadline.cancel() }
+            handed[index] = [:]
+        }
+        tickets = [:]
+        order = []
+        ready = []
+        deletionTask?.cancel()
+        deletionTask = nil
+        deletions = []
     }
 
     /// Wraps and publishes what a link wants transmitted.

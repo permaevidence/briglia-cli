@@ -32,6 +32,16 @@ extension PhoneTransportSelftest {
         await linkForgetFailures(log, group)
         await linkRecovery(log, group)
         await linkAuth(log, group)
+        await linkUncertainForget(log, group)
+        await linkUncertainAuth(log, group)
+        await linkOutcomes(log, group)
+        await linkSiblingWrap(log, group)
+        await linkSiblingEntries(log, group)
+        await linkSiblingPairing(log, group)
+        await linkSiblingUnanswered(log, group)
+        await linkSiblingErase(log, group)
+        await linkSiblingRestart(log, group)
+        await linkAssistantUncertain(log, group)
     }
 
     /// The assistant's chat texts in a phone's store.

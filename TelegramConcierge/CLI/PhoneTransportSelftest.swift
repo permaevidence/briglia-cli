@@ -45,7 +45,9 @@ struct PhoneTransportSelftest: AsyncParsableCommand {
             switch name {
             case "endpoint": PhoneTransportSelftest.endpointChecks(log)
             // No socket at all: the line's frame handler on an in-memory channel.
-            case "frames": PhoneTransportSelftest.framesChecks(log)
+            case "frames":
+                PhoneTransportSelftest.framesChecks(log)
+                await PhoneTransportSelftest.inboxChecks(log)
             case "socket":
                 await PhoneTransportSelftest.socketChecks(log, group)
                 await PhoneTransportSelftest.socketControl(log, group)
@@ -69,6 +71,18 @@ struct PhoneTransportSelftest: AsyncParsableCommand {
             case "link-forget": await PhoneTransportSelftest.linkForgetFailures(log, group)
             case "link-recovery": await PhoneTransportSelftest.linkRecovery(log, group)
             case "link-auth": await PhoneTransportSelftest.linkAuth(log, group)
+            case "link-uncertain":
+                await PhoneTransportSelftest.linkUncertainForget(log, group)
+                await PhoneTransportSelftest.linkUncertainAuth(log, group)
+            case "link-outcomes": await PhoneTransportSelftest.linkOutcomes(log, group)
+            case "link-siblings":
+                await PhoneTransportSelftest.linkSiblingWrap(log, group)
+                await PhoneTransportSelftest.linkSiblingEntries(log, group)
+                await PhoneTransportSelftest.linkSiblingPairing(log, group)
+                await PhoneTransportSelftest.linkSiblingUnanswered(log, group)
+                await PhoneTransportSelftest.linkSiblingErase(log, group)
+                await PhoneTransportSelftest.linkSiblingRestart(log, group)
+            case "link-assistant": await PhoneTransportSelftest.linkAssistantUncertain(log, group)
             case "sim": await PhoneTransportSelftest.simChecks(log, group)
             default: log.check("PT0 unknown group \(name)", false)
             }

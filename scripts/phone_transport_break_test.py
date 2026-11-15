@@ -49,7 +49,7 @@ HOST = [COMMAND] + [C + name for name in (
     "PhoneTransportSelftest.swift", "PhoneTransportSelftest+Support.swift", "PhoneTransportSelftest+Socket.swift",
     "PhoneTransportSelftest+Publish.swift", "PhoneTransportSelftest+Link.swift", "PhoneTransportSelftest+Sim.swift",
     "PhoneTransportSelftest+TLSFixtures.swift", "PhoneTransportSelftest+Frames.swift", "PhoneTransportSelftest+Liveness.swift",
-    "PhoneTransportSelftest+Cleanup.swift")]
+    "PhoneTransportSelftest+Cleanup.swift", "PhoneTransportSelftest+Uncertain.swift")]
 
 LAUNCH = """        guard let wrap = wrapped(ticket.transmission) else {
             retire(key)
@@ -66,17 +66,42 @@ ERASE_FAILED = """                    report(.problem("a chat could not be erase
                     continue
 """
 
-SAY_QUEUED = """            guard machine.unanswered > before else {
+QUEUED = """            guard machine.unanswered > before else {
                 upkeep()
                 throw error
             }
-            report(.problem("the save reported a failure and the text is queued"))
 """
-REQUEST_QUEUED = """            guard machine.unanswered > before else {
+UNDETERMINED = """            if indeterminate {
+                // The link was readable when the operation began and is
+                // not now: its own save reported the failure, and nothing
+                // says whether the file took it. Memory still shows the
+                // document from before, which proves nothing.
+                pending = (operation, before)
                 upkeep()
-                throw error
+                throw Failure.undetermined
             }
-            report(.problem("the save reported a failure and the request is queued"))
+"""
+SUSPEND = """        guard let set else { return }
+        self.set = nil
+        relaysUp = 0
+        closeAt = nil
+        set.shut()
+        report(.connectivity(up: 0))
+"""
+VOID = """            guard !indeterminate else {
+                suspend()
+                return
+            }
+"""
+COALESCE = """        if case .connectivity(let up) = event {
+            // The run of connectivity changes at the end of the queue.
+            var wasDown = false
+            while case .connectivity(let earlier)? = items.last {
+                if earlier == 0 { wasDown = true }
+                items.removeLast()
+            }
+            if up > 0, wasDown { items.append(.connectivity(up: 0)) }
+        }
 """
 EXPIRED_GUARD = "        guard running, let entry = handed[index][eventID], entry.serial == serial else { return }\n"
 PONG_GUARD = """            guard context.channel.isWritable else {
@@ -91,7 +116,7 @@ CANCEL_HANDED = """            for index in self.handed.indices {
                 }
             }
 """
-ERASE_GATE = "        guard phase != .idle, phase != .paused, machine.mustErase else { return }\n"
+ERASE_GATE = "        guard !indeterminate, machine.mustErase else { return }\n"
 
 # (label, code of the check that must fail, file, old, new, group). `old`
 # and `new` may be tuples of the same length: several replacements in the
@@ -254,7 +279,7 @@ BREAKS = [
     ("H15 forgetting leaves the phone's waiting publishes", "PK23b", SIM,
      "            set?.cancel(recipient: former)\n            paired = nil\n", "            paired = nil\n", "link-lifecycle"),
     ("H16 a failed save is always reported as a refusal", "PK26b", SIM,
-     SAY_QUEUED, SAY_QUEUED.replace("guard machine.unanswered > before else {", "guard false else {"), "link-failures"),
+     QUEUED, QUEUED.replace("guard machine.unanswered > before else {", "guard false else {"), "link-failures"),
     ("H17 a paired phone without its key dials anyway", "PM8b", SIM,
      "        if machine.currentPhase == .paired, !hasKey {\n", "        if false {\n", "sim"),
 
@@ -304,11 +329,11 @@ BREAKS = [
     ("H20 an owed erase is not tried by the host by itself", "PK28", SIM, "        reconcile()\n        serviceErasures()\n        drive()\n",
      "        reconcile()\n        drive()\n", "link-cleanup"),
     ("H21 an owed erase waits for a relay (unpaired)", "PK29", SIM, ERASE_GATE,
-     "        guard phase != .idle, phase != .paused, machine.mustErase, relaysUp > 0 else { return }\n", "link-cleanup"),
+     "        guard !indeterminate, machine.mustErase, relaysUp > 0 else { return }\n", "link-cleanup"),
     ("H22 an owed erase waits for a relay (paired)", "PK30", SIM, ERASE_GATE,
-     "        guard phase != .idle, phase != .paused, machine.mustErase, relaysUp > 0 else { return }\n", "link-cleanup"),
+     "        guard !indeterminate, machine.mustErase, relaysUp > 0 else { return }\n", "link-cleanup"),
     ("H23 an owed erase is tried only while paired", "PK28", SIM, ERASE_GATE,
-     "        guard phase == .paired, machine.mustErase else { return }\n", "link-cleanup"),
+     "        guard machine.currentPhase == .paired, machine.mustErase else { return }\n", "link-cleanup"),
     ("H24 a failed erase is tried again at every tick, with no schedule", "PK30c", SIM, ERASE_FAILED,
      "                    report(.problem(\"a chat could not be erased\"))\n                    continue\n", "link-cleanup"),
     # R2: the end of a pairing is acted on from the link's state.
@@ -318,13 +343,14 @@ BREAKS = [
     ("H26 a pairing that ended without an effect is not withdrawn from the relays", "PK31", SIM,
      "            set?.cancel(recipient: former)\n            paired = nil\n", "            paired = nil\n", "link-forget"),
     ("H27 a forget that failed is said to have succeeded", "PK32", SIM,
-     "        guard machine.currentPhase == .unpaired else {\n            report(.problem(\"the assistant could not be forgotten\"))\n            return false\n        }\n", "", "link-forget"),
+     "        default:\n            report(.problem(\"the assistant could not be forgotten\"))\n            return .unchanged\n",
+     "        default:\n            return .ended\n", "link-forget"),
     ("H28 the app is not told of a pairing that ended", "PK33", SIM, "            report(.unpaired)\n", "", "link-forget"),
     ("H29 the connections stay open after a pairing ended without an effect", "PK33", SIM,
      "            if set != nil { closeAt = clock.now().adding(seconds: 10) }\n", "", "link-forget"),
     # Beside the findings.
     ("H30 a numbered request queued after a failed save is reported as refused", "PK34", SIM,
-     REQUEST_QUEUED, REQUEST_QUEUED.replace("guard machine.unanswered > before else {", "guard false else {"), "link-recovery"),
+     QUEUED, QUEUED.replace("guard machine.unanswered > before else {", "guard false else {"), "link-recovery"),
     ("H31 a link file that could not be read is never read again", "PK35", SIM,
      "        guard !keyRead || machine.currentPhase == .paused else { return }\n", "        guard !keyRead else { return }\n", "link-recovery"),
     ("H32 the same at the start, with an erase owed", "PK36", SIM,
@@ -334,6 +360,76 @@ BREAKS = [
     ("H34 a device key that cannot be read is taken for no key", "PK37", SIM,
      "        case .unreadable:\n            keyRead = false\n            if readFailures == 0 { report(.problem(\"the device key cannot be read\")) }\n            postponeReading()\n            return\n",
      "        case .unreadable:\n            hasKey = false\n", "link-recovery"),
+
+    # ---- corrections after the second review (R6, R7 and their family): a
+    # host whose file cannot be read has no transport, and says "not known"
+    # R6: the relay set is ended while the pairing is not known.
+    ("H35 a phone whose file cannot be read keeps its relay connections", "PK40b", SIM, SUSPEND, "", "link-uncertain"),
+    ("H36 the same, seen in the outcome when the file says the pairing stands", "PK41b", SIM, SUSPEND, "", "link-uncertain"),
+    ("H37 the same, seen when a relay's authentication ends meanwhile (the pairing ended)", "PK42", SIM, SUSPEND, "", "link-uncertain"),
+    ("H38 the same (the pairing stands)", "PK43", SIM, SUSPEND, "", "link-uncertain"),
+    ("H39 the set is let go and not ended: it goes on by itself", "PK40b", SIM, "        set.shut()\n        report(.connectivity(up: 0))\n",
+     "        report(.connectivity(up: 0))\n", "link-uncertain"),
+    # (With no connection open, a set nobody refers to is freed, and its
+    # timers with it; a connection that is open keeps its line alive.)
+    ("P33 a set told to end at once only closes its queue", "PK42", SET,
+     "    func shut() {\n        loop.execute { self.end() }\n        inbox.finish()\n", "    func shut() {\n        inbox.finish()\n", "link-uncertain"),
+    ("H40 relays are dialled for whatever the file names, paired or not", "PK60", SIM,
+     "        } else if machine.currentPhase == .paired, set == nil {\n", "        } else if set == nil {\n", "link-siblings"),
+    ("H41 a pairing found standing after it was not known gets no connections again", "PK41c", SIM,
+     "        } else if machine.currentPhase == .paired, set == nil {\n", "        } else if false {\n", "link-uncertain"),
+    # R7: refused, taken, or not known yet.
+    ("H42 a forget whose save could not be read back is said to have left the pairing as it was", "PK40a", SIM,
+     "            report(.problem(\"it is not known yet whether the assistant was forgotten\"))\n            return .undetermined\n",
+     "            return .unchanged\n", "link-uncertain"),
+    ("H43 what became of a forget is never told", "PK40c", SIM,
+     "        if phase == .paused { pending = (.forget, machine.unanswered) }\n", "", "link-uncertain"),
+    ("H44 a forget that was not known is always said to have ended the pairing", "PK41c", SIM,
+     "            case .forget: taken = machine.currentPhase == .unpaired\n", "            case .forget: taken = true\n", "link-uncertain"),
+    ("H45 a request whose save could not be read back is said to be refused", "PK44", SIM, UNDETERMINED, "", "link-outcomes"),
+    ("H46 the same for a text", "PK46", SIM, UNDETERMINED, "", "link-outcomes"),
+    ("H47 an operation that was not known is always said to have been taken", "PK45", SIM,
+     "            case .text, .request: taken = machine.unanswered > pending.unansweredBefore\n",
+     "            case .text, .request: taken = true\n", "link-outcomes"),
+    ("H48 an operation that was not known is always said not to have been taken", "PK44", SIM,
+     "            case .text, .request: taken = machine.unanswered > pending.unansweredBefore\n",
+     "            case .text, .request: taken = false\n", "link-outcomes"),
+    ("H49 what became of an operation is never told", "PK46", SIM,
+     "            report(.determined(pending.operation, taken: taken))\n", "", "link-outcomes"),
+    ("H50 while the file cannot be read a further text or request is passed to the link", "PK44b", SIM,
+     "        guard !indeterminate else {\n            upkeep()\n            throw Failure.unreadable\n        }\n", "", "link-outcomes"),
+    ("H51 while the file cannot be read a forget is passed to the link", "PK44b", SIM,
+     "        guard !indeterminate else {\n            upkeep()\n            return .unreadable\n        }\n", "", "link-outcomes"),
+    # The family.
+    ("H52 what the link said before its file stopped being readable is still carried out", "PK58", SIM, VOID, "", "link-siblings"),
+    ("H53 a wrap that was being worked on when the file stopped being readable is remembered as seen", "PK59", SIM,
+     "        guard indeterminate else { return }\n        intake = LinkIntake()\n", "        guard indeterminate else { return }\n", "link-siblings"),
+    ("H54 a phone whose file cannot be read keeps reading and deleting what the relays deliver", "PK48", SIM, SUSPEND, "", "link-siblings"),
+    ("H55 the same while a pairing waits for its answer", "PK49", SIM, SUSPEND, "", "link-siblings"),
+    # (Two places keep an erase from a stale list: the erase driver's gate
+    # and the rule that voids effects. The break removes both.)
+    ("H56 an erase is tried from memory's list while the file cannot be read", "PK52", SIM, (ERASE_GATE, VOID),
+     ("        guard machine.mustErase else { return }\n", ""), "link-siblings"),
+    ("H57 a duty the file no longer has leaves its failures counted", "PK51", SIM,
+     "        if !machine.mustErase {\n            // (An erase whose record could not be saved, and was.)\n            eraseFailures = 0\n            eraseNotBefore = nil\n        }\n",
+     "", "link-siblings"),
+    # The assistant's host (the laboratory's).
+    ("H59 the assistant's host goes on from its memory after a save reported a failure", "PK55", SUPPORT,
+     "        machine.currentPhase == .ready && stores.disk.failedSaves == failuresSeen\n", "        machine.currentPhase == .ready\n", "link-assistant"),
+    ("H60 the assistant's host dials its relays over files that cannot be read", "PK57", SUPPORT,
+     "        guard machine.currentPhase == .ready, stores.disk.failedSaves == failures else {\n            dormant = true\n            return\n        }\n",
+     "", "link-assistant"),
+    ("H61 the assistant's host never recovers its link after a save reported a failure", "PK56", SUPPORT,
+     "        if dormant, ticker != nil {\n            revive()\n            return\n        }\n", "", "link-assistant"),
+    # The queue of connectivity changes.
+    ("S22 every change of connectivity that nobody took is kept", "PR9", SET, COALESCE, "", "frames"),
+    ("S23 a run of changes keeps only its last one: a loss of every connection is dropped", "PR10", SET,
+     "            if up > 0, wasDown { items.append(.connectivity(up: 0)) }\n", "", "frames"),
+    ("S24 changes are joined across what was delivered between them", "PR11", SET,
+     "            while case .connectivity(let earlier)? = items.last {\n                if earlier == 0 { wasDown = true }\n                items.removeLast()\n            }\n",
+     "            let wraps = items.filter { if case .wrap = $0 { return true }; return false }\n"
+     "            wasDown = items.contains { if case .connectivity(let earlier) = $0 { return earlier == 0 }; return false }\n"
+     "            items = wraps\n", "frames"),
 
     # ---- the simulator's files and the tools (PhoneSimCommand)
     ("F1 a file that cannot be read is an absent one", "PM10", COMMAND,

@@ -145,6 +145,12 @@ enum PhoneToolOutput {
 ///     pair <pairing code>     say <text>      request <control message JSON>
 ///     session                 forget          status        chat        quit
 ///
+/// A text, a request or "forget" has three outcomes, and each is printed
+/// as what it is: taken (no line of its own; `unpaired` for "forget"),
+/// refused (`error`), or not known yet (`unknown`: the save reported a
+/// failure and the file could not be read back; nothing must be asked
+/// again for it, and a `determined` line says later what became of it).
+///
 /// It dials `ws://` relays on the loopback interface only (the fake
 /// relay). A pairing code that names `wss://` relays is refused unless
 /// `--live` is given.
@@ -194,7 +200,13 @@ struct PhoneSimCommand: AsyncParsableCommand {
                 case "say": try await simulator.say(rest)
                 case "request": try await simulator.request(try ControlMessage(content: rest))
                 case "session": await simulator.openSession()
-                case "forget": await simulator.forget()
+                case "forget":
+                    switch await simulator.forget() {
+                    case .ended: break
+                    case .unchanged: PhoneToolOutput.line("error", [.init("what", .string("not forgotten: the pairing is as it was"))])
+                    case .undetermined: PhoneToolOutput.line("unknown", [.init("what", .string("forget")), .init("why", .string(PhoneSimCommand.unknown))])
+                    case .unreadable: PhoneToolOutput.line("error", [.init("what", .string(PhoneSimCommand.unreadable))])
+                    }
                 case "status": await status(simulator, event: "status")
                 case "chat":
                     let assistant = await simulator.snapshot().assistant ?? ""
@@ -209,6 +221,11 @@ struct PhoneSimCommand: AsyncParsableCommand {
                 default:
                     PhoneToolOutput.line("error", [.init("what", .string("unknown command"))])
                 }
+            } catch PhoneSimulator.Failure.undetermined {
+                // Not an error and not a refusal.
+                PhoneToolOutput.line("unknown", [.init("what", .string(word)), .init("why", .string(PhoneSimCommand.unknown))])
+            } catch PhoneSimulator.Failure.unreadable {
+                PhoneToolOutput.line("error", [.init("what", .string(PhoneSimCommand.unreadable))])
             } catch {
                 PhoneToolOutput.line("error", [.init("what", .string("\(error)"))])
             }
@@ -217,13 +234,16 @@ struct PhoneSimCommand: AsyncParsableCommand {
         try? await group.shutdownGracefully()
     }
 
+    static let unknown = "the save reported a failure and the file cannot be read back: not known yet whether it was taken; do not ask again, the outcome is reported"
+    static let unreadable = "the phone's files cannot be read: nothing was done; ask again later"
+
     private func status(_ simulator: PhoneSimulator, event: String) async {
         let snapshot = await simulator.snapshot()
         PhoneToolOutput.line(event, [
             .init("phase", .string("\(snapshot.phase)")), .init("reconciled", .bool(snapshot.reconciled)),
             .init("stored", .integer(snapshot.storedThrough)), .init("unanswered", .integer(Int64(snapshot.unanswered))),
             .init("relays", .integer(Int64(snapshot.relaysUp))), .init("sessions", .integer(Int64(snapshot.sessions))),
-            .init("erase", .bool(snapshot.mustErase)),
+            .init("erase", .bool(snapshot.mustErase)), .init("indeterminate", .bool(snapshot.indeterminate)),
         ])
     }
 
@@ -247,6 +267,15 @@ struct PhoneSimCommand: AsyncParsableCommand {
         case .connectivity(let up): PhoneToolOutput.line("relays", [.init("up", .integer(Int64(up)))])
         case .session(let count): PhoneToolOutput.line("session", [.init("count", .integer(Int64(count)))])
         case .problem(let what): PhoneToolOutput.line("problem", [.init("what", .string(what))])
+        case .determined(let operation, let taken):
+            var members: [LinkJSON.Member]
+            switch operation {
+            case .text(let text): members = [.init("what", .string("say")), .init("text", .string(text))]
+            case .request(let id): members = [.init("what", .string("request")), .init("id", .string(id))]
+            case .forget: members = [.init("what", .string("forget"))]
+            }
+            members.append(.init("taken", .bool(taken)))
+            PhoneToolOutput.line("determined", members)
         }
     }
 }

@@ -224,3 +224,47 @@ extension PhoneTransportSelftest {
         await server.stop()
     }
 }
+
+// The queue between a relay set and its owner, by itself (no socket, no
+// loop): changes of connectivity nobody took are kept as their result.
+extension PhoneTransportSelftest {
+    static func inboxChecks(_ log: TransportLog) async {
+        /// What a consumer takes, after the pushes: "c<up>" or "wrap".
+        func drained(_ pushes: [RelaySetEvent]) async -> (taken: [String], peak: Int) {
+            let inbox = RelayInbox()
+            for event in pushes { inbox.push(event) }
+            inbox.finish()
+            var taken: [String] = []
+            while let event = await inbox.next() {
+                switch event {
+                case .connectivity(let up): taken.append("c\(up)")
+                case .wrap: taken.append("wrap")
+                }
+            }
+            return (taken, inbox.peak)
+        }
+        var entropy = SystemEntropy()
+        let key = LinkSecretKey.generate(entropy: &entropy)
+        guard let event = try? Deletion.request(
+            eventIDs: [String(repeating: "a", count: 64)], ofKind: GiftWrap.durableKind, secret: key, now: 1_700_000_000, entropy: &entropy) else {
+            log.check("PR9 an event for the queue", false)
+            return
+        }
+        var cycles: [RelaySetEvent] = [.connectivity(up: 1)]
+        for _ in 0..<128 { cycles += [.connectivity(up: 0), .connectivity(up: 1)] }
+        let many = await drained(cycles)
+        log.check("PR9 128 losses and returns of every connection that nobody took wait as two entries, not 257: every connection was gone, and one is there now",
+                  many.taken == ["c0", "c1"] && many.peak == 2, "\(many)")
+        let never = await drained([.connectivity(up: 2), .connectivity(up: 1), .connectivity(up: 2), .connectivity(up: 1)])
+        let down = await drained([.connectivity(up: 2), .connectivity(up: 0)])
+        let again = await drained([.connectivity(up: 2), .connectivity(up: 0), .connectivity(up: 1), .connectivity(up: 2)])
+        log.check("PR10 a loss of every connection is never dropped from the queue and never made up: without one only the last count waits; with one, it and the count after it",
+                  never.taken == ["c1"] && never.peak == 1 && down.taken == ["c0"] && again.taken == ["c0", "c2"], "\(never) \(down) \(again)")
+        let mixed = await drained([
+            .connectivity(up: 1), .wrap(event, relay: 0), .connectivity(up: 0), .connectivity(up: 2), .wrap(event, relay: 1),
+            .connectivity(up: 1), .connectivity(up: 0),
+        ])
+        log.check("PR11 what was delivered between two changes keeps its place: only changes with nothing between them are joined",
+                  mixed.taken == ["c1", "wrap", "c0", "c2", "wrap", "c0"], "\(mixed)")
+    }
+}
