@@ -174,8 +174,14 @@ BREAKS = [
     ("P19 a stopped set keeps publishing", "PP18", SET,
      "    private func submit(_ transmission: Transmission) {\n        guard running else { return }\n",
      "    private func submit(_ transmission: Transmission) {\n", "publish"),
+    # (The window is checked where a launch is scheduled and where it
+    # runs: the break removes both.)
     ("P20 no window: every publish waits for its answer at once", "PF0", SET,
+     "        guard !launching, !ready.isEmpty, inFlight < RelaySet.maximumInFlight else { return }\n        launching = true\n"
+     "        loop.execute {\n            self.launching = false\n"
      "            guard self.running, !self.ready.isEmpty, self.inFlight < RelaySet.maximumInFlight else { return }\n",
+     "        guard !launching, !ready.isEmpty else { return }\n        launching = true\n"
+     "        loop.execute {\n            self.launching = false\n"
      "            guard self.running, !self.ready.isEmpty else { return }\n", "flow"),
     ("P21 a subscription that is still being served is ended after the first interval", "PP16c", SET,
      "            if self.readingPaused || frames != seen {\n", "            if self.readingPaused {\n", "publish"),
