@@ -741,6 +741,18 @@ def main():
     check("inbound-adapter-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-2500:])
 
+    # 3c5-quater-ter-ter. The phone as a channel inside the assistant (phone
+    # channel stage S5a): the production host of the link over real files
+    # and loopback relays, the real manager and the S1 core, and the
+    # experimental switch off. Hermetic; private scratch home and preference
+    # domain; it sets and unsets BRIGLIA_EXPERIMENTAL_PHONE for its children.
+    result = run_selftest([os.path.abspath(ADA), "__phone-channel-selftest"], capture_output=True,
+                          text=True, timeout=900)
+    failed = [line for line in result.stdout.splitlines() if line.startswith("✖")]
+    check("phone-channel-selftest", result.returncode == 0 and not failed
+          and result.stdout.count("phone channel checks passed") == 2,
+          ("\n".join(failed[:6]) or (result.stdout + result.stderr).strip()[-600:]))
+
     # 3c5-quater-quater. /status never lists unknown-charge incidents; one
     # "Paid work paused" line only with a spending limit while paid work is
     # paused; /spend keeps the full list. Private scratch home.
