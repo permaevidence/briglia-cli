@@ -76,8 +76,18 @@ extension ConversationManager: PhoneLinkCarriers {
     /// resend), its origin the app chat, and nothing starts before it is
     /// saved. It is never a command: `handleControlCommandIfNeeded` is not
     /// on this path.
+    ///
+    /// This path does not pass through the poll loop, which is what holds
+    /// Telegram off while the assistant's memory is being replaced
+    /// (`/deleteuserdata`, a Mind import, a settings change of the browser
+    /// menu) or an update has paused admission; like the app composer it
+    /// has those two guards of its own. A text that arrives then is not
+    /// stored and starts nothing: the outcome is "not known" (the stores
+    /// are being swapped), the phone is answered `unresolved`, and its
+    /// resend is a lookup.
     func savePhoneCarrier(id: String, text: String) async -> CarrierOutcome {
         guard let carrier = UUID(uuidString: id) else { return .saved(.refused(code: "carrier")) }
+        guard !admissionPaused, !isRestoringMind else { return .uncertain }
         let message = Message(id: carrier, role: .user, content: text, originChannel: PhoneLinkService.address)
         switch await acceptInbound(InboundItem(message: message, requireSavedCarrier: true), via: phoneInboundTransport) {
         case .startedTurn(saved: true):
@@ -114,8 +124,11 @@ extension ConversationManager: PhoneLinkCarriers {
     /// it, a restart loads it). One exception: until this process has
     /// written or recovered the queue file, that file is ahead of memory,
     /// and a carrier in it counts as found.
+    ///
+    /// While the stores are being replaced nothing is inferred from them.
     func lookupPhoneCarrier(id: String) -> LookupResult {
         guard let carrier = UUID(uuidString: id) else { return .absent }
+        guard !isRestoringMind else { return .unreadable }
         if pendingMidTurnMessages.contains(where: { $0.id == carrier }) {
             return .found(historyLoadFailure != nil ? .held : .queued)
         }

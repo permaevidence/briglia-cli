@@ -35,6 +35,14 @@ enum PhoneLinkRefusal: Error, Equatable {
     case link(LinkFailure)
     /// Not the app chat's address.
     case address
+    /// The relay addresses of a pairing offer: one of them is not an
+    /// address this build dials, or they are not the saved ones while a
+    /// phone is paired (it was told the saved ones; changing them is
+    /// stage S6).
+    case relays
+    /// The offer does not fit a pairing code (the name, the number of
+    /// addresses).
+    case offer
     /// Files and voice notes are stage S10.
     case notInThisStage
 }
@@ -85,6 +93,15 @@ enum PhoneLinkOutcome: Equatable {
 ///
 /// **Work is never an argument of its guard.** A piece of kept work is
 /// taken after the look, run, and its effects handed over as a value.
+///
+/// **The channel never throws.** `ConversationManager.sendText` parks a
+/// send its channel throws for and tries it again later, in a queue that
+/// stops at its first failure (it was made for Telegram's outages). A
+/// refusal of this host is never a matter of trying again from outside:
+/// what the files will allow later the host keeps itself (`held`), and
+/// what no later try can change (stopped, another chat id, the link's own
+/// no) is counted (`refusedSends`) and not repeated. The text is in the
+/// assistant's history either way.
 @MainActor
 final class PhoneLinkService: ChatChannel {
     nonisolated var kind: ChannelKind { .phone }
@@ -135,6 +152,8 @@ final class PhoneLinkService: ChatChannel {
         var undetermined: Bool
         var heldSends: Int
         var lostSends: Int
+        var refusedSends: Int
+        var retiredDeliveries: Int
         var markerFailures: Int
         var unknownWraps: Int
     }
@@ -185,6 +204,11 @@ final class PhoneLinkService: ChatChannel {
     private var setsMade = 0
     private var ticks = 0
     private var lostSends = 0
+    /// Sends of the channel that were refused for good (see the type's
+    /// comment).
+    private var refusedSends = 0
+    /// What a relay set that is no longer this host's still delivered.
+    private var retiredDeliveries = 0
     private var markerFailures = 0
 
     init(
@@ -221,19 +245,26 @@ final class PhoneLinkService: ChatChannel {
     }
 
     /// Ends this instance: from the first line on, no entry acts. The
-    /// relay set is let go before the wait.
+    /// relay set is ended in this step (`shut`, which revokes its authority
+    /// before it returns), not after the wait: `RelaySet.stop()` is an
+    /// asynchronous function of another executor, and what it does first
+    /// would otherwise happen a hop later. What the host kept to send is
+    /// memory of a link that ends here: it is dropped and counted, so a
+    /// later start of this instance sends only what the files hold.
     func stop() async {
         started = false
         epoch += 1
         pause = .stopped
         ticker?.cancel()
         ticker = nil
-        guard let set else { return }
+        lostSends += held.count
+        held = []
+        // (Whether this one was written is what the file says.)
+        undetermined = nil
+        let ending = set
         let pump = self.pump
-        self.set = nil
-        self.pump = nil
-        relaysUp = 0
-        await set.stop()
+        retire()
+        await ending?.stop()
         _ = await pump?.value
     }
 
@@ -356,13 +387,16 @@ final class PhoneLinkService: ChatChannel {
     /// A text for the app chat: appended to the outgoing log for every
     /// paired phone. It returns when the text is in the log's file, or is
     /// kept by this host to be written as soon as the files are known
-    /// again. It throws only for a refusal that no later try of this host
-    /// can change (stopped, another chat id, the link's own no): the
-    /// manager's Telegram-shaped parking is never asked to repeat a send
-    /// whose outcome is a matter of this host's files.
+    /// again, or was refused for good (stopped, another chat id, the
+    /// link's own no) and counted. It never throws: see the type's
+    /// comment.
     func sendText(chatId: String, text: String) async throws {
-        guard chatId == Self.chatId else { throw PhoneLinkRefusal.address }
-        try deliver(text, role: .assistant, only: nil)
+        do {
+            guard chatId == Self.chatId else { throw PhoneLinkRefusal.address }
+            try deliver(text, role: .assistant, only: nil)
+        } catch {
+            refusedSends += 1
+        }
     }
 
     /// Posts a text, or keeps it. Taken: done. Not known: `post` kept it
@@ -475,43 +509,69 @@ final class PhoneLinkService: ChatChannel {
 
     // MARK: Pairing, removal, wipe (no command in front of them in S5a)
 
-    /// Opens a pairing and returns the code a phone scans. The first offer
-    /// creates the assistant's key, saved before anything else; the relay
-    /// addresses are saved before the pairing is opened. nil: no pairing
-    /// was opened that a phone could use.
-    func pairingOffer(relays: [String], name: String) -> String? {
-        guard started else { return nil }
+    /// Opens a pairing and returns the code a phone scans.
+    ///
+    /// Nothing is written for an offer that could not be made: the
+    /// addresses and the name are tried on a dry offer first. The first
+    /// offer creates the assistant's key, saved before anything else (the
+    /// key store is read again first: "no key" is what it said at the last
+    /// recovery). The relay addresses are saved before the pairing is
+    /// opened, and only while no phone is paired: a paired phone was told
+    /// the saved addresses, and telling it others is stage S6. A failure
+    /// means no pairing was opened that a phone could use; asking again is
+    /// always safe (a new offer ends the former one).
+    func pairingOffer(relays: [String], name: String) -> Result<String, PhoneLinkRefusal> {
+        guard started else { return .failure(.stopped) }
+        guard relays.allSatisfy({ configuration.endpoint($0) != nil }) else { return .failure(.relays) }
+        var probe = SystemEntropy()
+        guard let dry = try? PairingOffer(
+            assistant: secret?.publicKey ?? LinkSecretKey.generate(entropy: &probe).publicKey, relays: relays,
+            secret: [UInt8](repeating: 0, count: PairingOffer.secretBytes), name: name,
+            expiresAt: clock.now().seconds + PairingOffer.lifetimeSeconds), (try? dry.payload()) != nil
+        else { return .failure(.offer) }
         if pause == .noKey {
-            var source = SystemEntropy()
-            let key = LinkSecretKey.generate(entropy: &source)
-            guard (try? keys.save(key)) != nil else { return nil }
+            switch keys.load() {
+            case .unreadable:
+                return .failure(.filesNotKnown)
+            case .value:
+                break
+            case .absent:
+                var source = SystemEntropy()
+                let key = LinkSecretKey.generate(entropy: &source)
+                guard (try? keys.save(key)) != nil else { return .failure(.storage) }
+            }
             revive()
         }
-        guard usable() else { return nil }
-        let moved = relayAddresses() != relays
+        guard usable(), let before = machine, let saved = relayAddresses() else { return .failure(.filesNotKnown) }
+        let moved = saved != relays
         if moved {
+            guard before.devices.isEmpty else { return .failure(.relays) }
             guard (try? disk.saveRelays(relays)) != nil else {
                 // (The disk counted the failure: the next look recovers.)
                 suspendIfUnknown()
-                return nil
+                return .failure(.storage)
             }
         }
-        guard usable(), var link = machine, let secret else { return nil }
-        guard let code = try? link.startPairing(now: clock.now(), entropy: &entropy),
-              let offer = try? PairingOffer(
-                assistant: secret.publicKey, relays: relays, secret: code, name: name,
-                expiresAt: clock.now().seconds + PairingOffer.lifetimeSeconds),
-              let payload = try? offer.payload() else {
+        guard usable(), var link = machine, let secret else { return .failure(.filesNotKnown) }
+        let code: [UInt8]
+        do {
+            code = try link.startPairing(now: clock.now(), entropy: &entropy)
             machine = link
+        } catch {
+            machine = link
+            guard disk.failedSaves != failuresSeen else { return .failure(.link(error as? LinkFailure ?? .notReady)) }
             suspendIfUnknown()
-            return nil
+            return .failure(.storage)
         }
-        machine = link
-        guard usable() else { return nil }
+        guard usable() else { return .failure(.filesNotKnown) }
+        guard let offer = try? PairingOffer(
+            assistant: secret.publicKey, relays: relays, secret: code, name: name,
+            expiresAt: clock.now().seconds + PairingOffer.lifetimeSeconds), let payload = try? offer.payload()
+        else { return .failure(.offer) }
         // The relay set follows the addresses just saved.
         if moved { retire() }
         plug()
-        return payload
+        return .success(payload)
     }
 
     /// Removes a phone.
@@ -538,6 +598,10 @@ final class PhoneLinkService: ChatChannel {
     func wipe() -> PhoneLinkOutcome {
         guard started else { return .refused(.stopped) }
         guard usable(), var link = machine else { return .refused(.filesNotKnown) }
+        // The link refuses a wipe while a handler of its own is alive. A
+        // link that was recovered while a text was inside the core knows
+        // of no handler, and the core has not returned: the host does.
+        guard !draining, waiting.isEmpty else { return .refused(.link(.busy)) }
         let before = link.wipeGeneration
         do {
             let effects = try link.wipe(now: clock.now(), entropy: &entropy)
@@ -578,7 +642,8 @@ final class PhoneLinkService: ChatChannel {
             started: started, epoch: epoch, pause: pause, phase: machine?.currentPhase, devices: machine?.devices ?? [],
             wipeGeneration: machine?.wipeGeneration ?? 0, relaysUp: relaysUp, hasSet: set != nil, waiting: waiting.count,
             counted: counted, paired: paired, unpaired: unpaired, recoveries: recoveries, setsMade: setsMade, ticks: ticks,
-            undetermined: undetermined != nil, heldSends: held.count, lostSends: lostSends, markerFailures: markerFailures,
+            undetermined: undetermined != nil, heldSends: held.count, lostSends: lostSends, refusedSends: refusedSends,
+            retiredDeliveries: retiredDeliveries, markerFailures: markerFailures,
             unknownWraps: intake.unknownWraps)
     }
 
@@ -588,12 +653,23 @@ final class PhoneLinkService: ChatChannel {
 
     func currentSetForTesting() -> RelaySet? { set }
 
+    /// Selftests only: an event as the pump of `source` hands it over.
+    func deliverForTesting(_ event: RelaySetEvent, from source: RelaySet) { handle(event, from: source) }
+
     var diskForTesting: PhoneLinkDisk { disk }
 
     // MARK: From the relays, and the clock
 
     private func handle(_ event: RelaySetEvent, from source: RelaySet) {
-        guard started, let set, set === source, usable(), var link = machine, let secret else { return }
+        guard started else { return }
+        // What a set that is no longer this host's still delivers (it had
+        // read it before it was ended) is dropped: it was read under a
+        // link that is gone.
+        guard let set, set === source else {
+            retiredDeliveries += 1
+            return
+        }
+        guard usable(), var link = machine, let secret else { return }
         switch event {
         case .connectivity(let up):
             relaysUp = up
@@ -652,6 +728,7 @@ final class PhoneLinkService: ChatChannel {
     /// each effect: once they are not known, the rest is void.
     private func run(_ effects: [AssistantEffect]) {
         suspendIfUnknown()
+        guard pause == nil else { return }
         reconcile()
         var queue = effects
         while !queue.isEmpty {

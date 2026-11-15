@@ -45,6 +45,12 @@ extension ConversationManager {
     func loadLastUserChannelAddress() {
         guard let data = Prefs.store.data(forKey: lastUserChannelDefaultsKey),
               let address = try? JSONDecoder().decode(ChannelAddress.self, from: data) else { return }
+        // Experimental phone channel: in this stage the phone is never the
+        // latest channel (routing is stage S5b), so a saved address of
+        // that kind is not this build's and is not adopted: ambient
+        // output would go to a channel that may not exist. Without it the
+        // answer is today's: Telegram.
+        guard address.kind != .phone else { return }
         lastUserChannelAddress = address
     }
 
