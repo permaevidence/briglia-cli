@@ -323,4 +323,61 @@ extension PhoneTransportSelftest {
         await c.set.stop()
         await server.stop()
     }
+
+    // MARK: What the owner asked comes before what a relay says next
+
+    /// An event loop reads its sockets before it runs what was queued for
+    /// it. A withdrawal, or the end of the set, that only waited in that
+    /// queue could be overtaken by a relay's answer to NIP-42
+    /// authentication, after which the session transmits what it kept.
+    /// These checks place the two in one step of the loop, in that order
+    /// (`deliverForTesting`), which timing alone cannot do.
+    static func publishOrdering(_ log: TransportLog, _ group: MultiThreadedEventLoopGroup) async {
+        var patient = TransportWorld.timing
+        patient.publishTimeout = .seconds(60)
+        patient.subscribeTimeout = .seconds(60)
+        for (code, end) in [("PP28", false), ("PP29", true)] {
+            let clock = PhoneLinkClock()
+            let (servers, endpoints) = await relayServers(1, group, clock)
+            guard let server = servers.first else {
+                log.check("\(code) a fake relay server starts", false)
+                continue
+            }
+            _ = await server.withRelay { $0.faults.requireAuth = true }
+            await server.setFaults { $0.holdAuth = true }
+            let a = TransportPeer(endpoints, group.next(), clock, timing: patient)
+            let other = TransportPeer(endpoints, group.next(), clock, timing: patient)
+            a.start()
+            let challenged = await transportEventually { await server.heldAuthCount() == 1 }
+            let text = "kept for authentication, then \(end ? "the set was ended" : "withdrawn") in the step in which the relay answered"
+            a.send(text, to: other.key)
+            let kept = await transportEventually(8) {
+                let relay = await a.set.status().relays[0]
+                return relay.kept == 1 && relay.unanswered == 0
+            }
+            let wrap = await server.currentStats().publishedIDs.last ?? ""
+            // The relay's answer to the authentication, as the relay would send it.
+            let answers = await server.heldAuthEventIDs().map { RelayFrame.ok(eventID: $0, accepted: true, message: "").encoded() }
+            let set = a.set
+            let recipient = other.key
+            await set.deliverForTesting(answers, relay: 0) {
+                if end { set.shut() } else { set.cancel(recipient: recipient) }
+            }
+            await transportPause(0.5)
+            let written = await server.currentStats().publishedIDs.filter { $0 == wrap }.count
+            let status = await set.status()
+            if end {
+                log.check("PP29 a set that was ended in the step in which a relay answered the authentication transmits nothing it kept: the end the owner asked comes before the relay's answer",
+                          challenged && kept && answers.count == 1 && wrap.count == 64 && written == 1 && status.waiting == 0,
+                          "challenged \(challenged) kept \(kept) answers \(answers.count) written \(written) waiting \(status.waiting)")
+            } else {
+                log.check("PP28 a publish withdrawn in the step in which a relay answered the authentication is not transmitted: the withdrawal the owner asked comes before the relay's answer",
+                          challenged && kept && answers.count == 1 && wrap.count == 64 && written == 1 && status.counters.ticketsCancelled == 1
+                            && status.relays[0].kept == 0,
+                          "challenged \(challenged) kept \(kept) answers \(answers.count) written \(written) \(status.counters)")
+            }
+            await a.set.stop()
+            await server.stop()
+        }
+    }
 }

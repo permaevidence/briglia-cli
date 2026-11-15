@@ -57,8 +57,10 @@ struct PhoneTransportSelftest: AsyncParsableCommand {
                 await PhoneTransportSelftest.publishChecks(log, group)
                 await PhoneTransportSelftest.publishLiveness(log, group)
                 await PhoneTransportSelftest.publishWithdrawal(log, group)
+                await PhoneTransportSelftest.publishOrdering(log, group)
             case "publish-liveness": await PhoneTransportSelftest.publishLiveness(log, group)
             case "publish-withdrawal": await PhoneTransportSelftest.publishWithdrawal(log, group)
+            case "publish-ordering": await PhoneTransportSelftest.publishOrdering(log, group)
             case "flow": await PhoneTransportSelftest.flowChecks(log, group)
             case "link": await PhoneTransportSelftest.linkChecks(log, group)
             // The parts of `link`, one at a time (for the deliberate breaks).

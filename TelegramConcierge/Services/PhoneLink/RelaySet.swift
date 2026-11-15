@@ -318,29 +318,81 @@ final class RelaySet: @unchecked Sendable {
 
     // MARK: From anywhere
 
-    func start() {
-        loop.execute {
-            guard !self.running else { return }
-            self.running = true
-            for line in self.lines { line.start() }
+    /// What the owner asks of the set, in the order it asked. The loop
+    /// applies all of it (`settle`) **before anything else it does**: not
+    /// only in its own turn in the loop's queue, but first thing whenever
+    /// a relay's frame is read, a connection comes or goes, or a timer
+    /// fires. An event loop reads its sockets before it runs what was
+    /// queued for it, so a withdrawal or an end that only waited in that
+    /// queue could be overtaken by a relay's answer that arrived after it
+    /// was asked (the answer to NIP-42 authentication, after which a
+    /// session transmits what it kept): what the owner withdrew, or the
+    /// work of a set it had ended, would still leave. With this, whatever
+    /// the owner asked before a frame is handled has taken effect when
+    /// the frame is handled.
+    private enum Ask {
+        case start
+        case transmit(Transmission)
+        case cancel(LinkPublicKey)
+        case delete([String])
+        case end
+    }
+
+    private let asksLock = NSLock()
+    private var asks: [Ask] = []
+
+    private func ask(_ request: Ask) {
+        asksLock.lock()
+        asks.append(request)
+        asksLock.unlock()
+        loop.execute { self.settle() }
+    }
+
+    /// On the loop: applies what the owner asked so far, in order.
+    private func settle() {
+        while true {
+            asksLock.lock()
+            let batch = asks
+            asks = []
+            asksLock.unlock()
+            guard !batch.isEmpty else { return }
+            for request in batch {
+                switch request {
+                case .start:
+                    guard !running else { continue }
+                    running = true
+                    for line in lines { line.start() }
+                case .transmit(let transmission): submit(transmission)
+                case .cancel(let recipient): withdraw(recipient: recipient)
+                case .delete(let wrapIDs): collectDeletions(wrapIDs)
+                case .end: end()
+                }
+            }
         }
+    }
+
+    func start() {
+        ask(.start)
     }
 
     /// Ends every connection and the queue. What waited is gone.
     func stop() async {
-        try? await loop.submit { self.end() }.get()
+        asksLock.lock()
+        asks.append(.end)
+        asksLock.unlock()
+        try? await loop.submit { self.settle() }.get()
         inbox.finish()
     }
 
-    /// The same, for an owner that cannot wait: when it returns, the end
-    /// is in the loop's queue behind what the loop was already doing, and
-    /// nothing the owner asks of the set afterwards is done. An owner that
-    /// no longer knows whether its pairing stands (its file cannot be
-    /// read) ends its set this way: no ticket is tried again, no relay is
-    /// dialled, no session transmits an event after authentication, no
-    /// deletion is requested, nothing more is read.
+    /// The same, for an owner that cannot wait. From the moment it
+    /// returns the set does nothing more for its owner: the end is applied
+    /// before the loop handles anything else (see `Ask`), so no ticket is
+    /// tried again, no relay is dialled, no session transmits an event
+    /// after authentication, no deletion is requested, nothing more is
+    /// read. An owner that no longer knows whether its pairing stands
+    /// (its file cannot be read) ends its set this way.
     func shut() {
-        loop.execute { self.end() }
+        ask(.end)
         inbox.finish()
     }
 
@@ -362,7 +414,7 @@ final class RelaySet: @unchecked Sendable {
 
     /// Wraps and publishes what a link wants transmitted.
     func transmit(_ transmission: Transmission) {
-        loop.execute { self.submit(transmission) }
+        ask(.transmit(transmission))
     }
 
     /// Nothing that was made for this key is published any more (it was
@@ -372,18 +424,20 @@ final class RelaySet: @unchecked Sendable {
     /// ephemeral transmission. What is transmitted to the key after this
     /// call (a farewell) is new work and is published.
     func cancel(recipient: LinkPublicKey) {
-        loop.execute {
-            for key in self.order where LinkText.same(self.tickets[key]?.transmission.recipient.hex ?? "", recipient.hex) {
-                self.retire(key)
-                self.counters.ticketsCancelled += 1
-            }
-            for index in self.handed.indices {
-                for (eventID, entry) in self.handed[index] where entry.recipient.map({ LinkText.same($0, recipient.hex) }) == true {
-                    self.withdraw(eventID, relay: index)
-                }
-            }
-            self.launchReady()
+        ask(.cancel(recipient))
+    }
+
+    private func withdraw(recipient: LinkPublicKey) {
+        for key in order where LinkText.same(tickets[key]?.transmission.recipient.hex ?? "", recipient.hex) {
+            retire(key)
+            counters.ticketsCancelled += 1
         }
+        for index in handed.indices {
+            for (eventID, entry) in handed[index] where entry.recipient.map({ LinkText.same($0, recipient.hex) }) == true {
+                withdraw(eventID, relay: index)
+            }
+        }
+        launchReady()
     }
 
     /// Asks the relays to forget wraps this end has processed (NIP-09; plan
@@ -393,16 +447,19 @@ final class RelaySet: @unchecked Sendable {
     /// wrap a moment after another one has it by then. The owner also
     /// names a wrap again when a relay delivers it once more.
     func requestDeletion(of wrapIDs: [String]) {
-        loop.execute {
-            guard self.running else { return }
-            for id in wrapIDs where !self.deletions.contains(id) { self.deletions.append(id) }
-            if self.deletions.count > RelaySet.maximumDeletions { self.deletions.removeFirst(self.deletions.count - RelaySet.maximumDeletions) }
-            guard !self.deletions.isEmpty, self.deletionTask == nil else { return }
-            self.deletionTask = self.loop.scheduleTask(in: self.timing.deletionDelay) { [weak self] in self?.flushDeletions() }
-        }
+        ask(.delete(wrapIDs))
+    }
+
+    private func collectDeletions(_ wrapIDs: [String]) {
+        guard running else { return }
+        for id in wrapIDs where !deletions.contains(id) { deletions.append(id) }
+        if deletions.count > RelaySet.maximumDeletions { deletions.removeFirst(deletions.count - RelaySet.maximumDeletions) }
+        guard !deletions.isEmpty, deletionTask == nil else { return }
+        deletionTask = loop.scheduleTask(in: timing.deletionDelay) { [weak self] in self?.flushDeletions() }
     }
 
     private func flushDeletions() {
+        settle()
         deletionTask = nil
         guard running else { return }
         while !deletions.isEmpty {
@@ -417,7 +474,21 @@ final class RelaySet: @unchecked Sendable {
     }
 
     func status() async -> Status {
-        (try? await loop.submit { self.snapshot() }.get()) ?? Status(relays: [], counters: Counters(), waiting: 0, inboxPeak: 0)
+        (try? await loop.submit {
+            self.settle()
+            return self.snapshot()
+        }.get()) ?? Status(relays: [], counters: Counters(), waiting: 0, inboxPeak: 0)
+    }
+
+    /// Test seam, called by nothing else: on the loop, in one step,
+    /// `before` runs and then `frames` are handled as if relay `index` had
+    /// just sent them. A check uses it to place an owner's request between
+    /// two things the loop does, which timing alone cannot do.
+    func deliverForTesting(_ frames: [String], relay index: Int, after before: @escaping @Sendable () -> Void) async {
+        try? await loop.submit {
+            before()
+            for frame in frames { self.received(Array(frame.utf8), from: index) }
+        }.get()
     }
 
     /// The next thing the relays delivered; nil once the set was stopped.
@@ -447,6 +518,8 @@ final class RelaySet: @unchecked Sendable {
     }
 
     private func lineUp(_ index: Int) {
+        settle()
+        guard running else { return }
         caughtUp[index] = false
         silences[index] = 0
         connections[index] += 1
@@ -471,6 +544,7 @@ final class RelaySet: @unchecked Sendable {
     /// subscription is not kept for them.
     private func watchSubscription(_ index: Int, _ connection: Int, seen: Int) {
         loop.scheduleTask(in: timing.subscribeTimeout) { [weak self] in
+            self?.settle()
             guard let self, self.running, self.connections[index] == connection, self.lines[index].isUp, !self.caughtUp[index] else { return }
             let events = self.delivered[index]
             if self.readingPaused || events != seen {
@@ -489,6 +563,7 @@ final class RelaySet: @unchecked Sendable {
     }
 
     private func lineDown(_ index: Int) {
+        settle()
         sessions[index].connectionDown()
         forgetHanded(index)
         caughtUp[index] = false
@@ -502,6 +577,8 @@ final class RelaySet: @unchecked Sendable {
     }
 
     private func received(_ bytes: [UInt8], from index: Int) {
+        // What the owner asked before this frame was read comes first.
+        settle()
         guard running else { return }
         perform(sessions[index].received(bytes, secret: identity, now: clock.now(), entropy: &entropy), index)
     }
@@ -621,6 +698,7 @@ final class RelaySet: @unchecked Sendable {
     /// waits for. A relay that keeps a connection and answers nothing has
     /// its connection ended and made again.
     private func expired(_ eventID: String, _ index: Int, _ serial: Int) {
+        settle()
         guard running, let entry = handed[index][eventID], entry.serial == serial else { return }
         handed[index][eventID] = nil
         sessions[index].abandon(eventID)
@@ -682,6 +760,7 @@ final class RelaySet: @unchecked Sendable {
         launching = true
         loop.execute {
             self.launching = false
+            self.settle()
             guard self.running, !self.ready.isEmpty, self.inFlight < RelaySet.maximumInFlight else { return }
             self.launch(self.ready.removeFirst())
             self.launchReady()
@@ -698,7 +777,10 @@ final class RelaySet: @unchecked Sendable {
         guard !takers.isEmpty else {
             // Nothing was tried: the delay does not grow for it. (A relay
             // that comes back launches the ticket at once anyway.)
-            ticket.timer = loop.scheduleTask(in: delay(after: ticket.wraps + 1)) { [weak self] in self?.attempt(key) }
+            ticket.timer = loop.scheduleTask(in: delay(after: ticket.wraps + 1)) { [weak self] in
+                self?.settle()
+                self?.attempt(key)
+            }
             tickets[key] = ticket
             return
         }
@@ -733,7 +815,10 @@ final class RelaySet: @unchecked Sendable {
         ticket.timer?.cancel()
         for (index, wrapID) in ticket.awaiting { withdraw(wrapID, relay: index) }
         ticket.awaiting = [:]
-        ticket.timer = loop.scheduleTask(in: delay(after: ticket.wraps)) { [weak self] in self?.attempt(key) }
+        ticket.timer = loop.scheduleTask(in: delay(after: ticket.wraps)) { [weak self] in
+            self?.settle()
+            self?.attempt(key)
+        }
         tickets[key] = ticket
         // Its place among the publishes that wait for an answer is free.
         launchReady()

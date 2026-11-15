@@ -100,6 +100,8 @@ final class FakeRelayServer: @unchecked Sendable {
     private var clients: [ObjectIdentifier: (channel: Channel, client: Int)] = [:]
     private var heldBack: [(bytes: [UInt8], client: Int)] = []
     private var heldAuth: [(bytes: [UInt8], client: Int)] = []
+    /// The events clients published, accepted or not (the newest 512).
+    private var seen: [NostrEvent] = []
     private var paused = false
 
     /// `tls`: a certificate chain and key (PEM) make it a `wss://` server.
@@ -246,6 +248,22 @@ final class FakeRelayServer: @unchecked Sendable {
         }.get()
     }
 
+    /// The events clients published and this server has read, whether
+    /// the relay accepted them or not (the newest 512).
+    func publishedEvents() async -> [NostrEvent] {
+        (try? await loop.submit { self.seen }.get()) ?? []
+    }
+
+    /// The ids of the NIP-42 events that are kept back.
+    func heldAuthEventIDs() async -> [String] {
+        (try? await loop.submit {
+            self.heldAuth.compactMap { item in
+                if case .authenticate(let event)? = try? ClientFrame(frame: item.bytes) { return event.id }
+                return nil
+            }
+        }.get()) ?? []
+    }
+
     /// How many NIP-42 answers are kept back.
     func heldAuthCount() async -> Int {
         (try? await loop.submit { self.heldAuth.count }.get()) ?? 0
@@ -371,6 +389,8 @@ final class FakeRelayServer: @unchecked Sendable {
         if case .publish(let event)? = try? ClientFrame(frame: bytes) {
             stats.publishedIDs.append(event.id)
             if stats.publishedIDs.count > 4_096 { stats.publishedIDs.removeFirst() }
+            seen.append(event)
+            if seen.count > 512 { seen.removeFirst() }
             if faults.silentToPublishes { return }
             if faults.refuseNext > 0 {
                 faults.refuseNext -= 1

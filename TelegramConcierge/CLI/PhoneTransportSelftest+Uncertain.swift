@@ -208,10 +208,28 @@ extension PhoneTransportSelftest {
             }
             let text = "typed, then a forget was not known while the relay was authenticating (\(code))"
             _ = try? await phone.simulator.say(text)
-            let kept = await transportEventually(8) {
+            // The relay has read the text's wrap, and so refused it (it
+            // authenticates nobody yet): from here on the text can reach
+            // the relay only if the phone transmits it again. Without this
+            // the check would also "fail" on bytes that left the phone
+            // before the forget and were read by the relay after it had
+            // authenticated the connection, which nobody can take back.
+            let secret = world.stores.secret
+            let now = world.clock.now().seconds
+            let refused = await transportEventually(8) {
+                let events = await server.publishedEvents()
+                return events.contains { event in
+                    guard let opened = try? GiftWrap.unwrap(event, recipient: secret, now: now, acceptSigner: { _ in true }) else { return false }
+                    return opened.rumor.content.contains(text)
+                }
+            }
+            // …and the phone has heard every refusal: its session keeps
+            // what it was refused for the time after authentication.
+            let waiting = await transportEventually(8) {
                 guard let relay = await phone.simulator.relayStatus()?.relays.first else { return false }
                 return relay.kept >= 1 && relay.unanswered == 0
             }
+            let kept = refused && waiting
             phone.store.disk.fail(.app, fault)
             phone.store.disk.makeUnreadable(.app, true)
             let outcome = await phone.simulator.forget()
@@ -234,7 +252,7 @@ extension PhoneTransportSelftest {
                 let later = await published(world, for: world.stores.secret)
                 log.check("\(code) a forget not known while a text waits for a relay's authentication (the save \(name(fault))): the relay authenticates, and the text is published neither then nor after the file said the pairing ended",
                           quiet && ended && !later.contains { $0.contains(text) } && !world.stores.texts.contains(text),
-                          "challenged \(challenged) kept \(kept) outcome \(outcome) no set \(noSet) open \(open) ended \(ended)")
+                          "challenged \(challenged) kept \(kept) outcome \(outcome) no set \(noSet) open \(open) ended \(ended) published meanwhile \(left.filter { $0.contains(text) }.count) later \(later.filter { $0.contains(text) }.count) accepted \(world.stores.texts.contains(text))")
             } else {
                 let delivered = await transportEventually {
                     let snapshot = await phone.simulator.snapshot()
@@ -243,7 +261,7 @@ extension PhoneTransportSelftest {
                 await transportPause(0.4)
                 log.check("\(code) the same when the save \(name(fault)): nothing is published while it is not known; when the file says the pairing stands, the text is delivered once",
                           quiet && delivered && world.stores.texts.filter { $0 == text }.count == 1,
-                          "challenged \(challenged) kept \(kept) outcome \(outcome) no set \(noSet) open \(open) delivered \(delivered) \(world.stores.texts.suffix(2))")
+                          "challenged \(challenged) kept \(kept) outcome \(outcome) no set \(noSet) open \(open) delivered \(delivered) published meanwhile \(left.filter { $0.contains(text) }.count) \(world.stores.texts.suffix(2))")
             }
             await world.stop()
         }

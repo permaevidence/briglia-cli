@@ -110,11 +110,11 @@ PONG_GUARD = """            guard context.channel.isWritable else {
                 return
             }
 """
-CANCEL_HANDED = """            for index in self.handed.indices {
-                for (eventID, entry) in self.handed[index] where entry.recipient.map({ LinkText.same($0, recipient.hex) }) == true {
-                    self.withdraw(eventID, relay: index)
-                }
+CANCEL_HANDED = """        for index in handed.indices {
+            for (eventID, entry) in handed[index] where entry.recipient.map({ LinkText.same($0, recipient.hex) }) == true {
+                withdraw(eventID, relay: index)
             }
+        }
 """
 ERASE_GATE = "        guard !indeterminate, machine.mustErase else { return }\n"
 
@@ -209,8 +209,8 @@ BREAKS = [
     ("P8 an ephemeral transmission is kept like a stored one", "PP10", SET,
      "        guard transmission.delivery == .durable else {\n", "        guard true else {\n", "publish"),
     ("P9 withdrawing a recipient withdraws everybody's", "PP11", SET,
-     "            for key in self.order where LinkText.same(self.tickets[key]?.transmission.recipient.hex ?? \"\", recipient.hex) {\n",
-     "            for key in self.order {\n", "publish"),
+     "        for key in order where LinkText.same(tickets[key]?.transmission.recipient.hex ?? \"\", recipient.hex) {\n",
+     "        for key in order {\n", "publish"),
     ("P10 rate-limited is an ordinary refusal", "PP5", SET, "            if reason == .rateLimited { lines[index].drop(.rateLimited) }\n", "", "publish"),
     ("P11 a relay that answers nothing keeps its connection", "PP14", SET,
      "        if silences[index] >= RelaySet.silentPublishes { lines[index].drop(.silent) }\n", "", "publish"),
@@ -235,10 +235,10 @@ BREAKS = [
     # runs: the break removes both.)
     ("P20 no window: every publish waits for its answer at once", "PF0", SET,
      "        guard !launching, !ready.isEmpty, inFlight < RelaySet.maximumInFlight else { return }\n        launching = true\n"
-     "        loop.execute {\n            self.launching = false\n"
+     "        loop.execute {\n            self.launching = false\n            self.settle()\n"
      "            guard self.running, !self.ready.isEmpty, self.inFlight < RelaySet.maximumInFlight else { return }\n",
      "        guard !launching, !ready.isEmpty else { return }\n        launching = true\n"
-     "        loop.execute {\n            self.launching = false\n"
+     "        loop.execute {\n            self.launching = false\n            self.settle()\n"
      "            guard self.running, !self.ready.isEmpty else { return }\n", "flow"),
     ("P21 a subscription that is still being served is ended after the first interval", "PP16c", SET,
      "            if self.readingPaused || events != seen {\n", "            if self.readingPaused {\n", "publish"),
@@ -373,7 +373,7 @@ BREAKS = [
     # (With no connection open, a set nobody refers to is freed, and its
     # timers with it; a connection that is open keeps its line alive.)
     ("P33 a set told to end at once only closes its queue", "PK42", SET,
-     "    func shut() {\n        loop.execute { self.end() }\n        inbox.finish()\n", "    func shut() {\n        inbox.finish()\n", "link-uncertain"),
+     "    func shut() {\n        ask(.end)\n        inbox.finish()\n", "    func shut() {\n        inbox.finish()\n", "link-uncertain"),
     ("H40 relays are dialled for whatever the file names, paired or not", "PK60", SIM,
      "        } else if machine.currentPhase == .paired, set == nil {\n", "        } else if set == nil {\n", "link-siblings"),
     ("H41 a pairing found standing after it was not known gets no connections again", "PK41c", SIM,
@@ -430,6 +430,11 @@ BREAKS = [
      "", "link-assistant"),
     ("H61 the assistant's host never recovers its link after a save reported a failure", "PK56", SUPPORT,
      "        if dormant, ticker != nil {\n            revive()\n            return\n        }\n", "", "link-assistant"),
+    # What the owner asked comes before what a relay says next.
+    ("P34 a withdrawal waits in the loop's queue behind a relay's answer that was read first", "PP28", SET,
+     "        // What the owner asked before this frame was read comes first.\n        settle()\n", "", "publish-ordering"),
+    ("P35 the end of a set waits in the loop's queue behind a relay's answer that was read first", "PP29", SET,
+     "        // What the owner asked before this frame was read comes first.\n        settle()\n", "", "publish-ordering"),
     # The queue of connectivity changes.
     ("S22 every change of connectivity that nobody took is kept", "PR9", SET, COALESCE, "", "frames"),
     ("S23 a run of changes keeps only its last one: a loss of every connection is dropped", "PR10", SET,
