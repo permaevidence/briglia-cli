@@ -20,6 +20,36 @@ extension PhoneTransportSelftest {
         await linkEntriesKey(log, group)
         await linkEntriesStartPaired(log, group)
         await linkEntriesStartPairing(log, group)
+        await linkEntriesStopped(log, group)
+    }
+
+    /// The app is stopped while its ticker sleeps. Ending a sleeping
+    /// ticker wakes it, and what it does next is a tick: one that begins
+    /// after `stop()` set its mark. The phone ticks once an hour here, so
+    /// that tick is the only one. The link's file could not be read when
+    /// the app was started again and can be read now, and the time to
+    /// read it again has come: a tick of a running host would read it,
+    /// find the pairing and dial.
+    static func linkEntriesStopped(_ log: TransportLog, _ group: MultiThreadedEventLoopGroup) async {
+        guard let world = await slowWorld(log, group, "PK76", keep: true) else { return }
+        let phone = world.phones[0]
+        phone.store.disk.makeUnreadable(.app, true)
+        await phone.simulator.start()
+        let before = await phone.simulator.snapshot()
+        let noSet = await phone.simulator.relayStatus() == nil
+        phone.store.disk.makeUnreadable(.app, false)
+        world.clock.advance(seconds: 600)
+        let gone = await transportEventually(8) { await world.servers[0].currentStats().open == 1 }
+        let accepted = await world.servers[0].currentStats().accepted
+        await phone.simulator.stop()
+        await transportPause(0.6)
+        let after = await phone.simulator.snapshot()
+        let stillNoSet = await phone.simulator.currentSet() == nil
+        let dialled = await world.servers[0].currentStats().accepted - accepted
+        log.check("PK76 the app is stopped while its ticker sleeps: the tick that wakes for it does nothing. The file it could read again is not read, no relay set is made and no relay is dialled",
+                  before.indeterminate && noSet && gone && after.indeterminate && after.ticks == before.ticks && stillNoSet && dialled == 0,
+                  "unknown \(before.indeterminate)/\(after.indeterminate) ticks \(before.ticks)/\(after.ticks) no set \(noSet)/\(stillNoSet) dialled \(dialled)")
+        await world.stop()
     }
 
     static func linkAssistantEntries(_ log: TransportLog, _ group: MultiThreadedEventLoopGroup) async {

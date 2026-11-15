@@ -230,6 +230,62 @@ extension PhoneTransportSelftest {
                   made == .made && handedBefore == 1 && after?.counters.relayTimeouts == 0 && after?.counters.unanswered == 0
                     && after?.relays[0].handed == 0 && after?.waiting == 0 && after?.relays[0].up == false,
                   "arranged \(made) handed before \(handedBefore) timeouts \(String(describing: after?.counters.relayTimeouts)) handed \(String(describing: after?.relays[0].handed)) waiting \(String(describing: after?.waiting))")
+
+        // The watch on a subscription the relay does not serve, in the
+        // same place: the connection is not given up for it.
+        var watch = patient
+        watch.subscribeTimeout = .milliseconds(1_500)
+        made = .never
+        after = nil
+        for _ in 0..<3 where made != .made {
+            guard let server = try? FakeRelayServer(loop: group.next(), clock: clock), (try? await server.start()) != nil,
+                  let endpoint = try? RelayEndpoint(loopback: await server.address()) else { break }
+            await server.setFaults { $0.deafToRequests = true }
+            let set = RelaySet(endpoints: [endpoint], identity: LinkSecretKey.generate(entropy: &entropy), loop: loop, timing: watch, clock: clock)
+            set.start()
+            // (The watch starts when the connection comes up.)
+            made = await endInsideBatch(set, least: 1.5, most: 1.5) {
+                let relay = await set.status().relays[0]
+                return relay.up && !relay.caughtUp
+            }
+            after = await set.status()
+            await set.stop()
+            await server.stop()
+        }
+        var health = after?.relays[0].line ?? RelayLine.Health()
+        log.check("PP41 the watch on an unserved subscription, due in the batch in which the owner ended the set, does nothing: the connection is not given up as unserved",
+                  made == .made && health.connects == 1 && health.failures == 0 && health.lastCause == nil && after?.relays[0].up == false,
+                  "arranged \(made) connects \(health.connects) failures \(health.failures) cause \(String(describing: health.lastCause))")
+
+        // The timer of collected deletion requests, in the same place: no
+        // deletion request is made.
+        var collecting = patient
+        collecting.deletionDelay = .milliseconds(1_500)
+        made = .never
+        after = nil
+        for _ in 0..<3 where made != .made {
+            guard let server = try? FakeRelayServer(loop: group.next(), clock: clock), (try? await server.start()) != nil,
+                  let endpoint = try? RelayEndpoint(loopback: await server.address()) else { break }
+            let set = RelaySet(endpoints: [endpoint], identity: LinkSecretKey.generate(entropy: &entropy), loop: loop, timing: collecting, clock: clock)
+            set.start()
+            _ = await transportEventually(8) {
+                let relay = await set.status().relays[0]
+                return relay.up && relay.caughtUp
+            }
+            set.requestDeletion(of: [String(repeating: "d", count: 64)])
+            // (`status` applies what was asked: the timer runs from then.)
+            made = await endInsideBatch(set, least: 1.5, most: 1.5) {
+                _ = await set.status()
+                return true
+            }
+            after = await set.status()
+            await set.stop()
+            await server.stop()
+        }
+        health = after?.relays[0].line ?? RelayLine.Health()
+        log.check("PP42 the timer of the collected deletion requests, due in the batch in which the owner ended the set, does nothing: no deletion request is made",
+                  made == .made && after?.counters.deletionsRequested == 0 && after?.relays[0].handed == 0 && after?.relays[0].up == false,
+                  "arranged \(made) deletions \(String(describing: after?.counters.deletionsRequested)) handed \(String(describing: after?.relays[0].handed))")
         try? await own.shutdownGracefully()
     }
 }
