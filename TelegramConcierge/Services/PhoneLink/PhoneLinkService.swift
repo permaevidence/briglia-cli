@@ -133,6 +133,7 @@ final class PhoneLinkService: ChatChannel {
         var setsMade: Int
         var ticks: Int
         var undetermined: Bool
+        var heldSends: Int
         var lostSends: Int
         var markerFailures: Int
         var unknownWraps: Int
@@ -171,6 +172,11 @@ final class PhoneLinkService: ChatChannel {
     /// A send whose own save reported a failure while the files could not
     /// be read back: decided at the next readable recovery.
     private var undetermined: (text: String, role: LinkEnvelope.Role, only: LinkPublicKey?, counters: [String: Int64])?
+    /// Sends that were refused only because the files were not known, or
+    /// because a save failed and nothing was written (see `deliver`).
+    private var held: [(text: String, role: LinkEnvelope.Role, only: LinkPublicKey?)] = []
+    private var determining = false
+    static let maximumHeldSends = 64
 
     private var counted: [String: Int] = [:]
     private var paired = 0
@@ -222,7 +228,6 @@ final class PhoneLinkService: ChatChannel {
         pause = .stopped
         ticker?.cancel()
         ticker = nil
-        waiting = []
         guard let set else { return }
         let pump = self.pump
         self.set = nil
@@ -334,7 +339,6 @@ final class PhoneLinkService: ChatChannel {
         pause = .failedSave
         if case .paused(let file)? = machine?.currentPhase { pause = .file(file) }
         epoch += 1
-        waiting = []
         intake = LinkIntake()
         retire()
     }
@@ -350,12 +354,38 @@ final class PhoneLinkService: ChatChannel {
     // MARK: Outgoing: the channel
 
     /// A text for the app chat: appended to the outgoing log for every
-    /// paired phone. Returns once the text is in the log's file. It throws
-    /// only when nothing was written (the manager may then send it again);
-    /// an outcome that is not known does not throw (see `post`).
+    /// paired phone. It returns when the text is in the log's file, or is
+    /// kept by this host to be written as soon as the files are known
+    /// again. It throws only for a refusal that no later try of this host
+    /// can change (stopped, another chat id, the link's own no): the
+    /// manager's Telegram-shaped parking is never asked to repeat a send
+    /// whose outcome is a matter of this host's files.
     func sendText(chatId: String, text: String) async throws {
         guard chatId == Self.chatId else { throw PhoneLinkRefusal.address }
-        if case .refused(let why) = post(text) { throw why }
+        try deliver(text, role: .assistant, only: nil)
+    }
+
+    /// Posts a text, or keeps it. Taken: done. Not known: `post` kept it
+    /// to be decided. Refused because the files are not known, or because
+    /// a save failed and nothing was written: kept here, in order, and
+    /// posted after the next recovery that ends usable (asked for at the
+    /// next tick). What is kept is memory (at most 64 texts; the oldest
+    /// gives way and is counted): if the process ends first the phone does
+    /// not get the text, which is in the assistant's history all the same.
+    private func deliver(_ text: String, role: LinkEnvelope.Role, only: LinkPublicKey?) throws {
+        switch post(text, role: role, only: only) {
+        case .taken, .unknown:
+            return
+        case .refused(.filesNotKnown), .refused(.storage):
+            if held.count >= Self.maximumHeldSends {
+                held.removeFirst()
+                lostSends += 1
+            }
+            held.append((text, role, only))
+            recoverSoon = true
+        case .refused(let why):
+            throw why
+        }
     }
 
     func sendPhoto(chatId: String, imageData: Data, caption: String?, mimeType: String) async throws {
@@ -415,15 +445,31 @@ final class PhoneLinkService: ChatChannel {
     }
 
     /// After a recovery that ended usable: the send whose outcome was not
-    /// known is decided from the files. Written: nothing to do. Not
-    /// written: it is posted now.
+    /// known is decided from the files (written: nothing to do; not
+    /// written: it goes first among what is kept), then what was kept is
+    /// posted, one text at a time, each after its own look at the files
+    /// (`post`). The first that cannot be written ends the pass and stays.
     private func determine() {
-        guard pause == nil, let pending = undetermined, let link = machine else { return }
-        undetermined = nil
-        if wasWritten(since: pending.counters, in: link) { return }
-        switch post(pending.text, role: pending.role, only: pending.only) {
-        case .taken, .unknown: break
-        case .refused: lostSends += 1
+        guard !determining, pause == nil, let link = machine else { return }
+        determining = true
+        defer { determining = false }
+        if let pending = undetermined {
+            undetermined = nil
+            if !wasWritten(since: pending.counters, in: link) { held.insert((pending.text, pending.role, pending.only), at: 0) }
+        }
+        while pause == nil, !held.isEmpty {
+            let next = held.removeFirst()
+            switch post(next.text, role: next.role, only: next.only) {
+            case .taken, .unknown:
+                continue
+            case .refused(.filesNotKnown), .refused(.storage):
+                held.insert(next, at: 0)
+                recoverSoon = true
+                return
+            case .refused:
+                // The link's own no (the phone it was for is gone).
+                lostSends += 1
+            }
         }
     }
 
@@ -532,7 +578,7 @@ final class PhoneLinkService: ChatChannel {
             started: started, epoch: epoch, pause: pause, phase: machine?.currentPhase, devices: machine?.devices ?? [],
             wipeGeneration: machine?.wipeGeneration ?? 0, relaysUp: relaysUp, hasSet: set != nil, waiting: waiting.count,
             counted: counted, paired: paired, unpaired: unpaired, recoveries: recoveries, setsMade: setsMade, ticks: ticks,
-            undetermined: undetermined != nil, lostSends: lostSends, markerFailures: markerFailures,
+            undetermined: undetermined != nil, heldSends: held.count, lostSends: lostSends, markerFailures: markerFailures,
             unknownWraps: intake.unknownWraps)
     }
 
@@ -731,6 +777,6 @@ final class PhoneLinkService: ChatChannel {
         let effects = after.finishEffect(item, outcome: .signIn, now: clock.now(), entropy: &entropy)
         machine = after
         run(effects)
-        if let reply { post(reply, role: .notice, only: item.device) }
+        if let reply { try? deliver(reply, role: .notice, only: item.device) }
     }
 }

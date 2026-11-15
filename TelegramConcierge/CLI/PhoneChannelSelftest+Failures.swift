@@ -39,25 +39,26 @@ extension PhoneChannelSelftest {
         let dark = world.service.snapshot()
         let saves = world.disk.activity.saves
         let further = world.service.post("asked while not known")
-        var thrown = false
-        do { try await world.service.sendText(chatId: PhoneLinkService.chatId, text: "also while not known") } catch {
-            thrown = (error as? PhoneLinkRefusal) == .filesNotKnown
+        var kept = true
+        do { try await world.service.sendText(chatId: PhoneLinkService.chatId, text: "sent through the channel while not known") } catch {
+            kept = false
         }
+        kept = kept && world.service.snapshot().heldSends == 1
         log.check("CF3 a send whose save failed and whose file cannot be read back is `unknown`: not a refusal, no relay set, and it is kept",
                   unknown == .unknown && dark.undetermined && !dark.hasSet && dark.pause == .file(.outbox), "\(unknown) \(dark.pause as Any)")
-        log.check("CF4 while the files are not known every further send is refused before it writes (the channel throws: nothing was written)",
-                  further == .refused(.filesNotKnown) && thrown && world.disk.activity.saves == saves, "\(further) \(thrown)")
+        log.check("CF4 while the files are not known a further send is refused before it writes; the channel does not throw for it: the host keeps the text",
+                  further == .refused(.filesNotKnown) && kept && world.disk.activity.saves == saves, "\(further) \(kept)")
         _ = try? await phone.simulator.say("typed while the files were not known")
         await transportPause(0.4)
         let untouched = world.store.saveCalls["typed while the files were not known"] == nil
         world.disk.setUnreadableForTesting(outbox, false)
         let decided = await transportEventually {
-            world.shown() == ["written although the save reported a failure", "written, then unreadable"]
-                && !world.service.snapshot().undetermined
+            world.shown() == ["written although the save reported a failure", "written, then unreadable", "sent through the channel while not known"]
+                && !world.service.snapshot().undetermined && world.service.snapshot().heldSends == 0
         }
         await transportPause(0.4)
-        log.check("CF5 readable again: the unknown send is found written and is not sent a second time",
-                  decided && world.shown().count == 2, "\(world.shown())")
+        log.check("CF5 readable again: the unknown send is found written and is not sent a second time; the kept text is posted after it, once",
+                  decided && world.shown().count == 3, "\(world.shown())")
         world.resendDue()
         let consumed = await transportEventually { world.store.order == ["typed while the files were not known"] }
         log.check("CF6 nothing a phone published was consumed while the files were not known; afterwards it is accepted once",
@@ -77,12 +78,13 @@ extension PhoneChannelSelftest {
         let numbersBefore = phone.reports.shown.map(\.number)
         world.disk.failNextSaveForTesting(of: pairings, .before)
         let committed = world.service.post("counters not saved")
+        let paused = world.service.snapshot()
         let arrived = await transportEventually { world.shown().last == "counters not saved" }
         let next = world.service.post("the next one")
         let followed = await transportEventually { world.shown().last == "the next one" }
         let numbers = phone.reports.shown.map(\.number)
-        log.check("CF8 an entry whose counters could not be saved is taken (its file is the commit); the next entry gets the next number",
-                  committed == .taken && arrived && next == .taken && followed && numbers == Array(1...Int64(numbersBefore.count + 2)),
+        log.check("CF8 an entry whose counters could not be saved is taken (its file is the commit) and the transport ends at once; recovered, the next entry gets the next number",
+                  committed == .taken && paused.pause == .failedSave && !paused.hasSet && arrived && next == .taken && followed && numbers == Array(1...Int64(numbersBefore.count + 2)),
                   "\(committed) \(numbers)")
         await world.stop()
     }
@@ -113,6 +115,17 @@ extension PhoneChannelSelftest {
             await transportPause(1.0)
             log.check("CF11 an unpairing whose save failed after it replaced the file is taken: no device, and what waited for the phone is on no relay",
                       taken == .taken && gone.devices.isEmpty && world.shown() == ["still paired"], "\(taken) \(world.shown())")
+            // The ordinary removal: what waited for the phone is withdrawn.
+            let second = await world.pairPhone()
+            let other = await world.device(1)
+            await world.relaysDown()
+            _ = world.service.post("waits for the second phone")
+            let removed = other.map { world.service.unpair($0) }
+            await world.relaysUp()
+            await transportPause(1.0)
+            log.check("CF16 a phone is removed while a text for it waits for a relay: the text is withdrawn and never published",
+                      second && removed == .taken && world.shown(1).isEmpty && world.service.snapshot().devices.isEmpty,
+                      "\(String(describing: removed)) \(world.shown(1))")
             let unknownDevice = world.service.unpair(device)
             log.check("CF12 the link's own refusal is said as such, without a recovery", unknownDevice == .refused(.link(.unknownDevice))
                         && world.service.snapshot().recoveries == gone.recoveries, "\(unknownDevice)")

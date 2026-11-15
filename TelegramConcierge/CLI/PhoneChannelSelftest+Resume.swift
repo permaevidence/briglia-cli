@@ -127,8 +127,10 @@ extension PhoneChannelSelftest {
         world.store.release()
         world.resendDue()
         let settled = await transportEventually { phone.reports.outcomes.count == 4 && dealt(phone.reports.outcomes.last, "uncertain") }
-        log.check("CI4 an effect that returns into a recovered link is not finished from memory: settled `uncertain` by the recovery, run once",
-                  settled && world.store.signInRuns["signin:during a recovery"] == 1, "\(phone.reports.outcomes)")
+        await transportPause(0.4)
+        log.check("CI4 an effect that returns into a recovered link is not finished from memory: settled `uncertain` by the recovery, run once, and no reply is posted from it",
+                  settled && world.store.signInRuns["signin:during a recovery"] == 1 && world.shown().count == 2,
+                  "\(phone.reports.outcomes) \(world.shown())")
         await world.stop()
     }
 

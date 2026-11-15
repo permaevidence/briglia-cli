@@ -1,0 +1,295 @@
+#!/usr/bin/env python3
+"""Deliberate breaks for the phone channel inside the assistant (stage S5a).
+
+Method (as scripts/inbound_adapter_break_test.py): copy the tree to a
+scratch directory, build the real binary once (positive control: every
+group used passes), then apply one mutation at a time, rebuild
+incrementally, run `__phone-channel-selftest --only <group> --stop-after
+<check>` and require the NAMED check to be reported failed (a line starting
+with the mark and the check's code), not merely a non-zero exit. A mutation
+that does not compile, or whose anchor is not found exactly once, counts as
+a failure of this script. The repository is never modified; the selftest
+runs offline, on the loopback interface, with temporary XDG roots.
+
+Usage: python3 scripts/phone_channel_break_test.py [--keep-build DIR] [--only H1,M2] [--check-anchors] [--verbose]
+"""
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+LINUX_JOBS = ["-j", "2"] if sys.platform.startswith("linux") else []
+S = "TelegramConcierge/Services/"
+SERVICE = S + "PhoneLink/PhoneLinkService.swift"
+PHONE = S + "ConversationManager+Phone.swift"
+STOP = S + "ConversationManager+Stop.swift"
+MIDTURN = S + "ConversationManager+MidTurn.swift"
+PERSISTENCE = S + "ConversationManager+Persistence.swift"
+COMMAND = "__phone-channel-selftest"
+
+ENTRY = "        guard started else { return .refused(.stopped) }\n        guard usable(), var link = machine else { return .refused(.filesNotKnown) }\n"
+BARE = "        guard usable(), var link = machine else { return .refused(.filesNotKnown) }\n"
+
+# (label, the check that must fail, file, old, new, group)
+BREAKS = [
+    # ---- admission: stop() is a barrier
+    ("H1 a send after stop() is not said as stopped", "CS1", SERVICE,
+     ENTRY + "        let before = counters(link)\n", BARE + "        let before = counters(link)\n", "host-stop"),
+    ("H2 an unpairing after stop() is not said as stopped", "CS1", SERVICE,
+     ENTRY + "        do {\n            let effects = try link.unpair", BARE + "        do {\n            let effects = try link.unpair", "host-stop"),
+    ("H3 a wipe after stop() is not said as stopped", "CS1", SERVICE,
+     ENTRY + "        let before = link.wipeGeneration\n", BARE + "        let before = link.wipeGeneration\n", "host-stop"),
+    ("H4 a tick after stop() recovers the link", "CS2", SERVICE,
+     "        ticks += 1\n        guard started else { return }\n", "        ticks += 1\n", "host-stop"),
+    ("H5 stop() does not mark the instance stopped", "CS2", SERVICE,
+     "    func stop() async {\n        started = false\n", "    func stop() async {\n", "host-stop"),
+    ("H6 the channel does not throw for a refusal no later try can change", "CS1", SERVICE,
+     "        case .refused(let why):\n            throw why\n", "        case .refused:\n            return\n", "host-stop"),
+    ("H7 a start while running keeps the former relay set", "CS4", SERVICE,
+     "    private func revive() {\n        retire()\n", "    private func revive() {\n", "host-stop"),
+    ("H8 a start while running keeps the former ticker", "CS4", SERVICE,
+     "        started = true\n        ticker?.cancel()\n", "        started = true\n", "host-stop"),
+    # ---- acknowledgement after durability, the drain
+    ("H9 the receipt is settled before the carrier is saved", "CX3", SERVICE,
+     "            let outcome = await carriers.savePhoneCarrier(id: carrierID, text: text)\n",
+     "            let outcome = CarrierOutcome.saved(.message)\n            Task { _ = await carriers.savePhoneCarrier(id: carrierID, text: text) }\n", "host-exchange"),
+    ("H10 the channel takes another chat id", "CX6", SERVICE,
+     "        guard chatId == Self.chatId else { throw PhoneLinkRefusal.address }\n", "", "host-exchange"),
+    ("H11 with no key the gate is not clear", "CX1", SERVICE,
+     "        if pause == .noKey { return .clear }\n", "", "host-exchange"),
+    ("H12 a request runs as a text", "CX8", SERVICE,
+     "            case .mutation?, .secretMutation?:\n", "            case .mutation?, .secretMutation?:\n                if !item.receipts.isEmpty { return link.finishEffect(item, outcome: .result(ok: true, code: \"done\"), now: clock.now(), entropy: &entropy) }\n", "host-exchange"),
+    # ---- lazy start, what cannot be read
+    ("H13 relays are dialled with nothing paired", "CL1", SERVICE,
+     "        guard !link.devices.isEmpty || link.pairingIsOpen(now: clock.now()) else { return }\n", "", "host-lazy"),
+    ("H14 a key that cannot be read is no key", "CL3", SERVICE,
+     "        case .unreadable:\n            pause = .keyUnreadable\n", "        case .unreadable:\n            pause = .noKey\n", "host-lazy"),
+    ("H15 relay addresses that cannot be read are no relays", "CL5", SERVICE,
+     "        case .unreadable: return nil\n        case .value(let list): return list\n", "        case .unreadable: return []\n        case .value(let list): return list\n", "host-lazy"),
+    ("H16 the gate is clear while the files are not known", "CL3", SERVICE,
+     "        guard usable(), let link = machine else { return .unknown }\n", "        guard usable(), let link = machine else { return .clear }\n", "host-lazy"),
+    # ---- three outcomes
+    ("H17 a failed send is refused whatever the file says", "CF2", SERVICE,
+     "            return wasWritten(since: before, in: recovered) ? .taken : .refused(.storage)\n", "            return .refused(.storage)\n", "host-failures"),
+    ("H18 a send that is not known is said as refused", "CF3", SERVICE,
+     "                undetermined = (text, role, only, before)\n                return .unknown\n", "                return .refused(.storage)\n", "host-failures"),
+    ("H19 a send while the files are not known reaches the link", "CF4", SERVICE,
+     BARE + "        let before = counters(link)\n", "        guard var link = machine else { return .refused(.filesNotKnown) }\n        let before = counters(link)\n", "host-failures"),
+    ("H20 an unknown send is posted again although it was written", "CF5", SERVICE,
+     "            if !wasWritten(since: pending.counters, in: link) { held.insert(", "            if lostSends >= 0 { held.insert(", "host-failures"),
+    ("H21 an unknown send that was not written is dropped", "CF7", SERVICE,
+     "            if !wasWritten(since: pending.counters, in: link) { held.insert(", "            if lostSends < 0 { held.insert(", "host-failures"),
+    ("H36 a send refused while the files are not known is dropped", "CF5", SERVICE,
+     "            held.append((text, role, only))\n            recoverSoon = true\n", "            recoverSoon = true\n", "host-failures"),
+    ("H37 what the host kept is never posted", "CF5", SERVICE,
+     "        while pause == nil, !held.isEmpty {\n", "        while pause == nil, !held.isEmpty, lostSends < 0 {\n", "host-failures"),
+    ("H22 a failed save in a call does not end the transport", "CF8", SERVICE,
+     "        epoch += 1\n        intake = LinkIntake()\n        retire()\n    }\n", "        epoch += 1\n        intake = LinkIntake()\n    }\n", "host-failures"),
+    ("H23 a failed unpairing is refused whatever the file says", "CF11", SERVICE,
+     "            return recovered.devices.contains { LinkText.same($0.key.hex, device.hex) } ? .refused(.storage) : .taken\n",
+     "            return .refused(.storage)\n", "host-failures"),
+    ("H24 the link's own refusal of an unpairing is taken for a failed save", "CF12", SERVICE,
+     "            let effects = try link.unpair(device, now: clock.now())\n            machine = link\n            run(effects)\n            return .taken\n        } catch {\n            machine = link\n            guard disk.failedSaves != failuresSeen else { return .refused(.link(error as? LinkFailure ?? .notReady)) }\n",
+     "            let effects = try link.unpair(device, now: clock.now())\n            machine = link\n            run(effects)\n            return .taken\n        } catch {\n            machine = link\n", "host-failures"),
+    ("H25 a failed wipe is taken whatever the file says", "CF15", SERVICE,
+     "            return recovered.wipeGeneration > before ? .taken : .refused(.storage)\n", "            return .taken\n", "host-failures"),
+    ("H26 what waited for a removed phone is still published", "CF16", SERVICE,
+     "            set?.cancel(recipient: key)\n            known[hex] = nil\n", "            known[hex] = nil\n", "host-failures"),
+    # ---- recovery, resumption, work that waits
+    ("H27 the recovery asks for no carrier", "CR2", SERVICE,
+     "        let results = lookups.map { ($0.receipt, carriers?.lookupPhoneCarrier(id: $0.carrierID) ?? LookupResult.unreadable) }\n",
+     "        let results: [(ReceiptKey, LookupResult)] = lookups.isEmpty ? [] : []\n", "host-resume"),
+    ("H28 the core's outcome is given to whatever link is there", "CR1", SERVICE,
+     "            guard started, mine == epoch, usable(), var link = machine else {\n", "            guard started, usable(), var link = machine else {\n", "host-resume"),
+    ("H29 a resumption into another link asks for no recovery", "CR1", SERVICE,
+     "            guard started, mine == epoch, usable(), var link = machine else {\n                recoverSoon = true\n",
+     "            guard started, mine == epoch, usable(), var link = machine else {\n", "host-resume"),
+    ("H30 a recovery keeps what waited for the core", "CR3", SERVICE,
+     "        recoverSoon = false\n        waiting = []\n", "        recoverSoon = false\n", "host-resume"),
+    ("H31 a removed phone's waiting text is given to the core", "CR5", SERVICE,
+     "            waiting.removeAll { LinkText.same($0.device.hex, hex) }\n", "", "host-resume"),
+    ("H32 a sign-in address becomes a message", "CI1", SERVICE,
+     "            if carriers.isPhoneSignInAddress(text) {\n", "            if false, carriers.isPhoneSignInAddress(text) {\n", "host-resume"),
+    ("H33 an effect runs although its begin was not saved", "CI2", SERVICE,
+     "            machine = link\n            suspendIfUnknown()\n            return\n        }\n        guard usable() else { return }\n        let reply = await carriers.takePhoneSignIn(text)\n",
+     "            machine = link\n            suspendIfUnknown()\n        }\n        let reply = await carriers.takePhoneSignIn(text)\n", "host-resume"),
+    ("H34 an effect is not recorded as begun before it runs", "CI3", SERVICE,
+     "            try link.beginEffect(item)\n            machine = link\n", "            if lostSends < 0 { try link.beginEffect(item) }\n            machine = link\n", "host-resume"),
+    ("H35 an effect that returns into another link posts its reply", "CI4", SERVICE,
+     "        guard started, mine == epoch, usable(), var after = machine else {\n            recoverSoon = true\n            return\n        }\n",
+     "        guard started, usable(), var after = machine else {\n            recoverSoon = true\n            return\n        }\n", "host-resume"),
+    # ---- the manager: the carrier, the lookup
+    ("M1 a phone's text is accepted without a saved carrier", "CE2", PHONE,
+     "InboundItem(message: message, requireSavedCarrier: true)", "InboundItem(message: message, requireSavedCarrier: false)", "manager-exchange"),
+    ("M2 the message's id is not the carrier's", "CE6", PHONE,
+     "        let message = Message(id: carrier, role: .user, content: text, originChannel: PhoneLinkService.address)\n",
+     "        let message = Message(role: .user, content: text, originChannel: PhoneLinkService.address)\n", "manager-exchange"),
+    ("M3 no link is made at launch although a key exists", "CE4", PHONE,
+     "        if case .absent = PhoneLinkKeyStore.secretStore.load() { return }\n        ensurePhoneLink()\n",
+     "        if case .absent = PhoneLinkKeyStore.secretStore.load() { return }\n", "manager-exchange"),
+    ("M4 a link is made at launch with no key", "CM1", PHONE,
+     "        if case .absent = PhoneLinkKeyStore.secretStore.load() { return }\n", "", "manager-inbound"),
+    ("M5 the phone's channel is not registered", "CM3", PHONE,
+     "        channels[.phone] = service\n", "", "manager-inbound"),
+    ("M6 a copy only the history file holds is absent", "CT3", PHONE,
+     "        if history.contains(carrier) { return .unreadable }\n", "", "manager-stores"),
+    ("M7 a copy only the queue file holds is found, whoever wrote the queue", "CT4", PHONE,
+     "        if queue.contains(carrier) { return midTurnQueueFileLeadsMemory ? .found(.queued) : .unreadable }\n",
+     "        if queue.contains(carrier) { return .found(.queued) }\n", "manager-stores"),
+    ("M8 a history file that cannot be read is an empty one", "CT5", PHONE,
+     "              let history = Self.storedMessageIds(at: conversationFileURL),\n",
+     "              let history = Optional(Self.storedMessageIds(at: conversationFileURL) ?? []),\n", "manager-stores"),
+    ("M9 the queue file is never ahead of memory", "CT6", PHONE,
+     "        if queue.contains(carrier) { return midTurnQueueFileLeadsMemory ? .found(.queued) : .unreadable }\n",
+     "        if queue.contains(carrier) { return .unreadable }\n", "manager-stores"),
+    ("M10 a write of the queue does not end the file's lead", "CT4", MIDTURN,
+     "        midTurnQueueFileLeadsMemory = false\n        // Backstop", "        // Backstop", "manager-stores"),
+    # ---- the manager: the removal gate, the marker
+    ("M11 the removal sites do not ask the gate", "CG3", STOP,
+     "        if let why = phoneCarrierRemovalRefusal(of: removed) { throw PruneArchiveStore.Failure(why) }\n", "", "manager-gate"),
+    ("M12 a carrier the gate names may leave", "CG3", PHONE,
+     "            guard carriers.contains(where: { held.contains($0.id.uuidString) }) else { return nil }\n            return \"a message from the phone app has not been confirmed to it yet and stays in history until it is\"\n",
+     "            _ = held\n            return nil\n", "manager-gate"),
+    ("M13 files that are not known let a phone's message leave", "CG6", PHONE,
+     "            return \"the phone link's files are not known right now; messages from the phone app stay in history until they are\"\n",
+     "            return nil\n", "manager-gate"),
+    ("M14 a wipe goes on while a receipt is unsettled", "CG4", PERSISTENCE,
+     "        if let why = phoneReplacementRefusal() {\n            return [\"ABORTED: \\(why) — nothing was deleted; try again in a moment\"]\n        }\n", "", "manager-gate"),
+    ("M15 a Mind import goes on while a receipt is unsettled", "CG4", PERSISTENCE,
+     "        if phoneReplacementRefusal() != nil { return .refusedGate }\n", "", "manager-gate"),
+    ("M16 a replacement asks only what memory holds", "CG4", PHONE,
+     "        case .blocked:\n            return \"a message from the phone app has not been confirmed to it yet\"\n",
+     "        case .blocked:\n            return nil\n", "manager-gate"),
+    ("M17 a phone turn's marker failure sets Telegram's flag", "CG8", MIDTURN,
+     "            if userMessage.originChannel?.kind == .phone {\n                phoneLink?.noteMarkerFailure()\n            } else {\n                inboundDurabilityFailure = true\n            }\n",
+     "            inboundDurabilityFailure = true\n", "manager-gate"),
+    # ---- the switch
+    ("O1 a phone link is made without the switch (both guards)", "CO1", PHONE,
+     ("        guard PhoneExperiment.isEnabled() else { return }\n", "        guard PhoneExperiment.isEnabled() else { return nil }\n"), ("", ""), "off"),
+    ("O2 a phone link can be asked for without the switch", "CO1", PHONE,
+     "        guard PhoneExperiment.isEnabled() else { return nil }\n", "", "off"),
+]
+
+
+def run(cmd, cwd, timeout=None, env=None):
+    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env)
+
+
+def build(tree, scratch):
+    r = run(["swift", "build", "--build-system", "native", *LINUX_JOBS, "--scratch-path", str(scratch)], tree, timeout=3600)
+    if r.returncode != 0:
+        errors = [line for line in (r.stdout + r.stderr).splitlines() if "error:" in line]
+        raise RuntimeError("build failed:\n" + ("\n".join(errors[:12]) or (r.stdout + r.stderr)[-3000:]))
+    out = run(["swift", "build", "--build-system", "native", "--scratch-path", str(scratch), "--show-bin-path"], tree).stdout.strip()
+    return Path(out) / "briglia"
+
+
+def selftest(binary, workdir, group, stop_after=None):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("BRIGLIA_")}
+    env["XDG_CONFIG_HOME"] = str(Path(workdir) / "outer-config")
+    env["XDG_DATA_HOME"] = str(Path(workdir) / "outer-data")
+    extra = ["--stop-after", stop_after] if stop_after else []
+    return run([str(binary), COMMAND, "--only", group] + extra, workdir, timeout=900, env=env)
+
+
+def pairs(old, new):
+    if isinstance(old, tuple):
+        assert isinstance(new, tuple) and len(old) == len(new)
+        return list(zip(old, new))
+    return [(old, new)]
+
+
+def mutate(tree, rel, old, new):
+    path = tree / rel
+    text = path.read_text(encoding="utf-8")
+    changed = text
+    for one, other in pairs(old, new):
+        if changed.count(one) != 1:
+            raise RuntimeError(f"break anchor moved: {rel}: {one[:80]!r} (found {changed.count(one)})")
+        changed = changed.replace(one, other)
+    path.write_text(changed, encoding="utf-8")
+    return text
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--keep-build")
+    ap.add_argument("--only")
+    ap.add_argument("--verbose", action="store_true")
+    ap.add_argument("--check-anchors", action="store_true")
+    args = ap.parse_args()
+    labels = [b[0].split()[0] for b in BREAKS]
+    assert len(labels) == len(set(labels)), "duplicate break labels"
+    if args.check_anchors:
+        bad = 0
+        for label, _, rel, old, new, _ in BREAKS:
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            for one, other in pairs(old, new):
+                n = text.count(one)
+                if n != 1 or one == other:
+                    bad += 1
+                    print(f"✖ {label}: anchor found {n} time(s)" + (" (no-op)" if one == other else ""))
+                    break
+        print(f"{len(BREAKS) - bad}/{len(BREAKS)} anchors unique")
+        return 1 if bad else 0
+    wanted = [b for b in BREAKS if not args.only or b[0].split()[0] in args.only.split(",")]
+    work = Path(tempfile.mkdtemp(prefix="briglia-channelbreak-"))
+    tree = work / "tree"
+    tree.mkdir()
+    for name in ("Package.swift", "Package.resolved"):
+        shutil.copy2(ROOT / name, tree / name)
+    shutil.copytree(ROOT / "TelegramConcierge", tree / "TelegramConcierge")
+    shutil.copytree(ROOT / "BrigliaLink", tree / "BrigliaLink")
+    scratch = Path(args.keep_build) if args.keep_build else work / "build"
+    failures = executed = 0
+    try:
+        binary = build(tree, scratch)
+        for group in sorted({b[5] for b in wanted}):
+            r = selftest(binary, work, group)
+            ok = r.returncode == 0
+            print(("✔" if ok else "✖") + f" positive control: the unmodified copy passes {COMMAND} --only {group}", flush=True)
+            if not ok:
+                print((r.stdout + r.stderr)[-3000:])
+                return 1
+        for label, check, rel, old, new, group in wanted:
+            original = mutate(tree, rel, old, new)
+            try:
+                binary = build(tree, scratch)
+                try:
+                    r = selftest(binary, work, group, stop_after=check)
+                except subprocess.TimeoutExpired:
+                    print(f"✖ {label}: the selftest hung (timeout)", flush=True)
+                    failures += 1
+                    executed += 1
+                    continue
+                out = r.stdout + r.stderr
+                named = any(line.startswith("✖ " + check + " ") for line in out.splitlines())
+                executed += 1
+                if r.returncode != 0 and named:
+                    print(f"✔ caught: {label}  [{check}]", flush=True)
+                else:
+                    failures += 1
+                    print(f"✖ NOT caught: {label}  [{check}] (exit {r.returncode}, named check failed: {named})", flush=True)
+                    if args.verbose:
+                        print(out[-2500:])
+            except RuntimeError as e:
+                failures += 1
+                executed += 1
+                print(f"✖ {label}: {str(e)[:1500]}", flush=True)
+            finally:
+                (tree / rel).write_text(original, encoding="utf-8")
+        print(f"\n{executed - failures}/{executed} deliberate breaks caught", flush=True)
+        return 1 if failures else 0
+    finally:
+        if not args.keep_build:
+            shutil.rmtree(work, ignore_errors=True)
+        else:
+            shutil.rmtree(tree, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

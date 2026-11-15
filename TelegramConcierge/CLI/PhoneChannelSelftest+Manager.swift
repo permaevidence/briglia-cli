@@ -218,6 +218,22 @@ final class PhoneManagerLab {
         log.check("CE3 storage works again: the phone's resend is processed, once",
                   later && requests == 3 && savedHistory().filter { $0.content == "CE2 must be saved first" }.count == 1, "\(outcomes) \(shown)")
 
+        // The carrier is saved and the receipt's settlement is not.
+        if let disk = manager.phoneLink?.diskForTesting {
+            disk.failNextSaveForTesting(of: LinkFile.receipts.rawValue, .before, skipping: 1)
+            h.server.script([MidturnHarness.chatText("CE6 answered once")])
+            _ = try? await phone.simulator.say("CE6 settlement fails")
+            let answered = await transportEventually { self.shown.last == "CE6 answered once" }
+            clock.advance(seconds: 6)
+            let learned = await transportEventually { self.outcomes.count == 3 && PhoneChannelSelftest.dealt(self.outcomes.last) }
+            _ = await manager._testAwaitIdle()
+            await transportPause(0.4)
+            log.check("CE6 the carrier is saved and the settlement's save fails: the recovery finds the message by its id; one turn, one copy in history",
+                      answered && learned && requests == 4 && savedHistory().filter { $0.content == "CE6 settlement fails" }.count == 1
+                        && (manager.phoneLink?.snapshot().recoveries ?? 0) >= 2,
+                      "\(outcomes) requests \(requests) answered \(answered) learned \(learned) recoveries \(manager.phoneLink?.snapshot().recoveries ?? -1) copies \(savedHistory().filter { $0.content == "CE6 settlement fails" }.count)")
+        }
+
         // The process ends; the next one starts the link at launch.
         await manager.stopPhoneLink()
         let next = await h.restart()
@@ -232,7 +248,7 @@ final class PhoneManagerLab {
         let again = await transportEventually { self.shown.last == "CE5 after the restart" && self.outcomes.last == "message" }
         _ = await next._testAwaitIdle()
         log.check("CE5 the exchange goes on after the restart; the earlier text is in history once and was not run again",
-                  again && requests == 4 && savedHistory().filter { $0.content == "CE2 must be saved first" }.count == 1, "\(outcomes) \(shown)")
+                  again && requests == 5 && savedHistory().filter { $0.content == "CE2 must be saved first" }.count == 1, "\(outcomes) \(shown)")
     }
 
     // MARK: manager-hostile
@@ -417,9 +433,25 @@ final class PhoneManagerLab {
         log.check("CG7 known again: the gate is clear", known && manager.phoneCarrierRemovalRefusal(of: [carrier]) == nil
                     && manager.phoneReplacementRefusal() == nil)
 
-        // The marker site.
-        let flagged = manager._testInboundDurabilityFailure
-        log.check("CG8 no phone turn of this section set Telegram's durability flag", !flagged)
+        // The marker site: the active-turn marker cannot be written.
+        let marker = StoragePaths.dataRoot.appendingPathComponent("active_turn.json")
+        try? FileManager.default.removeItem(at: marker)
+        try? FileManager.default.createDirectory(at: marker, withIntermediateDirectories: false)
+        let before = service.snapshot().markerFailures
+        h.server.script([MidturnHarness.chatText("CG8 answered"), MidturnHarness.chatText("CG8 control answered")])
+        _ = try? await phone.simulator.say("CG8 the marker cannot be written")
+        _ = await transportEventually { self.shown.last == "CG8 answered" }
+        _ = await manager._testAwaitIdle()
+        let phoneFlag = manager._testInboundDurabilityFailure
+        let counted = service.snapshot().markerFailures - before
+        _ = await manager.acceptInbound(
+            InboundItem(content: "CG8 the same from Telegram", origin: MidturnHarness.inboundTelegramOrigin), via: InboundTransportLog().transport())
+        _ = await manager._testAwaitIdle()
+        let telegramFlag = manager._testInboundDurabilityFailure
+        try? FileManager.default.removeItem(at: marker)
+        manager._testClearInboundDurabilityFailure()
+        log.check("CG8 the active-turn marker cannot be written: a turn a phone message started does not set Telegram's durability flag (the link counts it); a Telegram turn sets it, as before",
+                  !phoneFlag && counted == 1 && telegramFlag, "phone \(phoneFlag) counted \(counted) telegram \(telegramFlag)")
     }
 }
 
