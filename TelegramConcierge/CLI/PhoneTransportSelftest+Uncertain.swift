@@ -389,10 +389,27 @@ extension PhoneTransportSelftest {
     /// Two entries are handed over together; the position of the first
     /// cannot be written down and the file cannot be read back.
     static func linkSiblingEntries(_ log: TransportLog, _ group: MultiThreadedEventLoopGroup) async {
-        guard let world = await uncertainWorld(log, group, "PK58", keep: false) else { return }
+        // The host of this phone opens at most one session in four
+        // seconds: entries that arrive before the next one wait in the
+        // link and are handed over together when it is reconciled.
+        let world = TransportWorld(log: log, group: group)
+        await world.start(relays: 2)
+        guard await world.pairPhone(spacing: 4) else {
+            log.check("PK58 pairing", false)
+            await world.stop()
+            return
+        }
         let phone = world.phones[0]
+        await world.assistant.post("old chat")
+        _ = await transportEventually { await said(phone) == ["old chat"] }
         let assistant = await phone.simulator.snapshot().assistant
-        // Two posts while the phone has no relay: they come with the next session.
+        // A first loss: the session after it is the host's, and starts the four seconds.
+        await world.relaysDown()
+        _ = await transportEventually { await phone.simulator.snapshot().relaysUp == 0 }
+        await world.relaysUp()
+        let again = await transportEventually { await phone.simulator.snapshot().reconciled }
+        // A second loss, two posts, the relays back: the posts arrive
+        // while the host waits for its next session.
         await world.relaysDown()
         _ = await transportEventually { await phone.simulator.snapshot().relaysUp == 0 }
         let disk = phone.store.disk
@@ -400,7 +417,16 @@ extension PhoneTransportSelftest {
         await world.assistant.post("first of two")
         await world.assistant.post("second of two")
         await world.relaysUp()
-        let paused = await transportEventually(8) { await phone.simulator.snapshot().indeterminate }
+        let sessions = await phone.simulator.snapshot().sessions
+        let waited = await transportEventually(3) {
+            let stream = await world.stream()
+            let up = await phone.simulator.snapshot().relaysUp
+            return up == 2 && stream.counter == 3
+        }
+        await transportPause(1.0)
+        let held = await phone.simulator.snapshot()
+        let together = again && waited && held.sessions == sessions && !held.reconciled && phone.store.texts(assistant) == ["old chat"]
+        let paused = await transportEventually(10) { await phone.simulator.snapshot().indeterminate }
         await transportPause(0.5)
         let during = phone.store.texts(assistant)
         phone.store.disk.makeUnreadable(.app, false)
@@ -411,7 +437,8 @@ extension PhoneTransportSelftest {
             return snapshot.reconciled && texts == ["old chat", "first of two", "second of two"] && stream.acknowledged == stream.counter
         }
         log.check("PK58 of two entries handed over together, the second is not stored once the position of the first could not be written down and the file cannot be read: what the link said before is void; both come again and are acknowledged",
-                  paused && during == ["old chat", "first of two"] && resumed, "paused \(paused) during \(during) resumed \(resumed)")
+                  together && paused && during == ["old chat", "first of two"] && resumed,
+                  "together \(together) paused \(paused) during \(during) resumed \(resumed) \(held)")
 
         // Removed on the computer; the phone's save of it fails before it
         // changes the file, which cannot be read back. The farewell is on
