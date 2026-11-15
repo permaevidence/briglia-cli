@@ -19,10 +19,11 @@ import Darwin
 /// Host groups (a small store in the place of the inbound core, so that
 /// one loss or one failed save can be composed with a stop, a restart, a
 /// recovery, an unpairing): `host-exchange`, `host-lazy`, `host-stop`,
-/// `host-failures`, `host-uncertain`, `host-resume`, `host-crash`.
+/// `host-failures`, `host-uncertain`, `host-resume`, `host-crash`,
+/// `host-retired`, `host-offer`, `host-effects`, `host-files`.
 /// Manager groups (the real `ConversationManager` and the S1 core, the
 /// scripted model): `manager-inbound`, `manager-exchange`,
-/// `manager-hostile`, `manager-stores`, `manager-gate`.
+/// `manager-hostile`, `manager-stores`, `manager-gate`, `manager-switch`.
 /// `off`: the experimental switch unset, with phone files present.
 ///
 /// Re-executes itself in a private scratch home and preference domain,
@@ -34,8 +35,11 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
         shouldDisplay: false
     )
 
-    static let hostGroups = ["host-exchange", "host-lazy", "host-stop", "host-failures", "host-uncertain", "host-resume", "host-crash"]
-    static let managerGroups = ["manager-inbound", "manager-exchange", "manager-hostile", "manager-stores", "manager-gate"]
+    static let hostGroups = [
+        "host-exchange", "host-lazy", "host-stop", "host-failures", "host-uncertain", "host-resume", "host-crash",
+        "host-retired", "host-offer", "host-effects", "host-files",
+    ]
+    static let managerGroups = ["manager-inbound", "manager-exchange", "manager-hostile", "manager-stores", "manager-gate", "manager-switch"]
     static let groups = hostGroups + managerGroups + ["off"]
 
     @Flag(name: .long, help: .hidden) var child = false
@@ -80,6 +84,12 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
                 await Self.hostResume(log, group)
                 await Self.hostSignIn(log, group)
             case "host-crash": await Self.hostCrash(log, group)
+            case "host-retired":
+                await Self.hostRetired(log, group)
+                await Self.hostDeferred(log, group)
+            case "host-offer": await Self.hostOffer(log, group)
+            case "host-effects": await Self.hostEffects(log, group)
+            case "host-files": await Self.hostFiles(log, group)
             case "off": await Self.switchOff(log, group)
             default: break
             }

@@ -33,7 +33,11 @@ extension MidturnHarness {
             case "manager-exchange": await lab.exchange()
             case "manager-hostile": await lab.hostile()
             case "manager-stores": await lab.stores()
-            case "manager-gate": await lab.gate()
+            case "manager-gate":
+                await lab.gate()
+                await lab.withoutKey()
+                await lab.seeded()
+            case "manager-switch": await lab.switchLimit()
             default: break
             }
         }
@@ -112,7 +116,7 @@ final class PhoneManagerLab {
         let simulator = PhoneSimulator(store: store, loop: group.next(), clock: clock, configuration: configuration) { reports.add($0) }
         let made = TransportPhone(store: store, reports: reports, simulator: simulator)
         await simulator.start()
-        guard let service = manager.ensurePhoneLink(), let code = service.pairingOffer(relays: addresses, name: "Bree"),
+        guard let service = manager.ensurePhoneLink(), case .success(let code) = service.pairingOffer(relays: addresses, name: "Bree"),
               (try? await simulator.pair(payload: code)) != nil else { return nil }
         let reconciled = await transportEventually { await simulator.snapshot().reconciled }
         guard reconciled else { return nil }
@@ -234,6 +238,17 @@ final class PhoneManagerLab {
                       "\(outcomes) requests \(requests) answered \(answered) learned \(learned) recoveries \(manager.phoneLink?.snapshot().recoveries ?? -1) copies \(savedHistory().filter { $0.content == "CE6 settlement fails" }.count)")
         }
 
+        // A send the phone host refuses for good (here: it was stopped
+        // while its channel is still registered).
+        if let service = manager.phoneLink {
+            await service.stop()
+            var threw = false
+            do { try await manager.sendText("CE7 after the host was stopped", to: PhoneLinkService.address) } catch { threw = true }
+            log.check("CE7 a send the phone host refuses for good is counted there and not thrown: the manager parks nothing (its queue of undelivered replies stops at its first failure, and Telegram's would wait behind it)",
+                      !threw && service.snapshot().refusedSends == 1 && manager.parkedOutbound.isEmpty,
+                      "threw \(threw) refused \(service.snapshot().refusedSends) parked \(manager.parkedOutbound.count)")
+        }
+
         // The process ends; the next one starts the link at launch.
         await manager.stopPhoneLink()
         let next = await h.restart()
@@ -329,6 +344,11 @@ final class PhoneManagerLab {
                     && manager.lookupPhoneCarrier(id: inQueue.id.uuidString) == .found(.queued))
         log.check("CT2 absent: in no store in memory, and both files were read and neither holds it",
                   manager.lookupPhoneCarrier(id: UUID().uuidString) == .absent && manager.lookupPhoneCarrier(id: "not-a-carrier-id") == .absent)
+        manager.isRestoringMind = true
+        let during = [manager.lookupPhoneCarrier(id: UUID().uuidString), manager.lookupPhoneCarrier(id: inQueue.id.uuidString)]
+        manager.isRestoringMind = false
+        log.check("CT7 while the stores are being replaced a lookup infers nothing: neither absent nor found",
+                  during == [.unreadable, .unreadable] && manager.lookupPhoneCarrier(id: inQueue.id.uuidString) == .found(.queued), "\(during)")
         let onlyInFile = carrier("only the history file holds it")
         write([inHistory, onlyInFile], "conversation.json")
         let fileOnly = manager.lookupPhoneCarrier(id: onlyInFile.id.uuidString)
@@ -433,6 +453,30 @@ final class PhoneManagerLab {
         log.check("CG7 known again: the gate is clear", known && manager.phoneCarrierRemovalRefusal(of: [carrier]) == nil
                     && manager.phoneReplacementRefusal() == nil)
 
+        // A memory replacement, or an update pause: the phone's intake
+        // does not pass through the poll loop and has its own two guards.
+        let requestsBefore = requests
+        let typed = "CG9 typed during a replacement"
+        manager.isRestoringMind = true
+        _ = try? await phone.simulator.say(typed)
+        let held = await transportEventually { self.outcomes.last == "unresolved" }
+        await transportPause(0.3)
+        let nothing = requests == requestsBefore && !manager._testIsActive && !manager._testMessages.contains { $0.content == typed }
+        manager.isRestoringMind = false
+        manager.admissionPaused = true
+        clock.advance(seconds: 6)
+        await transportPause(0.8)
+        let stillNothing = requests == requestsBefore && !manager._testIsActive && !manager._testMessages.contains { $0.content == typed }
+        manager.admissionPaused = false
+        h.server.script([MidturnHarness.chatText("CG9 answered afterwards")])
+        clock.advance(seconds: 16)
+        let afterwards = await transportEventually { self.outcomes.last == "message" && self.shown.last == "CG9 answered afterwards" }
+        _ = await manager._testAwaitIdle()
+        log.check("CG9 a phone's text during a memory replacement or an update pause is not stored and starts nothing (`unresolved`, never a turn in the middle of the swap); afterwards the resend is processed, once",
+                  held && nothing && stillNothing && afterwards && requests == requestsBefore + 1
+                    && savedHistory().filter { $0.content == typed }.count == 1,
+                  "held \(held) nothing \(nothing)/\(stillNothing) afterwards \(afterwards) requests \(requests - requestsBefore) \(outcomes)")
+
         // The marker site: the active-turn marker cannot be written.
         let marker = StoragePaths.dataRoot.appendingPathComponent("active_turn.json")
         try? FileManager.default.removeItem(at: marker)
@@ -452,6 +496,102 @@ final class PhoneManagerLab {
         manager._testClearInboundDurabilityFailure()
         log.check("CG8 the active-turn marker cannot be written: a turn a phone message started does not set Telegram's durability flag (the link counts it); a Telegram turn sets it, as before",
                   !phoneFlag && counted == 1 && telegramFlag, "phone \(phoneFlag) counted \(counted) telegram \(telegramFlag)")
+    }
+}
+
+extension PhoneManagerLab {
+    // MARK: manager-gate, continued: no phone key
+
+    func withoutKey() async {
+        await endSection()
+        try? KeychainHelper.delete(key: KeychainHelper.phoneLinkKeyKey)
+        let left = Data("{\"left\":\"by an earlier experiment\"}".utf8)
+        for name in Self.phoneFiles { try? left.write(to: StoragePaths.dataRoot.appendingPathComponent(name)) }
+        let made = await h.freshManager()
+        manager = made
+        let old = Message(role: .user, content: "typed on the phone in an earlier experiment", originChannel: PhoneLinkService.address)
+        made._testSeedHistory([old])
+        var threw = false
+        do { try made._testSettleBeforeRemoval([old]) } catch { threw = true }
+        let untouched = Self.phoneFiles.allSatisfy { (try? Data(contentsOf: StoragePaths.dataRoot.appendingPathComponent($0))) == left }
+        log.check("CG10 the switch on and no phone key: no phone link, whatever phone files are there (they cannot even be read as this build's); the removal sites, a wipe and a Mind import are not the phone's business, and the files are left as they were",
+                  made.phoneLink == nil && made.channels[.phone] == nil && !threw && made.phoneCarrierRemovalRefusal(of: [old]) == nil
+                    && made.phoneReplacementRefusal() == nil && untouched, "threw \(threw) untouched \(untouched)")
+        for name in Self.phoneFiles { try? FileManager.default.removeItem(at: StoragePaths.dataRoot.appendingPathComponent(name)) }
+    }
+
+    /// The seed of the paired-phone lifecycle fixture
+    /// (`scripts/chat_lifecycle_baseline.py`).
+    func seeded() async {
+        await endSection()
+        for name in Self.phoneFiles { try? FileManager.default.removeItem(at: StoragePaths.dataRoot.appendingPathComponent(name)) }
+        try? KeychainHelper.delete(key: KeychainHelper.phoneLinkKeyKey)
+        var failure = ""
+        do { try PhoneChannelSeed.pairedState() } catch { failure = "\(error)" }
+        let made = await h.freshManager()
+        manager = made
+        let dialled = await transportEventually(5) { (made.phoneLink?.snapshot().setsMade ?? 0) >= 1 }
+        let report = PhoneChannelSeed.report(made)
+        log.check("CG11 the seed of the paired-phone lifecycle fixture is a paired state: a manager made over it starts its phone link at launch, ready, with one phone and a relay set",
+                  failure.isEmpty && dialled && report["link"] as? Bool == true && report["channel"] as? Bool == true
+                    && report["devices"] as? Int == 1 && report["ready"] as? Bool == true && report["dialled"] as? Bool == true,
+                  "\(failure) \(report)")
+        ConversationManager.phoneLinkConfigurationForTesting = ChannelWorld.configuration()
+    }
+
+    // MARK: manager-switch: the stated limit of the switch (plan §27)
+
+    /// The switch as the next process finds it. (`PhoneExperiment` reads
+    /// the environment each time it is asked.)
+    private func setSwitch(_ on: Bool) {
+        if on { setenv(PhoneExperiment.key, "1", 1) } else { unsetenv(PhoneExperiment.key) }
+    }
+
+    func switchLimit() async {
+        defer { setSwitch(true) }
+        let manager = await fresh()
+        guard let phone = await pair(manager), let service = manager.phoneLink else { log.check("CW0 a phone paired", false); return }
+        let typed = "CW1 unsettled when the switch went off"
+        // The carrier is saved; its settlement is not, and the receipts
+        // cannot be read afterwards: no recovery of this process settles it.
+        service.diskForTesting.failNextSaveForTesting(of: LinkFile.receipts.rawValue, .before, skipping: 1, thenUnreadable: true)
+        h.server.script([MidturnHarness.chatText("CW1 answered the first time")])
+        _ = try? await phone.simulator.say(typed)
+        _ = await h.waitUntil(timeout: 20) { self.requests >= 1 }
+        _ = await manager._testAwaitIdle()
+        let unsettled = await transportEventually(5) { service.snapshot().pause == .file(.receipts) }
+        await manager.stopPhoneLink()
+
+        // The next process has the switch off.
+        setSwitch(false)
+        let off = await h.restart()
+        self.manager = off
+        func bytes() -> [Data?] { Self.phoneFiles.map { try? Data(contentsOf: StoragePaths.dataRoot.appendingPathComponent($0)) } }
+        let before = bytes()
+        let carriers = off._testMessages.filter { $0.originChannel == PhoneLinkService.address && $0.content == typed }
+        var threw = false
+        do { try off._testSettleBeforeRemoval(off._testMessages) } catch { threw = true }
+        // What an archive does next: the messages leave history.
+        off._testSeedHistory([])
+        _ = off._testSave()
+        let silent = !PhoneExperiment.isEnabled() && off.phoneLink == nil && carriers.count == 1 && !threw && bytes() == before
+            && savedHistory().isEmpty
+
+        // The switch is on again.
+        setSwitch(true)
+        let on = await h.restart()
+        self.manager = on
+        h.server.script([MidturnHarness.chatText("CW1 answered a second time")])
+        var again = false
+        for seconds in [6, 16, 61, 301] as [Int64] where !again {
+            clock.advance(seconds: seconds)
+            again = await transportEventually(6) { self.requests >= 2 }
+        }
+        _ = await on._testAwaitIdle()
+        log.check("CW1 the stated limit of the switch, pinned: with the switch off there is no phone link, the removal sites ask nothing and the phone files are left as they were, so a receipt that was unsettled then is not protected; with the switch on again, and its carrier gone from history meanwhile, the phone's resend is processed a second time (answered twice, never lost)",
+                  unsettled && silent && again && on.phoneLink != nil && requests == 2
+                    && savedHistory().filter { $0.content == typed }.count == 1,
+                  "unsettled \(unsettled) silent \(silent) again \(again) requests \(requests)")
     }
 }
 
@@ -507,6 +647,20 @@ extension PhoneChannelSelftest {
                   "accepted \(accepted) unchanged \(unchanged) \(after)")
         log.check("CO4 the key is still what it was (nothing replaced it)",
                   KeychainHelper.load(key: KeychainHelper.phoneLinkKeyKey) == LinkHex.encode(key.secretBytes()))
+        // A saved latest channel of the phone's kind (a later build saves
+        // one; this stage never does).
+        func adopted(_ address: ChannelAddress) -> String? {
+            manager.lastUserChannelAddress = nil
+            if let data = try? JSONEncoder().encode(address) { Prefs.store.set(data, forKey: manager.lastUserChannelDefaultsKey) }
+            manager.loadLastUserChannelAddress()
+            return manager.ambientChannelKindForTesting
+        }
+        let phoneKind = adopted(PhoneLinkService.address)
+        let telegramKind = adopted(ChannelAddress(kind: .telegram, chatId: "42"))
+        Prefs.store.removeObject(forKey: manager.lastUserChannelDefaultsKey)
+        manager.lastUserChannelAddress = nil
+        log.check("CO5 a saved latest channel of the phone's kind is not adopted (in this stage the phone is never the latest channel: ambient output keeps today's destination); another kind is adopted, as before",
+                  phoneKind == nil && telegramKind == ChannelKind.telegram.rawValue, "\(phoneKind as Any) \(telegramKind as Any)")
         await relay.stop()
     }
 }

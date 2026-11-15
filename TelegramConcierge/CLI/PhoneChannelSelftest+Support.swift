@@ -25,6 +25,8 @@ final class ChannelCarrierStore: PhoneLinkCarriers {
     var held = false
     var lookupUnreadable = false
     private(set) var lookups = 0
+    /// The carrier ids the host asked for, in order.
+    private(set) var lookupIDs: [String] = []
     /// How often each sign-in address was run.
     private(set) var signInRuns: [String: Int] = [:]
     var signInHeld = false
@@ -55,6 +57,7 @@ final class ChannelCarrierStore: PhoneLinkCarriers {
 
     func lookupPhoneCarrier(id: String) -> LookupResult {
         lookups += 1
+        lookupIDs.append(id)
         if lookupUnreadable { return .unreadable }
         if carriers[id] != nil { return .found(.message) }
         if copies[id] != nil { return .unreadable }
@@ -101,6 +104,8 @@ final class ChannelKeyBox: @unchecked Sendable {
     private var key: LinkSecretKey?
     private var hidden = false
     private var failing = false
+    /// The next save stores the key and then reports a failure.
+    private var failingAfter = false
     private var saved = 0
     private var loaded = 0
 
@@ -119,6 +124,10 @@ final class ChannelKeyBox: @unchecked Sendable {
                 if failing { throw PhoneLinkDisk.Injected() }
                 saved += 1
                 key = new
+                if failingAfter {
+                    failingAfter = false
+                    throw PhoneLinkDisk.Injected()
+                }
             })
     }
 
@@ -138,6 +147,18 @@ final class ChannelKeyBox: @unchecked Sendable {
         lock.lock()
         failing = on
         lock.unlock()
+    }
+
+    func failNextSaveAfterStoring() {
+        lock.lock()
+        failingAfter = true
+        lock.unlock()
+    }
+
+    var current: LinkSecretKey? {
+        lock.lock()
+        defer { lock.unlock() }
+        return key
     }
 
     var counts: (saves: Int, loads: Int, has: Bool) {
@@ -210,9 +231,8 @@ final class ChannelWorld {
         let phone = makePhone()
         phones.append(phone)
         await phone.simulator.start()
-        guard let code = service.pairingOffer(relays: addresses, name: "Bree"), (try? await phone.simulator.pair(payload: code)) != nil else {
-            return false
-        }
+        guard case .success(let code) = service.pairingOffer(relays: addresses, name: "Bree"),
+              (try? await phone.simulator.pair(payload: code)) != nil else { return false }
         return await transportEventually { await phone.simulator.snapshot().reconciled }
     }
 
@@ -260,6 +280,55 @@ final class ChannelWorld {
     /// The phone's repeat schedule comes due (5 s, 15 s, 60 s by the
     /// shared clock).
     func resendDue(_ seconds: Int64 = 6) { clock.advance(seconds: seconds) }
+
+    /// A numbered item as the phone at `index` would transmit it, wrapped
+    /// by hand with that phone's key: a check hands it to the host through
+    /// a relay set of its choice, in the order of its choice (a simulated
+    /// phone numbers and orders its own).
+    func handMade(_ body: LinkEnvelope.Body, number: Int64, id: String, phone index: Int = 0) -> NostrEvent? {
+        guard case .value(let device) = phones[index].store.loadKey(), let assistant = keys.current?.publicKey else { return nil }
+        var entropy = SystemEntropy()
+        let envelope = LinkEnvelope(
+            body: body, sentAt: clock.now(), messageID: id, number: number, generation: service.snapshot().wipeGeneration)
+        guard let rumor = try? envelope.rumor(from: device.publicKey, to: assistant) else { return nil }
+        return try? GiftWrap.wrap(rumor, author: device, recipient: assistant, delivery: .durable, now: clock.now().seconds, entropy: &entropy)
+    }
+
+    /// The state of the receipt of item `id` as the receipts file holds it
+    /// now (`admitted`, `started`, `settled`), read from the file itself.
+    func receiptState(_ id: String) -> String? {
+        guard let data = try? Data(contentsOf: directory.appendingPathComponent(LinkFile.receipts.rawValue)),
+              let json = try? JSONSerialization.jsonObject(with: data) else { return nil }
+        func find(_ value: Any) -> String? {
+            if let record = value as? [String: Any] {
+                if record["mid"] as? String == id, let state = record["state"] as? String { return state }
+                for inner in record.values { if let found = find(inner) { return found } }
+            } else if let list = value as? [Any] {
+                for inner in list { if let found = find(inner) { return found } }
+            }
+            return nil
+        }
+        return find(json)
+    }
+
+    /// The accepted number (the settled prefix) of the first ledger in
+    /// the receipts file. A receipt inside the prefix is compacted away.
+    func acceptedInFile() -> Int? {
+        guard let data = try? Data(contentsOf: directory.appendingPathComponent(LinkFile.receipts.rawValue)),
+              let json = try? JSONSerialization.jsonObject(with: data) else { return nil }
+        func find(_ value: Any) -> Int? {
+            if let record = value as? [String: Any] {
+                if let accepted = record["accepted"] as? Int { return accepted }
+                for inner in record.values { if let found = find(inner) { return found } }
+            } else if let list = value as? [Any] {
+                for inner in list { if let found = find(inner) { return found } }
+            }
+            return nil
+        }
+        return find(json)
+    }
+
+    func fileBytes(_ name: String) -> Data? { try? Data(contentsOf: directory.appendingPathComponent(name)) }
 
     func filesInDirectory() -> [String] {
         ((try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []).sorted()

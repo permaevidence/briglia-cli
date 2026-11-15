@@ -47,10 +47,12 @@ extension PhoneChannelSelftest {
         log.check("CX5 a reply is appended to the outgoing log and reaches the phone as the assistant's",
                   outcome == .taken && shown && phone.reports.shown.first?.role == "assistant", "\(outcome) \(world.shown())")
 
-        var wrongAddress = false
-        do { try await world.service.sendText(chatId: "elsewhere", text: "not for the app chat") } catch {
-            wrongAddress = (error as? PhoneLinkRefusal) == .address
-        }
+        // A refusal no later try can change is counted, never thrown: the
+        // manager parks what a channel throws for and tries it again.
+        var wrongAddress = true
+        let savesBefore = world.disk.activity.saves
+        do { try await world.service.sendText(chatId: "elsewhere", text: "not for the app chat") } catch { wrongAddress = false }
+        wrongAddress = wrongAddress && world.service.snapshot().refusedSends == 1 && world.disk.activity.saves == savesBefore
         var media = 0
         do { try await world.service.sendPhoto(chatId: PhoneLinkService.chatId, imageData: Data([1]), caption: nil, mimeType: "image/png") } catch {
             if (error as? PhoneLinkRefusal) == .notInThisStage { media += 1 }
@@ -63,8 +65,9 @@ extension PhoneChannelSelftest {
         }
         try? await world.service.sendText(chatId: PhoneLinkService.chatId, text: "through the channel")
         let channel = await transportEventually { world.shown() == ["the reply", "through the channel"] }
-        log.check("CX6 the channel: a text to the app chat is delivered; another chat id is refused; files are refused in this stage",
-                  wrongAddress && media == 2 && channel, "\(wrongAddress) \(media) \(world.shown())")
+        log.check("CX6 the channel: a text to the app chat is delivered; another chat id is refused (counted, not thrown, nothing written); files are refused in this stage",
+                  wrongAddress && media == 2 && channel && world.service.snapshot().refusedSends == 1,
+                  "\(wrongAddress) \(media) \(world.shown()) refused \(world.service.snapshot().refusedSends)")
 
         // One piece at a time, in the order the link admitted them.
         world.store.held = true
@@ -148,8 +151,8 @@ extension PhoneChannelSelftest {
             world.service.start()
             world.keys.setFailing(true)
             let offer = world.service.pairingOffer(relays: world.addresses, name: "Bree")
-            log.check("CL6 a key that cannot be saved: no pairing offer, no file, no relay set",
-                      offer == nil && world.filesInDirectory().isEmpty && !world.service.snapshot().hasSet && !world.keys.counts.has,
+            log.check("CL6 a key that cannot be saved: no pairing offer (`storage`), no file, no relay set",
+                      offer == .failure(.storage) && world.filesInDirectory().isEmpty && !world.service.snapshot().hasSet && !world.keys.counts.has,
                       "\(world.filesInDirectory())")
             await world.stop()
         }
@@ -169,9 +172,9 @@ extension PhoneChannelSelftest {
         let saves = world.disk.activity.saves
         let reads = world.disk.activity.reads
         var thrown = 0
-        do { try await world.service.sendText(chatId: PhoneLinkService.chatId, text: "after the stop") } catch {
-            if (error as? PhoneLinkRefusal) == .stopped { thrown += 1 }
-        }
+        var quiet = true
+        do { try await world.service.sendText(chatId: PhoneLinkService.chatId, text: "after the stop") } catch { quiet = false }
+        quiet = quiet && world.service.snapshot().refusedSends == 1
         do { try await world.service.sendPhoto(chatId: PhoneLinkService.chatId, imageData: Data(), caption: nil, mimeType: "image/png") } catch {
             if (error as? PhoneLinkRefusal) == .stopped { thrown += 1 }
         }
@@ -182,9 +185,9 @@ extension PhoneChannelSelftest {
         let gate = world.service.removalGate()
         world.service.tickForTesting()
         let stopped = world.service.snapshot()
-        log.check("CS1 after stop() every entry refuses: send, post, unpair, wipe, a pairing offer, a tick; the gate is unknown",
-                  thrown == 2 && post == .refused(.stopped) && unpair == .refused(.stopped) && wipe == .refused(.stopped) && offer == nil
-                    && gate == .unknown, "\(thrown) \(post) \(unpair) \(wipe) \(offer as Any) \(gate)")
+        log.check("CS1 after stop() every entry refuses, each said as `stopped`: post, unpair, wipe, a pairing offer, a file; the channel's text is counted and not thrown; the gate is unknown",
+                  thrown == 1 && quiet && post == .refused(.stopped) && unpair == .refused(.stopped) && wipe == .refused(.stopped)
+                    && offer == .failure(.stopped) && gate == .unknown, "\(thrown) \(quiet) \(post) \(unpair) \(wipe) \(offer) \(gate)")
         log.check("CS2 and nothing was read, written, recovered or dialled by those calls",
                   world.disk.activity.saves == saves && world.disk.activity.reads == reads && !stopped.hasSet
                     && stopped.recoveries == before.recoveries && stopped.setsMade == before.setsMade && stopped.devices.count == 1,
