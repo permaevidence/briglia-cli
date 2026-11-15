@@ -1,0 +1,143 @@
+import ArgumentParser
+import BrigliaLink
+import Foundation
+import NIOCore
+import NIOPosix
+#if canImport(Glibc)
+import Glibc
+#else
+import Darwin
+#endif
+
+/// Stage S5a of the phone channel (plan §14.1): the phone as a channel
+/// inside the assistant. The production host (`PhoneLinkService`) runs over
+/// real files in scratch directories and real relay connections on the
+/// loopback interface; the phone is the simulator of stage S4. **No check
+/// dials anything but 127.0.0.1, and no model but the scripted loopback
+/// server is asked anything.**
+///
+/// Host groups (a small store in the place of the inbound core, so that
+/// one loss or one failed save can be composed with a stop, a restart, a
+/// recovery, an unpairing): `host-exchange`, `host-lazy`, `host-stop`,
+/// `host-failures`, `host-uncertain`, `host-resume`, `host-crash`.
+/// Manager groups (the real `ConversationManager` and the S1 core, the
+/// scripted model): `manager-inbound`, `manager-exchange`,
+/// `manager-hostile`, `manager-stores`, `manager-gate`.
+/// `off`: the experimental switch unset, with phone files present.
+///
+/// Re-executes itself in a private scratch home and preference domain,
+/// once with `BRIGLIA_EXPERIMENTAL_PHONE=1` and once (group `off`) without.
+struct PhoneChannelSelftest: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "__phone-channel-selftest",
+        abstract: "Internal: verify the phone channel inside the assistant (stage S5a).",
+        shouldDisplay: false
+    )
+
+    static let hostGroups = ["host-exchange", "host-lazy", "host-stop", "host-failures", "host-uncertain", "host-resume", "host-crash"]
+    static let managerGroups = ["manager-inbound", "manager-exchange", "manager-hostile", "manager-stores", "manager-gate"]
+    static let groups = hostGroups + managerGroups + ["off"]
+
+    @Flag(name: .long, help: .hidden) var child = false
+    @Option(name: .long, help: .hidden) var only: String?
+    @Option(name: .long, help: .hidden) var stopAfter: String?
+
+    static let linkName = "briglia-mw-phonechannel"
+    static let rootPrefix = "briglia-phone-channel-"
+
+    @MainActor func run() async throws {
+        guard adaCLIVersion.hasSuffix("-dev") else {
+            print("✖ development build required"); throw ExitCode(1)
+        }
+        setvbuf(stdout, nil, _IOLBF, 0)
+        let wanted = only.map { $0.split(separator: ",").map(String.init) } ?? Self.groups
+        guard child else {
+            // Two children: the switch on (everything but `off`), then off.
+            let on = wanted.filter { $0 != "off" }
+            if !on.isEmpty { try Self.reexecIsolated(only: on, stopAfter: stopAfter, phone: true) }
+            if wanted.contains("off") { try Self.reexecIsolated(only: ["off"], stopAfter: stopAfter, phone: false) }
+            return
+        }
+        let data = StoragePaths.dataRoot.path
+        guard data.contains(Self.rootPrefix), ProcessInfo.processInfo.processName == Self.linkName else {
+            print("✖ refusing to run outside the isolated scratch home / private preference domain (data root \(data))")
+            throw ExitCode(1)
+        }
+        let log = TransportLog()
+        log.stopAfter = stopAfter
+        let group = MultiThreadedEventLoopGroup(numberOfThreads: 2)
+        for name in wanted.filter({ Self.hostGroups.contains($0) || $0 == "off" }) {
+            print("— \(name)")
+            switch name {
+            case "host-exchange": await Self.hostExchange(log, group)
+            case "host-lazy": await Self.hostLazy(log, group)
+            case "host-stop": await Self.hostStop(log, group)
+            case "host-failures":
+                await Self.hostSendFailures(log, group)
+                await Self.hostLifecycleFailures(log, group)
+            case "host-uncertain": await Self.hostUncertain(log, group)
+            case "host-resume":
+                await Self.hostResume(log, group)
+                await Self.hostSignIn(log, group)
+            case "host-crash": await Self.hostCrash(log, group)
+            case "off": await Self.switchOff(log, group)
+            default: break
+            }
+        }
+        let managed = wanted.filter { Self.managerGroups.contains($0) }
+        if !managed.isEmpty {
+            let harness = MidturnHarness(only: nil)
+            try await harness.runPhoneChannel(managed, log, group)
+        }
+        try? await group.shutdownGracefully()
+        let counts = log.counts
+        if counts.failed > 0 {
+            print("\n\(counts.failed) of \(counts.total) phone channel check(s) FAILED")
+            throw ExitCode(1)
+        }
+        print("\nAll \(counts.total) phone channel checks passed")
+    }
+
+    static func reexecIsolated(only: [String], stopAfter: String?, phone: Bool) throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(rootPrefix + UUID().uuidString)
+        for sub in ["home", "home/.config", "home/.local/share", "tmp"] {
+            try fm.createDirectory(at: root.appendingPathComponent(sub), withIntermediateDirectories: true)
+        }
+        defer { try? fm.removeItem(at: root) }
+        let home = root.appendingPathComponent("home").path
+        var env = ProcessInfo.processInfo.environment
+        env["HOME"] = home
+        env["CFFIXED_USER_HOME"] = home
+        env["XDG_CONFIG_HOME"] = home + "/.config"
+        env["XDG_DATA_HOME"] = home + "/.local/share"
+        env["TMPDIR"] = root.appendingPathComponent("tmp").path + "/"
+        env.removeValue(forKey: "BRIGLIA_TELEGRAM_API_BASE")
+        env.removeValue(forKey: ForceDetach.environmentKey)
+        if phone { env[PhoneExperiment.key] = "1" } else { env.removeValue(forKey: PhoneExperiment.key) }
+        let source = URL(fileURLWithPath: ProcessInfo.processInfo.arguments[0]).resolvingSymlinksInPath()
+        let linked = root.appendingPathComponent(linkName)
+        if link(source.path, linked.path) != 0 { try fm.copyItem(at: source, to: linked) }
+        let process = Process()
+        process.executableURL = linked
+        process.arguments = ["__phone-channel-selftest", "--child", "--only", only.joined(separator: ",")]
+            + (stopAfter.map { ["--stop-after", $0] } ?? [])
+        process.environment = env
+        try process.run()
+        process.waitUntilExit()
+        TestPrefsDomains.purge(linkName)
+        TestPrefsDomains.finalSweep()
+        if process.terminationStatus != 0 { throw ExitCode(process.terminationStatus) }
+    }
+
+    /// The answer to an item that was dealt with: its recorded outcome,
+    /// or, once the accepted prefix has moved over it, the generic
+    /// `accepted` (plan §25 row 19).
+    static func dealt(_ state: String?, _ word: String = "message") -> Bool {
+        state == word || state == "accepted"
+    }
+
+    static func command(_ id: String, _ line: String) -> ControlMessage? {
+        try? ControlMessage(.command, [.init("id", .string(id)), .init("line", .string(line))])
+    }
+}

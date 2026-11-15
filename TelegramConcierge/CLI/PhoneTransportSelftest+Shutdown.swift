@@ -215,7 +215,7 @@ extension PhoneTransportSelftest {
             await transportPause(0.3)
             let stats = await server.currentStats()
             let health = await set.status().relays[0].line
-            log.check("PP43 a dial whose address was being resolved when the set was ended opens no socket: the line asks again where the socket is opened, and the relay sees nothing",
+            log.check("PP43 a dial whose address was being resolved when the set was ended makes no connection attempt that reaches the relay: the line asks again where the connection is asked for, and the relay sees nothing",
                       turnedBack && stats.accepted == 0 && health.attempts == 1 && health.connects == 0 && health.unadmitted == 1,
                       "turned back \(turnedBack) accepted \(stats.accepted) attempts \(health.attempts) connects \(health.connects) unadmitted \(health.unadmitted)")
             await set.stop()
