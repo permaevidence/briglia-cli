@@ -305,6 +305,8 @@ final class RelayLine {
     /// The one place a relay is dialled, for the first connection and for
     /// every one after it (the retry timer).
     private func connect() {
+        let endpoint = self.endpoint
+        let line = self
         // Made before the look below: it is what takes time here (the
         // trust store is read), and it reaches nobody.
         let prepared = Result { try endpoint.tlsConfiguration().map { try NIOSSLContext(configuration: $0) } }
@@ -324,8 +326,6 @@ final class RelayLine {
             failed(.tls, number)
             return
         }
-        let endpoint = self.endpoint
-        let line = self
         ClientBootstrap(group: loop)
             .connectTimeout(timing.connectTimeout)
             // One bounded read at a time: when reading is stopped for a
