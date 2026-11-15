@@ -41,6 +41,7 @@ extension PhoneTransportSelftest {
         await linkSiblingUnanswered(log, group)
         await linkSiblingErase(log, group)
         await linkSiblingRestart(log, group)
+        await linkSiblingUpkeep(log, group)
         await linkAssistantUncertain(log, group)
     }
 

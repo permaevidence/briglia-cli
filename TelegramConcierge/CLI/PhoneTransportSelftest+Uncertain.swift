@@ -597,6 +597,92 @@ extension PhoneTransportSelftest {
         }
     }
 
+    /// A phone that ticks once an hour, paired through one relay: what
+    /// the host does, it does in the step that asks for it, or not at all.
+    private static func slowWorld(_ log: TransportLog, _ group: MultiThreadedEventLoopGroup, _ code: String, keep: Bool) async -> TransportWorld? {
+        let world = TransportWorld(log: log, group: group)
+        await world.start(relays: 1)
+        if keep {
+            for server in world.servers { _ = await server.withRelay { $0.faults.keepDeleted = true } }
+        }
+        let phone = world.makePhone(tick: 3_600_000)
+        world.phones.append(phone)
+        await phone.simulator.start()
+        var joined = false
+        if let code = await world.assistant.pairingCode(relays: world.addresses), (try? await phone.simulator.pair(payload: code)) != nil {
+            joined = await transportEventually { await phone.simulator.snapshot().reconciled }
+        }
+        guard world.servers.count == 1, joined else {
+            log.check("\(code) a phone that ticks once an hour pairs", false)
+            await world.stop()
+            return nil
+        }
+        await transportPause(0.4)
+        return world
+    }
+
+    /// The file stops being readable in the host's own upkeep (the number
+    /// of the session it opens when the relay returns cannot be written),
+    /// and when the app is started again over a running relay set.
+    static func linkSiblingUpkeep(_ log: TransportLog, _ group: MultiThreadedEventLoopGroup) async {
+        for (fault, code) in [(TransportDisk.Fault.after, "PK61"), (TransportDisk.Fault.before, "PK62")] {
+            // (The relay forgets what it is asked to delete: when it
+            // returns it has nothing for the phone, so nothing arrives
+            // that would make the host take another step.)
+            guard let world = await slowWorld(log, group, code, keep: false) else { continue }
+            let phone = world.phones[0]
+            let device = await phone.simulator.snapshot().device ?? ""
+            let emptied = await transportEventually { await storedIDs(world, for: device).isEmpty }
+            await world.relaysDown()
+            let down = await transportEventually { await phone.simulator.snapshot().relaysUp == 0 }
+            let sessions = await phone.simulator.snapshot().sessions
+            phone.store.disk.fail(.app, fault, unreadable: true)
+            await world.relaysUp()
+            let unknown = await transportEventually(8) { await phone.simulator.snapshot().indeterminate }
+            _ = await transportEventually { await world.assistant.snapshot().relaysUp == 1 }
+            await transportPause(0.4)
+            let noSet = await phone.simulator.relayStatus() == nil
+            let open = await openConnections(world)
+            phone.store.disk.makeUnreadable(.app, false)
+            await phone.simulator.openSession()
+            let back = await transportEventually {
+                let snapshot = await phone.simulator.snapshot()
+                return snapshot.phase == .paired && snapshot.reconciled && snapshot.sessions > sessions
+            }
+            log.check("\(code) the number of the session the host opens when the relay returns cannot be written (the save \(name(fault))) and the file cannot be read back: the relay set is ended in that very step, with no tick; the app's return reads the file and the session opens",
+                      emptied && down && unknown && noSet && open == 1 && back,
+                      "emptied \(emptied) down \(down) unknown \(unknown) no set \(noSet) open \(open) back \(back)")
+            await world.stop()
+        }
+
+        guard let world = await slowWorld(log, group, "PK63", keep: true) else { return }
+        let phone = world.phones[0]
+        await world.relaysDown()
+        _ = await transportEventually { await phone.simulator.snapshot().relaysUp == 0 }
+        let text = "typed before the app was started again over a file it could not read"
+        _ = try? await phone.simulator.say(text)
+        let waiting = await phone.simulator.relayStatus()?.waiting ?? 0
+        phone.store.disk.makeUnreadable(.app, true)
+        await phone.simulator.start()
+        let noSet = await phone.simulator.relayStatus() == nil
+        await world.relaysUp()
+        _ = await transportEventually { await world.assistant.snapshot().relaysUp == 1 }
+        await transportPause(0.6)
+        let open = await openConnections(world)
+        let left = await published(world, for: world.stores.secret)
+        phone.store.disk.makeUnreadable(.app, false)
+        await phone.simulator.openSession()
+        let delivered = await transportEventually {
+            let snapshot = await phone.simulator.snapshot()
+            return snapshot.phase == .paired && snapshot.reconciled && world.stores.texts.last == text
+        }
+        log.check("PK63 the app is started again while its relay set runs, over a file it cannot read now: the set is ended at once and what waited is not published; read again, the pairing stands and the text is delivered once",
+                  waiting >= 1 && noSet && open == 1 && !left.contains { $0.contains(text) } && delivered
+                    && world.stores.texts.filter { $0 == text }.count == 1 && pairedCount(phone) == 1,
+                  "waiting \(waiting) no set \(noSet) open \(open) published \(left.filter { $0.contains(text) }.count) delivered \(delivered) paired \(pairedCount(phone))")
+        await world.stop()
+    }
+
     // MARK: The assistant's host
 
     static func linkAssistantUncertain(_ log: TransportLog, _ group: MultiThreadedEventLoopGroup) async {

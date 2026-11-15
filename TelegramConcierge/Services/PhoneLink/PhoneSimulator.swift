@@ -267,6 +267,9 @@ actor PhoneSimulator {
         }
         stopped = false
         boot()
+        // Started again while a relay set was running, over a key or a
+        // file that cannot be read now: the set does not go on.
+        suspend()
     }
 
     /// Reads the device key, then the link's file. A key that cannot be
@@ -296,8 +299,8 @@ actor PhoneSimulator {
     private func load() {
         let owed = machine.start()
         guard machine.currentPhase != .paused else {
-            // (Read again from `tick` or `openSession`, whose `upkeep`
-            // ends a relay set that was running.)
+            // (The caller ends a relay set that was running: `upkeep`
+            // after `recover`, or `start`.)
             if readFailures == 0 { report(.problem("the link's file cannot be read")) }
             postponeReading()
             return
@@ -573,8 +576,8 @@ actor PhoneSimulator {
 
     private func handle(_ event: RelaySetEvent, from source: RelaySet) {
         // What an earlier pairing's connections still deliver is not ours.
-        // (There is no set while the file cannot be read: every path that
-        // can find it unreadable ends in `upkeep`, which ends the set.)
+        // (There is no set while the file cannot be read: every entry
+        // point that can find it unreadable ends in `suspend`.)
         guard let set, set === source else { return }
         switch event {
         case .connectivity(let up):
@@ -637,6 +640,10 @@ actor PhoneSimulator {
         reconcile()
         serviceErasures()
         drive()
+        // The record of an erase, or the number of the session just
+        // opened, could not be written and read back: the set ends in
+        // this step, not at the next one.
+        suspend()
     }
 
     /// The key or the link's file cannot be read: whether there is a

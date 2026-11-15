@@ -82,6 +82,7 @@ struct PhoneTransportSelftest: AsyncParsableCommand {
                 await PhoneTransportSelftest.linkSiblingUnanswered(log, group)
                 await PhoneTransportSelftest.linkSiblingErase(log, group)
                 await PhoneTransportSelftest.linkSiblingRestart(log, group)
+                await PhoneTransportSelftest.linkSiblingUpkeep(log, group)
             case "link-assistant": await PhoneTransportSelftest.linkAssistantUncertain(log, group)
             case "sim": await PhoneTransportSelftest.simChecks(log, group)
             default: log.check("PT0 unknown group \(name)", false)

@@ -726,10 +726,12 @@ final class TransportWorld {
         await assistant.start(relays: endpoints)
     }
 
-    func makePhone(spacing: Int64 = 0, store: TransportSimStore = TransportSimStore(), eraseRetry: [Int64] = [60, 120, 240]) -> TransportPhone {
+    func makePhone(
+        spacing: Int64 = 0, store: TransportSimStore = TransportSimStore(), eraseRetry: [Int64] = [60, 120, 240], tick: Int64 = 40
+    ) -> TransportPhone {
         let reports = TransportReports()
         var configuration = PhoneSimulator.Configuration()
-        configuration.tickMilliseconds = 40
+        configuration.tickMilliseconds = tick
         configuration.sessionSpacing = spacing
         configuration.timing = timing
         configuration.eraseRetryMilliseconds = eraseRetry
