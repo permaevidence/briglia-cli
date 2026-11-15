@@ -339,6 +339,9 @@ extension ConversationManager {
     /// the Telegram acknowledgment).
     @discardableResult
     func persistPendingMidTurnQueue() -> Bool {
+        // From the first write from memory on, memory is what the queue
+        // file will hold (see `lookupPhoneCarrier`).
+        midTurnQueueFileLeadsMemory = false
         // Backstop: a held-message file that could not be read holds
         // acknowledged messages and is never replaced or removed — whether
         // or not history loads, and even when the in-memory queue is empty
@@ -662,7 +665,16 @@ extension ConversationManager {
         activeRunId = runId
         activeTurnTriggerMessage = userMessage
         if !writeActiveTurnMarker(for: userMessage) {
-            inboundDurabilityFailure = true
+            // The flag is Telegram's: it holds back the confirmation of the
+            // update being processed, so that Telegram delivers it again.
+            // A turn a phone message started has no such update (its
+            // carrier is saved and its receipt says so); the phone link
+            // counts the failure instead.
+            if userMessage.originChannel?.kind == .phone {
+                phoneLink?.noteMarkerFailure()
+            } else {
+                inboundDurabilityFailure = true
+            }
         }
 
         // The history generation this turn belongs to (captured now, not when

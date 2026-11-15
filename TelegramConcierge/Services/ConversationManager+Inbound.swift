@@ -255,6 +255,7 @@ extension ConversationManager {
         // answered, and a stopped turn is never resumed.
         applyPersistedStopMarker()
         recoverPersistedMidTurnMessages()
+        midTurnQueueFileLeadsMemory = false
         recoverPersistedAmbientTriggers()
         // Recovered crash-record notices that wake (§3.10.4) start their turn
         // here; a resume below then finds the run active and only clears

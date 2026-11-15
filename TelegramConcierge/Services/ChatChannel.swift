@@ -11,12 +11,18 @@ enum ChannelKind: String, Codable, CaseIterable {
     /// transport has no wire: text replies need no delivery, and media sends
     /// are persisted + appended to history by ConversationManager callbacks.
     case app
+    /// The phone app (experimental, behind `BRIGLIA_EXPERIMENTAL_PHONE`).
+    /// The case is compiled in so that a conversation written with the
+    /// switch on still loads with it off; with the switch off no channel
+    /// is ever registered for it, so a send to it is a no-op.
+    case phone
 
     var displayName: String {
         switch self {
         case .telegram: return "Telegram"
         case .whatsapp: return "WhatsApp"
         case .app: return "App"
+        case .phone: return "Phone"
         }
     }
 }

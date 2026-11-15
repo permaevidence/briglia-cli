@@ -490,6 +490,13 @@ extension ConversationManager {
         //     no buffer persists) and makes the app composer refuse — the
         //     same barrier a restore uses so nothing writes state mid-swap.
         //     The handler verified idleness; this re-checks atomically.
+        // Experimental phone channel (plan §4.7 item 10): history is not
+        // replaced while a phone's message is in it unconfirmed. (The wipe
+        // generation and the rest of the phone's part in a wipe are stage
+        // S7.) Nil whenever no phone link runs.
+        if let why = phoneReplacementRefusal() {
+            return ["ABORTED: \(why) — nothing was deleted; try again in a moment"]
+        }
         guard beginMindRestore() else {
             return ["ABORTED: a turn or memory maintenance became active — nothing was deleted; try again"]
         }
@@ -1180,6 +1187,8 @@ extension ConversationManager {
         // closed, waiters settled, the commit token held for the import.
         let settingsToken = await beginSettingsLifecycle(reason: "Briglia is replacing its memory; nothing was saved — try again afterwards.")
         defer { endSettingsLifecycle(settingsToken, reopen: true) }
+        // Experimental phone channel (plan §4.7 item 10), as for the wipe.
+        if phoneReplacementRefusal() != nil { return .refusedGate }
         guard beginMindRestore() else { return .refusedGate }
         defer { endMindRestore() }
 

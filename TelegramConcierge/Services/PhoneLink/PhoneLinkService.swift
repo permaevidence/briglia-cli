@@ -1,0 +1,736 @@
+import BrigliaLink
+import Foundation
+import NIOCore
+
+/// What the phone link's host asks of the assistant it serves: the inbound
+/// core and its stores. `ConversationManager` in production; a small store
+/// in the selftest's compositions.
+@MainActor
+protocol PhoneLinkCarriers: AnyObject {
+    /// Hands a phone's text to the inbound core as a message whose id is
+    /// `id`, under "nothing starts before the carrier is saved", and says
+    /// what became of the carrier.
+    func savePhoneCarrier(id: String, text: String) async -> CarrierOutcome
+    /// Whether a carrier is in the stores: found, readably absent, or not
+    /// known. Never "absent" for a store that could not be read.
+    func lookupPhoneCarrier(id: String) -> LookupResult
+    /// Whether a text is a sign-in address (it then never becomes a
+    /// message).
+    func isPhoneSignInAddress(_ text: String) -> Bool
+    /// Hands the address to the sign-in. The fixed reply for the sender,
+    /// or nil when the sign-in reports its own result.
+    func takePhoneSignIn(_ text: String) async -> String?
+}
+
+/// Why the host did not take something.
+enum PhoneLinkRefusal: Error, Equatable {
+    /// This instance was stopped (or never started).
+    case stopped
+    /// The link's files are not known now; nothing was written.
+    case filesNotKnown
+    /// The save reported a failure and the files, read back, are as they
+    /// were.
+    case storage
+    /// The link said no without writing.
+    case link(LinkFailure)
+    /// Not the app chat's address.
+    case address
+    /// Files and voice notes are stage S10.
+    case notInThisStage
+}
+
+/// What became of something the host was asked to do. Three outcomes, each
+/// said as what it is (plan §26 row 23).
+enum PhoneLinkOutcome: Equatable {
+    case taken
+    /// Nothing was written.
+    case refused(PhoneLinkRefusal)
+    /// The operation's own save reported a failure and the files could not
+    /// be read back. Not a refusal: asking again could do it twice.
+    case unknown
+}
+
+/// The assistant's end of the phone link inside the running assistant
+/// (experimental phone channel, stage S5a): the one owner of the link's
+/// state, its files and its relay connections, and the `.phone` channel of
+/// `ConversationManager`.
+///
+/// **One serialized owner.** Everything here runs on the main actor, the
+/// actor that owns history, the queues, archiving and pruning. A call into
+/// the link, and every save it makes, happens between two suspension points
+/// of that actor; the removal gate and the carrier lookups are synchronous
+/// questions with no hop between the answer and its use.
+///
+/// **Admission (G).** `started` is true from `start()` until `stop()`.
+/// Every outside entry asks it first; after `stop()` nothing acts, whatever
+/// is called on the instance. `stop()` is an admission barrier, unlike the
+/// S4 hosts' (plan §26 row 25 (c)).
+///
+/// **The files are known (U).** `usable()`: the link is `ready` and no save
+/// has reported a failure since the link was last recovered from its
+/// files, looked at now. `AssistantLink` keeps its memory when a save
+/// fails, and the save may have replaced the file, so its memory is no
+/// evidence then. When the files are not known the relay set is ended at
+/// once (`RelaySet.shut`), nothing the link returned from memory is
+/// transmitted or run, what waited for the inbound core is dropped (the
+/// receipts say what is owed), and the link is recovered from its files,
+/// receipts first, at the next tick.
+///
+/// **The epoch (E).** A counter that moves at `start()`, at `stop()`, at
+/// every recovery and whenever the files stop being known. Work that
+/// suspends (the inbound core, the sign-in) captures it first and compares
+/// it when it resumes: a difference means the link it worked for is gone,
+/// and nothing is given to the link in memory. What it did is found by the
+/// recovery that is then asked for (`recoverSoon`).
+///
+/// **Work is never an argument of its guard.** A piece of kept work is
+/// taken after the look, run, and its effects handed over as a value.
+@MainActor
+final class PhoneLinkService: ChatChannel {
+    nonisolated var kind: ChannelKind { .phone }
+
+    /// One app chat per assistant, however many phones are paired.
+    static let chatId = "app"
+    static let address = ChannelAddress(kind: .phone, chatId: chatId)
+    /// The answer to what this stage does not do yet (requests: S8, S9;
+    /// files: S10).
+    static let unsupportedCode = "unsupported"
+
+    struct Configuration: Sendable {
+        var timing = RelayTiming()
+        var tickMilliseconds: Int64 = 1_000
+        /// How an address of the relays file becomes an endpoint.
+        /// Production: `wss://` with the system trust store, nothing else.
+        var endpoint: @Sendable (String) -> RelayEndpoint? = { try? RelayEndpoint(address: $0) }
+    }
+
+    /// Why the link is not running.
+    enum Pause: Equatable, Sendable {
+        /// There is no phone key: nothing was ever paired here.
+        case noKey
+        case keyUnreadable
+        case relaysUnreadable
+        case file(LinkFile)
+        /// A save reported a failure; recovery is due.
+        case failedSave
+        case stopped
+    }
+
+    struct Snapshot: Sendable {
+        var started: Bool
+        var epoch: Int
+        var pause: Pause?
+        var phase: AssistantLink.Phase?
+        var devices: [LinkDevice]
+        var wipeGeneration: Int64
+        var relaysUp: Int
+        var hasSet: Bool
+        var waiting: Int
+        var counted: [String: Int]
+        var paired: Int
+        var unpaired: Int
+        var recoveries: Int
+        var setsMade: Int
+        var ticks: Int
+        var undetermined: Bool
+        var lostSends: Int
+        var markerFailures: Int
+        var unknownWraps: Int
+    }
+
+    private let disk: PhoneLinkDisk
+    private let keys: PhoneLinkKeyStore
+    private let loop: EventLoop
+    private let clock: PhoneLinkClock
+    private let configuration: Configuration
+    private weak var carriers: PhoneLinkCarriers?
+
+    private var secret: LinkSecretKey?
+    private var machine: AssistantLink?
+    private var intake = LinkIntake()
+    private var entropy = SystemEntropy()
+    private var set: RelaySet?
+    private var pump: Task<Void, Never>?
+    private var ticker: Task<Void, Never>?
+    private var relaysUp = 0
+    /// The phones the host believes paired (the link forgets one at the
+    /// moment it is unpaired).
+    private var known: [String: LinkPublicKey] = [:]
+    private var started = false
+    private var epoch = 0
+    private var pause: Pause? = .stopped
+    /// The saves that had reported a failure when the link was last
+    /// recovered from its files.
+    private var failuresSeen = 0
+    /// Something happened that only a recovery from the files can account
+    /// for (an outcome that could not be given to the link).
+    private var recoverSoon = false
+    /// Texts handed on by the link and not yet given to the inbound core.
+    private var waiting: [LinkInboundItem] = []
+    private var draining = false
+    /// A send whose own save reported a failure while the files could not
+    /// be read back: decided at the next readable recovery.
+    private var undetermined: (text: String, role: LinkEnvelope.Role, only: LinkPublicKey?, counters: [String: Int64])?
+
+    private var counted: [String: Int] = [:]
+    private var paired = 0
+    private var unpaired = 0
+    private var recoveries = 0
+    private var setsMade = 0
+    private var ticks = 0
+    private var lostSends = 0
+    private var markerFailures = 0
+
+    init(
+        disk: PhoneLinkDisk, keys: PhoneLinkKeyStore, loop: EventLoop, clock: PhoneLinkClock,
+        configuration: Configuration = Configuration(), carriers: PhoneLinkCarriers
+    ) {
+        self.disk = disk
+        self.keys = keys
+        self.loop = loop
+        self.clock = clock
+        self.configuration = configuration
+        self.carriers = carriers
+    }
+
+    // MARK: Start, stop
+
+    /// Starts, or starts again: the former relay set and ticker end, the
+    /// epoch moves, then the link is recovered from its files (receipts
+    /// first) and only then are relays dialled. Nothing is awaited.
+    func start() {
+        started = true
+        ticker?.cancel()
+        ticker = nil
+        revive()
+        let nanoseconds = UInt64(max(configuration.tickMilliseconds, 10)) * 1_000_000
+        ticker = Task { [weak self] in
+            while true {
+                try? await Task.sleep(nanoseconds: nanoseconds)
+                // (A ticker that was ended while it slept does not tick.)
+                guard !Task.isCancelled else { return }
+                self?.tick()
+            }
+        }
+    }
+
+    /// Ends this instance: from the first line on, no entry acts. The
+    /// relay set is let go before the wait.
+    func stop() async {
+        started = false
+        epoch += 1
+        pause = .stopped
+        ticker?.cancel()
+        ticker = nil
+        waiting = []
+        guard let set else { return }
+        let pump = self.pump
+        self.set = nil
+        self.pump = nil
+        relaysUp = 0
+        await set.stop()
+        _ = await pump?.value
+    }
+
+    /// The relay set this host has, if any, ends now and is let go.
+    private func retire() {
+        guard let set else { return }
+        self.set = nil
+        pump = nil
+        relaysUp = 0
+        set.shut()
+    }
+
+    /// Recovers the link from its files. The former transport ends first,
+    /// whatever the recovery finds; the epoch moves; what waited is
+    /// dropped. Relays are dialled only when the recovery ended `ready`
+    /// with no failed save on the way, and only for something to hear.
+    private func revive() {
+        retire()
+        epoch += 1
+        recoverSoon = false
+        waiting = []
+        intake = LinkIntake()
+        known = [:]
+        machine = nil
+        secret = nil
+        let failures = disk.failedSaves
+        let key: LinkSecretKey
+        switch keys.load() {
+        case .absent:
+            pause = .noKey
+            return
+        case .unreadable:
+            pause = .keyUnreadable
+            return
+        case .value(let stored):
+            key = stored
+        }
+        secret = key
+        guard relayAddresses() != nil else {
+            pause = .relaysUnreadable
+            return
+        }
+        var link = AssistantLink(assistant: key.publicKey, storage: PhoneLinkStorage(disk: disk))
+        // Receipt recovery before anything else (plan §4.7 item 11): every
+        // unsettled item's carrier is looked up in the assistant's stores.
+        let lookups = link.beginRecovery()
+        let results = lookups.map { ($0.receipt, carriers?.lookupPhoneCarrier(id: $0.carrierID) ?? LookupResult.unreadable) }
+        let effects = link.finishRecovery(results, now: clock.now(), entropy: &entropy)
+        machine = link
+        guard link.currentPhase == .ready else {
+            if case .paused(let file) = link.currentPhase { pause = .file(file) } else { pause = .failedSave }
+            return
+        }
+        guard disk.failedSaves == failures else {
+            pause = .failedSave
+            return
+        }
+        pause = nil
+        failuresSeen = failures
+        recoveries += 1
+        plug()
+        run(effects)
+        determine()
+    }
+
+    /// The relay addresses of the file; nil when the file cannot be read.
+    private func relayAddresses() -> [String]? {
+        switch disk.loadRelays() {
+        case .absent: return []
+        case .unreadable: return nil
+        case .value(let list): return list
+        }
+    }
+
+    /// Makes the relay set when there is something to hear (a paired
+    /// phone, or an open pairing) and none yet. Lazy start: with nothing
+    /// paired and no pairing open, no relay is dialled.
+    private func plug() {
+        guard set == nil, pause == nil, let secret, let link = machine else { return }
+        guard !link.devices.isEmpty || link.pairingIsOpen(now: clock.now()) else { return }
+        let endpoints = (relayAddresses() ?? []).compactMap(configuration.endpoint)
+        guard !endpoints.isEmpty else { return }
+        let made = RelaySet(endpoints: endpoints, identity: secret, loop: loop, timing: configuration.timing, clock: clock)
+        set = made
+        relaysUp = 0
+        setsMade += 1
+        pump = Task { [weak self] in
+            while let event = await made.next() { self?.handle(event, from: made) }
+        }
+        made.start()
+    }
+
+    // MARK: What is known
+
+    private var filesKnown: Bool {
+        machine?.currentPhase == .ready && disk.failedSaves == failuresSeen
+    }
+
+    /// Called after every call into the link and between the effects of
+    /// one: when the files are not known any more, the transport ends now.
+    private func suspendIfUnknown() {
+        guard pause == nil, !filesKnown else { return }
+        pause = .failedSave
+        if case .paused(let file)? = machine?.currentPhase { pause = .file(file) }
+        epoch += 1
+        waiting = []
+        intake = LinkIntake()
+        retire()
+    }
+
+    /// Asked at every entry and before every piece of work: the files are
+    /// known **now**. (When they are not, the relay set is gone when this
+    /// returns.)
+    private func usable() -> Bool {
+        suspendIfUnknown()
+        return pause == nil
+    }
+
+    // MARK: Outgoing: the channel
+
+    /// A text for the app chat: appended to the outgoing log for every
+    /// paired phone. Returns once the text is in the log's file. It throws
+    /// only when nothing was written (the manager may then send it again);
+    /// an outcome that is not known does not throw (see `post`).
+    func sendText(chatId: String, text: String) async throws {
+        guard chatId == Self.chatId else { throw PhoneLinkRefusal.address }
+        if case .refused(let why) = post(text) { throw why }
+    }
+
+    func sendPhoto(chatId: String, imageData: Data, caption: String?, mimeType: String) async throws {
+        throw started ? PhoneLinkRefusal.notInThisStage : PhoneLinkRefusal.stopped
+    }
+
+    func sendDocument(chatId: String, documentData: Data, filename: String, caption: String?, mimeType: String) async throws {
+        throw started ? PhoneLinkRefusal.notInThisStage : PhoneLinkRefusal.stopped
+    }
+
+    /// Each paired phone's outgoing counter: a new entry moves the counter
+    /// of every phone it is for, in the entry's own commit.
+    private func counters(_ link: AssistantLink) -> [String: Int64] {
+        var out: [String: Int64] = [:]
+        for device in link.devices { out[device.key.hex] = device.counter }
+        return out
+    }
+
+    /// Whether an entry for the phones of `before` was written, read from
+    /// the recovered link: one of them has a higher counter (or none of
+    /// them is paired any more, and nothing is owed).
+    private func wasWritten(since before: [String: Int64], in link: AssistantLink) -> Bool {
+        let now = counters(link)
+        let still = before.filter { now[$0.key] != nil }
+        if still.isEmpty { return true }
+        return still.contains { (now[$0.key] ?? 0) > $0.value }
+    }
+
+    /// Appends a text to the outgoing log. `only`: for that phone alone.
+    @discardableResult
+    func post(_ text: String, role: LinkEnvelope.Role = .assistant, only: LinkPublicKey? = nil) -> PhoneLinkOutcome {
+        guard started else { return .refused(.stopped) }
+        guard usable(), var link = machine else { return .refused(.filesNotKnown) }
+        let before = counters(link)
+        do {
+            let effects = try link.post(
+                .chat(text), role: role, to: only.map { .only($0) } ?? .everyDevice, now: clock.now(), entropy: &entropy)
+            machine = link
+            // The entry is committed (its file is the commit). If the save
+            // of the counters after it reported a failure, `run` ends the
+            // transport and the recovery transmits the entry from the file.
+            run(effects)
+            return .taken
+        } catch {
+            machine = link
+            // No save reported a failure: the link said no without writing.
+            guard disk.failedSaves != failuresSeen else { return .refused(.link(error as? LinkFailure ?? .notReady)) }
+            // A save reported a failure and may have replaced the file:
+            // the files are read back.
+            revive()
+            guard pause == nil, let recovered = machine else {
+                undetermined = (text, role, only, before)
+                return .unknown
+            }
+            return wasWritten(since: before, in: recovered) ? .taken : .refused(.storage)
+        }
+    }
+
+    /// After a recovery that ended usable: the send whose outcome was not
+    /// known is decided from the files. Written: nothing to do. Not
+    /// written: it is posted now.
+    private func determine() {
+        guard pause == nil, let pending = undetermined, let link = machine else { return }
+        undetermined = nil
+        if wasWritten(since: pending.counters, in: link) { return }
+        switch post(pending.text, role: pending.role, only: pending.only) {
+        case .taken, .unknown: break
+        case .refused: lostSends += 1
+        }
+    }
+
+    // MARK: Pairing, removal, wipe (no command in front of them in S5a)
+
+    /// Opens a pairing and returns the code a phone scans. The first offer
+    /// creates the assistant's key, saved before anything else; the relay
+    /// addresses are saved before the pairing is opened. nil: no pairing
+    /// was opened that a phone could use.
+    func pairingOffer(relays: [String], name: String) -> String? {
+        guard started else { return nil }
+        if pause == .noKey {
+            var source = SystemEntropy()
+            let key = LinkSecretKey.generate(entropy: &source)
+            guard (try? keys.save(key)) != nil else { return nil }
+            revive()
+        }
+        guard usable() else { return nil }
+        let moved = relayAddresses() != relays
+        if moved {
+            guard (try? disk.saveRelays(relays)) != nil else {
+                // (The disk counted the failure: the next look recovers.)
+                suspendIfUnknown()
+                return nil
+            }
+        }
+        guard usable(), var link = machine, let secret else { return nil }
+        guard let code = try? link.startPairing(now: clock.now(), entropy: &entropy),
+              let offer = try? PairingOffer(
+                assistant: secret.publicKey, relays: relays, secret: code, name: name,
+                expiresAt: clock.now().seconds + PairingOffer.lifetimeSeconds),
+              let payload = try? offer.payload() else {
+            machine = link
+            suspendIfUnknown()
+            return nil
+        }
+        machine = link
+        guard usable() else { return nil }
+        // The relay set follows the addresses just saved.
+        if moved { retire() }
+        plug()
+        return payload
+    }
+
+    /// Removes a phone.
+    func unpair(_ device: LinkPublicKey) -> PhoneLinkOutcome {
+        guard started else { return .refused(.stopped) }
+        guard usable(), var link = machine else { return .refused(.filesNotKnown) }
+        do {
+            let effects = try link.unpair(device, now: clock.now())
+            machine = link
+            run(effects)
+            return .taken
+        } catch {
+            machine = link
+            guard disk.failedSaves != failuresSeen else { return .refused(.link(error as? LinkFailure ?? .notReady)) }
+            revive()
+            guard pause == nil, let recovered = machine else { return .unknown }
+            return recovered.devices.contains { LinkText.same($0.key.hex, device.hex) } ? .refused(.storage) : .taken
+        }
+    }
+
+    /// Raises the wipe generation (`/deleteuserdata`, stage S7). A reported
+    /// failure is read back; one that cannot be read back is `unknown` and
+    /// may take effect at the next start (plan §25 row 28).
+    func wipe() -> PhoneLinkOutcome {
+        guard started else { return .refused(.stopped) }
+        guard usable(), var link = machine else { return .refused(.filesNotKnown) }
+        let before = link.wipeGeneration
+        do {
+            let effects = try link.wipe(now: clock.now(), entropy: &entropy)
+            machine = link
+            run(effects)
+            return .taken
+        } catch {
+            machine = link
+            guard disk.failedSaves != failuresSeen else { return .refused(.link(error as? LinkFailure ?? .notReady)) }
+            revive()
+            guard pause == nil, let recovered = machine else { return .unknown }
+            return recovered.wipeGeneration > before ? .taken : .refused(.storage)
+        }
+    }
+
+    // MARK: The removal gate
+
+    /// Whether carriers may leave the assistant's stores (plan §4.7 item
+    /// 10). Asked by the manager at its removal sites, synchronously.
+    /// Without a phone key there is no link and nothing to keep.
+    func removalGate() -> RemovalGate {
+        guard started else { return .unknown }
+        if pause == .noKey { return .clear }
+        guard usable(), let link = machine else { return .unknown }
+        return link.removalGate()
+    }
+
+    // MARK: Small things the manager tells and asks
+
+    /// The active-turn marker of a turn a phone message started could not
+    /// be written (the carrier itself is saved). Counted for `doctor`.
+    func noteMarkerFailure() {
+        markerFailures += 1
+    }
+
+    func snapshot() -> Snapshot {
+        Snapshot(
+            started: started, epoch: epoch, pause: pause, phase: machine?.currentPhase, devices: machine?.devices ?? [],
+            wipeGeneration: machine?.wipeGeneration ?? 0, relaysUp: relaysUp, hasSet: set != nil, waiting: waiting.count,
+            counted: counted, paired: paired, unpaired: unpaired, recoveries: recoveries, setsMade: setsMade, ticks: ticks,
+            undetermined: undetermined != nil, lostSends: lostSends, markerFailures: markerFailures,
+            unknownWraps: intake.unknownWraps)
+    }
+
+    func relayStatus() async -> RelaySet.Status? {
+        await set?.status()
+    }
+
+    func currentSetForTesting() -> RelaySet? { set }
+
+    var diskForTesting: PhoneLinkDisk { disk }
+
+    // MARK: From the relays, and the clock
+
+    private func handle(_ event: RelaySetEvent, from source: RelaySet) {
+        guard started, let set, set === source, usable(), var link = machine, let secret else { return }
+        switch event {
+        case .connectivity(let up):
+            relaysUp = up
+        case .wrap(let wrap, _):
+            let now = clock.now()
+            let gate = link
+            switch intake.take(wrap, recipient: secret, now: now, admits: { gate.admitsSigner($0, now: now) }) {
+            case .opened(let opened):
+                let effects = link.receive(opened, now: now, entropy: &entropy)
+                machine = link
+                run(effects)
+                // (When a save failed while the wrap was worked on, `run`
+                // has ended the set, and this request goes with it.)
+                if opened.stored { set.requestDeletion(of: [opened.wrapID]) }
+            case .refused(.duplicate):
+                if wrap.kind == GiftWrap.durableKind { set.requestDeletion(of: [wrap.id]) }
+            case .refused:
+                break
+            }
+        }
+    }
+
+    private func tick() {
+        ticks += 1
+        guard started else { return }
+        // The files were not known, or something only they can account
+        // for happened: the link is recovered from them.
+        if pause != nil || recoverSoon {
+            if pause != .noKey { revive() }
+            return
+        }
+        guard usable(), var link = machine else { return }
+        let effects = link.tick(now: clock.now(), entropy: &entropy)
+        machine = link
+        run(effects)
+    }
+
+    /// A tick now (selftests move the clock and ask for one).
+    func tickForTesting() { tick() }
+
+    /// A phone that is no longer paired gets nothing more: what waited
+    /// for it is withdrawn, before its farewell is handed over. The link's
+    /// list of devices says it, with or without an `.unpaired` effect.
+    private func reconcile() {
+        guard let link = machine, link.currentPhase == .ready else { return }
+        let now = link.devices
+        for (hex, key) in known where !now.contains(where: { LinkText.same($0.key.hex, hex) }) {
+            set?.cancel(recipient: key)
+            known[hex] = nil
+            waiting.removeAll { LinkText.same($0.device.hex, hex) }
+        }
+        for device in now { known[device.key.hex] = device.key }
+    }
+
+    /// Carries out what the link said. The files are looked at before
+    /// each effect: once they are not known, the rest is void.
+    private func run(_ effects: [AssistantEffect]) {
+        suspendIfUnknown()
+        reconcile()
+        var queue = effects
+        while !queue.isEmpty {
+            suspendIfUnknown()
+            guard pause == nil else { return }
+            switch queue.removeFirst() {
+            case .transmit(let transmission):
+                set?.transmit(transmission)
+            case .process(let item):
+                queue += process(item)
+            case .lookup(let lookup):
+                guard var link = machine else { return }
+                let result = carriers?.lookupPhoneCarrier(id: lookup.carrierID) ?? .unreadable
+                let more = link.lookupResult(lookup.receipt, result, now: clock.now())
+                machine = link
+                queue += more
+            case .notice:
+                break
+            case .paired:
+                paired += 1
+            case .unpaired:
+                unpaired += 1
+            case .counted(let counter):
+                counted[counter.rawValue, default: 0] += 1
+            }
+        }
+        suspendIfUnknown()
+        guard pause == nil else { return }
+        reconcile()
+        plug()
+        if !waiting.isEmpty { startDrain() }
+    }
+
+    /// An input the link handed on. A text waits for the inbound core
+    /// (which suspends); what this stage does not do is settled at once.
+    private func process(_ item: LinkInboundItem) -> [AssistantEffect] {
+        guard var link = machine else { return [] }
+        defer { machine = link }
+        switch item.kind {
+        case .chat:
+            waiting.append(item)
+            return []
+        case .file:
+            // Stage S10. Settled in one save, never a message.
+            return link.carrierOutcome(item, .saved(.refused(code: Self.unsupportedCode)), now: clock.now())
+        case .request:
+            switch item.requestClass {
+            case .inquiry?, .secretInquiry?, nil:
+                // Stages S8 and S9: no answer; the phone's own rule covers
+                // an unanswered inquiry.
+                counted["inquiry", default: 0] += 1
+                return []
+            case .mutation?, .secretMutation?:
+                // Nothing runs: the request is settled as refused.
+                let outcome = ItemOutcome.refused(code: Self.unsupportedCode)
+                if item.receipts.isEmpty {
+                    return link.finishRequest(item, outcome: outcome, now: clock.now(), entropy: &entropy)
+                }
+                return link.finishEffect(item, outcome: outcome, now: clock.now(), entropy: &entropy)
+            }
+        }
+    }
+
+    // MARK: The inbound core
+
+    private func startDrain() {
+        guard !draining else { return }
+        draining = true
+        Task { [weak self] in await self?.drain() }
+    }
+
+    /// Gives the waiting texts to the inbound core, one at a time, in the
+    /// order the link admitted them. Before each piece: admitted, and the
+    /// files known now. After each suspension: the epoch.
+    private func drain() async {
+        defer { draining = false }
+        while true {
+            guard started, usable(), !waiting.isEmpty, let carriers else { return }
+            let item = waiting.removeFirst()
+            let mine = epoch
+            guard case .chat(let text) = item.kind, let carrierID = item.carrierID else { continue }
+            if carriers.isPhoneSignInAddress(text) {
+                await takeSignIn(item, text, carriers: carriers, epoch: mine)
+                continue
+            }
+            let outcome = await carriers.savePhoneCarrier(id: carrierID, text: text)
+            // The link this piece was working for is gone (a stop, a
+            // recovery, a failed save meanwhile): nothing is given to the
+            // link in memory. Whatever the core stored is found by the
+            // recovery asked for here.
+            guard started, mine == epoch, usable(), var link = machine else {
+                recoverSoon = true
+                continue
+            }
+            let effects = link.carrierOutcome(item, outcome, now: clock.now())
+            machine = link
+            run(effects)
+        }
+    }
+
+    /// A sign-in address typed as text: an effect, recorded as begun in
+    /// the receipts before it runs, never a message and never run twice.
+    private func takeSignIn(_ item: LinkInboundItem, _ text: String, carriers: PhoneLinkCarriers, epoch mine: Int) async {
+        guard var link = machine else { return }
+        do {
+            try link.beginEffect(item)
+            machine = link
+        } catch {
+            // Nothing runs after a failed begin.
+            machine = link
+            suspendIfUnknown()
+            return
+        }
+        guard usable() else { return }
+        let reply = await carriers.takePhoneSignIn(text)
+        // The effect ran. If the link it belonged to is gone, its receipts
+        // are found as begun by the recovery and settled `uncertain`; it
+        // is not run again.
+        guard started, mine == epoch, usable(), var after = machine else {
+            recoverSoon = true
+            return
+        }
+        let effects = after.finishEffect(item, outcome: .signIn, now: clock.now(), entropy: &entropy)
+        machine = after
+        run(effects)
+        if let reply { post(reply, role: .notice, only: item.device) }
+    }
+}

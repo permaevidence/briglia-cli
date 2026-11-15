@@ -538,6 +538,11 @@ extension KeychainHelper {
     static let defaultOpenAIImageModeration = "auto"
 
     static let telegramBotTokenKey = "telegram_bot_token"
+    /// The assistant's private key of the phone link (experimental phone
+    /// channel, plan §4.1): lower-case hex. Whoever holds it can read and
+    /// impersonate the channel, as with the bot token. Written only when a
+    /// first pairing offer is made, with `BRIGLIA_EXPERIMENTAL_PHONE=1`.
+    static let phoneLinkKeyKey = "phone_link_key"
     static let telegramChatIdKey = "telegram_chat_id"
     /// The bot's @username as last seen by getMe (display only; several
     /// assistants: the menu's Assistants cards and `/status`).

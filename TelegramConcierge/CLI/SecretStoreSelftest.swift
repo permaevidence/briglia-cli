@@ -255,8 +255,11 @@ struct SecretStoreSelftest: ParsableCommand {
             } else {
                 print("skip credential catalogue scan (source tree not found; set BRIGLIA_REPO_ROOT)")
             }
-            check("redaction set is exactly the Telegram bot token (+ service-key family)",
-                  CredentialCatalog.redactedKeys == [KeychainHelper.telegramBotTokenKey]
+            // The phone link key is masked as a PROVISIONAL DEFAULT (phone
+            // plan §11.4; the owner may change it): a reversal is its
+            // catalogue entry plus this expected set.
+            check("redaction set is exactly the Telegram bot token and the phone link key (+ service-key family)",
+                  CredentialCatalog.redactedKeys == [KeychainHelper.telegramBotTokenKey, KeychainHelper.phoneLinkKeyKey]
                   && CredentialCatalog.families.contains { $0.prefix == KeychainHelper.serviceKeyPrefix && $0.treatment == .redact },
                   "\(CredentialCatalog.redactedKeys)")
             check("provider and AgentMail keys are classified visible",

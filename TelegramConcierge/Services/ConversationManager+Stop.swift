@@ -864,6 +864,10 @@ extension ConversationManager {
     /// Messages when no record is owed pass without touching the file.
     func settleJobEvidenceBeforeRemoval(of removed: [Message]) throws {
         if let historyLoadFailure { throw HistoryUnreadable(reason: historyLoadFailure) }
+        // Experimental phone channel (plan §4.7 item 10): a message a phone
+        // sent stays in the stores while its receipt is not settled. Nil
+        // whenever no phone link runs or no such message is leaving.
+        if let why = phoneCarrierRemovalRefusal(of: removed) { throw PruneArchiveStore.Failure(why) }
         var inlineBound = false
         for message in removed {
             for round in message.toolInteractions {

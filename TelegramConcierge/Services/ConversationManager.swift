@@ -449,6 +449,15 @@ class ConversationManager: ObservableObject {
     // background completions, status pings) goes to the last active user channel,
     // falling back to the Telegram pairing.
     var channels: [ChannelKind: any ChatChannel] = [:]
+    /// Experimental phone channel (stage S5a): the host of the phone link.
+    /// Nil unless `BRIGLIA_EXPERIMENTAL_PHONE=1` and a phone key exists (or
+    /// a pairing was asked for in this process); see
+    /// ConversationManager+Phone.swift.
+    var phoneLink: PhoneLinkService?
+    /// Until this process has written or recovered the mid-turn queue
+    /// file, that file is ahead of memory: it holds what an earlier
+    /// process queued. Read by `lookupPhoneCarrier` only.
+    var midTurnQueueFileLeadsMemory = true
     var lastUserChannelAddress: ChannelAddress?
     let lastUserChannelDefaultsKey = "last_user_channel_address"
 
@@ -860,6 +869,11 @@ class ConversationManager: ObservableObject {
         // or publish background results (1a round 6): an unreadable file is
         // protected from the first moment.
         if case .unreadable(let reason) = readHeldQueueFile() { setHeldQueueProblem(reason) }
+        // Experimental phone channel: receipt recovery, against the history
+        // and the queue file as loaded, before any ordinary recovery or
+        // removal below (phone plan §4.7 item 11). With the switch off this
+        // returns at its first line.
+        startPhoneLinkIfPaired()
         recoverInterruptedTurnSalvageIfNeeded()
         // Snapshot evidence bookkeeping (§3.12.3): the legacy list exists
         // before any new job or snapshot; orphan sidecars are swept.

@@ -97,6 +97,11 @@ enum CredentialCatalog {
     static let entries: [Entry] = [
         // Telegram pairing
         Entry(key: KeychainHelper.telegramBotTokenKey, treatment: .redact),
+        // Phone link (experimental). PROVISIONAL DEFAULT, the owner may
+        // change it (phone plan §11.4): masked like the bot token. Edit
+        // protection is stage S6. The key exists only once a phone pairing
+        // was offered with the experimental switch on.
+        Entry(key: KeychainHelper.phoneLinkKeyKey, treatment: .redact),
         Entry(key: KeychainHelper.telegramChatIdKey, treatment: .notSecret),
         Entry(key: KeychainHelper.telegramBotUsernameKey, treatment: .notSecret),
         Entry(key: KeychainHelper.assistantGreetingPendingKey, treatment: .notSecret),
