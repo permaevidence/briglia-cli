@@ -186,6 +186,8 @@ final class RelaySet: @unchecked Sendable {
 
     private struct Ticket {
         let transmission: Transmission
+        /// Launches so far (with or without a relay to take it): tells a
+        /// timeout which launch it belongs to.
         var attempts = 0
         /// Wraps made of it so far.
         var wraps = 0
@@ -505,7 +507,9 @@ final class RelaySet: @unchecked Sendable {
         let number = ticket.attempts
         let takers = lines.indices.filter { lines[$0].isWritable && sessions[$0].unanswered < RelaySession.maximumAwaiting }
         guard !takers.isEmpty else {
-            ticket.timer = loop.scheduleTask(in: delay(after: number)) { [weak self] in self?.attempt(key) }
+            // Nothing was tried: the delay does not grow for it. (A relay
+            // that comes back launches the ticket at once anyway.)
+            ticket.timer = loop.scheduleTask(in: delay(after: ticket.wraps + 1)) { [weak self] in self?.attempt(key) }
             tickets[key] = ticket
             return
         }
@@ -524,9 +528,10 @@ final class RelaySet: @unchecked Sendable {
         for index in takers { perform(sessions[index].publish(wrap), index) }
     }
 
-    private func delay(after attempts: Int) -> TimeAmount {
+    /// The wait before the wrap after the `wraps`-th one.
+    private func delay(after wraps: Int) -> TimeAmount {
         let steps = timing.republishAfter
-        return steps.isEmpty ? .seconds(5) : steps[min(max(attempts, 1) - 1, steps.count - 1)]
+        return steps.isEmpty ? .seconds(5) : steps[min(max(wraps, 1) - 1, steps.count - 1)]
     }
 
     /// Nobody holds the ticket's wrap: it is made again after the delay.
@@ -534,7 +539,7 @@ final class RelaySet: @unchecked Sendable {
         guard var ticket = tickets[key] else { return }
         ticket.timer?.cancel()
         ticket.awaiting = [:]
-        ticket.timer = loop.scheduleTask(in: delay(after: ticket.attempts)) { [weak self] in self?.attempt(key) }
+        ticket.timer = loop.scheduleTask(in: delay(after: ticket.wraps)) { [weak self] in self?.attempt(key) }
         tickets[key] = ticket
         // Its place among the publishes that wait for an answer is free.
         launchReady()
