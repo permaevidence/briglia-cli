@@ -551,6 +551,8 @@ BREAKS = [
     # each of those: the breaks remove it one place at a time.
     ("P44 a line's retry that was due dials after its set was ended from another thread", "PP38", LINE,
      "        guard admitted() else { return }\n        attempt += 1\n", "        attempt += 1\n", "publish-shutdown"),
+    ("P49 a dial whose address was being resolved when its set was ended opens its socket", "PP43", LINE,
+     "                    guard line.admitted() else { throw SetEnded() }\n", "", "publish-shutdown"),
     ("P45 a set does not tell its lines that it was ended", "PP38", SET,
      "admits: { [weak self] in self?.isOpen ?? false })", "admits: { true })", "publish-shutdown"),
     ("P46 a deadline of the set that was due does not apply what the owner asked first: the relay of an ended set is counted silent", "PP40", SET,

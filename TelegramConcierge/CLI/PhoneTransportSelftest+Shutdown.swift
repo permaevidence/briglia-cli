@@ -178,11 +178,12 @@ extension PhoneTransportSelftest {
             let stats = await server.currentStats()
             let status = await set.status()
             let health = status.relays[0].line
-            // (A control over a real socket: here the end is applied
-            // before the loop looks at its sockets, and the dial that
-            // arrives belongs to an attempt the line has given up. The
-            // other order, the dial arriving before the end is applied,
-            // is PR16 in `frames`.)
+            // (A control over a real socket: the socket had been asked
+            // for when the set was ended. Here the end is applied before
+            // the loop looks at its sockets, and the dial that arrives
+            // belongs to an attempt the line has given up. The other
+            // order, the dial arriving before the end is applied, is
+            // PR16 in `frames`; a socket not yet asked for is PP43.)
             log.check("PP39 a dial that was on its way when the set was ended says nothing when it arrives: the relay accepts a socket, hears not one byte (no upgrade request), and the socket is closed",
                       arrived && ended && stats.accepted == 1 && stats.heard == 0 && stats.connections == 0 && health.attempts == 1
                         && health.connects == 0 && !status.relays[0].up,
@@ -191,6 +192,36 @@ extension PhoneTransportSelftest {
             await server.stop()
         } else {
             log.check("PP39 a fake relay server starts", false)
+        }
+
+        // A dial whose address is being resolved when the set is ended.
+        // `connect` has run (the loop is held in the step right after
+        // it); the address comes back from another thread, behind the
+        // hold; the owner ends the set; the loop goes on and is about to
+        // open the socket.
+        if let server = try? FakeRelayServer(loop: group.next(), clock: clock), (try? await server.start()) != nil,
+           let endpoint = try? RelayEndpoint(loopback: await server.address()) {
+            let set = RelaySet(endpoints: [endpoint], identity: LinkSecretKey.generate(entropy: &entropy), loop: loop, timing: patient, clock: clock)
+            let before = TransportLoopHold(loop)
+            await before.held()
+            set.start()
+            let during = TransportLoopHold(loop)
+            before.release()
+            await during.held()
+            set.shut()
+            during.release()
+            // (The line counts the socket it did not open.)
+            let turnedBack = await transportEventually(8) { await set.status().relays[0].line.unadmitted == 1 }
+            await transportPause(0.3)
+            let stats = await server.currentStats()
+            let health = await set.status().relays[0].line
+            log.check("PP43 a dial whose address was being resolved when the set was ended opens no socket: the line asks again where the socket is opened, and the relay sees nothing",
+                      turnedBack && stats.accepted == 0 && health.attempts == 1 && health.connects == 0 && health.unadmitted == 1,
+                      "turned back \(turnedBack) accepted \(stats.accepted) attempts \(health.attempts) connects \(health.connects) unadmitted \(health.unadmitted)")
+            await set.stop()
+            await server.stop()
+        } else {
+            log.check("PP43 a fake relay server starts", false)
         }
 
         // The control for the set's own timers, in the same arrangement:

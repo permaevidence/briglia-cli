@@ -97,9 +97,17 @@ struct RelayTiming: Sendable {
 /// `admits` reads the set's own flag, which `shut` sets before it
 /// returns: whatever of the line begins after the owner ended the set
 /// finds it ended, dials nothing and writes nothing, and the line ends
-/// itself. What is outside this is only what was already being done at
-/// the instant the owner called from another thread: a dial that had
-/// begun (it may arrive; nothing is sent on it), a frame being written.
+/// itself.
+///
+/// A dial is three steps of the loop, each with its look: the address is
+/// resolved (`connect`), the socket is opened (the channel initializer),
+/// the upgrade request is sent (`RelayUpgradeRequest`; with TLS the
+/// handshake starts after that handler was told the channel is active, so
+/// a refusal there also keeps the handshake from starting). What is
+/// outside this is only what was already being done at the instant the
+/// owner called from another thread: a resolution or a socket that had
+/// been asked for (the socket may open; nothing is sent on it and it is
+/// closed), a frame being written.
 final class RelayLine {
     enum Cause: String, Sendable {
         case connect, tls, upgrade, closed, protocolError = "protocol", oversize, pingTimeout = "ping", stalled
@@ -142,6 +150,9 @@ final class RelayLine {
         case up(Channel)
         case waiting
     }
+
+    /// Why a connection that was being prepared is not opened.
+    private struct SetEnded: Error {}
 
     /// The bytes one read of the socket takes.
     static let readBytes = 32 * 1024
@@ -261,8 +272,9 @@ final class RelayLine {
     }
 
     /// The look every entry that acts by itself takes immediately before
-    /// it acts (the dial in `connect`, the upgrade request, the line's
-    /// ping, and through the frame handler a pong and a close frame).
+    /// it acts (the dial in `connect` and again where its socket is
+    /// opened, the upgrade request, the line's ping, and through the
+    /// frame handler a pong and a close frame).
     /// False: the owner has ended the set. Nothing is dialled or written,
     /// and the line has ended itself: no reconnection.
     fileprivate func admitted() -> Bool {
@@ -296,7 +308,8 @@ final class RelayLine {
         // Made before the look below: it is what takes time here (the
         // trust store is read), and it reaches nobody.
         let prepared = Result { try endpoint.tlsConfiguration().map { try NIOSSLContext(configuration: $0) } }
-        // The last look before a relay is dialled. A retry whose timer
+        // The look before a relay is dialled (before its address is
+        // resolved, which is where a dial begins). A retry whose timer
         // was already in the loop's batch when the owner ended the set,
         // and a start the loop was applying at that moment, end here.
         guard admitted() else { return }
@@ -321,6 +334,12 @@ final class RelayLine {
             .channelOption(ChannelOptions.recvAllocator, value: FixedSizeRecvByteBufferAllocator(capacity: RelayLine.readBytes))
             .channelInitializer { channel in
                 channel.eventLoop.makeCompletedFuture {
+                    // The socket is about to be asked for. That is a
+                    // later step of the loop than `connect`: the address
+                    // was resolved meanwhile, off the loop, and the owner
+                    // may have ended the set since. The look again, the
+                    // last thing before the connection is opened.
+                    guard line.admitted() else { throw SetEnded() }
                     let pipeline = channel.pipeline.syncOperations
                     if let context {
                         try pipeline.addHandler(NIOSSLClientHandler(context: context, serverHostname: endpoint.serverName))
