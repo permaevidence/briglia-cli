@@ -173,7 +173,12 @@ final class ChannelWorld {
     init(_ log: TransportLog, _ group: MultiThreadedEventLoopGroup) {
         self.log = log
         self.group = group
-        directory = FileManager.default.temporaryDirectory.appendingPathComponent("briglia-phone-channel-\(UUID().uuidString)")
+        // Under the child's own scratch root ($TMPDIR, which the parent
+        // removes): a run ended at a named check (`--stop-after`) leaves
+        // nothing behind. (`FileManager.temporaryDirectory` is not $TMPDIR
+        // on macOS.)
+        let scratch = ProcessInfo.processInfo.environment["TMPDIR"].map { URL(fileURLWithPath: $0) } ?? FileManager.default.temporaryDirectory
+        directory = scratch.appendingPathComponent("briglia-phone-channel-\(UUID().uuidString)")
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         disk = PhoneLinkDisk(directory: directory)
         service = PhoneLinkService(
