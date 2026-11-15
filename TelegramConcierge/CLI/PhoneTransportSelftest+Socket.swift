@@ -296,9 +296,13 @@ extension PhoneTransportSelftest {
         for _ in 0..<2_000 {
             if await stuck.transmit(block) { writtenFrames += 1 } else { refusedWrite = true; break }
         }
+        // Refused while the connection is up: because the socket is full,
+        // not because the line is down.
+        let upWhenRefused = await stuck.isUp()
         health = await stuck.health()
-        log.check("PS22 a socket that takes no more bytes refuses the write; nothing is queued for it",
-                  refusedWrite && writtenFrames < 2_000 && health.refusedWrites >= 1, "written \(writtenFrames)")
+        log.check("PS22 a socket that takes no more bytes refuses the write while the connection is up; nothing is queued for it",
+                  refusedWrite && upWhenRefused && writtenFrames < 2_000 && health.refusedWrites >= 1 && stuck.downs.isEmpty,
+                  "written \(writtenFrames), up \(upWhenRefused)")
         let stalled = await transportEventually { stuck.downs == [.stalled] }
         log.check("PS23 and after the stall timeout the connection is given up: cause stalled", stalled, "\(stuck.downs)")
         await stuck.stop()

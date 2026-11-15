@@ -83,6 +83,7 @@ final class FakeRelayServer: @unchecked Sendable {
     /// Channel → the relay's client number.
     private var clients: [ObjectIdentifier: (channel: Channel, client: Int)] = [:]
     private var heldBack: [(bytes: [UInt8], client: Int)] = []
+    private var paused = false
 
     /// `tls`: a certificate chain and key (PEM) make it a `wss://` server.
     /// `advertised`: the address clients name in NIP-42 when it is not
@@ -155,9 +156,12 @@ final class FakeRelayServer: @unchecked Sendable {
         }.get()
     }
 
-    /// Stops accepting connections; the open ones stay.
+    /// Stops accepting connections; the open ones stay. A connection that
+    /// was already on its way in when the listener closed is ended as soon
+    /// as it shows up.
     func pauseListening() async {
         try? await loop.submit {
+            self.paused = true
             self.listener?.close(promise: nil)
             self.listener = nil
         }.get()
@@ -168,7 +172,10 @@ final class FakeRelayServer: @unchecked Sendable {
         let wanted = try await loop.submit { self.port }.get()
         guard wanted != 0 else { throw Failure.notStarted }
         let channel = try await bind(wanted)
-        try await loop.submit { self.listener = channel }.get()
+        try await loop.submit {
+            self.paused = false
+            self.listener = channel
+        }.get()
     }
 
     /// Ends every open connection without a close frame.
@@ -264,6 +271,10 @@ final class FakeRelayServer: @unchecked Sendable {
     }
 
     fileprivate func attached(_ channel: Channel) {
+        guard !paused else {
+            channel.close(promise: nil)
+            return
+        }
         let (client, frames) = relay.attach()
         clients[ObjectIdentifier(channel)] = (channel, client)
         stats.connections += 1

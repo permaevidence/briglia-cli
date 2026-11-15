@@ -149,9 +149,11 @@ actor PhoneSimulator {
     /// The app starts: the key, the link's file, what must be erased, the
     /// connections.
     func start() async {
+        var hasKey = false
         switch store.loadKey() {
         case .value(let stored):
             key = stored
+            hasKey = true
         case .absent:
             break
         case .unreadable:
@@ -163,7 +165,11 @@ actor PhoneSimulator {
         let owed = machine.start()
         if machine.currentPhase == .paused { report(.problem("the link's file cannot be read")) }
         run(owed)
-        if machine.currentPhase == .paired {
+        if machine.currentPhase == .paired, !hasKey {
+            // The pairing is in the link's file and its key is gone: no
+            // session could ever be reconciled with another key.
+            report(.problem("the phone is paired and its device key is missing"))
+        } else if machine.currentPhase == .paired {
             do {
                 try plug(machine.relays)
             } catch {

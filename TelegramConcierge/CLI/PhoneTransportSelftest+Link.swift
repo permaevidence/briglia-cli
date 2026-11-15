@@ -149,7 +149,7 @@ extension PhoneTransportSelftest {
         let world = TransportWorld(log: log, group: group)
         await world.start(relays: 2)
         guard await world.pairPhone() else {
-            log.check("PK9 pairing", false)
+            log.check("PK9 the phone pairs and its first session is reconciled", false)
             await world.stop()
             return
         }
@@ -270,8 +270,10 @@ extension PhoneTransportSelftest {
     // MARK: Parts across a restart
 
     static func linkParts(_ log: TransportLog, _ group: MultiThreadedEventLoopGroup) async {
+        // One relay: nothing arrives twice, so nothing is cleaned up by
+        // the way of a duplicate.
         let world = TransportWorld(log: log, group: group)
-        await world.start(relays: 2)
+        await world.start(relays: 1)
         guard await world.pairPhone() else {
             log.check("PK16 pairing", false)
             await world.stop()
@@ -312,6 +314,10 @@ extension PhoneTransportSelftest {
         await world.assistant.post("still in order")
         let after = await transportEventually { await said(phone) == ["still in order"] }
         log.check("PK17 and the streams go on afterwards", after)
+        let emptied = await transportEventually { await world.stored() == 0 }
+        let left = await world.stored()
+        log.check("PK17b with a single relay too, every stored wrap is deleted by the end that processed it (also those a restarted assistant was served again)",
+                  emptied, "\(left) left")
         await world.stop()
     }
 
@@ -517,14 +523,19 @@ extension PhoneTransportSelftest {
             joined = await transportEventually { await spaced.simulator.snapshot().reconciled }
         }
         let before = await spaced.simulator.snapshot().sessions
+        var losses = 0
         for _ in 0..<5 {
-            for server in world.servers { await server.dropConnections() }
+            await world.relaysDown()
+            if await transportEventually(5, { await spaced.simulator.snapshot().relaysUp == 0 }) { losses += 1 }
+            await world.relaysUp()
             _ = await transportEventually(5) { await spaced.simulator.snapshot().relaysUp == 2 }
         }
         let settled = await transportEventually { await spaced.simulator.snapshot().reconciled }
         let after = await spaced.simulator.snapshot().sessions
+        // Every loss ended the session. One session is opened at the first
+        // return, the next ones only when the spacing (3 s) has passed.
         log.check("PK27 five losses of every connection in a row open at most one session per spacing, and the link ends reconciled",
-                  joined && settled && after >= before + 1 && after <= before + 3, "\(before) → \(after)")
+                  joined && losses == 5 && settled && after >= before + 1 && after <= before + 3, "\(losses) losses, \(before) → \(after)")
         await world.stop()
     }
 }

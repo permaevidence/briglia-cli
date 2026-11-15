@@ -198,6 +198,18 @@ extension PhoneTransportSelftest {
         let exit = await second.finish()
         log.check("PM8 it ends when its input ends: exit 0", exit == 0, "\(String(describing: exit))")
 
+        // The pairing without its key.
+        try? FileManager.default.removeItem(at: state.appendingPathComponent("device.key"))
+        let keyless = TransportChild(simulator, enabled: true, roots: roots)
+        _ = keyless.start()
+        let missing = await transportEventually { keyless.has("problem") { $0.member("what")?.stringValue?.contains("device key") == true } }
+        await transportPause(0.5)
+        let idle = await keyless.status()
+        _ = await keyless.finish()
+        log.check("PM8b a paired simulator whose device key is gone says so and dials nothing; it makes no new key by itself",
+                  missing && idle?.member("relays")?.integerValue == 0 && idle?.member("sessions")?.integerValue == 0
+                    && !FileManager.default.fileExists(atPath: state.appendingPathComponent("device.key").path), "\(keyless.lines.map { $0.encoded() })")
+
         // A pairing code that names a wss:// relay. (The address is a
         // loopback one where nobody listens: whatever this check finds,
         // nothing leaves the machine.)

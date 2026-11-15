@@ -181,9 +181,11 @@ BREAKS = [
      "        guard set != nil, relaysUp > 0, machine.currentPhase == .paired, !machine.isReconciled, !machine.isOpeningSession else { return }\n",
      "        guard false else { return }\n", "link-outages"),
     ("H2 the link is not told that every connection is gone", "PK11", SIM, "            if up == 0, before > 0 { machine.linkDown() }\n", "", "link-outages"),
-    ("H3 a session is opened although one is being opened", "PK11", SIM,
+    # Without this guard the host opens session after session and none is
+    # ever reconciled: the group's pairing already fails.
+    ("H3 a session is opened although one is being opened", "PK9", SIM,
      "!machine.isReconciled, !machine.isOpeningSession else { return }", "!machine.isReconciled else { return }", "link-outages"),
-    ("H4 the link never says that it is opening a session", "PK11", PHONE,
+    ("H4 the link never says that it is opening a session", "PK9", PHONE,
      "    public var isOpeningSession: Bool { challenge != nil }\n", "    public var isOpeningSession: Bool { false }\n", "link-outages"),
     ("H5 no spacing between the sessions the host opens", "PK27", SIM,
      "        if let lastSessionAt, lastSessionAt.adding(seconds: configuration.sessionSpacing) > now { return }\n", "", "link-failures"),
@@ -199,8 +201,10 @@ BREAKS = [
      "        let fresh = LinkSecretKey.generate(entropy: &entropy)\n", "        let fresh = key\n", "link-lifecycle"),
     ("H11 a wss:// relay is dialled without --live", "PM9", SIM,
      "        guard configuration.allowLive else { throw Failure.liveRelay(address) }\n", "", "sim"),
-    ("H12 processed wraps are left on the relays", "PK7", SIM,
-     "                if opened.stored { set.requestDeletion(of: [opened.wrapID]) }\n", "", "link-exchange"),
+    # (With two relays the second copy of a wrap would be deleted as a
+    # duplicate and hide this: the check with one relay.)
+    ("H12 processed wraps are left on the relays", "PK17b", SIM,
+     "                if opened.stored { set.requestDeletion(of: [opened.wrapID]) }\n", "", "link-parts"),
     ("H13 a wrap a relay delivers again is not deleted again", "PK7b", SIM,
      "                if wrap.kind == GiftWrap.durableKind { set.requestDeletion(of: [wrap.id]) }\n", "                _ = wrap\n", "link-exchange"),
     ("H14 an unpaired phone keeps its connections", "PK19", SIM,
@@ -209,6 +213,8 @@ BREAKS = [
      "            set?.cancel(recipient: former)\n            paired = nil\n", "            paired = nil\n", "link-lifecycle"),
     ("H16 a failed save is always reported as a refusal", "PK26b", SIM,
      "            guard machine.unanswered > before else {\n", "            guard false else {\n", "link-failures"),
+    ("H17 a paired phone without its key dials anyway", "PM8b", SIM,
+     "        if machine.currentPhase == .paired, !hasKey {\n", "        if false {\n", "sim"),
 
     # ---- the simulator's files and the tools (PhoneSimCommand)
     ("F1 a file that cannot be read is an absent one", "PM10", COMMAND,

@@ -284,6 +284,8 @@ final class RelayLine {
     }
 
     private func connected(_ channel: Channel, _ number: Int) {
+        // Already upgraded (the answer came before this was told): nothing to do.
+        if number == attempt, case .up(let current) = state, current === channel { return }
         guard number == attempt, case .connecting = state else {
             channel.close(promise: nil)
             return

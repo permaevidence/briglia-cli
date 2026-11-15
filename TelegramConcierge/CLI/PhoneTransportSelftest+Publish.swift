@@ -395,6 +395,27 @@ extension PhoneTransportSelftest {
         a.start()
         _ = await transportEventually { await a.set.status().up == 2 }
 
+        // Many publishes at once, and relays that answer none: only so
+        // many wait for an answer at a time; the others have not been
+        // wrapped or written yet.
+        for server in servers { await server.setFaults { $0.silentAfter = 0 } }
+        var entropy = SystemEntropy()
+        let nobody = LinkSecretKey.generate(entropy: &entropy).publicKey
+        for index in 0..<40 { a.send("burst-\(index)", to: nobody) }
+        let windowFull = await transportEventually { await a.counters().peakInFlight == RelaySet.maximumInFlight }
+        await transportPause(0.3)
+        let sent = [await servers[0].currentStats().publishedIDs.count, await servers[1].currentStats().publishedIDs.count]
+        for server in servers { await server.setFaults { $0.silentAfter = nil } }
+        let drained = await transportEventually(60) {
+            let status = await a.set.status()
+            return status.waiting == 0 && status.counters.published == 40
+        }
+        let peak = await a.counters().peakInFlight
+        log.check("PF0 however many publishes are ready, at most 16 wait for their answer at a time; the others take their turn, and all go out",
+                  windowFull && peak == RelaySet.maximumInFlight && sent.allSatisfy { $0 <= RelaySet.maximumInFlight } && drained,
+                  "peak \(peak), sent while silent \(sent)")
+        _ = await transportEventually { await a.set.status().up == 2 }
+
         // 400 wraps wait on each relay for an end whose consumer is slow.
         let count = 400
         for index in 0..<count {
@@ -402,13 +423,11 @@ extension PhoneTransportSelftest {
             // Not more at once than the set holds.
             if index % 100 == 99 { _ = await transportEventually { await a.waiting() == 0 } }
         }
+        // (The 40 of the burst are stored too, for a key nobody listens on.)
         let allStored = await transportEventually(60) {
             let one = await servers[0].withRelay { $0.storedCount }, other = await servers[1].withRelay { $0.storedCount }
-            return one == count && other == count
+            return (one ?? 0) >= count && (other ?? 0) >= count
         }
-        let peak = await a.counters().peakInFlight
-        log.check("PF0 however many publishes are ready, at most 16 wait for their answer at a time",
-                  allStored && peak >= 2 && peak <= RelaySet.maximumInFlight, "\(peak)")
         b.hold(true)
         b.start()
         let paused = await transportEventually { await b.set.status().counters.readingPauses >= 1 }
@@ -432,7 +451,9 @@ extension PhoneTransportSelftest {
 
         // One relay stops reading: the other one carries the publishes.
         await servers[0].setFaults { $0.stopReading = true }
+        _ = await transportEventually { await a.set.status().waiting == 0 }
         let publishedBefore = await a.counters().published
+        let otherBefore = await a.set.status().relays[1].line.failures
         let large = String(repeating: "L", count: 4_000)
         for index in 0..<60 { a.send("large-\(index) " + large, to: b.key) }
         let carried = await transportEventually(90) { await a.counters().published == publishedBefore + 60 }
@@ -440,7 +461,7 @@ extension PhoneTransportSelftest {
         let aStatus = await a.set.status()
         let arrived = await transportEventually(60) { b.texts.filter { $0.hasPrefix("large-") }.count == 60 }
         log.check("PF3 a relay that stops reading does not hold the publishes up: the other relay accepts them all, the dead socket is given up",
-                  carried && givenUp && arrived && aStatus.waiting == 0 && aStatus.relays[1].line.failures == 0,
+                  carried && givenUp && arrived && aStatus.waiting == 0 && aStatus.relays[1].line.failures == otherBefore,
                   "\(carried) \(givenUp) \(arrived) \(aStatus.counters) \(aStatus.relays[1].line)")
         await servers[0].setFaults { $0.stopReading = false }
         await a.set.stop()
