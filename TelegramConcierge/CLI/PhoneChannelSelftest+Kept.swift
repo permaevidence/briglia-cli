@@ -56,6 +56,27 @@ extension PhoneChannelSelftest {
         await keptWipeUnknown(log, group, committed: true)
         await keptWipeUnknown(log, group, committed: false)
         await keptPairing(log, group)
+        await keptWhileNotKnown(log, group)
+    }
+
+    /// A text handed over while the files are not known and nothing else
+    /// is kept.
+    @MainActor
+    private static func keptWhileNotKnown(_ log: TransportLog, _ group: MultiThreadedEventLoopGroup) async {
+        guard let world = await keptWorld(log, group, "CB10") else { return }
+        world.disk.setUnreadableForTesting(outbox, true)
+        world.disk.failNextSaveForTesting(of: pairings, .before)
+        _ = world.service.wipe()
+        let dark = world.service.snapshot()
+        try? await world.service.sendText(chatId: PhoneLinkService.chatId, text: "CB10 handed over while the files are not known")
+        let kept = world.service.snapshot()
+        world.disk.setUnreadableForTesting(outbox, false)
+        let written = await ticksUntil(world) { world.shown() == ["CB10 handed over while the files are not known"] }
+        log.check("CB10 a text handed over while the files are not known, with nothing else kept, is kept; the recovery that ends usable says what it is for, and it is written once",
+                  dark.pause != nil && dark.heldSends == 0 && !dark.undetermined && kept.heldSends == 1 && written
+                    && world.service.snapshot().heldSends == 0,
+                  "pause \(dark.pause as Any) held \(kept.heldSends) \(world.shown())")
+        await world.stop()
     }
 
     /// R3: a failed send while another text is kept.

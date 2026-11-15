@@ -30,7 +30,6 @@ STOP = S + "ConversationManager+Stop.swift"
 MIDTURN = S + "ConversationManager+MidTurn.swift"
 PERSISTENCE = S + "ConversationManager+Persistence.swift"
 INBOUND = S + "ConversationManager+Inbound.swift"
-LINK_INCOMING = "BrigliaLink/Sources/BrigliaLink/AssistantLink+Incoming.swift"
 CHANNELS = S + "ConversationManager+Channels.swift"
 STORE = S + "PhoneLink/PhoneLinkStore.swift"
 COMMAND = "__phone-channel-selftest"
@@ -91,9 +90,9 @@ BREAKS = [
      "        if !wasWritten(since: pending.counters, in: link) {\n            held.insert(", "        if lostSends >= 0 {\n            held.insert(", "host-failures"),
     ("H21 an unknown send that was not written is dropped", "CF7", SERVICE,
      "        if !wasWritten(since: pending.counters, in: link) {\n            held.insert(", "        if lostSends < 0 {\n            held.insert(", "host-failures"),
-    ("H36 a send refused while the files are not known is dropped", "CF5", SERVICE,
+    ("H36 a send refused while the files are not known is dropped", "CB10", SERVICE,
      "        case .refused(.filesNotKnown), .refused(.storage):\n            keep(Kept(text: text, role: role, only: only, scope: scope))\n        case .refused(let why):",
-     "        case .refused(.filesNotKnown), .refused(.storage):\n            recoverSoon = true\n        case .refused(let why):", "host-failures"),
+     "        case .refused(.filesNotKnown), .refused(.storage):\n            recoverSoon = true\n        case .refused(let why):", "host-kept"),
     ("H37 what the host kept is never posted", "CF5", SERVICE,
      "        while usable(), !held.isEmpty, let link = machine {\n", "        while usable(), !held.isEmpty, lostSends < 0, let link = machine {\n", "host-failures"),
     ("H22 a failed save in a call does not end the transport", "CF8", SERVICE,
@@ -243,8 +242,8 @@ BREAKS = [
      "            } else if meant.count != paired.count {\n", "            } else if meant.count != paired.count, lostSends < 0 {\n", "host-kept"),
     ("H62 a text kept while the files were not known never learns what it is for", "CF5", SERVICE,
      "        for index in held.indices where held[index].scope == nil { held[index].scope = scope }\n", "", "host-failures"),
-    ("H52 an item inside the accepted prefix is not answered from its receipt (a mutation of the link, in the scratch copy)", "CP2", LINK_INCOMING,
-     "        if number <= ledger.accepted {\n", "        if number <= ledger.accepted, number < 0 {\n", "host-crash"),
+    ("H52 a new process forgets the receipts (their file is read as absent)", "CP2", STORE,
+     "        case .value(let bytes): return .bytes(bytes)\n", "        case .value(let bytes): return file == .receipts ? .absent : .bytes(bytes)\n", "host-crash"),
     # ---- S5a round 2: custody of the queue file (R1), the transfers of the queue into history (R2)
     ("M24 a phone's text is written to the queue while the file holds what memory does not", "CQ5", INBOUND,
      "            if item.requireSavedCarrier, !queueFileIsInCustody() {\n                transport.notDurablyAccepted()\n                return .saveUncertain\n            }\n", "", "manager-custody"),
