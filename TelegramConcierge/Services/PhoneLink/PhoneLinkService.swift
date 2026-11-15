@@ -607,15 +607,19 @@ final class PhoneLinkService: ChatChannel {
 
     /// Opens a pairing and returns the code a phone scans.
     ///
-    /// Nothing is written for an offer that could not be made: the
+    /// Nothing is written for an offer that cannot be made at all: the
     /// addresses and the name are tried on a dry offer first. The first
     /// offer creates the assistant's key, saved before anything else (the
     /// key store is read again first: "no key" is what it said at the last
     /// recovery). The relay addresses are saved before the pairing is
     /// opened, and only while no phone is paired: a paired phone was told
-    /// the saved addresses, and telling it others is stage S6. A failure
-    /// means no pairing was opened that a phone could use; asking again is
-    /// always safe (a new offer ends the former one).
+    /// the saved addresses, and telling it others is stage S6.
+    ///
+    /// A failure means that no new usable offer was returned. It does not
+    /// mean that nothing was written (the key, the relay list, or a
+    /// pairing whose code nobody was given may be there after a save that
+    /// reported a failure), nor that an earlier offer has ended. Asking
+    /// again is always safe (a new offer ends the former one).
     func pairingOffer(relays: [String], name: String) -> Result<String, PhoneLinkRefusal> {
         guard started else { return .failure(.stopped) }
         guard relays.allSatisfy({ configuration.endpoint($0) != nil }) else { return .failure(.relays) }
