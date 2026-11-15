@@ -86,6 +86,11 @@ enum SettingsKeyRoles {
         SettingsWriter.scopePublishedKey,
         // Sign in with ChatGPT preview opt-in and the one-time invitation (stage D).
         SIWCSurface.optInKey, SIWCSurface.invitedKey,
+        // The phone link's key (experimental phone channel, stage S5a). It
+        // is written by the phone link's host, never through the settings
+        // writer, and its value decides nothing the model, its tools, the
+        // media paths or the email path use.
+        KeychainHelper.phoneLinkKeyKey,
     ]
 
     // MARK: Generated key families

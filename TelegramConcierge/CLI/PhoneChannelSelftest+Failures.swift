@@ -120,12 +120,17 @@ extension PhoneChannelSelftest {
             let other = await world.device(1)
             await world.relaysDown()
             _ = world.service.post("waits for the second phone")
+            let cancelledBefore = await world.service.relayStatus()?.counters.ticketsCancelled ?? -1
             let removed = other.map { world.service.unpair($0) }
+            // (Asked of the relay set itself: the phone, removed, would
+            // show nothing either way.)
+            let cancelled = await world.service.relayStatus()?.counters.ticketsCancelled ?? -1
             await world.relaysUp()
             await transportPause(1.0)
-            log.check("CF16 a phone is removed while a text for it waits for a relay: the text is withdrawn and never published",
-                      second && removed == .taken && world.shown(1).isEmpty && world.service.snapshot().devices.isEmpty,
-                      "\(String(describing: removed)) \(world.shown(1))")
+            log.check("CF16 a phone is removed while a text for it waits for a relay: the waiting publish is withdrawn from the relay set, before the farewell",
+                      second && removed == .taken && cancelledBefore == 0 && cancelled >= 1 && world.shown(1).isEmpty
+                        && world.service.snapshot().devices.isEmpty,
+                      "\(String(describing: removed)) cancelled \(cancelledBefore)→\(cancelled) \(world.shown(1))")
             let unknownDevice = world.service.unpair(device)
             log.check("CF12 the link's own refusal is said as such, without a recovery", unknownDevice == .refused(.link(.unknownDevice))
                         && world.service.snapshot().recoveries == gone.recoveries, "\(unknownDevice)")
