@@ -226,8 +226,10 @@ extension PhoneTransportSelftest {
             log.check("PS12 an odd listener can be started", false)
         }
 
-        // Keep-alive.
-        let alive = TransportLineProbe(endpoint, group.next())
+        // Keep-alive (with pings close together, for this line only).
+        var eager = timing
+        eager.pingInterval = .milliseconds(250)
+        let alive = TransportLineProbe(endpoint, group.next(), timing: eager)
         alive.start()
         _ = await transportEventually { alive.ups == 1 }
         let ponged = await transportEventually { await alive.health().pongs >= 3 }
@@ -272,14 +274,18 @@ extension PhoneTransportSelftest {
         await alive.setReading(false)
         await transportPause(0.1)
         let held = alive.texts.count
+        let downsBefore = alive.downs.count
         for index in 0..<60 { await server.inject(.text("[\"NOTICE\",\"n\(index)\"]")) }
-        await transportPause(0.4)
+        // Longer than two ping intervals: no pong can be seen meanwhile,
+        // and the connection must not be given up for it.
+        await transportPause(1.2)
         let whileStopped = alive.texts.count - held
         await alive.setReading(true)
         let all = await transportEventually { alive.texts.count == held + 60 }
         let tail = alive.texts.suffix(60)
-        log.check("PS21 a line told to stop reading hands nothing up; told to read again, everything arrives, in order",
-                  whileStopped == 0 && all && Array(tail) == (0..<60).map { "[\"NOTICE\",\"n\($0)\"]" }, "while stopped \(whileStopped), total \(alive.texts.count - held)")
+        log.check("PS21 a line told to stop reading hands nothing up and is not given up for the pongs it cannot see; told to read again, everything arrives, in order",
+                  whileStopped == 0 && all && Array(tail) == (0..<60).map { "[\"NOTICE\",\"n\($0)\"]" } && alive.downs.count == downsBefore,
+                  "while stopped \(whileStopped), total \(alive.texts.count - held), \(alive.downs)")
 
         // A relay that does not read: nothing is queued without bound.
         // (Pings far apart, so that the stall is what ends it.)

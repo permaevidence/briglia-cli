@@ -33,6 +33,10 @@ final class FakeRelayServer: @unchecked Sendable {
         var silentAfter: Int?
         /// Subscription requests are dropped without an answer.
         var deafToRequests = false
+        /// The answer to a subscription request is given one frame at a
+        /// time, this many milliseconds apart: a relay with a long backlog
+        /// on a slow line.
+        var dripMilliseconds: Int?
         /// Stored gift wraps (kind 1059) clients publish are kept back and
         /// reach the relay only at `releaseHeld()`: a relay that gets a
         /// wrap later than the others.
@@ -305,6 +309,13 @@ final class FakeRelayServer: @unchecked Sendable {
         guard let entry = clients[ObjectIdentifier(channel)] else { return }
         stats.textFrames += 1
         if faults.deafToRequests, case .request? = try? ClientFrame(frame: bytes) { return }
+        if let drip = faults.dripMilliseconds, case .request? = try? ClientFrame(frame: bytes) {
+            let frames = relay.received(bytes, from: entry.client, now: clock.now())
+            for (index, delivery) in frames.enumerated() {
+                loop.scheduleTask(in: .milliseconds(Int64(index * drip))) { self.deliver([[delivery.client: delivery.frame]]) }
+            }
+            return
+        }
         if case .publish(let event)? = try? ClientFrame(frame: bytes) {
             stats.publishedIDs.append(event.id)
             if stats.publishedIDs.count > 4_096 { stats.publishedIDs.removeFirst() }

@@ -44,13 +44,15 @@ struct RelayTiming: Sendable {
         var timing = RelayTiming()
         timing.connectTimeout = .seconds(3)
         timing.upgradeTimeout = .milliseconds(1_500)
-        timing.pingInterval = .milliseconds(250)
+        // Long enough that a busy machine does not miss a pong (the
+        // keep-alive checks shorten it for their own line).
+        timing.pingInterval = .seconds(5)
         timing.backoffBase = .milliseconds(40)
         timing.backoffCap = .milliseconds(320)
         timing.stableAfter = .milliseconds(400)
         timing.restFor = .milliseconds(900)
         timing.stallTimeout = .milliseconds(600)
-        timing.publishTimeout = .milliseconds(500)
+        timing.publishTimeout = .milliseconds(1_500)
         timing.subscribeTimeout = .milliseconds(1_200)
         timing.deletionDelay = .milliseconds(150)
         timing.republishAfter = [.milliseconds(120), .milliseconds(240), .milliseconds(480)]

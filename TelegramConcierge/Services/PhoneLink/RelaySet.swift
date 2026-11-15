@@ -215,6 +215,8 @@ final class RelaySet: @unchecked Sendable {
     private var order: [String] = []
     /// Tickets that want to be published, in the order they asked.
     private var ready: [String] = []
+    /// A launch is scheduled for the next turn of the loop.
+    private var launching = false
     private var counters = Counters()
     private var entropy = SystemEntropy()
     private var running = false
@@ -350,7 +352,7 @@ final class RelaySet: @unchecked Sendable {
         caughtUp[index] = false
         silences[index] = 0
         connections[index] += 1
-        watchSubscription(index, connections[index])
+        watchSubscription(index, connections[index], seen: lines[index].health.framesIn)
         perform(sessions[index].connectionUp(), index)
         announce()
         // Whatever no relay holds goes out now, not when its timer says.
@@ -358,15 +360,18 @@ final class RelaySet: @unchecked Sendable {
     }
 
     /// A connection whose subscription is not served delivers nothing and
-    /// looks alive: when the relay has not said "that was everything
-    /// stored" in time, the connection is made again. (Not while reading is
-    /// stopped for a slow consumer: the relay's answer may be waiting in
-    /// the socket.)
-    private func watchSubscription(_ index: Int, _ connection: Int) {
+    /// looks alive. Until the relay has said "that was everything stored",
+    /// the connection is looked at every `subscribeTimeout`: if not one
+    /// frame arrived since the last look, it is made again. A relay that
+    /// is still serving a long backlog is left to finish (ending it would
+    /// make the relay start over, for ever), and so is one whose frames
+    /// wait in the socket while reading is stopped for a slow consumer.
+    private func watchSubscription(_ index: Int, _ connection: Int, seen: Int = -1) {
         loop.scheduleTask(in: timing.subscribeTimeout) { [weak self] in
             guard let self, self.running, self.connections[index] == connection, self.lines[index].isUp, !self.caughtUp[index] else { return }
-            if self.readingPaused {
-                self.watchSubscription(index, connection)
+            let frames = self.lines[index].health.framesIn
+            if self.readingPaused || frames != seen {
+                self.watchSubscription(index, connection, seen: self.readingPaused ? seen : frames)
             } else {
                 self.lines[index].drop(.subscriptionEnded)
             }
@@ -491,9 +496,18 @@ final class RelaySet: @unchecked Sendable {
         tickets.values.filter { !$0.awaiting.isEmpty }.count
     }
 
+    /// Launches what is ready, **one ticket per turn of the loop**: making
+    /// a wrap takes time, and between two of them the loop reads what the
+    /// relays answered, so an answer is never kept waiting behind a burst
+    /// of wraps until its timeout has passed.
     private func launchReady() {
-        while !ready.isEmpty, inFlight < RelaySet.maximumInFlight {
-            launch(ready.removeFirst())
+        guard !launching, !ready.isEmpty, inFlight < RelaySet.maximumInFlight else { return }
+        launching = true
+        loop.execute {
+            self.launching = false
+            guard self.running, !self.ready.isEmpty, self.inFlight < RelaySet.maximumInFlight else { return }
+            self.launch(self.ready.removeFirst())
+            self.launchReady()
         }
     }
 

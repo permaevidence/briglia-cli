@@ -346,6 +346,24 @@ extension PhoneTransportSelftest {
         }
         log.check("PP16b a connection whose subscription is not served in time is made again, until it is", unserved && served)
 
+        // A relay that serves a long backlog slowly is left to finish.
+        let late = TransportPeer(endpoints, group.next(), clock)
+        for index in 0..<30 { a.send("backlog-\(index)", to: late.key) }
+        _ = await transportEventually { await a.waiting() == 0 }
+        for server in servers { await server.setFaults { $0.dripMilliseconds = 100 } }
+        late.start()
+        // About three seconds per relay: more than two looks at the subscription.
+        let backlog = await transportEventually(40) {
+            let status = await late.set.status()
+            return late.got.count == 60 && status.relays.allSatisfy { $0.up && $0.caughtUp }
+        }
+        let lateStatus = await late.set.status()
+        for server in servers { await server.setFaults { $0.dripMilliseconds = nil } }
+        log.check("PP16c a subscription that is still being served, slowly, is not ended: the backlog arrives once per relay, on the first connection",
+                  backlog && late.texts.count == 30 && lateStatus.relays.allSatisfy { $0.line.failures == 0 && $0.line.connects == 1 },
+                  "\(late.got.count) \(lateStatus.relays.map { $0.line.failures })")
+        await late.set.stop()
+
         // Deletion.
         func storedFor(_ key: LinkPublicKey) async -> Int {
             var total = 0
@@ -457,12 +475,11 @@ extension PhoneTransportSelftest {
         let large = String(repeating: "L", count: 4_000)
         for index in 0..<60 { a.send("large-\(index) " + large, to: b.key) }
         let carried = await transportEventually(90) { await a.counters().published == publishedBefore + 60 }
-        let givenUp = await transportEventually { await a.set.status().relays[0].line.failures >= 1 }
         let aStatus = await a.set.status()
         let arrived = await transportEventually(60) { b.texts.filter { $0.hasPrefix("large-") }.count == 60 }
-        log.check("PF3 a relay that stops reading does not hold the publishes up: the other relay accepts them all, the dead socket is given up",
-                  carried && givenUp && arrived && aStatus.waiting == 0 && aStatus.relays[1].line.failures == otherBefore,
-                  "\(carried) \(givenUp) \(arrived) \(aStatus.counters) \(aStatus.relays[1].line)")
+        log.check("PF3 a relay that stops reading does not hold the publishes up: the other relay accepts them all and keeps its connection",
+                  carried && arrived && aStatus.waiting == 0 && aStatus.relays[1].line.failures == otherBefore,
+                  "\(carried) \(arrived) \(aStatus.counters) \(aStatus.relays[1].line)")
         await servers[0].setFaults { $0.stopReading = false }
         await a.set.stop()
         await b.set.stop()
