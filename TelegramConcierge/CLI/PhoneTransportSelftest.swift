@@ -47,6 +47,7 @@ struct PhoneTransportSelftest: AsyncParsableCommand {
             // No socket at all: the line's frame handler on an in-memory channel.
             case "frames":
                 PhoneTransportSelftest.framesChecks(log)
+                PhoneTransportSelftest.framesEnded(log)
                 await PhoneTransportSelftest.inboxChecks(log)
             case "socket":
                 await PhoneTransportSelftest.socketChecks(log, group)
@@ -59,10 +60,12 @@ struct PhoneTransportSelftest: AsyncParsableCommand {
                 await PhoneTransportSelftest.publishWithdrawal(log, group)
                 await PhoneTransportSelftest.publishOrdering(log, group)
                 await PhoneTransportSelftest.publishPending(log, group)
+                await PhoneTransportSelftest.publishShutdown(log, group)
             case "publish-liveness": await PhoneTransportSelftest.publishLiveness(log, group)
             case "publish-withdrawal": await PhoneTransportSelftest.publishWithdrawal(log, group)
             case "publish-ordering": await PhoneTransportSelftest.publishOrdering(log, group)
             case "publish-pending": await PhoneTransportSelftest.publishPending(log, group)
+            case "publish-shutdown": await PhoneTransportSelftest.publishShutdown(log, group)
             case "flow": await PhoneTransportSelftest.flowChecks(log, group)
             case "link": await PhoneTransportSelftest.linkChecks(log, group)
             // The parts of `link`, one at a time (for the deliberate breaks).

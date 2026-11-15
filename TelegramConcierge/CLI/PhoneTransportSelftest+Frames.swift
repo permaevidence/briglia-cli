@@ -2,6 +2,7 @@ import BrigliaLink
 import Foundation
 import NIOCore
 import NIOEmbedded
+import NIOHTTP1
 import NIOPosix
 import NIOWebSocket
 
@@ -44,12 +45,14 @@ extension PhoneTransportSelftest {
         }
     }
 
-    private static func frameBench(_ timing: RelayTiming) -> FrameBench? {
+    /// `set`: the line belongs to a set, which the check ends by turning
+    /// the flag off (what `RelaySet.shut` does to its lines).
+    private static func frameBench(_ timing: RelayTiming, set: TransportFlag? = nil) -> FrameBench? {
         guard let endpoint = try? RelayEndpoint(loopback: "ws://127.0.0.1:9") else { return nil }
         let channel = EmbeddedChannel()
         // In memory: "connected" opens nothing.
         guard let peer = try? SocketAddress(ipAddress: "127.0.0.1", port: 9), (try? channel.connect(to: peer).wait()) != nil else { return nil }
-        let line = RelayLine(endpoint: endpoint, loop: channel.embeddedEventLoop, timing: timing)
+        let line = RelayLine(endpoint: endpoint, loop: channel.embeddedEventLoop, timing: timing, admits: { set?.isOn ?? true })
         guard (try? line.adoptForTesting(channel)) != nil, line.isUp else { return nil }
         return FrameBench(channel: channel, line: line)
     }
@@ -161,6 +164,120 @@ extension PhoneTransportSelftest {
                   before && out.isEmpty && !stuck.line.isUp && stuck.line.health.lastCause == .stalled && stuck.line.health.pongsWithheld == 500,
                   "\(out.count) \(stuck.line.health)")
         stuck.end()
+    }
+
+    /// Fourth review, R12 and its family: what a line writes by itself it
+    /// writes only while its set has not been ended. The set is ended
+    /// here by a flag the line reads (`RelaySet` gives its lines its own);
+    /// the line's timer, or the relay's frame, then comes on the in-memory
+    /// channel, and what the line wrote is counted frame by frame.
+    static func framesEnded(_ log: TransportLog) {
+        var timing = RelayTiming.forTests
+        timing.pingInterval = .seconds(1)
+        timing.stallTimeout = .seconds(3_600)
+        timing.backoffBase = .seconds(3_600)
+        timing.backoffCap = .seconds(3_600)
+
+        // The line's own ping.
+        var set = TransportFlag()
+        guard let pinger = frameBench(timing, set: set) else {
+            log.check("PR12 an in-memory line", false)
+            return
+        }
+        pinger.channel.embeddedEventLoop.advanceTime(by: .seconds(1))
+        var out = pinger.written()
+        let pinged = out.count == 1 && out.first?.opcode == .ping && pinger.line.health.pings == 1
+        try? pinger.channel.writeInbound(WebSocketFrame(fin: true, opcode: .pong, data: pinger.channel.allocator.buffer(capacity: 0)))
+        set.turnOff()
+        pinger.channel.embeddedEventLoop.advanceTime(by: .seconds(1))
+        out = pinger.written()
+        log.check("PR12 a line whose set was ended does not write its own ping when the ping's time comes: it ends",
+                  pinged && out.isEmpty && pinger.line.health.pings == 1 && pinger.line.health.unadmitted == 1 && !pinger.line.isUp
+                    && !pinger.channel.isActive, "\(pinged) \(out.count) \(pinger.line.health)")
+        pinger.end()
+
+        // The relay's pings: one that comes after the end, and one whose
+        // pong was owed (the socket took no bytes) when the set ended.
+        timing.pingInterval = .seconds(3_600)
+        set = TransportFlag()
+        let owing = TransportFlag()
+        guard let asked = frameBench(timing, set: set), let owed = frameBench(timing, set: owing) else {
+            log.check("PR13 two in-memory lines", false)
+            return
+        }
+        asked.ping([1])
+        let answered = asked.written().count == 1
+        set.turnOff()
+        asked.ping([2])
+        out = asked.written()
+        owed.writable(false)
+        owed.ping([3])
+        owing.turnOff()
+        owed.writable(true)
+        let later = owed.written()
+        log.check("PR13 a line whose set was ended answers no ping, neither one that comes now nor one whose pong it owed: it ends",
+                  answered && out.isEmpty && asked.line.health.pongsOut == 1 && asked.line.health.unadmitted == 1 && !asked.line.isUp
+                    && later.isEmpty && owed.line.health.pongsOut == 0 && owed.line.health.pongsWithheld == 1 && owed.line.health.unadmitted == 1
+                    && !owed.line.isUp && !owed.channel.isActive,
+                  "\(answered) \(out.count) \(asked.line.health) / \(later.count) \(owed.line.health)")
+        asked.end()
+        owed.end()
+
+        // The relay's close frame.
+        set = TransportFlag()
+        guard let closer = frameBench(timing, set: set) else {
+            log.check("PR14 an in-memory line", false)
+            return
+        }
+        set.turnOff()
+        try? closer.channel.writeInbound(WebSocketFrame(fin: true, opcode: .connectionClose, data: closer.channel.allocator.buffer(capacity: 0)))
+        out = closer.written()
+        log.check("PR14 a line whose set was ended does not answer a close frame: the connection just ends",
+                  out.isEmpty && !closer.line.isUp && closer.line.health.unadmitted == 1 && !closer.channel.isActive, "\(out.map { $0.opcode }) \(closer.line.health)")
+        closer.end()
+
+        // A frame the decoder refused: the control, then the same after the end.
+        set = TransportFlag()
+        guard let named = frameBench(timing), let silent = frameBench(timing, set: set) else {
+            log.check("PR15 two in-memory lines", false)
+            return
+        }
+        named.channel.pipeline.fireErrorCaught(NIOWebSocketError.invalidFrameLength)
+        let told = named.written()
+        set.turnOff()
+        silent.channel.pipeline.fireErrorCaught(NIOWebSocketError.invalidFrameLength)
+        out = silent.written()
+        log.check("PR15 a frame that is too large is named to the relay in a close frame, and not for a set that was ended: that connection just ends",
+                  told.count == 1 && told.first?.opcode == .connectionClose && named.line.health.lastCause == .oversize && named.line.health.unadmitted == 0
+                    && out.isEmpty && !silent.line.isUp && silent.line.health.unadmitted == 1 && !silent.channel.isActive,
+                  "\(told.map { $0.opcode }) \(out.map { $0.opcode }) \(silent.line.health)")
+        named.end()
+        silent.end()
+
+        // A dial that arrives: the upgrade request. The channel is not
+        // active yet when the line takes it; "connected" makes it so.
+        func dial(_ set: TransportFlag) -> (parts: Int, line: RelayLine, active: Bool)? {
+            guard let endpoint = try? RelayEndpoint(loopback: "ws://127.0.0.1:9"), let peer = try? SocketAddress(ipAddress: "127.0.0.1", port: 9)
+            else { return nil }
+            let channel = EmbeddedChannel()
+            let line = RelayLine(endpoint: endpoint, loop: channel.embeddedEventLoop, timing: timing, admits: { set.isOn })
+            guard (try? line.adoptForTesting(channel, upgraded: false)) != nil, (try? channel.connect(to: peer).wait()) != nil else { return nil }
+            var parts = 0
+            while (try? channel.readOutbound(as: HTTPClientRequestPart.self)) != nil { parts += 1 }
+            let active = channel.isActive
+            line.stop()
+            _ = try? channel.finish()
+            return (parts, line, active)
+        }
+        let open = TransportFlag()
+        let ended = TransportFlag()
+        ended.turnOff()
+        let sent = dial(open)
+        let unsent = dial(ended)
+        log.check("PR16 a dial that arrives sends the upgrade request, and not for a set that was ended meanwhile: nothing is said on it, and it is closed",
+                  sent?.parts == 2 && sent?.active == true && sent?.line.health.unadmitted == 0
+                    && unsent?.parts == 0 && unsent?.active == false && unsent?.line.health.unadmitted == 1,
+                  "\(String(describing: sent?.parts)) \(String(describing: unsent?.parts)) \(String(describing: unsent?.active)) \(String(describing: unsent?.line.health.unadmitted))")
     }
 
     static func socketControl(_ log: TransportLog, _ group: MultiThreadedEventLoopGroup) async {

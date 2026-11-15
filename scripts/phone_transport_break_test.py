@@ -50,7 +50,7 @@ HOST = [COMMAND] + [C + name for name in (
     "PhoneTransportSelftest+Publish.swift", "PhoneTransportSelftest+Link.swift", "PhoneTransportSelftest+Sim.swift",
     "PhoneTransportSelftest+TLSFixtures.swift", "PhoneTransportSelftest+Frames.swift", "PhoneTransportSelftest+Liveness.swift",
     "PhoneTransportSelftest+Cleanup.swift", "PhoneTransportSelftest+Uncertain.swift",
-    "PhoneTransportSelftest+Entries.swift")]
+    "PhoneTransportSelftest+Entries.swift", "PhoneTransportSelftest+Shutdown.swift")]
 
 LAUNCH = """        guard let wrap = wrapped(ticket.transmission) else {
             retire(key)
@@ -508,7 +508,11 @@ BREAKS = [
     # the owner asked first, and the last look. The break removes both.)
     ("P39 the launch that was put off does not apply what the owner asked first, and nothing looks before the event is handed over", "PP33", SET,
      (LAUNCH_SETTLE, LAST_LOOK), ("            self.launching = false\n", ""), "publish-pending"),
-    ("P40 a set that was ended still applies what waited in its list: a start that was not applied dials", "PP35", SET,
+    # (Since the fourth review a start that was applied after the end
+    # would be turned back by the line's own look before it dials; PP35
+    # therefore also requires that no line was asked at all, which is
+    # what this break changes.)
+    ("P40 a set that was ended still applies what waited in its list: a start that was not applied reaches the line", "PP35", SET,
      TAKE_CLOSED, "            return request\n", "publish-pending"),
     ("P41 the same, seen for what is asked of a set after its end", "PP34", SET, TAKE_CLOSED, "            return request\n", "publish-pending"),
     ("P42 an event is handed to a line although the set was ended while it was made", "PP37", SET,
@@ -540,6 +544,33 @@ BREAKS = [
      REVIVE_RETIRE, "", "link-assistant-entries"),
     ("H75 an assistant started again keeps the ticker it had beside the new one", "PK75", SUPPORT,
      START_TICKER, "        self.relays = relays\n", "link-assistant-entries"),
+
+    # ---- corrections after the fourth review. R12: what a line does by
+    # itself (a new dial, its upgrade request, its own frames) it does
+    # only while its set has not been ended. One look, `admitted`, before
+    # each of those: the breaks remove it one place at a time.
+    ("P44 a line's retry that was due dials after its set was ended from another thread", "PP38", LINE,
+     "        guard admitted() else { return }\n        attempt += 1\n", "        attempt += 1\n", "publish-shutdown"),
+    ("P45 a set does not tell its lines that it was ended", "PP38", SET,
+     "admits: { [weak self] in self?.isOpen ?? false })", "admits: { true })", "publish-shutdown"),
+    ("P46 a deadline of the set that was due does not apply what the owner asked first: the relay of an ended set is counted silent", "PP40", SET,
+     "    private func expired(_ eventID: String, _ index: Int, _ serial: Int) {\n        settle()\n",
+     "    private func expired(_ eventID: String, _ index: Int, _ serial: Int) {\n", "publish-shutdown"),
+    ("S25 the line's own ping is written for a set that was ended", "PR12", LINE,
+     "            // The line's own frame: not for a set that was ended.\n            guard self.admitted() else { return }\n", "", "frames"),
+    ("S26 a ping is answered for a set that was ended", "PR13", LINE,
+     "        guard admitted(context) else { return }\n        var data = context.channel.allocator.buffer(capacity: payload.count)\n",
+     "        var data = context.channel.allocator.buffer(capacity: payload.count)\n", "frames"),
+    ("S27 a close frame is answered for a set that was ended", "PR14", LINE,
+     "            guard admitted(context) else { return }\n            let answer = ", "            let answer = ", "frames"),
+    ("S28 a refused frame is named to the relay of a set that was ended", "PR15", LINE,
+     "        guard admitted(context) else { return }\n        var data = context.channel.allocator.buffer(capacity: 2)\n",
+     "        var data = context.channel.allocator.buffer(capacity: 2)\n", "frames"),
+    ("S29 a dial that arrives for a set that was ended sends its upgrade request", "PR16", LINE,
+     "        guard line.admitted() else {\n            context.close(promise: nil)\n            return\n        }\n        let address = endpoint.address\n",
+     "        let address = endpoint.address\n", "frames"),
+    ("S30 a line that finds its set ended does nothing and goes on", "PR12", LINE,
+     "        health.unadmitted += 1\n        stop()\n", "        health.unadmitted += 1\n", "frames"),
 
     # ---- the simulator's files and the tools (PhoneSimCommand)
     ("F1 a file that cannot be read is an absent one", "PM10", COMMAND,

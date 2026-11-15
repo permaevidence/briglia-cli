@@ -301,7 +301,10 @@ final class RelaySet: @unchecked Sendable {
         self.clock = clock
         let filter = RelayFilter(kinds: [GiftWrap.durableKind, GiftWrap.ephemeralKind], recipients: [identity.publicKey.hex])
         for (index, endpoint) in endpoints.enumerated() {
-            let line = RelayLine(endpoint: endpoint, loop: loop, timing: timing)
+            // What a line does by itself (a new dial, its own frames) it
+            // does only while this set has not been ended: it reads
+            // `isOpen` at that moment (see `RelayLine`).
+            let line = RelayLine(endpoint: endpoint, loop: loop, timing: timing, admits: { [weak self] in self?.isOpen ?? false })
             line.whenUp = { [weak self] in self?.lineUp(index) }
             line.whenDown = { [weak self] _ in self?.lineDown(index) }
             line.whenText = { [weak self] bytes in self?.received(bytes, from: index) }
@@ -352,9 +355,26 @@ final class RelaySet: @unchecked Sendable {
     /// asked after a transmission is still in the list when that
     /// transmission's event reaches the line, and a transmission asked
     /// after a withdrawal (a farewell to the same key) finds the
-    /// withdrawal applied and gone: it is new work. What remains outside
-    /// the promise is the one write the loop is doing at the very moment
-    /// the owner calls from another thread.
+    /// withdrawal applied and gone: it is new work.
+    ///
+    /// **What a line does by itself holds to the same moment.** A line
+    /// dials again, sends its upgrade request, pings and answers pings
+    /// without a request of the owner, from its own timers and socket
+    /// callbacks; none of that passes through this list. Each of those
+    /// entries reads `isOpen` immediately before it acts (`RelayLine`'s
+    /// `admitted`), so a reconnection whose timer the loop had already
+    /// collected into its batch when the owner ended the set, and a dial
+    /// that arrives afterwards, do nothing.
+    ///
+    /// What remains outside the promise is what the loop is in the middle
+    /// of at the very moment the owner calls from another thread: the
+    /// hand-over of an event that had passed its last look (its frame is
+    /// written), the frames a relay's session answers with inside the one
+    /// frame being handled (its retransmissions after NIP-42), and a dial
+    /// that had begun (it may arrive; nothing is sent on it). A request
+    /// that was only taken from the list, a publish whose wrap is being
+    /// made, and a timer the loop has collected and not begun are not
+    /// "in the middle of": they are covered.
     private enum Ask {
         case start
         case transmit(Transmission)
@@ -387,6 +407,15 @@ final class RelaySet: @unchecked Sendable {
             if case .end = request { return request }
         }
         return nil
+    }
+
+    /// The owner has not ended the set. Read from anywhere, as it is at
+    /// that moment: `shut` sets it before it returns. The set's lines ask
+    /// it before they act by themselves.
+    private var isOpen: Bool {
+        asksLock.lock()
+        defer { asksLock.unlock() }
+        return !closed
     }
 
     /// The last look (see `Ask`): the owner has not ended the set, and no
@@ -431,16 +460,22 @@ final class RelaySet: @unchecked Sendable {
     }
 
     /// Ends the set for an owner that cannot wait. From the moment it
-    /// returns the set does nothing more for its owner: the end is applied
-    /// before the loop handles anything else, and what the owner had asked
+    /// returns the set does nothing more for its owner. Two things make
+    /// that so: the end is applied before the loop handles anything else
+    /// of the set's (a relay's frame, a connection that comes or goes, one
+    /// of the set's timers: each applies the owner's requests first), and
+    /// each line asks, immediately before anything it does by itself,
+    /// whether the set was ended (`isOpen`). What the owner had asked
     /// before and was not handed to a line yet is void (see `Ask`). So no
-    /// ticket is tried again, no relay is dialled, no session transmits an
-    /// event after authentication, no deletion is requested, nothing more
-    /// is read. (What was read before and not taken yet is still in the
-    /// queue: an owner that ended its set does not act on it. Both hosts
-    /// drop what a set that is no longer theirs delivers.) An owner that
-    /// no longer knows whether its pairing stands (its file cannot be
-    /// read) ends its set this way.
+    /// ticket is tried again, no relay is dialled (not for a start that
+    /// waited, not by a line's retry timer that was due), no session
+    /// transmits an event after authentication, no deletion is requested,
+    /// no line writes a frame of its own, and nothing that is read after
+    /// it is handled. (What was read before and not taken yet is still in
+    /// the queue: an owner that ended its set does not act on it. Both
+    /// hosts drop what a set that is no longer theirs delivers.) An owner
+    /// that no longer knows whether its pairing stands (its file cannot
+    /// be read) ends its set this way. The exceptions are named at `Ask`.
     func shut() {
         asksLock.lock()
         closed = true

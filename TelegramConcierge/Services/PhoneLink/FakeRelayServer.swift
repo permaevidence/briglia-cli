@@ -57,6 +57,12 @@ final class FakeRelayServer: @unchecked Sendable {
         var pings = 0
         var pongs = 0
         var refusedUpgrades = 0
+        /// Sockets accepted since the start, upgraded or not.
+        var accepted = 0
+        /// Of those, the ones from which at least one byte came.
+        var heard = 0
+        /// Of those, the ones that have ended.
+        var left = 0
         /// The ids of the events clients published, in order (the newest
         /// 4,096).
         var publishedIDs: [String] = []
@@ -139,6 +145,7 @@ final class FakeRelayServer: @unchecked Sendable {
             .childChannelInitializer { channel in
                 channel.eventLoop.makeCompletedFuture {
                     let pipeline = channel.pipeline.syncOperations
+                    try pipeline.addHandler(FakeRelayEar(server: server))
                     if let tls = server.tls { try pipeline.addHandler(NIOSSLServerHandler(context: tls)) }
                     let upgrader = NIOWebSocketServerUpgrader(
                         maxFrameSize: 1 << 20,
@@ -340,6 +347,12 @@ final class FakeRelayServer: @unchecked Sendable {
         stats.refusedUpgrades += 1
     }
 
+    fileprivate func socket(accepted: Bool = false, heard: Bool = false, left: Bool = false) {
+        if accepted { stats.accepted += 1 }
+        if heard { stats.heard += 1 }
+        if left { stats.left += 1 }
+    }
+
     fileprivate func attached(_ channel: Channel) {
         guard !paused else {
             channel.close(promise: nil)
@@ -422,6 +435,37 @@ final class FakeRelayServer: @unchecked Sendable {
 }
 
 /// Answers a request that was not upgraded.
+/// The first handler of every accepted socket: it counts the socket, the
+/// first bytes that come from it (whatever they are), and its end. A check
+/// reads from it that a client connected and said nothing.
+private final class FakeRelayEar: ChannelInboundHandler {
+    typealias InboundIn = ByteBuffer
+
+    private let server: FakeRelayServer
+    private var heard = false
+
+    init(server: FakeRelayServer) {
+        self.server = server
+    }
+
+    func handlerAdded(context: ChannelHandlerContext) {
+        server.socket(accepted: true)
+    }
+
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        if !heard {
+            heard = true
+            server.socket(heard: true)
+        }
+        context.fireChannelRead(data)
+    }
+
+    func channelInactive(context: ChannelHandlerContext) {
+        server.socket(left: true)
+        context.fireChannelInactive()
+    }
+}
+
 private final class FakeRelayRefusal: ChannelInboundHandler, RemovableChannelHandler {
     typealias InboundIn = HTTPServerRequestPart
     typealias OutboundOut = HTTPServerResponsePart

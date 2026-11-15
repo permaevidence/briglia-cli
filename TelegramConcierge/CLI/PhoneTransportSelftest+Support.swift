@@ -40,6 +40,25 @@ final class TransportLog: @unchecked Sendable {
     }
 }
 
+/// A switch a check turns off from anywhere: "the set this line belongs
+/// to has been ended".
+final class TransportFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var on = true
+
+    var isOn: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return on
+    }
+
+    func turnOff() {
+        lock.lock()
+        on = false
+        lock.unlock()
+    }
+}
+
 /// Waits until the condition holds. False: it did not within the time.
 func transportEventually(_ seconds: Double = 30, _ condition: () async -> Bool) async -> Bool {
     let deadline = Date().addingTimeInterval(seconds)

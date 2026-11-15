@@ -84,6 +84,22 @@ struct RelayTiming: Sendable {
 /// answered, the connection just ends. While the socket does take bytes,
 /// what waits to be written is bounded by the channel's own high-water
 /// mark: past it the socket "takes no bytes".
+///
+/// **What it does by itself, and when it no longer does.** A line acts
+/// without being asked: it dials again after a failure (a timer), it sends
+/// its upgrade request when a dial arrives, it pings, it answers the
+/// relay's pings and close frames. The set it belongs to can be ended by
+/// its owner from any thread (`RelaySet.shut`), and the loop learns of
+/// that only when it next takes the owner's requests; a timer or a socket
+/// callback of the line may run before that, in the very batch of work
+/// the loop had already collected when the owner called. So each of those
+/// entries asks `admits` **immediately before it acts** (`admitted`), and
+/// `admits` reads the set's own flag, which `shut` sets before it
+/// returns: whatever of the line begins after the owner ended the set
+/// finds it ended, dials nothing and writes nothing, and the line ends
+/// itself. What is outside this is only what was already being done at
+/// the instant the owner called from another thread: a dial that had
+/// begun (it may arrive; nothing is sent on it), a frame being written.
 final class RelayLine {
     enum Cause: String, Sendable {
         case connect, tls, upgrade, closed, protocolError = "protocol", oversize, pingTimeout = "ping", stalled
@@ -114,6 +130,10 @@ final class RelayLine {
         /// The delay before the reconnection that is waiting, if one is.
         var waitingMilliseconds: Int64?
         var failuresInARow = 0
+        /// Times the line was about to act by itself (to dial, to send
+        /// its upgrade request, a ping, a pong, a close frame), found that
+        /// its set had been ended, did not, and ended.
+        var unadmitted = 0
     }
 
     private enum State {
@@ -133,6 +153,11 @@ final class RelayLine {
     var whenUp: () -> Void = {}
     var whenDown: (Cause) -> Void = { _ in }
     var whenText: ([UInt8]) -> Void = { _ in }
+    /// The set this line belongs to has not been ended by its owner. Read
+    /// at the moment of the call, from the set's own flag (not from what
+    /// the loop has applied so far): see the type's comment. A line with
+    /// no set is always admitted.
+    private let admits: @Sendable () -> Bool
 
     private(set) var health = Health()
     private var state = State.stopped
@@ -149,10 +174,11 @@ final class RelayLine {
     private var stallTask: Scheduled<Void>?
     private var pingTask: RepeatedTask?
 
-    init(endpoint: RelayEndpoint, loop: EventLoop, timing: RelayTiming) {
+    init(endpoint: RelayEndpoint, loop: EventLoop, timing: RelayTiming, admits: @escaping @Sendable () -> Bool = { true }) {
         self.endpoint = endpoint
         self.loop = loop
         self.timing = timing
+        self.admits = admits
     }
 
     var isUp: Bool {
@@ -209,12 +235,18 @@ final class RelayLine {
     /// Test seam (the transport selftest's `frames` group): the open
     /// WebSocket's handler on a channel the check made, an in-memory one.
     /// No socket is opened; the line takes the channel for its connection,
-    /// upgraded.
-    func adoptForTesting(_ channel: Channel) throws {
+    /// upgraded. With `upgraded: false` the channel is a dial that has not
+    /// arrived yet: it gets the handler that sends the upgrade request
+    /// when the channel becomes active, and nothing else.
+    func adoptForTesting(_ channel: Channel, upgraded: Bool = true) throws {
         guard case .stopped = state else { return }
         attempt += 1
         state = .connecting
-        try channel.pipeline.syncOperations.addHandler(RelayFrameHandler(line: self, attempt: attempt))
+        if upgraded {
+            try channel.pipeline.syncOperations.addHandler(RelayFrameHandler(line: self, attempt: attempt))
+        } else {
+            try channel.pipeline.syncOperations.addHandler(RelayUpgradeRequest(line: self, attempt: attempt, endpoint: endpoint))
+        }
     }
 
     /// Stops or resumes reading the socket: the relay then waits, which is
@@ -226,6 +258,18 @@ final class RelayLine {
         guard case .up(let channel) = state else { return }
         _ = channel.setOption(ChannelOptions.autoRead, value: on)
         if on { channel.read() }
+    }
+
+    /// The look every entry that acts by itself takes immediately before
+    /// it acts (the dial in `connect`, the upgrade request, the line's
+    /// ping, and through the frame handler a pong and a close frame).
+    /// False: the owner has ended the set. Nothing is dialled or written,
+    /// and the line has ended itself: no reconnection.
+    fileprivate func admitted() -> Bool {
+        if admits() { return true }
+        health.unadmitted += 1
+        stop()
+        return false
     }
 
     private var currentChannel: Channel? {
@@ -246,7 +290,16 @@ final class RelayLine {
 
     // MARK: Connecting
 
+    /// The one place a relay is dialled, for the first connection and for
+    /// every one after it (the retry timer).
     private func connect() {
+        // Made before the look below: it is what takes time here (the
+        // trust store is read), and it reaches nobody.
+        let prepared = Result { try endpoint.tlsConfiguration().map { try NIOSSLContext(configuration: $0) } }
+        // The last look before a relay is dialled. A retry whose timer
+        // was already in the loop's batch when the owner ended the set,
+        // and a start the loop was applying at that moment, end here.
+        guard admitted() else { return }
         attempt += 1
         let number = attempt
         state = .connecting
@@ -254,10 +307,7 @@ final class RelayLine {
         awaitingPong = false
         health.attempts += 1
         health.waitingMilliseconds = nil
-        let context: NIOSSLContext?
-        do {
-            context = try endpoint.tlsConfiguration().map { try NIOSSLContext(configuration: $0) }
-        } catch {
+        guard case .success(let context) = prepared else {
             failed(.tls, number)
             return
         }
@@ -360,6 +410,8 @@ final class RelayLine {
                 self.health.pingsWithheld += 1
                 return
             }
+            // The line's own frame: not for a set that was ended.
+            guard self.admitted() else { return }
             self.awaitingPong = true
             self.health.pings += 1
             let frame = WebSocketFrame(fin: true, opcode: .ping, maskKey: .random(), data: channel.allocator.buffer(capacity: 0))
@@ -470,6 +522,13 @@ private final class RelayUpgradeRequest: ChannelInboundHandler, RemovableChannel
     }
 
     private func request(_ context: ChannelHandlerContext) {
+        // A dial that was on its way when the owner ended the set arrives
+        // here, before or after the loop applied the end: nothing is said
+        // on it, and it is closed.
+        guard line.admitted() else {
+            context.close(promise: nil)
+            return
+        }
         let address = endpoint.address
         let standard = address.secure ? 443 : 80
         var headers = HTTPHeaders()
@@ -523,7 +582,20 @@ private final class RelayFrameHandler: ChannelInboundHandler {
         line.upgraded(context.channel, attempt)
     }
 
+    /// Asked before each frame this handler writes by itself (a pong, the
+    /// answer to a close frame, the close frame that names a refused
+    /// frame). False: the owner has ended the set; nothing is written, and
+    /// the connection ends.
+    private func admitted(_ context: ChannelHandlerContext) -> Bool {
+        if line.admitted() { return true }
+        closing = true
+        owedPong = nil
+        context.close(promise: nil)
+        return false
+    }
+
     private func pong(_ context: ChannelHandlerContext, _ payload: [UInt8]) {
+        guard admitted(context) else { return }
         var data = context.channel.allocator.buffer(capacity: payload.count)
         data.writeBytes(payload)
         context.writeAndFlush(wrapOutboundOut(WebSocketFrame(fin: true, opcode: .pong, maskKey: .random(), data: data)), promise: nil)
@@ -561,6 +633,7 @@ private final class RelayFrameHandler: ChannelInboundHandler {
                 context.close(promise: nil)
                 return
             }
+            guard admitted(context) else { return }
             let answer = WebSocketFrame(fin: true, opcode: .connectionClose, maskKey: .random(), data: context.channel.allocator.buffer(capacity: 0))
             context.writeAndFlush(wrapOutboundOut(answer)).whenComplete { _ in context.close(promise: nil) }
         case .binary:
@@ -594,6 +667,7 @@ private final class RelayFrameHandler: ChannelInboundHandler {
         } else {
             line.noted(.protocolError, attempt)
         }
+        guard admitted(context) else { return }
         var data = context.channel.allocator.buffer(capacity: 2)
         data.write(webSocketErrorCode: code)
         context.write(wrapOutboundOut(WebSocketFrame(fin: true, opcode: .connectionClose, maskKey: .random(), data: data)), promise: nil)

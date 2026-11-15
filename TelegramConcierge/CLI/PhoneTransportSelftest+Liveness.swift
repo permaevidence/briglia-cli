@@ -590,8 +590,11 @@ extension PhoneTransportSelftest {
         after = await idle.status()
         await transportPause(0.4)
         let dialled = await server.currentStats().connections - connections
-        log.check("PP35 a start that still waits to be taken when the set is ended is never applied: no relay is dialled",
-                  after.relays[0].line.attempts == 0 && !after.relays[0].up && dialled == 0, "attempts \(after.relays[0].line.attempts) connections \(dialled)")
+        // (`unadmitted`: the line was not even asked to connect. A start
+        // that was applied would be stopped by the line's own look.)
+        log.check("PP35 a start that still waits to be taken when the set is ended is never applied: no relay is dialled, and no line is asked to",
+                  after.relays[0].line.attempts == 0 && after.relays[0].line.unadmitted == 0 && !after.relays[0].up && dialled == 0,
+                  "attempts \(after.relays[0].line.attempts) unadmitted \(after.relays[0].line.unadmitted) connections \(dialled)")
         await other.set.stop()
         await server.stop()
     }
