@@ -91,13 +91,21 @@ extension PhoneTransportSelftest {
         let duty = await transportEventually(8) { await phone.simulator.snapshot().mustErase }
         await world.relaysDown()
         let down = await transportEventually { await phone.simulator.snapshot().relaysUp == 0 }
+        // The link itself names the erase again when it opens a session,
+        // and a session it was asked for too soon is opened five seconds
+        // later. Those five seconds pass now, while the erase still fails:
+        // from here on only the host's own driver can do it.
+        world.clock.advance(seconds: 6)
+        await transportPause(0.5)
+        let stillOwed = await phone.simulator.snapshot().mustErase
         phone.store.failErases(0)
         let withoutRelay = await transportEventually(8) {
             let snapshot = await phone.simulator.snapshot()
             return !snapshot.mustErase && phone.store.texts(assistant).isEmpty && snapshot.relaysUp == 0 && snapshot.phase == .paired
         }
         log.check("PK30 a paired phone that owes an erase and has no relay erases all the same, without waiting for a session",
-                  third && duty && down && withoutRelay && phone.store.erases == erasesBefore + 1, "duty \(duty) down \(down) erased \(withoutRelay)")
+                  third && duty && down && stillOwed && withoutRelay && phone.store.erases == erasesBefore + 1,
+                  "duty \(duty) down \(down) still owed \(stillOwed) erased \(withoutRelay)")
         await world.relaysUp()
         let acknowledged = await transportEventually {
             let devices = await world.assistant.snapshot().devices
