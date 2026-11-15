@@ -339,14 +339,23 @@ extension ConversationManager {
     /// the Telegram acknowledgment).
     @discardableResult
     func persistPendingMidTurnQueue() -> Bool {
-        // From the first write from memory on, memory is what the queue
-        // file will hold (see `lookupPhoneCarrier`).
-        midTurnQueueFileLeadsMemory = false
         // Backstop: a held-message file that could not be read holds
         // acknowledged messages and is never replaced or removed — whether
         // or not history loads, and even when the in-memory queue is empty
         // (1a round 6).
-        if heldQueueFileProblem != nil { return false }
+        if heldQueueFileProblem != nil {
+            midTurnQueueFileLeadsMemory = false
+            return false
+        }
+        // Experimental phone channel: until this process has written or
+        // recovered the queue file, a message of a phone that an earlier
+        // process queued is not replaced by a queue in memory that does
+        // not hold it (the startup pass takes it first). A file without
+        // such a message, which is every Telegram-only install, passes.
+        if midTurnQueueFileLeadsMemory, !earlierQueuePhoneCarriersAreInCustody() { return false }
+        // From the first write from memory on, memory is what the queue
+        // file will hold (see `lookupPhoneCarrier`).
+        midTurnQueueFileLeadsMemory = false
         if pendingMidTurnMessages.isEmpty {
             try? FileManager.default.removeItem(at: pendingMidTurnFileURL)
             return true
@@ -472,6 +481,19 @@ extension ConversationManager {
             try? FileManager.default.removeItem(at: pendingMidTurnFileURL)
         } else {
             print("[ConversationManager] Conversation save failed during mid-turn recovery — keeping the queue file for the next startup")
+            // (Remembered for the phone's intake, which does not write
+            // the queue over this file while these are not committed.)
+            queueIdsKeptByFailedStartupSave = Set(uncommitted.map(\.id))
+            // Experimental phone channel: a batch with a phone's message
+            // starts no turn on a transfer that was not saved. The file is
+            // kept, and its messages go back into the queue in memory, so
+            // that no later write of the queue drops them and the next
+            // drain delivers them (id-deduplicated). Other batches: as
+            // before.
+            if Self.holdsPhoneCarrier(uncommitted) {
+                hydrateHeldQueueFromDisk()
+                return
+            }
         }
         // Held pre-stop messages are never answered (§3.9.3); an unreadable
         // stop marker means nothing recovered starts work (fail closed).
@@ -1384,7 +1406,16 @@ extension ConversationManager {
             // arrived after the cutoff start the follow-up.
             let held = appendHeldPreStopNotes(for: queued)
             noteAppendedToHistory(queued)
-            saveConversation()
+            let saved = saveConversation()
+            // Experimental phone channel: a batch with a phone's message
+            // is not consumed on a history save that failed. The queue
+            // file is left as it is, the batch goes back into the queue in
+            // memory and no turn starts on it; the next drain delivers it
+            // (id-deduplicated). Other batches: as before.
+            if !saved, Self.holdsPhoneCarrier(queued) {
+                pendingMidTurnMessages = queued + pendingMidTurnMessages
+                return
+            }
             persistPendingMidTurnQueue()
             retireSettledStopEntries()
             if let trigger = queued.last(where: { !held.contains($0.id) }) {

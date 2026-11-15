@@ -458,6 +458,10 @@ class ConversationManager: ObservableObject {
     /// file, that file is ahead of memory: it holds what an earlier
     /// process queued. Read by `lookupPhoneCarrier` only.
     var midTurnQueueFileLeadsMemory = true
+    /// The messages of a queue file that the startup pass kept because its
+    /// history save failed: until they are committed in history that file
+    /// is their only durable copy. Read by `queueFileIsInCustody` only.
+    var queueIdsKeptByFailedStartupSave: Set<UUID> = []
     var lastUserChannelAddress: ChannelAddress?
     let lastUserChannelDefaultsKey = "last_user_channel_address"
 

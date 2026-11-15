@@ -152,6 +152,7 @@ final class PhoneLinkService: ChatChannel {
         var undetermined: Bool
         var heldSends: Int
         var lostSends: Int
+        var outdatedSends: Int
         var refusedSends: Int
         var retiredDeliveries: Int
         var markerFailures: Int
@@ -188,13 +189,39 @@ final class PhoneLinkService: ChatChannel {
     /// Texts handed on by the link and not yet given to the inbound core.
     private var waiting: [LinkInboundItem] = []
     private var draining = false
+    /// What a kept text was for: the link's wipe generation and the phones
+    /// paired then (key to pairing generation). A text is written only into
+    /// the link it was for: not after a wipe, and not for a phone that was
+    /// paired while it was kept.
+    private struct Scope: Equatable {
+        var wipe: Int64
+        var audience: [String: Int64]
+
+        init(_ link: AssistantLink) {
+            wipe = link.wipeGeneration
+            audience = [:]
+            for device in link.devices { audience[device.key.hex] = device.pairingGeneration }
+        }
+    }
+
+    /// A text the host keeps to write later. `scope` is nil only while it
+    /// is not known: the text was handed over while the files were not
+    /// known, and the first recovery that ends usable says what it is for
+    /// (nothing of the link can change in between).
+    private struct Kept {
+        var text: String
+        var role: LinkEnvelope.Role
+        var only: LinkPublicKey?
+        var scope: Scope?
+    }
+
     /// A send whose own save reported a failure while the files could not
-    /// be read back: decided at the next readable recovery.
-    private var undetermined: (text: String, role: LinkEnvelope.Role, only: LinkPublicKey?, counters: [String: Int64])?
+    /// be read back: decided by the next recovery that ends usable, from
+    /// the link as recovered, before anything else is written.
+    private var undetermined: (text: String, role: LinkEnvelope.Role, only: LinkPublicKey?, counters: [String: Int64], scope: Scope)?
     /// Sends that were refused only because the files were not known, or
     /// because a save failed and nothing was written (see `deliver`).
-    private var held: [(text: String, role: LinkEnvelope.Role, only: LinkPublicKey?)] = []
-    private var determining = false
+    private var held: [Kept] = []
     static let maximumHeldSends = 64
 
     private var counted: [String: Int] = [:]
@@ -204,6 +231,10 @@ final class PhoneLinkService: ChatChannel {
     private var setsMade = 0
     private var ticks = 0
     private var lostSends = 0
+    /// Kept sends that were not written because the link they were for is
+    /// gone: a wipe was taken since, or the phones they were for are no
+    /// longer paired as they were.
+    private var outdatedSends = 0
     /// Sends of the channel that were refused for good (see the type's
     /// comment).
     private var refusedSends = 0
@@ -281,7 +312,16 @@ final class PhoneLinkService: ChatChannel {
     /// whatever the recovery finds; the epoch moves; what waited is
     /// dropped. Relays are dialled only when the recovery ended `ready`
     /// with no failed save on the way, and only for something to hear.
-    private func revive() {
+    ///
+    /// Returns the link as it was recovered, before anything this host
+    /// does with it (nil when the recovery did not end usable). A caller
+    /// that recovers in order to learn what its own failed save did reads
+    /// this value and nothing later: the recovery writes none of the kept
+    /// sends (`flush` is a separate step, taken by the tick and by the
+    /// channel's send), and what the recovery's own effects do comes after
+    /// the value was taken.
+    @discardableResult
+    private func revive() -> AssistantLink? {
         retire()
         epoch += 1
         recoverSoon = false
@@ -295,17 +335,17 @@ final class PhoneLinkService: ChatChannel {
         switch keys.load() {
         case .absent:
             pause = .noKey
-            return
+            return nil
         case .unreadable:
             pause = .keyUnreadable
-            return
+            return nil
         case .value(let stored):
             key = stored
         }
         secret = key
         guard relayAddresses() != nil else {
             pause = .relaysUnreadable
-            return
+            return nil
         }
         var link = AssistantLink(assistant: key.publicKey, storage: PhoneLinkStorage(disk: disk))
         // Receipt recovery before anything else (plan §4.7 item 11): every
@@ -316,18 +356,34 @@ final class PhoneLinkService: ChatChannel {
         machine = link
         guard link.currentPhase == .ready else {
             if case .paused(let file) = link.currentPhase { pause = .file(file) } else { pause = .failedSave }
-            return
+            return nil
         }
         guard disk.failedSaves == failures else {
             pause = .failedSave
-            return
+            return nil
         }
         pause = nil
         failuresSeen = failures
         recoveries += 1
+        bindKept(to: link)
         plug()
         run(effects)
-        determine()
+        return link
+    }
+
+    /// In the step of a recovery that ended usable, from the link as
+    /// recovered: the send whose outcome was not known is decided (written:
+    /// nothing to do; not written: it goes first among what is kept), and
+    /// every text kept while the files were not known learns what it is
+    /// for. Memory only; nothing is written here.
+    private func bindKept(to link: AssistantLink) {
+        let scope = Scope(link)
+        for index in held.indices where held[index].scope == nil { held[index].scope = scope }
+        guard let pending = undetermined else { return }
+        undetermined = nil
+        if !wasWritten(since: pending.counters, in: link) {
+            held.insert(Kept(text: pending.text, role: pending.role, only: pending.only, scope: pending.scope), at: 0)
+        }
     }
 
     /// The relay addresses of the file; nil when the file cannot be read.
@@ -401,25 +457,41 @@ final class PhoneLinkService: ChatChannel {
 
     /// Posts a text, or keeps it. Taken: done. Not known: `post` kept it
     /// to be decided. Refused because the files are not known, or because
-    /// a save failed and nothing was written: kept here, in order, and
-    /// posted after the next recovery that ends usable (asked for at the
-    /// next tick). What is kept is memory (at most 64 texts; the oldest
-    /// gives way and is counted): if the process ends first the phone does
-    /// not get the text, which is in the assistant's history all the same.
+    /// a save failed and nothing was written: kept here, in order, with
+    /// what it is for (`Scope`), and written by a later `flush`. A text
+    /// never overtakes one that is kept: what is kept is tried first, and
+    /// while any of it stays the new text joins it. What is kept is memory
+    /// (at most 64 texts; the oldest gives way and is counted): if the
+    /// process ends first the phone does not get the text, which is in the
+    /// assistant's history all the same.
     private func deliver(_ text: String, role: LinkEnvelope.Role, only: LinkPublicKey?) throws {
+        if hasKept { flush() }
+        // What the text is for, looked at before the try (a failed try
+        // that wrote nothing leaves it as it is).
+        let scope = usable() ? machine.map { Scope($0) } : nil
+        if hasKept {
+            keep(Kept(text: text, role: role, only: only, scope: scope))
+            return
+        }
         switch post(text, role: role, only: only) {
         case .taken, .unknown:
             return
         case .refused(.filesNotKnown), .refused(.storage):
-            if held.count >= Self.maximumHeldSends {
-                held.removeFirst()
-                lostSends += 1
-            }
-            held.append((text, role, only))
-            recoverSoon = true
+            keep(Kept(text: text, role: role, only: only, scope: scope))
         case .refused(let why):
             throw why
         }
+    }
+
+    private var hasKept: Bool { !held.isEmpty || undetermined != nil }
+
+    private func keep(_ item: Kept) {
+        if held.count >= Self.maximumHeldSends {
+            held.removeFirst()
+            lostSends += 1
+        }
+        held.append(item)
+        recoverSoon = true
     }
 
     func sendPhoto(chatId: String, imageData: Data, caption: String?, mimeType: String) async throws {
@@ -454,6 +526,7 @@ final class PhoneLinkService: ChatChannel {
         guard started else { return .refused(.stopped) }
         guard usable(), var link = machine else { return .refused(.filesNotKnown) }
         let before = counters(link)
+        let scope = Scope(link)
         do {
             let effects = try link.post(
                 .chat(text), role: role, to: only.map { .only($0) } ?? .everyDevice, now: clock.now(), entropy: &entropy)
@@ -468,31 +541,54 @@ final class PhoneLinkService: ChatChannel {
             // No save reported a failure: the link said no without writing.
             guard disk.failedSaves != failuresSeen else { return .refused(.link(error as? LinkFailure ?? .notReady)) }
             // A save reported a failure and may have replaced the file:
-            // the files are read back.
-            revive()
-            guard pause == nil, let recovered = machine else {
-                undetermined = (text, role, only, before)
+            // the files are read back. The answer is read from the link
+            // as recovered and from nothing later: the recovery writes
+            // none of the kept sends, whose entries would move the same
+            // counters.
+            guard let recovered = revive() else {
+                undetermined = (text, role, only, before, scope)
                 return .unknown
             }
             return wasWritten(since: before, in: recovered) ? .taken : .refused(.storage)
         }
     }
 
-    /// After a recovery that ended usable: the send whose outcome was not
-    /// known is decided from the files (written: nothing to do; not
-    /// written: it goes first among what is kept), then what was kept is
-    /// posted, one text at a time, each after its own look at the files
-    /// (`post`). The first that cannot be written ends the pass and stays.
-    private func determine() {
-        guard !determining, pause == nil, let link = machine else { return }
-        determining = true
-        defer { determining = false }
-        if let pending = undetermined {
-            undetermined = nil
-            if !wasWritten(since: pending.counters, in: link) { held.insert((pending.text, pending.role, pending.only), at: 0) }
-        }
-        while pause == nil, !held.isEmpty {
+    /// Writes what was kept, one text at a time and in order, each after
+    /// its own look at the files (`post`) and at what it was kept for: a
+    /// text kept before a wipe is not written after it, and a text for
+    /// every phone is written only for the phones that were paired when
+    /// it was kept (a phone paired since gets nothing from before its
+    /// pairing). The first that cannot be written ends the pass and stays.
+    /// Called by the tick and by the channel's send; never by a recovery.
+    private func flush() {
+        // (Not re-entered: `post` recovers without writing what is kept.)
+        while usable(), !held.isEmpty, let link = machine {
             let next = held.removeFirst()
+            guard let scope = next.scope else {
+                // (Not reached: a recovery that ended usable said what
+                // every kept text is for. It waits for one.)
+                held.insert(next, at: 0)
+                recoverSoon = true
+                return
+            }
+            guard scope.wipe == link.wipeGeneration else {
+                outdatedSends += 1
+                continue
+            }
+            let paired = link.devices
+            let meant = paired.filter { scope.audience[$0.key.hex] == $0.pairingGeneration }
+            if let only = next.only {
+                guard meant.contains(where: { LinkText.same($0.key.hex, only.hex) }) else {
+                    outdatedSends += 1
+                    continue
+                }
+            } else if meant.count != paired.count {
+                // One kept text for each phone it was for; none for the
+                // phones paired since.
+                if meant.isEmpty { outdatedSends += 1 }
+                held.insert(contentsOf: meant.map { Kept(text: next.text, role: next.role, only: $0.key, scope: scope) }, at: 0)
+                continue
+            }
             switch post(next.text, role: next.role, only: next.only) {
             case .taken, .unknown:
                 continue
@@ -501,7 +597,7 @@ final class PhoneLinkService: ChatChannel {
                 recoverSoon = true
                 return
             case .refused:
-                // The link's own no (the phone it was for is gone).
+                // The link's own no.
                 lostSends += 1
             }
         }
@@ -586,15 +682,19 @@ final class PhoneLinkService: ChatChannel {
         } catch {
             machine = link
             guard disk.failedSaves != failuresSeen else { return .refused(.link(error as? LinkFailure ?? .notReady)) }
-            revive()
-            guard pause == nil, let recovered = machine else { return .unknown }
+            guard let recovered = revive() else { return .unknown }
             return recovered.devices.contains { LinkText.same($0.key.hex, device.hex) } ? .refused(.storage) : .taken
         }
     }
 
     /// Raises the wipe generation (`/deleteuserdata`, stage S7). A reported
     /// failure is read back; one that cannot be read back is `unknown` and
-    /// may take effect at the next start (plan §25 row 28).
+    /// may take effect at the next start (plan §25 row 28). A text the
+    /// host kept before the wipe is not written after it: `flush` compares
+    /// the generation it was kept for with the link's, so a wipe that
+    /// failed before its write drops nothing, one that was taken drops
+    /// what was kept, and for one that is not known the file decides at
+    /// the recovery.
     func wipe() -> PhoneLinkOutcome {
         guard started else { return .refused(.stopped) }
         guard usable(), var link = machine else { return .refused(.filesNotKnown) }
@@ -611,20 +711,23 @@ final class PhoneLinkService: ChatChannel {
         } catch {
             machine = link
             guard disk.failedSaves != failuresSeen else { return .refused(.link(error as? LinkFailure ?? .notReady)) }
-            revive()
-            guard pause == nil, let recovered = machine else { return .unknown }
+            guard let recovered = revive() else { return .unknown }
             return recovered.wipeGeneration > before ? .taken : .refused(.storage)
         }
     }
 
     // MARK: The removal gate
 
+    /// Whether this link has receipts that can be asked about: it runs
+    /// and there is a phone key. Without one the manager does not ask
+    /// (`removalGate` would say `unknown`) and applies its own rule for
+    /// messages a phone sent.
+    var hasReceipts: Bool { started && pause != .noKey }
+
     /// Whether carriers may leave the assistant's stores (plan §4.7 item
     /// 10). Asked by the manager at its removal sites, synchronously.
-    /// Without a phone key there is no link and nothing to keep.
     func removalGate() -> RemovalGate {
         guard started else { return .unknown }
-        if pause == .noKey { return .clear }
         guard usable(), let link = machine else { return .unknown }
         return link.removalGate()
     }
@@ -642,7 +745,8 @@ final class PhoneLinkService: ChatChannel {
             started: started, epoch: epoch, pause: pause, phase: machine?.currentPhase, devices: machine?.devices ?? [],
             wipeGeneration: machine?.wipeGeneration ?? 0, relaysUp: relaysUp, hasSet: set != nil, waiting: waiting.count,
             counted: counted, paired: paired, unpaired: unpaired, recoveries: recoveries, setsMade: setsMade, ticks: ticks,
-            undetermined: undetermined != nil, heldSends: held.count, lostSends: lostSends, refusedSends: refusedSends,
+            undetermined: undetermined != nil, heldSends: held.count, lostSends: lostSends, outdatedSends: outdatedSends,
+            refusedSends: refusedSends,
             retiredDeliveries: retiredDeliveries, markerFailures: markerFailures,
             unknownWraps: intake.unknownWraps)
     }
@@ -698,13 +802,18 @@ final class PhoneLinkService: ChatChannel {
         // The files were not known, or something only they can account
         // for happened: the link is recovered from them.
         if pause != nil || recoverSoon {
-            if pause != .noKey { revive() }
+            if pause != .noKey {
+                revive()
+                flush()
+            }
             return
         }
         guard usable(), var link = machine else { return }
         let effects = link.tick(now: clock.now(), entropy: &entropy)
         machine = link
         run(effects)
+        // (What a recovery inside `post`, `unpair` or `wipe` left kept.)
+        flush()
     }
 
     /// A tick now (selftests move the clock and ask for one).

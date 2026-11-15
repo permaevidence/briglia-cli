@@ -5,9 +5,11 @@ import NIOPosix
 // MARK: - The phone channel inside the assistant (experimental, stage S5a)
 //
 // Everything here is behind `BRIGLIA_EXPERIMENTAL_PHONE=1`. With the switch
-// off no phone link exists: nothing below reads a file, writes one, dials a
-// relay or registers a channel, whatever an earlier experiment left on
-// disk.
+// off no phone link exists: nothing below reads a file of the phone link,
+// writes one, dials a relay or registers a channel, whatever an earlier
+// experiment left on disk. One rule works without the link: a message a
+// phone sent (read from the message itself) does not leave the stores
+// while there is no link to ask about its receipt (`phoneNoAuthorityRefusal`).
 //
 // What this stage does not do (later stages): the latest-channel rule (the
 // phone never becomes `lastUserChannelAddress` here, so the app receives
@@ -88,6 +90,10 @@ extension ConversationManager: PhoneLinkCarriers {
     func savePhoneCarrier(id: String, text: String) async -> CarrierOutcome {
         guard let carrier = UUID(uuidString: id) else { return .saved(.refused(code: "carrier")) }
         guard !admissionPaused, !isRestoringMind else { return .uncertain }
+        // (Custody of what an earlier process queued is looked at where the
+        // queue file is written: the busy branch of `acceptInbound`, for
+        // every item under the carrier rule, and `persistPendingMidTurnQueue`.
+        // A text that would have replaced it comes back `saveUncertain`.)
         let message = Message(id: carrier, role: .user, content: text, originChannel: PhoneLinkService.address)
         switch await acceptInbound(InboundItem(message: message, requireSavedCarrier: true), via: phoneInboundTransport) {
         case .startedTurn(saved: true):
@@ -153,15 +159,112 @@ extension ConversationManager: PhoneLinkCarriers {
 
     // MARK: The removal gate
 
+    // MARK: Custody of the queue file
+
+    /// A message a phone sent: a user message whose origin is the app
+    /// chat. Read from the message alone.
+    static func isPhoneCarrier(_ message: Message) -> Bool {
+        message.role == .user && message.originChannel?.kind == .phone
+    }
+
+    static func holdsPhoneCarrier(_ batch: [Message]) -> Bool {
+        batch.contains(where: isPhoneCarrier)
+    }
+
+    /// Whether a write of the queue from memory keeps what the queue file
+    /// holds of other processes' or other passes' work. The file is ahead
+    /// of memory in two situations, and only in these:
+    ///
+    /// - this process has not yet written or recovered it: what it holds
+    ///   was queued by an earlier process, and the startup pass has not
+    ///   taken it. In custody when every message in the file is in the
+    ///   queue in memory or committed in history (false for a file that
+    ///   cannot be read);
+    /// - the startup pass took it and its history save failed: the pass
+    ///   kept the file as the only durable copy of those messages
+    ///   (`queueIdsKeptByFailedStartupSave`). In custody when each of them
+    ///   is in the queue in memory, or committed in history by now, or no
+    ///   longer in the file (a wipe, or a write of another channel as in
+    ///   the shipped assistant, took the file since).
+    ///
+    /// (A copy that this process's own failed write left in the file, and
+    /// took back out of memory, is neither: the next write drops it, as
+    /// the carrier rule says.)
+    func queueFileIsInCustody() -> Bool {
+        let queued = Set(pendingMidTurnMessages.map(\.id))
+        if midTurnQueueFileLeadsMemory {
+            guard let onDisk = Self.storedMessageIds(at: pendingMidTurnFileURL) else { return false }
+            return onDisk.allSatisfy { queued.contains($0) || lastSavedMessageIDs.contains($0) }
+        }
+        if queueIdsKeptByFailedStartupSave.isEmpty { return true }
+        guard let onDisk = Self.storedMessageIds(at: pendingMidTurnFileURL) else { return false }
+        return queueIdsKeptByFailedStartupSave.allSatisfy { !onDisk.contains($0) || queued.contains($0) || lastSavedMessageIDs.contains($0) }
+    }
+
+    /// The same question for the phone's messages only, asked by
+    /// `persistPendingMidTurnQueue` before this process has written or
+    /// recovered the queue file: whether every message of a phone that the
+    /// file holds is in the queue in memory or committed in history. It
+    /// reads the manager's own queue file and nothing of the phone link,
+    /// with the switch on or off; a file with no message of a phone (every
+    /// Telegram-only install) is always in custody. A file that cannot be
+    /// read is not this guard's matter: one that could not be read at
+    /// launch is refused by the backstop of `persistPendingMidTurnQueue`,
+    /// and one that became unreadable since is treated as in the shipped
+    /// assistant (the phone's own queue write is refused for it by
+    /// `queueFileIsInCustody`).
+    func earlierQueuePhoneCarriersAreInCustody() -> Bool {
+        guard case .readable(let onDisk) = readHeldQueueFile() else { return true }
+        let queued = Set(pendingMidTurnMessages.map(\.id))
+        return onDisk.allSatisfy { !Self.isPhoneCarrier($0) || queued.contains($0.id) || lastSavedMessageIDs.contains($0.id) }
+    }
+
+    // MARK: The removal gate
+
+    /// The phone link when its receipts can be asked about: it exists and
+    /// has a phone key. Nil with the switch off, with nothing ever paired,
+    /// and when the key is gone.
+    private var phoneReceiptAuthority: PhoneLinkService? {
+        guard let phoneLink, phoneLink.hasReceipts else { return nil }
+        return phoneLink
+    }
+
+    /// What a removal is told when messages of a phone are loaded and
+    /// there is no phone link to ask about their receipts.
+    ///
+    /// PROVISIONAL DEFAULT pending the owner's confirmation (Codex S5a
+    /// round 1, question 3): without the receipts it cannot be known
+    /// whether the phone still holds such a message unconfirmed and will
+    /// send it again; if the message had left the stores by then, the
+    /// text would be taken a second time (a turn, with its tools). So the
+    /// messages a phone sent stay where they are. The way out today is to
+    /// run the phone link again (the switch on, the key present); a reset
+    /// command comes with stages S6/S7.
+    static let phoneNoAuthorityRefusal =
+        "messages from the phone app are in this conversation and the phone link is not running (the experimental switch is off, or there is no phone key); they stay until it runs again"
+
+    /// Whether a message of a phone is loaded: in history, in the queue in
+    /// memory, or in a queue file that this process has not yet written or
+    /// recovered. Memory and the manager's own queue file only.
+    private func holdsLoadedPhoneCarrier() -> Bool {
+        if Self.holdsPhoneCarrier(messages) || Self.holdsPhoneCarrier(pendingMidTurnMessages) { return true }
+        guard midTurnQueueFileLeadsMemory, case .readable(let onDisk) = readHeldQueueFile() else { return false }
+        return Self.holdsPhoneCarrier(onDisk)
+    }
+
     /// Asked before history is replaced whole (a wipe, a Mind import): nil
     /// when it may go on. A replacement takes every store with it, also a
     /// copy that only a file holds (the item of an uncertain save, which
-    /// is in no store in memory): so it waits for every receipt to be
-    /// settled, whatever memory holds. With no phone link the answer is
-    /// nil without looking at anything.
+    /// is in no store in memory): so with a phone link it waits for every
+    /// receipt to be settled, whatever memory holds. With no phone link to
+    /// ask (see `phoneNoAuthorityRefusal`) it refuses while a message of a
+    /// phone is loaded, the queue included; a conversation with none is
+    /// answered nil.
     func phoneReplacementRefusal() -> String? {
-        guard let phoneLink else { return nil }
-        switch phoneLink.removalGate() {
+        guard let link = phoneReceiptAuthority else {
+            return holdsLoadedPhoneCarrier() ? Self.phoneNoAuthorityRefusal : nil
+        }
+        switch link.removalGate() {
         case .clear:
             return nil
         case .blocked:
@@ -176,13 +279,13 @@ extension ConversationManager: PhoneLinkCarriers {
     /// may go on, otherwise why it must not happen now.
     ///
     /// A carrier is a user message whose origin is the app chat. With no
-    /// phone link (the switch off, or nothing ever paired) the answer is
-    /// nil without looking at anything; with no carrier among what would
-    /// leave, the link is not asked.
+    /// carrier among what would leave the answer is nil and nothing is
+    /// asked or read (every Telegram-only conversation). With one and no
+    /// phone link to ask, it stays (see `phoneNoAuthorityRefusal`).
     func phoneCarrierRemovalRefusal(of removed: [Message]) -> String? {
-        guard let phoneLink else { return nil }
-        let carriers = removed.filter { $0.role == .user && $0.originChannel?.kind == .phone }
+        let carriers = removed.filter(Self.isPhoneCarrier)
         guard !carriers.isEmpty else { return nil }
+        guard let phoneLink = phoneReceiptAuthority else { return Self.phoneNoAuthorityRefusal }
         switch phoneLink.removalGate() {
         case .clear:
             return nil

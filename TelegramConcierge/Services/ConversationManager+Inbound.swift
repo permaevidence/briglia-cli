@@ -576,6 +576,16 @@ extension ConversationManager {
             return .refused(.heldQueueUnreadable)
         }
         if activeRunId != nil || activeProcessingTask != nil {
+            // Experimental phone channel (the carrier rule's only user):
+            // the queue file is not written from memory while it holds a
+            // message that memory does not hold and history has not
+            // committed (what an earlier process queued, before the
+            // startup pass took it; or a file a failed startup save kept).
+            // Nothing is stored; the sender asks again.
+            if item.requireSavedCarrier, !queueFileIsInCustody() {
+                transport.notDurablyAccepted()
+                return .saveUncertain
+            }
             pendingMidTurnMessages.append(userMessage)
             let persisted = persistPendingMidTurnQueue()
             if !persisted {
@@ -839,7 +849,15 @@ extension ConversationManager {
                 detail: String(message.content.prefix(200))
             )
         }
-        saveConversation()
+        let saved = saveConversation()
+        // Experimental phone channel: a batch with a phone's message is
+        // not delivered on a history save that failed; it goes back into
+        // the queue, as in the typed drain (its file is rewritten with it
+        // by the deferred mirror above). Other batches: as before.
+        if !saved, Self.holdsPhoneCarrier(drained) {
+            pendingMidTurnMessages = drained + pendingMidTurnMessages
+            return false
+        }
 
         if let backgroundStatus, backgroundStatus.isValid {
             blocks.append(HarnessAnnotationRenderer.renderBackgroundStatus(backgroundStatus))
