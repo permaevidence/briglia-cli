@@ -195,12 +195,10 @@ final class RelaySet: @unchecked Sendable {
         /// Events a relay's session was told to give up because they were
         /// withdrawn (cancelled, replaced, given way).
         var withdrawnAtRelays = 0
-        /// Ephemeral transmissions with no relay to take them.
+        /// Ephemeral transmissions that were handed to no relay: none
+        /// could take them, or their recipient was withdrawn (or the set
+        /// ended) before they reached a line.
         var ephemeralUnsent = 0
-        /// Transmissions the owner asked for and then took back (it
-        /// withdrew their recipient, or ended the set) before the loop had
-        /// taken them: nothing was made of them.
-        var asksVoided = 0
         var deletionsRequested = 0
         var unwrappable = 0
         var readingPauses = 0
@@ -290,6 +288,8 @@ final class RelaySet: @unchecked Sendable {
     private var entropy = SystemEntropy()
     private var running = false
     private var readingPaused = false
+    /// Test seam (`beforeNextHandingForTesting`).
+    private var beforeHanding: (@Sendable () -> Void)?
     private var deletions: [String] = []
     private var deletionTask: Scheduled<Void>?
     private var lastUp = 0
@@ -335,16 +335,26 @@ final class RelaySet: @unchecked Sendable {
     /// the owner asked before a frame is handled has taken effect when
     /// the frame is handled.
     ///
-    /// **A withdrawal and an end reach back into this list.** What the
-    /// owner asked earlier and the loop has not taken yet is work that was
-    /// not handed over, like a ticket that waits: `cancel(recipient:)`
-    /// removes the transmissions to that key that still wait here, and the
-    /// end removes everything that waits here (a start that was not
-    /// applied is never applied: nothing is dialled). So nothing asked
-    /// before a withdrawal or an end has an effect after that call
-    /// returned, unless the loop had already taken it. After the end the
-    /// list takes nothing more. What is asked after a withdrawal (a
-    /// farewell to the same key) is new work.
+    /// **A withdrawal and an end also hold for what was asked before them
+    /// and has not been handed to a line yet**, wherever it waits: in this
+    /// list, as a ticket, or as an event the loop is making. Two looks do
+    /// it, both at the list as it is at that moment:
+    /// - *when a request is taken from the list:* once the owner has ended
+    ///   the set (`closed`), nothing but the end is applied. A start that
+    ///   was not applied is never applied (nothing is dialled), and what
+    ///   is asked of an ended set is not taken.
+    /// - *immediately before an event is handed to a line* (`hand`, the
+    ///   one place through which a transmission, a ticket's wrap and a
+    ///   deletion request reach a line): an event of a set that was
+    ///   ended, and an event for a recipient whose withdrawal waits in
+    ///   the list, is not handed over (`stillWanted`).
+    /// The requests are taken one at a time and in order, so a withdrawal
+    /// asked after a transmission is still in the list when that
+    /// transmission's event reaches the line, and a transmission asked
+    /// after a withdrawal (a farewell to the same key) finds the
+    /// withdrawal applied and gone: it is new work. What remains outside
+    /// the promise is the one write the loop is doing at the very moment
+    /// the owner calls from another thread.
     private enum Ask {
         case start
         case transmit(Transmission)
@@ -358,49 +368,49 @@ final class RelaySet: @unchecked Sendable {
     private var asks: [Ask] = []
     /// The owner ended the set.
     private var closed = false
-    private var voided = 0
 
     private func ask(_ request: Ask) {
         asksLock.lock()
-        guard !closed else {
-            asksLock.unlock()
-            return
-        }
-        if case .cancel(let recipient) = request {
-            let before = asks.count
-            asks.removeAll { earlier in
-                guard case .transmit(let transmission) = earlier else { return false }
-                return LinkText.same(transmission.recipient.hex, recipient.hex)
-            }
-            voided += before - asks.count
-        }
         asks.append(request)
         asksLock.unlock()
         loop.execute { self.settle() }
     }
 
-    /// The end, asked: everything the owner asked before and the loop has
-    /// not taken is gone, and nothing more is taken.
-    private func close() {
-        asksLock.lock()
-        if !closed {
-            closed = true
-            for case .transmit in asks { voided += 1 }
-            asks = [.end]
-        }
-        asksLock.unlock()
-    }
-
+    /// The next request to apply. Once the owner has ended the set, that
+    /// is the end and nothing else.
     private func nextAsk() -> Ask? {
         asksLock.lock()
         defer { asksLock.unlock() }
-        return asks.isEmpty ? nil : asks.removeFirst()
+        while !asks.isEmpty {
+            let request = asks.removeFirst()
+            guard closed else { return request }
+            if case .end = request { return request }
+        }
+        return nil
+    }
+
+    /// The last look (see `Ask`): the owner has not ended the set, and no
+    /// withdrawal of this recipient waits to be applied.
+    private func stillWanted(_ recipient: String?) -> Bool {
+        asksLock.lock()
+        defer { asksLock.unlock() }
+        if closed { return false }
+        guard let recipient else { return true }
+        return !asks.contains { request in
+            guard case .cancel(let key) = request else { return false }
+            return LinkText.same(key.hex, recipient)
+        }
+    }
+
+    /// Test seam, called by nothing else: runs once, on the loop, when the
+    /// next event has been made and is about to be handed to a line. A
+    /// check uses it to place an owner's request at that point.
+    func beforeNextHandingForTesting(_ body: @escaping @Sendable () -> Void) {
+        loop.execute { self.beforeHanding = body }
     }
 
     /// On the loop: applies what the owner asked so far, in order, one
-    /// request at a time (a withdrawal or an end asked meanwhile from
-    /// another thread still finds the requests behind the one being
-    /// applied).
+    /// request at a time.
     private func settle() {
         while let request = nextAsk() {
             switch request {
@@ -423,17 +433,19 @@ final class RelaySet: @unchecked Sendable {
     /// Ends the set for an owner that cannot wait. From the moment it
     /// returns the set does nothing more for its owner: the end is applied
     /// before the loop handles anything else, and what the owner had asked
-    /// and the loop had not taken is void (see `Ask`). So no ticket is
-    /// tried again, no relay is dialled, no session transmits an event
-    /// after authentication, no deletion is requested, nothing more is
-    /// read. (What was read before and not taken yet is still in the
+    /// before and was not handed to a line yet is void (see `Ask`). So no
+    /// ticket is tried again, no relay is dialled, no session transmits an
+    /// event after authentication, no deletion is requested, nothing more
+    /// is read. (What was read before and not taken yet is still in the
     /// queue: an owner that ended its set does not act on it. Both hosts
     /// drop what a set that is no longer theirs delivers.) An owner that
     /// no longer knows whether its pairing stands (its file cannot be
     /// read) ends its set this way.
     func shut() {
-        close()
-        loop.execute { self.settle() }
+        asksLock.lock()
+        closed = true
+        asksLock.unlock()
+        ask(.end)
         inbox.finish()
     }
 
@@ -559,15 +571,7 @@ final class RelaySet: @unchecked Sendable {
                     handed: handed[index].count, kept: sessions[index].kept, unanswered: sessions[index].unanswered,
                     peakKept: peakKept[index])
             },
-            counters: counted(), waiting: tickets.count, inboxPeak: inbox.peak)
-    }
-
-    private func counted() -> Counters {
-        var all = counters
-        asksLock.lock()
-        all.asksVoided = voided
-        asksLock.unlock()
-        return all
+            counters: counters, waiting: tickets.count, inboxPeak: inbox.peak)
     }
 
     private func announce() {
@@ -724,9 +728,16 @@ final class RelaySet: @unchecked Sendable {
 
     /// Hands an event to one relay and gives the relay `publishTimeout`
     /// to answer it. False: the relay's session did not take it (its
-    /// connection is down, or it keeps too many events already).
+    /// connection is down, or it keeps too many events already), or the
+    /// owner has withdrawn its recipient or ended the set meanwhile.
     @discardableResult
     private func hand(_ event: NostrEvent, to index: Int, ticket: String?, recipient: String?) -> Bool {
+        if let seam = beforeHanding {
+            beforeHanding = nil
+            seam()
+        }
+        // The last look: withdrawn or ended while the event was made.
+        guard stillWanted(recipient) else { return false }
         let outputs = sessions[index].publish(event)
         guard !outputs.isEmpty else { return false }
         handedSerial += 1

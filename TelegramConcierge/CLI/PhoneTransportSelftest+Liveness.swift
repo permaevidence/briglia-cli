@@ -384,14 +384,15 @@ extension PhoneTransportSelftest {
     // MARK: What the owner asked and the loop has not taken yet
 
     /// Third review, R8. What the owner asked of a set waits in a list
-    /// until the loop takes it. A withdrawal, or the end of the set, must
-    /// reach that list too: a transmission that still waits there when its
-    /// recipient is withdrawn, or the set is ended, is work that was not
-    /// handed over, and nothing may be made of it afterwards. The requests
-    /// are placed in one step of the loop (`deliverForTesting`), so that
-    /// they are all in the list when the loop next looks at it; what the
-    /// set wrote is read from its own counters in the loop's very next
-    /// step (`status`), not after a sleep.
+    /// until the loop takes it, and what the loop has taken is not written
+    /// at once. A withdrawal, or the end of the set, must hold for all of
+    /// it: a transmission asked before, and not handed to a line yet, is
+    /// not handed over afterwards. The requests are placed in one step of
+    /// the loop (`deliverForTesting`), so that they are all in the list
+    /// when the loop next looks at it, or at the moment an event is about
+    /// to be handed over (`beforeNextHandingForTesting`); what the set
+    /// wrote is read from its own counters in the loop's next step
+    /// (`status`), not after a sleep.
     static func publishPending(_ log: TransportLog, _ group: MultiThreadedEventLoopGroup) async {
         var patient = TransportWorld.timing
         patient.publishTimeout = .seconds(60)
@@ -434,11 +435,11 @@ extension PhoneTransportSelftest {
         var after = await set.status()
         await transportPause(0.4)
         var written = await ids() - mark
-        log.check("PP30 an ephemeral transmission that still waits to be taken when its recipient is withdrawn is void: nothing is made of it, nothing is written, after the withdrawal returned",
-                  pending != nil && before.relays[0].up && after.counters.asksVoided == before.counters.asksVoided + 1
+        log.check("PP30 an ephemeral transmission asked before its recipient was withdrawn, and still in the list when the loop looks, is not handed to the line: nothing is written after the withdrawal returned",
+                  pending != nil && before.relays[0].up && after.counters.ephemeralUnsent == before.counters.ephemeralUnsent + 1
                     && after.relays[0].line.framesOut == before.relays[0].line.framesOut
-                    && after.relays[0].handed == 0 && after.counters.ephemeralUnsent == 0 && written == 0 && !other.texts.contains(text),
-                  "voided \(after.counters.asksVoided) frames \(after.relays[0].line.framesOut - before.relays[0].line.framesOut) handed \(after.relays[0].handed) written \(written)")
+                    && after.relays[0].handed == 0 && written == 0 && !other.texts.contains(text),
+                  "unsent \(after.counters.ephemeralUnsent - before.counters.ephemeralUnsent) frames \(after.relays[0].line.framesOut - before.relays[0].line.framesOut) handed \(after.relays[0].handed) written \(written)")
 
         // The control: what is asked after the withdrawal is new work.
         text = "the farewell, asked after the withdrawal"
@@ -454,7 +455,8 @@ extension PhoneTransportSelftest {
         log.check("PP31 what is asked after the withdrawal (a farewell to the same key) is new work: it is published",
                   pending != nil && farewell && written == 1, "farewell \(farewell) written \(written)")
 
-        // A stored transmission, then its recipient is withdrawn: it never becomes a publish.
+        // A stored transmission, then its recipient is withdrawn: the
+        // publish it becomes is withdrawn before its wrap is made.
         text = "stored, asked and then its recipient was withdrawn before the loop took it"
         pending = a.transmission(text, to: recipient)
         before = await set.status()
@@ -466,11 +468,11 @@ extension PhoneTransportSelftest {
         after = await set.status()
         await transportPause(0.4)
         written = await ids() - mark
-        log.check("PP32 a stored transmission that still waits to be taken when its recipient is withdrawn never becomes a publish",
-                  pending != nil && after.counters.asksVoided == before.counters.asksVoided + 1 && after.waiting == 0
-                    && after.counters.ticketsCancelled == before.counters.ticketsCancelled
+        log.check("PP32 a stored transmission asked before its recipient was withdrawn, both in the list when the loop looks, is withdrawn before a wrap of it is made",
+                  pending != nil && after.waiting == 0
+                    && after.counters.ticketsCancelled == before.counters.ticketsCancelled + 1
                     && after.relays[0].line.framesOut == before.relays[0].line.framesOut && written == 0 && !other.texts.contains(text),
-                  "voided \(after.counters.asksVoided) waiting \(after.waiting) frames \(after.relays[0].line.framesOut - before.relays[0].line.framesOut) written \(written)")
+                  "cancelled \(after.counters.ticketsCancelled - before.counters.ticketsCancelled) waiting \(after.waiting) frames \(after.relays[0].line.framesOut - before.relays[0].line.framesOut) written \(written)")
 
         // A publish the loop has taken, whose wrap is made in a later
         // step of the loop: sixteen publishes wait for the relay's answer
@@ -532,13 +534,50 @@ extension PhoneTransportSelftest {
         after = await set.status()
         await transportPause(0.4)
         written = await ids() - mark
-        log.check("PP34 what still waits to be taken when the set is ended is void, and a set that was ended takes nothing more: nothing is written after `shut()` returned, nothing is dialled again",
-                  first != nil && second != nil && after.counters.asksVoided == before.counters.asksVoided + 2 && after.waiting == 0
-                    && after.counters.deletionsRequested == 0
+        log.check("PP34 what still waits in the list when the set is ended is void, and a set that was ended takes nothing more: nothing is written after `shut()` returned, nothing is dialled again",
+                  first != nil && second != nil && after.waiting == 0
+                    && after.counters.ephemeralUnsent == before.counters.ephemeralUnsent && after.counters.deletionsRequested == 0
                     && after.relays[0].line.framesOut == before.relays[0].line.framesOut && !after.relays[0].up
                     && after.relays[0].line.attempts == before.relays[0].line.attempts && written == 0
                     && !other.texts.contains { $0.contains("the set was ended") },
-                  "voided \(after.counters.asksVoided) waiting \(after.waiting) frames \(after.relays[0].line.framesOut - before.relays[0].line.framesOut) attempts \(after.relays[0].line.attempts - before.relays[0].line.attempts) written \(written)")
+                  "waiting \(after.waiting) frames \(after.relays[0].line.framesOut - before.relays[0].line.framesOut) attempts \(after.relays[0].line.attempts - before.relays[0].line.attempts) written \(written)")
+
+        // The last look: the owner withdraws, or ends the set, while the
+        // loop is making the wrap of a transmission it has taken. The
+        // seam runs on the loop when the event is made and about to be
+        // handed to the line.
+        a = await peer()
+        set = a.set
+        text = "ephemeral, taken, and its recipient withdrawn while its wrap was made"
+        pending = a.transmission(text, to: recipient, stored: false)
+        before = await set.status()
+        mark = await ids()
+        set.beforeNextHandingForTesting { [set] in set.cancel(recipient: recipient) }
+        if let pending { set.transmit(pending) }
+        after = await set.status()
+        await transportPause(0.4)
+        written = await ids() - mark
+        log.check("PP36 a transmission the loop has taken whose recipient is withdrawn while its wrap is made is not handed to the line: the list is looked at once more just before",
+                  pending != nil && after.counters.ephemeralUnsent == before.counters.ephemeralUnsent + 1
+                    && after.relays[0].line.framesOut == before.relays[0].line.framesOut && after.relays[0].handed == 0 && written == 0
+                    && !other.texts.contains(text),
+                  "unsent \(after.counters.ephemeralUnsent - before.counters.ephemeralUnsent) frames \(after.relays[0].line.framesOut - before.relays[0].line.framesOut) handed \(after.relays[0].handed) written \(written)")
+        text = "stored, taken, and the set ended while its wrap was made"
+        pending = a.transmission(text, to: recipient)
+        before = await set.status()
+        mark = await ids()
+        set.beforeNextHandingForTesting { [set] in set.shut() }
+        if let pending { set.transmit(pending) }
+        // (The wrap of a stored transmission is made in a later step of
+        // the loop: the set's own state says when that step has run.)
+        let ended = await transportEventually(8) { await !set.status().relays[0].up }
+        after = await set.status()
+        await transportPause(0.4)
+        written = await ids() - mark
+        log.check("PP37 and a publish whose wrap is being made when the set is ended is not handed to the line either",
+                  pending != nil && ended && after.relays[0].line.framesOut == before.relays[0].line.framesOut && after.waiting == 0
+                    && written == 0 && !other.texts.contains(text),
+                  "frames \(after.relays[0].line.framesOut - before.relays[0].line.framesOut) waiting \(after.waiting) up \(after.relays[0].up) written \(written)")
 
         // A start that was asked and not applied, then the end: nothing is dialled.
         let never = TransportPeer(endpoints, group.next(), clock, timing: patient)

@@ -131,17 +131,13 @@ PAIR_GATE = (
     "        guard machine.currentPhase == .unpaired || machine.currentPhase == .pairing else { throw Failure.notReady }\n")
 PAIR_UNGATED = "        guard machine.currentPhase == .unpaired || machine.currentPhase == .pairing else { throw Failure.notReady }\n"
 START_RETIRE = "        retire()\n        if ticker == nil {\n"
-ASK_VOID = """            asks.removeAll { earlier in
-                guard case .transmit(let transmission) = earlier else { return false }
-                return LinkText.same(transmission.recipient.hex, recipient.hex)
-            }
-"""
-ASK_END = "            asks = [.end]\n"
-ASK_CLOSED = """        guard !closed else {
-            asksLock.unlock()
-            return
-        }
-"""
+LAST_LOOK = "        guard stillWanted(recipient) else { return false }\n"
+LOOK_WITHDRAWN = (
+    "        guard let recipient else { return true }\n        return !asks.contains { request in\n"
+    "            guard case .cancel(let key) = request else { return false }\n            return LinkText.same(key.hex, recipient)\n        }\n")
+LOOK_CLOSED = "        if closed { return false }\n        guard let recipient else { return true }\n"
+TAKE_CLOSED = "            guard closed else { return request }\n            if case .end = request { return request }\n"
+LAUNCH_SETTLE = "            self.launching = false\n            self.settle()\n"
 HELD_LOOP = """        while usable(), !held.isEmpty {
             let item = held.removeFirst()
             let effects = finish(item)
@@ -274,9 +270,13 @@ BREAKS = [
      "            _ = event\n", "publish"),
     ("P18 a refusal counts as an acceptance", "PP4", SET,
      "        if accepted {\n            // `duplicate:` too: the relay holds the wrap.\n", "        if accepted || !accepted {\n            // `duplicate:` too: the relay holds the wrap.\n", "publish"),
+    # (Since the third review two places keep a stopped set from taking a
+    # transmission: nothing but the end is applied once the set was
+    # ended, and `submit` takes nothing while the set is not running.
+    # The break removes both.)
     ("P19 a stopped set keeps publishing", "PP18", SET,
-     "    private func submit(_ transmission: Transmission) {\n        guard running else { return }\n",
-     "    private func submit(_ transmission: Transmission) {\n", "publish"),
+     ("    private func submit(_ transmission: Transmission) {\n        guard running else { return }\n", TAKE_CLOSED),
+     ("    private func submit(_ transmission: Transmission) {\n", "            return request\n"), "publish"),
     # (The window is checked where a launch is scheduled and where it
     # runs: the break removes both.)
     ("P20 no window: every publish waits for its answer at once", "PF0", SET,
@@ -420,7 +420,8 @@ BREAKS = [
     # (With no connection open, a set nobody refers to is freed, and its
     # timers with it; a connection that is open keeps its line alive.)
     ("P33 a set told to end at once only closes its queue", "PK42", SET,
-     "    func shut() {\n        close()\n        loop.execute { self.settle() }\n        inbox.finish()\n", "    func shut() {\n        inbox.finish()\n", "link-uncertain"),
+     "    func shut() {\n        asksLock.lock()\n        closed = true\n        asksLock.unlock()\n        ask(.end)\n        inbox.finish()\n",
+     "    func shut() {\n        inbox.finish()\n", "link-uncertain"),
     ("H40 relays are dialled for whatever the file names, paired or not", "PK60", SIM,
      "        } else if machine.currentPhase == .paired, set == nil {\n", "        } else if set == nil {\n", "link-siblings"),
     ("H41 a pairing found standing after it was not known gets no connections again", "PK41c", SIM,
@@ -495,17 +496,24 @@ BREAKS = [
     # ---- corrections after the third review. R8: what the owner asked of a
     # relay set and the loop has not taken yet is void at a withdrawal and
     # at the end.
-    ("P36 a withdrawal leaves what was asked before it and not taken yet (an ephemeral transmission)", "PP30", SET, ASK_VOID, "", "publish-pending"),
-    ("P37 the same for a stored transmission: it becomes a publish first", "PP32", SET, ASK_VOID, "", "publish-pending"),
+    ("P36 an event is handed to a line although its recipient's withdrawal waits in the list (asked in one step)", "PP30", SET,
+     LOOK_WITHDRAWN, "        return true\n", "publish-pending"),
+    ("P37 the same, when the withdrawal is asked while the event is being made", "PP36", SET, LOOK_WITHDRAWN, "        return true\n", "publish-pending"),
     ("P38 a withdrawal also voids what is asked after it (the farewell)", "PP31", SET,
      "            case .cancel(let recipient): withdraw(recipient: recipient)\n",
      "            case .cancel(let recipient):\n                withdraw(recipient: recipient)\n                asksLock.lock()\n"
      "                asks.removeAll { if case .transmit = $0 { return true }; return false }\n                asksLock.unlock()\n", "publish-pending"),
-    ("P39 the launch that was put off does not apply what the owner asked first", "PP33", SET,
-     "            self.launching = false\n            self.settle()\n", "            self.launching = false\n", "publish-pending"),
-    ("P40 the end of a set leaves what was asked before it and not taken yet", "PP34", SET, ASK_END, "            asks.append(.end)\n", "publish-pending"),
-    ("P41 the same, seen for a start that was not applied: the relay is dialled", "PP35", SET, ASK_END, "            asks.append(.end)\n", "publish-pending"),
-    ("P42 a set that was ended takes what is asked of it afterwards", "PP34", SET, ASK_CLOSED, "", "publish-pending"),
+    # (Two places keep a publish whose launch was put off from being
+    # written after its recipient was withdrawn: the launch applies what
+    # the owner asked first, and the last look. The break removes both.)
+    ("P39 the launch that was put off does not apply what the owner asked first, and nothing looks before the event is handed over", "PP33", SET,
+     (LAUNCH_SETTLE, LAST_LOOK), ("            self.launching = false\n", ""), "publish-pending"),
+    ("P40 a set that was ended still applies what waited in its list: a start that was not applied dials", "PP35", SET,
+     TAKE_CLOSED, "            return request\n", "publish-pending"),
+    ("P41 the same, seen for what is asked of a set after its end", "PP34", SET, TAKE_CLOSED, "            return request\n", "publish-pending"),
+    ("P42 an event is handed to a line although the set was ended while it was made", "PP37", SET,
+     LOOK_CLOSED, "        guard let recipient else { return true }\n", "publish-pending"),
+    ("P43 nothing looks before an event is handed to a line", "PP30", SET, LAST_LOOK, "", "publish-pending"),
     # R9: a pairing asked while the device key cannot be read. (Two rules
     # keep it from erasing and replacing: the gate in `pair`, and the
     # unstarted link while the key cannot be read. H64 and H66 remove one
