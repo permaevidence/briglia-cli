@@ -18,20 +18,20 @@ import NIOPosix
 // read the two look the same from outside, and must.
 
 extension PhoneTransportSelftest {
-    private static func count(_ phone: TransportPhone, _ matches: @escaping (PhoneSimulator.Report) -> Bool) -> Int {
+    static func count(_ phone: TransportPhone, _ matches: @escaping (PhoneSimulator.Report) -> Bool) -> Int {
         phone.reports.count(matches)
     }
 
-    private static func unpairedCount(_ phone: TransportPhone) -> Int {
+    static func unpairedCount(_ phone: TransportPhone) -> Int {
         count(phone) { if case .unpaired = $0 { return true }; return false }
     }
 
-    private static func pairedCount(_ phone: TransportPhone) -> Int {
+    static func pairedCount(_ phone: TransportPhone) -> Int {
         count(phone) { if case .paired = $0 { return true }; return false }
     }
 
     /// What the host reported about operations that had been not known.
-    private static func determinations(_ phone: TransportPhone) -> [String] {
+    static func determinations(_ phone: TransportPhone) -> [String] {
         phone.reports.reports.compactMap { report in
             guard case .determined(let operation, let taken) = report else { return nil }
             switch operation {
@@ -45,7 +45,7 @@ extension PhoneTransportSelftest {
     /// The stored gift wraps the relays hold for a key (they were told to
     /// keep what they are asked to delete), opened with that key: what
     /// was ever published for it.
-    private static func published(_ world: TransportWorld, for secret: LinkSecretKey) async -> [String] {
+    static func published(_ world: TransportWorld, for secret: LinkSecretKey) async -> [String] {
         let hex = secret.publicKey.hex
         var contents: [String] = []
         for server in world.servers {
@@ -62,7 +62,7 @@ extension PhoneTransportSelftest {
     }
 
     /// The ids of the stored gift wraps the relays hold for a key now.
-    private static func storedIDs(_ world: TransportWorld, for hex: String) async -> Set<String> {
+    static func storedIDs(_ world: TransportWorld, for hex: String) async -> Set<String> {
         var ids = Set<String>()
         for server in world.servers {
             let stored = await server.withRelay { relay in
@@ -73,7 +73,7 @@ extension PhoneTransportSelftest {
         return ids
     }
 
-    private static func openConnections(_ world: TransportWorld) async -> Int {
+    static func openConnections(_ world: TransportWorld) async -> Int {
         var open = 0
         for server in world.servers { open += await server.currentStats().open }
         return open
@@ -81,7 +81,7 @@ extension PhoneTransportSelftest {
 
     /// A world whose relays keep what they are asked to delete, with a
     /// paired phone that has one entry in its chat.
-    private static func uncertainWorld(_ log: TransportLog, _ group: MultiThreadedEventLoopGroup, _ code: String, keep: Bool = true) async -> TransportWorld? {
+    static func uncertainWorld(_ log: TransportLog, _ group: MultiThreadedEventLoopGroup, _ code: String, keep: Bool = true) async -> TransportWorld? {
         let world = TransportWorld(log: log, group: group)
         await world.start(relays: 2)
         if keep {
@@ -103,7 +103,7 @@ extension PhoneTransportSelftest {
         return world
     }
 
-    private static func name(_ fault: TransportDisk.Fault) -> String {
+    static func name(_ fault: TransportDisk.Fault) -> String {
         fault == .after ? "replaced the file and reported a failure" : "failed before it changed the file"
     }
 
@@ -644,7 +644,7 @@ extension PhoneTransportSelftest {
 
     /// A phone that ticks once an hour, paired through one relay: what
     /// the host does, it does in the step that asks for it, or not at all.
-    private static func slowWorld(_ log: TransportLog, _ group: MultiThreadedEventLoopGroup, _ code: String, keep: Bool) async -> TransportWorld? {
+    static func slowWorld(_ log: TransportLog, _ group: MultiThreadedEventLoopGroup, _ code: String, keep: Bool) async -> TransportWorld? {
         let world = TransportWorld(log: log, group: group)
         await world.start(relays: 1)
         if keep {

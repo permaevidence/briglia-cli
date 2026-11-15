@@ -49,7 +49,8 @@ HOST = [COMMAND] + [C + name for name in (
     "PhoneTransportSelftest.swift", "PhoneTransportSelftest+Support.swift", "PhoneTransportSelftest+Socket.swift",
     "PhoneTransportSelftest+Publish.swift", "PhoneTransportSelftest+Link.swift", "PhoneTransportSelftest+Sim.swift",
     "PhoneTransportSelftest+TLSFixtures.swift", "PhoneTransportSelftest+Frames.swift", "PhoneTransportSelftest+Liveness.swift",
-    "PhoneTransportSelftest+Cleanup.swift", "PhoneTransportSelftest+Uncertain.swift")]
+    "PhoneTransportSelftest+Cleanup.swift", "PhoneTransportSelftest+Uncertain.swift",
+    "PhoneTransportSelftest+Entries.swift")]
 
 LAUNCH = """        guard let wrap = wrapped(ticket.transmission) else {
             retire(key)
@@ -117,6 +118,51 @@ CANCEL_HANDED = """        for index in handed.indices {
         }
 """
 ERASE_GATE = "        guard !indeterminate, machine.mustErase else { return }\n"
+
+# ---- third review (R8 to R11 and their family)
+KEY_IDLE = (
+    "            // Whatever link was in memory is not used while its key\n"
+    "            // cannot be read: an unstarted one (`idle`) refuses every\n"
+    "            // call by itself. The file is read when the key is.\n"
+    "            machine = PhoneLink(device: key.publicKey, storage: store.linkStorage)\n"
+    "            intake = LinkIntake()\n")
+PAIR_GATE = (
+    "        guard !indeterminate else {\n            upkeep()\n            throw Failure.unreadable\n        }\n"
+    "        guard machine.currentPhase == .unpaired || machine.currentPhase == .pairing else { throw Failure.notReady }\n")
+PAIR_UNGATED = "        guard machine.currentPhase == .unpaired || machine.currentPhase == .pairing else { throw Failure.notReady }\n"
+START_RETIRE = "        retire()\n        if ticker == nil {\n"
+ASK_VOID = """            asks.removeAll { earlier in
+                guard case .transmit(let transmission) = earlier else { return false }
+                return LinkText.same(transmission.recipient.hex, recipient.hex)
+            }
+"""
+ASK_END = "            asks = [.end]\n"
+ASK_CLOSED = """        guard !closed else {
+            asksLock.unlock()
+            return
+        }
+"""
+HELD_LOOP = """        while usable(), !held.isEmpty {
+            let item = held.removeFirst()
+            let effects = finish(item)
+            run(effects)
+        }
+"""
+HELD_ARGUMENT = """        let waiting = held
+        held = []
+        for item in waiting { run(finish(item)) }
+"""
+HELD_ONCE = """        guard usable() else { return }
+        while !held.isEmpty {
+            let item = held.removeFirst()
+            let effects = finish(item)
+            run(effects)
+        }
+"""
+REVIVE_RETIRE = (
+    "        // The former transport first: it never goes on beside a link made\n"
+    "        // again, whatever the recovery finds.\n        retire()\n")
+START_TICKER = "        ticker?.cancel()\n        ticker = nil\n        self.relays = relays\n"
 
 # (label, code of the check that must fail, file, old, new, group). `old`
 # and `new` may be tuples of the same length: several replacements in the
@@ -358,7 +404,8 @@ BREAKS = [
     ("H33 a device key that could not be read is never read again", "PK37", SIM,
      "        guard !keyRead || machine.currentPhase == .paused else { return }\n", "        guard keyRead, machine.currentPhase == .paused else { return }\n", "link-recovery"),
     ("H34 a device key that cannot be read is taken for no key", "PK37", SIM,
-     "        case .unreadable:\n            keyRead = false\n            if readFailures == 0 { report(.problem(\"the device key cannot be read\")) }\n            postponeReading()\n            return\n",
+     "        case .unreadable:\n            keyRead = false\n" + KEY_IDLE
+     + "            if readFailures == 0 { report(.problem(\"the device key cannot be read\")) }\n            postponeReading()\n            return\n",
      "        case .unreadable:\n            hasKey = false\n", "link-recovery"),
 
     # ---- corrections after the second review (R6, R7 and their family): a
@@ -373,7 +420,7 @@ BREAKS = [
     # (With no connection open, a set nobody refers to is freed, and its
     # timers with it; a connection that is open keeps its line alive.)
     ("P33 a set told to end at once only closes its queue", "PK42", SET,
-     "    func shut() {\n        ask(.end)\n        inbox.finish()\n", "    func shut() {\n        inbox.finish()\n", "link-uncertain"),
+     "    func shut() {\n        close()\n        loop.execute { self.settle() }\n        inbox.finish()\n", "    func shut() {\n        inbox.finish()\n", "link-uncertain"),
     ("H40 relays are dialled for whatever the file names, paired or not", "PK60", SIM,
      "        } else if machine.currentPhase == .paired, set == nil {\n", "        } else if set == nil {\n", "link-siblings"),
     ("H41 a pairing found standing after it was not known gets no connections again", "PK41c", SIM,
@@ -397,7 +444,8 @@ BREAKS = [
     ("H49 what became of an operation is never told", "PK46", SIM,
      "            report(.determined(pending.operation, taken: taken))\n", "", "link-outcomes"),
     ("H50 while the file cannot be read a further text or request is passed to the link", "PK44b", SIM,
-     "        guard !indeterminate else {\n            upkeep()\n            throw Failure.unreadable\n        }\n", "", "link-outcomes"),
+     "        guard !indeterminate else {\n            upkeep()\n            throw Failure.unreadable\n        }\n        let before = machine.unanswered\n",
+     "        let before = machine.unanswered\n", "link-outcomes"),
     ("H51 while the file cannot be read a forget is passed to the link", "PK44b", SIM,
      "        guard !indeterminate else {\n            upkeep()\n            return .unreadable\n        }\n", "", "link-outcomes"),
     # The family.
@@ -420,8 +468,7 @@ BREAKS = [
      "        drive()\n        // The record of an erase, or the number of the session just\n        // opened, could not be written and read back: the set ends in\n        // this step, not at the next one.\n        suspend()\n",
      "        drive()\n", "link-siblings"),
     ("H63 an app started again over a file it cannot read leaves its relay set running", "PK63", SIM,
-     "        boot()\n        // Started again while a relay set was running, over a key or a\n        // file that cannot be read now: the set does not go on.\n        suspend()\n",
-     "        boot()\n", "link-siblings"),
+     START_RETIRE, "        if ticker == nil {\n", "link-siblings"),
     # The assistant's host (the laboratory's).
     ("H59 the assistant's host goes on from its memory after a save reported a failure", "PK55", SUPPORT,
      "        machine.currentPhase == .ready && stores.disk.failedSaves == failuresSeen\n", "        machine.currentPhase == .ready\n", "link-assistant"),
@@ -444,6 +491,47 @@ BREAKS = [
      "            let wraps = items.filter { if case .wrap = $0 { return true }; return false }\n"
      "            wasDown = items.contains { if case .connectivity(let earlier) = $0 { return earlier == 0 }; return false }\n"
      "            items = wraps\n", "frames"),
+
+    # ---- corrections after the third review. R8: what the owner asked of a
+    # relay set and the loop has not taken yet is void at a withdrawal and
+    # at the end.
+    ("P36 a withdrawal leaves what was asked before it and not taken yet (an ephemeral transmission)", "PP30", SET, ASK_VOID, "", "publish-pending"),
+    ("P37 the same for a stored transmission: it becomes a publish first", "PP32", SET, ASK_VOID, "", "publish-pending"),
+    ("P38 a withdrawal also voids what is asked after it (the farewell)", "PP31", SET,
+     "            case .cancel(let recipient): withdraw(recipient: recipient)\n",
+     "            case .cancel(let recipient):\n                withdraw(recipient: recipient)\n                asksLock.lock()\n"
+     "                asks.removeAll { if case .transmit = $0 { return true }; return false }\n                asksLock.unlock()\n", "publish-pending"),
+    ("P39 the launch that was put off does not apply what the owner asked first", "PP33", SET,
+     "            self.launching = false\n            self.settle()\n", "            self.launching = false\n", "publish-pending"),
+    ("P40 the end of a set leaves what was asked before it and not taken yet", "PP34", SET, ASK_END, "            asks.append(.end)\n", "publish-pending"),
+    ("P41 the same, seen for a start that was not applied: the relay is dialled", "PP35", SET, ASK_END, "            asks.append(.end)\n", "publish-pending"),
+    ("P42 a set that was ended takes what is asked of it afterwards", "PP34", SET, ASK_CLOSED, "", "publish-pending"),
+    # R9: a pairing asked while the device key cannot be read. (Two rules
+    # keep it from erasing and replacing: the gate in `pair`, and the
+    # unstarted link while the key cannot be read. H64 and H66 remove one
+    # each, H65 and H67 both.)
+    ("H64 a pairing asked while the key cannot be read is not said to be refused as unreadable", "PK64", SIM, PAIR_GATE, PAIR_UNGATED, "link-entries"),
+    ("H65 a pairing is taken while the device key cannot be read (not paired): the chat is erased, the key replaced", "PK64", SIM,
+     (PAIR_GATE, KEY_IDLE), (PAIR_UNGATED, ""), "link-entries"),
+    ("H66 the link that was in memory stays while the device key cannot be read", "PK66", SIM, KEY_IDLE, "", "link-entries"),
+    ("H67 a pairing is taken while the device key cannot be read (a pairing request waited)", "PK65", SIM,
+     (PAIR_GATE, KEY_IDLE), (PAIR_UNGATED, ""), "link-entries"),
+    # Starting again while a relay set runs.
+    ("H68 an app started again keeps the relay set it had (paired)", "PK67", SIM, START_RETIRE, "        if ticker == nil {\n", "link-entries"),
+    ("H69 an app started again keeps the relay set it had (a pairing request waited): the request is published", "PK68", SIM,
+     START_RETIRE, "        if ticker == nil {\n", "link-entries"),
+    # R10: work the assistant's host kept for later.
+    ("H70 work kept for later is run as the argument of the guarded call (released when the files are not known)", "PK70", SUPPORT,
+     HELD_LOOP, HELD_ARGUMENT, "link-assistant-entries"),
+    ("H71 the same, seen inside one release: the second piece runs after the first one's save failed", "PK72", SUPPORT,
+     HELD_LOOP, HELD_ARGUMENT, "link-assistant-entries"),
+    ("H72 a release looks at the files once, before its first piece", "PK73", SUPPORT, HELD_LOOP, HELD_ONCE, "link-assistant-entries"),
+    # R11: the assistant's host started again.
+    ("H73 an assistant started again over a file it cannot read keeps the relay set it had", "PK74", SUPPORT, REVIVE_RETIRE, "", "link-assistant-entries"),
+    ("H74 an assistant started again over files it can read keeps the relay set it had beside the new one", "PK75", SUPPORT,
+     REVIVE_RETIRE, "", "link-assistant-entries"),
+    ("H75 an assistant started again keeps the ticker it had beside the new one", "PK75", SUPPORT,
+     START_TICKER, "        self.relays = relays\n", "link-assistant-entries"),
 
     # ---- the simulator's files and the tools (PhoneSimCommand)
     ("F1 a file that cannot be read is an absent one", "PM10", COMMAND,

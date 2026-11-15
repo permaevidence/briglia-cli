@@ -11,7 +11,7 @@ import NIOPosix
 // that the session's retry after NIP-42 authentication cannot transmit it.
 
 extension PhoneTransportSelftest {
-    private static func relayServers(_ count: Int, _ group: MultiThreadedEventLoopGroup, _ clock: PhoneLinkClock) async -> (servers: [FakeRelayServer], endpoints: [RelayEndpoint]) {
+    static func relayServers(_ count: Int, _ group: MultiThreadedEventLoopGroup, _ clock: PhoneLinkClock) async -> (servers: [FakeRelayServer], endpoints: [RelayEndpoint]) {
         var servers: [FakeRelayServer] = []
         var endpoints: [RelayEndpoint] = []
         for _ in 0..<count {
@@ -379,5 +379,181 @@ extension PhoneTransportSelftest {
             await a.set.stop()
             await server.stop()
         }
+    }
+
+    // MARK: What the owner asked and the loop has not taken yet
+
+    /// Third review, R8. What the owner asked of a set waits in a list
+    /// until the loop takes it. A withdrawal, or the end of the set, must
+    /// reach that list too: a transmission that still waits there when its
+    /// recipient is withdrawn, or the set is ended, is work that was not
+    /// handed over, and nothing may be made of it afterwards. The requests
+    /// are placed in one step of the loop (`deliverForTesting`), so that
+    /// they are all in the list when the loop next looks at it; what the
+    /// set wrote is read from its own counters in the loop's very next
+    /// step (`status`), not after a sleep.
+    static func publishPending(_ log: TransportLog, _ group: MultiThreadedEventLoopGroup) async {
+        var patient = TransportWorld.timing
+        patient.publishTimeout = .seconds(60)
+        patient.subscribeTimeout = .seconds(60)
+        patient.pingInterval = .seconds(120)
+        let clock = PhoneLinkClock()
+        let (servers, endpoints) = await relayServers(1, group, clock)
+        guard let server = servers.first else {
+            log.check("PP30 a fake relay server starts", false)
+            return
+        }
+        let other = TransportPeer(endpoints, group.next(), clock, timing: patient)
+        other.start()
+        let recipient = other.key
+        let eose = "[\"EOSE\",\"\(RelaySet.subscription)\"]"
+        /// A new peer, connected, its subscription served.
+        func peer() async -> TransportPeer {
+            let peer = TransportPeer(endpoints, group.next(), clock, timing: patient)
+            peer.start()
+            _ = await transportEventually {
+                let relay = await peer.set.status().relays[0]
+                return relay.up && relay.caughtUp
+            }
+            return peer
+        }
+        func ids() async -> Int { await server.currentStats().publishedIDs.count }
+        _ = await transportEventually { await other.set.status().relays[0].caughtUp }
+
+        // An ephemeral transmission, then its recipient is withdrawn.
+        var a = await peer()
+        var set = a.set
+        var before = await set.status()
+        var mark = await ids()
+        var text = "ephemeral, asked and then its recipient was withdrawn before the loop took it"
+        var pending = a.transmission(text, to: recipient, stored: false)
+        await set.deliverForTesting([eose], relay: 0) { [set, pending] in
+            if let pending { set.transmit(pending) }
+            set.cancel(recipient: recipient)
+        }
+        var after = await set.status()
+        await transportPause(0.4)
+        var written = await ids() - mark
+        log.check("PP30 an ephemeral transmission that still waits to be taken when its recipient is withdrawn is void: nothing is made of it, nothing is written, after the withdrawal returned",
+                  pending != nil && before.relays[0].up && after.counters.asksVoided == before.counters.asksVoided + 1
+                    && after.relays[0].line.framesOut == before.relays[0].line.framesOut
+                    && after.relays[0].handed == 0 && after.counters.ephemeralUnsent == 0 && written == 0 && !other.texts.contains(text),
+                  "voided \(after.counters.asksVoided) frames \(after.relays[0].line.framesOut - before.relays[0].line.framesOut) handed \(after.relays[0].handed) written \(written)")
+
+        // The control: what is asked after the withdrawal is new work.
+        text = "the farewell, asked after the withdrawal"
+        pending = a.transmission(text, to: recipient, stored: false)
+        mark = await ids()
+        await set.deliverForTesting([eose], relay: 0) { [set, pending] in
+            set.cancel(recipient: recipient)
+            if let pending { set.transmit(pending) }
+        }
+        after = await set.status()
+        let farewell = await transportEventually(8) { other.texts.contains(text) }
+        written = await ids() - mark
+        log.check("PP31 what is asked after the withdrawal (a farewell to the same key) is new work: it is published",
+                  pending != nil && farewell && written == 1, "farewell \(farewell) written \(written)")
+
+        // A stored transmission, then its recipient is withdrawn: it never becomes a publish.
+        text = "stored, asked and then its recipient was withdrawn before the loop took it"
+        pending = a.transmission(text, to: recipient)
+        before = await set.status()
+        mark = await ids()
+        await set.deliverForTesting([eose], relay: 0) { [set, pending] in
+            if let pending { set.transmit(pending) }
+            set.cancel(recipient: recipient)
+        }
+        after = await set.status()
+        await transportPause(0.4)
+        written = await ids() - mark
+        log.check("PP32 a stored transmission that still waits to be taken when its recipient is withdrawn never becomes a publish",
+                  pending != nil && after.counters.asksVoided == before.counters.asksVoided + 1 && after.waiting == 0
+                    && after.counters.ticketsCancelled == before.counters.ticketsCancelled
+                    && after.relays[0].line.framesOut == before.relays[0].line.framesOut && written == 0 && !other.texts.contains(text),
+                  "voided \(after.counters.asksVoided) waiting \(after.waiting) frames \(after.relays[0].line.framesOut - before.relays[0].line.framesOut) written \(written)")
+
+        // A publish the loop has taken, whose wrap is made in a later
+        // step of the loop: sixteen publishes wait for the relay's answer
+        // (the most at a time), so the seventeenth waits for its turn.
+        // In one step the relay answers one of the sixteen, which puts
+        // off the seventeenth's launch to the loop's next step, and then
+        // the owner withdraws the seventeenth's recipient. Nothing else
+        // waits in the loop's queue before that launch.
+        await server.setFaults { $0.silentToPublishes = true }
+        var entropy = SystemEntropy()
+        let nobody = LinkSecretKey.generate(entropy: &entropy).publicKey
+        mark = await ids()
+        for index in 0..<RelaySet.maximumInFlight { a.send("waits for the relay's answer \(index)", to: nobody) }
+        let flying = await transportEventually(8) {
+            let status = await set.status()
+            let seen = await ids()
+            return status.relays[0].handed == RelaySet.maximumInFlight && seen == mark + RelaySet.maximumInFlight
+        }
+        text = "stored, taken, and withdrawn before its wrap was made"
+        a.send(text, to: recipient)
+        let queued = await transportEventually(8) { await set.status().waiting == RelaySet.maximumInFlight + 1 }
+        let answered = await server.currentStats().publishedIDs.dropFirst(mark).first ?? ""
+        let accepted = RelayFrame.ok(eventID: answered, accepted: true, message: "").encoded()
+        before = await set.status()
+        mark = await ids()
+        await set.deliverForTesting([accepted], relay: 0, after: {}, then: { [set] in
+            set.cancel(recipient: recipient)
+        })
+        after = await set.status()
+        await transportPause(0.4)
+        written = await ids() - mark
+        log.check("PP33 a publish the loop has taken and not yet wrapped is withdrawn before its wrap is made: the launch that was put off applies what the owner asked first",
+                  flying && queued && answered.count == 64 && before.relays[0].handed == RelaySet.maximumInFlight
+                    && after.counters.published == before.counters.published + 1
+                    && after.counters.ticketsCancelled == before.counters.ticketsCancelled + 1 && after.waiting == RelaySet.maximumInFlight - 1
+                    && after.relays[0].line.framesOut == before.relays[0].line.framesOut && written == 0 && !other.texts.contains(text),
+                  "flying \(flying) queued \(queued) published \(after.counters.published - before.counters.published) cancelled \(after.counters.ticketsCancelled - before.counters.ticketsCancelled) waiting \(after.waiting) frames \(after.relays[0].line.framesOut - before.relays[0].line.framesOut) written \(written)")
+        await server.setFaults { $0.silentToPublishes = false }
+        await a.set.stop()
+
+        // The same list when the set is ended: an ephemeral transmission,
+        // a stored one and a deletion request, then `shut()`.
+        a = await peer()
+        set = a.set
+        before = await set.status()
+        mark = await ids()
+        let first = a.transmission("ephemeral, asked and then the set was ended", to: recipient, stored: false)
+        let second = a.transmission("stored, asked and then the set was ended", to: recipient)
+        let wrapID = String(repeating: "c", count: 64)
+        await set.deliverForTesting([eose], relay: 0) { [set, first, second] in
+            if let first { set.transmit(first) }
+            if let second { set.transmit(second) }
+            set.requestDeletion(of: [wrapID])
+            set.shut()
+            // Asked of a set that was ended: not taken.
+            if let first { set.transmit(first) }
+            set.start()
+        }
+        after = await set.status()
+        await transportPause(0.4)
+        written = await ids() - mark
+        log.check("PP34 what still waits to be taken when the set is ended is void, and a set that was ended takes nothing more: nothing is written after `shut()` returned, nothing is dialled again",
+                  first != nil && second != nil && after.counters.asksVoided == before.counters.asksVoided + 2 && after.waiting == 0
+                    && after.counters.deletionsRequested == 0
+                    && after.relays[0].line.framesOut == before.relays[0].line.framesOut && !after.relays[0].up
+                    && after.relays[0].line.attempts == before.relays[0].line.attempts && written == 0
+                    && !other.texts.contains { $0.contains("the set was ended") },
+                  "voided \(after.counters.asksVoided) waiting \(after.waiting) frames \(after.relays[0].line.framesOut - before.relays[0].line.framesOut) attempts \(after.relays[0].line.attempts - before.relays[0].line.attempts) written \(written)")
+
+        // A start that was asked and not applied, then the end: nothing is dialled.
+        let never = TransportPeer(endpoints, group.next(), clock, timing: patient)
+        let connections = await server.currentStats().connections
+        let idle = never.set
+        await idle.deliverForTesting([], relay: 0) {
+            idle.start()
+            idle.shut()
+        }
+        after = await idle.status()
+        await transportPause(0.4)
+        let dialled = await server.currentStats().connections - connections
+        log.check("PP35 a start that still waits to be taken when the set is ended is never applied: no relay is dialled",
+                  after.relays[0].line.attempts == 0 && !after.relays[0].up && dialled == 0, "attempts \(after.relays[0].line.attempts) connections \(dialled)")
+        await other.set.stop()
+        await server.stop()
     }
 }

@@ -98,6 +98,13 @@ final class TransportDisk: @unchecked Sendable {
         files[file] = bytes
     }
 
+    /// Saves asked for, ever (whatever became of them).
+    var saveCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return saves
+    }
+
     /// Saves that reported a failure, ever. The owner of the files can
     /// see this where the link above it cannot say it: a save that
     /// reported a failure may have replaced the file.
@@ -318,6 +325,28 @@ final class TransportAssistantStores: @unchecked Sendable {
 /// published, nothing is read, opened or deleted) and recovers the link
 /// from its files, receipts first, as at a start; the relays are dialled
 /// again only when that recovery ended `ready` with no failed save.
+///
+/// **The same rule at every entry, and before every piece of application
+/// work.** Each entry of the host (`post`, `unpair`, `wipe`,
+/// `pairingCode`, the release of held requests, a tick, a wrap from the
+/// relays) asks `usable()` first, which looks at the files' state now,
+/// not at what an earlier call left written down; work that was kept for
+/// later (`held`) is asked for one piece at a time, each after a new
+/// look, and the first piece that leaves the files not known ends the
+/// rest. What was kept and not run is not replayed from memory after the
+/// recovery: the files (the receipts) say what is owed, as for anything
+/// else that was interrupted. The work itself is never an argument of the
+/// guarded call (`run(finish(item))` would run it before the guard).
+///
+/// **One set, one pump, one ticker.** Starting again and recovering both
+/// end the former relay set before anything is read, and `start` ends the
+/// former ticker: a set that was running never goes on beside a link that
+/// was made again, or beside files that cannot be read. `start` and the
+/// recovery await nothing, so two of them cannot interleave.
+///
+/// The Booleans `post`, `unpair` and `wipe` return are a convenience of
+/// this laboratory: `false` is "not taken **or not known**". A production
+/// host must keep the two apart (plan §26 row 23).
 actor TransportAssistant {
     struct Snapshot: Sendable {
         var phase: AssistantLink.Phase
@@ -361,6 +390,7 @@ actor TransportAssistant {
     private var dormant = false
     private var recoveries = 0
     private var setsMade = 0
+    private var ticks = 0
 
     init(stores: TransportAssistantStores, loop: EventLoop, clock: PhoneLinkClock, timing: RelayTiming, tickMilliseconds: Int64 = 40) {
         self.stores = stores
@@ -371,22 +401,39 @@ actor TransportAssistant {
         machine = AssistantLink(assistant: stores.secret.publicKey, storage: TransportStorage(disk: stores.disk))
     }
 
-    /// Starts (or starts again): recovery first, then the relays.
+    /// Starts (or starts again): the former relay set and ticker end,
+    /// then recovery, then the relays. Nothing is awaited.
     func start(relays: [RelayEndpoint]) {
+        ticker?.cancel()
+        ticker = nil
         self.relays = relays
         revive()
         let pause = UInt64(max(tickMilliseconds, 10)) * 1_000_000
         ticker = Task { [weak self] in
-            while !Task.isCancelled {
+            while true {
                 try? await Task.sleep(nanoseconds: pause)
+                // (A ticker that was ended while it slept does not tick.)
+                guard !Task.isCancelled else { return }
                 await self?.tick()
             }
         }
     }
 
+    /// The relay set this host has, if any, ends now and is let go.
+    private func retire() {
+        guard let set else { return }
+        self.set = nil
+        pump = nil
+        relaysUp = 0
+        set.shut()
+    }
+
     /// Recovers the link from its files; the relays are dialled only when
     /// that ended `ready` and no save reported a failure on the way.
     private func revive() {
+        // The former transport first: it never goes on beside a link made
+        // again, whatever the recovery finds.
+        retire()
         let failures = stores.disk.failedSaves
         machine = AssistantLink(assistant: stores.secret.publicKey, storage: TransportStorage(disk: stores.disk))
         intake = LinkIntake()
@@ -425,11 +472,22 @@ actor TransportAssistant {
         guard !filesKnown, !dormant || set != nil else { return }
         dormant = true
         intake = LinkIntake()
-        guard let set else { return }
-        self.set = nil
-        relaysUp = 0
-        set.shut()
+        retire()
     }
+
+    /// Asked at every entry and before every piece of application work:
+    /// the files are known **now**. (When they are not, the set is gone
+    /// when this returns.)
+    private func usable() -> Bool {
+        suspendIfUnknown()
+        return !dormant
+    }
+
+    /// How many ticks this host has completed.
+    func tickCount() -> Int { ticks }
+
+    /// Requests kept for later (`hold`).
+    func heldCount() -> Int { held.count }
 
     /// How often the link was recovered from its files.
     func recoveryCount() -> Int { recoveries }
@@ -443,15 +501,19 @@ actor TransportAssistant {
         ticker = nil
         dormant = false
         guard let set else { return }
+        // Let go before the first wait: nothing of the host is touched
+        // after it.
+        let pump = self.pump
         self.set = nil
+        self.pump = nil
+        relaysUp = 0
         await set.stop()
         _ = await pump?.value
-        pump = nil
     }
 
     /// A pairing code for a phone to scan.
     func pairingCode(relays: [String], name: String = "Bree") -> String? {
-        guard !dormant, let secret = try? machine.startPairing(now: clock.now(), entropy: &entropy),
+        guard usable(), let secret = try? machine.startPairing(now: clock.now(), entropy: &entropy),
               let offer = try? PairingOffer(
                 assistant: stores.secret.publicKey, relays: relays, secret: secret, name: name,
                 expiresAt: clock.now().seconds + PairingOffer.lifetimeSeconds) else {
@@ -465,7 +527,7 @@ actor TransportAssistant {
     /// the files say which after the recovery that follows.
     @discardableResult
     func post(_ text: String) -> Bool {
-        guard !dormant, let effects = try? machine.post(.chat(text), role: .assistant, to: .everyDevice, now: clock.now(), entropy: &entropy) else {
+        guard usable(), let effects = try? machine.post(.chat(text), role: .assistant, to: .everyDevice, now: clock.now(), entropy: &entropy) else {
             suspendIfUnknown()
             return false
         }
@@ -475,7 +537,7 @@ actor TransportAssistant {
 
     @discardableResult
     func unpair(_ device: LinkPublicKey) -> Bool {
-        guard !dormant, let effects = try? machine.unpair(device, now: clock.now()) else {
+        guard usable(), let effects = try? machine.unpair(device, now: clock.now()) else {
             suspendIfUnknown()
             return false
         }
@@ -485,7 +547,7 @@ actor TransportAssistant {
 
     @discardableResult
     func wipe() -> Bool {
-        guard !dormant, let effects = try? machine.wipe(now: clock.now(), entropy: &entropy) else {
+        guard usable(), let effects = try? machine.wipe(now: clock.now(), entropy: &entropy) else {
             suspendIfUnknown()
             return false
         }
@@ -493,12 +555,19 @@ actor TransportAssistant {
         return true
     }
 
+    /// Requests are kept instead of being run (true), or what was kept
+    /// is run now. One piece at a time, each only while the files are
+    /// known: the piece whose save reports a failure ends the rest. What
+    /// is left then is not run from memory later either: the recovery
+    /// drops it (`revive`), and the files say what is owed.
     func hold(_ on: Bool) {
         holdRequests = on
         guard !on else { return }
-        let waiting = held
-        held = []
-        for item in waiting { run(finish(item)) }
+        while usable(), !held.isEmpty {
+            let item = held.removeFirst()
+            let effects = finish(item)
+            run(effects)
+        }
     }
 
     func snapshot() -> Snapshot {
@@ -514,7 +583,7 @@ actor TransportAssistant {
     func currentSet() -> RelaySet? { set }
 
     private func handle(_ event: RelaySetEvent, from source: RelaySet) {
-        guard let set, set === source else { return }
+        guard let set, set === source, usable() else { return }
         switch event {
         case .connectivity(let up):
             relaysUp = up
@@ -536,14 +605,16 @@ actor TransportAssistant {
     }
 
     private func tick() {
+        ticks += 1
         // The files were not known: recovery is tried again.
         if dormant, ticker != nil {
             revive()
             return
         }
         // A tick that was asleep when the process "ended" does nothing.
-        guard set != nil else { return }
-        run(machine.tick(now: clock.now(), entropy: &entropy))
+        guard set != nil, usable() else { return }
+        let effects = machine.tick(now: clock.now(), entropy: &entropy)
+        run(effects)
     }
 
     /// A phone that is no longer paired gets nothing more: what waited

@@ -197,6 +197,10 @@ final class RelaySet: @unchecked Sendable {
         var withdrawnAtRelays = 0
         /// Ephemeral transmissions with no relay to take them.
         var ephemeralUnsent = 0
+        /// Transmissions the owner asked for and then took back (it
+        /// withdrew their recipient, or ended the set) before the loop had
+        /// taken them: nothing was made of them.
+        var asksVoided = 0
         var deletionsRequested = 0
         var unwrappable = 0
         var readingPauses = 0
@@ -319,9 +323,9 @@ final class RelaySet: @unchecked Sendable {
     // MARK: From anywhere
 
     /// What the owner asks of the set, in the order it asked. The loop
-    /// applies all of it (`settle`) **before anything else it does**: not
-    /// only in its own turn in the loop's queue, but first thing whenever
-    /// a relay's frame is read, a connection comes or goes, or a timer
+    /// applies it (`settle`) **before anything else it does**: not only in
+    /// its own turn in the loop's queue, but first thing whenever a
+    /// relay's frame is read, a connection comes or goes, or a timer
     /// fires. An event loop reads its sockets before it runs what was
     /// queued for it, so a withdrawal or an end that only waited in that
     /// queue could be overtaken by a relay's answer that arrived after it
@@ -330,6 +334,17 @@ final class RelaySet: @unchecked Sendable {
     /// work of a set it had ended, would still leave. With this, whatever
     /// the owner asked before a frame is handled has taken effect when
     /// the frame is handled.
+    ///
+    /// **A withdrawal and an end reach back into this list.** What the
+    /// owner asked earlier and the loop has not taken yet is work that was
+    /// not handed over, like a ticket that waits: `cancel(recipient:)`
+    /// removes the transmissions to that key that still wait here, and the
+    /// end removes everything that waits here (a start that was not
+    /// applied is never applied: nothing is dialled). So nothing asked
+    /// before a withdrawal or an end has an effect after that call
+    /// returned, unless the loop had already taken it. After the end the
+    /// list takes nothing more. What is asked after a withdrawal (a
+    /// farewell to the same key) is new work.
     private enum Ask {
         case start
         case transmit(Transmission)
@@ -339,34 +354,64 @@ final class RelaySet: @unchecked Sendable {
     }
 
     private let asksLock = NSLock()
+    // Under `asksLock`.
     private var asks: [Ask] = []
+    /// The owner ended the set.
+    private var closed = false
+    private var voided = 0
 
     private func ask(_ request: Ask) {
         asksLock.lock()
+        guard !closed else {
+            asksLock.unlock()
+            return
+        }
+        if case .cancel(let recipient) = request {
+            let before = asks.count
+            asks.removeAll { earlier in
+                guard case .transmit(let transmission) = earlier else { return false }
+                return LinkText.same(transmission.recipient.hex, recipient.hex)
+            }
+            voided += before - asks.count
+        }
         asks.append(request)
         asksLock.unlock()
         loop.execute { self.settle() }
     }
 
-    /// On the loop: applies what the owner asked so far, in order.
+    /// The end, asked: everything the owner asked before and the loop has
+    /// not taken is gone, and nothing more is taken.
+    private func close() {
+        asksLock.lock()
+        if !closed {
+            closed = true
+            for case .transmit in asks { voided += 1 }
+            asks = [.end]
+        }
+        asksLock.unlock()
+    }
+
+    private func nextAsk() -> Ask? {
+        asksLock.lock()
+        defer { asksLock.unlock() }
+        return asks.isEmpty ? nil : asks.removeFirst()
+    }
+
+    /// On the loop: applies what the owner asked so far, in order, one
+    /// request at a time (a withdrawal or an end asked meanwhile from
+    /// another thread still finds the requests behind the one being
+    /// applied).
     private func settle() {
-        while true {
-            asksLock.lock()
-            let batch = asks
-            asks = []
-            asksLock.unlock()
-            guard !batch.isEmpty else { return }
-            for request in batch {
-                switch request {
-                case .start:
-                    guard !running else { continue }
-                    running = true
-                    for line in lines { line.start() }
-                case .transmit(let transmission): submit(transmission)
-                case .cancel(let recipient): withdraw(recipient: recipient)
-                case .delete(let wrapIDs): collectDeletions(wrapIDs)
-                case .end: end()
-                }
+        while let request = nextAsk() {
+            switch request {
+            case .start:
+                guard !running else { continue }
+                running = true
+                for line in lines { line.start() }
+            case .transmit(let transmission): submit(transmission)
+            case .cancel(let recipient): withdraw(recipient: recipient)
+            case .delete(let wrapIDs): collectDeletions(wrapIDs)
+            case .end: end()
             }
         }
     }
@@ -375,25 +420,28 @@ final class RelaySet: @unchecked Sendable {
         ask(.start)
     }
 
-    /// Ends every connection and the queue. What waited is gone.
-    func stop() async {
-        asksLock.lock()
-        asks.append(.end)
-        asksLock.unlock()
-        try? await loop.submit { self.settle() }.get()
+    /// Ends the set for an owner that cannot wait. From the moment it
+    /// returns the set does nothing more for its owner: the end is applied
+    /// before the loop handles anything else, and what the owner had asked
+    /// and the loop had not taken is void (see `Ask`). So no ticket is
+    /// tried again, no relay is dialled, no session transmits an event
+    /// after authentication, no deletion is requested, nothing more is
+    /// read. (What was read before and not taken yet is still in the
+    /// queue: an owner that ended its set does not act on it. Both hosts
+    /// drop what a set that is no longer theirs delivers.) An owner that
+    /// no longer knows whether its pairing stands (its file cannot be
+    /// read) ends its set this way.
+    func shut() {
+        close()
+        loop.execute { self.settle() }
         inbox.finish()
     }
 
-    /// The same, for an owner that cannot wait. From the moment it
-    /// returns the set does nothing more for its owner: the end is applied
-    /// before the loop handles anything else (see `Ask`), so no ticket is
-    /// tried again, no relay is dialled, no session transmits an event
-    /// after authentication, no deletion is requested, nothing more is
-    /// read. An owner that no longer knows whether its pairing stands
-    /// (its file cannot be read) ends its set this way.
-    func shut() {
-        ask(.end)
-        inbox.finish()
+    /// The same, and waits until the loop has applied the end (the
+    /// connections are closing). What waited is gone.
+    func stop() async {
+        shut()
+        try? await loop.submit { self.settle() }.get()
     }
 
     private func end() {
@@ -481,13 +529,17 @@ final class RelaySet: @unchecked Sendable {
     }
 
     /// Test seam, called by nothing else: on the loop, in one step,
-    /// `before` runs and then `frames` are handled as if relay `index` had
-    /// just sent them. A check uses it to place an owner's request between
-    /// two things the loop does, which timing alone cannot do.
-    func deliverForTesting(_ frames: [String], relay index: Int, after before: @escaping @Sendable () -> Void) async {
+    /// `before` runs, then `frames` are handled as if relay `index` had
+    /// just sent them, then `then` runs. A check uses it to place an
+    /// owner's requests between two things the loop does, which timing
+    /// alone cannot do.
+    func deliverForTesting(
+        _ frames: [String], relay index: Int, after before: @escaping @Sendable () -> Void, then: @escaping @Sendable () -> Void = {}
+    ) async {
         try? await loop.submit {
             before()
             for frame in frames { self.received(Array(frame.utf8), from: index) }
+            then()
         }.get()
     }
 
@@ -507,7 +559,15 @@ final class RelaySet: @unchecked Sendable {
                     handed: handed[index].count, kept: sessions[index].kept, unanswered: sessions[index].unanswered,
                     peakKept: peakKept[index])
             },
-            counters: counters, waiting: tickets.count, inboxPeak: inbox.peak)
+            counters: counted(), waiting: tickets.count, inboxPeak: inbox.peak)
+    }
+
+    private func counted() -> Counters {
+        var all = counters
+        asksLock.lock()
+        all.asksVoided = voided
+        asksLock.unlock()
+        return all
     }
 
     private func announce() {

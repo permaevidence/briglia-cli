@@ -93,10 +93,13 @@ extension PhoneTransportSelftest {
         let down = await transportEventually { await phone.simulator.snapshot().relaysUp == 0 }
         // The link itself names the erase again when it opens a session,
         // and a session it was asked for too soon is opened five seconds
-        // later. Those five seconds pass now, while the erase still fails:
-        // from here on only the host's own driver can do it.
+        // later, from a tick. Those five seconds pass now, and then a
+        // whole tick that began after them, while the erase still fails:
+        // the link's put-off session has been spent, and from here on
+        // only the host's own driver can do the erase.
         world.clock.advance(seconds: 6)
-        await transportPause(0.5)
+        let ticks = await phone.simulator.snapshot().ticks
+        let spent = await transportEventually(8) { await phone.simulator.snapshot().ticks >= ticks + 1 }
         let stillOwed = await phone.simulator.snapshot().mustErase
         phone.store.failErases(0)
         let withoutRelay = await transportEventually(8) {
@@ -104,8 +107,8 @@ extension PhoneTransportSelftest {
             return !snapshot.mustErase && phone.store.texts(assistant).isEmpty && snapshot.relaysUp == 0 && snapshot.phase == .paired
         }
         log.check("PK30 a paired phone that owes an erase and has no relay erases all the same, without waiting for a session",
-                  third && duty && down && stillOwed && withoutRelay && phone.store.erases == erasesBefore + 1,
-                  "duty \(duty) down \(down) still owed \(stillOwed) erased \(withoutRelay)")
+                  third && duty && down && spent && stillOwed && withoutRelay && phone.store.erases == erasesBefore + 1,
+                  "duty \(duty) down \(down) tick \(spent) still owed \(stillOwed) erased \(withoutRelay)")
         await world.relaysUp()
         let acknowledged = await transportEventually {
             let devices = await world.assistant.snapshot().devices

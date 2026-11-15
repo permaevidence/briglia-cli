@@ -43,6 +43,8 @@ extension PhoneTransportSelftest {
         await linkSiblingRestart(log, group)
         await linkSiblingUpkeep(log, group)
         await linkAssistantUncertain(log, group)
+        await linkEntries(log, group)
+        await linkAssistantEntries(log, group)
     }
 
     /// The assistant's chat texts in a phone's store.

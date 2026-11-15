@@ -85,6 +85,21 @@ struct PhoneSimEntry: Sendable, Equatable {
 ///   it is reported once, when the file can be read (`.determined`). At
 ///   most one operation can be in that state: while the file cannot be
 ///   read every further one is refused before it writes (`unreadable`).
+/// - **Nothing from a document it may not use.** While the device key
+///   cannot be read the host holds no started link at all (`boot` puts an
+///   unstarted one in its place: phase `idle`), so nothing the link held
+///   in memory before can be acted on by any entry; while the link's file
+///   cannot be read the link itself is `paused`. Every operation that
+///   erases, saves or transmits checks `indeterminate` before its first
+///   effect, and none of them has a suspension point between that check
+///   and its last effect (`pair`, `start`, `say`, `request`, `forget`,
+///   `openSession` and `tick` do not await anything).
+/// - **Starting again is a start.** `start` on a host that is running
+///   ends the relay set it had before it reads anything: the link is
+///   made again from its file, and only a pairing found there gets
+///   connections, new ones. What the former set still held (a pairing
+///   request without an answer, a farewell) does not go on by itself
+///   beside a link that no longer knows of it.
 /// - **Stored, then acknowledged.** An entry is stored before `stored`
 ///   moves the position; a failed store starts the link again from its
 ///   file, so the entry comes again.
@@ -193,6 +208,8 @@ actor PhoneSimulator {
         var indeterminate = false
         /// The operation whose outcome is not known yet.
         var undetermined: Operation?
+        /// Ticks this host has completed.
+        var ticks = 0
     }
 
     private let store: any PhoneSimStore
@@ -230,6 +247,7 @@ actor PhoneSimulator {
     /// The app was stopped: a tick that was asleep then, and wakes
     /// afterwards, does nothing.
     private var stopped = false
+    private var ticks = 0
     /// The one operation whose save reported a failure while the file
     /// could not be read back, and how many items were unanswered before
     /// it. No save happens while the file cannot be read, so when it can
@@ -254,8 +272,11 @@ actor PhoneSimulator {
     // MARK: The app's life
 
     /// The app starts: the key, the link's file, the connections, what
-    /// must be erased.
-    func start() async {
+    /// must be erased. On a host that is running this is a start all the
+    /// same: the relay set it had ends first (see the type's comment).
+    /// Nothing is awaited here: two starts cannot interleave.
+    func start() {
+        retire()
         if ticker == nil {
             let pause = UInt64(max(configuration.tickMilliseconds, 10)) * 1_000_000
             ticker = Task { [weak self] in
@@ -267,9 +288,6 @@ actor PhoneSimulator {
         }
         stopped = false
         boot()
-        // Started again while a relay set was running, over a key or a
-        // file that cannot be read now: the set does not go on.
-        suspend()
     }
 
     /// Reads the device key, then the link's file. A key that cannot be
@@ -283,6 +301,11 @@ actor PhoneSimulator {
             hasKey = false
         case .unreadable:
             keyRead = false
+            // Whatever link was in memory is not used while its key
+            // cannot be read: an unstarted one (`idle`) refuses every
+            // call by itself. The file is read when the key is.
+            machine = PhoneLink(device: key.publicKey, storage: store.linkStorage)
+            intake = LinkIntake()
             if readFailures == 0 { report(.problem("the device key cannot be read")) }
             postponeReading()
             return
@@ -371,8 +394,12 @@ actor PhoneSimulator {
         await unplug()
     }
 
-    /// The pairing code was scanned.
-    func pair(payload: String) async throws {
+    /// The pairing code was scanned. Refused with `Failure.unreadable`,
+    /// before anything is erased, saved or dialled, while the key or the
+    /// link's file cannot be read: the file may hold a pairing, and the
+    /// key in the store may be that pairing's. Nothing is awaited between
+    /// that check and the last effect.
+    func pair(payload: String) throws {
         let offer: PairingOffer
         do {
             offer = try PairingOffer(payload: payload)
@@ -380,8 +407,10 @@ actor PhoneSimulator {
             throw Failure.relay("not a pairing code")
         }
         let endpoints = try offer.relays.map { try endpoint($0) }
-        // (A link whose file cannot be read is `paused`: nothing is
-        // erased and no key is replaced then; the file may hold a pairing.)
+        guard !indeterminate else {
+            upkeep()
+            throw Failure.unreadable
+        }
         guard machine.currentPhase == .unpaired || machine.currentPhase == .pairing else { throw Failure.notReady }
         // A new pairing starts an empty chat (plan §5.2): whatever an
         // earlier pairing with this assistant left is erased first. Its
@@ -398,7 +427,7 @@ actor PhoneSimulator {
         } catch {
             throw Failure.key
         }
-        await unplug()
+        retire()
         key = fresh
         hasKey = true
         keyRead = true
@@ -528,7 +557,7 @@ actor PhoneSimulator {
             phase: machine.currentPhase, reconciled: machine.isReconciled, opening: machine.isOpeningSession, mustErase: machine.mustErase,
             storedThrough: machine.storedThrough, unanswered: machine.unanswered, relaysUp: relaysUp, sessions: sessions,
             counted: counted, device: key.publicKey.hex, assistant: machine.assistant?.hex, eraseFailures: eraseFailures,
-            indeterminate: indeterminate, undetermined: pending?.operation)
+            indeterminate: indeterminate, undetermined: pending?.operation, ticks: ticks)
     }
 
     func relayStatus() async -> RelaySet.Status? {
@@ -564,14 +593,29 @@ actor PhoneSimulator {
         set.start()
     }
 
+    /// Ends the relay set and waits for it. Everything of the host is
+    /// let go before the first wait: whatever runs on the actor meanwhile
+    /// (a start, a pairing) finds no set, and what it makes is its own.
     private func unplug() async {
         guard let set else { return }
+        let pump = self.pump
         self.set = nil
+        self.pump = nil
         relaysUp = 0
         closeAt = nil
         await set.stop()
         _ = await pump?.value
+    }
+
+    /// The same without waiting (the set is ended when this returns:
+    /// `RelaySet.shut`), for the operations that must not be suspended.
+    private func retire() {
+        guard let set else { return }
+        self.set = nil
         pump = nil
+        relaysUp = 0
+        closeAt = nil
+        set.shut()
     }
 
     private func handle(_ event: RelaySetEvent, from source: RelaySet) {
@@ -625,6 +669,7 @@ actor PhoneSimulator {
                 await self?.closeIfDone(set, waiting: waiting, deadline: closeAt)
             }
         }
+        ticks += 1
     }
 
     private func closeIfDone(_ candidate: RelaySet, waiting: Int, deadline: LinkTime) async {

@@ -58,9 +58,11 @@ struct PhoneTransportSelftest: AsyncParsableCommand {
                 await PhoneTransportSelftest.publishLiveness(log, group)
                 await PhoneTransportSelftest.publishWithdrawal(log, group)
                 await PhoneTransportSelftest.publishOrdering(log, group)
+                await PhoneTransportSelftest.publishPending(log, group)
             case "publish-liveness": await PhoneTransportSelftest.publishLiveness(log, group)
             case "publish-withdrawal": await PhoneTransportSelftest.publishWithdrawal(log, group)
             case "publish-ordering": await PhoneTransportSelftest.publishOrdering(log, group)
+            case "publish-pending": await PhoneTransportSelftest.publishPending(log, group)
             case "flow": await PhoneTransportSelftest.flowChecks(log, group)
             case "link": await PhoneTransportSelftest.linkChecks(log, group)
             // The parts of `link`, one at a time (for the deliberate breaks).
@@ -86,6 +88,8 @@ struct PhoneTransportSelftest: AsyncParsableCommand {
                 await PhoneTransportSelftest.linkSiblingRestart(log, group)
                 await PhoneTransportSelftest.linkSiblingUpkeep(log, group)
             case "link-assistant": await PhoneTransportSelftest.linkAssistantUncertain(log, group)
+            case "link-entries": await PhoneTransportSelftest.linkEntries(log, group)
+            case "link-assistant-entries": await PhoneTransportSelftest.linkAssistantEntries(log, group)
             case "sim": await PhoneTransportSelftest.simChecks(log, group)
             default: log.check("PT0 unknown group \(name)", false)
             }
