@@ -87,6 +87,20 @@ def instrument(tree, cm_defaults=CM_DEFAULTS):
         replace(tree / "TelegramConcierge/CLI/ChatLifecycleSelftest.swift",
             '        P0Life.require((observations["loop-exhausted"] as! [String: Any])["measuredUser"] as? Int == 18900, "legacy exhaustion watermark arithmetic")',
             '        P0Life.require((observations["loop-exhausted"] as! [String: Any])["ownerRequired"] as? Bool == true, "ownerless exhaustion must fail closed")')
+    # Paired-phone fixture (phone channel stage S5a, plan §14.1): on a tree
+    # that has the phone channel the driver seeds a paired phone's state
+    # before its manager is made when the experimental switch is set, and
+    # always writes what that manager's phone link is (phone.json). The
+    # pinned release has no phone channel and its driver is left as it is.
+    if (tree / PHONE_SERVICE).exists():
+        driver = tree / "TelegramConcierge/CLI/ChatLifecycleSelftest.swift"
+        replace(driver, '        let manager = ConversationManager()\n        let user = P0Life.message(1, .user,',
+                '        if PhoneExperiment.isEnabled() { try PhoneChannelSeed.pairedState() }\n'
+                '        let manager = ConversationManager()\n        let user = P0Life.message(1, .user,')
+        replace(driver, '        try JSONSerialization.data(withJSONObject: observations, options: encoderOptions).write(to: destination.appendingPathComponent("observations.json"))',
+                '        try JSONSerialization.data(withJSONObject: PhoneChannelSeed.report(manager), options: [.sortedKeys]).write(to: destination.appendingPathComponent("phone.json"))\n'
+                '        await manager.stopPhoneLink()\n'
+                '        try JSONSerialization.data(withJSONObject: observations, options: encoderOptions).write(to: destination.appendingPathComponent("observations.json"))')
     # Storage input seam: owner preferences must never be read/written by a fixture.
     # XDG handles files; this separately redirects every standard-defaults access.
     # ConversationManager (one file on pinned releases, a 15-file family from
@@ -251,8 +265,15 @@ def expected_affinity(lane):
     return hmac.new(bytes(range(32)), payload, hashlib.sha256).hexdigest()[:32]
 
 
-def run(binary, destination, active_compaction=False):
+PHONE_SERVICE = "TelegramConcierge/Services/PhoneLink/PhoneLinkService.swift"
+PHONE_OFF = {"switch": False, "link": False, "channel": False, "devices": 0, "ready": False, "dialled": False}
+PHONE_PAIRED = {"switch": True, "link": True, "channel": True, "devices": 1, "ready": True, "dialled": True}
+
+
+def run(binary, destination, active_compaction=False, phone=None):
     env = dict(os.environ, SWIFT_DETERMINISTIC_HASHING="1", LC_ALL="C", TZ="UTC")
+    env.pop("BRIGLIA_EXPERIMENTAL_PHONE", None)
+    if phone == PHONE_PAIRED: env["BRIGLIA_EXPERIMENTAL_PHONE"] = "1"
     proc = subprocess.run([str(binary), "__chat-lifecycle-selftest", "--output", str(destination)],
                           env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180)
     destination.parent.joinpath(destination.name + ".log").write_bytes(proc.stdout)
@@ -261,6 +282,9 @@ def run(binary, destination, active_compaction=False):
     observations = json.loads((destination / "observations.json").read_text())
     captures = json.loads((destination / "captures.json").read_text())
     metadata = json.loads((destination / "metadata.json").read_text())
+    if phone is not None:
+        found = json.loads((destination / "phone.json").read_text())
+        if found != phone: raise RuntimeError(f"Phone link of the lifecycle run is not what the run asked for: {found}")
     home = wire.validate_scratch_path(metadata["scratch_path"], metadata["expected_scratch_path"])
     expected_scenarios = {"under", "boundary", "over-prunable", "exhausted-protected", "exhausted-after-prune", "unsent-delta", "estimated",
         "automatic-under", "automatic-prune", "automatic-protected", "manual", "reasoning-only", "media-prune", "synthetic-prune",
@@ -390,10 +414,18 @@ def main():
             bindir = subprocess.check_output(["swift", "build", "--scratch-path", str(scratch), "--show-bin-path"], cwd=tree, text=True).strip()
             binary = Path(bindir) / "briglia"
             binaries[label] = binary
-            data = run(binary, root / (label + "-capture"), label == "candidate")
-            repeat = run(binary, root / (label + "-repeat"), label == "candidate")
+            has_phone = label == "candidate" and (tree / PHONE_SERVICE).exists()
+            data = run(binary, root / (label + "-capture"), label == "candidate", PHONE_OFF if has_phone else None)
+            repeat = run(binary, root / (label + "-repeat"), label == "candidate", PHONE_OFF if has_phone else None)
             compare(data, repeat)
             results[label] = data
+            if has_phone:
+                # The same scenarios with the experimental switch on and a
+                # phone paired (its link running, its channel registered):
+                # every observation and every request byte must be the same.
+                paired = run(binary, root / "candidate-paired", True, PHONE_PAIRED)
+                compare(data, paired)
+                print(f"candidate with a paired phone: {len(paired['observations'])} scenarios / {len(paired['captures'])} requests identical to the run without", flush=True)
             if label == "reference" and args.save_reference:
                 args.save_reference.parent.mkdir(parents=True, exist_ok=True)
                 with args.save_reference.open("x") as f:
