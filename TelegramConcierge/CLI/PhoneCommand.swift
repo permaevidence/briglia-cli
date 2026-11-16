@@ -135,6 +135,7 @@ struct PhoneCommand: AsyncParsableCommand {
         print("This phone starts a new chat. Earlier messages stay on the phone they were sent to.")
         guard !noWait else { return }
         let expires = (reply["expires_at"] as? NSNumber)?.doubleValue ?? Date().timeIntervalSince1970 + 600
+        let serial = (reply["serial"] as? NSNumber)?.intValue ?? 0
         while Date().timeIntervalSince1970 < expires {
             try? await Task.sleep(nanoseconds: 2_000_000_000)
             guard let now = Self.ask(["action": "status"], timeout: 5) else { throw ExitCode(1) }
@@ -144,6 +145,9 @@ struct PhoneCommand: AsyncParsableCommand {
             }
             let status = now["status"] as? [String: Any] ?? [:]
             if status["pairing_open"] as? Bool != true { break }
+            // Another surface made a newer code: this one is dead, and a
+            // phone that appears from now on is not this command's.
+            if ((status["pairing_serial"] as? NSNumber)?.intValue ?? 0) != serial { break }
         }
         print("The code is no longer valid. Run briglia phone pair again for a new one.")
         throw ExitCode(1)

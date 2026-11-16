@@ -48,6 +48,10 @@ extension ConversationManager {
         /// When the code stops working (seconds since 1970).
         let expiresAt: Int64
         let qr: QRCode.Matrix?
+        /// The number of this offer in the running assistant: the surface
+        /// that shows the code compares it with the open offer's (another
+        /// surface may have made a newer code, which ended this one).
+        var serial = 0
     }
 
     /// Selftests only: the batteries of the earlier stages compare exactly
@@ -102,8 +106,18 @@ extension ConversationManager {
     /// most 48 characters. It is shown to the owner only (a chat reply, the
     /// menu page, the terminal) and never put into a prompt.
     nonisolated static func phoneDisplayName(_ raw: String) -> String {
-        let cleaned = String(raw.unicodeScalars.filter { !$0.properties.isDefaultIgnorableCodePoint && $0.value >= 0x20 && $0.value != 0x7f }
-            .map { Character($0) })
+        // Out: every control character (C0, DEL and C1: an 8-bit CSI would
+        // be obeyed by a terminal that prints the name), every format
+        // character (the bidirectional overrides and isolates, zero-width
+        // marks), the line and paragraph separators, private-use and
+        // unassigned scalars, and whatever else is default-ignorable.
+        let cleaned = String(raw.unicodeScalars.filter { scalar in
+            if scalar.properties.isDefaultIgnorableCodePoint { return false }
+            switch scalar.properties.generalCategory {
+            case .control, .format, .lineSeparator, .paragraphSeparator, .privateUse, .surrogate, .unassigned: return false
+            default: return true
+            }
+        }.map { Character($0) })
             .trimmingCharacters(in: .whitespaces)
         let short = String(cleaned.prefix(48))
         return short.isEmpty ? "phone" : short
@@ -160,7 +174,9 @@ extension ConversationManager {
         switch refusal {
         case .stopped: return PhoneSurfaceRefusal(code: "stopped", text: "The phone link is not running.")
         case .filesNotKnown:
-            return PhoneSurfaceRefusal(code: "files", text: "The phone link's files cannot be read right now. Try again in a moment.")
+            return PhoneSurfaceRefusal(
+                code: "files",
+                text: "The phone link's files cannot be read right now. Try again in a moment. If it stays like this, reset the phone link (briglia menu, Phone app) and pair the phones again.")
         case .storage: return PhoneSurfaceRefusal(code: "storage", text: "Could not save to disk. Nothing was changed. Try again.")
         case .relays: return PhoneSurfaceRefusal(code: "relays", text: "The relay addresses cannot be used.")
         case .offer:
@@ -189,15 +205,24 @@ extension ConversationManager {
             return .failure(words(for: refusal))
         case .success(let payload):
             guard let offer = try? PairingOffer(payload: payload) else { return .failure(words(for: .offer)) }
-            return .success(PhonePairingCode(payload: payload, expiresAt: offer.expiresAt, qr: QRCode.encode(payload)))
+            return .success(PhonePairingCode(
+                payload: payload, expiresAt: offer.expiresAt, qr: QRCode.encode(payload), serial: link.openOfferSerial))
         }
     }
 
     /// The page that showed a code was closed: the code stops working.
-    func cancelPhonePairing() {
+    /// `serial`: only that offer (not a newer one of another surface).
+    func cancelPhonePairing(serial: Int? = nil) {
         guard PhoneExperiment.isEnabled() else { return }
-        phoneLink?.cancelPairingOffer()
+        phoneLink?.cancelPairingOffer(serial: serial)
     }
+
+    /// A pairing completes only while the assistant takes work in: not
+    /// while its memory is being replaced (`/deleteuserdata`, a Mind
+    /// import), not while an update has paused admission. The same two
+    /// things that refuse a code, a removal and a reset
+    /// (`phoneOperationRefusal`) and a phone's text (`savePhoneCarrier`).
+    var phonePairingIsAdmitted: Bool { !admissionPaused && !isRestoringMind }
 
     /// A phone was paired just now. Pairing counts as use of the app chat
     /// (plan §3.4, stage S5b). And the owner is told wherever else he can
@@ -355,7 +380,11 @@ extension ConversationManager {
     func handleUnpairCommand(_ argument: String, fromTelegram: Bool) async {
         var parts = argument.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
         var erase = false
-        if let last = parts.last, ["erase", "cancella"].contains(last.lowercased()), parts.count > 1 {
+        // The whole argument first: a phone whose name ends in the word
+        // keeps its name, and is removed without the erase.
+        var wholeIsAPhone = false
+        if case .success = resolvePhone(parts.joined(separator: " ")) { wholeIsAPhone = true }
+        if !wholeIsAPhone, let last = parts.last, ["erase", "cancella"].contains(last.lowercased()), parts.count > 1 {
             erase = true
             parts.removeLast()
         }
@@ -384,6 +413,7 @@ extension ConversationManager {
             out["known"] = false
         }
         out["pairing_open"] = snapshot?.pairingOpen ?? false
+        out["pairing_serial"] = snapshot?.offerSerial ?? 0
         out["relays_up"] = snapshot?.relaysUp ?? 0
         out["erase_owed"] = snapshot?.erasuresOwed ?? 0
         if let refusal = phoneOperationRefusal { out["held"] = refusal.code }
@@ -407,12 +437,14 @@ extension ConversationManager {
             case .failure(let why):
                 return ["ok": false, "code": why.code, "message": why.text, "status": phoneStatus()]
             case .success(let code):
-                var out: [String: Any] = ["ok": true, "payload": code.payload, "expires_at": code.expiresAt, "status": phoneStatus()]
+                var out: [String: Any] = [
+                    "ok": true, "payload": code.payload, "expires_at": code.expiresAt, "serial": code.serial, "status": phoneStatus(),
+                ]
                 if let qr = code.qr { out["qr"] = qr.rows }
                 return out
             }
         case "pair_cancel":
-            cancelPhonePairing()
+            cancelPhonePairing(serial: (request["serial"] as? NSNumber)?.intValue)
             return ["ok": true, "status": phoneStatus()]
         case "unpair":
             let result = removePhone(request["phone"] as? String ?? "", erase: request["erase"] as? Bool ?? false)

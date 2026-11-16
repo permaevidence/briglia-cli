@@ -246,20 +246,22 @@ extension BrigliaLinkSelfCheck {
                       owed && phone.machine.currentPhase == .unpaired && phone.erased >= 1 && phone.stored.isEmpty && !phone.machine.mustErase,
                       "owed \(owed) phase \(phone.machine.currentPhase) erased \(phone.erased) stored \(phone.stored) duty \(phone.machine.mustErase)")
         }
-        // "Forget this assistant", and the process dies in the save that ends the pairing.
+        // "Forget this assistant and delete the chat" (`forget(erase: true)`;
+        // since stage S6 a plain forget keeps the chat: group `removal`),
+        // and the process dies in the save that ends the pairing.
         let lab = Lab("ls-erase-forget")
         let phone = lab.phones[0]
         lab.pair()
         lab.post("vecchio")
         phone.disk.crashAt = phone.disk.points + 1
         phone.disk.crashFault = .before
-        phone.run(phone.machine.forget(now: lab.now), lab)
+        phone.run(phone.machine.forget(erase: true, now: lab.now), lab)
         log.check("LS56 'forget' whose save did not take effect has done nothing: still paired, the chat still there",
                   phone.disk.dead && phone.disk.text(.app).contains("\"paired\":true") && phone.stored == ["vecchio"])
         lab.settle()
         phone.disk.crashAt = phone.disk.points + 1
         phone.disk.crashFault = .after
-        phone.run(phone.machine.forget(now: lab.now), lab)
+        phone.run(phone.machine.forget(erase: true, now: lab.now), lab)
         let file = phone.disk.text(.app)
         log.check("LS57 'forget' saves the end of the pairing and the duty to erase that assistant's chat in one write",
                   phone.disk.dead && file.contains("\"paired\":false") && file.contains("\"erase\":[\"" + lab.assistant.secret.publicKey.hex + "\"]")
@@ -276,7 +278,7 @@ extension BrigliaLinkSelfCheck {
         again.pair()
         again.post("vecchio")
         returning.holdErase = true
-        returning.run(returning.machine.forget(now: again.now), again)
+        returning.run(returning.machine.forget(erase: true, now: again.now), again)
         again.settle()
         returning.run(returning.newKey(label: "lab-phone-again"), again)
         again.plugIn(1)

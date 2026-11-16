@@ -8,7 +8,8 @@ extension AssistantLink {
         guard phase == .ready else { return [.counted(.notReady)] }
         let device = opened.signer.hex
         guard let index = pairings.index(of: device) else {
-            return owesErase(device) ? removedHeard(device, now: now) : pairingAttempt(opened, now: now)
+            if let record = removal(of: device, now: now) { return removedHeard(record, now: now) }
+            return pairingAttempt(opened, now: now)
         }
         sessions[device, default: Session()].lastHeard = now
         var effects: [AssistantEffect] = []
@@ -383,7 +384,8 @@ extension AssistantLink {
             // A paired phone that did not get its `pair_ok`.
             return pairedAgain(device, now: now)
         case .unpair:
-            return (try? unpair(opened.signer, now: now)) ?? []
+            // The phone left by itself ("forget"): it is owed nothing later.
+            return (try? remove(opened.signer, erase: false, remembered: false, now: now)) ?? []
         default:
             break
         }

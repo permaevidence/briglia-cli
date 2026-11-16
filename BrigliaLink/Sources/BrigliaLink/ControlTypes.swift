@@ -152,7 +152,8 @@ extension ControlType {
             // `erase`: the computer removed this phone and asks it to erase
             // its chat of this assistant (stage S6, "Remove and erase").
             // Absent on a plain removal, so a plain farewell is the same
-            // bytes as before.
+            // bytes as before. (The assistant never writes `false`; it is
+            // read as a plain removal.)
             return [F.possible("erase", .flag)]
         case .wipe:
             return [F.required("gen", W.positive)]

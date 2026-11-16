@@ -8,6 +8,9 @@ struct MenuPhoneCode {
     /// The phones that were paired when the code was made (their ids): a
     /// new one in the list is the phone that used it.
     let before: [String]
+    /// The offer's number in the running assistant: the code is shown
+    /// only while that offer is the open one.
+    var serial = 0
 }
 
 /// The side effects of the menu's Phone app card (experimental phone
@@ -44,7 +47,10 @@ extension MenuWorkflow {
                 // The code was used: the page says which phone it was.
                 phoneCode = nil
                 out["just_paired"] = joined
-            } else if !open || Int64(now().timeIntervalSince1970) >= code.expiresAt {
+            } else if !open || Int64(now().timeIntervalSince1970) >= code.expiresAt
+                        || ((out["pairing_serial"] as? NSNumber)?.intValue ?? 0) != code.serial {
+                // Run out, cancelled, or ended by a newer code that another
+                // surface made: this page's code is dead and is not shown.
                 phoneCode = nil
                 out["code_ended"] = true
             } else {
@@ -104,11 +110,13 @@ extension MenuWorkflow {
                 phoneCode = nil
                 return (false, phoneRefusalText(reply))
             }
-            phoneCode = MenuPhoneCode(payload: payload, expiresAt: expires, qr: qr, before: before)
+            phoneCode = MenuPhoneCode(
+                payload: payload, expiresAt: expires, qr: qr, before: before, serial: (reply["serial"] as? NSNumber)?.intValue ?? 0)
             return (true, nil)
         case "phone_pair_cancel":
+            // Only this page's own code (a newer one of another surface stays).
+            if let code = phoneCode { _ = remote(["action": "pair_cancel", "serial": code.serial]) }
             phoneCode = nil
-            _ = remote(["action": "pair_cancel"])
             return (true, nil)
         case "phone_remove":
             let erase = body["erase"] as? Bool ?? false

@@ -211,6 +211,43 @@ struct DeviceRecord: Sendable {
     }
 }
 
+/// A phone that was removed on the computer and is still told so when it
+/// is heard (stage S6).
+struct RemovedRecord: Sendable, Equatable {
+    var key: String
+    /// "Remove and erase": the farewell asks the phone to erase its chat
+    /// of this assistant.
+    var erase: Bool
+    /// When it was removed (seconds since 1970). It is told for
+    /// `AssistantLink.retentionSeconds` from then.
+    var at: Int64
+
+    var json: LinkJSON {
+        var members: [LinkJSON.Member] = [.text("key", key), .number("at", at)]
+        if erase { members.append(.flag("erase", true)) }
+        return .object(members)
+    }
+
+    init(key: String, erase: Bool, at: Int64) {
+        self.key = key
+        self.erase = erase
+        self.at = at
+    }
+
+    init(_ value: LinkJSON) throws {
+        let record = try LinkRecord(value, ["key", "at", "erase"])
+        key = try record.key("key")
+        at = try record.whole("at")
+        // Written only when true: one encoding of each record.
+        if let flag = record.maybe("erase") {
+            guard case .bool(true) = flag else { throw LinkRecord.Failure() }
+            erase = true
+        } else {
+            erase = false
+        }
+    }
+}
+
 struct PairingsDocument: Sendable {
     /// The assistant's wipe generation: it only grows.
     var wipe: Int64 = 0
@@ -222,13 +259,19 @@ struct PairingsDocument: Sendable {
     /// never paired again, so nothing a relay still holds from its old
     /// pairing can be taken for the new one.
     var retired: [String] = []
-    /// Retired keys whose phone was removed with "Remove and erase" (stage
-    /// S6): it is told so again whenever it is heard, because the farewell
-    /// sent at the removal is one wrap that a relay may have dropped by
-    /// the time a lost phone comes back. A key leaves this list only when
-    /// it leaves `retired`. Written only when not empty, so the file of an
-    /// assistant that never used it is byte for byte what it was.
-    var erasing: [String] = []
+    /// The phones that were removed on the computer (stage S6), each a
+    /// retired key with the time of its removal and whether it was
+    /// "Remove and erase". Such a phone is told again whenever it is heard,
+    /// with the farewell of its removal: the one sent at the removal is a
+    /// single wrap that a relay may have dropped by the time the phone
+    /// comes back. A record ends `AssistantLink.retentionSeconds` after its
+    /// removal (it is then no record, whether or not the file still holds
+    /// it), and leaves the file with its key (`retired` keeps the newest
+    /// 256) or at the next removal after it ended. A phone that left by
+    /// itself ("forget") has no record: it is owed nothing. Written only
+    /// when not empty, so the file of an assistant that never removed a
+    /// phone is byte for byte what it was.
+    var removed: [RemovedRecord] = []
 
     static let maximumRetired = 256
 
@@ -237,7 +280,7 @@ struct PairingsDocument: Sendable {
             .number("v", 1), .number("wipe", wipe), .number("pairings", pairings),
             .init("devices", .array(devices.map { $0.json })), .init("retired", .array(retired.map { .string($0) })),
         ]
-        if !erasing.isEmpty { members.append(.init("erase", .array(erasing.map { .string($0) }))) }
+        if !removed.isEmpty { members.append(.init("removed", .array(removed.map { $0.json }))) }
         if let pending {
             members.append(.init("pending", .object([
                 .text("digest", pending.digest), .number("expires", pending.expiresAt), .number("attempts", Int64(pending.attemptsLeft)),
@@ -249,20 +292,21 @@ struct PairingsDocument: Sendable {
     init() {}
 
     init(bytes: [UInt8]) throws {
-        let record = try LinkRecord.document(bytes, ["wipe", "pairings", "devices", "retired", "erase", "pending"])
+        let record = try LinkRecord.document(bytes, ["wipe", "pairings", "devices", "retired", "removed", "pending"])
         retired = try record.items("retired").map { value in
             guard let key = value.stringValue, LinkHex.isLowerHex(key, count: 64) else { throw LinkRecord.Failure() }
             return key
         }
-        if record.maybe("erase") != nil {
+        if record.maybe("removed") != nil {
             // Each is a retired key, once; an empty list is never written.
-            for value in try record.items("erase") {
-                guard let key = value.stringValue, LinkText.list(retired, has: key), !LinkText.list(erasing, has: key) else {
+            for value in try record.items("removed") {
+                let entry = try RemovedRecord(value)
+                guard LinkText.list(retired, has: entry.key), !removed.contains(where: { LinkText.same($0.key, entry.key) }) else {
                     throw LinkRecord.Failure()
                 }
-                erasing.append(key)
+                removed.append(entry)
             }
-            guard !erasing.isEmpty else { throw LinkRecord.Failure() }
+            guard !removed.isEmpty else { throw LinkRecord.Failure() }
         }
         wipe = try record.whole("wipe")
         pairings = try record.whole("pairings")

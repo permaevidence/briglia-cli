@@ -523,7 +523,10 @@ actor PhoneSimulator {
             upkeep()
             return .unreadable
         }
-        let effects = machine.forget(now: clock.now())
+        // (The simulator is "forget and delete the chat": its chat store is
+        // keyed by number and does not outlive a pairing. An app keeps the
+        // chat with the plain form.)
+        let effects = machine.forget(erase: true, now: clock.now())
         // What the save came to, before anything that follows it (the
         // erase of the chat has a save of its own).
         let phase = machine.currentPhase

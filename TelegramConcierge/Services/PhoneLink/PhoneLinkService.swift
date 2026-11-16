@@ -37,6 +37,13 @@ protocol PhoneLinkCarriers: AnyObject {
     /// The phones a text for the app chat goes to are not the ones they
     /// were (a pairing, a removal, the first look after a start).
     func phoneAudienceChanged()
+    /// Whether a pairing may complete now (stage S6): false while the
+    /// assistant's memory is being replaced (`/deleteuserdata`, a Mind
+    /// import) or an update has paused admission. A pairing request that
+    /// arrives then is not opened: nothing is read or written for it, no
+    /// try of the code is spent, and the phone's own repeats finish the
+    /// pairing afterwards if the code still stands.
+    var phonePairingIsAdmitted: Bool { get }
 }
 
 extension PhoneLinkCarriers {
@@ -48,6 +55,7 @@ extension PhoneLinkCarriers {
     }
     func phoneWasPaired(_ device: LinkDevice) {}
     func phoneAudienceChanged() {}
+    var phonePairingIsAdmitted: Bool { true }
 }
 
 /// Why the host did not take something.
@@ -207,6 +215,11 @@ final class PhoneLinkService: ChatChannel {
         var resets: Int = 0
         var erasuresOwed: Int = 0
         var pairingOpen: Bool = false
+        /// The number of the pairing offer that is open (0 when none is,
+        /// or when the open one was made by an earlier process).
+        var offerSerial: Int = 0
+        /// Relay sets ended because there was nothing left to hear.
+        var idleUnplugs: Int = 0
     }
 
     private let disk: PhoneLinkDisk
@@ -301,6 +314,12 @@ final class PhoneLinkService: ChatChannel {
     private var mirrored = 0
     /// Resets of the phone link that were taken (stage S6).
     private var resets = 0
+    /// Pairing offers this host made, and the number of the one that is
+    /// open (0: none, or one an earlier process made). A surface shows,
+    /// waits for and cancels its own offer only (stage S6).
+    private var offers = 0
+    private var openOffer = 0
+    private var idleUnplugs = 0
 
     init(
         disk: PhoneLinkDisk, keys: PhoneLinkKeyStore, loop: EventLoop, clock: PhoneLinkClock,
@@ -456,13 +475,20 @@ final class PhoneLinkService: ChatChannel {
         }
     }
 
-    /// Makes the relay set when there is something to hear (a paired
-    /// phone, an open pairing, or a removed phone that is still owed an
-    /// erase of its chat: stage S6) and none yet. Lazy start: with nothing
-    /// paired, no pairing open and no erase owed, no relay is dialled.
+    /// Whether there is something to hear: a paired phone, an open
+    /// pairing, or a phone that was removed on the computer and is still
+    /// told so when it is heard (stage S6: 30 days from its removal).
+    private func hasSomethingToHear(_ link: AssistantLink) -> Bool {
+        let now = clock.now()
+        return !link.devices.isEmpty || link.pairingIsOpen(now: now) || link.hasRemovedToTell(now: now)
+    }
+
+    /// Makes the relay set when there is something to hear and none yet.
+    /// Lazy start: with nothing paired, no pairing open and no removed
+    /// phone left to tell, no relay is dialled.
     private func plug() {
         guard set == nil, pause == nil, let secret, let link = machine else { return }
-        guard !link.devices.isEmpty || link.pairingIsOpen(now: clock.now()) || !link.erasuresOwed.isEmpty else { return }
+        guard hasSomethingToHear(link) else { return }
         let endpoints = (relayAddresses() ?? []).compactMap(configuration.endpoint)
         guard !endpoints.isEmpty else { return }
         let made = RelaySet(endpoints: endpoints, identity: secret, loop: loop, timing: configuration.timing, clock: clock)
@@ -746,6 +772,8 @@ final class PhoneLinkService: ChatChannel {
         // The relay set follows the addresses just saved.
         if moved { retire() }
         plug()
+        offers += 1
+        openOffer = offers
         return .success(payload)
     }
 
@@ -762,9 +790,11 @@ final class PhoneLinkService: ChatChannel {
     }
 
     /// Removes a phone. `erase` ("Remove and erase", for a lost phone):
-    /// the phone is also told to erase its chat of this assistant, now and
-    /// whenever its key is heard later (the link keeps that duty in its
-    /// pairings file). Without it the chat stays on the phone.
+    /// the farewell also asks the phone to erase its chat of this
+    /// assistant; without it the chat stays on the phone. Either way the
+    /// phone is told now and again whenever its key is heard during the
+    /// next 30 days (the link keeps a record of the removal in its
+    /// pairings file, and this host listens for as long as one lasts).
     func unpair(_ device: LinkPublicKey, erase: Bool = false) -> PhoneLinkOutcome {
         guard started else { return .refused(.stopped) }
         guard usable(), var link = machine else { return .refused(.filesNotKnown) }
@@ -818,12 +848,23 @@ final class PhoneLinkService: ChatChannel {
     }
 
     /// Ends an open pairing offer (the page that showed its code was
-    /// closed). Nothing else changes.
-    func cancelPairingOffer() {
+    /// closed). Nothing else changes. `serial`: only if the open offer is
+    /// that one (a surface ends its own code, not a newer one that another
+    /// surface made since).
+    func cancelPairingOffer(serial: Int? = nil) {
         guard started, usable(), var link = machine else { return }
+        if let serial, serial != openOffer { return }
         link.cancelPairing()
         machine = link
+        openOffer = 0
         suspendIfUnknown()
+    }
+
+    /// The number of the offer that is open now; 0 when none is, or when
+    /// the open one was made by an earlier process (its surface is gone).
+    var openOfferSerial: Int {
+        guard started, pause == nil, let link = machine, link.pairingIsOpen(now: clock.now()) else { return 0 }
+        return openOffer
     }
 
     /// A notice for the phones that are paired now, never for `except`
@@ -835,7 +876,14 @@ final class PhoneLinkService: ChatChannel {
     /// handling of a pairing, and a write there would run the host's
     /// effects inside themselves.
     func notifyPhones(_ text: String, except: LinkPublicKey?) {
-        guard started, usable(), let link = machine else { return }
+        guard started else { return }
+        guard usable(), let link = machine else {
+            // The files are not known (the removal's own follow-up save
+            // reported a failure): who is paired is not known either, so
+            // the notice is not kept for whoever the recovery finds. Said.
+            lostSends += 1
+            return
+        }
         let scope = Scope(link)
         for device in link.devices where !LinkText.same(device.key.hex, except?.hex ?? "") {
             if held.count >= Self.maximumHeldSends {
@@ -879,6 +927,7 @@ final class PhoneLinkService: ChatChannel {
         known = [:]
         machine = nil
         secret = nil
+        openOffer = 0
         pause = .failedSave
         recoverSoon = true
         for name in [LinkFile.pairings.rawValue, LinkFile.receipts.rawValue, LinkFile.outbox.rawValue, PhoneLinkDisk.relaysFileName] {
@@ -939,7 +988,8 @@ final class PhoneLinkService: ChatChannel {
             refusedSends: refusedSends,
             retiredDeliveries: retiredDeliveries, markerFailures: markerFailures,
             unknownWraps: intake.unknownWraps, mirrored: mirrored, resets: resets,
-            erasuresOwed: machine?.erasuresOwed.count ?? 0, pairingOpen: machine?.pairingIsOpen(now: clock.now()) ?? false)
+            erasuresOwed: machine?.erasuresOwed(now: clock.now()).count ?? 0,
+            pairingOpen: machine?.pairingIsOpen(now: clock.now()) ?? false, offerSerial: openOfferSerial, idleUnplugs: idleUnplugs)
     }
 
     func relayStatus() async -> RelaySet.Status? {
@@ -971,7 +1021,16 @@ final class PhoneLinkService: ChatChannel {
         case .wrap(let wrap, _):
             let now = clock.now()
             let gate = link
-            switch intake.take(wrap, recipient: secret, now: now, admits: { gate.admitsSigner($0, now: now) }) {
+            // (Stage S6.) While the assistant is not taking pairings (its
+            // memory is being replaced, or an update has paused it), a
+            // wrap from a key the link has nothing for is not opened: it
+            // could only be a pairing request, and a pairing must not
+            // complete in the middle of that. Looked at here, before the
+            // wrap is opened: no try of the code is spent.
+            let pairings = carriers?.phonePairingIsAdmitted ?? true
+            switch intake.take(wrap, recipient: secret, now: now, admits: {
+                gate.admitsSigner($0, now: now) && (pairings || gate.knows($0, now: now))
+            }) {
             case .opened(let opened):
                 let effects = link.receive(opened, now: now, entropy: &entropy)
                 machine = link
@@ -1005,6 +1064,19 @@ final class PhoneLinkService: ChatChannel {
         run(effects)
         // (What a recovery inside `post`, `unpair` or `wipe` left kept.)
         flush()
+        unplugIfIdle()
+    }
+
+    /// The relay connections end when nothing is left to hear (stage S6):
+    /// the last phone left by itself, or the record of the last removed
+    /// phone ended, and no pairing is open. Until then they stay: a
+    /// removed phone is told so when it is heard. (`plug` makes a set
+    /// again when a code is asked for.)
+    private func unplugIfIdle() {
+        guard set != nil, pause == nil, filesKnown, let link = machine, !hasSomethingToHear(link) else { return }
+        if openOffer != 0 { openOffer = 0 }
+        idleUnplugs += 1
+        retire()
     }
 
     /// A tick now (selftests move the clock and ask for one).

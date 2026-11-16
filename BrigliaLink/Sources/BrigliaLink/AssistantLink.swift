@@ -108,7 +108,8 @@ public enum RemovalGate: Sendable, Equatable {
 public enum LinkCounter: String, Sendable {
     case notReady, unknownSender, refusedShape, staleGeneration, gap, conflict, staleReconcile, ackBeyondCounter
     case pairWrong, pairClosed, notReconciled, duplicate, expired
-    /// A key that was removed with "Remove and erase" was heard (stage S6).
+    /// A key that was removed on the computer was heard while its record
+    /// lasts (stage S6).
     case removedHeard
 }
 
@@ -238,8 +239,8 @@ public struct AssistantLink {
     /// says nothing (it repeats a hello that got no answer after 5 s and
     /// 15 s by itself).
     static let handshakeGraceSeconds: (heard: Int64, quiet: Int64) = (5, 20)
-    /// A phone that was removed with "Remove and erase" and is heard again
-    /// is told so at most this often.
+    /// A phone that was removed on the computer and is heard again is told
+    /// so at most this often.
     static let farewellSpacingSeconds: Int64 = 30
 
     public let assistant: LinkPublicKey
@@ -288,7 +289,8 @@ public struct AssistantLink {
     /// Resent items waiting for the host's lookup.
     var awaitingLookup: [ReceiptKey: LinkIntake.Opened] = [:]
     var lastTransmitted: [String: LinkTime] = [:]
-    /// When a removed phone that owes an erase was last told so.
+    /// When a removed phone was last told so (memory: a restart allows one
+    /// more farewell).
     var farewells: [String: LinkTime] = [:]
 
     public init(assistant: LinkPublicKey, storage: any LinkStorage) {
@@ -315,20 +317,40 @@ public struct AssistantLink {
     /// pairing secret is open (the one bounded exception, plan §11.2; such
     /// a sender is then read for a `pair_request` and nothing else).
     public func admitsSigner(_ key: LinkPublicKey, now: LinkTime) -> Bool {
-        pairings.index(of: key.hex) != nil || owesErase(key.hex)
+        pairings.index(of: key.hex) != nil || removal(of: key.hex, now: now) != nil
             || (phase == .ready && (pairings.pending?.isOpen(now: now) ?? false))
     }
 
-    /// A removed phone that was asked to erase its chat (stage S6): its
-    /// key is still opened, for one thing only: to tell it again.
-    func owesErase(_ key: String) -> Bool {
-        LinkText.list(pairings.erasing, has: key)
+    /// The record of a phone that was removed on the computer, while it
+    /// lasts (stage S6): `retentionSeconds` from the removal, by the clock
+    /// the host hands in. Its key is still opened, for one thing only: to
+    /// tell it again. (A record whose time is ahead of the clock has not
+    /// ended.)
+    func removal(of key: String, now: LinkTime) -> RemovedRecord? {
+        guard let record = pairings.removed.first(where: { LinkText.same($0.key, key) }),
+              record.at + AssistantLink.retentionSeconds > now.seconds else { return nil }
+        return record
     }
 
-    /// The removed phones that are still owed an erase (for `doctor` and
-    /// the menu).
-    public var erasuresOwed: [LinkPublicKey] {
-        pairings.erasing.compactMap { try? LinkPublicKey(hex: $0) }
+    /// A key this link has something for: a paired phone, or a removed
+    /// one while its record lasts. (Any other key is read only while a
+    /// pairing is open, for a `pair_request`: a host that is not taking
+    /// pairings right now asks this before it opens a wrap.)
+    public func knows(_ key: LinkPublicKey, now: LinkTime) -> Bool {
+        pairings.index(of: key.hex) != nil || removal(of: key.hex, now: now) != nil
+    }
+
+    /// The removed phones that are still told to erase their chat when
+    /// they are heard (for `doctor` and the menu).
+    public func erasuresOwed(now: LinkTime) -> [LinkPublicKey] {
+        pairings.removed.filter { $0.erase && removal(of: $0.key, now: now) != nil }.compactMap { try? LinkPublicKey(hex: $0.key) }
+    }
+
+    /// Whether a removed phone is still told so when it is heard: with no
+    /// phone paired and no pairing open it is the one reason left to
+    /// listen.
+    public func hasRemovedToTell(now: LinkTime) -> Bool {
+        pairings.removed.contains { removal(of: $0.key, now: now) != nil }
     }
 
     // MARK: Saving

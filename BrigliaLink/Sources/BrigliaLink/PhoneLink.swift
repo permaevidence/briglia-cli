@@ -134,10 +134,12 @@ public struct PhoneLink {
         var session: Int64 = 0
         /// The assistants whose local chat the app must erase and has
         /// not yet confirmed erasing (their keys). A wipe adds the current
-        /// assistant, in the same save as the new generation; "forget"
-        /// adds the assistant that is forgotten, in the save that ends the
-        /// pairing. An entry leaves only through `erased`: not when the
-        /// pairing ends, not when another begins.
+        /// assistant, in the same save as the new generation; a removal
+        /// on the computer that says `erase`, and the app's own "forget
+        /// and delete the chat" (`forget(erase: true)`), add the assistant
+        /// in the save that ends the pairing. A plain removal and a plain
+        /// forget add nothing. An entry leaves only through `erased`: not
+        /// when the pairing ends, not when another begins.
         var duties: [String] = []
         var items: [Item] = []
 
@@ -400,15 +402,20 @@ public struct PhoneLink {
         return [transmission(request, now: now)].compactMap { $0 } + eraseEffects()
     }
 
-    /// "Forget this assistant": tells it, and ends the pairing. The local
-    /// chat goes with it: the duty to erase it is saved in the same write
-    /// that ends the pairing, so a crash right after cannot leave the
-    /// chat behind.
-    public mutating func forget(now: LinkTime) -> [PhoneEffect] {
+    /// "Forget this assistant": tells it, and ends the pairing. It is a
+    /// disconnect: by itself it erases nothing, and the chat stays on the
+    /// phone (stage S6; the same phone paired again with the same
+    /// assistant continues below it). `erase: true` is the app's explicit
+    /// "forget and delete the chat": the duty to erase it is saved in the
+    /// same write that ends the pairing, so a crash right after cannot
+    /// leave the chat behind. Either way an erase that is already owed (a
+    /// wipe, a "Remove and erase" that arrived) stays owed: a forget never
+    /// cancels it.
+    public mutating func forget(erase: Bool = false, now: LinkTime) -> [PhoneEffect] {
         let farewell = phase == .paired ? (try? ControlMessage(.unpair)).flatMap { transmission($0, now: now) } : nil
         var next = Document()
         next.duties = document.duties
-        if document.paired, let chat = document.assistant, !LinkText.list(next.duties, has: chat) { next.duties.append(chat) }
+        if erase, document.paired, let chat = document.assistant, !LinkText.list(next.duties, has: chat) { next.duties.append(chat) }
         guard save(next) else { return [] }
         return [farewell, .unpaired].compactMap { $0 } + start()
     }
@@ -588,8 +595,8 @@ public struct PhoneLink {
                 // The pairing ends; erasing that is owed stays owed. With
                 // `erase` (the computer's "Remove and erase") the chat of
                 // this assistant goes too: the duty is in the save that
-                // ends the pairing, as for "forget". Without it the chat
-                // stays on the phone.
+                // ends the pairing, as for the app's own "forget and delete
+                // the chat". Without it the chat stays on the phone.
                 var next = Document()
                 next.duties = document.duties
                 if message.flag("erase") == true, let chat = document.assistant, !LinkText.list(next.duties, has: chat) {

@@ -102,8 +102,12 @@ extension BrigliaLinkSelfCheck {
             lab.settle()
         }
         log.check("OG18 unpairing removes the device and tells the phone", machine().devices.isEmpty && lab.phones[0].unpairedCount == 1 && lab.phones[0].machine.currentPhase == .unpaired)
+        // (Stage S6: a key that was removed on the computer is told so
+        // again when it is heard, before its request is looked at; the
+        // retired list's own guard is RE30, with a key that left by itself.)
         log.check("OG19 a key that was unpaired is never paired again, also with the right secret: a key is one pairing",
-                  !lab.pair() && machine().devices.isEmpty && lab.assistant.count(.pairClosed) == 1 && lab.assistant.disk.text(.pairings).contains("\"retired\":[\"" + lab.phones[0].key.hex))
+                  !lab.pair() && machine().devices.isEmpty && lab.assistant.count(.removedHeard) >= 1 && lab.assistant.count(.pairClosed) == 0
+                      && machine().pairingIsOpen(now: lab.now) && lab.assistant.disk.text(.pairings).contains("\"retired\":[\"" + lab.phones[0].key.hex))
         let replacement = lab.addPhone(label: "og-counters-new-phone")
         lab.pair(1)
         lab.post("di nuovo")
