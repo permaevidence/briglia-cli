@@ -69,6 +69,11 @@ final class MenuHost {
         env.assistants.restoreGateUp = { [weak manager] in manager?.isRestoringMind ?? false }
         env.assistants.admit = { [weak manager] in await manager?.admitAssistantsMenuOperation() ?? false }
         env.assistants.release = { [weak manager] in await manager?.endAssistantsMenuOperation() }
+        // Phone app card (experimental, stage S6): the running assistant
+        // owns the phone link; the page asks it directly.
+        env.phone.remote = { [weak manager] request in
+            manager?.phoneRemote(request) ?? ["ok": false, "message": "Briglia has stopped."]
+        }
         env.loginBlock = { [weak manager] in
             if manager?.subscriptionLoginInProgress == true { return .telegramLogin }
             return (try? SubscriptionSetup.checkLoginReplacement()) == nil ? .activeLogin : nil

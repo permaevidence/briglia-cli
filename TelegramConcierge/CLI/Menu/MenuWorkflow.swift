@@ -237,6 +237,9 @@ final class MenuWorkflow {
     var assistantDetailsAt: Date?
     var assistantDetailsTask: Task<Void, Never>?
     var assistantsBusy: String?
+    /// Phone app card (experimental phone channel, stage S6): the pairing
+    /// code this page is showing, until it is used, cancelled or expired.
+    var phoneCode: MenuPhoneCode?
 
     init(env: MenuEnvironment, runner: SetupJobRunner, serviceWasRunning: Bool = false) {
         // Observe "pending" answers (plan B.5: a route change while Briglia is
@@ -667,6 +670,8 @@ final class MenuWorkflow {
         out["security"] = securityNote()
         // Several assistants (§28.3): absent otherwise, so the page is unchanged.
         if let assistants = assistantsStatus() { out["assistants"] = assistants }
+        // Phone app (experimental): absent with the switch off, so the page is unchanged.
+        if let phone = phoneStatus() { out["phone"] = phone }
         if MenuChild.active {
             out["menu_child"] = true
             out["assistant_name"] = AssistantName.current()
@@ -891,6 +896,7 @@ final class MenuWorkflow {
         case "assistant_add": return "assistant_add"
         case "assistant_start", "assistant_stop", "assistant_rename":
             return "assistant:" + ((body["profile"] as? String) ?? "")
+        case "phone_pair", "phone_pair_cancel", "phone_remove", "phone_reset": return "phone"
         default: return nil
         }
     }
@@ -907,6 +913,7 @@ final class MenuWorkflow {
         /// store, which call it again right before their own writes.
         let checkpoint: @Sendable () throws -> Void = { try validity.check(ticket) }
         if let result = try await performAssistantAction(action, body, checkpoint: checkpoint) { return result }
+        if let result = performPhoneAction(action, body) { return result }
         if Self.siwcActions.contains(action) { return await performSIWC(action, body) }
         // On the Sign in with ChatGPT route the legacy ChatGPT writes would
         // switch the route back; model/effort go through an SIWC activation.

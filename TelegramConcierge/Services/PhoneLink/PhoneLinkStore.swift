@@ -113,6 +113,34 @@ final class PhoneLinkDisk: @unchecked Sendable {
         }
     }
 
+    /// Removes a file, durably (stage S6, "reset phone link"). A file that
+    /// is not there is removed. A failure is counted like a failed save:
+    /// the owner then reads the files again before it trusts its memory.
+    func remove(_ name: String) throws {
+        lock.lock()
+        saves += 1
+        var injected = false
+        if let index = faults.firstIndex(where: { $0.name == name }) {
+            if faults[index].skipping > 0 {
+                faults[index].skipping -= 1
+            } else {
+                injected = true
+                faults.remove(at: index)
+            }
+        }
+        lock.unlock()
+        do {
+            if injected { throw Injected() }
+            if unlink(url(name).path) != 0, errno != ENOENT { throw Injected() }
+            try PrivateStorage.fsyncDirectory(directory.path)
+        } catch {
+            lock.lock()
+            failed += 1
+            lock.unlock()
+            throw error
+        }
+    }
+
     // MARK: The relay addresses
 
     /// The addresses this assistant's phones were told to use. Host-owned:
@@ -171,6 +199,9 @@ struct PhoneLinkStorage: LinkStorage {
 struct PhoneLinkKeyStore: Sendable {
     var load: @Sendable () -> PhoneLinkStored<LinkSecretKey>
     var save: @Sendable (LinkSecretKey) throws -> Void
+    /// Removes the key (stage S6, "reset phone link"). Removing a key
+    /// that is not there succeeds.
+    var remove: @Sendable () throws -> Void = {}
 
     static let secretStore = PhoneLinkKeyStore(
         load: {
@@ -182,5 +213,8 @@ struct PhoneLinkKeyStore: Sendable {
         },
         save: { key in
             try KeychainHelper.save(key: KeychainHelper.phoneLinkKeyKey, value: LinkHex.encode(key.secretBytes()))
+        },
+        remove: {
+            try KeychainHelper.delete(key: KeychainHelper.phoneLinkKeyKey)
         })
 }

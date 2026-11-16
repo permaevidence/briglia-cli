@@ -24,9 +24,16 @@ protocol PhoneLinkCarriers: AnyObject {
     /// now: false until its own startup recovery has run, and the texts
     /// then wait in this host (they are not refused and not stored).
     var phoneIntakeIsOpen: Bool { get }
+    /// The same, and whether this call was the text's first acceptance (a
+    /// turn started, queued, or held): false for a resend of a text that
+    /// a store already holds, and for a text that was not taken. A first
+    /// acceptance is what is copied to the assistant's other phones (stage
+    /// S6), once.
+    func savePhoneCarrierReportingFirst(id: String, text: String) async -> (outcome: CarrierOutcome, first: Bool)
     /// A phone was paired just now (the pairing itself, not a recovery
-    /// that finds it): pairing counts as use of the app chat.
-    func phoneWasPaired()
+    /// that finds it): pairing counts as use of the app chat, and the
+    /// other channels are told (stage S6).
+    func phoneWasPaired(_ device: LinkDevice)
     /// The phones a text for the app chat goes to are not the ones they
     /// were (a pairing, a removal, the first look after a start).
     func phoneAudienceChanged()
@@ -34,7 +41,12 @@ protocol PhoneLinkCarriers: AnyObject {
 
 extension PhoneLinkCarriers {
     var phoneIntakeIsOpen: Bool { true }
-    func phoneWasPaired() {}
+    func savePhoneCarrierReportingFirst(id: String, text: String) async -> (outcome: CarrierOutcome, first: Bool) {
+        let outcome = await savePhoneCarrier(id: id, text: text)
+        if case .saved(let what) = outcome, what == .message || what == .queued || what == .held { return (outcome, true) }
+        return (outcome, false)
+    }
+    func phoneWasPaired(_ device: LinkDevice) {}
     func phoneAudienceChanged() {}
 }
 
@@ -64,6 +76,9 @@ enum PhoneLinkRefusal: Error, Equatable {
     /// A text for every phone, and no phone is paired: there is nobody to
     /// write it for (the link would write nothing and say nothing).
     case noPhone
+    /// A reset while a phone's text is inside the assistant or waits for
+    /// it (stage S6): asked again in a moment.
+    case busy
 }
 
 /// What became of something the host was asked to do. Three outcomes, each
@@ -188,6 +203,10 @@ final class PhoneLinkService: ChatChannel {
         var retiredDeliveries: Int
         var markerFailures: Int
         var unknownWraps: Int
+        var mirrored: Int = 0
+        var resets: Int = 0
+        var erasuresOwed: Int = 0
+        var pairingOpen: Bool = false
     }
 
     private let disk: PhoneLinkDisk
@@ -248,12 +267,14 @@ final class PhoneLinkService: ChatChannel {
         var role: LinkEnvelope.Role
         var only: LinkPublicKey?
         var scope: Scope?
+        /// For the copy of a text a phone typed (stage S6): that phone.
+        var typedOn: LinkPublicKey?
     }
 
     /// A send whose own save reported a failure while the files could not
     /// be read back: decided by the next recovery that ends usable, from
     /// the link as recovered, before anything else is written.
-    private var undetermined: (text: String, role: LinkEnvelope.Role, only: LinkPublicKey?, counters: [String: Int64], scope: Scope)?
+    private var undetermined: (text: String, role: LinkEnvelope.Role, only: LinkPublicKey?, counters: [String: Int64], scope: Scope, typedOn: LinkPublicKey?)?
     /// Sends that were refused only because the files were not known, or
     /// because a save failed and nothing was written (see `deliver`).
     private var held: [Kept] = []
@@ -276,6 +297,10 @@ final class PhoneLinkService: ChatChannel {
     /// What a relay set that is no longer this host's still delivered.
     private var retiredDeliveries = 0
     private var markerFailures = 0
+    /// Copies of a phone's text handed to `flush` for another phone.
+    private var mirrored = 0
+    /// Resets of the phone link that were taken (stage S6).
+    private var resets = 0
 
     init(
         disk: PhoneLinkDisk, keys: PhoneLinkKeyStore, loop: EventLoop, clock: PhoneLinkClock,
@@ -418,7 +443,7 @@ final class PhoneLinkService: ChatChannel {
         guard let pending = undetermined else { return }
         undetermined = nil
         if !wasWritten(since: pending.counters, in: link) {
-            held.insert(Kept(text: pending.text, role: pending.role, only: pending.only, scope: pending.scope), at: 0)
+            held.insert(Kept(text: pending.text, role: pending.role, only: pending.only, scope: pending.scope, typedOn: pending.typedOn), at: 0)
         }
     }
 
@@ -432,11 +457,12 @@ final class PhoneLinkService: ChatChannel {
     }
 
     /// Makes the relay set when there is something to hear (a paired
-    /// phone, or an open pairing) and none yet. Lazy start: with nothing
-    /// paired and no pairing open, no relay is dialled.
+    /// phone, an open pairing, or a removed phone that is still owed an
+    /// erase of its chat: stage S6) and none yet. Lazy start: with nothing
+    /// paired, no pairing open and no erase owed, no relay is dialled.
     private func plug() {
         guard set == nil, pause == nil, let secret, let link = machine else { return }
-        guard !link.devices.isEmpty || link.pairingIsOpen(now: clock.now()) else { return }
+        guard !link.devices.isEmpty || link.pairingIsOpen(now: clock.now()) || !link.erasuresOwed.isEmpty else { return }
         let endpoints = (relayAddresses() ?? []).compactMap(configuration.endpoint)
         guard !endpoints.isEmpty else { return }
         let made = RelaySet(endpoints: endpoints, identity: secret, loop: loop, timing: configuration.timing, clock: clock)
@@ -563,7 +589,9 @@ final class PhoneLinkService: ChatChannel {
 
     /// Appends a text to the outgoing log. `only`: for that phone alone.
     @discardableResult
-    func post(_ text: String, role: LinkEnvelope.Role = .assistant, only: LinkPublicKey? = nil) -> PhoneLinkOutcome {
+    func post(
+        _ text: String, role: LinkEnvelope.Role = .assistant, only: LinkPublicKey? = nil, typedOn: LinkPublicKey? = nil
+    ) -> PhoneLinkOutcome {
         guard started else { return .refused(.stopped) }
         guard usable(), var link = machine else { return .refused(.filesNotKnown) }
         let before = counters(link)
@@ -575,7 +603,8 @@ final class PhoneLinkService: ChatChannel {
         if only == nil, link.devices.isEmpty { return .refused(.noPhone) }
         do {
             let effects = try link.post(
-                .chat(text), role: role, to: only.map { .only($0) } ?? .everyDevice, now: clock.now(), entropy: &entropy)
+                .chat(text), role: role, typedOn: typedOn, to: only.map { .only($0) } ?? .everyDevice, now: clock.now(),
+                entropy: &entropy)
             machine = link
             // The entry is committed (its file is the commit). If the save
             // of the counters after it reported a failure, `run` ends the
@@ -592,7 +621,7 @@ final class PhoneLinkService: ChatChannel {
             // none of the kept sends, whose entries would move the same
             // counters.
             guard let recovered = revive() else {
-                undetermined = (text, role, only, before, scope)
+                undetermined = (text, role, only, before, scope, typedOn)
                 return .unknown
             }
             return wasWritten(since: before, in: recovered) ? .taken : .refused(.storage)
@@ -632,10 +661,10 @@ final class PhoneLinkService: ChatChannel {
                 // One kept text for each phone it was for; none for the
                 // phones paired since.
                 if meant.isEmpty { outdatedSends += 1 }
-                held.insert(contentsOf: meant.map { Kept(text: next.text, role: next.role, only: $0.key, scope: scope) }, at: 0)
+                held.insert(contentsOf: meant.map { Kept(text: next.text, role: next.role, only: $0.key, scope: scope, typedOn: next.typedOn) }, at: 0)
                 continue
             }
-            switch post(next.text, role: next.role, only: next.only) {
+            switch post(next.text, role: next.role, only: next.only, typedOn: next.typedOn) {
             case .taken, .unknown:
                 continue
             case .refused(.filesNotKnown), .refused(.storage):
@@ -720,12 +749,27 @@ final class PhoneLinkService: ChatChannel {
         return .success(payload)
     }
 
-    /// Removes a phone.
-    func unpair(_ device: LinkPublicKey) -> PhoneLinkOutcome {
+    /// A pairing code with the relay addresses this assistant uses: the
+    /// saved ones while a phone is paired (it was told those), otherwise
+    /// `defaultRelays` (stage S6).
+    func pairingOffer(name: String, defaultRelays: [String]) -> Result<String, PhoneLinkRefusal> {
+        guard started else { return .failure(.stopped) }
+        var relays = defaultRelays
+        if pause == nil, filesKnown, let link = machine, !link.devices.isEmpty, let saved = relayAddresses(), !saved.isEmpty {
+            relays = saved
+        }
+        return pairingOffer(relays: relays, name: name)
+    }
+
+    /// Removes a phone. `erase` ("Remove and erase", for a lost phone):
+    /// the phone is also told to erase its chat of this assistant, now and
+    /// whenever its key is heard later (the link keeps that duty in its
+    /// pairings file). Without it the chat stays on the phone.
+    func unpair(_ device: LinkPublicKey, erase: Bool = false) -> PhoneLinkOutcome {
         guard started else { return .refused(.stopped) }
         guard usable(), var link = machine else { return .refused(.filesNotKnown) }
         do {
-            let effects = try link.unpair(device, now: clock.now())
+            let effects = try link.unpair(device, erase: erase, now: clock.now())
             machine = link
             run(effects)
             return .taken
@@ -764,6 +808,83 @@ final class PhoneLinkService: ChatChannel {
             guard let recovered = revive() else { return .unknown }
             return recovered.wipeGeneration > before ? .taken : .refused(.storage)
         }
+    }
+
+    /// The phones that are paired, read now; nil while the files are not
+    /// known (the list in memory is then no evidence).
+    func pairedPhones() -> [LinkDevice]? {
+        guard started, usable(), let link = machine else { return nil }
+        return link.devices
+    }
+
+    /// Ends an open pairing offer (the page that showed its code was
+    /// closed). Nothing else changes.
+    func cancelPairingOffer() {
+        guard started, usable(), var link = machine else { return }
+        link.cancelPairing()
+        machine = link
+        suspendIfUnknown()
+    }
+
+    /// A notice for the phones that were already paired when another phone
+    /// was paired or removed (never for `except`). Kept and scoped as every
+    /// text of the channel.
+    func notifyPhones(_ text: String, except: LinkPublicKey?) {
+        guard started, usable(), let link = machine else { return }
+        for device in link.devices where !LinkText.same(device.key.hex, except?.hex ?? "") {
+            try? deliver(text, role: .notice, only: device.key)
+        }
+    }
+
+    /// "Reset phone link" (plan §5.4, stage S6): every pairing, the
+    /// outgoing log, the receipts, the relay list and the assistant's key
+    /// go. The next pairing makes a new key, so every phone sees another
+    /// assistant and starts an empty chat; no phone of before can be heard
+    /// again (its wraps are addressed to a key that no longer exists).
+    ///
+    /// The order is what a crash in the middle is safe under: the pairings
+    /// file first (from then on no old phone is paired, so nothing it
+    /// resends can be admitted against receipts that are gone), then the
+    /// receipts, the outgoing log and the relay list, then the key. A
+    /// failure at any step is reported as it is and the reset can be asked
+    /// again (`unknown`): what was already removed stays removed. It refuses while a
+    /// phone's text is inside the assistant or waits for it (as a wipe
+    /// does); it does not need the files to be readable, which is the
+    /// point of it for an experiment whose files are damaged.
+    ///
+    /// The phones are not told: a reset is for "any doubt", and a farewell
+    /// would need the relays. Their apps show the assistant as not
+    /// reachable; "Remove and erase" first is the way to clear a lost
+    /// phone's chat.
+    func reset() -> PhoneLinkOutcome {
+        guard started else { return .refused(.stopped) }
+        guard !draining, waiting.isEmpty else { return .refused(.busy) }
+        // The link in memory ends here, whatever the files turn out to be.
+        retire()
+        epoch += 1
+        intake = LinkIntake()
+        lostSends += held.count
+        held = []
+        undetermined = nil
+        known = [:]
+        machine = nil
+        secret = nil
+        pause = .failedSave
+        recoverSoon = true
+        for name in [LinkFile.pairings.rawValue, LinkFile.receipts.rawValue, LinkFile.outbox.rawValue, PhoneLinkDisk.relaysFileName] {
+            // (Not a refusal: something may be gone already. The tick
+            // recovers from what the files hold; asking again finishes.)
+            guard (try? disk.remove(name)) != nil else { return .unknown }
+        }
+        guard (try? keys.remove()) != nil else { return .unknown }
+        resets += 1
+        // What the files say now: no key, nothing paired.
+        revive()
+        if audience != [:] {
+            audience = [:]
+            carriers?.phoneAudienceChanged()
+        }
+        return pause == .noKey ? .taken : .unknown
     }
 
     // MARK: The removal gate
@@ -807,7 +928,8 @@ final class PhoneLinkService: ChatChannel {
             undetermined: undetermined != nil, heldSends: held.count, lostSends: lostSends, outdatedSends: outdatedSends,
             refusedSends: refusedSends,
             retiredDeliveries: retiredDeliveries, markerFailures: markerFailures,
-            unknownWraps: intake.unknownWraps)
+            unknownWraps: intake.unknownWraps, mirrored: mirrored, resets: resets,
+            erasuresOwed: machine?.erasuresOwed.count ?? 0, pairingOpen: machine?.pairingIsOpen(now: clock.now()) ?? false)
     }
 
     func relayStatus() async -> RelaySet.Status? {
@@ -921,9 +1043,9 @@ final class PhoneLinkService: ChatChannel {
                 queue += more
             case .notice:
                 break
-            case .paired:
+            case .paired(let device):
                 paired += 1
-                carriers?.phoneWasPaired()
+                carriers?.phoneWasPaired(device)
             case .unpaired:
                 unpaired += 1
             case .counted(let counter):
@@ -993,19 +1115,56 @@ final class PhoneLinkService: ChatChannel {
                 await takeSignIn(item, text, carriers: carriers, epoch: mine)
                 continue
             }
-            let outcome = await carriers.savePhoneCarrier(id: carrierID, text: text)
+            // Who the text is copied to if the assistant takes it: the
+            // phones that are paired now, as it is handed over (looked at
+            // before the wait, not after: a phone paired while the text
+            // was inside the assistant gets nothing from before its
+            // pairing).
+            let audience = machine.map { Scope($0) }
+            let saved = await carriers.savePhoneCarrierReportingFirst(id: carrierID, text: text)
             // The link this piece was working for is gone (a stop, a
             // recovery, a failed save meanwhile): nothing is given to the
             // link in memory. Whatever the core stored is found by the
-            // recovery asked for here.
+            // recovery asked for here. (The copy for the other phones is
+            // not made then: at most once, see `mirror`.)
             guard started, mine == epoch, usable(), var link = machine else {
                 recoverSoon = true
                 continue
             }
-            let effects = link.carrierOutcome(item, outcome, now: clock.now())
+            let effects = link.carrierOutcome(item, saved.outcome, now: clock.now())
             machine = link
             run(effects)
+            if saved.first, let audience { mirror(text, typedOn: item.device, for: audience) }
         }
+    }
+
+    /// The copy of a text a phone typed, for the assistant's other phones
+    /// (plan §5.2: each shows the question next to the answer). Made once,
+    /// at the text's first acceptance, for the phones that were paired
+    /// when the text was handed to the assistant, each under the same rule
+    /// as every kept text: not after a wipe that was taken since, and not
+    /// for a phone that is no longer paired as it was. It goes behind what
+    /// is already kept (a copy never overtakes a kept reply) and is written
+    /// at once when nothing is.
+    ///
+    /// At most once: when the link was recovered while the text was inside
+    /// the assistant, or the process ends between the acceptance and this
+    /// call, the other phones do not get the copy (the sender's resend
+    /// finds the text stored and is not a first acceptance). The text is
+    /// in the assistant's history either way.
+    private func mirror(_ text: String, typedOn sender: LinkPublicKey, for audience: Scope) {
+        let others = audience.audience.keys.filter { !LinkText.same($0, sender.hex) }.sorted()
+        guard !others.isEmpty else { return }
+        for hex in others {
+            guard let key = try? LinkPublicKey(hex: hex) else { continue }
+            if held.count >= Self.maximumHeldSends {
+                held.removeFirst()
+                lostSends += 1
+            }
+            held.append(Kept(text: text, role: .user, only: key, scope: audience, typedOn: sender))
+            mirrored += 1
+        }
+        flush()
     }
 
     /// A sign-in address typed as text: an effect, recorded as begun in

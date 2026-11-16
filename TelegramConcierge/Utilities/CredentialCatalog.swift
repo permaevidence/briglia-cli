@@ -33,6 +33,12 @@ enum CredentialCatalog {
     struct Entry {
         let key: String
         let treatment: Treatment
+        /// Edit protection, a property of its own (phone plan §11.4, stage
+        /// S6): the key's field in the harness secret store is masked on
+        /// `read_file` and cannot be changed by the agent's file tools.
+        /// Masking (`treatment == .redact`) is the other property: the
+        /// labelled service keys are masked and stay editable.
+        var editProtected = false
     }
 
     /// A key family whose members are constructed at runtime (prefix match).
@@ -96,12 +102,15 @@ enum CredentialCatalog {
 
     static let entries: [Entry] = [
         // Telegram pairing
-        Entry(key: KeychainHelper.telegramBotTokenKey, treatment: .redact),
+        Entry(key: KeychainHelper.telegramBotTokenKey, treatment: .redact, editProtected: true),
         // Phone link (experimental). PROVISIONAL DEFAULT, the owner may
-        // change it (phone plan §11.4): masked like the bot token. Edit
-        // protection is stage S6. The key exists only once a phone pairing
-        // was offered with the experimental switch on.
-        Entry(key: KeychainHelper.phoneLinkKeyKey, treatment: .redact),
+        // change it (phone plan §11.4): masked and edit-protected like the
+        // bot token (whoever holds it can read and impersonate the app
+        // chat). This extends the redaction scope the owner fixed on
+        // 2026-09-02 by one item; a reversal is this entry plus the
+        // expected sets of the secret-store selftest. The key exists only
+        // once a phone pairing was offered with the experimental switch on.
+        Entry(key: KeychainHelper.phoneLinkKeyKey, treatment: .redact, editProtected: true),
         Entry(key: KeychainHelper.telegramChatIdKey, treatment: .notSecret),
         Entry(key: KeychainHelper.telegramBotUsernameKey, treatment: .notSecret),
         Entry(key: KeychainHelper.assistantGreetingPendingKey, treatment: .notSecret),
@@ -266,6 +275,12 @@ enum CredentialCatalog {
     static var redactedKeys: [String] {
         entries.filter { $0.treatment == .redact }.map(\.key)
     }
+
+    /// Keys whose field in the harness secret store the agent's file tools
+    /// may not change, in catalogue order (the bot token first).
+    static var editProtectedKeys: [String] {
+        entries.filter { $0.editProtected }.map(\.key)
+    }
 }
 
 /// Rules for the harness's own secret store (`secrets.json` under the config
@@ -307,10 +322,33 @@ enum HarnessSecretStore {
         return token
     }
 
-    /// The store's text with the Telegram token value replaced by the placeholder.
+    /// The stored value of an edit-protected key, when it is long enough
+    /// to be matched as a secret.
+    private static func storedValue(_ key: String) -> String? {
+        guard let value = KeychainHelper.load(key: key), value.count >= minimumSecretLength else { return nil }
+        return value
+    }
+
+    /// The edit-protected keys other than the bot token (today: the phone
+    /// link key). The bot token keeps its own code path and its own words,
+    /// unchanged; these follow the catalogue.
+    private static var otherProtectedKeys: [String] {
+        CredentialCatalog.editProtectedKeys.filter { $0 != KeychainHelper.telegramBotTokenKey }
+    }
+
+    private static func owner(of key: String) -> String {
+        key == KeychainHelper.phoneLinkKeyKey ? "the phone app's pairing (`briglia menu`, reset phone link)" : "Briglia"
+    }
+
+    /// The store's text with the Telegram token value replaced by the
+    /// placeholder, and likewise every other edit-protected value.
     static func maskedForRead(_ text: String) -> String {
-        guard let token = storedToken() else { return text }
-        return text.replacingOccurrences(of: token, with: tokenPlaceholder)
+        var masked = text
+        if let token = storedToken() { masked = masked.replacingOccurrences(of: token, with: tokenPlaceholder) }
+        for key in otherProtectedKeys {
+            if let value = storedValue(key) { masked = masked.replacingOccurrences(of: value, with: "\(placeholderPrefix)\(key)]") }
+        }
+        return masked
     }
 
     /// Reason to refuse an in-place edit of the store, or nil when the edit is
@@ -390,6 +428,9 @@ enum HarnessSecretStore {
         if before?[key] != after[key] {
             return "edit refused: the result changes the Telegram bot token entry of Briglia's secret store (the edit overlapped the token or its field name). The token is managed by /switchbot (and `briglia setup`); every other field of this file can be edited one at a time."
         }
+        for other in otherProtectedKeys where before?[other] != after[other] {
+            return "edit refused: the result changes the \(other) entry of Briglia's secret store (the edit overlapped the value or its field name). It is managed by \(owner(of: other)); every other field of this file can be edited one at a time."
+        }
         return nil
     }
 
@@ -399,6 +440,13 @@ enum HarnessSecretStore {
         for text in texts {
             if text.contains(fieldMarker) || (token.map { text.contains($0) } ?? false) {
                 return "edit refused: this change touches the Telegram bot token field of Briglia's secret store. The token is managed by /switchbot (and `briglia setup`); every other field of this file can be edited one at a time."
+            }
+        }
+        for key in otherProtectedKeys {
+            let marker = "\"\(key)\""
+            let value = storedValue(key)
+            for text in texts where text.contains(marker) || (value.map { text.contains($0) } ?? false) {
+                return "edit refused: this change touches the \(key) field of Briglia's secret store. It is managed by \(owner(of: key)); every other field of this file can be edited one at a time."
             }
         }
         return nil

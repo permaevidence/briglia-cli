@@ -332,3 +332,6 @@ h2.section { font-size: 19px; margin: 26px 0 4px; letter-spacing: -.005em; }
 .chip { font: inherit; font-size: 14px; padding: 7px 14px; border-radius: 999px; border: 1.5px solid var(--line); background: var(--card); color: var(--soft); cursor: pointer; }
 .chip.on { border-color: var(--accent-2); color: var(--accent); background: var(--accent-soft); font-weight: 600; }
 .check { display: flex; gap: 10px; align-items: center; margin: 4px 0 18px; color: var(--soft); }
+/* Phone app card (experimental phone channel). */
+.codebox { width: 100%; max-width: 420px; font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; border: 1.5px solid var(--line); border-radius: 10px; padding: 8px 10px; background: var(--card); color: inherit; resize: none; overflow-wrap: anywhere; }
+#phone-qr { border-radius: 10px; border: 1.5px solid var(--line); background: #fff; max-width: 100%; height: auto; }

@@ -290,10 +290,20 @@ extension ConversationManager {
         case "/board", "/bacheca":
             await handleBoardCommand()
             return true
+        // Experimental phone channel (stage S6): with the switch off these
+        // words are not commands, as before.
+        case "/phones" where PhoneExperiment.isEnabled(), "/telefoni" where PhoneExperiment.isEnabled():
+            await handlePhonesCommand()
+            return true
+        case "/unpair" where PhoneExperiment.isEnabled():
+            await handleUnpairCommand(commandArgument(from: text), fromTelegram: Self.telegramReplyScope?.isOpen == true)
+            return true
         case "/commands", "/comandi":
             var list = ChatCommandRegistry.commandsListText()
             // Several assistants (§28): listed only while they are available.
             if CoordinationMode.active { list += "\n\n" + ChatCommandRegistry.assistantsCommandLines(isDefault: AssistantProfile.isDefault) }
+            // Experimental phone channel: listed only with the switch on.
+            if PhoneExperiment.isEnabled() { list += "\n\n" + Self.phoneCommandLines }
             try? await sendText(list)
             return true
         case "/continua", "/continue":

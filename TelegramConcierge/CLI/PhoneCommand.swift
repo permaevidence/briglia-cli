@@ -1,0 +1,154 @@
+import ArgumentParser
+import Foundation
+
+/// `briglia phone …` (experimental phone channel, stage S6; hidden, and
+/// refused without the experimental switch): pair a phone, list the phones,
+/// remove one, reset the phone link. Every action is done by the running
+/// Briglia, which owns the phone link and its relay connections; this
+/// command asks it over the owner socket (peer-UID verified) and prints
+/// the answer. With no Briglia running there is nothing to ask: the
+/// command says so.
+struct PhoneCommand: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "phone",
+        abstract: "Pair and manage phones of the Briglia app (experimental)",
+        shouldDisplay: false
+    )
+
+    @Argument(help: "pair | list | status | unpair <name or id> | reset")
+    var action: String = "list"
+
+    @Argument(help: "For unpair: the phone's name or id")
+    var phone: [String] = []
+
+    @Flag(name: .long, help: "With unpair: also erase the phone's chat when it is next online (for a lost phone)")
+    var erase = false
+
+    @Flag(name: .long, help: "With reset: do not ask for confirmation")
+    var yes = false
+
+    @Flag(name: .long, help: "With pair: print the code and return at once, without waiting for the phone")
+    var noWait = false
+
+    static let notRunning = "Briglia is not running. Start it (briglia, or briglia menu), then try again: the running Briglia pairs and manages the phones."
+
+    /// One request to the running Briglia; nil (after saying why) when it
+    /// cannot be asked.
+    static func ask(_ request: [String: Any], timeout: Double = 20) -> [String: Any]? {
+        var body = request
+        body["type"] = "phone"
+        do {
+            return try OwnerSocket.request(body, timeout: timeout)
+        } catch OwnerSocket.Failure.unavailable {
+            print(notRunning)
+        } catch OwnerSocket.Failure.nack(let why) {
+            print(why.contains("unknown request type")
+                ? "The running Briglia was started without the phone app (\(PhoneExperiment.key)=1). Restart it with the switch on."
+                : why)
+        } catch {
+            print("The running Briglia did not answer. Try again.")
+        }
+        return nil
+    }
+
+    static func phones(_ reply: [String: Any]) -> [(id: String, name: String, pairedAt: Double)] {
+        let status = reply["status"] as? [String: Any] ?? [:]
+        return (status["phones"] as? [[String: Any]] ?? []).compactMap { entry in
+            guard let id = entry["id"] as? String, let name = entry["name"] as? String else { return nil }
+            return (id, name, (entry["paired_at"] as? NSNumber)?.doubleValue ?? 0)
+        }
+    }
+
+    static func printList(_ reply: [String: Any]) {
+        let status = reply["status"] as? [String: Any] ?? [:]
+        if status["known"] as? Bool == false {
+            print("The list of phones cannot be read right now. Try again in a moment.")
+            return
+        }
+        let list = phones(reply)
+        guard !list.isEmpty else {
+            print("No phone is paired. Pair one with: briglia phone pair")
+            return
+        }
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        for phone in list {
+            print("\(phone.name)  (id \(phone.id))  paired \(formatter.string(from: Date(timeIntervalSince1970: phone.pairedAt)))")
+        }
+        if let owed = (status["erase_owed"] as? NSNumber)?.intValue, owed > 0 {
+            print("\(owed) removed phone(s) will erase their chat the next time they are online.")
+        }
+    }
+
+    func run() async throws {
+        AdaCLI.prepareIO()
+        guard PhoneExperiment.isEnabled() else {
+            print("✖ The phone app is not available in this version yet.")
+            throw ExitCode(2)
+        }
+        switch action {
+        case "list", "status":
+            guard let reply = Self.ask(["action": "status"]) else { throw ExitCode(1) }
+            Self.printList(reply)
+        case "pair":
+            try await pair()
+        case "unpair":
+            let word = phone.joined(separator: " ")
+            guard !word.isEmpty else {
+                print("Say which phone: briglia phone unpair <name or id> [--erase]")
+                throw ExitCode(2)
+            }
+            guard let reply = Self.ask(["action": "unpair", "phone": word, "erase": erase]) else { throw ExitCode(1) }
+            print(reply["message"] as? String ?? "")
+            if reply["ok"] as? Bool != true { throw ExitCode(1) }
+        case "reset":
+            if !yes {
+                print("Reset the phone link? Every phone is removed and has to be paired again, and each starts an empty chat.")
+                print("Type yes to go on: ", terminator: "")
+                guard readLine()?.trimmingCharacters(in: .whitespaces).lowercased() == "yes" else {
+                    print("Nothing was changed.")
+                    return
+                }
+            }
+            guard let reply = Self.ask(["action": "reset"]) else { throw ExitCode(1) }
+            print(reply["message"] as? String ?? "")
+            if reply["ok"] as? Bool != true { throw ExitCode(1) }
+        default:
+            print("Usage: briglia phone pair | list | unpair <name or id> [--erase] | reset")
+            throw ExitCode(2)
+        }
+    }
+
+    private func pair() async throws {
+        guard let before = Self.ask(["action": "status"]) else { throw ExitCode(1) }
+        let known = Set(Self.phones(before).map(\.id))
+        guard let reply = Self.ask(["action": "pair"]) else { throw ExitCode(1) }
+        guard reply["ok"] as? Bool == true, let payload = reply["payload"] as? String else {
+            print(reply["message"] as? String ?? "The pairing code could not be made.")
+            throw ExitCode(1)
+        }
+        if let matrix = QRCode.encode(payload) {
+            print("")
+            for line in matrix.terminalLines() { print(line) }
+            print("")
+        }
+        print("Open the Briglia app on the phone and scan this code. It works once, for 10 minutes.")
+        print("No camera? Copy this text into the app instead:")
+        print(payload)
+        print("This phone starts a new chat. Earlier messages stay on the phone they were sent to.")
+        guard !noWait else { return }
+        let expires = (reply["expires_at"] as? NSNumber)?.doubleValue ?? Date().timeIntervalSince1970 + 600
+        while Date().timeIntervalSince1970 < expires {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard let now = Self.ask(["action": "status"], timeout: 5) else { throw ExitCode(1) }
+            if let joined = Self.phones(now).first(where: { !known.contains($0.id) }) {
+                print("✔ Paired: \(joined.name) (id \(joined.id)).")
+                return
+            }
+            let status = now["status"] as? [String: Any] ?? [:]
+            if status["pairing_open"] as? Bool != true { break }
+        }
+        print("The code is no longer valid. Run briglia phone pair again for a new one.")
+        throw ExitCode(1)
+    }
+}

@@ -18,9 +18,12 @@ import NIOPosix
 // only there, for as long as a phone can get it (`ambientAddress`, which
 // looks at the phone link wherever a destination is chosen).
 //
-// What these stages do not do (later stages): pairing surfaces, the
-// lifecycle commands, typed requests, files and voice, the fallback to
-// Telegram for a text no phone picked up (S11).
+// Pairing, the list of phones, their removal and "reset phone link" (stage
+// S6) are in ConversationManager+PhonePairing.swift.
+//
+// What these stages do not do (later stages): the lifecycle commands, typed
+// requests, files and voice, the fallback to Telegram for a text no phone
+// picked up (S11).
 
 extension ConversationManager: PhoneLinkCarriers {
     /// Selftests only: how the next phone link created in this process is
@@ -49,7 +52,7 @@ extension ConversationManager: PhoneLinkCarriers {
             disk: PhoneLinkDisk(directory: appFolder), keys: .secretStore,
             loop: MultiThreadedEventLoopGroup.singleton.any(),
             clock: Self.phoneLinkClockForTesting ?? PhoneLinkClock(),
-            configuration: Self.phoneLinkConfigurationForTesting ?? PhoneLinkService.Configuration(),
+            configuration: Self.phoneLinkConfigurationForTesting ?? Self.phoneLinkProductionConfiguration(),
             carriers: self)
         phoneLink = service
         channels[.phone] = service
@@ -99,12 +102,6 @@ extension ConversationManager: PhoneLinkCarriers {
     /// S5a's) take the phone's texts without a startup.
     nonisolated(unsafe) static var phoneIntakeIgnoresStartupForTesting = false
 
-    /// Pairing counts as use of the app chat (plan §3.4; a provisional
-    /// default the owner may change: this one call).
-    func phoneWasPaired() {
-        noteUserActivity(on: PhoneLinkService.address)
-    }
-
     /// A notice that was queued for the app chat as it was is not sent to
     /// the app chat as it is now: the channel generation moves, as it
     /// does for Telegram when the bot changes.
@@ -141,13 +138,23 @@ extension ConversationManager: PhoneLinkCarriers {
     /// are being swapped), the phone is answered `unresolved`, and its
     /// resend is a lookup.
     func savePhoneCarrier(id: String, text: String) async -> CarrierOutcome {
-        guard let carrier = UUID(uuidString: id) else { return .saved(.refused(code: "carrier")) }
-        guard !admissionPaused, !isRestoringMind else { return .uncertain }
+        await savePhoneCarrierReportingFirst(id: id, text: text).outcome
+    }
+
+    /// The same, and whether this call was the text's first acceptance
+    /// (stage S6: that is when the text is copied to the other phones).
+    func savePhoneCarrierReportingFirst(id: String, text: String) async -> (outcome: CarrierOutcome, first: Bool) {
+        guard let carrier = UUID(uuidString: id) else { return (.saved(.refused(code: "carrier")), false) }
+        guard !admissionPaused, !isRestoringMind else { return (.uncertain, false) }
         // (Custody of what an earlier process queued is looked at where the
         // queue file is written: the busy branch of `acceptInbound`, for
         // every item under the carrier rule, and `persistPendingMidTurnQueue`.
         // A text that would have replaced it comes back `saveUncertain`.)
-        let message = Message(id: carrier, role: .user, content: text, originChannel: PhoneLinkService.address)
+        // (Stage S6: never stamped at or before the last reset of the phone
+        // link, whatever the clock says: `isProtectedPhoneCarrier`.)
+        var stamp = Date()
+        if let released = phoneCarriersReleasedThrough, stamp <= released { stamp = released.addingTimeInterval(0.001) }
+        let message = Message(id: carrier, role: .user, content: text, timestamp: stamp, originChannel: PhoneLinkService.address)
         let acceptance = await acceptInbound(InboundItem(message: message, requireSavedCarrier: true), via: phoneInboundTransport)
         // Routing (S5b): a text the assistant took counts as use of the
         // app chat. Only a first acceptance: a resend of a text that is
@@ -162,25 +169,25 @@ extension ConversationManager: PhoneLinkCarriers {
         }
         switch acceptance {
         case .startedTurn(saved: true):
-            return .saved(.message)
+            return (.saved(.message), true)
         case .queuedForRunningTurn(saved: true):
-            return .saved(.queued)
+            return (.saved(.queued), true)
         case .heldUntilHistoryLoads:
-            return .saved(.held)
+            return (.saved(.held), true)
         case .alreadyStored:
             // A store already holds it (a copy a restart loaded, or an
             // earlier acceptance whose outcome never reached the link).
             if pendingMidTurnMessages.contains(where: { $0.id == carrier }) {
-                return .saved(historyLoadFailure != nil ? .held : .queued)
+                return (.saved(historyLoadFailure != nil ? .held : .queued), false)
             }
-            return .saved(.message)
+            return (.saved(.message), false)
         case .notSaved, .refused:
-            return .notSaved
+            return (.notSaved, false)
         case .saveUncertain:
-            return .uncertain
+            return (.uncertain, false)
         case .startedTurn(saved: false), .queuedForRunningTurn(saved: false):
             // Not reachable under the carrier rule; never reported as saved.
-            return .uncertain
+            return (.uncertain, false)
         }
     }
 
@@ -305,19 +312,22 @@ extension ConversationManager: PhoneLinkCarriers {
     /// whether the phone still holds such a message unconfirmed and will
     /// send it again; if the message had left the stores by then, the
     /// text would be taken a second time (a turn, with its tools). So the
-    /// messages a phone sent stay where they are. The way out today is to
-    /// run the phone link again (the switch on, the key present); a reset
-    /// command comes with stages S6/S7.
+    /// messages a phone sent stay where they are. Two ways out: run the
+    /// phone link again (the switch on, the key present), or "reset phone
+    /// link" (stage S6, with the switch on), after which the messages
+    /// stored before it are not held any more (`isProtectedPhoneCarrier`).
     static let phoneNoAuthorityRefusal =
-        "messages from the phone app are in this conversation and the phone link is not running (the experimental switch is off, or there is no phone key); they stay until it runs again"
+        "messages from the phone app are in this conversation and the phone link is not running (the experimental switch is off, or there is no phone key); they stay until it runs again or the phone link is reset"
 
-    /// Whether a message of a phone is loaded: in history, in the queue in
-    /// memory, or in a queue file that this process has not yet written or
-    /// recovered. Memory and the manager's own queue file only.
+    /// Whether a message of a phone that the rule still holds is loaded:
+    /// in history, in the queue in memory, or in a queue file that this
+    /// process has not yet written or recovered. Memory, the manager's own
+    /// queue file and (only when such a message is there) the preference
+    /// that says when the phone link was last reset.
     private func holdsLoadedPhoneCarrier() -> Bool {
-        if Self.holdsPhoneCarrier(messages) || Self.holdsPhoneCarrier(pendingMidTurnMessages) { return true }
+        if messages.contains(where: isProtectedPhoneCarrier) || pendingMidTurnMessages.contains(where: isProtectedPhoneCarrier) { return true }
         guard midTurnQueueFileLeadsMemory, case .readable(let onDisk) = readHeldQueueFile() else { return false }
-        return Self.holdsPhoneCarrier(onDisk)
+        return onDisk.contains(where: isProtectedPhoneCarrier)
     }
 
     /// Asked before history is replaced whole (a wipe, a Mind import): nil
@@ -353,7 +363,9 @@ extension ConversationManager: PhoneLinkCarriers {
     func phoneCarrierRemovalRefusal(of removed: [Message]) -> String? {
         let carriers = removed.filter(Self.isPhoneCarrier)
         guard !carriers.isEmpty else { return nil }
-        guard let phoneLink = phoneReceiptAuthority else { return Self.phoneNoAuthorityRefusal }
+        guard let phoneLink = phoneReceiptAuthority else {
+            return carriers.contains(where: isProtectedPhoneCarrier) ? Self.phoneNoAuthorityRefusal : nil
+        }
         switch phoneLink.removalGate() {
         case .clear:
             return nil

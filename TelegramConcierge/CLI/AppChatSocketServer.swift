@@ -620,6 +620,15 @@ final class AppChatSocketServer {
                 client.send(event)
             }
 
+        // Experimental phone channel (stage S6): `briglia phone …` asks the
+        // running assistant, which owns the phone link. With the switch
+        // off this is not a request type, as before.
+        case "phone" where PhoneExperiment.isEnabled():
+            var event = manager.phoneRemote(object)
+            event["type"] = "phone_result"
+            if let ref { event["ref"] = ref }
+            client.send(event)
+
         case "ping":
             var event: [String: Any] = ["type": "pong"]
             if let ref { event["ref"] = ref }

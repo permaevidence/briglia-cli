@@ -1,0 +1,131 @@
+import Foundation
+
+/// The pairing code a menu page is showing.
+struct MenuPhoneCode {
+    let payload: String
+    let expiresAt: Int64
+    let qr: [String]
+    /// The phones that were paired when the code was made (their ids): a
+    /// new one in the list is the phone that used it.
+    let before: [String]
+}
+
+/// The side effects of the menu's Phone app card (experimental phone
+/// channel, stage S6), behind closures so the selftest drives the page
+/// flows with fakes.
+///
+/// Pairing starts only on the computer, and only while Briglia runs: the
+/// running assistant owns the phone link and its relay connections, and the
+/// live menu (served by that assistant) asks it directly. A menu opened
+/// while Briglia is stopped shows the card and says so.
+struct MenuPhoneEnvironment {
+    /// The card is shown: the experimental switch is on, and this is not a
+    /// settings page opened for another assistant.
+    var enabled: () -> Bool = { PhoneExperiment.isEnabled() && !MenuChild.active }
+    /// The running assistant's phone surface
+    /// (`ConversationManager.phoneRemote`); nil when no assistant runs.
+    var remote: (([String: Any]) -> [String: Any])?
+}
+
+extension MenuWorkflow {
+    /// The `phone` block of the page status (nil when hidden).
+    func phoneStatus() -> [String: Any]? {
+        guard env.phone.enabled() else { return nil }
+        guard let remote = env.phone.remote else {
+            phoneCode = nil
+            return ["running": false]
+        }
+        var out = (remote(["action": "status"])["status"] as? [String: Any]) ?? [:]
+        out["running"] = true
+        if let code = phoneCode {
+            let open = out["pairing_open"] as? Bool ?? false
+            let ids = ((out["phones"] as? [[String: Any]]) ?? []).compactMap { $0["id"] as? String }
+            if let joined = ids.first(where: { !code.before.contains($0) }) {
+                // The code was used: the page says which phone it was.
+                phoneCode = nil
+                out["just_paired"] = joined
+            } else if !open || Int64(now().timeIntervalSince1970) >= code.expiresAt {
+                phoneCode = nil
+                out["code_ended"] = true
+            } else {
+                out["code"] = ["payload": code.payload, "expires_at": code.expiresAt, "qr": code.qr,
+                               "seconds_left": max(0, code.expiresAt - Int64(now().timeIntervalSince1970))] as [String: Any]
+            }
+        }
+        return out
+    }
+
+    /// The page's words for a refusal of the assistant, in its language;
+    /// the assistant's own (English) words for anything it has no
+    /// translation for.
+    private func phoneRefusalText(_ reply: [String: Any]) -> String {
+        switch reply["code"] as? String ?? "" {
+        case "restoring":
+            return L("Briglia is replacing its memory right now. Try again in a moment.",
+                     "Briglia sta sostituendo la sua memoria. Riprova tra un momento.")
+        case "updating":
+            return L("Briglia is updating. Try again in a moment.", "Briglia si sta aggiornando. Riprova tra un momento.")
+        case "files":
+            return L("The list of phones cannot be read right now. Try again in a moment.",
+                     "L\u{2019}elenco dei telefoni non si pu\u{00f2} leggere in questo momento. Riprova tra un momento.")
+        case "storage":
+            return L("Could not save to disk. Nothing was changed. Try again.",
+                     "Non sono riuscita a salvare su disco. Non \u{00e8} cambiato nulla. Riprova.")
+        case "busy":
+            return L("A message from the phone is arriving right now. Try again in a moment.",
+                     "Sta arrivando un messaggio dal telefono. Riprova tra un momento.")
+        case "too_many":
+            return L("No more phones can be paired. Remove one first.", "Non si possono abbinare altri telefoni. Rimuovine prima uno.")
+        case "gone":
+            return L("That phone is not paired any more.", "Quel telefono non \u{00e8} pi\u{00f9} abbinato.")
+        case "unknown_outcome":
+            return L("The disk reported a problem and the result is not certain. Look at the list again in a moment.",
+                     "Il disco ha segnalato un problema e il risultato non \u{00e8} certo. Riguarda l\u{2019}elenco tra un momento.")
+        default:
+            return (reply["message"] as? String) ?? L("Something went wrong. Try again.", "Qualcosa \u{00e8} andato storto. Riprova.")
+        }
+    }
+
+    /// The Phone app card's actions; nil for any other action.
+    func performPhoneAction(_ action: String, _ body: [String: Any]) -> (Bool, String?)? {
+        guard ["phone_pair", "phone_pair_cancel", "phone_remove", "phone_reset"].contains(action) else { return nil }
+        guard env.phone.enabled() else { return (false, nil) }
+        guard let remote = env.phone.remote else {
+            return (false, L("Briglia is not running. Start it (top right), then pair the phone.",
+                             "Briglia non \u{00e8} in funzione. Avviala (in alto a destra), poi abbina il telefono."))
+        }
+        switch action {
+        case "phone_pair":
+            let before = ((remote(["action": "status"])["status"] as? [String: Any])?["phones"] as? [[String: Any]] ?? [])
+                .compactMap { $0["id"] as? String }
+            let reply = remote(["action": "pair"])
+            guard reply["ok"] as? Bool == true, let payload = reply["payload"] as? String, let expires = reply["expires_at"] as? Int64,
+                  let qr = reply["qr"] as? [String] else {
+                phoneCode = nil
+                return (false, phoneRefusalText(reply))
+            }
+            phoneCode = MenuPhoneCode(payload: payload, expiresAt: expires, qr: qr, before: before)
+            return (true, nil)
+        case "phone_pair_cancel":
+            phoneCode = nil
+            _ = remote(["action": "pair_cancel"])
+            return (true, nil)
+        case "phone_remove":
+            let erase = body["erase"] as? Bool ?? false
+            let name = str(body, "name")
+            let reply = remote(["action": "unpair", "phone": str(body, "id"), "erase": erase])
+            guard reply["ok"] as? Bool == true else { return (false, phoneRefusalText(reply)) }
+            return (true, erase
+                ? L("Removed \u{201c}\(name)\u{201d}. Its chat will be erased the next time that phone is online.",
+                    "\u{201c}\(name)\u{201d} \u{00e8} stato rimosso. La sua chat verr\u{00e0} cancellata la prossima volta che quel telefono sar\u{00e0} online.")
+                : L("Removed \u{201c}\(name)\u{201d}. The chat stays readable on that phone.",
+                    "\u{201c}\(name)\u{201d} \u{00e8} stato rimosso. La chat resta leggibile su quel telefono."))
+        default:
+            phoneCode = nil
+            let reply = remote(["action": "reset"])
+            guard reply["ok"] as? Bool == true else { return (false, phoneRefusalText(reply)) }
+            return (true, L("The phone link was reset. Every phone was removed; pair them again to use the app.",
+                            "Il collegamento con i telefoni \u{00e8} stato azzerato. Tutti i telefoni sono stati rimossi: abbinali di nuovo per usare l\u{2019}app."))
+        }
+    }
+}

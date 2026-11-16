@@ -309,6 +309,7 @@
       childNote(),
       missing.length ? null : paused,
       assistantsSection(),
+      phoneSection(),
       securityNote(),
       lanesSection(),
       h('h2', { class: 'section', text: T('Other settings', 'Altre impostazioni') }),
@@ -324,6 +325,129 @@
         ? T('Start (top right) runs Briglia in the background and at every startup of this computer. Stop keeps it off, also after a restart.', 'Avvia (in alto a destra) fa funzionare Briglia in background e a ogni accensione del computer. Ferma lo tiene spento, anche dopo un riavvio.')
         : T('Start (top right) runs Briglia in the Terminal window you opened this from.', 'Avvia (in alto a destra) fa funzionare Briglia nella finestra del Terminale da cui hai aperto questa pagina.') }),
     ];
+  }
+
+  // ---------- Phone app (experimental phone channel, stage S6) ----------
+  // Present only when the status has a `phone` block (the experimental
+  // switch is on). Pairing starts here, on the computer: the phone scans
+  // the code. Everything is done by the running Briglia.
+  var phoneConfirm = null;      // { kind: 'remove' | 'erase' | 'reset', id, name }
+  function qrPicture(rows) {
+    var ns = 'http://www.w3.org/2000/svg', quiet = 4, side = rows.length + 2 * quiet;
+    var s = document.createElementNS(ns, 'svg');
+    s.setAttribute('viewBox', '0 0 ' + side + ' ' + side); s.setAttribute('width', '264'); s.setAttribute('height', '264');
+    s.setAttribute('id', 'phone-qr'); s.setAttribute('role', 'img'); s.setAttribute('shape-rendering', 'crispEdges');
+    var back = document.createElementNS(ns, 'rect');
+    back.setAttribute('width', String(side)); back.setAttribute('height', String(side)); back.setAttribute('fill', '#ffffff');
+    s.appendChild(back);
+    var d = '';
+    rows.forEach(function (row, y) {
+      for (var x = 0; x < row.length; x++) if (row.charAt(x) === '1') d += 'M' + (x + quiet) + ' ' + (y + quiet) + 'h1v1h-1z';
+    });
+    var dark = document.createElementNS(ns, 'path');
+    dark.setAttribute('d', d); dark.setAttribute('fill', '#000000');
+    s.appendChild(dark);
+    return s;
+  }
+  function phoneDate(seconds) {
+    var d = new Date(seconds * 1000);
+    function two(n) { return (n < 10 ? '0' : '') + n; }
+    return d.getFullYear() + '-' + two(d.getMonth() + 1) + '-' + two(d.getDate());
+  }
+  function phoneSection() {
+    var P = S.phone;
+    if (!P) return null;
+    var title = h('h2', { class: 'section', text: T('Phone app', 'App per il telefono') });
+    var lead = h('p', { class: 'small', text: T('Talk to Briglia from the Briglia app on your phone. You pair a phone here: it scans a code shown on this screen.',
+      'Parla con Briglia dall’app Briglia sul telefono. Il telefono si abbina qui: inquadra un codice mostrato su questo schermo.') });
+    if (!P.running) {
+      return h('div', { class: 'assistants', id: 'phone-section' }, [title, lead,
+        h('div', { class: 'notice info' }, [T('Briglia is not running. Start it (top right) to pair a phone or to see your phones.',
+          'Briglia non è in funzione. Avviala (in alto a destra) per abbinare un telefono o vedere i tuoi telefoni.')])]);
+    }
+    var phones = P.phones || [];
+    var held = P.held ? h('div', { class: 'notice warn' }, [P.held === 'updating'
+      ? T('Briglia is updating; phones can be changed again in a moment.', 'Briglia si sta aggiornando; tra un momento potrai di nuovo modificare i telefoni.')
+      : T('Briglia is replacing its memory right now; phones can be changed again in a moment.', 'Briglia sta sostituendo la sua memoria; tra un momento potrai di nuovo modificare i telefoni.')]) : null;
+    var unknown = P.known === false ? h('div', { class: 'notice warn' }, [T('The list of phones cannot be read right now. It is tried again by itself.',
+      'L’elenco dei telefoni non si può leggere in questo momento. Riprovo da sola.')]) : null;
+    var kids = [title, lead, notice('phone'), held, unknown];
+    if (P.just_paired) {
+      var who = phones.filter(function (p) { return p.id === P.just_paired; })[0];
+      local.phone = { notice: { kind: 'ok', text: T('Paired: ', 'Abbinato: ') + (who ? who.name : P.just_paired) + '. ' +
+        T('This phone starts a new chat.', 'Questo telefono inizia una chat nuova.') } };
+      kids[2] = notice('phone');
+    } else if (P.code_ended) {
+      local.phone = { notice: { kind: 'info', text: T('The code is no longer valid. Make a new one to pair a phone.', 'Il codice non è più valido. Creane uno nuovo per abbinare un telefono.') } };
+      kids[2] = notice('phone');
+    }
+    if (P.code) {
+      var left = P.code.seconds_left || 0;
+      var box = h('textarea', { id: 'phone-code-text', readonly: true, rows: '3', class: 'codebox' }, []);
+      box.value = P.code.payload;
+      kids.push(h('div', { class: 'acard on', id: 'phone-pairing' }, [
+        h('div', { class: 'top' }, [h('span', { class: 'ttl', text: T('Scan this code with the Briglia app', 'Inquadra questo codice con l’app Briglia') })]),
+        qrPicture(P.code.qr || []),
+        h('div', { class: 'val', text: T('The code works once, for ', 'Il codice vale una volta sola, ancora per ') + Math.floor(left / 60) + ':' + (left % 60 < 10 ? '0' : '') + (left % 60) + T(' more minutes.', ' minuti.') }),
+        h('div', { class: 'small', text: T('This phone starts a new chat. Earlier messages stay on the phone they were sent to.',
+          'Questo telefono inizia una chat nuova. I messaggi precedenti restano sul telefono a cui erano stati inviati.') }),
+        h('div', { class: 'small', text: T('No camera? Copy this text into the app instead:', 'Niente fotocamera? Copia questo testo nell’app:') }),
+        box,
+        h('div', { class: 'acts' }, [h('button', { class: 'btn ghost small', type: 'button', id: 'phone-pair-cancel', disabled: inflight > 0,
+          onclick: function () { act('phone_pair_cancel', {}, 'phone'); } }, [T('Cancel', 'Annulla')])]),
+      ]));
+    }
+    if (phones.length) {
+      kids.push(h('div', { class: 'acards', id: 'phone-list' }, phones.map(function (p) {
+        var confirming = phoneConfirm && phoneConfirm.id === p.id;
+        var body = [h('div', { class: 'top' }, [h('span', { class: 'ttl', text: p.name }), h('span', { class: 'badge ok', text: T('Paired', 'Abbinato') })]),
+          h('div', { class: 'val', text: T('Since ', 'Dal ') + phoneDate(p.paired_at) + ' · id ' + p.id })];
+        if (confirming) {
+          body.push(h('div', { class: 'small', text: phoneConfirm.kind === 'erase'
+            ? T('Remove this phone and erase its chat? For a lost phone: the chat on it is erased the next time that phone is online.',
+                'Rimuovere questo telefono e cancellare la sua chat? Per un telefono smarrito: la chat viene cancellata la prossima volta che quel telefono è online.')
+            : T('Remove this phone? It stops receiving messages. Its chat stays readable on that phone.',
+                'Rimuovere questo telefono? Non riceverà più messaggi. La sua chat resta leggibile su quel telefono.') }));
+          body.push(h('div', { class: 'acts' }, [
+            h('button', { class: 'btn danger small', type: 'button', id: 'phone-confirm-' + p.id, disabled: inflight > 0, onclick: function () {
+              var erase = phoneConfirm.kind === 'erase'; phoneConfirm = null;
+              act('phone_remove', { id: p.id, name: p.name, erase: erase }, 'phone');
+            } }, [phoneConfirm.kind === 'erase' ? T('Remove and erase', 'Rimuovi e cancella') : T('Remove', 'Rimuovi')]),
+            h('button', { class: 'btn ghost small', type: 'button', onclick: function () { phoneConfirm = null; render(); } }, [T('Cancel', 'Annulla')])]));
+        } else {
+          body.push(h('div', { class: 'acts' }, [
+            h('button', { class: 'btn secondary small', type: 'button', id: 'phone-remove-' + p.id, disabled: inflight > 0 || !!P.held,
+              onclick: function () { phoneConfirm = { kind: 'remove', id: p.id }; render(); } }, [T('Remove', 'Rimuovi')]),
+            h('button', { class: 'btn ghost small', type: 'button', id: 'phone-erase-' + p.id, disabled: inflight > 0 || !!P.held,
+              onclick: function () { phoneConfirm = { kind: 'erase', id: p.id }; render(); } }, [T('Remove and erase', 'Rimuovi e cancella')])]));
+        }
+        return h('div', { class: 'acard on' }, body);
+      })));
+    }
+    if (P.erase_owed) {
+      kids.push(h('p', { class: 'small', id: 'phone-erase-owed', text: P.erase_owed === 1
+        ? T('One removed phone will erase its chat the next time it is online.', 'Un telefono rimosso cancellerà la sua chat la prossima volta che sarà online.')
+        : P.erase_owed + T(' removed phones will erase their chat the next time they are online.', ' telefoni rimossi cancelleranno la loro chat la prossima volta che saranno online.') }));
+    }
+    var actions = [];
+    if (!P.code) {
+      actions.push(h('button', { class: 'btn secondary', type: 'button', id: 'phone-pair', disabled: inflight > 0 || !!P.held,
+        onclick: function () { local.phone = { notice: null }; phoneConfirm = null; act('phone_pair', {}, 'phone'); } },
+        ['+ ' + (phones.length ? T('Pair another phone', 'Abbina un altro telefono') : T('Pair a phone', 'Abbina un telefono'))]));
+    }
+    if (phoneConfirm && phoneConfirm.kind === 'reset') {
+      kids.push(h('div', { class: 'notice warn', id: 'phone-reset-confirm' }, [h('div', {}, [
+        h('div', { text: T('Reset the phone link? Every phone is removed and has to be paired again, and each starts an empty chat. Use this if you are not sure who can reach your assistant.',
+          'Azzerare il collegamento con i telefoni? Tutti i telefoni vengono rimossi e vanno abbinati di nuovo, e ciascuno riparte da una chat vuota. Usalo se non sei sicuro di chi può raggiungere il tuo assistente.') }),
+        h('div', { class: 'acts' }, [
+          h('button', { class: 'btn danger small', type: 'button', id: 'phone-reset-confirm-yes', disabled: inflight > 0, onclick: function () { phoneConfirm = null; act('phone_reset', {}, 'phone'); } }, [T('Reset', 'Azzera')]),
+          h('button', { class: 'btn ghost small', type: 'button', onclick: function () { phoneConfirm = null; render(); } }, [T('Cancel', 'Annulla')])])])]));
+    } else {
+      actions.push(h('button', { class: 'btn ghost small', type: 'button', id: 'phone-reset', disabled: inflight > 0 || !!P.held,
+        onclick: function () { phoneConfirm = { kind: 'reset' }; render(); } }, [T('Reset phone link…', 'Azzera il collegamento…')]));
+    }
+    kids.push(h('div', { class: 'actions' }, actions));
+    return h('div', { class: 'assistants', id: 'phone-section' }, kids);
   }
 
   // ---------- Assistants (several assistants, MULTI_ASSISTANT_PLAN §28.3) ----------
@@ -479,6 +603,7 @@
       missing.length ? h('div', { class: 'notice warn' }, [T('Still needed: ', 'Mancano ancora: ') + missing.map(function (s) { return s.title; }).join(', ') + '.']) : null,
       notice('dashboard'),
       assistantsSection(),
+      phoneSection(),
       securityNote(),
       lanesSection(),
       h('h2', { class: 'section', text: T('Other settings', 'Altre impostazioni') }),

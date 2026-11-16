@@ -589,10 +589,16 @@ class ConversationManager: ObservableObject {
     /// recovery notice is still owed.
     var durabilityStallPauseOwed = false
     /// (Experimental phone channel.) The recovery at the head of
-    /// `durabilityStallSeries` was sent to another channel than its pause:
-    /// no pause was told on this series' channel. Always false with no
-    /// phone a text could go to.
+    /// `durabilityStallSeries` was sent, or queued, to another channel
+    /// than its pause: no pause was told on this series' channel. False in
+    /// a lifetime with no moved recovery (every Telegram-only history). It
+    /// is not reset when no phone can get a text any more (the last phone
+    /// removed after a recovery was moved): the next pause still has to
+    /// withdraw that recovery, and the flag is the episode's provenance.
     var durabilityStallRecoveryMoved = false
+    /// (Experimental phone channel, stage S6.) Pairing, removal and reset
+    /// notices handed to Telegram (the selftest reads it).
+    var phoneSecurityNotices = 0
     /// The user message whose turn is currently running — lets the stall
     /// recovery recreate a failed active-turn marker for the LIVE turn
     /// before confirming its update.

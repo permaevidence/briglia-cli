@@ -294,6 +294,8 @@ struct MenuEnvironment {
     var quick = QuickSetupEnvironment()
     /// The Assistants page (§28.3).
     var assistants = MenuAssistantsEnvironment()
+    /// Phone app card (experimental phone channel, stage S6).
+    var phone = MenuPhoneEnvironment()
 
     // MARK: Live implementations
 
