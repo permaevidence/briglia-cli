@@ -178,9 +178,17 @@ extension BrigliaLinkSelfCheck {
         let phone = lab.phones[0]
         lab.pair()
         lab.post("uno")
-        lab.say("non ancora risposto")
         let assistantBefore = phone.machine.assistant?.hex
-        log.check("RE16 the app can ask which of its items the assistant has not answered", phone.machine.unansweredItemIDs.count == phone.machine.unanswered)
+        // The phone is away when the user types: the item waits.
+        lab.cut(1)
+        lab.say("non ancora risposto")
+        let waiting = phone.machine.unansweredItemIDs
+        lab.mend(1)
+        lab.session()
+        log.check("RE16 the app can ask which of its items the assistant has not answered: the one that waits, once, by its id; none once it is answered",
+                  waiting.count == 1 && phone.machine.unanswered == 0 && phone.machine.unansweredItemIDs.isEmpty
+                      && !phone.states(of: waiting.first ?? "").isEmpty,
+                  "waiting \(waiting) unanswered \(phone.machine.unanswered) states \(phone.states(of: waiting.first ?? ""))")
         removed(lab, erase: false)
         _ = phone.newKey(label: "re-again-second-key")
         lab.plugIn(1)
