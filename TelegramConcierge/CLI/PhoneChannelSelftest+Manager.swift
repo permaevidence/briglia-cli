@@ -59,6 +59,7 @@ extension MidturnHarness {
             case "manager-command": await lab.routingCommand()
             case "manager-triggers": await lab.routingTriggers()
             case "manager-twophones": await lab.routingTwoPhones()
+            case "manager-recovery": await lab.routingRecovery()
             default: break
             }
         }

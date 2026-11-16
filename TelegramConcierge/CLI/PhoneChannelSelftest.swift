@@ -27,7 +27,8 @@ import Darwin
 /// `manager-custody`.
 /// Routing groups (stage S5b, the latest-channel rule): `host-reach`,
 /// `manager-rule`, `manager-matrix`, `manager-replies`, `manager-latest`,
-/// `manager-startup`.
+/// `manager-startup`, `manager-command`, `manager-triggers`,
+/// `manager-twophones`, `manager-recovery`.
 /// `off`: the experimental switch unset, with phone files present.
 ///
 /// Re-executes itself in a private scratch home and preference domain,
@@ -46,7 +47,7 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
     static let managerGroups = [
         "manager-inbound", "manager-exchange", "manager-hostile", "manager-stores", "manager-gate", "manager-switch", "manager-custody",
         "manager-rule", "manager-matrix", "manager-replies", "manager-latest", "manager-startup",
-        "manager-command", "manager-triggers", "manager-twophones",
+        "manager-command", "manager-triggers", "manager-twophones", "manager-recovery",
     ]
     static let groups = hostGroups + managerGroups + ["off"]
 

@@ -39,9 +39,15 @@ struct RoutingLanded {
 
     static let restarted = "✅ Briglia restarted and is back online."
 
+    /// The seven texts of a round, one of each kind and no other.
+    static func expected(_ tag: String) -> [String] {
+        ["\(tag) notice", "\(tag) alert", "\(tag) update", restarted,
+         "✅ Update \(tag) installed — Briglia restarted and is back online.", "\(tag) did not restart",
+         "\(tag) reminder answer"].sorted()
+    }
+
     private func all(_ texts: [String], _ tag: String, _ count: Int) -> Bool {
-        texts.count == count && texts.filter { $0 == Self.restarted }.count == 1
-            && texts.allSatisfy { $0.contains(tag) || $0 == Self.restarted }
+        texts.count == count && texts.sorted() == Self.expected(tag)
     }
 
     func only(onTelegram tag: String, _ count: Int) -> Bool { phone.isEmpty && all(telegram, tag, count) }
