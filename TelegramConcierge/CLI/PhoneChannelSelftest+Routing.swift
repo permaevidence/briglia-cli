@@ -37,13 +37,15 @@ struct RoutingLanded {
     var telegram: [String]
     var phone: [String]
 
-    func only(onTelegram tag: String, _ count: Int) -> Bool {
-        phone.isEmpty && telegram.count == count && telegram.allSatisfy { $0.contains(tag) }
+    static let restarted = "✅ Briglia restarted and is back online."
+
+    private func all(_ texts: [String], _ tag: String, _ count: Int) -> Bool {
+        texts.count == count && texts.filter { $0 == Self.restarted }.count == 1
+            && texts.allSatisfy { $0.contains(tag) || $0 == Self.restarted }
     }
 
-    func only(onPhone tag: String, _ count: Int) -> Bool {
-        telegram.isEmpty && phone.count == count && phone.allSatisfy { $0.contains(tag) }
-    }
+    func only(onTelegram tag: String, _ count: Int) -> Bool { phone.isEmpty && all(telegram, tag, count) }
+    func only(onPhone tag: String, _ count: Int) -> Bool { telegram.isEmpty && all(phone, tag, count) }
 }
 
 extension PhoneManagerLab {
@@ -78,12 +80,12 @@ extension PhoneManagerLab {
         return next
     }
 
-    static let unaskedKinds = 6
+    static let unaskedKinds = 7
 
     /// One of every kind of message Briglia sends unasked that this lab
     /// can make: a notice with no address, an alert of the stores that
-    /// retry their own, an update notice, "update installed", "an
-    /// assistant did not restart", and the reply of a turn nobody asked
+    /// retry their own, an update notice, "restarted and back online",
+    /// "update installed", "an assistant did not restart", and the reply of a turn nobody asked
     /// for (a reminder). Returns what reached Telegram and the phone.
     func fire(_ manager: ConversationManager, _ tag: String, _ telegram: SVRecordingChannel?) async -> RoutingLanded {
         let phoneBefore = shown.count
@@ -93,6 +95,7 @@ extension PhoneManagerLab {
         let chosen = manager.updateNoticeDestination()
         _ = await manager.sendNoticeOnce(
             channelKind: chosen.channelKind, chatId: chosen.chatId, channelGeneration: chosen.channelGeneration, text: "\(tag) update")
+        await manager.announceRestartCompletion()
         await manager.announceUpgradeCompletion(version: tag)
         await manager.announceMissedRestart("\(tag) did not restart")
         h.server.script([MidturnHarness.chatText("\(tag) reminder answer")])

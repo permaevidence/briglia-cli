@@ -709,8 +709,8 @@ extension PhoneChannelSelftest {
                   "accepted \(accepted) unchanged \(unchanged) \(after)")
         log.check("CO4 the key is still what it was (nothing replaced it)",
                   KeychainHelper.load(key: KeychainHelper.phoneLinkKeyKey) == LinkHex.encode(key.secretBytes()))
-        // A saved latest channel of the phone's kind (a later build saves
-        // one; this stage never does).
+        // A saved latest channel of the phone's kind (a run with the
+        // switch on saves one).
         func adopted(_ address: ChannelAddress) -> String? {
             manager.lastUserChannelAddress = nil
             if let data = try? JSONEncoder().encode(address) { Prefs.store.set(data, forKey: manager.lastUserChannelDefaultsKey) }
@@ -721,7 +721,7 @@ extension PhoneChannelSelftest {
         let telegramKind = adopted(ChannelAddress(kind: .telegram, chatId: "42"))
         Prefs.store.removeObject(forKey: manager.lastUserChannelDefaultsKey)
         manager.lastUserChannelAddress = nil
-        log.check("CO5 a saved latest channel of the phone's kind is not adopted (in this stage the phone is never the latest channel: ambient output keeps today's destination); another kind is adopted, as before",
+        log.check("CO5 with the switch off a saved latest channel of the phone's kind is not adopted (ambient output keeps today's destination); another kind is adopted, as before",
                   phoneKind == nil && telegramKind == ChannelKind.telegram.rawValue, "\(phoneKind as Any) \(telegramKind as Any)")
         await relay.stop()
     }

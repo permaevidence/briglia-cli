@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deliberate breaks for the phone channel inside the assistant (stage S5a).
+"""Deliberate breaks for the phone channel inside the assistant (stages S5a and S5b).
 
 Method (as scripts/inbound_adapter_break_test.py): copy the tree to a
 scratch directory, build the real binary once (positive control: every
@@ -32,6 +32,8 @@ PERSISTENCE = S + "ConversationManager+Persistence.swift"
 INBOUND = S + "ConversationManager+Inbound.swift"
 CHANNELS = S + "ConversationManager+Channels.swift"
 STORE = S + "PhoneLink/PhoneLinkStore.swift"
+CONTROL = S + "ConversationManager+ControlCommands.swift"
+UPDATE = S + "ConversationManager+UpdateNotice.swift"
 COMMAND = "__phone-channel-selftest"
 
 ENTRY = "        guard started else { return .refused(.stopped) }\n        guard usable(), var link = machine else { return .refused(.filesNotKnown) }\n"
@@ -215,7 +217,7 @@ BREAKS = [
      "        if case .absent = PhoneLinkKeyStore.secretStore.load() { return }\n", "", "manager-gate"),
     # ---- the switch
     ("M20 a saved latest channel of the phone's kind is adopted", "CO5", CHANNELS,
-     "        guard address.kind != .phone else { return }\n", "", "off"),
+     "        guard address.kind != .phone || PhoneExperiment.isEnabled() else { return }\n", "", "off"),
     ("O1 a phone link is made without the switch (both guards)", "CO1", PHONE,
      ("        guard PhoneExperiment.isEnabled() else { return }\n", "        guard PhoneExperiment.isEnabled() else { return nil }\n"), ("", ""), "off"),
     ("O2 a phone link can be asked for without the switch", "CO1", PHONE,
@@ -290,6 +292,84 @@ BREAKS = [
      "        return Self.holdsPhoneCarrier(onDisk)\n    }\n\n    /// Asked before history is replaced whole", "        return false\n    }\n\n    /// Asked before history is replaced whole", "manager-custody"),
     ("M40 a link without a key is asked about receipts", "CG13", PHONE,
      "        guard let phoneLink, phoneLink.hasReceipts else { return nil }\n", "        guard let phoneLink else { return nil }\n", "manager-gate"),
+    # ---- stage S5b: routing. The rule (ambientAddress)
+    ("R1 a latest channel of the phone's kind is used without asking the phone link", "RA5", CHANNELS,
+     "        if latest != nil, reach == .paired { return PhoneLinkService.address }\n", "        if latest != nil { return PhoneLinkService.address }\n", "manager-rule"),
+    ("R2 a host whose files are not known says a phone is paired", "RA7", SERVICE,
+     "        guard pause == nil, filesKnown, let link = machine else { return .notKnown }\n", "        guard pause == nil, filesKnown, let link = machine else { return .paired }\n", "manager-rule"),
+    ("R3 while the phone link's files are not known the app chat is preferred to Telegram", "RA8", CHANNELS,
+     "        if latest != nil, reach == .paired { return PhoneLinkService.address }\n", "        if latest != nil, reach != .none { return PhoneLinkService.address }\n", "manager-rule"),
+    ("R4 the app is not a destination when it is the only channel", "RA3", CHANNELS,
+     "        return reach == .none ? nil : PhoneLinkService.address\n", "        return nil\n", "manager-rule"),
+    ("R5 the app chat is the last resort whether or not a phone is paired", "RA6", CHANNELS,
+     "        return reach == .none ? nil : PhoneLinkService.address\n", "        return phoneLink == nil ? nil : PhoneLinkService.address\n", "manager-rule"),
+    ("R6 a host with no phone paired says it reaches one", "RA5", SERVICE,
+     "        return link.devices.isEmpty ? .none : .paired\n", "        return .paired\n", "manager-rule"),
+    ("R7 a host with no key says who is paired is not known", "RH1", SERVICE,
+     "        guard started, pause != .noKey, pause != .stopped else { return .none }\n", "        guard started, pause != .stopped else { return .none }\n", "host-reach"),
+    ("R8 a stopped host says who is paired is not known", "RH6", SERVICE,
+     "        guard started, pause != .noKey, pause != .stopped else { return .none }\n", "        guard pause != .noKey else { return .none }\n", "host-reach"),
+    ("R9 the polling precondition asks for Telegram only", "RA3", INBOUND,
+     "        guard telegramReady || phoneReach != .none else { return false }\n", "        guard telegramReady else { return false }\n", "manager-rule"),
+    ("R10 a saved latest channel of the phone's kind is not adopted with the switch on", "RM5", CHANNELS,
+     "        guard address.kind != .phone || PhoneExperiment.isEnabled() else { return }\n", "        guard address.kind != .phone else { return }\n", "manager-matrix"),
+    ("R11 the update notice's destination takes the saved latest channel on trust", "RA10", UPDATE,
+     "        let address = ambientAddress\n            ??", "        let address = lastUserChannelAddress ?? telegramAddress\n            ??", "manager-rule"),
+    # ---- the notices that were Telegram's
+    ("R12 the notices that were Telegram's stay Telegram's with a phone link", "RM1", PHONE,
+     "        phoneLink == nil ? telegramAddress : ambientAddress\n", "        telegramAddress\n", "manager-matrix"),
+    ("R13 'restarted and back online' is sent to Telegram whatever the latest channel", "RM2", CONTROL,
+     "        try? await sendText(\"✅ Briglia restarted and is back online.\", to: formerlyTelegramNoticeAddress)\n", "        try? await sendText(\"✅ Briglia restarted and is back online.\", to: telegramAddress)\n", "manager-matrix"),
+    ("R14 'an assistant did not restart' is sent to Telegram whatever the latest channel", "RM2", CONTROL,
+     "        try? await sendText(text, to: formerlyTelegramNoticeAddress)\n", "        try? await sendText(text, to: telegramAddress)\n", "manager-matrix"),
+    ("R15 'update installed' is sent to Telegram whatever the latest channel", "RM2", CONTROL,
+     "installed — Briglia restarted and is back online.\", to: formerlyTelegramNoticeAddress)\n", "installed — Briglia restarted and is back online.\", to: telegramAddress)\n", "manager-matrix"),
+    ("R16 the disk-full pause notice is Telegram's whatever the latest channel", "RN1", CONTROL,
+     "        guard let address = formerlyTelegramNoticeAddress else { return }\n", "        guard let address = telegramAddress else { return }\n", "manager-matrix"),
+    # ---- a destination chosen before an await
+    ("R17 the mid-turn text of a turn nobody asked for goes where the latest channel was when the turn began", "RR3", CHANNELS,
+     "        let address = ambientTurn && phoneLink != nil ? replyAddress : address\n", "", "manager-replies"),
+    ("R18 the channel generation of the app chat does not move when its phones change", "RN2", PHONE,
+     "        NoticeChannelGenerations.bump(.phone)\n", "", "manager-matrix"),
+    ("R19 an open notice series for the app chat survives a change of its phones", "RN2", PHONE,
+     "        invalidateNoticeSeries(kind: .phone)\n", "", "manager-matrix"),
+    ("R20 the host does not tell a change of its phones", "RH5", SERVICE,
+     "            audience = current\n            carriers?.phoneAudienceChanged()\n", "            audience = current\n", "host-reach"),
+    # ---- what moves the latest channel
+    ("R21 a text the assistant took does not count as use", "RL2", PHONE,
+     "        case .startedTurn(saved: true), .queuedForRunningTurn(saved: true), .heldUntilHistoryLoads:\n            noteUserActivity(on: PhoneLinkService.address)\n",
+     "        case .startedTurn(saved: true), .queuedForRunningTurn(saved: true), .heldUntilHistoryLoads:\n            break\n", "manager-latest"),
+    ("R22 a text that is already stored (a resend) counts as use", "RL2", PHONE,
+     "        case .startedTurn(saved: true), .queuedForRunningTurn(saved: true), .heldUntilHistoryLoads:\n            noteUserActivity",
+     "        case .startedTurn(saved: true), .queuedForRunningTurn(saved: true), .heldUntilHistoryLoads, .alreadyStored:\n            noteUserActivity", "manager-latest"),
+    ("R23 a text counts as use before it is known whether it was taken", "RL3", PHONE,
+     "        let acceptance = await acceptInbound(", "        noteUserActivity(on: PhoneLinkService.address)\n        let acceptance = await acceptInbound(", "manager-latest"),
+    ("R24 a text that joins a running turn does not count as use", "RL4", PHONE,
+     "        case .startedTurn(saved: true), .queuedForRunningTurn(saved: true), .heldUntilHistoryLoads:\n            noteUserActivity",
+     "        case .startedTurn(saved: true), .heldUntilHistoryLoads:\n            noteUserActivity", "manager-latest"),
+    ("R25 a pairing does not count as use (the manager)", "RL1", PHONE,
+     "    func phoneWasPaired() {\n        noteUserActivity(on: PhoneLinkService.address)\n", "    func phoneWasPaired() {\n", "manager-latest"),
+    ("R26 the host does not tell a pairing", "RH2", SERVICE,
+     "                paired += 1\n                carriers?.phoneWasPaired()\n", "                paired += 1\n", "host-reach"),
+    ("R27 a recovery that finds a phone paired is told as a pairing", "RH3", SERVICE,
+     "            audience = current\n            carriers?.phoneAudienceChanged()\n", "            audience = current\n            carriers?.phoneAudienceChanged()\n            if !current.isEmpty { carriers?.phoneWasPaired() }\n", "host-reach"),
+    ("R28 the latest channel is saved only in memory", "RR2", CHANNELS,
+     "            Prefs.store.set(data, forKey: lastUserChannelDefaultsKey)\n", "", "manager-replies"),
+    # ---- a phone's text and the startup
+    ("R29 the host hands a text to the inbound core while the assistant does not take texts", "RH7", SERVICE,
+     "            guard carriers.phoneIntakeIsOpen else { return }\n", "", "host-reach"),
+    ("R30 the assistant takes a phone's texts before its startup recovery has run", "RS1", PHONE,
+     "        startupRecoveryDone || Self.phoneIntakeIgnoresStartupForTesting\n", "        true\n", "manager-startup"),
+    ("R31 the startup says its recovery has run when it begins", "RS1", INBOUND,
+     "        isStartingPolling = true\n        defer { isStartingPolling = false }\n", "        isStartingPolling = true\n        startupRecoveryDone = true\n        defer { isStartingPolling = false }\n", "manager-startup"),
+    ("R32 the startup never says its recovery has run", "RS2", INBOUND,
+     "        startupRecoveryDone = true\n        \n", "        \n", "manager-startup"),
+    # ---- Codex S5a round 2, note 1: what the host keeps, at its limit
+    ("R33 the undetermined send displaces a kept text at the limit", "RH10", SERVICE,
+     "            held.insert(Kept(text: pending.text, role: pending.role, only: pending.only, scope: pending.scope), at: 0)\n",
+     "            held.insert(Kept(text: pending.text, role: pending.role, only: pending.only, scope: pending.scope), at: 0)\n            if held.count > Self.maximumHeldSends { held.removeLast(); lostSends += 1 }\n", "host-reach"),
+    ("R34 keep takes a 65th text", "RH9", SERVICE,
+     "        if held.count >= Self.maximumHeldSends {\n", "        if held.count > Self.maximumHeldSends {\n", "host-reach"),
 ]
 
 
