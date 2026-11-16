@@ -146,8 +146,14 @@ extension ControlType {
                     F.required("environment", .choice(["production", "sandbox"]))]
         case .relays:
             return [F.required("version", W.positive), F.required("set", .list(W.address, 8))]
-        case .unpair, .unpaired:
+        case .unpair:
             return []
+        case .unpaired:
+            // `erase`: the computer removed this phone and asks it to erase
+            // its chat of this assistant (stage S6, "Remove and erase").
+            // Absent on a plain removal, so a plain farewell is the same
+            // bytes as before.
+            return [F.possible("erase", .flag)]
         case .wipe:
             return [F.required("gen", W.positive)]
         }

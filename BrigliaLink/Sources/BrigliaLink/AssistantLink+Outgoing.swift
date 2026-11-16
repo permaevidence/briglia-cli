@@ -80,16 +80,28 @@ extension AssistantLink {
         return [transmission(message, to: device, now: now)].compactMap { $0 }
     }
 
+    /// The farewell to a removed phone: `unpaired`, with `erase` when its
+    /// chat is to go with the pairing.
+    func farewell(to device: String, erase: Bool, now: LinkTime) -> AssistantEffect? {
+        (try? ControlMessage(.unpaired, erase ? [.flag("erase", true)] : [])).flatMap { transmission($0, to: device, now: now) }
+    }
+
     /// Removes a phone. Its obligations end; entries it shared with other
-    /// phones stay for them.
-    public mutating func unpair(_ device: LinkPublicKey, now: LinkTime) throws -> [AssistantEffect] {
+    /// phones stay for them. `erase` (stage S6, "Remove and erase", for a
+    /// lost phone): the phone is told to erase its chat of this assistant,
+    /// now and again whenever its key is heard later (`removedHeard`): the
+    /// one farewell of a plain removal is best effort, this one is owed.
+    public mutating func unpair(_ device: LinkPublicKey, erase: Bool = false, now: LinkTime) throws -> [AssistantEffect] {
         guard phase == .ready else { throw LinkFailure.notReady }
         guard let index = pairings.index(of: device.hex) else { throw LinkFailure.unknownDevice }
-        let farewell = (try? ControlMessage(.unpaired)).flatMap { transmission($0, to: device.hex, now: now) }
+        let farewell = self.farewell(to: device.hex, erase: erase, now: now)
         var next = pairings
         next.devices.remove(at: index)
         next.retired.append(device.hex)
         if next.retired.count > PairingsDocument.maximumRetired { next.retired.removeFirst(next.retired.count - PairingsDocument.maximumRetired) }
+        if erase { next.erasing.append(device.hex) }
+        // (An erase is owed to retired keys only.)
+        next.erasing.removeAll { !LinkText.list(next.retired, has: $0) }
         guard save(.pairings, next.encoded()) else { throw LinkFailure.storage(.pairings) }
         pairings = next
         sessions[device.hex] = nil
@@ -98,8 +110,23 @@ extension AssistantLink {
         live = live.filter { !LinkText.same($0.device, device.hex) }
         liveRequests = liveRequests.filter { !Array($0.utf8).starts(with: Array((device.hex + "/").utf8)) }
         awaitingLookup = awaitingLookup.filter { !LinkText.same($0.key.device, device.hex) }
+        if erase { farewells[device.hex] = now }
         settleFiles()
         return [farewell, .unpaired(device)].compactMap { $0 }
+    }
+
+    /// A wrap from a key that was removed with "Remove and erase": the
+    /// phone is alive and may not have got its farewell (a relay keeps a
+    /// wrap for days, a lost phone can be away for longer). It is told
+    /// again, at most once in `farewellSpacingSeconds`, and nothing it
+    /// sent is read. A key removed without `erase` never gets here: it is
+    /// an unknown sender, as before.
+    mutating func removedHeard(_ device: String, now: LinkTime) -> [AssistantEffect] {
+        if let last = farewells[device], last.adding(seconds: AssistantLink.farewellSpacingSeconds) > now {
+            return [.counted(.removedHeard)]
+        }
+        farewells[device] = now
+        return [farewell(to: device, erase: true, now: now), .counted(.removedHeard)].compactMap { $0 }
     }
 
     // MARK: Sessions (plan §4.7 item 2)

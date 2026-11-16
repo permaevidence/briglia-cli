@@ -7,7 +7,9 @@ extension AssistantLink {
     ) -> [AssistantEffect] {
         guard phase == .ready else { return [.counted(.notReady)] }
         let device = opened.signer.hex
-        guard let index = pairings.index(of: device) else { return pairingAttempt(opened, now: now) }
+        guard let index = pairings.index(of: device) else {
+            return owesErase(device) ? removedHeard(device, now: now) : pairingAttempt(opened, now: now)
+        }
         sessions[device, default: Session()].lastHeard = now
         var effects: [AssistantEffect] = []
         if let upto = opened.envelope.acknowledges { effects += acknowledge(at: index, upto: upto) }

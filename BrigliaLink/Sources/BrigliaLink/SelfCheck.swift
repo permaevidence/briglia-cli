@@ -19,6 +19,8 @@ public enum BrigliaLinkSelfCheck {
         // Stage S3: the protocol.
         "wire", "envelope", "control", "chunks", "pairing", "intake", "outgoing", "incoming", "sessions",
         "unnumbered", "losses", "relay", "restart",
+        // Stage S6: removal with and without erase.
+        "removal",
     ]
 
     /// The vector files the host must supply, by file name.
@@ -58,6 +60,7 @@ public enum BrigliaLinkSelfCheck {
         case "losses": checkLosses(log)
         case "relay": checkRelay(log)
         case "restart": checkRestart(log)
+        case "removal": checkRemoval(log)
         default: log.check("?? unknown group \(group)", false)
         }
         return log.checks

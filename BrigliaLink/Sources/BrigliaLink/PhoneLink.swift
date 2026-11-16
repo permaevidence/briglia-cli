@@ -256,6 +256,13 @@ public struct PhoneLink {
     public var storedThrough: Int64 { document.have }
     /// How many of our items the assistant has not answered.
     public var unanswered: Int { document.items.count }
+    /// The ids of those items, in number order (a split text's id once):
+    /// what an app shows as "not delivered yet" after a restart.
+    public var unansweredItemIDs: [String] {
+        var ids: [String] = []
+        for item in document.items where !LinkText.list(ids, has: item.itemID) { ids.append(item.itemID) }
+        return ids
+    }
     public var currentStorage: any LinkStorage { storage }
 
     /// The gate for `GiftWrap.unwrap`: only the assistant this phone is
@@ -578,9 +585,16 @@ public struct PhoneLink {
             guard phase == .paired else { return [.counted(.notReconciled)] }
             if message.type == .hello { return hello(message, now: now, entropy: &entropy) }
             if message.type == .unpaired {
-                // The pairing ends; erasing that is owed stays owed.
+                // The pairing ends; erasing that is owed stays owed. With
+                // `erase` (the computer's "Remove and erase") the chat of
+                // this assistant goes too: the duty is in the save that
+                // ends the pairing, as for "forget". Without it the chat
+                // stays on the phone.
                 var next = Document()
                 next.duties = document.duties
+                if message.flag("erase") == true, let chat = document.assistant, !LinkText.list(next.duties, has: chat) {
+                    next.duties.append(chat)
+                }
                 guard save(next) else { return [] }
                 return [.unpaired] + start()
             }

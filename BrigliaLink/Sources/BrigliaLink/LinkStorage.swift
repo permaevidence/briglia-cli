@@ -222,6 +222,13 @@ struct PairingsDocument: Sendable {
     /// never paired again, so nothing a relay still holds from its old
     /// pairing can be taken for the new one.
     var retired: [String] = []
+    /// Retired keys whose phone was removed with "Remove and erase" (stage
+    /// S6): it is told so again whenever it is heard, because the farewell
+    /// sent at the removal is one wrap that a relay may have dropped by
+    /// the time a lost phone comes back. A key leaves this list only when
+    /// it leaves `retired`. Written only when not empty, so the file of an
+    /// assistant that never used it is byte for byte what it was.
+    var erasing: [String] = []
 
     static let maximumRetired = 256
 
@@ -230,6 +237,7 @@ struct PairingsDocument: Sendable {
             .number("v", 1), .number("wipe", wipe), .number("pairings", pairings),
             .init("devices", .array(devices.map { $0.json })), .init("retired", .array(retired.map { .string($0) })),
         ]
+        if !erasing.isEmpty { members.append(.init("erase", .array(erasing.map { .string($0) }))) }
         if let pending {
             members.append(.init("pending", .object([
                 .text("digest", pending.digest), .number("expires", pending.expiresAt), .number("attempts", Int64(pending.attemptsLeft)),
@@ -241,10 +249,20 @@ struct PairingsDocument: Sendable {
     init() {}
 
     init(bytes: [UInt8]) throws {
-        let record = try LinkRecord.document(bytes, ["wipe", "pairings", "devices", "retired", "pending"])
+        let record = try LinkRecord.document(bytes, ["wipe", "pairings", "devices", "retired", "erase", "pending"])
         retired = try record.items("retired").map { value in
             guard let key = value.stringValue, LinkHex.isLowerHex(key, count: 64) else { throw LinkRecord.Failure() }
             return key
+        }
+        if record.maybe("erase") != nil {
+            // Each is a retired key, once; an empty list is never written.
+            for value in try record.items("erase") {
+                guard let key = value.stringValue, LinkText.list(retired, has: key), !LinkText.list(erasing, has: key) else {
+                    throw LinkRecord.Failure()
+                }
+                erasing.append(key)
+            }
+            guard !erasing.isEmpty else { throw LinkRecord.Failure() }
         }
         wipe = try record.whole("wipe")
         pairings = try record.whole("pairings")

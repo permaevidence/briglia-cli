@@ -108,6 +108,8 @@ public enum RemovalGate: Sendable, Equatable {
 public enum LinkCounter: String, Sendable {
     case notReady, unknownSender, refusedShape, staleGeneration, gap, conflict, staleReconcile, ackBeyondCounter
     case pairWrong, pairClosed, notReconciled, duplicate, expired
+    /// A key that was removed with "Remove and erase" was heard (stage S6).
+    case removedHeard
 }
 
 public enum AssistantEffect: Sendable {
@@ -236,6 +238,9 @@ public struct AssistantLink {
     /// says nothing (it repeats a hello that got no answer after 5 s and
     /// 15 s by itself).
     static let handshakeGraceSeconds: (heard: Int64, quiet: Int64) = (5, 20)
+    /// A phone that was removed with "Remove and erase" and is heard again
+    /// is told so at most this often.
+    static let farewellSpacingSeconds: Int64 = 30
 
     public let assistant: LinkPublicKey
     var storage: any LinkStorage
@@ -283,6 +288,8 @@ public struct AssistantLink {
     /// Resent items waiting for the host's lookup.
     var awaitingLookup: [ReceiptKey: LinkIntake.Opened] = [:]
     var lastTransmitted: [String: LinkTime] = [:]
+    /// When a removed phone that owes an erase was last told so.
+    var farewells: [String: LinkTime] = [:]
 
     public init(assistant: LinkPublicKey, storage: any LinkStorage) {
         self.assistant = assistant
@@ -308,7 +315,20 @@ public struct AssistantLink {
     /// pairing secret is open (the one bounded exception, plan §11.2; such
     /// a sender is then read for a `pair_request` and nothing else).
     public func admitsSigner(_ key: LinkPublicKey, now: LinkTime) -> Bool {
-        pairings.index(of: key.hex) != nil || (phase == .ready && (pairings.pending?.isOpen(now: now) ?? false))
+        pairings.index(of: key.hex) != nil || owesErase(key.hex)
+            || (phase == .ready && (pairings.pending?.isOpen(now: now) ?? false))
+    }
+
+    /// A removed phone that was asked to erase its chat (stage S6): its
+    /// key is still opened, for one thing only: to tell it again.
+    func owesErase(_ key: String) -> Bool {
+        LinkText.list(pairings.erasing, has: key)
+    }
+
+    /// The removed phones that are still owed an erase (for `doctor` and
+    /// the menu).
+    public var erasuresOwed: [LinkPublicKey] {
+        pairings.erasing.compactMap { try? LinkPublicKey(hex: $0) }
     }
 
     // MARK: Saving
@@ -413,6 +433,7 @@ public struct AssistantLink {
         early = [:]
         awaitingLookup = [:]
         lastTransmitted = [:]
+        farewells = [:]
         do {
             pairings = try AssistantLink.loaded(storage.load(.pairings), PairingsDocument()) { try PairingsDocument(bytes: $0) }
         } catch {
