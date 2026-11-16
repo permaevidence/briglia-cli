@@ -588,6 +588,11 @@ class ConversationManager: ObservableObject {
     /// A pause notice of the current episode is queued or was sent and its
     /// recovery notice is still owed.
     var durabilityStallPauseOwed = false
+    /// (Experimental phone channel.) The recovery at the head of
+    /// `durabilityStallSeries` was sent to another channel than its pause:
+    /// no pause was told on this series' channel. Always false with no
+    /// phone a text could go to.
+    var durabilityStallRecoveryMoved = false
     /// The user message whose turn is currently running — lets the stall
     /// recovery recreate a failed active-turn marker for the LIVE turn
     /// before confirming its update.

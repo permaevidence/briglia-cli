@@ -1222,12 +1222,16 @@ extension ConversationManager {
     func noteDurabilityStallBegan() {
         guard let address = formerlyTelegramNoticeAddress else { return }
         if let series = durabilityStallSeries, !series.isClosed, series.target == .wire(address) {
-            if series.retractUnsentTail(Self.durabilityStallRecoveryText) {
+            // (Experimental phone channel: a recovery that was moved to this
+            // channel has no earlier pause here to stand; withdrawn unsent,
+            // it gives way to this pause.)
+            if series.retractUnsentTail(Self.durabilityStallRecoveryText), !durabilityStallRecoveryMoved {
                 durabilityStallPauseOwed = true      // the earlier pause stands
                 return
             }
             if series.append(Self.durabilityStallEntryText) {
                 durabilityStallPauseOwed = true
+                durabilityStallRecoveryMoved = false
                 return
             }
             // Drained and released: nothing of it is queued or in flight.
@@ -1235,6 +1239,7 @@ extension ConversationManager {
         guard let series = makeNoticeSeries(target: .wire(address), awaitingCapture: false) else { return }
         series.finishesWhenDrained = true
         durabilityStallSeries = series
+        durabilityStallRecoveryMoved = false
         durabilityStallPauseOwed = series.append(Self.durabilityStallEntryText)
     }
 
@@ -1242,11 +1247,22 @@ extension ConversationManager {
     /// it has begun, the episode coalesces away and NEITHER notice is sent;
     /// otherwise the recovery is queued behind it (sent only after the entry
     /// settled). An invalidated or given-up series sends nothing more.
+    ///
+    /// (Experimental phone channel, plan §3.4.) With a phone a text could
+    /// go to, the recovery is a new notice: it goes to the latest channel
+    /// as it is now, which may not be where the pause went
+    /// (`moveDurabilityRecovery`). An unsent episode coalesces away first,
+    /// wherever its two halves were going. With no phone link, or no
+    /// phone, the lines after that branch are the path as it always was.
     func noteDurabilityStallRecovered() {
         guard durabilityStallPauseOwed, let series = durabilityStallSeries else { return }
         durabilityStallPauseOwed = false
         guard !series.isClosed else { return }
         if series.retractUnsentTail(Self.durabilityStallEntryText) { return }
+        if phoneReach != .none, let latest = formerlyTelegramNoticeAddress, series.target != .wire(latest) {
+            moveDurabilityRecovery(from: series, to: latest)
+            return
+        }
         if series.append(Self.durabilityStallRecoveryText) { return }
         // The series drained after delivering the pause: the recovery starts
         // a new one (nothing earlier can still be queued or in flight) —
@@ -1256,6 +1272,25 @@ extension ConversationManager {
               let next = makeNoticeSeries(target: .wire(address), awaitingCapture: false) else { return }
         next.finishesWhenDrained = true
         durabilityStallSeries = next
+        next.append(Self.durabilityStallRecoveryText)
+    }
+
+    /// The latest channel is not the one the pause went to. The pause's
+    /// series ends here: a pause that is still being retried is not sent
+    /// later on a channel that will not get its recovery, and it cannot
+    /// come again after a later pause; one on the wire cannot be recalled.
+    /// The recovery heads a new series for the latest channel (nothing
+    /// orders two channels). If the identity of the pause's channel
+    /// changed since (another bot, other phones), the episode ends with
+    /// nothing more sent, as it does on one channel.
+    private func moveDurabilityRecovery(from series: NoticeSeries, to latest: ChannelAddress) {
+        guard case .wire(let former) = series.target,
+              NoticeChannelGenerations.current(former.kind) == series.generation else { return }
+        series.invalidate()
+        guard let next = makeNoticeSeries(target: .wire(latest), awaitingCapture: false) else { return }
+        next.finishesWhenDrained = true
+        durabilityStallSeries = next
+        durabilityStallRecoveryMoved = true
         next.append(Self.durabilityStallRecoveryText)
     }
 

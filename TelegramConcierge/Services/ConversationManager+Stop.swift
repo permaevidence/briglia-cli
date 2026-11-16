@@ -558,6 +558,7 @@ extension ConversationManager {
         invalidateAllNoticeSeries()
         durabilityStallSeries = nil
         durabilityStallPauseOwed = false
+        durabilityStallRecoveryMoved = false
     }
 
     /// /status lines (§4.3, R3): each stopped-but-finishing request, then —
