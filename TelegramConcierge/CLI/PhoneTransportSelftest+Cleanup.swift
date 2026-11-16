@@ -364,6 +364,21 @@ extension PhoneTransportSelftest {
             guard let relay = status?.relays.first else { return false }
             return relay.kept >= count && relay.unanswered == 0
         }
+        /// The relay has read a durable wrap that opens, with the
+        /// recipient's key, to this text (it refused it: it wants the
+        /// authentication it is holding back). Without this, "the session
+        /// keeps something and everything was answered" can be true of a
+        /// deletion request alone, before the text's own wrap was made:
+        /// the withdrawal then finds nothing at the relay to withdraw (PK39
+        /// failed so, beside a build, in about one run of twenty).
+        func relayRead(_ text: String, for secret: LinkSecretKey?, in world: TransportWorld) async -> Bool {
+            guard let secret else { return false }
+            let now = world.clock.now().seconds
+            return await world.servers[0].publishedEvents().contains { event in
+                event.kind == GiftWrap.durableKind
+                    && (try? GiftWrap.unwrap(event, recipient: secret, now: now, acceptSigner: { _ in true }))?.rumor.content.contains(text) == true
+            }
+        }
 
         // The phone forgets the assistant while its text waits for the
         // relay's authentication.
@@ -372,8 +387,12 @@ extension PhoneTransportSelftest {
             return
         }
         let phone = first.phones[0]
-        _ = try? await phone.simulator.say("typed, then forgotten while the relay was authenticating")
-        let keptText = await transportEventually(8) { refusedAll(await phone.simulator.relayStatus(), atLeast: 1) }
+        let typed = "typed, then forgotten while the relay was authenticating"
+        _ = try? await phone.simulator.say(typed)
+        let keptText = await transportEventually(8) {
+            guard await relayRead(typed, for: first.stores.secret, in: first) else { return false }
+            return refusedAll(await phone.simulator.relayStatus(), atLeast: 1)
+        }
         let textsBefore = first.stores.texts
         await phone.simulator.forget()
         let withdrawn = await transportEventually(8) {
@@ -400,16 +419,24 @@ extension PhoneTransportSelftest {
         }
         let other = second.phones[0]
         let text = "posted, then the phone was removed while the relay was authenticating"
+        var secret: LinkSecretKey?
+        if case .value(let stored) = other.store.loadKey() { secret = stored }
         await second.assistant.post(text)
-        let keptPost = await transportEventually(8) { refusedAll(await second.assistant.relayStatus(), atLeast: 1) }
+        let keptPost = await transportEventually(8) {
+            guard await relayRead(text, for: secret, in: second) else { return false }
+            return refusedAll(await second.assistant.relayStatus(), atLeast: 1)
+        }
         let device = await other.simulator.snapshot().device ?? ""
+        func diag(_ s: RelaySet.Status?) -> String {
+            guard let s, let r = s.relays.first else { return "nil" }
+            return "waiting \(s.waiting) cancelled \(s.counters.ticketsCancelled) withdrawn \(s.counters.withdrawnAtRelays) kept \(r.kept) unanswered \(r.unanswered) handed \(r.handed)"
+        }
         if let key = try? LinkPublicKey(hex: device) { await second.assistant.unpair(key) }
         let cancelled = await transportEventually(8) {
             let status = await second.assistant.relayStatus()
             return status?.waiting == 1 && (status?.counters.ticketsCancelled ?? 0) >= 1 && (status?.counters.withdrawnAtRelays ?? 0) >= 1
         }
-        var secret: LinkSecretKey?
-        if case .value(let stored) = other.store.loadKey() { secret = stored }
+        let diagAfter = diag(await second.assistant.relayStatus())
         await release(second)
         let removed = await transportEventually { await other.simulator.snapshot().phase == .unpaired }
         await transportPause(0.5)
@@ -429,7 +456,7 @@ extension PhoneTransportSelftest {
         log.check("PK39 the assistant removes a phone while a post for it waits for a relay's authentication: when the relay authenticates, the farewell is published and the post is not",
                   keptPost && cancelled && removed && secret != nil && !stored.isEmpty && contents.count == stored.count
                     && !contents.contains { $0.contains(text) },
-                  "kept \(keptPost) cancelled \(cancelled) removed \(removed) stored \(stored.count) opened \(contents.count)")
+                  "kept \(keptPost) cancelled \(cancelled) removed \(removed) stored \(stored.count) opened \(contents.count) published \(contents.contains { $0.contains(text) }); the set after the removal: \(diagAfter)")
         await second.stop()
     }
 }
