@@ -256,7 +256,7 @@ extension PhoneManagerLab {
         _ = addTelegram(manager)
         let withPhone = manager.formerlyTelegramNoticeAddress == appChat
         let removed = manager.phoneLink?.unpair(device) == .taken
-        let other = ChannelAddress(kind: .telegram, chatId: "424242")
+        let other = ChannelAddress(kind: .telegram, chatId: "515151")
         manager._svSetLastUserAddress(other)
         log.check("RA11 a phone link with no phone left: the notices that were always Telegram's go to the paired Telegram chat, the expression they always had, though the latest channel names another chat; with a phone and the app latest they went to the app",
                   withPhone && removed && manager.phoneLink != nil && manager.ambientAddress == other
