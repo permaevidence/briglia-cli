@@ -826,13 +826,23 @@ final class PhoneLinkService: ChatChannel {
         suspendIfUnknown()
     }
 
-    /// A notice for the phones that were already paired when another phone
-    /// was paired or removed (never for `except`). Kept and scoped as every
-    /// text of the channel.
+    /// A notice for the phones that are paired now, never for `except`
+    /// (a pairing or a removal is told to the others). It is kept with
+    /// what it is for, as every kept text of the channel, and written by
+    /// the next `flush` (the tick, or the channel's next send, which
+    /// writes what is kept first). Nothing is written or transmitted in
+    /// this call: the assistant makes it from inside the host's own
+    /// handling of a pairing, and a write there would run the host's
+    /// effects inside themselves.
     func notifyPhones(_ text: String, except: LinkPublicKey?) {
         guard started, usable(), let link = machine else { return }
+        let scope = Scope(link)
         for device in link.devices where !LinkText.same(device.key.hex, except?.hex ?? "") {
-            try? deliver(text, role: .notice, only: device.key)
+            if held.count >= Self.maximumHeldSends {
+                held.removeFirst()
+                lostSends += 1
+            }
+            held.append(Kept(text: text, role: .notice, only: device.key, scope: scope))
         }
     }
 

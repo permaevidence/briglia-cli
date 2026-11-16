@@ -243,6 +243,14 @@ REVIEWED_DEFAULTS_DELTAS = {
     # through Prefs.store, one read in GPTPatchSwitch.storedValue. Writes go
     # through the settings writer (already counted). New key, no other change.
     "TelegramConcierge/Services/CodexPatch/GPTEditing.swift:defaults": (None, 1),
+    # Phone channel stage S6 (BRIGLIA_APP_PLAN §29): "reset phone link" writes
+    # the moment of the reset (`phone_carriers_released_through`, one write,
+    # reached only by the reset, which exists only with the experimental
+    # switch on) and the removal guard reads it (one read, reached only when
+    # a message whose origin is the app chat is loaded and there is no phone
+    # link to ask). New key; no existing key is touched, and a conversation
+    # with no phone message never reaches either access.
+    "TelegramConcierge/Services/ConversationManager+PhonePairing.swift:defaults": (None, 2),
 }
 
 

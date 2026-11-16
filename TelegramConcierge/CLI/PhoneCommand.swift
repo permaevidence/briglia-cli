@@ -66,10 +66,7 @@ struct PhoneCommand: AsyncParsableCommand {
             return
         }
         let list = phones(reply)
-        guard !list.isEmpty else {
-            print("No phone is paired. Pair one with: briglia phone pair")
-            return
-        }
+        if list.isEmpty { print("No phone is paired. Pair one with: briglia phone pair") }
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd HH:mm"
         for phone in list {
