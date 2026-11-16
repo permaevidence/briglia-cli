@@ -18,6 +18,8 @@ extension MidturnHarness {
             ConversationManager.phoneLinkConfigurationForTesting = nil
             ConversationManager.phoneLinkClockForTesting = nil
             ConversationManager.phoneIntakeIgnoresStartupForTesting = false
+            ConversationManager.phoneSecurityNoticesMutedForTesting = false
+            ConversationManager.phonePairingRelaysForTesting = nil
             ConversationManager.historyWriteFaultForTesting = nil
             ConversationManager.historyPostWriteFaultForTesting = nil
         }
@@ -29,6 +31,10 @@ extension MidturnHarness {
         // No manager of the S5a groups runs a startup: the phone's texts
         // are taken without one (the routing groups turn this off).
         ConversationManager.phoneIntakeIgnoresStartupForTesting = true
+        // The groups of stages S5a and S5b compare exactly what each
+        // channel was handed: the pairing and removal notices of stage S6
+        // are not made in them (the S6 groups turn them on).
+        ConversationManager.phoneSecurityNoticesMutedForTesting = true
         await lab.startRelay()
         for name in groups {
             print("— \(name)")
@@ -60,6 +66,8 @@ extension MidturnHarness {
             case "manager-triggers": await lab.routingTriggers()
             case "manager-twophones": await lab.routingTwoPhones()
             case "manager-recovery": await lab.routingRecovery()
+            case "manager-pairing": await lab.s6Pairing()
+            case "manager-reset": await lab.s6Reset()
             default: break
             }
         }
@@ -733,6 +741,35 @@ extension PhoneChannelSelftest {
         manager.lastUserChannelAddress = nil
         log.check("CO5 with the switch off a saved latest channel of the phone's kind is not adopted (ambient output keeps today's destination); another kind is adopted, as before",
                   phoneKind == nil && telegramKind == ChannelKind.telegram.rawValue, "\(phoneKind as Any) \(telegramKind as Any)")
+        await switchOffPairing(log, manager, root: root, seeded: seeded)
         await relay.stop()
+    }
+
+    /// Stage S6 with the switch off: no surface of the phone app exists.
+    @MainActor
+    private static func switchOffPairing(_ log: TransportLog, _ manager: ConversationManager, root: URL, seeded: [String: Data]) async {
+        let pair = manager.phoneRemote(["action": "pair"])
+        let reset = manager.resetPhoneLink()
+        let removed = manager.removePhone("anything", erase: true)
+        var code = false
+        if case .failure(let why) = manager.phonePairingCode() { code = why.code == "unavailable" }
+        let unchanged = PhoneManagerLab.phoneFiles.allSatisfy { (try? Data(contentsOf: root.appendingPathComponent($0))) == seeded[$0] }
+        log.check("CO6 with the switch off no surface of the phone app does anything: a code, a removal and a reset are refused, no phone link is made, no file changes, and the status says the app is not available",
+                  pair["ok"] as? Bool == false && !reset.ok && reset.code == "unavailable" && !removed.ok && code && manager.phoneLink == nil && unchanged
+                    && manager.phoneStatus()["available"] as? Bool == false && manager.phoneStatus().count == 1
+                    && KeychainHelper.load(key: KeychainHelper.phoneLinkKeyKey) != nil,
+                  "pair \(pair) reset \(reset) unchanged \(unchanged)")
+        // The chat commands are not commands: the words are treated as any unknown word is.
+        let phones = await manager.handleControlCommandIfNeeded("/phones")
+        let unpair = await manager.handleControlCommandIfNeeded("/unpair x erase")
+        let control = await manager.handleControlCommandIfNeeded("/phonez")
+        var hidden = MenuEnvironment()
+        hidden.phone.remote = { _ in ["ok": true] }
+        let menu = MenuWorkflow(env: hidden, runner: SetupJobRunner(secrets: [:]))
+        log.check("CO7 with the switch off /phones and /unpair are not commands (handled as an unknown word is), the menu page has no phone block, and a laboratory relay list is not read",
+                  phones == control && unpair == control && !MenuPhoneEnvironment().enabled() && menu.phoneStatus() == nil
+                    && ConversationManager.phoneLabRelays(["BRIGLIA_PHONE_LAB_RELAYS": "ws://127.0.0.1:7001"]).isEmpty
+                    && ConversationManager.phoneLabRelays([PhoneExperiment.key: "1", "BRIGLIA_PHONE_LAB_RELAYS": "ws://127.0.0.1:7001, wss://relay.example.org, ws://10.0.0.1:7"]) == ["ws://127.0.0.1:7001"],
+                  "phones \(phones) unpair \(unpair) control \(control)")
     }
 }

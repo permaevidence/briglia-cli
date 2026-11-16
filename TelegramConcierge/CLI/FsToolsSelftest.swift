@@ -209,6 +209,52 @@ struct FsToolsSelftest: AsyncParsableCommand {
         check("apply_patch changing the token line is refused on the result", patchSub.content.contains("\"error\"") && storedToken() == token,
               String(patchSub.content.prefix(300)))
 
+        // 8b. The phone link key (experimental phone channel, stage S6; a
+        //     PROVISIONAL DEFAULT of phone plan §11.4): masked on read and
+        //     edit-protected like the bot token, by the catalogue. Until
+        //     here the store held no such key and every check above ran as
+        //     it always did.
+        let phoneKey = "5a".padding(toLength: 64, withPad: "c3d4e5f60718", startingAt: 0)
+        try KeychainHelper.save(key: KeychainHelper.phoneLinkKeyKey, value: phoneKey)
+        func storedPhoneKey() -> String? {
+            (try? Data(contentsOf: URL(fileURLWithPath: storePath)))
+                .flatMap { try? JSONDecoder().decode([String: String].self, from: $0) }?[KeychainHelper.phoneLinkKeyKey]
+        }
+        let phoneRead = await FilesystemTools.shared.readFile(path: storePath)
+        check("read_file masks the phone link key, and the bot token as before",
+              phoneRead.content.contains("[REDACTED:\(KeychainHelper.phoneLinkKeyKey)]") && !phoneRead.content.contains(phoneKey)
+                && phoneRead.content.contains(HarnessSecretStore.tokenPlaceholder) && !phoneRead.content.contains(token)
+                && phoneRead.content.contains(serperV3),
+              String(phoneRead.content.prefix(300)))
+        let editPhoneField = await FilesystemTools.shared.editFile(
+            path: storePath, oldString: "\"\(KeychainHelper.phoneLinkKeyKey)\"", newString: "\"phone_link_key_old\"")
+        check("edit_file touching the phone link key's field is refused, in its own words",
+              !succeeded(editPhoneField) && editPhoneField.content.contains("phone app") && !editPhoneField.content.contains("/switchbot")
+                && storedPhoneKey() == phoneKey,
+              String(editPhoneField.content.prefix(300)))
+        let editPhoneValue = await FilesystemTools.shared.editFile(path: storePath, oldString: phoneKey, newString: String(repeating: "0", count: 64))
+        check("edit_file touching the phone link key's value is refused", !succeeded(editPhoneValue) && storedPhoneKey() == phoneKey)
+        let subPhone = await FilesystemTools.shared.editFile(path: storePath, oldString: String(phoneKey.dropFirst(10).prefix(12)), newString: "000000000000")
+        check("edit_file over a substring of the phone link key is refused on the result", !succeeded(subPhone) && storedPhoneKey() == phoneKey,
+              String(subPhone.content.prefix(300)))
+        let phoneLine = rawStore().components(separatedBy: "\n").first { $0.contains(phoneKey) } ?? ""
+        let patchPhone = await ApplyPatch.run(patchText: """
+        *** Begin Patch
+        *** Update File: \(storePath)
+        @@
+        -\(phoneLine)
+        +\(phoneLine.replacingOccurrences(of: phoneKey, with: String(repeating: "1", count: 64)))
+        *** End Patch
+        """)
+        check("apply_patch touching the phone link key is refused", patchPhone.content.contains("\"error\"") && storedPhoneKey() == phoneKey,
+              String(patchPhone.content.prefix(300)))
+        let serperV4 = "serper-visible-key-stuvwx2345"
+        let editSerperAgain = await FilesystemTools.shared.editFile(path: storePath, oldString: serperV3, newString: serperV4)
+        check("with a phone link key in the store the Serper key is still editable, and both protected entries are byte-identical afterwards",
+              succeeded(editSerperAgain) && storedToken() == token && storedPhoneKey() == phoneKey && rawStore().contains(serperV4),
+              String(editSerperAgain.content.prefix(300)))
+        try KeychainHelper.delete(key: KeychainHelper.phoneLinkKeyKey)
+
         // The rules are scoped to the harness store: a user .env elsewhere is untouched.
         let envPath = tempRoot.appendingPathComponent("project.env").path
         let envWrite = await FilesystemTools.shared.writeFile(

@@ -262,6 +262,13 @@ struct SecretStoreSelftest: ParsableCommand {
                   CredentialCatalog.redactedKeys == [KeychainHelper.telegramBotTokenKey, KeychainHelper.phoneLinkKeyKey]
                   && CredentialCatalog.families.contains { $0.prefix == KeychainHelper.serviceKeyPrefix && $0.treatment == .redact },
                   "\(CredentialCatalog.redactedKeys)")
+            // Edit protection is a property of its own (phone plan §11.4,
+            // stage S6): the bot token, and (PROVISIONAL DEFAULT) the phone
+            // link key. The masked service keys stay editable.
+            check("edit protection is exactly the Telegram bot token and the phone link key; the service-key family is masked and not edit-protected",
+                  CredentialCatalog.editProtectedKeys == [KeychainHelper.telegramBotTokenKey, KeychainHelper.phoneLinkKeyKey]
+                  && CredentialCatalog.entries.filter { $0.editProtected }.allSatisfy { $0.treatment == .redact },
+                  "\(CredentialCatalog.editProtectedKeys)")
             check("provider and AgentMail keys are classified visible",
                   [KeychainHelper.openRouterApiKeyKey, ProviderProfiles.opencodeApiKeyKey,
                    KeychainHelper.serperApiKeyKey, KeychainHelper.agentMailApiKeyKey]

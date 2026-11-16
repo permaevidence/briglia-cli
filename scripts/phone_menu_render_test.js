@@ -1,0 +1,159 @@
+#!/usr/bin/env node
+// Phone app card of the menu page, rendered (experimental phone channel,
+// stage S6; plan §14.1 "menu browser test EN/IT"): the production menu.js
+// runs against a tiny DOM shim and an in-process fake server, and the test
+// clicks the real handlers. English and Italian. The card exists only when
+// the page status has a `phone` block (the experimental switch is on).
+// No network, no browser. Usage: node scripts/phone_menu_render_test.js
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const src = fs.readFileSync(path.join(__dirname, '..', 'TelegramConcierge/Resources/QuickSetup/menu.js'), 'utf8');
+
+let failures = 0, total = 0;
+function check(label, ok, detail) {
+  total++;
+  if (!ok) failures++;
+  console.log((ok ? '✔ ' : '✖ ') + label + (ok || !detail ? '' : ' — ' + detail));
+}
+
+// ---- DOM shim ----
+class Node_ {
+  constructor(tag) { this.tagName = (tag || '').toUpperCase(); this.children = []; this.attrs = {}; this.listeners = {}; this.style = {}; this._text = ''; this.className = ''; this.parent = null; }
+  get id() { return this.attrs.id || ''; }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return this.attrs[k]; }
+  addEventListener(t, f) { (this.listeners[t] = this.listeners[t] || []).push(f); }
+  appendChild(c) { c.parent = this; this.children.push(c); return c; }
+  removeChild(c) { this.children = this.children.filter(x => x !== c); return c; }
+  get firstChild() { return this.children[0] || null; }
+  set textContent(v) { this.children = []; this._text = String(v); }
+  get textContent() { return this._text + this.children.map(c => c.textContent).join(''); }
+  focus() {} setSelectionRange() {}
+  click() { (this.listeners.click || []).forEach(f => f({ preventDefault() {}, target: this })); }
+}
+class Text_ extends Node_ { constructor(t) { super('#text'); this._text = t; } }
+const statics = {};
+for (const id of ['logo', 'brand-tag', 'steps', 'm-progress', 'm-left', 'm-step', 'side-note', 'footer', 'power', 'lang-switch', 'card']) {
+  const n = new Node_('div'); n.attrs.id = id; statics[id] = n;
+}
+function find(root, pred) {
+  if (pred(root)) return root;
+  for (const c of root.children) { const r = find(c, pred); if (r) return r; }
+  return null;
+}
+const documentShim = {
+  activeElement: null, documentElement: {}, body: {},
+  getElementById(id) { return statics[id] || find(statics.card, n => n.id === id) || find(statics.steps, n => n.id === id) || null; },
+  createElement: t => new Node_(t), createElementNS: (_, t) => new Node_(t), createTextNode: t => new Text_(t),
+  addEventListener() {},
+};
+const windowShim = { scrollTo() {}, open() { return null; }, location: { replace() {} } };
+
+// ---- fake server ----
+function makeServer(state) {
+  return async function fetchShim(url, opts) {
+    let body = state.status();
+    if (opts && opts.method === 'POST') {
+      const req = JSON.parse(opts.body || '{}');
+      state.posts.push(req);
+      body = Object.assign({ ok: true }, state.act(req), { status: state.status() });
+    }
+    const text = JSON.stringify(body);
+    return { status: 200, text: async () => text };
+  };
+}
+function baseStatus(lang, running, phone) {
+  const s = {
+    lang, complete: true, running, steps: [{ id: 'name', title: 'Name', required: true, done: true }, { id: 'ai', title: 'ChatGPT', required: true, done: true }],
+    ai: { lane: 'chatgpt', providers: { chatgpt: { active: true, efforts: ['low', 'medium', 'high'], effort: 'high' } } }, browser_likely: true,
+    chatgpt: { state: 'signed_in', active: true, model: 'gpt-6.1-sol', model_label: 'GPT-6.1 Sol', effort: 'high', models: [] },
+  };
+  if (phone) s.phone = phone;
+  return s;
+}
+
+async function settle() { for (let i = 0; i < 20; i++) await new Promise(r => setImmediate(r)); }
+
+async function session(state) {
+  for (const k in statics) statics[k].children = [];
+  const sandbox = { document: documentShim, window: windowShim, fetch: makeServer(state), setTimeout: () => 0, clearTimeout() {}, navigator: {}, console };
+  new Function('document', 'window', 'fetch', 'setTimeout', 'clearTimeout', 'navigator', src)(
+    sandbox.document, sandbox.window, sandbox.fetch, sandbox.setTimeout, sandbox.clearTimeout, sandbox.navigator);
+  await settle();
+  return {
+    el: id => documentShim.getElementById(id),
+    text: () => statics.card.textContent,
+    click: async id => { const n = documentShim.getElementById(id); if (!n) return false; n.click(); await settle(); return true; },
+  };
+}
+
+const PHONES = [{ id: '0a0b0c0d', name: 'iPhone di Matteo', paired_at: 1800000000 }, { id: '11223344', name: 'iPad', paired_at: 1800000100 }];
+const words = {
+  en: { stopped: 'Briglia is not running', pair: 'Pair a phone', another: 'Pair another phone', fresh: 'This phone starts a new chat', erase: 'Remove and erase', lost: 'lost phone', stays: 'stays readable', reset: 'Every phone is removed', paired: 'Paired: iPhone di Matteo', owed: 'will erase its chat' },
+  it: { stopped: 'non è in funzione', pair: 'Abbina un telefono', another: 'Abbina un altro telefono', fresh: 'inizia una chat nuova', erase: 'Rimuovi e cancella', lost: 'smarrito', stays: 'resta leggibile', reset: 'Tutti i telefoni vengono rimossi', paired: 'Abbinato: iPhone di Matteo', owed: 'cancellerà la sua chat' },
+};
+
+(async () => {
+  for (const running of [false, true]) {
+    const s = await session({ posts: [], status: () => baseStatus('en', running, null), act: () => ({}) });
+    check(`no phone block (the switch is off), Briglia ${running ? 'running' : 'stopped'}: the page has no Phone app card`, !s.el('phone-section') && !/Phone app/.test(s.text()));
+  }
+  for (const lang of ['en', 'it']) {
+    const w = words[lang];
+    {
+      const s = await session({ posts: [], status: () => baseStatus(lang, false, { running: false }), act: () => ({}) });
+      check(`${lang}: Briglia stopped — the card says Briglia must run, and offers no button`, !!s.el('phone-section') && s.text().includes(w.stopped) && !s.el('phone-pair') && !s.el('phone-reset'), s.text().slice(0, 300));
+    }
+    {
+      const state = { posts: [], status: () => baseStatus(lang, true, { running: true, phones: [], known: true, pairing_open: false, erase_owed: 0 }), act: () => ({}) };
+      const s = await session(state);
+      const button = s.el('phone-pair');
+      await s.click('phone-pair');
+      check(`${lang}: no phone paired — “${w.pair}” is offered and asks the server for a code`,
+            !!button && button.textContent.includes(w.pair) && state.posts.some(p => p.action === 'phone_pair'), s.text().slice(0, 300));
+    }
+    {
+      const code = { payload: 'briglia://pair?v=1&a=KEY&r=0&s=SECRET&n=Bree&e=1', expires_at: 1, seconds_left: 581, qr: ['101', '010', '101'] };
+      const state = { posts: [], status: () => baseStatus(lang, true, { running: true, phones: [], known: true, pairing_open: true, code }), act: () => ({}) };
+      const s = await session(state);
+      const picture = s.el('phone-qr');
+      const dark = picture && find(picture, n => n.tagName === 'PATH');
+      const box = s.el('phone-code-text');
+      await s.click('phone-pair-cancel');
+      check(`${lang}: a code is shown — its picture has one square per dark module, its text can be copied, the time left is shown, the new-chat sentence is there, Cancel ends it`,
+            !!picture && !!dark && (dark.attrs.d.match(/M/g) || []).length === 5 && !!box && box.value === code.payload && s.text().includes('9:41')
+              && s.text().includes(w.fresh) && !s.el('phone-pair') && state.posts.some(p => p.action === 'phone_pair_cancel'), s.text().slice(0, 300));
+    }
+    {
+      const state = { posts: [], status: () => baseStatus(lang, true, { running: true, phones: PHONES, known: true, pairing_open: false, erase_owed: 1 }), act: () => ({}) };
+      const s = await session(state);
+      const listed = s.text().includes('iPhone di Matteo') && s.text().includes('iPad') && s.text().includes('0a0b0c0d') && s.text().includes(w.another) && s.text().includes(w.owed);
+      await s.click('phone-erase-0a0b0c0d');
+      const asked = s.text().includes(w.lost) && !state.posts.length;
+      await s.click('phone-confirm-0a0b0c0d');
+      const erased = state.posts.some(p => p.action === 'phone_remove' && p.id === '0a0b0c0d' && p.erase === true);
+      await s.click('phone-remove-11223344');
+      const askedPlain = s.text().includes(w.stays);
+      await s.click('phone-confirm-11223344');
+      const removed = state.posts.some(p => p.action === 'phone_remove' && p.id === '11223344' && p.erase === false);
+      check(`${lang}: two phones — each is listed with its id; “${w.erase}” and Remove each ask first, in their own words, and then send the right form`,
+            listed && asked && erased && askedPlain && removed, JSON.stringify({ listed, asked, erased, askedPlain, removed }));
+      await s.click('phone-reset');
+      const warned = s.text().includes(w.reset) && !state.posts.some(p => p.action === 'phone_reset');
+      await s.click('phone-reset-confirm-yes');
+      check(`${lang}: Reset phone link asks first and then sends the reset`, warned && state.posts.some(p => p.action === 'phone_reset'), s.text().slice(0, 200));
+    }
+    {
+      const s = await session({ posts: [], status: () => baseStatus(lang, true, { running: true, phones: PHONES, known: true, pairing_open: false, just_paired: '0a0b0c0d' }), act: () => ({}) });
+      check(`${lang}: a phone used the code — the page says which one`, s.text().includes(w.paired), s.text().slice(0, 300));
+    }
+    {
+      const s = await session({ posts: [], status: () => baseStatus(lang, true, { running: true, phones: PHONES, known: true, pairing_open: false, held: 'restoring' }), act: () => ({}) });
+      const pair = s.el('phone-pair'), remove = s.el('phone-remove-0a0b0c0d'), reset = s.el('phone-reset');
+      check(`${lang}: while Briglia replaces its memory every phone button is off`, !!pair && 'disabled' in pair.attrs && !!remove && 'disabled' in remove.attrs && !!reset && 'disabled' in reset.attrs);
+    }
+  }
+  console.log(`Phone menu render test: ${total - failures}/${total}`);
+  process.exit(failures ? 1 : 0);
+})().catch(e => { console.log('✖ render test crashed — ' + (e && e.stack || e)); process.exit(1); });

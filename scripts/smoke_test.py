@@ -1298,6 +1298,11 @@ def main():
         result = subprocess.run(["node", os.path.join(REPO_ROOT, "scripts", "siwc_menu_render_test.js")],
                                 capture_output=True, text=True, timeout=120)
         check("siwc menu render test", result.returncode == 0, (result.stdout + result.stderr)[-2500:])
+        # The Phone app card (experimental phone channel, stage S6), same
+        # harness: absent without the status block, English and Italian.
+        result = subprocess.run(["node", os.path.join(REPO_ROOT, "scripts", "phone_menu_render_test.js")],
+                                capture_output=True, text=True, timeout=120)
+        check("phone menu render test", result.returncode == 0, (result.stdout + result.stderr)[-2500:])
     # The live menu (KEYLESS_WEB_AND_LIVE_MENU plan Part B): the single
     # settings writer — capture, classification, staging, superseding, the
     # idle apply, subscription journal, recovery, the commit token, agent

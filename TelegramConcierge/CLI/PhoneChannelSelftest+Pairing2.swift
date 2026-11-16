@@ -1,0 +1,330 @@
+import BrigliaLink
+import Foundation
+import NIOCore
+import NIOPosix
+
+// Manager groups of stage S6 (pairing): the real `ConversationManager`,
+// simulated phones over a loopback relay. `manager-pairing` (codes, the
+// notices, the list, removal by name and id, the copy to the other phone
+// through a real turn), `manager-reset` (the reset and the release of the
+// messages the switch-off guard holds). And `menu-phone`: the menu page's
+// server side with a stand-in for the running assistant.
+
+extension PhoneManagerLab {
+    private func simulatedPhone() async -> TransportPhone {
+        let reports = TransportReports()
+        var configuration = PhoneSimulator.Configuration()
+        configuration.tickMilliseconds = 40
+        configuration.sessionSpacing = 0
+        configuration.timing = RelayTiming.forTests
+        let store = TransportSimStore()
+        let simulator = PhoneSimulator(store: store, loop: group.next(), clock: clock, configuration: configuration) { reports.add($0) }
+        await simulator.start()
+        return TransportPhone(store: store, reports: reports, simulator: simulator)
+    }
+
+    /// Pairs a phone through the surface the menu page and `briglia phone
+    /// pair` use.
+    private func pairThroughSurface(_ manager: ConversationManager) async -> (phone: TransportPhone, code: ConversationManager.PhonePairingCode)? {
+        guard case .success(let code) = manager.phonePairingCode() else { return nil }
+        let made = await simulatedPhone()
+        guard (try? await made.simulator.pair(payload: code.payload)) != nil,
+              await transportEventually(8, { await made.simulator.snapshot().reconciled }) else { return nil }
+        return (made, code)
+    }
+
+    private func pairingNotices(_ texts: [String]) -> [String] { texts.filter { $0.contains("was paired with the Briglia app") } }
+
+    // MARK: manager-pairing
+
+    func s6Pairing() async {
+        let manager = await fresh()
+        ConversationManager.phoneSecurityNoticesMutedForTesting = false
+        ConversationManager.phonePairingRelaysForTesting = addresses
+        defer {
+            ConversationManager.phoneSecurityNoticesMutedForTesting = true
+            ConversationManager.phonePairingRelaysForTesting = nil
+        }
+        let telegram = addTelegram(manager)
+        manager.noteUserActivity(on: telegramAddress)
+        let lazy = manager.phoneLink == nil && manager.pairedPhoneEntries() == []
+        guard let first = await pairThroughSurface(manager) else { log.check("MP1 the first phone was paired through the surface", false); return }
+        let offer = try? PairingOffer(payload: first.code.payload)
+        let now = clock.now().seconds
+        let told = await transportEventually(4) { self.pairingNotices(telegram.delivered).count == 1 }
+        let entries = manager.pairedPhoneEntries() ?? []
+        log.check("MP1 a code from the surface: the phone link is made on first use, the code names this assistant and is good for ten minutes, and its picture is the code's own text",
+                  lazy && manager.phoneLink != nil && offer != nil && offer?.name == AssistantName.current()
+                    && (now + 590...now + 600).contains(first.code.expiresAt) && first.code.qr == QRCode.encode(first.code.payload)
+                    && first.code.qr?.rows.count == first.code.qr?.size,
+                  "lazy \(lazy) expires in \(first.code.expiresAt - now)")
+        log.check("MP2 the pairing is told on Telegram, once, naming the phone by its id and saying how to remove it; the new phone itself is told nothing; pairing made the app the latest channel",
+                  told && entries.count == 1 && telegram.delivered.first?.contains("/unpair \(entries.first?.id ?? "?") erase") == true
+                    && first.phone.reports.shown.isEmpty && savedLatest() == appChat && manager.phoneSecurityNotices == 1,
+                  "\(telegram.delivered) shown \(first.phone.reports.shown.map(\.text)) latest \(savedLatest() as Any)")
+
+        guard let second = await pairThroughSurface(manager) else { log.check("MP3 the second phone was paired", false); return }
+        let firstTold = await transportEventually(6) { self.pairingNotices(first.phone.reports.shown.map(\.text)).count == 1 }
+        await transportPause(0.4)
+        let all = manager.pairedPhoneEntries() ?? []
+        log.check("MP3 a second pairing is told to the phone that was already paired (as a notice) and on Telegram; the new phone gets nothing from before its pairing",
+                  firstTold && first.phone.reports.shown.first?.role == "notice" && second.phone.reports.shown.isEmpty
+                    && pairingNotices(telegram.delivered).count == 2 && all.count == 2,
+                  "\(first.phone.reports.shown) \(second.phone.reports.shown.map(\.text)) \(telegram.delivered.count)")
+        await s6ListAndRemove(manager, telegram, first: first.phone, second: second.phone, entries: all)
+        await first.phone.simulator.stop()
+        await second.phone.simulator.stop()
+        await s6MirrorThroughTurn()
+    }
+
+    private func s6ListAndRemove(_ manager: ConversationManager, _ telegram: SVRecordingChannel, first: TransportPhone, second: TransportPhone,
+                                 entries: [ConversationManager.PhoneEntry]) async {
+        guard entries.count == 2 else { log.check("MP4 two phones are listed", false); return }
+        let list = manager.phonesListText()
+        var ambiguous = false, unknown = false, empty = false
+        if case .failure(let why) = manager.resolvePhone(entries[0].name) { ambiguous = why.text.contains(entries[0].id) && why.text.contains(entries[1].id) }
+        if case .failure = manager.resolvePhone("nobody's phone") { unknown = true }
+        if case .failure = manager.resolvePhone("  ") { empty = true }
+        var byID = false
+        if case .success(let found) = manager.resolvePhone(entries[1].id.uppercased()) { byID = found == entries[1] }
+        log.check("MP4 the list names each phone with its id; a name two phones share is not guessed (the answer lists the ids), an unknown or empty word finds nothing, an id finds its phone",
+                  list.contains(entries[0].id) && list.contains(entries[1].id) && ambiguous && unknown && empty && byID,
+                  "ambiguous \(ambiguous) unknown \(unknown) byID \(byID)")
+        // Removed on the computer (the menu, the terminal): Telegram is told.
+        let noticesBefore = manager.phoneSecurityNotices
+        let plain = manager.removePhone(entries[0].id, erase: false)
+        let toldPhone = await transportEventually(6) { second.reports.shown.contains { $0.text.contains("was removed from the Briglia app") } }
+        let toldTelegram = await transportEventually(4) { telegram.delivered.contains { $0.contains("was removed from the Briglia app") } }
+        log.check("MP5 a removal asked on the computer: the phone is gone from the list, its chat is not asked to be erased, and Telegram and the other phone are told",
+                  plain.ok && plain.code == "removed" && manager.pairedPhoneEntries() == [entries[1]] && toldPhone && toldTelegram
+                    && manager.phoneSecurityNotices == noticesBefore + 1 && manager.phoneLink?.snapshot().erasuresOwed == 0,
+                  "\(plain) phone \(toldPhone) telegram \(toldTelegram)")
+        // Removed with /unpair on Telegram, with erase: the reply says it; no second notice there.
+        let before = manager.phoneSecurityNotices
+        await manager.handleUnpairCommand("\(entries[1].id) erase", fromTelegram: true)
+        await transportPause(0.4)
+        let gone = manager.removePhone(entries[1].id, erase: false)
+        log.check("MP6 /unpair <id> erase: the phone is removed and owed an erase; asked on Telegram, no separate notice goes there; removing it again says it is not paired",
+                  manager.pairedPhoneEntries() == [] && manager.phoneLink?.snapshot().erasuresOwed == 1 && manager.phoneSecurityNotices == before
+                    && !gone.ok && gone.code == "gone" && manager.phoneReach == .none,
+                  "owed \(manager.phoneLink?.snapshot().erasuresOwed ?? -1) notices \(manager.phoneSecurityNotices - before) again \(gone)")
+        let handled = await manager.handleControlCommandIfNeeded("/phones")
+        log.check("MP7 with the switch on /phones is a command and the command list names the phone commands",
+                  handled && ConversationManager.phoneCommandLines.contains("/unpair"))
+    }
+
+    /// A text typed on one phone starts a real turn; the other phone shows
+    /// the question and then the answer.
+    private func s6MirrorThroughTurn() async {
+        let manager = await fresh()
+        ConversationManager.phoneSecurityNoticesMutedForTesting = true
+        guard let first = await pair(manager), let second = await pair(manager) else { log.check("MP8 two phones paired", false); return }
+        h.server.script([MidturnHarness.chatText("MP8 the answer")])
+        _ = try? await first.simulator.say("MP8 the question, typed on the first phone")
+        let done = await transportEventually(15) {
+            second.reports.shown.map(\.text) == ["MP8 the question, typed on the first phone", "MP8 the answer"]
+                && first.reports.shown.map(\.text) == ["MP8 the answer"]
+        }
+        await transportPause(0.4)
+        _ = await manager._testAwaitIdle()
+        log.check("MP8 through a real turn: the phone that typed shows the answer; the other phone shows the question (as the user's text) and then the answer, each once; history holds the question once",
+                  done && second.reports.shown.first?.role == "user" && second.reports.shown.last?.role == "assistant"
+                    && savedHistory().filter { $0.content == "MP8 the question, typed on the first phone" }.count == 1,
+                  "\(first.reports.shown) \(second.reports.shown)")
+        await first.simulator.stop()
+        await second.simulator.stop()
+    }
+
+    // MARK: manager-reset
+
+    private func carrier(_ text: String, at stamp: Date) -> Message {
+        Message(role: .user, content: text, timestamp: stamp, originChannel: PhoneLinkService.address)
+    }
+
+    func s6Reset() async {
+        Prefs.store.removeObject(forKey: ConversationManager.phoneCarriersReleasedKey)
+        defer { Prefs.store.removeObject(forKey: ConversationManager.phoneCarriersReleasedKey) }
+        let manager = await fresh()
+        ConversationManager.phoneSecurityNoticesMutedForTesting = false
+        defer { ConversationManager.phoneSecurityNoticesMutedForTesting = true }
+        guard let phone = await pair(manager) else { log.check("MZ1 a phone was paired", false); return }
+        h.server.script([MidturnHarness.chatText("MZ1 the answer")])
+        _ = try? await phone.simulator.say("MZ1 typed before the reset")
+        _ = await transportEventually(15) { self.shown.last == "MZ1 the answer" }
+        _ = await manager._testAwaitIdle()
+        guard let old = manager._testMessages.first(where: { $0.content == "MZ1 typed before the reset" }) else {
+            log.check("MZ1 the phone's message is in history", false); return
+        }
+        let telegram = addTelegram(manager)
+        let latestBefore = manager.ambientAddress
+        let answer = manager.resetPhoneLink()
+        let told = await transportEventually(4) { telegram.delivered.contains { $0.contains("phone link was reset") } }
+        log.check("MZ1 reset phone link through the surface: the link has no key and no file, no phone is paired, the owner is told on Telegram, and what Briglia sends unasked goes to Telegram again",
+                  answer.ok && answer.code == "reset" && manager.phoneLink?.snapshot().pause == .noKey && phoneFilesPresent().isEmpty
+                    && (KeychainHelper.load(key: KeychainHelper.phoneLinkKeyKey) ?? "").isEmpty && manager.pairedPhoneEntries() == []
+                    && latestBefore == appChat && manager.ambientAddress == telegramAddress && told,
+                  "\(answer) pause \(manager.phoneLink?.snapshot().pause as Any) files \(phoneFilesPresent()) ambient \(manager.ambientAddress as Any)")
+        let mark = manager.phoneCarriersReleasedThrough
+        log.check("MZ2 the reset released the messages phones sent before it: with no phone link to ask, the message is no longer held (a removal and a replacement of the stores may go on)",
+                  mark != nil && old.timestamp <= (mark ?? .distantPast) && manager.phoneCarrierRemovalRefusal(of: [old]) == nil
+                    && manager.phoneReplacementRefusal() == nil && !manager.isProtectedPhoneCarrier(old),
+                  "mark \(mark as Any) refusal \(manager.phoneCarrierRemovalRefusal(of: [old]) ?? "nil")")
+        // The control: without the mark the rule of stage S5a holds the same message.
+        Prefs.store.removeObject(forKey: ConversationManager.phoneCarriersReleasedKey)
+        let heldWithout = manager.phoneCarrierRemovalRefusal(of: [old]) == ConversationManager.phoneNoAuthorityRefusal
+            && manager.phoneReplacementRefusal() == ConversationManager.phoneNoAuthorityRefusal
+        if let mark { Prefs.store.set(mark.timeIntervalSince1970, forKey: ConversationManager.phoneCarriersReleasedKey) }
+        let later = carrier("MZ3 stored after the reset", at: (mark ?? Date()).addingTimeInterval(1))
+        log.check("MZ3 without the mark the same message is held (the rule of the switch-off guard); with the mark a phone's message stored after the reset is held, one stored before it is not",
+                  heldWithout && manager.phoneCarrierRemovalRefusal(of: [later]) == ConversationManager.phoneNoAuthorityRefusal
+                    && manager.phoneCarrierRemovalRefusal(of: [old, later]) == ConversationManager.phoneNoAuthorityRefusal
+                    && manager.phoneCarrierRemovalRefusal(of: [old]) == nil,
+                  "without \(heldWithout)")
+        await s6ResetClock(manager)
+        await phone.simulator.stop()
+        await s6ResetFailed()
+    }
+
+    /// The clock went back after a reset: a message a phone sends then is
+    /// still stamped later than the reset.
+    private func s6ResetClock(_ manager: ConversationManager) async {
+        let future = Date().addingTimeInterval(3_600)
+        Prefs.store.set(future.timeIntervalSince1970, forKey: ConversationManager.phoneCarriersReleasedKey)
+        guard let again = await pair(manager) else { log.check("MZ4 a phone was paired after the reset", false); return }
+        h.server.script([MidturnHarness.chatText("MZ4 the answer")])
+        _ = try? await again.simulator.say("MZ4 typed after the reset")
+        _ = await transportEventually(15) { again.reports.shown.last?.text == "MZ4 the answer" }
+        _ = await manager._testAwaitIdle()
+        let stored = manager._testMessages.first { $0.content == "MZ4 typed after the reset" }
+        log.check("MZ4 the reset's mark is ahead of the clock (the clock went back): a message a phone sends afterwards is stamped later than the mark, so the rule holds it again when there is no phone link to ask",
+                  stored != nil && (stored?.timestamp ?? .distantPast) > future && stored.map { manager.isProtectedPhoneCarrier($0) } == true,
+                  "stored \(stored?.timestamp as Any) mark \(future)")
+        await again.simulator.stop()
+    }
+
+    /// A reset that does not finish writes no mark.
+    private func s6ResetFailed() async {
+        Prefs.store.removeObject(forKey: ConversationManager.phoneCarriersReleasedKey)
+        let manager = await fresh()
+        guard let phone = await pair(manager) else { log.check("MZ5 a phone was paired", false); return }
+        h.server.script([MidturnHarness.chatText("MZ5 the answer")])
+        _ = try? await phone.simulator.say("MZ5 typed before a reset that fails")
+        _ = await transportEventually(15) { self.shown.last == "MZ5 the answer" }
+        _ = await manager._testAwaitIdle()
+        manager.phoneLink?.diskForTesting.failNextSaveForTesting(of: LinkFile.pairings.rawValue, .before)
+        let answer = manager.resetPhoneLink()
+        let held = manager._testMessages.first { $0.content == "MZ5 typed before a reset that fails" }.map { manager.isProtectedPhoneCarrier($0) }
+        log.check("MZ5 a reset that does not finish says so and releases nothing: no mark is written",
+                  !answer.ok && answer.code == "unknown_outcome" && manager.phoneCarriersReleasedThrough == nil && held == true,
+                  "\(answer) mark \(manager.phoneCarriersReleasedThrough as Any)")
+        await phone.simulator.stop()
+    }
+}
+
+// MARK: - menu-phone
+
+/// The running assistant as the menu page's server side sees it.
+@MainActor
+final class MenuPhoneStandIn {
+    var requests: [[String: Any]] = []
+    var phones: [[String: Any]] = []
+    var pairingOpen = false
+    var nextReply: [String: Any]?
+
+    func status() -> [String: Any] {
+        ["available": true, "phones": phones, "known": true, "pairing_open": pairingOpen, "erase_owed": 0]
+    }
+
+    func answer(_ request: [String: Any]) -> [String: Any] {
+        requests.append(request)
+        if let forced = nextReply, request["action"] as? String != "status" {
+            nextReply = nil
+            return forced
+        }
+        switch request["action"] as? String ?? "" {
+        case "pair":
+            pairingOpen = true
+            return ["ok": true, "payload": "briglia://pair?stand-in", "expires_at": Int64(Date().timeIntervalSince1970) + 600,
+                    "qr": ["101", "010", "101"], "status": status()]
+        case "pair_cancel":
+            pairingOpen = false
+            return ["ok": true, "status": status()]
+        case "unpair", "reset":
+            return ["ok": true, "code": "removed", "message": "done", "status": status()]
+        default:
+            return ["ok": true, "status": status()]
+        }
+    }
+}
+
+extension PhoneChannelSelftest {
+    @MainActor
+    static func menuPhone(_ log: TransportLog) async {
+        var hidden = MenuEnvironment()
+        hidden.phone.enabled = { false }
+        let off = MenuWorkflow(env: hidden, runner: SetupJobRunner(secrets: [:]))
+        log.check("ME1 with the card hidden the page status has no phone block and a phone action does nothing",
+                  off.phoneStatus() == nil && off.performPhoneAction("phone_pair", [:])?.0 == false && off.performPhoneAction("name", [:]) == nil)
+
+        var offline = MenuEnvironment()
+        offline.phone.enabled = { true }
+        let stopped = MenuWorkflow(env: offline, runner: SetupJobRunner(secrets: [:]))
+        let block = stopped.phoneStatus()
+        _ = await stopped.handle(["action": "lang", "lang": "en"])
+        let english = stopped.performPhoneAction("phone_pair", [:])
+        _ = await stopped.handle(["action": "lang", "lang": "it"])
+        let italian = stopped.performPhoneAction("phone_pair", [:])
+        log.check("ME2 a menu opened while Briglia is stopped shows the card and says, in the page's language, that Briglia must run to pair a phone",
+                  block?["running"] as? Bool == false && english?.0 == false && italian?.0 == false && english?.1?.contains("not running") == true
+                    && italian?.1?.contains("non") == true && english?.1 != italian?.1,
+                  "\(String(describing: english)) \(String(describing: italian))")
+
+        let assistant = MenuPhoneStandIn()
+        var live = MenuEnvironment()
+        live.phone.enabled = { true }
+        live.phone.remote = { assistant.answer($0) }
+        let menu = MenuWorkflow(env: live, runner: SetupJobRunner(secrets: [:]))
+        let none = menu.phoneStatus()
+        let made = menu.performPhoneAction("phone_pair", [:])
+        let showing = menu.phoneStatus()?["code"] as? [String: Any]
+        log.check("ME3 Pair a phone: the page asks the running assistant for a code and shows it (its text, its picture, the time left) for as long as it is good",
+                  none?["running"] as? Bool == true && none?["code"] == nil && made?.0 == true && showing?["payload"] as? String == "briglia://pair?stand-in"
+                    && (showing?["qr"] as? [String])?.count == 3 && (showing?["seconds_left"] as? Int64 ?? 0) > 590,
+                  "\(String(describing: showing))")
+        assistant.phones = [["id": "0a0b0c0d", "name": "iPhone", "paired_at": Int64(1)]]
+        assistant.pairingOpen = false
+        let joined = menu.phoneStatus()
+        let afterwards = menu.phoneStatus()
+        log.check("ME4 when a phone used the code the page is told which one, once, and stops showing the code",
+                  joined?["just_paired"] as? String == "0a0b0c0d" && joined?["code"] == nil && afterwards?["just_paired"] == nil && menu.phoneCode == nil)
+        _ = menu.performPhoneAction("phone_pair", [:])
+        assistant.pairingOpen = false
+        let ended = menu.phoneStatus()
+        log.check("ME5 a code that ended without a new phone (it ran out, or another code replaced it) is taken off the page and said",
+                  ended?["code_ended"] as? Bool == true && ended?["code"] == nil && menu.phoneCode == nil)
+        _ = menu.performPhoneAction("phone_pair", [:])
+        _ = menu.performPhoneAction("phone_pair_cancel", [:])
+        log.check("ME6 Cancel takes the code off the page and tells the assistant to end it",
+                  menu.phoneCode == nil && assistant.requests.last?["action"] as? String == "pair_cancel" && !assistant.pairingOpen)
+        let erased = menu.performPhoneAction("phone_remove", ["id": "0a0b0c0d", "name": "iPhone", "erase": true])
+        let sent = assistant.requests.last
+        let plain = menu.performPhoneAction("phone_remove", ["id": "0a0b0c0d", "name": "iPhone"])
+        log.check("ME7 Remove and Remove and erase reach the assistant with the phone's id and the right form, and the page says which of the two happened",
+                  erased?.0 == true && sent?["action"] as? String == "unpair" && sent?["phone"] as? String == "0a0b0c0d" && sent?["erase"] as? Bool == true
+                    && assistant.requests.last?["erase"] as? Bool == false && plain?.0 == true && erased?.1 != plain?.1 && erased?.1?.contains("iPhone") == true,
+                  "\(String(describing: erased)) \(String(describing: plain))")
+        _ = await menu.handle(["action": "lang", "lang": "en"])
+        assistant.nextReply = ["ok": false, "code": "busy", "message": "ENGLISH-FROM-THE-ASSISTANT"]
+        let busyEN = menu.performPhoneAction("phone_reset", [:])
+        _ = await menu.handle(["action": "lang", "lang": "it"])
+        assistant.nextReply = ["ok": false, "code": "busy", "message": "ENGLISH-FROM-THE-ASSISTANT"]
+        let busyIT = menu.performPhoneAction("phone_reset", [:])
+        assistant.nextReply = ["ok": false, "code": "something-new", "message": "ENGLISH-FROM-THE-ASSISTANT"]
+        let other = menu.performPhoneAction("phone_reset", [:])
+        let reset = menu.performPhoneAction("phone_reset", [:])
+        log.check("ME8 a refusal of the assistant is said in the page's language when the page knows it, and in the assistant's words otherwise; a reset that was taken is said",
+                  busyEN?.0 == false && busyIT?.0 == false && busyEN?.1 != busyIT?.1 && busyEN?.1?.contains("ENGLISH") == false
+                    && other?.1 == "ENGLISH-FROM-THE-ASSISTANT" && reset?.0 == true && assistant.requests.last?["action"] as? String == "reset",
+                  "\(String(describing: busyEN)) \(String(describing: busyIT)) \(String(describing: other))")
+    }
+}

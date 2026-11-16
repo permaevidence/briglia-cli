@@ -38,12 +38,27 @@ final class ChannelCarrierStore: PhoneLinkCarriers {
     private(set) var pairedNotes = 0
     private(set) var audienceChanges = 0
 
-    func phoneWasPaired() { pairedNotes += 1 }
+    /// The phones the host said were paired, in order (stage S6).
+    private(set) var pairedDevices: [LinkDevice] = []
+
+    func phoneWasPaired(_ device: LinkDevice) {
+        pairedNotes += 1
+        pairedDevices.append(device)
+    }
     func phoneAudienceChanged() { audienceChanges += 1 }
 
     private var waiters: [CheckedContinuation<Void, Never>] = []
     /// Copies an uncertain save left in a file only (id → text).
     private var copies: [String: String] = [:]
+
+    /// Stage S6: a save is a first acceptance when the store did not hold
+    /// the carrier before it.
+    func savePhoneCarrierReportingFirst(id: String, text: String) async -> (outcome: CarrierOutcome, first: Bool) {
+        let had = carriers[id] != nil
+        let outcome = await savePhoneCarrier(id: id, text: text)
+        if case .saved(.message) = outcome { return (outcome, !had) }
+        return (outcome, false)
+    }
 
     func savePhoneCarrier(id: String, text: String) async -> CarrierOutcome {
         saveCalls[text, default: 0] += 1
@@ -117,6 +132,7 @@ final class ChannelKeyBox: @unchecked Sendable {
     private var failingAfter = false
     private var saved = 0
     private var loaded = 0
+    private var removed = 0
 
     var store: PhoneLinkKeyStore {
         PhoneLinkKeyStore(
@@ -137,7 +153,21 @@ final class ChannelKeyBox: @unchecked Sendable {
                     failingAfter = false
                     throw PhoneLinkDisk.Injected()
                 }
+            },
+            remove: { [self] in
+                lock.lock()
+                defer { lock.unlock() }
+                if failing { throw PhoneLinkDisk.Injected() }
+                removed += 1
+                key = nil
             })
+    }
+
+    /// How often the key was removed (stage S6, the reset).
+    var removals: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return removed
     }
 
     func put(_ new: LinkSecretKey) {
