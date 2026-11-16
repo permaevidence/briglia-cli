@@ -309,14 +309,14 @@ BREAKS = [
      "        guard started, pause != .noKey, pause != .stopped else { return .none }\n", "        guard started, pause != .stopped else { return .none }\n", "host-reach"),
     ("R8 a stopped host says who is paired is not known", "RH6", SERVICE,
      "        guard started, pause != .noKey, pause != .stopped else { return .none }\n", "        guard pause != .noKey else { return .none }\n", "host-reach"),
-    ("R9 the polling precondition asks for Telegram only", "RA3", INBOUND,
-     "        guard telegramReady || phoneReach != .none else { return false }\n", "        guard telegramReady else { return false }\n", "manager-rule"),
     ("R10 a saved latest channel of the phone's kind is not adopted with the switch on", "RM5", CHANNELS,
      "        guard address.kind != .phone || PhoneExperiment.isEnabled() else { return }\n", "        guard address.kind != .phone else { return }\n", "manager-matrix"),
     ("R11 the update notice's destination takes the saved latest channel on trust", "RA10", UPDATE,
      "        let address = ambientAddress\n            ??", "        let address = lastUserChannelAddress ?? telegramAddress\n            ??", "manager-rule"),
     # ---- the notices that were Telegram's
-    ("R12 the notices that were Telegram's stay Telegram's with a phone link", "RM1", PHONE,
+    # (With no Telegram paired a nil address falls back to the rule in
+    # `sendText`, so the app-only row RM1 cannot see this one: RM2 does.)
+    ("R12 the notices that were Telegram's stay Telegram's with a phone link", "RM2", PHONE,
      "        phoneLink == nil ? telegramAddress : ambientAddress\n", "        telegramAddress\n", "manager-matrix"),
     ("R13 'restarted and back online' is sent to Telegram whatever the latest channel", "RM2", CONTROL,
      "        try? await sendText(\"✅ Briglia restarted and is back online.\", to: formerlyTelegramNoticeAddress)\n", "        try? await sendText(\"✅ Briglia restarted and is back online.\", to: telegramAddress)\n", "manager-matrix"),

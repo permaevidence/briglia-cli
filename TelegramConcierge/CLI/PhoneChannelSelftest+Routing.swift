@@ -129,7 +129,7 @@ extension PhoneManagerLab {
         let latest = asBefore() && manager.ambientAddress == telegramAddress
         log.check("RA1 control, no phone link: the destination is the latest channel or else Telegram, exactly the expression it always was, and the notices that were Telegram's go to Telegram",
                   manager.phoneLink == nil && none && fallback && latest, "none \(none) fallback \(fallback) latest \(latest)")
-        log.check("RA2 with no Telegram and no phone the polling precondition is not met",
+        log.check("RA2 with no Telegram and no phone, `init` does not start polling by itself (the precondition it reads is Telegram's, as before)",
                   { manager.pairedChatId = nil; return !manager.hasRequiredPollingConfiguration() }())
     }
 
@@ -137,8 +137,8 @@ extension PhoneManagerLab {
         let manager = await fresh()
         guard await pair(manager) != nil, let device = firstDevice(manager) else { log.check("RA3 a phone paired", false); return }
         manager._svSetLastUserAddress(nil)
-        log.check("RA3 only the app paired and nothing used yet: the app chat is the destination, and the polling precondition is met without Telegram",
-                  manager.ambientAddress == appChat && manager.phoneReach == .paired && manager.hasRequiredPollingConfiguration(),
+        log.check("RA3 only the app paired and nothing used yet: the app chat is the destination; `init`'s own polling precondition is still Telegram's (the terminal session and the daemon start polling in any case: RS2)",
+                  manager.ambientAddress == appChat && manager.phoneReach == .paired && !manager.hasRequiredPollingConfiguration(),
                   "\(manager.ambientAddress as Any) \(manager.phoneReach)")
         _ = addTelegram(manager)
         let other = manager.ambientAddress == telegramAddress

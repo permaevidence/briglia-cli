@@ -511,10 +511,11 @@ extension ConversationManager {
 
         let telegramReady = !stored(KeychainHelper.telegramBotTokenKey).isEmpty
             && !stored(KeychainHelper.telegramChatIdKey).isEmpty
-        // Experimental phone channel: the app counts as a messaging
-        // channel when its link runs with a key (asked only when Telegram
-        // is not set up; nil with the switch off).
-        guard telegramReady || phoneReach != .none else { return false }
+        // (Experimental phone channel: not widened to "Telegram or the
+        // app". This decides only whether `init` starts polling by itself;
+        // the terminal session and the daemon call `startPolling` in any
+        // case, which is how an install with only the app runs.)
+        guard telegramReady else { return false }
 
         // The LLM credential requirement depends on the chosen provider —
         // local servers need no key, OpenAI-compatible has its own key.
