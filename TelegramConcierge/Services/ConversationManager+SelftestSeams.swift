@@ -35,6 +35,8 @@ extension ConversationManager {
     }
     /// The production Telegram update handler (media, voice, safety net).
     func _testProcessUpdate(_ update: TelegramUpdate) async { await processUpdate(update) }
+    /// The call the poll loop makes for one update.
+    func _testProcessPolledUpdate(_ update: TelegramUpdate) async { await processPolledUpdate(update) }
     var _testPendingDocumentCount: Int { pendingDocuments.count }
     var _testPendingAttachmentNotes: [String] { pendingAttachmentNotes }
     func _testSeedHistory(_ history: [Message]) {

@@ -1125,6 +1125,24 @@ class ConversationManager: ObservableObject {
     }
     @TaskLocal static var commandCapture: CommandResponseCapture?
 
+    /// Experimental phone channel (routing): something that came from
+    /// Telegram is being handled. A reply goes to the channel its message
+    /// came from, and the answers of a Telegram command, button or paste
+    /// are replies: while this is open, `replyAddress` is the paired
+    /// Telegram chat (as it is when the answer is sent, not a saved
+    /// address), whatever became the latest channel meanwhile (a phone's
+    /// text, a pairing). Made only when a phone link exists
+    /// (`inTelegramReplyScope`); without one nothing sets it and
+    /// `replyAddress` is the expression it always was. Task-local and
+    /// closed when the handler ends, like `commandCapture`: a turn or a
+    /// long-lived task started inside does not carry it.
+    @MainActor
+    final class TelegramReplyScope {
+        private(set) var isOpen = true
+        func close() { isOpen = false }
+    }
+    @TaskLocal static var telegramReplyScope: TelegramReplyScope?
+
     /// Proposed-but-unconfirmed `/setname` value. In-memory only on
     /// purpose: the confirmation exists to catch fat-thumbed sends, not to
     /// survive restarts — re-proposing after a restart costs one message.

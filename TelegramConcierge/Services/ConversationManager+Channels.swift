@@ -31,7 +31,29 @@ extension ConversationManager {
     /// wired.
     var replyAddress: ChannelAddress? {
         if Self.commandCapture?.isOpen == true { return Self.appChannelAddress }
+        // (Experimental phone channel: set only when a phone link exists.)
+        if let scope = Self.telegramReplyScope, scope.isOpen, let telegram = telegramAddress { return telegram }
         return ambientAddress
+    }
+
+    /// Runs the handling of something that came from Telegram (an update,
+    /// the body of a settings command) so that its answers go to Telegram
+    /// for as long as it runs. With no phone link, or for something that
+    /// did not come from Telegram, the body runs as it always did: nothing
+    /// is set.
+    func inTelegramReplyScope(_ fromTelegram: Bool = true, _ body: () async -> Void) async {
+        guard phoneLink != nil, fromTelegram else {
+            await body()
+            return
+        }
+        let scope = TelegramReplyScope()
+        await Self.$telegramReplyScope.withValue(scope) { await body() }
+        scope.close()
+    }
+
+    /// One polled Telegram update, as the poll loop hands it over.
+    func processPolledUpdate(_ update: TelegramUpdate) async {
+        await inTelegramReplyScope { await processUpdate(update) }
     }
 
     /// The latest-channel rule (phone plan §3.4): where what Briglia sends

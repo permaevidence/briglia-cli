@@ -61,6 +61,9 @@ enum PhoneLinkRefusal: Error, Equatable {
     case offer
     /// Files and voice notes are stage S10.
     case notInThisStage
+    /// A text for every phone, and no phone is paired: there is nobody to
+    /// write it for (the link would write nothing and say nothing).
+    case noPhone
 }
 
 /// What became of something the host was asked to do. Three outcomes, each
@@ -115,8 +118,8 @@ enum PhoneLinkOutcome: Equatable {
 /// stops at its first failure (it was made for Telegram's outages). A
 /// refusal of this host is never a matter of trying again from outside:
 /// what the files will allow later the host keeps itself (`held`), and
-/// what no later try can change (stopped, another chat id, the link's own
-/// no) is counted (`refusedSends`) and not repeated. (Whether the
+/// what no later try can change (stopped, another chat id, no phone
+/// paired, the link's own no) is counted (`refusedSends`) and not repeated. (Whether the
 /// text is in the assistant's history is the caller's matter: a reply is
 /// appended there before it is sent, a notice is not.)
 @MainActor
@@ -476,9 +479,9 @@ final class PhoneLinkService: ChatChannel {
     /// A text for the app chat: appended to the outgoing log for every
     /// paired phone. It returns when the text is in the log's file, or is
     /// kept by this host to be written as soon as the files are known
-    /// again, or was refused for good (stopped, another chat id, the
-    /// link's own no) and counted. It never throws: see the type's
-    /// comment.
+    /// again, or was refused for good (stopped, another chat id, no phone
+    /// paired, the link's own no) and counted. It never throws: see the
+    /// type's comment.
     func sendText(chatId: String, text: String) async throws {
         do {
             guard chatId == Self.chatId else { throw PhoneLinkRefusal.address }
@@ -565,6 +568,11 @@ final class PhoneLinkService: ChatChannel {
         guard usable(), var link = machine else { return .refused(.filesNotKnown) }
         let before = counters(link)
         let scope = Scope(link)
+        // A text for every phone with no phone paired (a reply to a phone
+        // that was removed while its turn ran): refused for good and said,
+        // not taken. The link writes no entry for nobody; nothing is kept
+        // for a phone that may be paired later.
+        if only == nil, link.devices.isEmpty { return .refused(.noPhone) }
         do {
             let effects = try link.post(
                 .chat(text), role: role, to: only.map { .only($0) } ?? .everyDevice, now: clock.now(), entropy: &entropy)

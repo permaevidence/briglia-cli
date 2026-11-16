@@ -130,32 +130,42 @@ extension ConversationManager: SettingsOwnerHost, SettingsApplyKicking {
     /// operation that closed admission refuses it with its busy text.
     func runSettingsCommand(_ body: @escaping @MainActor () async -> Void) {
         let writer = settingsWriter
+        // Experimental phone channel: the body runs after the handler that
+        // asked for it has returned (and closed its reply scope); it gets
+        // one of its own. Never true without a phone link.
+        let fromTelegram = Self.telegramReplyScope?.isOpen == true
         Task { @MainActor [weak self] in
             guard let self else { return }
-            guard let token = await writer.gate.acquire() else {
-                try? await self.sendText(writer.gate.admissionClosedReason ?? MemoryReplacementLock.busyMessage)
-                return
-            }
-            // A started command body is never cancelled by a lifecycle
-            // operation (Codex live-menu R1-5): it may already have written,
-            // and its handler writes directly. The lifecycle waits for it
-            // (bodies are bounded: a reply, a reload, at most a host listing).
-            // A failed invalidation blocks direct command writes too (R2-2).
-            do { try SettingsSupersede.flushUnflushedInvalidations() } catch {
-                writer.gate.release(token)
-                try? await self.sendText("⚠️ " + SettingsSupersede.unflushedMessage)
-                return
-            }
-            writer.gate.enterDurablePhase(token)
-            await Self.$settingsCommandToken.withValue(token) { await body() }
-            writer.gate.release(token)
-            // A command whose own write could not cancel a waiting change on
-            // disk says so (the write itself is saved).
-            if SettingsSupersede.hasUnflushedInvalidations {
-                try? await self.sendText("⚠️ " + SettingsSupersede.unflushedMessage)
-            }
-            self.kickSettingsApply()
+            await self.inTelegramReplyScope(fromTelegram) { await self.runSettingsCommandBody(body, writer: writer) }
         }
+    }
+
+    /// The body of `runSettingsCommand`'s task (moved here unchanged so
+    /// that the task can run it inside a reply scope).
+    private func runSettingsCommandBody(_ body: @escaping @MainActor () async -> Void, writer: SettingsWriter) async {
+        guard let token = await writer.gate.acquire() else {
+            try? await self.sendText(writer.gate.admissionClosedReason ?? MemoryReplacementLock.busyMessage)
+            return
+        }
+        // A started command body is never cancelled by a lifecycle
+        // operation (Codex live-menu R1-5): it may already have written,
+        // and its handler writes directly. The lifecycle waits for it
+        // (bodies are bounded: a reply, a reload, at most a host listing).
+        // A failed invalidation blocks direct command writes too (R2-2).
+        do { try SettingsSupersede.flushUnflushedInvalidations() } catch {
+            writer.gate.release(token)
+            try? await self.sendText("⚠️ " + SettingsSupersede.unflushedMessage)
+            return
+        }
+        writer.gate.enterDurablePhase(token)
+        await Self.$settingsCommandToken.withValue(token) { await body() }
+        writer.gate.release(token)
+        // A command whose own write could not cancel a waiting change on
+        // disk says so (the write itself is saved).
+        if SettingsSupersede.hasUnflushedInvalidations {
+            try? await self.sendText("⚠️ " + SettingsSupersede.unflushedMessage)
+        }
+        self.kickSettingsApply()
     }
 
     /// Set while a settings command body runs under the commit token.

@@ -76,11 +76,13 @@ extension ConversationManager: PhoneLinkCarriers {
     /// Where the notices go that were always sent to Telegram (the
     /// disk-full pause and its recovery, "restarted and back online",
     /// "update installed", "an assistant did not restart"). With no phone
-    /// link: Telegram, as before. With one: the latest channel (plan
-    /// §3.4). A command given on Telegram made Telegram the latest
-    /// channel, so "the channel that gave the command" is the same answer.
+    /// link, or with one and no phone a text could go to (the last one
+    /// was removed): Telegram, the expression it always was. Otherwise the
+    /// latest channel (plan §3.4). A command given on Telegram made
+    /// Telegram the latest channel, so "the channel that gave the
+    /// command" is the same answer.
     var formerlyTelegramNoticeAddress: ChannelAddress? {
-        phoneLink == nil ? telegramAddress : ambientAddress
+        phoneReach == .none ? telegramAddress : ambientAddress
     }
 
     /// The phone's texts are taken once this process's startup recovery

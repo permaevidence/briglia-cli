@@ -174,6 +174,9 @@ extension ConversationManager {
     /// Selftests: runs right after startup's configure(); counts how often
     /// startup recovery waited for the restore gate.
     nonisolated(unsafe) static var startupAfterConfigureForTesting: (() async -> Void)?
+    /// Selftests only: holds a startup after `configure()` and the restore
+    /// gate, before the first of its recovery passes.
+    nonisolated(unsafe) static var startupBeforeRecoveryForTesting: (() async -> Void)?
     nonisolated(unsafe) static var startupRecoveryWaitsForTesting = 0
     /// Selftests: how often a startup waited at the intake stop (before
     /// configure) for the restore gate.
@@ -249,6 +252,7 @@ extension ConversationManager {
             Self.startupRecoveryWaitsForTesting += 1
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
+        if let hook = Self.startupBeforeRecoveryForTesting { await hook() }
         restorePendingInboundBuffers()
         // Startup stop pass (§3.9.3) BEFORE queue recovery and turn resume:
         // messages held by an earlier /stop reach history without being
@@ -402,7 +406,11 @@ extension ConversationManager {
                             inboundDurabilityFailure = false
                             if let update = item.update {
                                 processingTelegramUpdateId = item.updateId
-                                await processUpdate(update)
+                                // (Experimental phone channel: with a phone
+                                // link the answers to this update go to
+                                // Telegram while it is handled; without one
+                                // this is the call it always was.)
+                                await processPolledUpdate(update)
                                 processingTelegramUpdateId = nil
                             }
                             if !persistPendingInboundBuffers() {
