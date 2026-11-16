@@ -16,6 +16,28 @@ extension PhoneChannelSelftest {
         await reachStates(log, group)
         await reachIntake(log, group)
         await reachCapacity(log, group)
+        await reachNoPhone(log, group)
+    }
+
+    /// A text for every phone when no phone is paired.
+    @MainActor
+    private static func reachNoPhone(_ log: TransportLog, _ group: MultiThreadedEventLoopGroup) async {
+        let world = ChannelWorld(log, group)
+        guard await world.startPaired(), let device = await world.device() else { log.check("RH12 a phone paired", false); await world.stop(); return }
+        let removed = world.service.unpair(device) == .taken
+        let saves = world.disk.activity.saves
+        let refusedBefore = world.service.snapshot().refusedSends
+        let outcome = world.service.post("RH12 for nobody")
+        try? await world.service.sendText(chatId: PhoneLinkService.chatId, text: "RH12 for nobody, through the channel")
+        let after = world.service.snapshot()
+        log.check("RH12 a text for every phone with no phone paired is refused and said (`noPhone`), not taken: nothing is saved, the outgoing log gets no entry, nothing is kept, and the channel counts the refusal without throwing",
+                  removed && outcome == .refused(.noPhone) && after.refusedSends == refusedBefore + 1 && after.heldSends == 0 && !after.undetermined
+                    && world.disk.activity.saves == saves && !world.outboxHolds("RH12 for nobody"),
+                  "\(outcome) refused \(after.refusedSends) held \(after.heldSends) saves \(saves)→\(world.disk.activity.saves)")
+        let paired = await world.pairPhone()
+        await transportPause(0.4)
+        log.check("RH13 a phone paired afterwards gets nothing of it", paired && world.shown(1).isEmpty, "\(paired ? world.shown(1) : [])")
+        await world.stop()
     }
 
     /// `reach` in each state of the host, and what the host tells the

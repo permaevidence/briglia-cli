@@ -324,6 +324,7 @@ extension PhoneManagerLab {
     /// The phone that asked is removed while its turn runs.
     private func repliesPhoneRemovedMidTurn(_ manager: ConversationManager, _ phone: TransportPhone, _ telegram: SVRecordingChannel) async {
         let before = (shown.count, telegram.delivered.count)
+        let refusedBefore = manager.phoneLink?.snapshot().refusedSends ?? 0
         h.server.script([
             MidturnHarness.chatTools([(id: "rr4", name: "bash", args: ["command": "sleep 2", "wait_seconds": 60])]),
             MidturnHarness.chatText("RR4 the answer for a phone that left"),
@@ -333,11 +334,12 @@ extension PhoneManagerLab {
         let removed = manager.phoneLink?.unpair(device) == .taken
         _ = await manager._testAwaitIdle()
         await transportPause(0.5)
-        log.check("RR4 the phone that asked is removed while its turn runs: the reply is in history, is sent to no other channel, reaches no phone and is parked nowhere",
+        log.check("RR4 the phone that asked is removed while its turn runs: the reply is in history, is sent to no other channel, reaches no phone, is parked nowhere and kept nowhere; the phone link refuses it and says so (no phone), it does not take it",
                   removed && (shown.count, telegram.delivered.count) == before
                     && manager._testMessages.contains { $0.content == "RR4 the answer for a phone that left" }
-                    && manager.parkedOutbound.isEmpty && (manager.phoneLink?.snapshot().heldSends ?? -1) == 0,
-                  "\(shown.count) \(telegram.delivered.count) held \(manager.phoneLink?.snapshot().heldSends ?? -1)")
+                    && manager.parkedOutbound.isEmpty && (manager.phoneLink?.snapshot().heldSends ?? -1) == 0
+                    && (manager.phoneLink?.snapshot().refusedSends ?? -1) == refusedBefore + 1,
+                  "\(shown.count) \(telegram.delivered.count) held \(manager.phoneLink?.snapshot().heldSends ?? -1) refused \(manager.phoneLink?.snapshot().refusedSends ?? -1)")
     }
 
     // MARK: manager-latest

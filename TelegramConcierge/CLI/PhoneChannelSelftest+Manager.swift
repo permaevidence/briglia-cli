@@ -43,13 +43,22 @@ extension MidturnHarness {
                 await lab.seeded()
             case "manager-switch": await lab.switchLimit()
             case "manager-custody": await lab.custody()
-            case "manager-rule": await lab.routingRule()
+            case "manager-rule":
+                await lab.routingRule()
+                await lab.ruleNoticeWithoutPhone()
             case "manager-matrix":
                 await lab.routingMatrix()
                 await lab.routingNotices()
             case "manager-replies": await lab.routingReplies()
-            case "manager-latest": await lab.routingLatest()
-            case "manager-startup": await lab.routingStartup()
+            case "manager-latest":
+                await lab.routingLatest()
+                await lab.latestSignIn()
+            case "manager-startup":
+                await lab.routingStartup()
+                await lab.routingStartupPasses()
+            case "manager-command": await lab.routingCommand()
+            case "manager-triggers": await lab.routingTriggers()
+            case "manager-twophones": await lab.routingTwoPhones()
             default: break
             }
         }

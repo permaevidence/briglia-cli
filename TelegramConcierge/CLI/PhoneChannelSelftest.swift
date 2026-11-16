@@ -46,6 +46,7 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
     static let managerGroups = [
         "manager-inbound", "manager-exchange", "manager-hostile", "manager-stores", "manager-gate", "manager-switch", "manager-custody",
         "manager-rule", "manager-matrix", "manager-replies", "manager-latest", "manager-startup",
+        "manager-command", "manager-triggers", "manager-twophones",
     ]
     static let groups = hostGroups + managerGroups + ["off"]
 
