@@ -220,6 +220,14 @@ struct AppChatSocketSelftest: AsyncParsableCommand {
         check("unknown request type → nack",
               client.readEvent(ofType: "nack")?["ref"] as? String == "u1")
 
+        // Experimental phone channel (stage S6): with the switch off (this
+        // selftest's environment) `phone` is not a request type.
+        client.sendLine(["type": "phone", "action": "status", "ref": "ph1"])
+        let phoneNack = client.readEvent(ofType: "nack")
+        check("phone request with the experimental switch off → the nack of an unknown request type",
+              !PhoneExperiment.isEnabled() && phoneNack?["ref"] as? String == "ph1"
+                && "\(phoneNack ?? [:])".contains("unknown request type"), "\(phoneNack ?? [:])")
+
         // shared command set: real command handled, junk refused
         client.sendLine(["type": "command", "ref": "c1", "line": "/commands"])
         if let result = client.readEvent(ofType: "command_result", timeoutSeconds: 20) {

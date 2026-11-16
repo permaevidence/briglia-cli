@@ -352,9 +352,12 @@ extension PhoneChannelSelftest {
             world.disk.setUnreadableForTesting(pairings, false)
             let read = await transportEventually { world.service.snapshot().pause == nil }
             await transportPause(0.2)
-            log.check("CY3 the pairings: an unpairing whose outcome is not known, then the process ends: paused on that file; read again, the file says the phone is removed, and no relay is dialled for nobody",
+            // (Stage S6: a phone that was removed on the computer is told so
+            // when it is heard, for thirty days: the relays are dialled for
+            // that, and for nothing else.)
+            log.check("CY3 the pairings: an unpairing whose outcome is not known, then the process ends: paused on that file and no relay is dialled; read again, the file says the phone is removed, and the only reason to listen is that removed phone",
                       removal == .unknown && paused.pause == .file(.pairings) && !paused.hasSet && read && world.service.snapshot().devices.isEmpty
-                        && !world.service.snapshot().hasSet, "\(removal) \(paused.pause as Any)")
+                        && world.service.snapshot().hasSet && world.service.reach == .none, "\(removal) \(paused.pause as Any)")
 
             // (No phone is paired now: the addresses may change.)
             await world.startRelays()

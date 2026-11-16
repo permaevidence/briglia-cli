@@ -230,9 +230,12 @@ final class MenuPhoneStandIn {
     var phones: [[String: Any]] = []
     var pairingOpen = false
     var nextReply: [String: Any]?
+    /// The number of the offer that is open (stage S6, second session).
+    var serial = 0
 
     func status() -> [String: Any] {
-        ["available": true, "phones": phones, "known": true, "pairing_open": pairingOpen, "erase_owed": 0]
+        ["available": true, "phones": phones, "known": true, "pairing_open": pairingOpen, "pairing_serial": pairingOpen ? serial : 0,
+         "erase_owed": 0]
     }
 
     func answer(_ request: [String: Any]) -> [String: Any] {
@@ -244,10 +247,11 @@ final class MenuPhoneStandIn {
         switch request["action"] as? String ?? "" {
         case "pair":
             pairingOpen = true
+            serial += 1
             return ["ok": true, "payload": "briglia://pair?stand-in", "expires_at": Int64(Date().timeIntervalSince1970) + 600,
-                    "qr": ["101", "010", "101"], "status": status()]
+                    "qr": ["101", "010", "101"], "serial": serial, "status": status()]
         case "pair_cancel":
-            pairingOpen = false
+            if (request["serial"] as? NSNumber)?.intValue == serial { pairingOpen = false }
             return ["ok": true, "status": status()]
         case "unpair", "reset":
             return ["ok": true, "code": "removed", "message": "done", "status": status()]
@@ -306,6 +310,21 @@ extension PhoneChannelSelftest {
         _ = menu.performPhoneAction("phone_pair_cancel", [:])
         log.check("ME6 Cancel takes the code off the page and tells the assistant to end it",
                   menu.phoneCode == nil && assistant.requests.last?["action"] as? String == "pair_cancel" && !assistant.pairingOpen)
+        // Another surface (the terminal) makes a newer code while the page
+        // shows its own: the page's code is dead, though a code is open.
+        _ = menu.performPhoneAction("phone_pair", [:])
+        let mine = menu.phoneCode?.serial ?? -1
+        let shownFirst = menu.phoneStatus()?["code"] != nil
+        _ = assistant.answer(["action": "pair"])
+        let replaced = menu.phoneStatus()
+        let cancelsBefore = assistant.requests.filter { $0["action"] as? String == "pair_cancel" }.count
+        _ = menu.performPhoneAction("phone_pair_cancel", [:])
+        log.check("ME9 a newer code made on another surface ends the page's code: the page stops showing it at once (it would only spend a try of the newer one) and says so, and its Cancel does not end the newer code",
+                  mine >= 1 && shownFirst && replaced?["code_ended"] as? Bool == true && replaced?["code"] == nil && assistant.pairingOpen
+                    && assistant.serial == mine + 1
+                    && assistant.requests.filter { $0["action"] as? String == "pair_cancel" }.count == cancelsBefore,
+                  "mine \(mine) serial \(assistant.serial) replaced \(String(describing: replaced?["code_ended"])) open \(assistant.pairingOpen)")
+        assistant.pairingOpen = false
         let erased = menu.performPhoneAction("phone_remove", ["id": "0a0b0c0d", "name": "iPhone", "erase": true])
         let sent = assistant.requests.last
         let plain = menu.performPhoneAction("phone_remove", ["id": "0a0b0c0d", "name": "iPhone"])

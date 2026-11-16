@@ -44,14 +44,14 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
         "host-exchange", "host-lazy", "host-stop", "host-failures", "host-uncertain", "host-resume", "host-crash",
         "host-retired", "host-offer", "host-effects", "host-files", "host-kept", "host-reach",
         // Stage S6 (pairing).
-        "host-qr", "host-pairing", "host-mirror", "host-removal", "host-reset", "menu-phone",
+        "host-qr", "host-pairing", "host-mirror", "host-removal", "host-reset", "menu-phone", "host-pairing2",
     ]
     static let managerGroups = [
         "manager-inbound", "manager-exchange", "manager-hostile", "manager-stores", "manager-gate", "manager-switch", "manager-custody",
         "manager-rule", "manager-matrix", "manager-replies", "manager-latest", "manager-startup",
         "manager-command", "manager-triggers", "manager-twophones", "manager-recovery",
         // Stage S6 (pairing).
-        "manager-pairing", "manager-reset",
+        "manager-pairing", "manager-reset", "manager-pairing2",
     ]
     static let groups = hostGroups + managerGroups + ["off"]
 
@@ -110,6 +110,7 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
             case "host-mirror": await Self.hostMirror(log, group)
             case "host-removal": await Self.hostRemoval(log, group)
             case "host-reset": await Self.hostReset(log, group)
+            case "host-pairing2": await Self.hostPairing2(log, group)
             case "menu-phone": await Self.menuPhone(log)
             case "off": await Self.switchOff(log, group)
             default: break

@@ -40,6 +40,9 @@ final class ChannelCarrierStore: PhoneLinkCarriers {
 
     /// The phones the host said were paired, in order (stage S6).
     private(set) var pairedDevices: [LinkDevice] = []
+    /// Whether the assistant takes pairings now (stage S6: false while
+    /// its memory is being replaced or an update has paused it).
+    var phonePairingIsAdmitted = true
 
     func phoneWasPaired(_ device: LinkDevice) {
         pairedNotes += 1

@@ -47,6 +47,7 @@ extension MidturnHarness {
                 await lab.gate()
                 await lab.withoutKey()
                 await lab.seeded()
+            case "manager-pairing2": await lab.s6Pairing2()
             case "manager-switch": await lab.switchLimit()
             case "manager-custody": await lab.custody()
             case "manager-rule":
@@ -771,5 +772,15 @@ extension PhoneChannelSelftest {
                     && ConversationManager.phoneLabRelays(["BRIGLIA_PHONE_LAB_RELAYS": "ws://127.0.0.1:7001"]).isEmpty
                     && ConversationManager.phoneLabRelays([PhoneExperiment.key: "1", "BRIGLIA_PHONE_LAB_RELAYS": "ws://127.0.0.1:7001, wss://relay.example.org, ws://10.0.0.1:7"]) == ["ws://127.0.0.1:7001"],
                   "phones \(phones) unpair \(unpair) control \(control)")
+        // The first guards of the switch, each seen apart from the guard
+        // behind it (stage S6, second session).
+        let status = manager.phoneRemote(["action": "status"])
+        let pairAgain = manager.phoneRemote(["action": "pair"])
+        let named = manager.removePhone("x", erase: false)
+        let listed = (await manager.handleTerminalCommand("/commands") ?? []).joined(separator: "\n")
+        log.check("CO8 with the switch off the surface's entry answers before anything is looked at (no status, no code), a removal is refused as not available (not as 'no such phone'), and the command list does not name the phone commands",
+                  status.count == 2 && status["ok"] as? Bool == false && status["status"] == nil && pairAgain.count == 2 && pairAgain["code"] == nil
+                    && named.code == "unavailable" && !listed.contains("/unpair") && !listed.contains("/phones") && !listed.isEmpty,
+                  "status \(status) pair \(pairAgain) removal \(named.code)")
     }
 }

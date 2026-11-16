@@ -431,15 +431,18 @@ extension PhoneChannelSelftest {
                   removed && unaware && listening && wiped && state.phase == .unpaired && (world.service.snapshot().counted["removedHeard"] ?? 0) >= 1
                     && world.service.snapshot().devices.isEmpty,
                   "removed \(removed) unaware \(unaware) listening \(listening) wiped \(wiped) phase \(state.phase) heard \(world.service.snapshot().counted["removedHeard"] ?? 0)")
-        // A plain removal owes nothing: after a restart with nobody paired no relay is dialled.
+        // A plain removal owes no erase; the removed phone is told when it
+        // is heard all the same (PH5), so the assistant listens after a
+        // restart with nobody paired.
         let plain = ChannelWorld(log, group)
         guard await plain.startPaired(), let other = await plain.device(0) else { log.check("RX4b the world started", false); await plain.stop(); await world.stop(); return }
         _ = plain.service.unpair(other)
         await transportPause(0.3)
         await plain.restart()
         await transportPause(0.5)
-        log.check("RX4b after a plain removal of the last phone and a restart no relay is dialled (nothing is owed, nothing to hear)",
-                  !plain.service.snapshot().hasSet && plain.service.snapshot().setsMade == 0)
+        log.check("RX4b after a plain removal of the last phone and a restart no erase is owed, and the relays are dialled for the removed phone alone",
+                  plain.service.snapshot().hasSet && plain.service.snapshot().setsMade == 1 && plain.service.snapshot().erasuresOwed == 0
+                    && plain.service.snapshot().devices.isEmpty)
         await plain.stop()
         await world.stop()
     }
