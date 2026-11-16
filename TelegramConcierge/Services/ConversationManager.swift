@@ -456,8 +456,13 @@ class ConversationManager: ObservableObject {
     var phoneLink: PhoneLinkService?
     /// Until this process has written or recovered the mid-turn queue
     /// file, that file is ahead of memory: it holds what an earlier
-    /// process queued. Read by `lookupPhoneCarrier` only.
+    /// process queued. Read by `lookupPhoneCarrier`,
+    /// `persistPendingMidTurnQueue`, `queueFileIsInCustody` and
+    /// `holdsLoadedPhoneCarrier`.
     var midTurnQueueFileLeadsMemory = true
+    /// This process's startup recovery has run (`startPolling`, after the
+    /// last of its passes). Read by `phoneIntakeIsOpen` only.
+    var startupRecoveryDone = false
     /// The messages of a queue file that the startup pass kept because its
     /// history save failed: until they are committed in history that file
     /// is their only durable copy. Read by `queueFileIsInCustody` only.
@@ -917,28 +922,14 @@ class ConversationManager: ObservableObject {
             // undelivered persistence.
             await MaintenanceAlertCenter.shared.setDeliveryHandler { [weak self] message in
                 guard let self else { return false }
-                guard let address = await self.replyAddress,
-                      let channel = await self.channels[address.kind] else { return false }
-                do {
-                    try await channel.sendText(chatId: address.chatId, text: message)
-                    return true
-                } catch {
-                    return false
-                }
+                return await self.sendAmbientOnce(message)
             }
             // Proactive low-credit warnings for the metered web services
             // (OpenRouter / Serper / Jina). Same delivery contract as the
             // maintenance alerts: undelivered warnings persist and re-attempt.
             await BalanceMonitor.shared.setDeliveryHandler { [weak self] message in
                 guard let self else { return false }
-                guard let address = await self.replyAddress,
-                      let channel = await self.channels[address.kind] else { return false }
-                do {
-                    try await channel.sendText(chatId: address.chatId, text: message)
-                    return true
-                } catch {
-                    return false
-                }
+                return await self.sendAmbientOnce(message)
             }
             await BalanceMonitor.shared.start()
         }

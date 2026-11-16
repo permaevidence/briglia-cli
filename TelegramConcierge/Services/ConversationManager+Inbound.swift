@@ -267,6 +267,9 @@ extension ConversationManager {
             startActiveProcessing(for: trigger)
         }
         resumeInterruptedActiveTurnIfNeeded()
+        // Experimental phone channel: from here the phone's texts are
+        // taken (they waited in the phone link's host until this line).
+        startupRecoveryDone = true
         
         // Warm up Whisper only when local transcription is active.
         if currentVoiceTranscriptionProvider() == .local {
@@ -508,7 +511,10 @@ extension ConversationManager {
 
         let telegramReady = !stored(KeychainHelper.telegramBotTokenKey).isEmpty
             && !stored(KeychainHelper.telegramChatIdKey).isEmpty
-        guard telegramReady else { return false }
+        // Experimental phone channel: the app counts as a messaging
+        // channel when its link runs with a key (asked only when Telegram
+        // is not set up; nil with the switch off).
+        guard telegramReady || phoneReach != .none else { return false }
 
         // The LLM credential requirement depends on the chosen provider —
         // local servers need no key, OpenAI-compatible has its own key.

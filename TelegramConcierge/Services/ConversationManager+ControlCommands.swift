@@ -1220,7 +1220,7 @@ extension ConversationManager {
     /// bot). Not awaited; polling, confirmations and write retries are
     /// unchanged.
     func noteDurabilityStallBegan() {
-        guard let address = telegramAddress else { return }
+        guard let address = formerlyTelegramNoticeAddress else { return }
         if let series = durabilityStallSeries, !series.isClosed, series.target == .wire(address) {
             if series.retractUnsentTail(Self.durabilityStallRecoveryText) {
                 durabilityStallPauseOwed = true      // the earlier pause stands
@@ -1446,13 +1446,13 @@ extension ConversationManager {
 
     /// Startup counterpart of /restart's "I'll confirm when I'm back online."
     func announceRestartCompletion() async {
-        try? await sendText("✅ Briglia restarted and is back online.", to: telegramAddress)
+        try? await sendText("✅ Briglia restarted and is back online.", to: formerlyTelegramNoticeAddress)
     }
 
     /// UpgradeBarrier+NotRestarted: a missed restart after an update (own
     /// start, or another assistant's upgrade monitor).
     func announceMissedRestart(_ text: String) async {
-        try? await sendText(text, to: telegramAddress)
+        try? await sendText(text, to: formerlyTelegramNoticeAddress)
     }
 
     /// `/upgrade` — remote self-update: check the release CDN, swap the
@@ -1679,7 +1679,7 @@ extension ConversationManager {
     /// back"). Sent to Telegram when configured; the terminal already printed
     /// its own confirmation line.
     func announceUpgradeCompletion(version: String) async {
-        try? await sendText("✅ Update \(version) installed — Briglia restarted and is back online.", to: telegramAddress)
+        try? await sendText("✅ Update \(version) installed — Briglia restarted and is back online.", to: formerlyTelegramNoticeAddress)
     }
 
     /// Everything after the command token, e.g. "/model kimi-k3" -> "kimi-k3".

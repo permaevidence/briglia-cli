@@ -832,9 +832,13 @@ extension ConversationManager {
         // messaging the user after a newer turn has taken over.
         lastMidTurnUserAddress = nil
         let midTurnAddress = userMessage.originChannel ?? replyAddress
+        // (Experimental phone channel: for a turn nobody asked for,
+        // `deliverAgentMidTurnMessage` reads the latest channel again when
+        // the text is sent, if there is a phone link.)
+        let ambientTurn = userMessage.originChannel == nil
         await toolExecutor.setMidTurnMessageSender { [weak self] text in
             guard let self else { return }
-            try await self.deliverAgentMidTurnMessage(text, for: runId, to: midTurnAddress)
+            try await self.deliverAgentMidTurnMessage(text, for: runId, to: midTurnAddress, ambientTurn: ambientTurn)
         }
 
         do {

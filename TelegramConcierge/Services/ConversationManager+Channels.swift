@@ -31,7 +31,46 @@ extension ConversationManager {
     /// wired.
     var replyAddress: ChannelAddress? {
         if Self.commandCapture?.isOpen == true { return Self.appChannelAddress }
-        return lastUserChannelAddress ?? telegramAddress
+        return ambientAddress
+    }
+
+    /// The latest-channel rule (phone plan §3.4): where what Briglia sends
+    /// unasked goes. The channel the user used last, if it still stands;
+    /// else the other messaging channel; else none.
+    ///
+    /// Without a phone link this is `lastUserChannelAddress ??
+    /// telegramAddress`, as it always was. A latest channel of the phone's
+    /// kind is never taken on trust: the phone link is asked here, at
+    /// every read, whether a phone can get the text (a saved value may
+    /// name an app chat whose last phone was removed, or come from a run
+    /// with the experimental switch on). While the phone link's files are
+    /// not known, Telegram is the destination if there is one (a text for
+    /// the app chat would wait for files that may show no phone at all);
+    /// with the app as the only channel the text is kept for it.
+    var ambientAddress: ChannelAddress? {
+        let latest = lastUserChannelAddress
+        if let latest, latest.kind != .phone { return latest }
+        let reach = phoneReach
+        if latest != nil, reach == .paired { return PhoneLinkService.address }
+        if let telegram = telegramAddress { return telegram }
+        return reach == .none ? nil : PhoneLinkService.address
+    }
+
+    /// One raw attempt to the ambient destination, for the stores that
+    /// keep and retry their own undelivered messages (maintenance alerts,
+    /// low-balance warnings): true when the channel took it. The
+    /// destination is chosen and handed to the channel in one step of the
+    /// main actor (the callers are other actors: read in pieces, the
+    /// destination could lose its last phone between the choice and the
+    /// send).
+    func sendAmbientOnce(_ message: String) async -> Bool {
+        guard let address = replyAddress, let channel = channels[address.kind] else { return false }
+        do {
+            try await channel.sendText(chatId: address.chatId, text: message)
+            return true
+        } catch {
+            return false
+        }
     }
 
     func noteUserActivity(on address: ChannelAddress) {
@@ -45,12 +84,12 @@ extension ConversationManager {
     func loadLastUserChannelAddress() {
         guard let data = Prefs.store.data(forKey: lastUserChannelDefaultsKey),
               let address = try? JSONDecoder().decode(ChannelAddress.self, from: data) else { return }
-        // Experimental phone channel: in this stage the phone is never the
-        // latest channel (routing is stage S5b), so a saved address of
-        // that kind is not this build's and is not adopted: ambient
-        // output would go to a channel that may not exist. Without it the
-        // answer is today's: Telegram.
-        guard address.kind != .phone else { return }
+        // Experimental phone channel: with the switch off a saved address
+        // of the phone's kind is not adopted (the answer is then today's:
+        // Telegram). With it on the value is adopted as it was saved and
+        // never used on trust: `ambientAddress` asks the phone link at
+        // every read whether a phone can get the text.
+        guard address.kind != .phone || PhoneExperiment.isEnabled() else { return }
         lastUserChannelAddress = address
     }
 
@@ -183,7 +222,8 @@ extension ConversationManager {
     /// updates fall back to the turn's origin. Throws when the turn is no
     /// longer active so the tool reports failure instead of messaging the
     /// user from a superseded turn.
-    func deliverAgentMidTurnMessage(_ text: String, for runId: UUID, to address: ChannelAddress?) async throws {
+    func deliverAgentMidTurnMessage(_ text: String, for runId: UUID, to address: ChannelAddress?,
+                                    ambientTurn: Bool = false) async throws {
         guard activeRunId == runId else {
             throw NSError(domain: "Briglia", code: 1, userInfo: [
                 NSLocalizedDescriptionKey: "the turn is no longer active"
@@ -191,6 +231,12 @@ extension ConversationManager {
         }
         messages.append(Message(role: .assistant, content: text))
         saveConversation()
+        // Experimental phone channel (routing): a turn nobody asked for (a
+        // reminder, a finished job) has no channel of its own, and with a
+        // phone link the latest channel can change, or lose its last
+        // phone, while the turn runs: it is read now, not when the turn
+        // began. Without a phone link: the address chosen then, as before.
+        let address = ambientTurn && phoneLink != nil ? replyAddress : address
         let target = lastMidTurnUserAddress ?? address
         if let target, target.kind != .app, channels[target.kind] != nil {
             try await sendText(text, to: target)

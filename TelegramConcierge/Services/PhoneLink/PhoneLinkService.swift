@@ -20,6 +20,22 @@ protocol PhoneLinkCarriers: AnyObject {
     /// Hands the address to the sign-in. The fixed reply for the sender,
     /// or nil when the sign-in reports its own result.
     func takePhoneSignIn(_ text: String) async -> String?
+    /// Routing (stage S5b). Whether the assistant takes a phone's texts
+    /// now: false until its own startup recovery has run, and the texts
+    /// then wait in this host (they are not refused and not stored).
+    var phoneIntakeIsOpen: Bool { get }
+    /// A phone was paired just now (the pairing itself, not a recovery
+    /// that finds it): pairing counts as use of the app chat.
+    func phoneWasPaired()
+    /// The phones a text for the app chat goes to are not the ones they
+    /// were (a pairing, a removal, the first look after a start).
+    func phoneAudienceChanged()
+}
+
+extension PhoneLinkCarriers {
+    var phoneIntakeIsOpen: Bool { true }
+    func phoneWasPaired() {}
+    func phoneAudienceChanged() {}
 }
 
 /// Why the host did not take something.
@@ -100,8 +116,9 @@ enum PhoneLinkOutcome: Equatable {
 /// refusal of this host is never a matter of trying again from outside:
 /// what the files will allow later the host keeps itself (`held`), and
 /// what no later try can change (stopped, another chat id, the link's own
-/// no) is counted (`refusedSends`) and not repeated. The text is in the
-/// assistant's history either way.
+/// no) is counted (`refusedSends`) and not repeated. (Whether the
+/// text is in the assistant's history is the caller's matter: a reply is
+/// appended there before it is sent, a notice is not.)
 @MainActor
 final class PhoneLinkService: ChatChannel {
     nonisolated var kind: ChannelKind { .phone }
@@ -122,6 +139,17 @@ final class PhoneLinkService: ChatChannel {
     }
 
     /// Why the link is not running.
+    /// Whether a text for the app chat has a phone to go to (routing,
+    /// stage S5b). `paired`: the files are known now and a phone is
+    /// paired. `none`: no phone can get it (not started, stopped, no key,
+    /// or the files are known and no phone is paired). `notKnown`: the
+    /// files are not known now, so neither is who is paired.
+    enum Reach: Equatable, Sendable {
+        case paired
+        case none
+        case notKnown
+    }
+
     enum Pause: Equatable, Sendable {
         /// There is no phone key: nothing was ever paired here.
         case noKey
@@ -177,6 +205,10 @@ final class PhoneLinkService: ChatChannel {
     /// The phones the host believes paired (the link forgets one at the
     /// moment it is unpaired).
     private var known: [String: LinkPublicKey] = [:]
+    /// The phones a text for every phone went to when the files were last
+    /// known (key to pairing generation). Not reset by a recovery: it is
+    /// what `phoneAudienceChanged` is told against.
+    private var audience: [String: Int64]?
     private var started = false
     private var epoch = 0
     private var pause: Pause? = .stopped
@@ -292,6 +324,7 @@ final class PhoneLinkService: ChatChannel {
         held = []
         // (Whether this one was written is what the file says.)
         undetermined = nil
+        audience = nil
         let ending = set
         let pump = self.pump
         retire()
@@ -460,10 +493,15 @@ final class PhoneLinkService: ChatChannel {
     /// a save failed and nothing was written: kept here, in order, with
     /// what it is for (`Scope`), and written by a later `flush`. A text
     /// never overtakes one that is kept: what is kept is tried first, and
-    /// while any of it stays the new text joins it. What is kept is memory
-    /// (at most 64 texts; the oldest gives way and is counted): if the
-    /// process ends first the phone does not get the text, which is in the
-    /// assistant's history all the same.
+    /// while any of it stays the new text joins it. What is kept is memory:
+    /// at most 64 texts enter through `keep` (the oldest gives way and is
+    /// counted); the one send whose outcome was not known joins in front
+    /// of them without displacing any (`bindKept`), and a text for every
+    /// phone becomes one per phone it was kept for when the phones changed
+    /// meanwhile (`flush`). If the process ends first the phone does not
+    /// get the text; whether the assistant's history has it is the
+    /// caller's matter (a reply and a mid-turn answer are appended there
+    /// before they are sent; a notice is not).
     private func deliver(_ text: String, role: LinkEnvelope.Role, only: LinkPublicKey?) throws {
         if hasKept { flush() }
         // What the text is for, looked at before the try (a failed try
@@ -728,6 +766,15 @@ final class PhoneLinkService: ChatChannel {
     /// messages a phone sent.
     var hasReceipts: Bool { started && pause != .noKey }
 
+    /// Whether a text for the app chat has a phone to go to, looked at
+    /// now and without touching anything (routing asks this wherever a
+    /// destination is chosen).
+    var reach: Reach {
+        guard started, pause != .noKey, pause != .stopped else { return .none }
+        guard pause == nil, filesKnown, let link = machine else { return .notKnown }
+        return link.devices.isEmpty ? .none : .paired
+    }
+
     /// Whether carriers may leave the assistant's stores (plan §4.7 item
     /// 10). Asked by the manager at its removal sites, synchronously.
     func removalGate() -> RemovalGate {
@@ -835,6 +882,12 @@ final class PhoneLinkService: ChatChannel {
             waiting.removeAll { LinkText.same($0.device.hex, hex) }
         }
         for device in now { known[device.key.hex] = device.key }
+        var current: [String: Int64] = [:]
+        for device in now { current[device.key.hex] = device.pairingGeneration }
+        if audience != current {
+            audience = current
+            carriers?.phoneAudienceChanged()
+        }
     }
 
     /// Carries out what the link said. The files are looked at before
@@ -862,6 +915,7 @@ final class PhoneLinkService: ChatChannel {
                 break
             case .paired:
                 paired += 1
+                carriers?.phoneWasPaired()
             case .unpaired:
                 unpaired += 1
             case .counted(let counter):
@@ -920,6 +974,10 @@ final class PhoneLinkService: ChatChannel {
         defer { draining = false }
         while true {
             guard started, usable(), !waiting.isEmpty, let carriers else { return }
+            // Routing (S5b): until the assistant's startup recovery has
+            // run, a text waits here (the next tick asks again). Nothing
+            // is refused and nothing is stored.
+            guard carriers.phoneIntakeIsOpen else { return }
             let item = waiting.removeFirst()
             let mine = epoch
             guard case .chat(let text) = item.kind, let carrierID = item.carrierID else { continue }

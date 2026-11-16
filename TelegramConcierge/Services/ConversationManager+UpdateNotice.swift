@@ -111,7 +111,10 @@ extension ConversationManager {
     /// Telegram), never a command-capture window. A
     /// terminal-only setup has none: the line is printed locally once.
     func updateNoticeDestination() -> UpdateNotice.Destination {
-        let address = lastUserChannelAddress ?? telegramAddress
+        // (`ambientAddress` is `lastUserChannelAddress ?? telegramAddress`
+        // without a phone link; with one, a latest channel of the phone's
+        // kind is validated there.)
+        let address = ambientAddress
             ?? (Self.commandCapture?.isOpen == true ? nil : replyAddress)
         guard let address, address.kind == .app || channels[address.kind] != nil else {
             return UpdateNotice.Destination(channelKind: nil, chatId: nil, channelGeneration: 0)

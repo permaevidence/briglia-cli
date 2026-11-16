@@ -2,19 +2,25 @@ import BrigliaLink
 import Foundation
 import NIOPosix
 
-// MARK: - The phone channel inside the assistant (experimental, stage S5a)
+// MARK: - The phone channel inside the assistant (experimental, stages S5a and S5b)
 //
 // Everything here is behind `BRIGLIA_EXPERIMENTAL_PHONE=1`. With the switch
 // off no phone link exists: nothing below reads a file of the phone link,
 // writes one, dials a relay or registers a channel, whatever an earlier
 // experiment left on disk. One rule works without the link: a message a
 // phone sent (read from the message itself) does not leave the stores
-// while there is no link to ask about its receipt (`phoneNoAuthorityRefusal`).
+// while there is no link to ask about its receipt (`phoneNoAuthorityRefusal`;
+// the owner's decision of 2026-11-15).
 //
-// What this stage does not do (later stages): the latest-channel rule (the
-// phone never becomes `lastUserChannelAddress` here, so the app receives
-// only replies to what was typed in it), pairing surfaces, the lifecycle
-// commands, typed requests, files and voice.
+// Routing (stage S5b): the app chat can be the latest channel. A text the
+// assistant took from a phone, a sign-in address it handed on and a pairing
+// count as use; what Briglia sends unasked then goes to the app chat, and
+// only there, for as long as a phone can get it (`ambientAddress`, which
+// looks at the phone link wherever a destination is chosen).
+//
+// What these stages do not do (later stages): pairing surfaces, the
+// lifecycle commands, typed requests, files and voice, the fallback to
+// Telegram for a text no phone picked up (S11).
 
 extension ConversationManager: PhoneLinkCarriers {
     /// Selftests only: how the next phone link created in this process is
@@ -60,6 +66,51 @@ extension ConversationManager: PhoneLinkCarriers {
         await service.stop()
     }
 
+    // MARK: Routing (stage S5b)
+
+    /// Whether a text for the app chat has a phone to go to, asked of the
+    /// phone link now. `.none` with no phone link (the switch off, nothing
+    /// ever paired).
+    var phoneReach: PhoneLinkService.Reach { phoneLink?.reach ?? .none }
+
+    /// Where the notices go that were always sent to Telegram (the
+    /// disk-full pause and its recovery, "restarted and back online",
+    /// "update installed", "an assistant did not restart"). With no phone
+    /// link: Telegram, as before. With one: the latest channel (plan
+    /// §3.4). A command given on Telegram made Telegram the latest
+    /// channel, so "the channel that gave the command" is the same answer.
+    var formerlyTelegramNoticeAddress: ChannelAddress? {
+        phoneLink == nil ? telegramAddress : ambientAddress
+    }
+
+    /// The phone's texts are taken once this process's startup recovery
+    /// has run (`startPolling`: the provider is configured, the stop
+    /// marker, the queue file and an interrupted turn are dealt with).
+    /// Before that a text waits in the phone link's host: a turn it
+    /// started would run on an assistant that is not configured yet and
+    /// ahead of the passes that put an earlier process's work in order.
+    var phoneIntakeIsOpen: Bool {
+        startupRecoveryDone || Self.phoneIntakeIgnoresStartupForTesting
+    }
+
+    /// Selftests only: the batteries whose managers never poll (stage
+    /// S5a's) take the phone's texts without a startup.
+    nonisolated(unsafe) static var phoneIntakeIgnoresStartupForTesting = false
+
+    /// Pairing counts as use of the app chat (plan §3.4; a provisional
+    /// default the owner may change: this one call).
+    func phoneWasPaired() {
+        noteUserActivity(on: PhoneLinkService.address)
+    }
+
+    /// A notice that was queued for the app chat as it was is not sent to
+    /// the app chat as it is now: the channel generation moves, as it
+    /// does for Telegram when the bot changes.
+    func phoneAudienceChanged() {
+        NoticeChannelGenerations.bump(.phone)
+        invalidateNoticeSeries(kind: .phone)
+    }
+
     // MARK: The inbound core, for the phone
 
     /// The phone's transport callbacks do nothing: what Telegram does at
@@ -95,7 +146,19 @@ extension ConversationManager: PhoneLinkCarriers {
         // every item under the carrier rule, and `persistPendingMidTurnQueue`.
         // A text that would have replaced it comes back `saveUncertain`.)
         let message = Message(id: carrier, role: .user, content: text, originChannel: PhoneLinkService.address)
-        switch await acceptInbound(InboundItem(message: message, requireSavedCarrier: true), via: phoneInboundTransport) {
+        let acceptance = await acceptInbound(InboundItem(message: message, requireSavedCarrier: true), via: phoneInboundTransport)
+        // Routing (S5b): a text the assistant took counts as use of the
+        // app chat. Only a first acceptance: a resend of a text that is
+        // already stored, and a text that was not taken, move nothing.
+        // (The phone's transport callbacks do nothing, so no other
+        // channel's work runs between the acceptance and this line.)
+        switch acceptance {
+        case .startedTurn(saved: true), .queuedForRunningTurn(saved: true), .heldUntilHistoryLoads:
+            noteUserActivity(on: PhoneLinkService.address)
+        default:
+            break
+        }
+        switch acceptance {
         case .startedTurn(saved: true):
             return .saved(.message)
         case .queuedForRunningTurn(saved: true):
@@ -153,6 +216,9 @@ extension ConversationManager: PhoneLinkCarriers {
     }
 
     func takePhoneSignIn(_ text: String) async -> String? {
+        // Routing (S5b): a sign-in address typed in the app is use of it
+        // (as on Telegram, where the paste is noted before it is taken).
+        noteUserActivity(on: PhoneLinkService.address)
         let taken = await takeSignInPaste(text)
         return taken.reportedBySignIn ? nil : taken.reply
     }
@@ -232,8 +298,8 @@ extension ConversationManager: PhoneLinkCarriers {
     /// What a removal is told when messages of a phone are loaded and
     /// there is no phone link to ask about their receipts.
     ///
-    /// PROVISIONAL DEFAULT pending the owner's confirmation (Codex S5a
-    /// round 1, question 3): without the receipts it cannot be known
+    /// The owner's decision of 2026-11-15 (Codex S5a round 1, question
+    /// 3): without the receipts it cannot be known
     /// whether the phone still holds such a message unconfirmed and will
     /// send it again; if the message had left the stores by then, the
     /// text would be taken a second time (a turn, with its tools). So the
