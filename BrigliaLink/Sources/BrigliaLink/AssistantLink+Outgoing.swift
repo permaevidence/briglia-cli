@@ -93,12 +93,12 @@ extension AssistantLink {
     /// Either way the phone is told now and again whenever its key is
     /// heard during the next `retentionSeconds` (`removedHeard`).
     public mutating func unpair(_ device: LinkPublicKey, erase: Bool = false, now: LinkTime) throws -> [AssistantEffect] {
-        try remove(device, erase: erase, remembered: true, now: now)
+        try unpairDevice(device, erase: erase, remembered: true, now: now)
     }
 
     /// `remembered`: false for a phone that left by itself (its `unpair`):
     /// no record is kept and it is never told again.
-    mutating func remove(_ device: LinkPublicKey, erase: Bool, remembered: Bool, now: LinkTime) throws -> [AssistantEffect] {
+    mutating func unpairDevice(_ device: LinkPublicKey, erase: Bool, remembered: Bool, now: LinkTime) throws -> [AssistantEffect] {
         guard phase == .ready else { throw LinkFailure.notReady }
         guard let index = pairings.index(of: device.hex) else { throw LinkFailure.unknownDevice }
         let farewell = self.farewell(to: device.hex, erase: erase, now: now)

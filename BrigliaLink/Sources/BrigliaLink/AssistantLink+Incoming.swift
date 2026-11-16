@@ -385,7 +385,7 @@ extension AssistantLink {
             return pairedAgain(device, now: now)
         case .unpair:
             // The phone left by itself ("forget"): it is owed nothing later.
-            return (try? remove(opened.signer, erase: false, remembered: false, now: now)) ?? []
+            return (try? unpairDevice(opened.signer, erase: false, remembered: false, now: now)) ?? []
         default:
             break
         }

@@ -476,7 +476,7 @@ BREAKS = [
     ("bRE19 a clock that went back holds a farewell off", "RE23", AOUT,
      "last <= now, last.adding(seconds:", "last.adding(seconds:", "removal"),
     ("bRE20 a phone that left by itself is remembered and told again", "RE25", AIN,
-     "remove(opened.signer, erase: false, remembered: false, now: now)", "remove(opened.signer, erase: false, remembered: true, now: now)", "removal"),
+     "unpairDevice(opened.signer, erase: false, remembered: false, now: now)", "unpairDevice(opened.signer, erase: false, remembered: true, now: now)", "removal"),
     ("bRE21 the reader takes a record that says erase false", "RE14", STORE,
      "            guard case .bool(true) = flag else { throw LinkRecord.Failure() }\n            erase = true\n", "            erase = flag == .bool(true)\n", "removal"),
     ("bRE22 a removed key is still known after its record ended", "RE20", ALINK,
