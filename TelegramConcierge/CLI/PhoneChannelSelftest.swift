@@ -71,7 +71,7 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
             return
         }
         let data = StoragePaths.dataRoot.path
-        guard data.contains(Self.rootPrefix), ProcessInfo.processInfo.processName == Self.linkName else {
+        guard data.contains(Self.rootPrefix), ProcessInfo.processInfo.processName.hasPrefix(Self.linkName) else {
             print("✖ refusing to run outside the isolated scratch home / private preference domain (data root \(data))")
             throw ExitCode(1)
         }
@@ -136,7 +136,11 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
         env.removeValue(forKey: ForceDetach.environmentKey)
         if phone { env[PhoneExperiment.key] = "1" } else { env.removeValue(forKey: PhoneExperiment.key) }
         let source = URL(fileURLWithPath: ProcessInfo.processInfo.arguments[0]).resolvingSymlinksInPath()
-        let linked = root.appendingPathComponent(linkName)
+        // The preference domain is the process name: one per run, so that
+        // runs at the same time (the load and stress runs) do not read each
+        // other's saved latest channel.
+        let domain = linkName + "-" + UUID().uuidString.prefix(8).lowercased()
+        let linked = root.appendingPathComponent(domain)
         if link(source.path, linked.path) != 0 { try fm.copyItem(at: source, to: linked) }
         let process = Process()
         process.executableURL = linked
@@ -145,7 +149,7 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
         process.environment = env
         try process.run()
         process.waitUntilExit()
-        TestPrefsDomains.purge(linkName)
+        TestPrefsDomains.purge(domain)
         TestPrefsDomains.finalSweep()
         if process.terminationStatus != 0 { throw ExitCode(process.terminationStatus) }
     }
