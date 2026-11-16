@@ -34,6 +34,7 @@ CHANNELS = S + "ConversationManager+Channels.swift"
 STORE = S + "PhoneLink/PhoneLinkStore.swift"
 CONTROL = S + "ConversationManager+ControlCommands.swift"
 UPDATE = S + "ConversationManager+UpdateNotice.swift"
+SETTINGS = S + "ConversationManager+SettingsWriter.swift"
 COMMAND = "__phone-channel-selftest"
 
 ENTRY = "        guard started else { return .refused(.stopped) }\n        guard usable(), var link = machine else { return .refused(.filesNotKnown) }\n"
@@ -317,7 +318,7 @@ BREAKS = [
     # (With no Telegram paired a nil address falls back to the rule in
     # `sendText`, so the app-only row RM1 cannot see this one: RM2 does.)
     ("R12 the notices that were Telegram's stay Telegram's with a phone link", "RM2", PHONE,
-     "        phoneLink == nil ? telegramAddress : ambientAddress\n", "        telegramAddress\n", "manager-matrix"),
+     "        phoneReach == .none ? telegramAddress : ambientAddress\n", "        telegramAddress\n", "manager-matrix"),
     ("R13 'restarted and back online' is sent to Telegram whatever the latest channel", "RM2", CONTROL,
      "        try? await sendText(\"✅ Briglia restarted and is back online.\", to: formerlyTelegramNoticeAddress)\n", "        try? await sendText(\"✅ Briglia restarted and is back online.\", to: telegramAddress)\n", "manager-matrix"),
     ("R14 'an assistant did not restart' is sent to Telegram whatever the latest channel", "RM2", CONTROL,
@@ -370,6 +371,39 @@ BREAKS = [
      "            held.insert(Kept(text: pending.text, role: pending.role, only: pending.only, scope: pending.scope), at: 0)\n            if held.count > Self.maximumHeldSends { held.removeLast(); lostSends += 1 }\n", "host-reach"),
     ("R34 keep takes a 65th text", "RH9", SERVICE,
      "        if held.count >= Self.maximumHeldSends {\n", "        if held.count > Self.maximumHeldSends {\n", "host-reach"),
+    # ---- second session: the answers to a Telegram update go to Telegram while it is handled (O1)
+    ("R35 the reply scope is not read: a command's later answers follow the latest channel", "RC1", CHANNELS,
+     "        if let scope = Self.telegramReplyScope, scope.isOpen, let telegram = telegramAddress { return telegram }\n", "", "manager-command"),
+    ("R36 the poll loop hands an update over outside a reply scope", "RC1", CHANNELS,
+     "        await inTelegramReplyScope { await processUpdate(update) }\n", "        await processUpdate(update)\n", "manager-command"),
+    ("R37 the settings writer's task runs a command's body outside a reply scope", "RC2", SETTINGS,
+     "        let fromTelegram = Self.telegramReplyScope?.isOpen == true\n", "        let fromTelegram = false\n", "manager-command"),
+    ("R38 a reply scope stays open after its handler ended", "RC3", CHANNELS,
+     "        await Self.$telegramReplyScope.withValue(scope) { await body() }\n        scope.close()\n",
+     "        await Self.$telegramReplyScope.withValue(scope) { await body() }\n", "manager-command"),
+    ("R39 a reply scope is made with no phone link", "RC4", CHANNELS,
+     "        guard phoneLink != nil, fromTelegram else {\n", "        guard fromTelegram else {\n", "manager-command"),
+    # ---- second session: a text for nobody (O2), the notices with no phone (O3)
+    ("R40 a text for every phone with no phone paired is taken", "RH12", SERVICE,
+     "        if only == nil, link.devices.isEmpty { return .refused(.noPhone) }\n", "", "host-reach"),
+    ("R41 the same, seen from the assistant: a reply to a phone that left is taken without a word", "RR4", SERVICE,
+     "        if only == nil, link.devices.isEmpty { return .refused(.noPhone) }\n", "", "manager-replies"),
+    ("R42 with a phone link and no phone, the notices that were Telegram's follow the latest channel", "RA11", PHONE,
+     "        phoneReach == .none ? telegramAddress : ambientAddress\n", "        phoneLink == nil ? telegramAddress : ambientAddress\n", "manager-rule"),
+    # ---- second session: the builder's weak spots
+    ("R43 the startup says its recovery has run once polling is marked on, before its passes", "RS3", INBOUND,
+     "        isPolling = true\n        shouldResumePollingOnLaunch = true\n", "        isPolling = true\n        startupRecoveryDone = true\n        shouldResumePollingOnLaunch = true\n", "manager-startup"),
+    ("R44 an alert of the self-retrying stores is sent to Telegram first", "RM2", CHANNELS,
+     "        guard let address = replyAddress, let channel = channels[address.kind] else { return false }\n",
+     "        guard let address = telegramAddress ?? replyAddress, let channel = channels[address.kind] else { return false }\n", "manager-matrix"),
+    ("R45 a sign-in address typed in the app does not count as use", "RL6", PHONE,
+     "        noteUserActivity(on: PhoneLinkService.address)\n        let taken = await takeSignInPaste(text)\n", "        let taken = await takeSignInPaste(text)\n", "manager-latest"),
+    ("R46 with two phones, the app chat's generation does not move when one leaves", "RP2", PHONE,
+     "        NoticeChannelGenerations.bump(.phone)\n", "", "manager-twophones"),
+    ("R47 the reply of a turn nobody asked for (a real reminder, watcher fire, job, email) goes to Telegram first", "RT1", MIDTURN,
+     "            let turnReplyAddress = userMessage.originChannel ?? replyAddress\n", "            let turnReplyAddress = userMessage.originChannel ?? telegramAddress ?? replyAddress\n", "manager-triggers"),
+    ("R48 with two phones, a text for every phone is refused when one is left", "RP3", SERVICE,
+     "        if only == nil, link.devices.isEmpty { return .refused(.noPhone) }\n", "        if only == nil, link.devices.count < 2 { return .refused(.noPhone) }\n", "manager-twophones"),
 ]
 
 
