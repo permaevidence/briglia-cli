@@ -17,6 +17,7 @@ extension MidturnHarness {
             server.stop()
             ConversationManager.phoneLinkConfigurationForTesting = nil
             ConversationManager.phoneLinkClockForTesting = nil
+            ConversationManager.phoneIntakeIgnoresStartupForTesting = false
             ConversationManager.historyWriteFaultForTesting = nil
             ConversationManager.historyPostWriteFaultForTesting = nil
         }
@@ -25,6 +26,9 @@ extension MidturnHarness {
         ConversationManager().shouldResumePollingOnLaunch = false
         ConversationManager.phoneLinkConfigurationForTesting = ChannelWorld.configuration()
         ConversationManager.phoneLinkClockForTesting = lab.clock
+        // No manager of the S5a groups runs a startup: the phone's texts
+        // are taken without one (the routing groups turn this off).
+        ConversationManager.phoneIntakeIgnoresStartupForTesting = true
         await lab.startRelay()
         for name in groups {
             print("— \(name)")
@@ -39,6 +43,13 @@ extension MidturnHarness {
                 await lab.seeded()
             case "manager-switch": await lab.switchLimit()
             case "manager-custody": await lab.custody()
+            case "manager-rule": await lab.routingRule()
+            case "manager-matrix":
+                await lab.routingMatrix()
+                await lab.routingNotices()
+            case "manager-replies": await lab.routingReplies()
+            case "manager-latest": await lab.routingLatest()
+            case "manager-startup": await lab.routingStartup()
             default: break
             }
         }
@@ -77,11 +88,12 @@ final class PhoneManagerLab {
     }
 
     /// Ends what the previous section left and gives a manager over clean
-    /// state: no phone file, no phone key.
+    /// state: no phone file, no phone key, no saved latest channel.
     func fresh() async -> ConversationManager {
         await endSection()
         for name in Self.phoneFiles { try? FileManager.default.removeItem(at: StoragePaths.dataRoot.appendingPathComponent(name)) }
         try? KeychainHelper.delete(key: KeychainHelper.phoneLinkKeyKey)
+        Prefs.store.removeObject(forKey: "last_user_channel_address")
         let made = await h.freshManager()
         manager = made
         return made
@@ -123,6 +135,12 @@ final class PhoneManagerLab {
         guard reconciled else { return nil }
         phone = made
         return made
+    }
+
+    /// A message typed in the terminal, as the product makes it (the
+    /// app window's origin): its reply is not sent over a wire.
+    func terminal(_ text: String) -> Message {
+        Message(role: .user, content: text, originChannel: ConversationManager.appChannelAddress)
     }
 
     var shown: [String] { phone?.reports.shown.map(\.text) ?? [] }
@@ -170,14 +188,14 @@ final class PhoneManagerLab {
         let second = h.requestBodies().count >= 2 ? h.requestBodies()[1] : ""
         log.check("CM5 text that starts with a slash is a message for the assistant, never a command: the model gets it, and the phone gets only the model's reply",
                   plain && requests == 2 && second.contains("/status") && shown.count == 2, "\(shown) requests \(requests)")
-        log.check("CM6 in this stage the phone does not become the latest channel (routing is stage S5b)",
-                  manager.ambientChannelKindForTesting != ChannelKind.phone.rawValue, "\(manager.ambientChannelKindForTesting as Any)")
+        log.check("CM6 the pairing and the texts the assistant took count as use: the app chat is the latest channel (routing, stage S5b)",
+                  manager.ambientChannelKindForTesting == ChannelKind.phone.rawValue, "\(manager.ambientChannelKindForTesting as Any)")
 
         h.server.script([
             MidturnHarness.chatTools([(id: "cm7", name: "bash", args: ["command": "sleep 3", "wait_seconds": 60])]),
             MidturnHarness.chatText("CM7 the terminal's answer"),
         ])
-        manager._testStartTurn(for: h.user("CM7 a long job asked in the terminal"))
+        manager._testStartTurn(for: terminal("CM7 a long job asked in the terminal"))
         guard await h.waitForRunningJob() != nil else { log.check("CM7 the job started", false); return }
         _ = try? await phone.simulator.say("CM7 joined from the phone")
         let queued = await transportEventually { self.outcomes.last == "queued" }
@@ -201,11 +219,14 @@ final class PhoneManagerLab {
         _ = await manager.acceptInbound(
             InboundItem(content: "CE1 asked on Telegram", origin: MidturnHarness.inboundTelegramOrigin), via: InboundTransportLog().transport())
         _ = await manager._testAwaitIdle()
-        manager._testStartTurn(for: h.user("CE1 asked in the terminal"))
+        manager._testStartTurn(for: terminal("CE1 asked in the terminal"))
         _ = await manager._testAwaitIdle()
+        // (Since stage S5b a notice goes to the latest channel: Telegram
+        // here, as after a message on Telegram.)
+        manager._svSetLastUserAddress(MidturnHarness.inboundTelegramOrigin)
         try? await manager.sendText("CE1 a notice with no address")
         await transportPause(0.4)
-        log.check("CE1 the app never receives another channel's exchange: Telegram and terminal turns and a notice put nothing in the outgoing log",
+        log.check("CE1 the app never receives another channel's exchange: Telegram and terminal turns, and a notice while Telegram is the latest channel, put nothing in the outgoing log",
                   requests == 2 && counter(manager) == before && before == 0 && shown.isEmpty, "counter \(before)→\(counter(manager)) \(shown)")
 
         ConversationManager.historyWriteFaultForTesting = { throw CocoaError(.fileWriteUnknown) }
@@ -285,7 +306,7 @@ final class PhoneManagerLab {
                 MidturnHarness.chatTools([(id: "ch1", name: "bash", args: ["command": "sleep 3", "wait_seconds": 60])]),
                 MidturnHarness.chatText("CH1 answered"),
             ])
-            manager._testStartTurn(for: h.user("CH1 a long job for the phone's hostile fixture"))
+            manager._testStartTurn(for: terminal("CH1 a long job for the phone's hostile fixture"))
             guard await h.waitForRunningJob() != nil else { log.check("CH1 the job started", false); return }
             _ = try? await phone.simulator.say("CH1 " + words)
             let queued = await transportEventually { self.outcomes == ["queued"] }

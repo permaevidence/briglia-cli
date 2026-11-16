@@ -9,8 +9,8 @@ import Glibc
 import Darwin
 #endif
 
-/// Stage S5a of the phone channel (plan §14.1): the phone as a channel
-/// inside the assistant. The production host (`PhoneLinkService`) runs over
+/// Stages S5a and S5b of the phone channel (plan §14.1): the phone as a
+/// channel inside the assistant, and routing. The production host (`PhoneLinkService`) runs over
 /// real files in scratch directories and real relay connections on the
 /// loopback interface; the phone is the simulator of stage S4. **No check
 /// dials anything but 127.0.0.1, and no model but the scripted loopback
@@ -25,6 +25,9 @@ import Darwin
 /// scripted model): `manager-inbound`, `manager-exchange`,
 /// `manager-hostile`, `manager-stores`, `manager-gate`, `manager-switch`,
 /// `manager-custody`.
+/// Routing groups (stage S5b, the latest-channel rule): `host-reach`,
+/// `manager-rule`, `manager-matrix`, `manager-replies`, `manager-latest`,
+/// `manager-startup`.
 /// `off`: the experimental switch unset, with phone files present.
 ///
 /// Re-executes itself in a private scratch home and preference domain,
@@ -38,10 +41,11 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
 
     static let hostGroups = [
         "host-exchange", "host-lazy", "host-stop", "host-failures", "host-uncertain", "host-resume", "host-crash",
-        "host-retired", "host-offer", "host-effects", "host-files", "host-kept",
+        "host-retired", "host-offer", "host-effects", "host-files", "host-kept", "host-reach",
     ]
     static let managerGroups = [
         "manager-inbound", "manager-exchange", "manager-hostile", "manager-stores", "manager-gate", "manager-switch", "manager-custody",
+        "manager-rule", "manager-matrix", "manager-replies", "manager-latest", "manager-startup",
     ]
     static let groups = hostGroups + managerGroups + ["off"]
 
@@ -94,6 +98,7 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
             case "host-effects": await Self.hostEffects(log, group)
             case "host-files": await Self.hostFiles(log, group)
             case "host-kept": await Self.hostKept(log, group)
+            case "host-reach": await Self.hostReach(log, group)
             case "off": await Self.switchOff(log, group)
             default: break
             }

@@ -32,6 +32,15 @@ final class ChannelCarrierStore: PhoneLinkCarriers {
     var signInHeld = false
     var signInReply: String? = "sign-in taken"
 
+    /// Routing (S5b): whether the store takes texts now, and what the
+    /// host told it.
+    var phoneIntakeIsOpen = true
+    private(set) var pairedNotes = 0
+    private(set) var audienceChanges = 0
+
+    func phoneWasPaired() { pairedNotes += 1 }
+    func phoneAudienceChanged() { audienceChanges += 1 }
+
     private var waiters: [CheckedContinuation<Void, Never>] = []
     /// Copies an uncertain save left in a file only (id → text).
     private var copies: [String: String] = [:]
