@@ -245,6 +245,21 @@ extension PhoneManagerLab {
     // MARK: manager-mind
 
     func s7Mind() async {
+        // A Mind archive is made and opened with zip and unzip (the Mind
+        // export's own PATH scan). Where they are not installed (a minimal
+        // container) these rows are not run, and say so, as the shipped
+        // Mind selftest does.
+        func archiveTool(_ name: String) -> String? {
+            var candidates = ["/usr/bin/\(name)", "/opt/homebrew/bin/\(name)", "/usr/local/bin/\(name)"]
+            if let path = ProcessInfo.processInfo.environment["PATH"] {
+                candidates += path.split(separator: ":").map { "\($0)/\(name)" }
+            }
+            return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+        }
+        guard archiveTool("zip") != nil, archiveTool("unzip") != nil else {
+            print("· MI1 to MI3 not run: zip and unzip are not installed here (a Mind archive cannot be made or opened)")
+            return
+        }
         await mindExportAndImport()
         await mindImportedCarriers()
     }
