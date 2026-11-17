@@ -38,6 +38,7 @@ SETTINGS = S + "ConversationManager+SettingsWriter.swift"
 PAIRING = S + "ConversationManager+PhonePairing.swift"
 QR = "TelegramConcierge/Utilities/QRCode.swift"
 MENUPHONE = "TelegramConcierge/CLI/Menu/MenuPhone.swift"
+MENUWORKFLOW = "TelegramConcierge/CLI/Menu/MenuWorkflow.swift"
 CATALOG = "TelegramConcierge/Utilities/CredentialCatalog.swift"
 COMMAND = "__phone-channel-selftest"
 
@@ -513,8 +514,8 @@ BREAKS = [
     ("P32 the page keeps showing a code after a phone used it", "ME4", MENUPHONE,
      "                phoneCode = nil\n                out[\"just_paired\"] = joined\n", "                out[\"just_paired\"] = joined\n", "menu-phone"),
     ("P33 the page's Remove and erase reaches the assistant as a plain removal", "ME7", MENUPHONE,
-     "            let reply = remote([\"action\": \"unpair\", \"phone\": str(body, \"id\"), \"erase\": erase])\n",
-     "            let reply = remote([\"action\": \"unpair\", \"phone\": str(body, \"id\"), \"erase\": false])\n", "menu-phone"),
+     "            let reply = try change([\"action\": \"unpair\", \"phone\": str(body, \"id\"), \"erase\": erase])\n",
+     "            let reply = try change([\"action\": \"unpair\", \"phone\": str(body, \"id\"), \"erase\": false])\n", "menu-phone"),
     ("P34 a menu opened while Briglia is stopped shows no card", "ME2", MENUPHONE,
      "        guard let remote = env.phone.remote else {\n            phoneCode = nil\n            return [\"running\": false]\n        }\n",
      "        guard let remote = env.phone.remote else {\n            phoneCode = nil\n            return nil\n        }\n", "menu-phone"),
@@ -572,8 +573,17 @@ BREAKS = [
      "        return !link.devices.isEmpty || link.pairingIsOpen(now: now) || link.hasRemovedToTell(now: now)\n",
      "        return !link.devices.isEmpty || link.pairingIsOpen(now: now) || !link.erasuresOwed(now: now).isEmpty\n", "host-pairing2"),
     ("P58 the menu's Cancel ends whatever code is open, not its own", "ME9", MENUPHONE,
-     "            if let code = phoneCode { _ = remote([\"action\": \"pair_cancel\", \"serial\": code.serial]) }\n",
-     "            _ = remote([\"action\": \"pair_cancel\"])\n", "menu-phone"),
+     "            if let code = phoneCode { _ = try change([\"action\": \"pair_cancel\", \"serial\": code.serial]) }\n",
+     "            _ = try change([\"action\": \"pair_cancel\"])\n", "menu-phone"),
+    # ---- stage S6, correction round 2 (Codex R2, N1)
+    ("P59 a phone request of the page is not checked before it changes the assistant (a request whose link was replaced after its admission still acts)", "ME10", MENUPHONE,
+     "            try checkpoint()\n            return remote(request)\n", "            return remote(request)\n", "menu-phone"),
+    ("P60 a phone request of the page acts on a ticket taken when its task runs, not on the one it was admitted under", "ME11", MENUWORKFLOW,
+     "            try validity.check(admission)\n            try checkpoint()\n", "            try checkpoint()\n", "menu-phone"),
+    ("P61 the number of an open offer outlives a recovery from the files (a surface goes on showing a code that a failed save may have ended)", "PH16", SERVICE,
+     "        // used, runs out or is replaced.\n        openOffer = 0\n", "        // used, runs out or is replaced.\n", "host-pairing2"),
+    ("P62 a code whose save failed is said in the words of a save that changed nothing", "MQ9", PAIRING,
+     "        case .failure(.storage):\n", "        case .failure(.storage) where false:\n", "manager-pairing2"),
 ]
 
 
