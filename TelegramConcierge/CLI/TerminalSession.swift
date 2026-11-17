@@ -192,10 +192,10 @@ final class TerminalSession {
             switch marker.kind {
             case .upgrade:
                 print("✔ Update \(marker.version) installed — Briglia restarted.")
-                await manager.announceUpgradeCompletion(version: marker.version)
+                await manager.announceUpgradeCompletion(version: marker.version, channel: marker.channel)
             case .restart:
                 print("✔ Briglia restarted.")
-                await manager.announceRestartCompletion()
+                await manager.announceRestartCompletion(channel: marker.channel)
             }
         }
         // This assistant was recorded as not restarted after an update

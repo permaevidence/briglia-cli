@@ -1,6 +1,11 @@
 import BrigliaLink
 import Foundation
 import NIOCore
+#if canImport(Glibc)
+import Glibc
+#else
+import Darwin
+#endif
 
 /// What the phone link's host asks of the assistant it serves: the inbound
 /// core and its stores. `ConversationManager` in production; a small store
@@ -220,6 +225,20 @@ final class PhoneLinkService: ChatChannel {
         var offerSerial: Int = 0
         /// Relay sets ended because there was nothing left to hear.
         var idleUnplugs: Int = 0
+        /// (Stage S7.) When each paired phone was last heard in this run
+        /// (its key to seconds since 1970). Memory: empty after a start.
+        var heard: [String: Int64] = [:]
+        /// A phone's text is inside the assistant right now (the inbound
+        /// core or the sign-in has it and has not returned).
+        var handing: Bool = false
+        /// The relay addresses of the set this host has (0 with none).
+        var relayCount: Int = 0
+        /// What `settleBeforeExit` did, if it ran: whether everything that
+        /// was being published had been accepted by a relay when the link
+        /// was stopped.
+        var exitDrained: Bool?
+        /// Wipes for `/deleteuserdata` that were taken.
+        var userDataWipes: Int = 0
     }
 
     private let disk: PhoneLinkDisk
@@ -323,6 +342,35 @@ final class PhoneLinkService: ChatChannel {
     private var offers = 0
     private var openOffer = 0
     private var idleUnplugs = 0
+    /// (Stage S7.) When each paired phone was last heard in this run.
+    /// Memory only: what `/status` calls "connected". A recovery from the
+    /// files does not unhear a phone; a phone that is no longer paired is
+    /// forgotten (`reconcile`).
+    private var heard: [String: LinkTime] = [:]
+    /// A phone's text is inside the assistant: the inbound core or the
+    /// sign-in was handed it and has not returned. (Not `draining`, which
+    /// is also true for the moment between a drain being asked for and its
+    /// first look: an update's pause asks this at any time and must not be
+    /// told "busy" by a drain that finds the intake closed.)
+    private var handing = false
+    private var relayCount = 0
+    private var exitDrained: Bool?
+    private var userDataWipes = 0
+
+    /// The number of the last pairing offer made in this process, by any
+    /// instance (stage S7). It starts at a random value: a host that
+    /// replaces another under a running surface, and a process that
+    /// follows another under a `briglia phone pair` that still waits,
+    /// never hand out a number an earlier one handed out (but for chance:
+    /// one in a thousand million for a given pair of offers). A surface
+    /// compares its code's number with the open offer's; a bare number
+    /// still proves nothing about who paired (`MenuPhone.phoneStatus`).
+    private static var lastOfferNumber = Int.random(in: 1...1_000_000_000)
+
+    static func nextOfferNumber() -> Int {
+        lastOfferNumber += 1
+        return lastOfferNumber
+    }
 
     init(
         disk: PhoneLinkDisk, keys: PhoneLinkKeyStore, loop: EventLoop, clock: PhoneLinkClock,
@@ -375,6 +423,7 @@ final class PhoneLinkService: ChatChannel {
         // (Whether this one was written is what the file says.)
         undetermined = nil
         audience = nil
+        heard = [:]
         let ending = set
         let pump = self.pump
         retire()
@@ -388,6 +437,7 @@ final class PhoneLinkService: ChatChannel {
         self.set = nil
         pump = nil
         relaysUp = 0
+        relayCount = 0
         set.shut()
     }
 
@@ -505,6 +555,7 @@ final class PhoneLinkService: ChatChannel {
         let made = RelaySet(endpoints: endpoints, identity: secret, loop: loop, timing: configuration.timing, clock: clock)
         set = made
         relaysUp = 0
+        relayCount = endpoints.count
         setsMade += 1
         pump = Task { [weak self] in
             while let event = await made.next() { self?.handle(event, from: made) }
@@ -784,7 +835,7 @@ final class PhoneLinkService: ChatChannel {
         if moved { retire() }
         plug()
         offers += 1
-        openOffer = offers
+        openOffer = Self.nextOfferNumber()
         return .success(payload)
     }
 
@@ -943,6 +994,7 @@ final class PhoneLinkService: ChatChannel {
         held = []
         undetermined = nil
         known = [:]
+        heard = [:]
         machine = nil
         secret = nil
         openOffer = 0
@@ -962,6 +1014,229 @@ final class PhoneLinkService: ChatChannel {
             carriers?.phoneAudienceChanged()
         }
         return pause == .noKey ? .taken : .unknown
+    }
+
+    // MARK: Lifecycle (stage S7: plan §11.5)
+
+    /// A phone's text is inside the assistant right now. An update's pause
+    /// does not report "parked" while this is true, and a wipe waits for
+    /// it (with what still waits for the assistant: `isQuietForReplacement`).
+    var isHandingOver: Bool { started && handing }
+
+    /// Nothing of a phone is inside the assistant or waits for it: what a
+    /// wipe needs before it raises the generation (the link refuses a
+    /// wipe while a handler of its own is alive, and the host knows of
+    /// handlers the link does not: `wipe()`).
+    var isQuietForReplacement: Bool { !started || (!draining && !handing && waiting.isEmpty) }
+
+    /// Whether a wipe can be asked for at all: the link runs and its files
+    /// are known now, or there is no phone key (nothing is paired; what
+    /// files there are is looked at by the wipe itself).
+    var canWipeNow: Bool {
+        guard started else { return false }
+        if pause == .noKey { return true }
+        return usable()
+    }
+
+    /// Whether a paired phone was heard in the last two minutes of this
+    /// run (the library's own notion of "present").
+    func isConnected(_ device: LinkPublicKey) -> Bool {
+        guard started, let last = heard[device.hex] else { return false }
+        return last.adding(seconds: AssistantLink.presenceSeconds) >= clock.now()
+    }
+
+    /// Before this process is replaced by another image (`/restart`,
+    /// `/upgrade`: every path that ends in `execv`). In this order:
+    ///
+    /// 1. what the host kept to send is written into the outgoing log if
+    ///    the files allow it (it is memory, and the exec ends memory);
+    /// 2. one relay's acceptance is awaited for what is being published,
+    ///    for `drainSeconds` at most (plan §11.5: 3 s). With no relay
+    ///    connected nothing is waited for: what is in the log is
+    ///    transmitted by the next process;
+    /// 3. the link is stopped: an admission barrier, and its relay
+    ///    connections are closed.
+    ///
+    /// Nothing durable depends on this function: every save of the link
+    /// is complete before it is relied on, so an exec (or a kill) at any
+    /// point leaves files the next start recovers from. What it adds is
+    /// that a text is not left behind in memory, that the phone gets what
+    /// was on its way now and not after the restart, and that the
+    /// connections are closed and not left open in the next image.
+    func settleBeforeExit(drainSeconds: Double = 3) async {
+        guard started else { return }
+        if hasKept, usable() { flush() }
+        var drained = true
+        if let set, usable() {
+            drained = false
+            let deadline = ProcessInfo.processInfo.systemUptime + max(0, drainSeconds)
+            while true {
+                let status = await set.status()
+                if status.waiting == 0 {
+                    drained = true
+                    break
+                }
+                // (No connection: nothing can be accepted in the time
+                // there is.)
+                if status.up == 0 || ProcessInfo.processInfo.systemUptime >= deadline { break }
+                try? await Task.sleep(nanoseconds: 50_000_000)
+                // (A stop from elsewhere meanwhile: nothing left to do.)
+                guard started, self.set === set else { break }
+            }
+        }
+        exitDrained = drained
+        await stop()
+    }
+
+    /// What `/deleteuserdata` asks of a phone link that runs (plan
+    /// §11.5): the wipe generation is raised and every device's cutoff set,
+    /// in one save, before the caller deletes anything; the outgoing log,
+    /// the receipts and the request records follow from that commit (here,
+    /// or at the next recovery if the process ends first). Pairings, the
+    /// key, the counters and the relay list stay. The phones are told now
+    /// and learn it again at their next session, with no time limit.
+    ///
+    /// With no phone key there is nothing to raise: no phone is paired and
+    /// nothing a phone of before sends can be admitted. What files of the
+    /// link are there all the same (an earlier experiment's) is dealt with
+    /// as the file-only wipe deals with it.
+    ///
+    /// The outcomes are `wipe()`'s: taken; refused with nothing written
+    /// (stopped, the files not known, a text of a phone inside the
+    /// assistant, the link's own no, a save that failed and left the file
+    /// as it was); not known (the save reported a failure and the files
+    /// could not be read back: it may take effect at the next start).
+    func wipeForUserData() -> PhoneLinkOutcome {
+        guard started else { return .refused(.stopped) }
+        let outcome: PhoneLinkOutcome
+        if pause == .noKey {
+            switch Self.wipeFiles(disk: disk, now: clock.now()) {
+            case .nothing, .taken: outcome = .taken
+            case .unreadable: outcome = .refused(.filesNotKnown)
+            case .failed: outcome = .refused(.storage)
+            }
+        } else {
+            outcome = wipe()
+        }
+        if outcome == .taken { userDataWipes += 1 }
+        return outcome
+    }
+
+    /// What the file-only wipe found and did.
+    enum FileWipe: Equatable {
+        /// No file of a phone link is there: nothing was read further,
+        /// nothing was written.
+        case nothing
+        /// The generation is raised in the pairings file. `clean`: the
+        /// outgoing log and the receipts of before are gone too; false
+        /// when their removal failed (the next recovery of the link
+        /// finishes it).
+        case taken(clean: Bool)
+        /// A file cannot be read, or is not what this build wrote: nothing
+        /// was changed. (Never taken for empty.)
+        case unreadable(String)
+        /// The generation could not be saved: nothing was changed.
+        case failed
+    }
+
+    /// `/deleteuserdata` when no phone link runs in this process (the
+    /// experimental switch is off, or there was no phone key at launch):
+    /// **file work only** (plan §11.5). No relay is dialled, no task is
+    /// made, and the secret store is not read: the link is opened over the
+    /// files with a key made for the occasion, which is used for nothing
+    /// (what the link would transmit is dropped here, and nothing the link
+    /// stores depends on its own key). When the experiment is switched on
+    /// again the phones learn of the wipe at their next session.
+    ///
+    /// No store of the assistant is asked about the receipts: they go with
+    /// the generation, settled or not. That is also why an unsettled
+    /// receipt does not hold a wipe back any more (it did in stage S5a):
+    /// what a phone sends again under the old generation is refused as
+    /// stale, so it cannot be taken a second time.
+    static func wipeFiles(disk: PhoneLinkDisk, now: LinkTime) -> FileWipe {
+        var present = false
+        for file in LinkFile.allCases {
+            switch disk.read(file.rawValue) {
+            case .absent: continue
+            case .unreadable: return .unreadable(file.rawValue)
+            case .value: present = true
+            }
+        }
+        guard present else { return .nothing }
+        var entropy = SystemEntropy()
+        let nobody = LinkSecretKey.generate(entropy: &entropy).publicKey
+        func recovered() -> AssistantLink {
+            var link = AssistantLink(assistant: nobody, storage: PhoneLinkStorage(disk: disk))
+            let lookups = link.beginRecovery()
+            _ = link.finishRecovery(lookups.map { ($0.receipt, LookupResult.unreadable) }, now: now, entropy: &entropy)
+            return link
+        }
+        var link = recovered()
+        guard link.currentPhase == .ready else {
+            if case .paused(let file) = link.currentPhase { return .unreadable(file.rawValue) }
+            return .failed
+        }
+        let before = link.wipeGeneration
+        let failures = disk.failedSaves
+        _ = try? link.wipe(now: now, entropy: &entropy)
+        // What the files say now, read back: the commit is the generation
+        // in the pairings file, whatever the call reported; and a recovery
+        // removes what an interrupted wipe left of the log and the receipts.
+        let after = recovered()
+        guard after.currentPhase == .ready else {
+            if case .paused(let file) = after.currentPhase, file != .pairings {
+                // The generation's own file reads; one that follows from
+                // it does not. Decided by the generation.
+                var probe = AssistantLink(assistant: nobody, storage: PairingsOnly(disk: disk))
+                _ = probe.beginRecovery()
+                if probe.wipeGeneration > before { return .taken(clean: false) }
+            }
+            return .failed
+        }
+        guard after.wipeGeneration > before else { return .failed }
+        return .taken(clean: disk.failedSaves == failures)
+    }
+
+    /// The pairings file alone, read-only (the file-only wipe reads the
+    /// generation through it when another file of the link cannot be read).
+    private struct PairingsOnly: LinkStorage {
+        let disk: PhoneLinkDisk
+
+        func load(_ file: LinkFile) -> LinkStored {
+            guard file == .pairings else { return .absent }
+            return PhoneLinkStorage(disk: disk).load(file)
+        }
+
+        mutating func save(_ file: LinkFile, _ bytes: [UInt8]) throws { throw PhoneLinkDisk.Injected() }
+    }
+
+    /// Marks every internet socket this process still has open
+    /// close-on-exec, and says how many it marked. Called before `execv`
+    /// when a phone link exists in the process: NIO does not open its
+    /// sockets close-on-exec, and `execv` keeps the descriptors, so a
+    /// relay connection whose close has not finished (a TLS shutdown waits
+    /// for the peer) would stay open in the next image, read by nobody,
+    /// with the relay still holding a subscription for it. The standard
+    /// streams are left alone, and so is everything that is not an IPv4 or
+    /// IPv6 socket (files, pipes, the owner socket).
+    nonisolated static func markInternetSocketsCloseOnExec() -> Int {
+        var marked = 0
+        let limit = min(Int(getdtablesize()), 4096)
+        guard limit > 3 else { return 0 }
+        for descriptor in 3..<Int32(limit) {
+            var address = sockaddr_storage()
+            var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
+            let named = withUnsafeMutablePointer(to: &address) { pointer in
+                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(descriptor, $0, &length) }
+            }
+            guard named == 0 else { continue }
+            let family = Int32(address.ss_family)
+            guard family == AF_INET || family == AF_INET6 else { continue }
+            let flags = fcntl(descriptor, F_GETFD)
+            guard flags >= 0, flags & FD_CLOEXEC == 0 else { continue }
+            if fcntl(descriptor, F_SETFD, flags | FD_CLOEXEC) == 0 { marked += 1 }
+        }
+        return marked
     }
 
     // MARK: The removal gate
@@ -1007,7 +1282,9 @@ final class PhoneLinkService: ChatChannel {
             retiredDeliveries: retiredDeliveries, markerFailures: markerFailures,
             unknownWraps: intake.unknownWraps, mirrored: mirrored, resets: resets,
             erasuresOwed: machine?.erasuresOwed(now: clock.now()).count ?? 0,
-            pairingOpen: machine?.pairingIsOpen(now: clock.now()) ?? false, offerSerial: openOfferSerial, idleUnplugs: idleUnplugs)
+            pairingOpen: machine?.pairingIsOpen(now: clock.now()) ?? false, offerSerial: openOfferSerial, idleUnplugs: idleUnplugs,
+            heard: heard.mapValues { $0.seconds }, handing: handing, relayCount: relayCount, exitDrained: exitDrained,
+            userDataWipes: userDataWipes)
     }
 
     func relayStatus() async -> RelaySet.Status? {
@@ -1052,6 +1329,8 @@ final class PhoneLinkService: ChatChannel {
             case .opened(let opened):
                 let effects = link.receive(opened, now: now, entropy: &entropy)
                 machine = link
+                // (Stage S7.) A phone that is paired was heard just now.
+                if link.devices.contains(where: { LinkText.same($0.key.hex, opened.signer.hex) }) { heard[opened.signer.hex] = now }
                 run(effects)
                 // (When a save failed while the wrap was worked on, `run`
                 // has ended the set, and this request goes with it.)
@@ -1100,6 +1379,11 @@ final class PhoneLinkService: ChatChannel {
     /// A tick now (selftests move the clock and ask for one).
     func tickForTesting() { tick() }
 
+    /// Selftests only: "a text is inside the assistant", set by hand (the
+    /// manager's own callers are checked against it; the flag itself is
+    /// checked with a text that really is inside: LO3).
+    func setHandingForTesting(_ on: Bool) { handing = on }
+
     /// A phone that is no longer paired gets nothing more: what waited
     /// for it is withdrawn, before its farewell is handed over. The link's
     /// list of devices says it, with or without an `.unpaired` effect.
@@ -1109,6 +1393,7 @@ final class PhoneLinkService: ChatChannel {
         for (hex, key) in known where !now.contains(where: { LinkText.same($0.key.hex, hex) }) {
             set?.cancel(recipient: key)
             known[hex] = nil
+            heard[hex] = nil
             waiting.removeAll { LinkText.same($0.device.hex, hex) }
         }
         for device in now { known[device.key.hex] = device.key }
@@ -1221,7 +1506,9 @@ final class PhoneLinkService: ChatChannel {
             // was inside the assistant gets nothing from before its
             // pairing).
             let audience = machine.map { Scope($0) }
+            handing = true
             let saved = await carriers.savePhoneCarrierReportingFirst(id: carrierID, text: text)
+            handing = false
             // The link this piece was working for is gone (a stop, a
             // recovery, a failed save meanwhile): nothing is given to the
             // link in memory. Whatever the core stored is found by the
@@ -1281,7 +1568,9 @@ final class PhoneLinkService: ChatChannel {
             return
         }
         guard usable() else { return }
+        handing = true
         let reply = await carriers.takePhoneSignIn(text)
+        handing = false
         // The effect ran. If the link it belonged to is gone, its receipts
         // are found as begun by the recovery and settled `uncertain`; it
         // is not run again.

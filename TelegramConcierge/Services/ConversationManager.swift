@@ -599,6 +599,19 @@ class ConversationManager: ObservableObject {
     /// (Experimental phone channel, stage S6.) Pairing, removal and reset
     /// notices handed to Telegram (the selftest reads it).
     var phoneSecurityNotices = 0
+    /// (Experimental phone channel, stage S7.) A standalone `/restart` or
+    /// `/upgrade` is on its way to its exec: a phone's text waits in the
+    /// phone link's host meanwhile (`phoneIntakeIsOpen`), so that no turn
+    /// starts that the exec would end. Reset by every return without exec.
+    /// Read only when a phone link exists.
+    var phoneExitPending = false
+    /// (Stage S7; the selftest reads them.) Exits the phone link was
+    /// settled for, internet sockets marked close-on-exec at them, and
+    /// replies not sent to the app chat because a reset had released
+    /// their question.
+    var phoneExitsSettled = 0
+    var phoneSocketsMarkedAtExit = 0
+    var phoneRepliesNotSent = 0
     /// The user message whose turn is currently running — lets the stall
     /// recovery recreate a failed active-turn marker for the LIVE turn
     /// before confirming its update.

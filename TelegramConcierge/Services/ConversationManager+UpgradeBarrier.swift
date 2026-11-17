@@ -53,6 +53,10 @@ extension ConversationManager {
         if !parkedOutbound.isEmpty || parkedOutbound.isFlushing { return "a message waiting to be sent" }
         if stalledConfirmUpdateId != nil { return "storage problems" }
         if !initiating && (browserSettingsPollIngress > 0 || browserSettingsAppIngress > 0) { return "receiving a message" }
+        // (Experimental phone channel, stage S7: a phone's text does not
+        // pass through the poll loop. One that is inside the assistant is
+        // ingress like any other; nil without a phone link.)
+        if phoneLink?.isHandingOver == true { return "receiving a message" }
         return nil
     }
 
@@ -175,6 +179,7 @@ extension ConversationManager {
             saveConversation()
             await telegramService.persistOffsetNow()
             print("[upgrade] restarting into \(barrier.targetVersion)")
+            await settlePhoneLinkBeforeExec()
             UpgradeService.restartNow()
         case .stuck:
             if upgradeParkedFor == nil {

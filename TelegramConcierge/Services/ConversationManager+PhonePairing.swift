@@ -438,6 +438,8 @@ extension ConversationManager {
         out["erase_owed"] = snapshot?.erasuresOwed ?? 0
         if let refusal = phoneOperationRefusal { out["held"] = refusal.code }
         out["latest"] = lastUserChannelAddress?.kind == .phone
+        // (Stage S7.) What `doctor` prints: numbers and words only.
+        out["doctor"] = phoneDoctorReport()
         return out
     }
 

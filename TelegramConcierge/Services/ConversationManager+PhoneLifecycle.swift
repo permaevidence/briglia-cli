@@ -1,0 +1,318 @@
+import BrigliaLink
+import Foundation
+
+// MARK: - The phone channel across the assistant's lifecycle (experimental, stage S7: plan §11.5)
+//
+// Everything here is behind `BRIGLIA_EXPERIMENTAL_PHONE=1`, with one
+// exception that the plan names: `/deleteuserdata` clears what a phone link
+// left on disk also with the switch off (file work only: no link object,
+// no relay, no task, and the secret store is not read for it).
+//
+// What is here: the four exits that replace the process (`/restart`, the
+// standalone `/upgrade`, the coordinated upgrade's coordinator and its
+// followers), the wipe, the Mind import's mark, a reply whose question a
+// reset has released, the channel a restart was asked on, and the lines of
+// `/status` and `doctor`.
+
+extension ConversationManager {
+    // MARK: The exits
+
+    /// Called by every path that ends in `execv`, immediately before it.
+    /// With no phone link (the switch off, or nothing ever paired) it does
+    /// nothing at all. With one: what the host kept is written if it can
+    /// be, one relay's acceptance is awaited for what is on its way (3 s
+    /// at most), the link is stopped and its connections closed, and any
+    /// internet socket that is still open is marked close-on-exec (a TLS
+    /// close can outlast the time there is; NIO's sockets are not
+    /// close-on-exec, and before this stage every restart left the relay
+    /// connections open in the next image).
+    func settlePhoneLinkBeforeExec() async {
+        guard let service = phoneLink else { return }
+        await service.settleBeforeExit(drainSeconds: Self.phoneExitDrainSecondsForTesting ?? 3)
+        phoneExitsSettled += 1
+        phoneSocketsMarkedAtExit += PhoneLinkService.markInternetSocketsCloseOnExec()
+    }
+
+    /// Selftests only: the bound of the relay drain before an exec.
+    nonisolated(unsafe) static var phoneExitDrainSecondsForTesting: Double?
+
+    /// The channel a `/restart` or an `/upgrade` was asked on, to be
+    /// carried across the exec next to the restart record (plan §3.4).
+    /// Only with a phone link: without one the latest channel is Telegram
+    /// or nothing, the record is written as it always was, and "back
+    /// online" goes where it always went. The terminal and the app window
+    /// are not carried (their answer is the line the new process prints).
+    var restartCommandChannel: ChannelAddress? {
+        guard phoneLink != nil, let address = replyAddress, address.kind == .telegram || address.kind == .phone else { return nil }
+        return address
+    }
+
+    /// The same for a command whose channel was read when it was given
+    /// (the coordinated upgrade keeps it while the others pause).
+    func restartChannel(carrying address: ChannelAddress?) -> ChannelAddress? {
+        guard phoneLink != nil, let address, address.kind == .telegram || address.kind == .phone else { return nil }
+        return address
+    }
+
+    /// Where "restarted and back online" and "update installed" go after
+    /// the start (plan §3.4: the channel that gave the command; if it came
+    /// from the terminal or was automatic, the latest channel). A carried
+    /// channel is used only if it still stands: Telegram, if it is still
+    /// the paired chat; the app chat, if a phone can get the text now.
+    /// Otherwise, and whenever there is no phone link, the destination
+    /// these notices had before.
+    func restartNoticeAddress(carried: ChannelAddress?) -> ChannelAddress? {
+        guard phoneLink != nil, let carried else { return formerlyTelegramNoticeAddress }
+        switch carried.kind {
+        case .telegram where carried == telegramAddress:
+            return carried
+        case .phone where carried == PhoneLinkService.address && phoneReach == .paired:
+            return carried
+        default:
+            return formerlyTelegramNoticeAddress
+        }
+    }
+
+    // MARK: The wipe (`/deleteuserdata`)
+
+    /// Asked first, before anything is cancelled: nil when the phone link
+    /// does not stand in the way of a wipe.
+    ///
+    /// Since this stage the wipe raises the link's wipe generation, so it
+    /// no longer waits for every receipt to be settled (stage S5a did):
+    /// what a phone sends again under the old generation is refused as
+    /// stale and cannot be taken a second time. What still refuses is a
+    /// link whose files are not known: the generation cannot be raised
+    /// then, and unreadable state is never treated as empty.
+    func phoneWipeRefusal() -> String? {
+        guard let link = phoneLink else { return nil }
+        return link.canWipeNow ? nil : Self.phoneWipeFilesWords
+    }
+
+    static let phoneWipeFilesWords =
+        "the phone link's files cannot be read right now, so the phones could not be told. Try again in a moment; if it stays like this, reset the phone link (briglia phone reset) and delete again"
+
+    /// With the restore gate up (a phone's text is answered `unresolved`
+    /// and not stored, a pairing does not complete): waits for a text that
+    /// was already inside the assistant, bounded. Nil when the phone link
+    /// is quiet, else why the wipe must not go on.
+    func phoneLinkQuietForReplacement(timeoutSeconds: Double) async -> String? {
+        guard let link = phoneLink else { return nil }
+        let deadline = ProcessInfo.processInfo.systemUptime + timeoutSeconds
+        while !link.isQuietForReplacement, ProcessInfo.processInfo.systemUptime < deadline {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        return link.isQuietForReplacement ? nil : "a message from the phone app is still being taken in"
+    }
+
+    /// What the wipe's commit point is told.
+    enum PhoneWipeCommit: Equatable {
+        /// The generation is raised (or there was nothing to raise). `note`:
+        /// something the owner should read among the wipe's results.
+        case done(note: String?)
+        /// Nothing of the phone link was changed: the wipe aborts.
+        case refused(String)
+        /// The save reported a failure and could not be read back: the
+        /// wipe aborts, and says that the phones may be told all the same.
+        case notKnown(String)
+    }
+
+    /// The phone link's part of the wipe: the wipe generation is raised,
+    /// durably, **before anything is deleted**, as the last point at which
+    /// the wipe can still abort (plan §11.5). With a phone link: by the
+    /// link, which also tells the phones. With none (the switch off, or no
+    /// phone key at launch): by file work only, if phone files are there.
+    func commitPhoneWipe() -> PhoneWipeCommit {
+        if let hook = Self.phoneWipeCommitForTesting { hook() }
+        guard let link = phoneLink else {
+            switch PhoneLinkService.wipeFiles(disk: PhoneLinkDisk(directory: appFolder), now: (Self.phoneLinkClockForTesting ?? PhoneLinkClock()).now()) {
+            case .nothing, .taken(clean: true):
+                return .done(note: nil)
+            case .taken(clean: false):
+                return .done(note: "phone link: the outgoing log could not be cleared now; it is cleared when the phone link next starts")
+            case .unreadable(let file):
+                return .refused("a file of the phone app (\(file)) cannot be read, so the phones could not be told to erase their chats. Reset the phone link (briglia phone reset, which needs the phone app switched on: \(PhoneExperiment.key)=1) and delete again")
+            case .failed:
+                return .refused("the phone app's files could not be saved")
+            }
+        }
+        switch link.wipeForUserData() {
+        case .taken:
+            print("[ConversationManager] Phone app: the wipe generation was raised; the phones erase their chats when they are next online.")
+            return .done(note: nil)
+        case .refused(.link(.busy)), .refused(.busy):
+            return .refused("a message from the phone app is still being taken in")
+        case .refused(.filesNotKnown), .refused(.stopped):
+            return .refused(Self.phoneWipeFilesWords)
+        case .refused(.storage):
+            return .refused("the phone link could not save to disk")
+        case .refused:
+            return .refused("the phone link refused")
+        case .unknown:
+            return .notKnown("the phone link could not confirm that its part was saved (the disk reported a failure). The phones may be told to erase their chats all the same")
+        }
+    }
+
+    /// Selftests only: runs at the wipe's commit point, before the phone
+    /// link is asked (a crash there, a phone that pairs there).
+    nonisolated(unsafe) static var phoneWipeCommitForTesting: (@MainActor () -> Void)?
+
+    // MARK: Mind import
+
+    /// After a Mind import replaced the conversation: the messages of
+    /// phones that came with the archive are another install's (or this
+    /// install's from before, whose receipts were all settled when the
+    /// import was let in). None of them can be sent again by a phone of
+    /// this link as a new text, so the rule that keeps a phone's message
+    /// in the stores while there is no phone link to ask
+    /// (`phoneNoAuthorityRefusal`) must not hold them: on an install that
+    /// never had a phone they would stay for ever. The mark that a reset
+    /// writes is moved past them. With no such message in the imported
+    /// conversation nothing is read or written.
+    func releaseImportedPhoneCarriers() {
+        guard let newest = (messages + pendingMidTurnMessages).filter(Self.isPhoneCarrier).map(\.timestamp).max() else { return }
+        let mark = max(Date(), newest)
+        if let current = phoneCarriersReleasedThrough, current >= mark { return }
+        Prefs.store.set(mark.timeIntervalSince1970, forKey: Self.phoneCarriersReleasedKey)
+    }
+
+    // MARK: A reply whose question a reset released (plan §29 row 30)
+
+    /// Whether a reply must not go to the app chat because its question
+    /// is a message of a phone that a reset of the phone link has released
+    /// (`isProtectedPhoneCarrier`): the reset removed every pairing and
+    /// the key, so the phones that are paired now are another audience,
+    /// and a phone gets nothing from before its pairing. The reply is in
+    /// history. Decided from the question and the durable mark when the
+    /// reply is made: it also holds for a message that waited in the queue
+    /// across the reset, and across a restart. False for every question
+    /// that is not a phone's (nothing is read then).
+    func phoneReplyIsReleased(question: Message?) -> Bool {
+        guard let question, Self.isPhoneCarrier(question) else { return false }
+        return !isProtectedPhoneCarrier(question)
+    }
+
+    /// The question a mid-turn answer for the app chat answers: the
+    /// latest message of a phone that joined the turn, or the message
+    /// that started it.
+    var phoneMidTurnQuestion: Message? {
+        if lastMidTurnUserAddress?.kind == .phone { return messages.last(where: Self.isPhoneCarrier) }
+        return activeTurnTriggerMessage
+    }
+
+    // MARK: /status and doctor
+
+    /// The line of `/status` (plan §12): one line when at least one phone
+    /// is paired, with which channel is the latest when Telegram is paired
+    /// too; a line when the link's files are not known or a removed phone
+    /// is still to be told to erase. Nothing with the switch off, with no
+    /// phone link, and with nothing paired and nothing owed.
+    func phoneStatusLines() -> [String] {
+        guard PhoneExperiment.isEnabled(), let link = phoneLink else { return [] }
+        let snapshot = link.snapshot()
+        guard snapshot.pause != .noKey else { return [] }
+        guard let phones = pairedPhoneEntries() else {
+            return ["Phone app: the phone link's files cannot be read right now (Briglia tries again by itself; if it stays like this: briglia phone reset)."]
+        }
+        var lines: [String] = []
+        if !phones.isEmpty {
+            let names = phones.map { $0.name + (link.isConnected($0.key) ? ", connected" : "") }.joined(separator: "; ")
+            var line = "Phone app: \(names) · \(snapshot.relaysUp)/\(snapshot.relayCount) relays"
+            if telegramAddress != nil {
+                line += " · latest channel: " + (lastUserChannelAddress?.kind == .phone ? "the app" : "Telegram")
+            }
+            lines.append(line)
+        }
+        if snapshot.erasuresOwed > 0 {
+            lines.append("Phone app: \(snapshot.erasuresOwed) removed phone\(snapshot.erasuresOwed == 1 ? "" : "s") still to be told to erase \(snapshot.erasuresOwed == 1 ? "its" : "their") chat (when next online).")
+        }
+        return lines
+    }
+
+    /// What `doctor` is told about the phone link by the running assistant
+    /// (part of the owner socket's `phone` status; numbers and words, no
+    /// secret and no text of a message).
+    func phoneDoctorReport() -> [String: Any] {
+        guard let link = phoneLink else { return ["link": "none"] }
+        let snapshot = link.snapshot()
+        var state = "ready"
+        switch snapshot.pause {
+        case nil: break
+        case .noKey?: state = "no key"
+        case .keyUnreadable?: state = "the phone key cannot be read"
+        case .relaysUnreadable?: state = "the relay list cannot be read"
+        case .file(let file)?: state = "\(file.rawValue) cannot be read"
+        case .failedSave?: state = "a save failed; reading the files again"
+        case .stopped?: state = "stopped"
+        }
+        return [
+            "link": state, "wipe_generation": snapshot.wipeGeneration, "relays": snapshot.relayCount, "relays_up": snapshot.relaysUp,
+            "kept": snapshot.heldSends, "lost": snapshot.lostSends, "outdated": snapshot.outdatedSends, "refused": snapshot.refusedSends,
+            "unknown_wraps": snapshot.unknownWraps, "marker_failures": snapshot.markerFailures,
+            "connected": snapshot.devices.filter { link.isConnected($0.key) }.count,
+        ]
+    }
+}
+
+/// The lines `briglia doctor` prints about the phone app (stage S7; plan
+/// §12). Only with the experimental switch on: with it off `doctor` prints
+/// what it always printed. `doctor` is its own process: what the running
+/// assistant knows it asks over the owner socket (the request `briglia
+/// phone list` makes); with no assistant running it looks at the files
+/// only, and reads none of them.
+enum PhoneDoctor {
+    struct Finding: Equatable {
+        enum Kind: Equatable { case note, passed, failed }
+        let text: String
+        let kind: Kind
+        var hint: String?
+    }
+
+    /// `status`: the running assistant's answer to the `phone` status
+    /// request, nil when no assistant answers. `files`: the phone link's
+    /// files that exist, with their sizes.
+    static func findings(enabled: Bool, status: [String: Any]?, files: [(name: String, bytes: Int)]) -> [Finding] {
+        guard enabled else { return [] }
+        var out: [Finding] = []
+        let onDisk = files.isEmpty ? "no phone link file on disk" : files.map { "\($0.name) \($0.bytes) B" }.joined(separator: ", ")
+        guard let status else {
+            out.append(Finding(text: "phone app: no running Briglia answered (it is not running, or was started without the switch), so the phone link was not asked (\(onDisk))", kind: .note))
+            return out
+        }
+        let report = status["doctor"] as? [String: Any] ?? [:]
+        let link = report["link"] as? String ?? "none"
+        let phones = (status["phones"] as? [[String: Any]])?.count ?? 0
+        let known = status["known"] as? Bool ?? false
+        if link == "none" || link == "no key" {
+            out.append(Finding(text: "phone app: no phone is paired with this assistant and it has no phone key (\(onDisk))", kind: .note))
+            return out
+        }
+        let readable = known && link == "ready"
+        out.append(Finding(
+            text: "phone link's files readable", kind: readable ? .passed : .failed,
+            hint: readable ? nil : "\(link). Briglia reads them again by itself; if it stays like this, run `briglia phone reset` and pair the phones again"))
+        func number(_ key: String) -> Int { (report[key] as? NSNumber)?.intValue ?? 0 }
+        out.append(Finding(
+            text: "phone app: \(phones) phone\(phones == 1 ? "" : "s") paired, \(number("connected")) heard in the last two minutes; relays \(number("relays_up"))/\(number("relays")) connected; wipe generation \(number("wipe_generation")); \(onDisk)",
+            kind: .note))
+        let counters = ["kept": "texts kept in memory to be written", "lost": "texts lost from memory", "outdated": "kept texts dropped as outdated",
+                        "refused": "sends refused for good", "unknown_wraps": "wraps from unknown senders", "marker_failures": "turn markers that could not be written",
+                        "erase_owed": "removed phones still to be told to erase"]
+        var noted: [String] = []
+        for key in counters.keys.sorted() {
+            let value = key == "erase_owed" ? ((status["erase_owed"] as? NSNumber)?.intValue ?? 0) : number(key)
+            if value > 0, let words = counters[key] { noted.append("\(value) \(words)") }
+        }
+        if !noted.isEmpty { out.append(Finding(text: "phone link counters: " + noted.joined(separator: "; "), kind: .note)) }
+        return out
+    }
+
+    /// The phone link's files in the data root, by `lstat` only.
+    static func filesOnDisk(in directory: URL = StoragePaths.dataRoot) -> [(name: String, bytes: Int)] {
+        (LinkFile.allCases.map(\.rawValue) + [PhoneLinkDisk.relaysFileName]).compactMap { name in
+            guard let attributes = try? FileManager.default.attributesOfItem(atPath: directory.appendingPathComponent(name).path),
+                  let size = attributes[.size] as? NSNumber else { return nil }
+            return (name, size.intValue)
+        }
+    }
+}

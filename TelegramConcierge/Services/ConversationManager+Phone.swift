@@ -21,9 +21,11 @@ import NIOPosix
 // Pairing, the list of phones, their removal and "reset phone link" (stage
 // S6) are in ConversationManager+PhonePairing.swift.
 //
-// What these stages do not do (later stages): the lifecycle commands, typed
-// requests, files and voice, the fallback to Telegram for a text no phone
-// picked up (S11).
+// The lifecycle (stage S7: restart, upgrade, `/deleteuserdata`, Mind) is in
+// ConversationManager+PhoneLifecycle.swift.
+//
+// What these stages do not do (later stages): typed requests, files and
+// voice, the fallback to Telegram for a text no phone picked up (S11).
 
 extension ConversationManager: PhoneLinkCarriers {
     /// Selftests only: how the next phone link created in this process is
@@ -94,8 +96,12 @@ extension ConversationManager: PhoneLinkCarriers {
     /// Before that a text waits in the phone link's host: a turn it
     /// started would run on an assistant that is not configured yet and
     /// ahead of the passes that put an earlier process's work in order.
+    /// (Stage S7.) Nor while a standalone `/restart` or `/upgrade` is on
+    /// its way to its exec: a turn the text started would be ended by it.
+    /// The text waits in the host; if the exec happens its receipt is
+    /// unsettled and the phone's resend is taken by the next process, once.
     var phoneIntakeIsOpen: Bool {
-        startupRecoveryDone || Self.phoneIntakeIgnoresStartupForTesting
+        (startupRecoveryDone || Self.phoneIntakeIgnoresStartupForTesting) && !phoneExitPending
     }
 
     /// Selftests only: the batteries whose managers never poll (stage
@@ -330,14 +336,20 @@ extension ConversationManager: PhoneLinkCarriers {
         return onDisk.contains(where: isProtectedPhoneCarrier)
     }
 
-    /// Asked before history is replaced whole (a wipe, a Mind import): nil
-    /// when it may go on. A replacement takes every store with it, also a
-    /// copy that only a file holds (the item of an uncertain save, which
-    /// is in no store in memory): so with a phone link it waits for every
-    /// receipt to be settled, whatever memory holds. With no phone link to
-    /// ask (see `phoneNoAuthorityRefusal`) it refuses while a message of a
+    /// Asked before a Mind import replaces history whole: nil when it may
+    /// go on. A replacement takes every store with it, also a copy that
+    /// only a file holds (the item of an uncertain save, which is in no
+    /// store in memory): so with a phone link it waits for every receipt
+    /// to be settled, whatever memory holds. With no phone link to ask
+    /// (see `phoneNoAuthorityRefusal`) it refuses while a message of a
     /// phone is loaded, the queue included; a conversation with none is
     /// answered nil.
+    ///
+    /// (Stage S7.) A wipe (`/deleteuserdata`) no longer asks this: it
+    /// raises the link's wipe generation, after which nothing a phone
+    /// numbered before can be taken again (`phoneWipeRefusal`,
+    /// `commitPhoneWipe`). An import raises nothing, so the rule stays
+    /// for it.
     func phoneReplacementRefusal() -> String? {
         guard let link = phoneReceiptAuthority else {
             return holdsLoadedPhoneCarrier() ? Self.phoneNoAuthorityRefusal : nil

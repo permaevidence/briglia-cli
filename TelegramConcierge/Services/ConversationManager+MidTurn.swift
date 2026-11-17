@@ -959,7 +959,16 @@ extension ConversationManager {
                 if !agentChoseSilence {
                     try Task.checkCancellation()
                     guard activeRunId == runId else { return }
-                    try await sendText(finalResponse, to: replyTo)
+                    // (Experimental phone channel, plan §29 row 30: a
+                    // reply to a phone's message that a reset of the phone
+                    // link released stays in history and is not sent to
+                    // the phones that are paired now. False, with nothing
+                    // read, for every other question.)
+                    if replyTo.kind == .phone, phoneReplyIsReleased(question: userMessage) {
+                        phoneRepliesNotSent += 1
+                    } else {
+                        try await sendText(finalResponse, to: replyTo)
+                    }
                 }
 
                 // Media drains even on [SKIP] turns: a send_document_to_chat
@@ -1091,7 +1100,13 @@ extension ConversationManager {
                 print("[ConversationManager] Partial tool interactions persisted: \(salvageSaved)")
             }
             do {
-                try await sendText(errText, to: userMessage.originChannel ?? replyAddress)
+                // (Experimental phone channel: as for the final reply.)
+                let errorTo = userMessage.originChannel ?? replyAddress
+                if errorTo?.kind == .phone, phoneReplyIsReleased(question: userMessage) {
+                    phoneRepliesNotSent += 1
+                } else {
+                    try await sendText(errText, to: errorTo)
+                }
             } catch {
                 print("[ConversationManager] Also failed to send error reply: \(TelegramBotService.redactBotTokens(in: "\(error)"))")
             }

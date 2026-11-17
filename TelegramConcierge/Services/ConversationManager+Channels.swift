@@ -260,6 +260,14 @@ extension ConversationManager {
         // began. Without a phone link: the address chosen then, as before.
         let address = ambientTurn && phoneLink != nil ? replyAddress : address
         let target = lastMidTurnUserAddress ?? address
+        // (Experimental phone channel, plan §29 row 30: an answer to a
+        // phone's message that a reset of the phone link released is not
+        // sent to the phones that are paired now. It is in history, above.
+        // A turn nobody asked for has no such question.)
+        if let target, target.kind == .phone, !ambientTurn, phoneReplyIsReleased(question: phoneMidTurnQuestion) {
+            phoneRepliesNotSent += 1
+            return
+        }
         if let target, target.kind != .app, channels[target.kind] != nil {
             try await sendText(text, to: target)
         }

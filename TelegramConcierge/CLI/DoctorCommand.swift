@@ -316,6 +316,21 @@ struct Doctor: AsyncParsableCommand {
                 : "unreadable: \(storage.errors.prefix(3).joined(separator: "; "))")
         if storage.truncated { note("storage scan stopped at its entry budget") }
 
+        // Experimental phone channel (plan §12): nothing without the switch.
+        // The running assistant is asked what it knows (the request of
+        // `briglia phone list`); with none running, the files are named.
+        if PhoneExperiment.isEnabled() {
+            print("\nPhone app (experimental)")
+            let asked = (try? OwnerSocket.request(["type": "phone", "action": "status"], timeout: 5))?["status"] as? [String: Any]
+            for finding in PhoneDoctor.findings(enabled: true, status: asked, files: PhoneDoctor.filesOnDisk()) {
+                switch finding.kind {
+                case .note: note(finding.text)
+                case .passed: check(finding.text, ok: true)
+                case .failed: check(finding.text, ok: false, hint: finding.hint)
+                }
+            }
+        }
+
         print("\nPermissions")
         #if os(macOS)
         check("Full Disk Access", ok: PermissionsService.fullDiskAccessGranted(),

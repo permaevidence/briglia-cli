@@ -490,17 +490,26 @@ extension ConversationManager {
         //     no buffer persists) and makes the app composer refuse — the
         //     same barrier a restore uses so nothing writes state mid-swap.
         //     The handler verified idleness; this re-checks atomically.
-        // Experimental phone channel (plan §4.7 item 10): history is not
-        // replaced while a phone's message is in it unconfirmed. (The wipe
-        // generation and the rest of the phone's part in a wipe are stage
-        // S7.) Nil whenever no phone link runs.
-        if let why = phoneReplacementRefusal() {
-            return ["ABORTED: \(why) — nothing was deleted; try again in a moment"]
+        // Experimental phone channel (plan §11.5, stage S7): the wipe
+        // raises the phone link's wipe generation at its commit point
+        // below, so it does not wait for a phone's unconfirmed message any
+        // more (what the phone sends again under the old generation is
+        // refused as stale). It refuses here, before anything is
+        // cancelled, only when the link's files are not known: the
+        // generation could not be raised. Nil whenever no phone link runs.
+        if let why = phoneWipeRefusal() {
+            return ["ABORTED: \(why) — nothing was deleted"]
         }
         guard beginMindRestore() else {
             return ["ABORTED: a turn or memory maintenance became active — nothing was deleted; try again"]
         }
         defer { endMindRestore() }
+        // The gate is up: a phone's text is not stored from here on. One
+        // that was already inside the assistant is waited for (bounded);
+        // the wipe does not go on over it.
+        if let why = await phoneLinkQuietForReplacement(timeoutSeconds: Self.phoneWipeQuietSecondsForTesting ?? 10) {
+            return ["ABORTED: \(why) — nothing was deleted; try again in a moment"]
+        }
         // The replacement lock's exclusive side in every mode (plan B.8):
         // a standalone writer still preparing (setup-api, the wizard) is
         // waited for, bounded; one that starts later waits for us.
@@ -606,6 +615,24 @@ extension ConversationManager {
             await restartEmailPollingAfterAbortedWipe()
             return ["ABORTED: the replacement marker couldn't be saved (\(error)) — nothing was deleted"]
         }
+        // Experimental phone channel (plan §11.5): the phone link's wipe
+        // generation is raised, durably, before anything is deleted, and
+        // this is the last point at which the wipe can still abort. From
+        // here on a phone's text of before is refused as stale, whatever
+        // happens to this process: a crash below leaves a wipe that the
+        // phones finish and that `/deleteuserdata` finishes here when it
+        // is asked again. With no phone file on disk nothing is done.
+        switch commitPhoneWipe() {
+        case .done(let note):
+            if let note { failures.append(note) }
+        case .refused(let why):
+            await restartEmailPollingAfterAbortedWipe()
+            return ["ABORTED: \(why) — nothing was deleted"]
+        case .notKnown(let why):
+            await restartEmailPollingAfterAbortedWipe()
+            return ["ABORTED: \(why). Nothing else was deleted; run /deleteuserdata again"]
+        }
+        if let hook = Self.wipeAfterPhoneCommitForTesting { await hook() }
 
         // Past the last abort point: only now discard the cancelled
         // subagents' queued results — an abort above must leave them
@@ -951,6 +978,13 @@ extension ConversationManager {
     /// Selftests: runs right after the wipe's final busy check, before the
     /// first destructive step (Codex stage-3 S3-R12-1).
     nonisolated(unsafe) static var wipeAfterFinalCheckForTesting: (() async -> Void)?
+    /// Selftests only (experimental phone channel): runs right after the
+    /// phone link's wipe generation was raised, before the first deletion
+    /// (a process that ends there).
+    nonisolated(unsafe) static var wipeAfterPhoneCommitForTesting: (@MainActor () async -> Void)?
+    /// Selftests only: how long the wipe waits for a phone's text that is
+    /// inside the assistant.
+    nonisolated(unsafe) static var phoneWipeQuietSecondsForTesting: Double?
 
     /// Owner decision 2026-10-29 (MULTI_ASSISTANT_PLAN A2; replaces the
     /// per-path claim guards of Codex stage-3 S3-R7-1…S3-R9-1): with several
@@ -1297,6 +1331,10 @@ extension ConversationManager {
             return .failedApply(error.localizedDescription)
         }
         await reloadAfterMindRestore()
+        // Experimental phone channel (stage S7): messages of phones that
+        // came with the archive are not held by the rule for "no phone
+        // link to ask". Nothing is read or written when there is none.
+        releaseImportedPhoneCarriers()
         // No post-apply watcher mutation: the reloaded reminders.json IS
         // the staged file prepareStagedReminders already rebased and
         // quarantined (with checked persistence) before the barrier ran.

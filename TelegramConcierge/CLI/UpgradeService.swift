@@ -503,13 +503,20 @@ enum UpgradeService {
         // and the lease uuid this process held before the exec.
         var barrierId: String?
         var oldLease: String?
+        // (Experimental phone channel.) The channel the command was given
+        // on, written only when a phone link exists: absent otherwise, and
+        // the marker's bytes are then what they always were.
+        var channel: ChannelAddress?
     }
 
-    struct RestartInfo { let version: String; let kind: RestartKind; let barrierId: String?; let oldLease: String? }
+    struct RestartInfo {
+        let version: String; let kind: RestartKind; let barrierId: String?; let oldLease: String?
+        var channel: ChannelAddress? = nil
+    }
 
     static func writeRestartMarker(version: String, kind: RestartKind = .upgrade,
-                                   barrierId: String? = nil, oldLease: String? = nil) {
-        let marker = RestartMarker(version: version, at: Date(), kind: kind, barrierId: barrierId, oldLease: oldLease)
+                                   barrierId: String? = nil, oldLease: String? = nil, channel: ChannelAddress? = nil) {
+        let marker = RestartMarker(version: version, at: Date(), kind: kind, barrierId: barrierId, oldLease: oldLease, channel: channel)
         if let data = try? JSONEncoder().encode(marker) {
             try? PrivateStorage.writeAtomically(data, to: restartMarkerURL)
         }
@@ -525,7 +532,7 @@ enum UpgradeService {
         guard let marker = try? JSONDecoder().decode(RestartMarker.self, from: data),
               Date().timeIntervalSince(marker.at) < 15 * 60 else { return nil }
         return RestartInfo(version: marker.version, kind: marker.kind ?? .upgrade,
-                           barrierId: marker.barrierId, oldLease: marker.oldLease)
+                           barrierId: marker.barrierId, oldLease: marker.oldLease, channel: marker.channel)
     }
 
     /// Replace this process with the (just-swapped) installed binary, keeping

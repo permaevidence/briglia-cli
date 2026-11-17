@@ -1471,7 +1471,11 @@ extension ConversationManager {
         // }BGPRUNE
         archiveExitPending = true
         defer { archiveExitPending = false }
-        UpgradeService.writeRestartMarker(version: adaCLIVersion, kind: .restart)
+        // (Experimental phone channel, stage S7: from here to the exec a
+        // phone's text starts no turn; see `phoneIntakeIsOpen`.)
+        phoneExitPending = true
+        defer { phoneExitPending = false }
+        UpgradeService.writeRestartMarker(version: adaCLIVersion, kind: .restart, channel: restartCommandChannel)
         saveConversation()
         try? await sendText("🔄 Restarting now — I'll confirm when I'm back online.")
         if let capture = Self.commandCapture, !capture.lines.isEmpty {
@@ -1486,12 +1490,15 @@ extension ConversationManager {
         } else {
             await telegramService.persistOffsetNow()
         }
+        await settlePhoneLinkBeforeExec()
         UpgradeService.restartNow()
     }
 
     /// Startup counterpart of /restart's "I'll confirm when I'm back online."
-    func announceRestartCompletion() async {
-        try? await sendText("✅ Briglia restarted and is back online.", to: formerlyTelegramNoticeAddress)
+    /// `channel`: the one the command was given on, as the restart record
+    /// carried it (experimental phone channel; nil without a phone link).
+    func announceRestartCompletion(channel: ChannelAddress? = nil) async {
+        try? await sendText("✅ Briglia restarted and is back online.", to: restartNoticeAddress(carried: channel))
     }
 
     /// UpgradeBarrier+NotRestarted: a missed restart after an update (own
@@ -1544,6 +1551,9 @@ extension ConversationManager {
         // }BGPRUNE
         archiveExitPending = true
         defer { archiveExitPending = false }
+        // (Experimental phone channel, stage S7, as in `/restart`.)
+        phoneExitPending = true
+        defer { phoneExitPending = false }
         var trustWarnings: [String] = []
         var checkedManifest: ReleaseSigning.Manifest? = nil
         let checkResult = await UpgradeService.check(warn: { trustWarnings.append($0) },
@@ -1582,7 +1592,7 @@ extension ConversationManager {
             try? await sendText("⬇ Updating \(adaCLIVersion) → \(update.version)…")
             do {
                 try await UpgradeService.downloadAndInstall(update, allowSudo: false) { _ in }
-                UpgradeService.writeRestartMarker(version: update.version)
+                UpgradeService.writeRestartMarker(version: update.version, channel: restartCommandChannel)
                 saveConversation()
                 try? await sendText("✅ \(update.version) installed — restarting now. I'll confirm when I'm back online.")
                 // Terminal-path /upgrade: the captured reply lines are normally
@@ -1604,6 +1614,7 @@ extension ConversationManager {
                 } else {
                     await telegramService.persistOffsetNow()
                 }
+                await settlePhoneLinkBeforeExec()
                 UpgradeService.restartNow()
             } catch {
                 try? await sendText("✖ Update failed: \(error.localizedDescription)")
@@ -1699,7 +1710,8 @@ extension ConversationManager {
         let outcome = await UpgradeCoordinator.run(staged: staged, settings: settings, holding: lock) { [weak self] barrier in
             guard let self else { return }
             UpgradeService.writeRestartMarker(version: barrier.targetVersion, kind: .upgrade,
-                                              barrierId: barrier.id, oldLease: MemberEntry.current?.uuid)
+                                              barrierId: barrier.id, oldLease: MemberEntry.current?.uuid,
+                                              channel: self.restartChannel(carrying: address))
             self.saveConversation()
             try? await self.sendText("✅ \(barrier.targetVersion) installed — restarting now. I'll confirm when I'm back online.", to: address)
             // A terminal/app /upgrade: its handler never returns past the
@@ -1709,6 +1721,7 @@ extension ConversationManager {
             // Parked before publication: the last batch was processed and
             // confirmed, so persisting the offset is all that is left.
             await self.telegramService.persistOffsetNow()
+            await self.settlePhoneLinkBeforeExec()
             UpgradeService.restartNow()
         }
         switch outcome {
@@ -1723,8 +1736,8 @@ extension ConversationManager {
     /// close the loop the /upgrade command opened ("I'll confirm when I'm
     /// back"). Sent to Telegram when configured; the terminal already printed
     /// its own confirmation line.
-    func announceUpgradeCompletion(version: String) async {
-        try? await sendText("✅ Update \(version) installed — Briglia restarted and is back online.", to: formerlyTelegramNoticeAddress)
+    func announceUpgradeCompletion(version: String, channel: ChannelAddress? = nil) async {
+        try? await sendText("✅ Update \(version) installed — Briglia restarted and is back online.", to: restartNoticeAddress(carried: channel))
     }
 
     /// Everything after the command token, e.g. "/model kimi-k3" -> "kimi-k3".

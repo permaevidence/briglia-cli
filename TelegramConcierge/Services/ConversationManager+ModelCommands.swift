@@ -1211,6 +1211,9 @@ extension ConversationManager {
         // Settings waiting for an idle point, or a recent one that wasn't
         // applied (KEYLESS_WEB_AND_LIVE_MENU plan B.5): empty otherwise.
         for line in settingsPendingStatusLines() { contextLine += "\n" + line }
+        // Experimental phone channel (plan §12): empty with the switch
+        // off, with no phone link and with nothing paired.
+        for line in phoneStatusLines() { contextLine += "\n" + line }
         // BGPRUNE{ A-STATUS
         if backgroundPruneEngaged {
             contextLine += "\n" + backgroundPruneStatusLine()

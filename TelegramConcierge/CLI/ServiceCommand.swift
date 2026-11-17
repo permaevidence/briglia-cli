@@ -29,7 +29,7 @@ enum AgentServiceSupport {
     /// crash, SIGINT for Briglia's own graceful shutdown path, and a PATH that
     /// resolves the ada binary's own directory first (self-upgrade swaps the
     /// binary in place there).
-    static func userUnitText(adaPath: String, home: String) -> String {
+    static func userUnitText(adaPath: String, home: String, phone: Bool = PhoneExperiment.isEnabled()) -> String {
         let binDir = (adaPath as NSString).deletingLastPathComponent
         return """
         [Unit]
@@ -40,7 +40,7 @@ enum AgentServiceSupport {
         ExecStart="\(adaPath)" daemon
         WorkingDirectory=\(home)
         Environment="HOME=\(home)"
-        Environment="PATH=\(binDir):/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        Environment="PATH=\(binDir):/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"\(phoneUnitLine(phone))
         Restart=always
         RestartSec=5
         KillSignal=SIGINT
@@ -50,6 +50,16 @@ enum AgentServiceSupport {
         WantedBy=default.target
 
         """
+    }
+
+    /// (Experimental phone channel, plan §13 and §27 row 21.) The switch
+    /// of the phone app, written into a unit when the unit is installed
+    /// by a process that has it on: a service started by systemd does not
+    /// inherit the shell's environment as a re-executed process does.
+    /// Without the switch nothing is added and the unit's text is what it
+    /// always was, byte for byte.
+    static func phoneUnitLine(_ on: Bool) -> String {
+        on ? "\nEnvironment=\"\(PhoneExperiment.key)=1\"" : ""
     }
 
     // MARK: Extra assistants (MULTI_ASSISTANT_PLAN §4.2)
@@ -63,7 +73,7 @@ enum AgentServiceSupport {
     /// environment: an older binary then fails to parse instead of acting on
     /// default's data, §13). While assistants are experimental the unit also
     /// carries the experimental switch.
-    static func templateUnitText(adaPath: String, home: String) -> String {
+    static func templateUnitText(adaPath: String, home: String, phone: Bool = PhoneExperiment.isEnabled()) -> String {
         let binDir = (adaPath as NSString).deletingLastPathComponent
         return """
         [Unit]
@@ -75,7 +85,7 @@ enum AgentServiceSupport {
         WorkingDirectory=\(home)
         Environment="HOME=\(home)"
         Environment="PATH=\(binDir):/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-        Environment="\(AssistantProfile.experimentalKey)=1"
+        Environment="\(AssistantProfile.experimentalKey)=1"\(phoneUnitLine(phone))
         Restart=always
         RestartSec=5
         KillSignal=SIGINT
