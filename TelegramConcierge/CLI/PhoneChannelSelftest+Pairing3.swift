@@ -69,6 +69,7 @@ extension PhoneChannelSelftest {
         await pairingGate(log, group)
         await codeAcrossRestart(log, group)
         await offerNumbers(log, group)
+        await offerUncertain(log, group)
         await removedIsTold(log, group)
         await leftByItself(log, group)
         await noticeNotKnown(log, group)
@@ -126,7 +127,7 @@ extension PhoneChannelSelftest {
         let askedSecond = (try? await second.simulator.pair(payload: code)) != nil
         await transportPause(0.8)
         let end = world.service.snapshot()
-        log.check("PH2 a code that was open when the assistant restarted still pairs one phone, once: the assistant listens for it after the restart (the surface that showed it is gone: the open offer has no number), and a second phone with the same code is not paired",
+        log.check("PH2 a code that was open when the assistant restarted still pairs one phone, once: the assistant listens for it after the restart (the open offer has no number any more: no surface shows it as its own), and a second phone with the same code is not paired",
                   serial >= 1 && after.pairingOpen && after.offerSerial == 0 && after.hasSet && pairedFirst && reconciled && askedSecond
                     && end.devices.count == 1 && !end.pairingOpen,
                   "serial \(serial) open \(after.pairingOpen) set \(after.hasSet) first \(reconciled) devices \(end.devices.count)")
@@ -180,11 +181,49 @@ extension PhoneChannelSelftest {
         let wrong = world.service.snapshot()
         world.service.cancelPairingOffer(serial: two)
         let closed = world.service.snapshot()
-        log.check("PH4 every code has a number: a newer code ends the former one, the open offer carries the newer number, a surface that ends its own (older) offer does not end the newer one, and ending the newer one closes it",
+        log.check("PH4 every code has a number (it says which offer is open, not whose code a phone used): a newer code ends the former one, the open offer carries the newer number, a surface that ends its own (older) offer does not end the newer one, and ending the newer one closes it",
                   one >= 1 && two == one + 1 && kept.pairingOpen && kept.offerSerial == two && asked && wrong.devices.isEmpty
                     && (wrong.counted["pairWrong"] ?? 0) >= 1 && !closed.pairingOpen && closed.offerSerial == 0,
                   "one \(one) two \(two) kept \(kept.pairingOpen)/\(kept.offerSerial) wrong \(wrong.counted) closed \(closed.pairingOpen)/\(closed.offerSerial)")
         await world.stop()
+    }
+
+    // MARK: A newer code whose save is not known
+
+    /// A surface shows a code; another code is asked for and its save
+    /// reports a failure. Whether the file was replaced (the first code is
+    /// dead: the file holds the newer secret, which nobody was given) or
+    /// is as it was (the first code is still good), the link is recovered
+    /// from its files and no offer has a number any more: the surface that
+    /// shows the first code stops showing it either way.
+    @MainActor
+    private static func offerUncertain(_ log: TransportLog, _ group: MultiThreadedEventLoopGroup) async {
+        for fault in [PhoneLinkDisk.Fault.after, .before] {
+            let took = fault == .after
+            let world = await opened(log, group, tick: longTick)
+            guard case .success(let first) = world.service.pairingOffer(name: "Bree", defaultRelays: world.addresses) else {
+                log.check("PH16 a code was made", false); await world.stop(); continue
+            }
+            let one = world.service.snapshot().offerSerial
+            world.disk.failNextSaveForTesting(of: pairingsFile, fault)
+            var refused = false
+            if case .failure(.storage) = world.service.pairingOffer(name: "Bree", defaultRelays: world.addresses) { refused = true }
+            let between = world.service.snapshot().offerSerial
+            world.service.tickForTesting()
+            let recovered = world.service.snapshot()
+            let phone = await loose(world)
+            let asked = (try? await phone.simulator.pair(payload: first)) != nil
+            let settled = await pump(world) {
+                let now = world.service.snapshot()
+                return took ? (now.counted["pairWrong"] ?? 0) >= 1 : now.devices.count == 1
+            }
+            let end = world.service.snapshot()
+            log.check("PH16 a newer code whose save reports a failure (the file \(took ? "was replaced: the first code is dead and the newer secret, which nobody was given, is the open one" : "is as it was: the first code is still good")): no new code is handed out, and after the recovery from the files a code is open with no number, so the surface that shows the first code stops showing it; the first code \(took ? "pairs nothing" : "still pairs its phone")",
+                      one >= 1 && refused && between == 0 && recovered.pairingOpen && recovered.offerSerial == 0 && recovered.pause == nil
+                        && asked && settled && end.devices.count == (took ? 0 : 1),
+                      "one \(one) refused \(refused) between \(between) recovered \(recovered.pairingOpen)/\(recovered.offerSerial) settled \(settled) devices \(end.devices.count) counted \(end.counted)")
+            await world.stop()
+        }
     }
 
     // MARK: A removed phone is told again, for thirty days
@@ -260,7 +299,7 @@ extension PhoneChannelSelftest {
         world.disk.setUnreadableForTesting(outboxFile, false)
         _ = await pump(world) { world.service.snapshot().pause == nil }
         await transportPause(0.5)
-        log.check("PH8 a notice for the other phones while the phone link's files are not known is not kept for whoever the next recovery finds: it is dropped and counted",
+        log.check("PH8 a notice for the other phones while the phone link's files are not known (made so here by a text whose save is not known, not by a removal's own follow-up save) is not kept for whoever the next recovery finds: it is dropped and counted",
                   sent == .unknown && before.pause != nil && after.lostSends == before.lostSends + 1 && after.heldSends == before.heldSends
                     && !world.shown(0).contains("PH8 a notice for the other phones") && !world.shown(1).contains("PH8 a notice for the other phones"),
                   "sent \(sent) pause \(before.pause as Any) lost \(after.lostSends - before.lostSends) held \(after.heldSends - before.heldSends)")
@@ -377,7 +416,7 @@ extension PhoneChannelSelftest {
         let got = await transportEventually(6) { fresh.reports.shown.map(\.text) == ["PH13 written after the new pairing"] }
         await transportPause(0.4)
         let end = world.service.snapshot()
-        log.check("PH13 a reply that crosses a reset (the turn was started by a phone of before) is never written for a phone that is paired afterwards: it is dropped when the next pairing's key is made, before anybody can pair",
+        log.check("PH13 a reply that crosses a reset and is handed to the channel while there is no phone key is not written for the phone that is paired next: it is dropped when the next pairing's key is made, before anybody can pair (a reply first handed over after another phone has paired is not this case: stage S7 decides it)",
                   reset == .taken && kept.heldSends == 1 && kept.pause == .noKey && paired && reconciled && got && end.heldSends == 0
                     && !world.outboxHolds("PH13 the reply of a turn that crossed the reset")
                     && fresh.reports.shown.map(\.text) == ["PH13 written after the new pairing"],
@@ -521,7 +560,8 @@ extension PhoneManagerLab {
         let lines = await manager.handleTerminalCommand("/unpair \(tabEntry.id) erase") ?? []
         let toldTelegram = await transportEventually(4) { self.removalNotices(Array(telegram.delivered.dropFirst(tgBefore))) == 1 }
         log.check("MQ3 /unpair <id> erase typed in the terminal: the answer comes back to the terminal, the phone is removed and owed an erase, and Telegram is told (the removal was not asked there)",
-                  lines.joined(separator: "\n").contains("will be erased") && manager.pairedPhoneEntries() == [] && manager.phoneLink?.snapshot().erasuresOwed == 1
+                  lines.joined(separator: "\n").contains("Briglia tells it to erase its chat") && !lines.joined(separator: "\n").contains("will be erased")
+                    && lines.joined(separator: "\n").contains("30 days") && manager.pairedPhoneEntries() == [] && manager.phoneLink?.snapshot().erasuresOwed == 1
                     && toldTelegram && manager.phoneSecurityNotices == notices + 1,
                   "lines \(lines) owed \(manager.phoneLink?.snapshot().erasuresOwed ?? -1) telegram \(toldTelegram)")
         let commands = await manager.handleTerminalCommand("/commands") ?? []
@@ -577,6 +617,17 @@ extension PhoneManagerLab {
                   asked && during.0 == 1 && during.1 == 0 && during.2 && during.3 && done && told && manager.pairedPhoneEntries()?.count == 2
                     && savedLatest() == appChat,
                   "asked \(asked) during \(during) done \(done) told \(told)")
+        // A code whose save reports a failure after it replaced the file.
+        _ = manager.phonePairingCode()
+        manager.phoneLink?.diskForTesting.failNextSaveForTesting(of: LinkFile.pairings.rawValue, .after)
+        var said = (code: "made", text: "")
+        if case .failure(let why) = manager.phonePairingCode() { said = (why.code, why.text) }
+        manager.phoneLink?.tickForTesting()
+        log.check("MQ9 a code whose save reports a failure: the surface is told that no new code was made and that a code shown before may have stopped working (it is not told that nothing was changed), and after the recovery the status names no open offer of a surface",
+                  said.code == "code_storage" && said.text.contains("may have stopped working") && !said.text.contains("Nothing was changed")
+                    && (manager.phoneStatus()["pairing_serial"] as? Int) == 0 && manager.pairedPhoneEntries()?.count == 2,
+                  "\(said) serial \(String(describing: manager.phoneStatus()["pairing_serial"]))")
+        manager.cancelPhonePairing()
         await solo.simulator.stop()
         await late.simulator.stop()
     }

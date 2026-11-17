@@ -138,7 +138,7 @@ extension PhoneChannelSelftest {
         world.service.cancelPairingOffer()
         _ = try? await phone.simulator.pair(payload: second)
         await transportPause(0.6)
-        log.check("PG2 a code that was cancelled (its page was closed) pairs nothing",
+        log.check("PG2 a code that was cancelled (a surface's own Cancel; closing the page cancels nothing) pairs nothing",
                   !world.service.snapshot().pairingOpen && world.service.snapshot().devices.isEmpty)
         await world.stop()
     }

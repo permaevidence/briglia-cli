@@ -90,8 +90,8 @@ async function session(state) {
 
 const PHONES = [{ id: '0a0b0c0d', name: 'iPhone di Matteo', paired_at: 1800000000 }, { id: '11223344', name: 'iPad', paired_at: 1800000100 }];
 const words = {
-  en: { stopped: 'Briglia is not running', pair: 'Pair a phone', another: 'Pair another phone', fresh: 'This phone starts a new chat', erase: 'Remove and erase', lost: 'lost phone', stays: 'stays readable', reset: 'Every phone is removed', paired: 'Paired: iPhone di Matteo', owed: 'will erase its chat' },
-  it: { stopped: 'non è in funzione', pair: 'Abbina un telefono', another: 'Abbina un altro telefono', fresh: 'inizia una chat nuova', erase: 'Rimuovi e cancella', lost: 'smarrito', stays: 'resta leggibile', reset: 'Tutti i telefoni vengono rimossi', paired: 'Abbinato: iPhone di Matteo', owed: 'cancellerà la sua chat' },
+  en: { stopped: 'Briglia is not running', pair: 'Pair a phone', another: 'Pair another phone', fresh: 'This phone starts a new chat', erase: 'Remove and erase', lost: 'lost phone', stays: 'stays readable', reset: 'Every phone is removed', paired: 'Paired: iPhone di Matteo', owed: 'will be told to erase its chat', never: 'will erase its chat', kept: '30 days', after: 'will not be told after the reset' },
+  it: { stopped: 'non è in funzione', pair: 'Abbina un telefono', another: 'Abbina un altro telefono', fresh: 'inizia una chat nuova', erase: 'Rimuovi e cancella', lost: 'smarrito', stays: 'resta leggibile', reset: 'Tutti i telefoni vengono rimossi', paired: 'Abbinato: iPhone di Matteo', owed: 'verrà detto di cancellare la chat', never: 'cancellerà la sua chat', kept: '30 giorni', after: 'non verrà più detto di farlo' },
 };
 
 (async () => {
@@ -128,9 +128,10 @@ const words = {
     {
       const state = { posts: [], status: () => baseStatus(lang, true, { running: true, phones: PHONES, known: true, pairing_open: false, erase_owed: 1 }), act: () => ({}) };
       const s = await session(state);
-      const listed = s.text().includes('iPhone di Matteo') && s.text().includes('iPad') && s.text().includes('0a0b0c0d') && s.text().includes(w.another) && s.text().includes(w.owed);
+      const listed = s.text().includes('iPhone di Matteo') && s.text().includes('iPad') && s.text().includes('0a0b0c0d') && s.text().includes(w.another) && s.text().includes(w.owed)
+        && !s.text().includes(w.never) && s.text().includes(w.kept);
       await s.click('phone-erase-0a0b0c0d');
-      const asked = s.text().includes(w.lost) && !state.posts.length;
+      const asked = s.text().includes(w.lost) && s.text().includes(w.kept) && !state.posts.length;
       await s.click('phone-confirm-0a0b0c0d');
       const erased = state.posts.some(p => p.action === 'phone_remove' && p.id === '0a0b0c0d' && p.erase === true);
       await s.click('phone-remove-11223344');
@@ -140,7 +141,7 @@ const words = {
       check(`${lang}: two phones — each is listed with its id; “${w.erase}” and Remove each ask first, in their own words, and then send the right form`,
             listed && asked && erased && askedPlain && removed, JSON.stringify({ listed, asked, erased, askedPlain, removed }));
       await s.click('phone-reset');
-      const warned = s.text().includes(w.reset) && !state.posts.some(p => p.action === 'phone_reset');
+      const warned = s.text().includes(w.reset) && s.text().includes(w.after) && !state.posts.some(p => p.action === 'phone_reset');
       await s.click('phone-reset-confirm-yes');
       check(`${lang}: Reset phone link asks first and then sends the reset`, warned && state.posts.some(p => p.action === 'phone_reset'), s.text().slice(0, 200));
     }

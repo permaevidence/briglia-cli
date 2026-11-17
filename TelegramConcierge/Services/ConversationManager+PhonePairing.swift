@@ -201,6 +201,13 @@ extension ConversationManager {
             return .failure(PhoneSurfaceRefusal(code: "unavailable", text: "The phone app is not available in this version yet."))
         }
         switch link.pairingOffer(name: AssistantName.current(), defaultRelays: phonePairingDefaultRelays) {
+        case .failure(.storage):
+            // No new code was made, which is not "nothing changed": the
+            // save that reported the failure may have ended a code that
+            // was open (and a first code may have left a key behind).
+            return .failure(PhoneSurfaceRefusal(
+                code: "code_storage",
+                text: "Could not save to disk, so no new code was made. A code that was showing before may have stopped working. Try again."))
         case .failure(let refusal):
             return .failure(words(for: refusal))
         case .success(let payload):
@@ -210,8 +217,12 @@ extension ConversationManager {
         }
     }
 
-    /// The page that showed a code was closed: the code stops working.
-    /// `serial`: only that offer (not a newer one of another surface).
+    /// A surface ends the code it shows (its own Cancel): the code stops
+    /// working. `serial`: only that offer (not a newer one of another
+    /// surface). Nothing calls this when a menu page is closed, its link
+    /// is replaced, the menu shuts down or `briglia phone pair` is
+    /// interrupted: such a code stays good until it is used, replaced by a
+    /// newer one, or ten minutes old.
     func cancelPhonePairing(serial: Int? = nil) {
         guard PhoneExperiment.isEnabled() else { return }
         phoneLink?.cancelPairingOffer(serial: serial)
@@ -248,16 +259,25 @@ extension ConversationManager {
         "📱 A phone was paired with the Briglia app just now: “\(entry.name)” (id \(entry.id)). If this was not you, send /unpair \(entry.id) erase"
     }
 
+    /// What the owner is told about "Remove and erase". It is an order
+    /// the phone gets when it is next heard, not a fact: nothing tells the
+    /// computer that a phone has erased its chat. The order is given for
+    /// 30 days from the removal (`AssistantLink.retentionSeconds`), and a
+    /// reset of the phone link ends it. The words promise no more.
+    nonisolated static let phoneEraseOrderWords =
+        "When that phone is next online, Briglia tells it to erase its chat. Briglia keeps trying for 30 days, unless the phone link is reset."
+
     nonisolated static func phoneRemovedNotice(_ entry: PhoneEntry, erase: Bool) -> String {
-        "📱 The phone “\(entry.name)” (id \(entry.id)) was removed from the Briglia app"
-            + (erase ? ". Its chat will be erased the next time that phone is online." : ".")
+        "📱 The phone “\(entry.name)” (id \(entry.id)) was removed from the Briglia app."
+            + (erase ? " " + phoneEraseOrderWords : "")
     }
 
     // MARK: Removal
 
     /// Removes a phone. `erase`: the phone is also told to erase its chat
     /// of this assistant when it next comes online ("Remove and erase",
-    /// for a lost phone). Without it the chat stays readable on the phone.
+    /// for a lost phone), for 30 days from now and until a reset of the
+    /// phone link. Without it the chat stays readable on the phone.
     /// `tellTelegram`: false when the removal was asked for on Telegram
     /// (its reply says it).
     func removePhone(_ word: String, erase: Bool, tellTelegram: Bool = true) -> PhoneAnswer {
@@ -278,7 +298,7 @@ extension ConversationManager {
                 Task { [weak self] in try? await self?.sendText(notice, to: telegram) }
             }
             return PhoneAnswer(ok: true, code: erase ? "removed_erase" : "removed", message: erase
-                ? "Removed “\(entry.name)”. Its chat will be erased the next time that phone is online."
+                ? "Removed “\(entry.name)”. " + Self.phoneEraseOrderWords
                 : "Removed “\(entry.name)”. The chat stays readable on that phone.")
         case .refused(let refusal):
             let why = words(for: refusal)
@@ -356,7 +376,7 @@ extension ConversationManager {
     static let phoneCommandLines = [
         "Phone app:",
         "/phones — The phones paired with the Briglia app",
-        "/unpair — Remove a phone (name or id; add “erase” to also erase its chat when it is next online)",
+        "/unpair — Remove a phone (name or id; add “erase” to also tell it to erase its chat when it is next online)",
     ].joined(separator: "\n")
 
     func phonesListText() -> String {
@@ -368,7 +388,7 @@ extension ConversationManager {
         for phone in phones {
             lines.append("• \(phone.name) (id \(phone.id)), paired \(formatter.string(from: Date(timeIntervalSince1970: TimeInterval(phone.pairedAt))))")
         }
-        lines.append("Remove one with /unpair <name or id>. Add “erase” to also erase its chat when that phone is next online (for a lost phone).")
+        lines.append("Remove one with /unpair <name or id>. Add “erase” to also tell that phone to erase its chat when it is next online (for a lost phone).")
         return lines.joined(separator: "\n")
     }
 

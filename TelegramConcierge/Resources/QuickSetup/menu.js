@@ -404,8 +404,8 @@
           h('div', { class: 'val', text: T('Since ', 'Dal ') + phoneDate(p.paired_at) + ' · id ' + p.id })];
         if (confirming) {
           body.push(h('div', { class: 'small', text: phoneConfirm.kind === 'erase'
-            ? T('Remove this phone and erase its chat? For a lost phone: the chat on it is erased the next time that phone is online.',
-                'Rimuovere questo telefono e cancellare la sua chat? Per un telefono smarrito: la chat viene cancellata la prossima volta che quel telefono è online.')
+            ? T('Remove this phone and tell it to erase its chat? For a lost phone: when that phone is next online, Briglia tells it to erase the chat. Briglia keeps trying for 30 days; resetting the phone link ends that.',
+                'Rimuovere questo telefono e dirgli di cancellare la chat? Per un telefono smarrito: quando quel telefono tornerà online, Briglia gli dirà di cancellare la chat. Briglia continua a provarci per 30 giorni; azzerare il collegamento con i telefoni interrompe i tentativi.')
             : T('Remove this phone? It stops receiving messages. Its chat stays readable on that phone.',
                 'Rimuovere questo telefono? Non riceverà più messaggi. La sua chat resta leggibile su quel telefono.') }));
           body.push(h('div', { class: 'acts' }, [
@@ -426,8 +426,10 @@
     }
     if (P.erase_owed) {
       kids.push(h('p', { class: 'small', id: 'phone-erase-owed', text: P.erase_owed === 1
-        ? T('One removed phone will erase its chat the next time it is online.', 'Un telefono rimosso cancellerà la sua chat la prossima volta che sarà online.')
-        : P.erase_owed + T(' removed phones will erase their chat the next time they are online.', ' telefoni rimossi cancelleranno la loro chat la prossima volta che saranno online.') }));
+        ? T('One removed phone will be told to erase its chat when it is next online (Briglia keeps trying for 30 days from the removal).',
+            'A un telefono rimosso verrà detto di cancellare la chat quando tornerà online (Briglia continua a provarci per 30 giorni dalla rimozione).')
+        : P.erase_owed + T(' removed phones will be told to erase their chat when they are next online (Briglia keeps trying for 30 days from each removal).',
+            ' telefoni rimossi riceveranno l’ordine di cancellare la chat quando torneranno online (Briglia continua a provarci per 30 giorni da ciascuna rimozione).') }));
     }
     var actions = [];
     if (!P.code) {
@@ -438,7 +440,9 @@
     if (phoneConfirm && phoneConfirm.kind === 'reset') {
       kids.push(h('div', { class: 'notice warn', id: 'phone-reset-confirm' }, [h('div', {}, [
         h('div', { text: T('Reset the phone link? Every phone is removed and has to be paired again, and each starts an empty chat. Use this if you are not sure who can reach your assistant.',
-          'Azzerare il collegamento con i telefoni? Tutti i telefoni vengono rimossi e vanno abbinati di nuovo, e ciascuno riparte da una chat vuota. Usalo se non sei sicuro di chi può raggiungere il tuo assistente.') }),
+          'Azzerare il collegamento con i telefoni? Tutti i telefoni vengono rimossi e vanno abbinati di nuovo, e ciascuno riparte da una chat vuota. Usalo se non sei sicuro di chi può raggiungere il tuo assistente.')
+          + (P.erase_owed ? T(' A removed phone that has not been told to erase its chat yet will not be told after the reset.',
+            ' Dopo l’azzeramento, a un telefono rimosso che non ha ancora ricevuto l’ordine di cancellare la chat non verrà più detto di farlo.') : '') }),
         h('div', { class: 'acts' }, [
           h('button', { class: 'btn danger small', type: 'button', id: 'phone-reset-confirm-yes', disabled: inflight > 0, onclick: function () { phoneConfirm = null; act('phone_reset', {}, 'phone'); } }, [T('Reset', 'Azzera')]),
           h('button', { class: 'btn ghost small', type: 'button', onclick: function () { phoneConfirm = null; render(); } }, [T('Cancel', 'Annulla')])])])]));

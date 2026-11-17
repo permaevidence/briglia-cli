@@ -77,6 +77,9 @@ extension MenuWorkflow {
         case "storage":
             return L("Could not save to disk. Nothing was changed. Try again.",
                      "Non sono riuscita a salvare su disco. Non \u{00e8} cambiato nulla. Riprova.")
+        case "code_storage":
+            return L("Could not save to disk, so no new code was made. A code that was showing before may have stopped working. Try again.",
+                     "Non sono riuscita a salvare su disco, quindi non \u{00e8} stato creato un nuovo codice. Un codice mostrato prima potrebbe non funzionare pi\u{00f9}. Riprova.")
         case "busy":
             return L("A message from the phone is arriving right now. Try again in a moment.",
                      "Sta arrivando un messaggio dal telefono. Riprova tra un momento.")
@@ -93,18 +96,33 @@ extension MenuWorkflow {
     }
 
     /// The Phone app card's actions; nil for any other action.
-    func performPhoneAction(_ action: String, _ body: [String: Any]) -> (Bool, String?)? {
+    ///
+    /// `checkpoint` throws when the request may no longer act (its link
+    /// was replaced, the page was closed, the menu is shutting down, a
+    /// newer phone action replaced it). It is called immediately before
+    /// every request that changes something in the running assistant, in
+    /// the same step of the main actor: the page's request reaches this
+    /// function through a task that runs after the request was admitted,
+    /// and nothing is suspended between the check and the change.
+    func performPhoneAction(
+        _ action: String, _ body: [String: Any], checkpoint: () throws -> Void
+    ) throws -> (Bool, String?)? {
         guard ["phone_pair", "phone_pair_cancel", "phone_remove", "phone_reset"].contains(action) else { return nil }
         guard env.phone.enabled() else { return (false, nil) }
         guard let remote = env.phone.remote else {
             return (false, L("Briglia is not running. Start it (top right), then pair the phone.",
                              "Briglia non \u{00e8} in funzione. Avviala (in alto a destra), poi abbina il telefono."))
         }
+        /// A request that changes the assistant: checked, then made.
+        func change(_ request: [String: Any]) throws -> [String: Any] {
+            try checkpoint()
+            return remote(request)
+        }
         switch action {
         case "phone_pair":
             let before = ((remote(["action": "status"])["status"] as? [String: Any])?["phones"] as? [[String: Any]] ?? [])
                 .compactMap { $0["id"] as? String }
-            let reply = remote(["action": "pair"])
+            let reply = try change(["action": "pair"])
             guard reply["ok"] as? Bool == true, let payload = reply["payload"] as? String, let expires = reply["expires_at"] as? Int64,
                   let qr = reply["qr"] as? [String] else {
                 phoneCode = nil
@@ -114,23 +132,25 @@ extension MenuWorkflow {
                 payload: payload, expiresAt: expires, qr: qr, before: before, serial: (reply["serial"] as? NSNumber)?.intValue ?? 0)
             return (true, nil)
         case "phone_pair_cancel":
-            // Only this page's own code (a newer one of another surface stays).
-            if let code = phoneCode { _ = remote(["action": "pair_cancel", "serial": code.serial]) }
+            // Only this page's own code (a newer one of another surface
+            // stays). With no code on the page nothing is asked of the
+            // assistant, and there is nothing to check.
+            if let code = phoneCode { _ = try change(["action": "pair_cancel", "serial": code.serial]) }
             phoneCode = nil
             return (true, nil)
         case "phone_remove":
             let erase = body["erase"] as? Bool ?? false
             let name = str(body, "name")
-            let reply = remote(["action": "unpair", "phone": str(body, "id"), "erase": erase])
+            let reply = try change(["action": "unpair", "phone": str(body, "id"), "erase": erase])
             guard reply["ok"] as? Bool == true else { return (false, phoneRefusalText(reply)) }
             return (true, erase
-                ? L("Removed \u{201c}\(name)\u{201d}. Its chat will be erased the next time that phone is online.",
-                    "\u{201c}\(name)\u{201d} \u{00e8} stato rimosso. La sua chat verr\u{00e0} cancellata la prossima volta che quel telefono sar\u{00e0} online.")
+                ? L("Removed \u{201c}\(name)\u{201d}. When that phone is next online, Briglia tells it to erase its chat. Briglia keeps trying for 30 days, unless you reset the phone link.",
+                    "\u{201c}\(name)\u{201d} \u{00e8} stato rimosso. Quando quel telefono torner\u{00e0} online, Briglia gli dir\u{00e0} di cancellare la chat. Briglia continua a provarci per 30 giorni, a meno che tu non azzeri il collegamento con i telefoni.")
                 : L("Removed \u{201c}\(name)\u{201d}. The chat stays readable on that phone.",
                     "\u{201c}\(name)\u{201d} \u{00e8} stato rimosso. La chat resta leggibile su quel telefono."))
         default:
+            let reply = try change(["action": "reset"])
             phoneCode = nil
-            let reply = remote(["action": "reset"])
             guard reply["ok"] as? Bool == true else { return (false, phoneRefusalText(reply)) }
             return (true, L("The phone link was reset. Every phone was removed; pair them again to use the app.",
                             "Il collegamento con i telefoni \u{00e8} stato azzerato. Tutti i telefoni sono stati rimossi: abbinali di nuovo per usare l\u{2019}app."))

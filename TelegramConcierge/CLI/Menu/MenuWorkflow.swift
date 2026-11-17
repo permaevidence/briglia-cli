@@ -850,12 +850,17 @@ final class MenuWorkflow {
     /// newer one on the same setting answers `{ok: false, superseded: true}`
     /// with nothing written.
     func handle(_ body: [String: Any], generation g: Int = 0) async -> [String: Any]? {
-        guard validity.isValid(validity.ticket(generation: g, slot: nil, claim: false)) else { return nil }
+        // The ticket this request was admitted under. It travels with the
+        // request into the task below (`perform` reads it for the phone
+        // actions): a ticket taken when that task runs would carry the
+        // epoch of that later moment, after a revocation in between.
+        let admission = validity.ticket(generation: g, slot: nil, claim: false)
+        guard validity.isValid(admission) else { return nil }
         inFlight += 1
         defer { inFlight -= 1 }
         let action = body["action"] as? String ?? ""
         let id = UUID()
-        let work = Task { @MainActor in try await self.perform(action, body, g) }
+        let work = Task { @MainActor in try await self.perform(action, body, g, admission) }
         requestTasks[id] = work
         defer { requestTasks[id] = nil }
         pendingBox.pending = false
@@ -901,7 +906,7 @@ final class MenuWorkflow {
         }
     }
 
-    private func perform(_ action: String, _ body: [String: Any], _ g: Int) async throws -> (Bool, String?) {
+    private func perform(_ action: String, _ body: [String: Any], _ g: Int, _ admission: MenuValidity.Ticket) async throws -> (Bool, String?) {
         guard closing == nil else { return (false, L("This page is closing.", "Questa pagina si sta chiudendo.")) }
         if startup?.state == "running", action != "lang" {
             return (false, L("Briglia is starting \u{2014} one moment.", "Briglia si sta avviando: un momento."))
@@ -913,7 +918,16 @@ final class MenuWorkflow {
         /// store, which call it again right before their own writes.
         let checkpoint: @Sendable () throws -> Void = { try validity.check(ticket) }
         if let result = try await performAssistantAction(action, body, checkpoint: checkpoint) { return result }
-        if let result = performPhoneAction(action, body) { return result }
+        // The phone actions change the running assistant in the call
+        // itself (no setup-api, no settings writer behind them to check
+        // again), so each is preceded by this check: the request as it was
+        // admitted is still valid (the link was not replaced and the page
+        // not closed since, although this task ran later), and no newer
+        // phone action replaced it.
+        if let result = try performPhoneAction(action, body, checkpoint: {
+            try validity.check(admission)
+            try checkpoint()
+        }) { return result }
         if Self.siwcActions.contains(action) { return await performSIWC(action, body) }
         // On the Sign in with ChatGPT route the legacy ChatGPT writes would
         // switch the route back; model/effort go through an SIWC activation.

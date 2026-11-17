@@ -261,23 +261,141 @@ final class MenuPhoneStandIn {
     }
 }
 
+private extension MenuWorkflow {
+    /// A phone action as the adapter's own checks make it: called
+    /// directly, with nothing that could have revoked it (ME10 to ME12 go
+    /// through `handle`, where a request can lose its authority between
+    /// its admission and its turn).
+    func phoneAction(_ action: String, _ body: [String: Any]) -> (Bool, String?)? {
+        (try? performPhoneAction(action, body, checkpoint: {})) ?? nil
+    }
+}
+
+/// What a check of the menu's authority does to it, and in which order
+/// things happened.
+final class MenuAuthoritySeam: @unchecked Sendable {
+    private let lock = NSLock()
+    private var generation = 1
+    private var armed = false
+    private var events: [String] = []
+
+    var current: Int { lock.withLock { generation } }
+    var order: [String] { lock.withLock { events } }
+    func note(_ event: String) { lock.withLock { events.append(event) } }
+    func arm() { lock.withLock { armed = true } }
+    /// True once: the first check after `arm()`.
+    func fire() -> Bool {
+        lock.withLock {
+            guard armed else { return false }
+            armed = false
+            return true
+        }
+    }
+    /// The link is replaced: every check of the old generation throws.
+    func rotate() { lock.withLock { generation += 1 } }
+}
+
 extension PhoneChannelSelftest {
+    /// The four requests of the Phone app card that change the running
+    /// assistant, each on a page of its own, through `MenuWorkflow.handle`
+    /// (the way the router calls it: the request is admitted, then a task
+    /// of the main actor carries it out). `interfere` is called once, by
+    /// the check that admits the request, and takes the page's authority
+    /// away before that task runs.
+    @MainActor
+    private static func menuPhoneRevoked(
+        _ interfere: @escaping @Sendable (MenuAuthoritySeam, MenuWorkflow) -> Void
+    ) async -> (refused: Int, changes: [String], pageKept: Bool, interfered: Int, detail: String) {
+        var refused = 0, interfered = 0, pageKept = true
+        var changes: [String] = [], detail: [String] = []
+        for action in ["phone_pair", "phone_pair_cancel", "phone_remove", "phone_reset"] {
+            let assistant = MenuPhoneStandIn()
+            var live = MenuEnvironment()
+            live.phone.enabled = { true }
+            live.phone.remote = { assistant.answer($0) }
+            let menu = MenuWorkflow(env: live, runner: SetupJobRunner(secrets: [:]))
+            let seam = MenuAuthoritySeam()
+            // The page shows a code of its own (Cancel and the reset would
+            // take it off the page).
+            if action != "phone_pair" { _ = menu.phoneAction("phone_pair", [:]) }
+            let before = assistant.requests.count
+            let shown = menu.phoneCode != nil
+            menu.validity.authCheck = { [weak menu] generation in
+                guard generation == seam.current else { throw PageAuthorizer.Superseded() }
+                if seam.fire(), let menu { interfere(seam, menu) }
+            }
+            seam.arm()
+            let reply = await menu.handle(["action": action, "id": "0a0b0c0d", "name": "iPhone", "erase": true], generation: 1)
+            // (A revocation that was handed to the main actor has run by now.)
+            await Task.yield()
+            let made = assistant.requests[before...].compactMap { $0["action"] as? String }.filter { $0 != "status" }
+            if reply == nil { refused += 1 }
+            if seam.order.contains("interfered") { interfered += 1 }
+            if (menu.phoneCode != nil) != shown { pageKept = false }
+            changes += made
+            detail.append("\(action): reply \(reply == nil ? "none" : "given") changes \(made) order \(seam.order)")
+        }
+        return (refused, changes, pageKept, interfered, detail.joined(separator: "; "))
+    }
+
+    @MainActor
+    static func menuPhoneAuthority(_ log: TransportLog) async {
+        // The link is replaced right after the request was admitted (the
+        // authorizer revokes before it waits for anything): the generation
+        // the request carries is not the current one when its task runs.
+        let rotated = await menuPhoneRevoked { seam, _ in
+            seam.rotate()
+            seam.note("interfered")
+        }
+        log.check("ME10 a phone request of the page whose link is replaced after it was admitted and before its task runs changes nothing in the assistant: pair, cancel, remove and reset each get no answer, make no request that changes anything, and leave the page's own code as it was",
+                  rotated.refused == 4 && rotated.changes.isEmpty && rotated.pageKept && rotated.interfered == 4, rotated.detail)
+        // The page is closed or the menu shuts down in between (every
+        // ticket is voided), with the link's generation unchanged: a ticket
+        // taken when the task runs would be of the new epoch, and valid.
+        let voided = await menuPhoneRevoked { seam, menu in
+            Task { @MainActor in
+                menu.validity.revokeAll()
+                seam.note("interfered")
+            }
+        }
+        log.check("ME11 the same when every ticket of the menu is voided in between (the page closed, the menu shutting down) and the link's generation is unchanged: the request acts on the ticket it was admitted under, not on one taken when its task runs",
+                  voided.refused == 4 && voided.changes.isEmpty && voided.pageKept && voided.interfered == 4, voided.detail)
+        // The control: with its authority intact each request reaches the
+        // assistant, once, through the same path.
+        let intact = await menuPhoneRevoked { seam, _ in seam.note("interfered") }
+        log.check("ME12 the control: through the same path, with the link and the tickets as they were, each of the four requests is answered and makes its one change in the assistant",
+                  intact.refused == 0 && intact.changes == ["pair", "pair_cancel", "unpair", "reset"] && intact.interfered == 4, intact.detail)
+        // Stated, not a guard: nothing of the menu's own end cancels a code.
+        let assistant = MenuPhoneStandIn()
+        var live = MenuEnvironment()
+        live.phone.enabled = { true }
+        live.phone.remote = { assistant.answer($0) }
+        let menu = MenuWorkflow(env: live, runner: SetupJobRunner(secrets: [:]))
+        _ = menu.phoneAction("phone_pair", [:])
+        let asked = assistant.requests.count
+        await menu.revoke()
+        await menu.shutdown()
+        log.check("ME13 (a stated limit, pinned) replacing the page's link and shutting the menu down ask the assistant nothing: the code the page showed is not cancelled and stays good until it is used, replaced or ten minutes old",
+                  assistant.pairingOpen && assistant.requests.count == asked,
+                  "open \(assistant.pairingOpen) asked \(assistant.requests.count - asked)")
+    }
+
     @MainActor
     static func menuPhone(_ log: TransportLog) async {
         var hidden = MenuEnvironment()
         hidden.phone.enabled = { false }
         let off = MenuWorkflow(env: hidden, runner: SetupJobRunner(secrets: [:]))
         log.check("ME1 with the card hidden the page status has no phone block and a phone action does nothing",
-                  off.phoneStatus() == nil && off.performPhoneAction("phone_pair", [:])?.0 == false && off.performPhoneAction("name", [:]) == nil)
+                  off.phoneStatus() == nil && off.phoneAction("phone_pair", [:])?.0 == false && off.phoneAction("name", [:]) == nil)
 
         var offline = MenuEnvironment()
         offline.phone.enabled = { true }
         let stopped = MenuWorkflow(env: offline, runner: SetupJobRunner(secrets: [:]))
         let block = stopped.phoneStatus()
         _ = await stopped.handle(["action": "lang", "lang": "en"])
-        let english = stopped.performPhoneAction("phone_pair", [:])
+        let english = stopped.phoneAction("phone_pair", [:])
         _ = await stopped.handle(["action": "lang", "lang": "it"])
-        let italian = stopped.performPhoneAction("phone_pair", [:])
+        let italian = stopped.phoneAction("phone_pair", [:])
         log.check("ME2 a menu opened while Briglia is stopped shows the card and says, in the page's language, that Briglia must run to pair a phone",
                   block?["running"] as? Bool == false && english?.0 == false && italian?.0 == false && english?.1?.contains("not running") == true
                     && italian?.1?.contains("non") == true && english?.1 != italian?.1,
@@ -289,7 +407,7 @@ extension PhoneChannelSelftest {
         live.phone.remote = { assistant.answer($0) }
         let menu = MenuWorkflow(env: live, runner: SetupJobRunner(secrets: [:]))
         let none = menu.phoneStatus()
-        let made = menu.performPhoneAction("phone_pair", [:])
+        let made = menu.phoneAction("phone_pair", [:])
         let showing = menu.phoneStatus()?["code"] as? [String: Any]
         log.check("ME3 Pair a phone: the page asks the running assistant for a code and shows it (its text, its picture, the time left) for as long as it is good",
                   none?["running"] as? Bool == true && none?["code"] == nil && made?.0 == true && showing?["payload"] as? String == "briglia://pair?stand-in"
@@ -301,49 +419,50 @@ extension PhoneChannelSelftest {
         let afterwards = menu.phoneStatus()
         log.check("ME4 when a phone used the code the page is told which one, once, and stops showing the code",
                   joined?["just_paired"] as? String == "0a0b0c0d" && joined?["code"] == nil && afterwards?["just_paired"] == nil && menu.phoneCode == nil)
-        _ = menu.performPhoneAction("phone_pair", [:])
+        _ = menu.phoneAction("phone_pair", [:])
         assistant.pairingOpen = false
         let ended = menu.phoneStatus()
         log.check("ME5 a code that ended without a new phone (it ran out, or another code replaced it) is taken off the page and said",
                   ended?["code_ended"] as? Bool == true && ended?["code"] == nil && menu.phoneCode == nil)
-        _ = menu.performPhoneAction("phone_pair", [:])
-        _ = menu.performPhoneAction("phone_pair_cancel", [:])
-        log.check("ME6 Cancel takes the code off the page and tells the assistant to end it",
+        _ = menu.phoneAction("phone_pair", [:])
+        _ = menu.phoneAction("phone_pair_cancel", [:])
+        log.check("ME6 the page's Cancel takes the code off the page and tells the assistant to end it (the adapter called directly; closing the page is ME13)",
                   menu.phoneCode == nil && assistant.requests.last?["action"] as? String == "pair_cancel" && !assistant.pairingOpen)
         // Another surface (the terminal) makes a newer code while the page
         // shows its own: the page's code is dead, though a code is open.
-        _ = menu.performPhoneAction("phone_pair", [:])
+        _ = menu.phoneAction("phone_pair", [:])
         let mine = menu.phoneCode?.serial ?? -1
         let shownFirst = menu.phoneStatus()?["code"] != nil
         _ = assistant.answer(["action": "pair"])
         let replaced = menu.phoneStatus()
         let cancelsBefore = assistant.requests.filter { $0["action"] as? String == "pair_cancel" }.count
-        _ = menu.performPhoneAction("phone_pair_cancel", [:])
+        _ = menu.phoneAction("phone_pair_cancel", [:])
         log.check("ME9 a newer code made on another surface ends the page's code: the page stops showing it at once (it would only spend a try of the newer one) and says so, and its Cancel does not end the newer code",
                   mine >= 1 && shownFirst && replaced?["code_ended"] as? Bool == true && replaced?["code"] == nil && assistant.pairingOpen
                     && assistant.serial == mine + 1
                     && assistant.requests.filter { $0["action"] as? String == "pair_cancel" }.count == cancelsBefore,
                   "mine \(mine) serial \(assistant.serial) replaced \(String(describing: replaced?["code_ended"])) open \(assistant.pairingOpen)")
         assistant.pairingOpen = false
-        let erased = menu.performPhoneAction("phone_remove", ["id": "0a0b0c0d", "name": "iPhone", "erase": true])
+        let erased = menu.phoneAction("phone_remove", ["id": "0a0b0c0d", "name": "iPhone", "erase": true])
         let sent = assistant.requests.last
-        let plain = menu.performPhoneAction("phone_remove", ["id": "0a0b0c0d", "name": "iPhone"])
+        let plain = menu.phoneAction("phone_remove", ["id": "0a0b0c0d", "name": "iPhone"])
         log.check("ME7 Remove and Remove and erase reach the assistant with the phone's id and the right form, and the page says which of the two happened",
                   erased?.0 == true && sent?["action"] as? String == "unpair" && sent?["phone"] as? String == "0a0b0c0d" && sent?["erase"] as? Bool == true
                     && assistant.requests.last?["erase"] as? Bool == false && plain?.0 == true && erased?.1 != plain?.1 && erased?.1?.contains("iPhone") == true,
                   "\(String(describing: erased)) \(String(describing: plain))")
         _ = await menu.handle(["action": "lang", "lang": "en"])
         assistant.nextReply = ["ok": false, "code": "busy", "message": "ENGLISH-FROM-THE-ASSISTANT"]
-        let busyEN = menu.performPhoneAction("phone_reset", [:])
+        let busyEN = menu.phoneAction("phone_reset", [:])
         _ = await menu.handle(["action": "lang", "lang": "it"])
         assistant.nextReply = ["ok": false, "code": "busy", "message": "ENGLISH-FROM-THE-ASSISTANT"]
-        let busyIT = menu.performPhoneAction("phone_reset", [:])
+        let busyIT = menu.phoneAction("phone_reset", [:])
         assistant.nextReply = ["ok": false, "code": "something-new", "message": "ENGLISH-FROM-THE-ASSISTANT"]
-        let other = menu.performPhoneAction("phone_reset", [:])
-        let reset = menu.performPhoneAction("phone_reset", [:])
+        let other = menu.phoneAction("phone_reset", [:])
+        let reset = menu.phoneAction("phone_reset", [:])
         log.check("ME8 a refusal of the assistant is said in the page's language when the page knows it, and in the assistant's words otherwise; a reset that was taken is said",
                   busyEN?.0 == false && busyIT?.0 == false && busyEN?.1 != busyIT?.1 && busyEN?.1?.contains("ENGLISH") == false
                     && other?.1 == "ENGLISH-FROM-THE-ASSISTANT" && reset?.0 == true && assistant.requests.last?["action"] as? String == "reset",
                   "\(String(describing: busyEN)) \(String(describing: busyIT)) \(String(describing: other))")
+        await menuPhoneAuthority(log)
     }
 }

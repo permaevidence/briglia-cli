@@ -21,7 +21,7 @@ struct PhoneCommand: AsyncParsableCommand {
     @Argument(help: "For unpair: the phone's name or id")
     var phone: [String] = []
 
-    @Flag(name: .long, help: "With unpair: also erase the phone's chat when it is next online (for a lost phone)")
+    @Flag(name: .long, help: "With unpair: also tell the phone to erase its chat when it is next online (for a lost phone; Briglia keeps trying for 30 days)")
     var erase = false
 
     @Flag(name: .long, help: "With reset: do not ask for confirmation")
@@ -73,7 +73,7 @@ struct PhoneCommand: AsyncParsableCommand {
             print("\(phone.name)  (id \(phone.id))  paired \(formatter.string(from: Date(timeIntervalSince1970: phone.pairedAt)))")
         }
         if let owed = (status["erase_owed"] as? NSNumber)?.intValue, owed > 0 {
-            print("\(owed) removed phone(s) will erase their chat the next time they are online.")
+            print("\(owed) removed phone(s) will be told to erase their chat when next online (Briglia keeps trying for 30 days from the removal; a reset ends that).")
         }
     }
 
@@ -101,6 +101,7 @@ struct PhoneCommand: AsyncParsableCommand {
         case "reset":
             if !yes {
                 print("Reset the phone link? Every phone is removed and has to be paired again, and each starts an empty chat.")
+                print("A removed phone that has not been told to erase its chat yet will not be told after the reset.")
                 print("Type yes to go on: ", terminator: "")
                 guard readLine()?.trimmingCharacters(in: .whitespaces).lowercased() == "yes" else {
                     print("Nothing was changed.")

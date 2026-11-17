@@ -315,8 +315,11 @@ final class PhoneLinkService: ChatChannel {
     /// Resets of the phone link that were taken (stage S6).
     private var resets = 0
     /// Pairing offers this host made, and the number of the one that is
-    /// open (0: none, or one an earlier process made). A surface shows,
-    /// waits for and cancels its own offer only (stage S6).
+    /// open (0: none, or one made before the link was last recovered from
+    /// its files: by an earlier process, or before a save that reported a
+    /// failure). A surface shows, waits for and cancels its own offer
+    /// only (stage S6). The number says which offer is open; it does not
+    /// say whose code a phone used (`MenuPhone.phoneStatus`).
     private var offers = 0
     private var openOffer = 0
     private var idleUnplugs = 0
@@ -410,6 +413,14 @@ final class PhoneLinkService: ChatChannel {
         known = [:]
         machine = nil
         secret = nil
+        // The number of the open offer is memory of the link that ends
+        // here. The code the files hold now may be the one that number
+        // was given for, or a newer one whose save reported a failure
+        // after it took effect (nobody was given that code): which, the
+        // files do not say. So no surface is told that its code is still
+        // the open one; a code that is still good stays good until it is
+        // used, runs out or is replaced.
+        openOffer = 0
         let failures = disk.failedSaves
         let key: LinkSecretKey
         switch keys.load() {
@@ -847,8 +858,8 @@ final class PhoneLinkService: ChatChannel {
         return link.devices
     }
 
-    /// Ends an open pairing offer (the page that showed its code was
-    /// closed). Nothing else changes. `serial`: only if the open offer is
+    /// Ends an open pairing offer (the Cancel of the surface that shows
+    /// its code). Nothing else changes. `serial`: only if the open offer is
     /// that one (a surface ends its own code, not a newer one that another
     /// surface made since).
     func cancelPairingOffer(serial: Int? = nil) {
@@ -912,8 +923,11 @@ final class PhoneLinkService: ChatChannel {
     ///
     /// The phones are not told: a reset is for "any doubt", and a farewell
     /// would need the relays. Their apps show the assistant as not
-    /// reachable; "Remove and erase" first is the way to clear a lost
-    /// phone's chat.
+    /// reachable. A reset also ends the telling of every removed phone
+    /// (their records go with the pairings file): "Remove and erase"
+    /// reaches a lost phone only if that phone comes online, inside its 30
+    /// days, before a reset. Nothing tells the computer that a phone has
+    /// erased its chat, so no surface says that one did.
     func reset() -> PhoneLinkOutcome {
         guard started else { return .refused(.stopped) }
         guard !draining, waiting.isEmpty else { return .refused(.busy) }
