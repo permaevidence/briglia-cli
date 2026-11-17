@@ -965,7 +965,7 @@ extension ConversationManager {
                     // the phones that are paired now. False, with nothing
                     // read, for every other question.)
                     if replyTo.kind == .phone, phoneReplyIsReleased(question: userMessage) {
-                        phoneRepliesNotSent += 1
+                        notePhoneReplyNotSent()
                     } else {
                         try await sendText(finalResponse, to: replyTo)
                     }
@@ -1103,7 +1103,7 @@ extension ConversationManager {
                 // (Experimental phone channel: as for the final reply.)
                 let errorTo = userMessage.originChannel ?? replyAddress
                 if errorTo?.kind == .phone, phoneReplyIsReleased(question: userMessage) {
-                    phoneRepliesNotSent += 1
+                    notePhoneReplyNotSent()
                 } else {
                     try await sendText(errText, to: errorTo)
                 }

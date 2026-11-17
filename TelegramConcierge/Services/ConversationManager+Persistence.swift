@@ -608,6 +608,21 @@ extension ConversationManager {
         }
         if let hook = Self.wipeAfterFinalCheckForTesting { await hook() }
 
+        // Experimental phone channel: the quiet question again, at the last
+        // point before anything is marked. The steps above suspend (for
+        // seconds, when background work has to end), and a text that a
+        // relay delivers meanwhile is handed to the assistant by a task of
+        // the phone link's host: with the gate up it is answered at once
+        // and not stored, but until that task has run the host is busy and
+        // would refuse the commit below, after the replacement marker has
+        // moved. From this look to the commit nothing suspends, so the
+        // commit cannot be refused for a text. Nil, with nothing awaited,
+        // whenever no phone link runs or it is quiet.
+        if let why = await phoneLinkQuietForReplacement(timeoutSeconds: Self.phoneWipeQuietSecondsForTesting ?? 10) {
+            await restartEmailPollingAfterAbortedWipe()
+            return ["ABORTED: \(why) — nothing was deleted; try again in a moment"]
+        }
+
         // The replacement epoch advances durably BEFORE the first
         // destructive step (plan B.8): a change prepared before the wipe
         // can never be committed after it.

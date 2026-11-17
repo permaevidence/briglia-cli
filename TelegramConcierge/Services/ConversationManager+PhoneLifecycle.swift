@@ -192,6 +192,15 @@ extension ConversationManager {
         return !isProtectedPhoneCarrier(question)
     }
 
+    /// A reply that was not sent to the app chat for that reason: counted,
+    /// and said once per reply where the owner of the computer can read it
+    /// (the terminal, the service's log). No channel is told: the reset was
+    /// made on this computer, and the reply is in the conversation.
+    func notePhoneReplyNotSent() {
+        phoneRepliesNotSent += 1
+        print("[ConversationManager] Phone app: a reply was not sent to the app chat, because the phone link was reset after its question was asked. It is in the conversation.")
+    }
+
     /// The question a mid-turn answer for the app chat answers: the
     /// latest message of a phone that joined the turn, or the message
     /// that started it.

@@ -265,7 +265,7 @@ extension ConversationManager {
         // sent to the phones that are paired now. It is in history, above.
         // A turn nobody asked for has no such question.)
         if let target, target.kind == .phone, !ambientTurn, phoneReplyIsReleased(question: phoneMidTurnQuestion) {
-            phoneRepliesNotSent += 1
+            notePhoneReplyNotSent()
             return
         }
         if let target, target.kind != .app, channels[target.kind] != nil {
