@@ -69,9 +69,14 @@ extension MidturnHarness {
             case "manager-recovery": await lab.routingRecovery()
             case "manager-pairing": await lab.s6Pairing()
             case "manager-reset": await lab.s6Reset()
+            case "manager-wipe": await lab.s7Wipe()
+            case "manager-mind": await lab.s7Mind()
+            case "manager-life": await lab.s7Life()
             default: break
             }
         }
+        // Last, wherever it was named: it ends the process at the exec.
+        if groups.contains("manager-restart") { await lab.s7Restart() }
         await lab.end()
     }
 }
@@ -464,12 +469,12 @@ final class PhoneManagerLab {
             log.check("CG3 the named carrier may not leave (the removal sites throw); a settled phone message and another channel's message may",
                       manager.phoneCarrierRemovalRefusal(of: [uncertain]) != nil && refused([other, uncertain])
                         && manager.phoneCarrierRemovalRefusal(of: [carrier]) == nil && !refused([carrier, other]))
-            let wipe = await manager.deleteAllMemory()
+            // (Stage S7: a wipe raises the wipe generation and does not
+            // ask this gate any more: WM4. An import raises nothing.)
             let imported = await manager.performMindImport(from: URL(fileURLWithPath: "/nonexistent/briglia.mind"))
-            log.check("CG4 a wipe and a Mind import refuse while a receipt is unsettled (the copy is in a file only, in no store in memory); nothing was deleted",
-                      manager.phoneReplacementRefusal() != nil && wipe.count == 1 && (wipe.first ?? "").hasPrefix("ABORTED")
-                        && (wipe.first ?? "").contains("phone") && imported == .refusedGate
-                        && manager._testMessages.contains { $0.id == carrier.id }, "\(wipe.first ?? "") \(imported)")
+            log.check("CG4 a Mind import refuses while a receipt is unsettled (the copy is in a file only, in no store in memory); nothing was replaced",
+                      manager.phoneReplacementRefusal() != nil && imported == .refusedGate
+                        && manager._testMessages.contains { $0.id == carrier.id }, "\(imported)")
         }
         ConversationManager.historyWriteFaultForTesting = nil
         ConversationManager.historyPostWriteFaultForTesting = nil
@@ -566,7 +571,7 @@ extension PhoneManagerLab {
         let replacement = made.phoneReplacementRefusal() == ConversationManager.phoneNoAuthorityRefusal && wipe.count == 1
             && (wipe.first ?? "").hasPrefix("ABORTED") && imported == .refusedGate && made._testMessages.contains { $0.id == old.id }
         let untouched = Self.phoneFiles.allSatisfy { (try? Data(contentsOf: StoragePaths.dataRoot.appendingPathComponent($0))) == left }
-        log.check("CG10 the switch on and no phone key: no phone link, whatever phone files are there (they cannot even be read as this build's), and they are left as they were. There are no receipts to ask, so a message a phone sent stays: the removal sites, a wipe and a Mind import refuse while one is loaded; another channel's message leaves as before",
+        log.check("CG10 the switch on and no phone key: no phone link, whatever phone files are there (they cannot even be read as this build's), and they are left as they were. There are no receipts to ask, so a message a phone sent stays: the removal sites and a Mind import refuse while one is loaded; another channel's message leaves as before. A wipe refuses too, since stage S7 for its own reason: the phone files cannot be read, so the generation cannot be raised",
                   made.phoneLink == nil && made.channels[.phone] == nil && stays && othersLeave && replacement && untouched,
                   "stays \(stays) others \(othersLeave) replacement \(replacement) untouched \(untouched) \(wipe.first ?? "")")
         // With no message of a phone loaded there is nothing to keep.
@@ -643,10 +648,11 @@ extension PhoneManagerLab {
         do { try off._testSettleBeforeRemoval(off._testMessages) } catch { threw = true }
         var othersThrew = false
         do { try off._testSettleBeforeRemoval(off._testMessages.filter { $0.originChannel?.kind != .phone }) } catch { othersThrew = true }
-        let wipe = await off.deleteAllMemory()
+        // (Stage S7: a wipe with the switch off is file work and is not
+        // refused for a phone's message any more: WM8.)
         let imported = await off.performMindImport(from: URL(fileURLWithPath: "/nonexistent/briglia.mind"))
         let stays = !PhoneExperiment.isEnabled() && off.phoneLink == nil && carriers.count == 1 && threw && !othersThrew
-            && (wipe.first ?? "").hasPrefix("ABORTED") && imported == .refusedGate && bytes() == before
+            && imported == .refusedGate && bytes() == before
             && savedHistory().filter { $0.content == typed }.count == 1
 
         // The switch is on again: the receipt is settled from the carrier
@@ -662,10 +668,10 @@ extension PhoneManagerLab {
         }
         await transportPause(0.6)
         _ = await on._testAwaitIdle()
-        log.check("CW1 the switch goes off while a receipt is unsettled: with no phone link there are no receipts to ask, so the phone's message stays (the removal sites throw for it and for nothing else, a wipe and a Mind import refuse, the phone files are left as they were). With the switch on again the receipt is settled from the carrier that stayed: the phone's resend is answered and the text is not processed a second time",
+        log.check("CW1 the switch goes off while a receipt is unsettled: with no phone link there are no receipts to ask, so the phone's message stays (the removal sites throw for it and for nothing else, a Mind import refuses, the phone files are left as they were). With the switch on again the receipt is settled from the carrier that stayed: the phone's resend is answered and the text is not processed a second time",
                   unsettled && stays && learned && on.phoneLink != nil && requests == 1
                     && savedHistory().filter { $0.content == typed }.count == 1,
-                  "unsettled \(unsettled) stays \(stays) (threw \(threw) others \(othersThrew) wipe \(wipe.first ?? "")) learned \(learned) requests \(requests) \(outcomes)")
+                  "unsettled \(unsettled) stays \(stays) (threw \(threw) others \(othersThrew) import \(imported)) learned \(learned) requests \(requests) \(outcomes)")
     }
 }
 
@@ -711,7 +717,7 @@ extension PhoneChannelSelftest {
         let other = Message(role: .user, content: "typed in the terminal")
         var othersThrew = false
         do { try manager._testSettleBeforeRemoval([other]) } catch { othersThrew = true }
-        log.check("CO2 a message of an earlier experiment loads. With the switch off there are no receipts to ask, so it stays: the removal sites throw for it, a replacement of the stores is refused while it is loaded; a message of another channel leaves as before",
+        log.check("CO2 a message of an earlier experiment loads. With the switch off there are no receipts to ask, so it stays: the removal sites throw for it, a Mind import is refused while it is loaded; a message of another channel leaves as before",
                   manager._testMessages.first?.originChannel?.kind == .phone && threw && !othersThrew
                     && manager.phoneCarrierRemovalRefusal(of: [old]) == ConversationManager.phoneNoAuthorityRefusal
                     && manager.phoneCarrierRemovalRefusal(of: [other]) == nil

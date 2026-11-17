@@ -45,6 +45,8 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
         "host-retired", "host-offer", "host-effects", "host-files", "host-kept", "host-reach",
         // Stage S6 (pairing).
         "host-qr", "host-pairing", "host-mirror", "host-removal", "host-reset", "menu-phone", "host-pairing2",
+        // Stage S7 (lifecycle).
+        "host-exit", "host-wipe", "host-filewipe", "host-life",
     ]
     static let managerGroups = [
         "manager-inbound", "manager-exchange", "manager-hostile", "manager-stores", "manager-gate", "manager-switch", "manager-custody",
@@ -52,6 +54,10 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
         "manager-command", "manager-triggers", "manager-twophones", "manager-recovery",
         // Stage S6 (pairing).
         "manager-pairing", "manager-reset", "manager-pairing2",
+        // Stage S7 (lifecycle). `manager-restart` ends the process the
+        // way a real `/restart` does (at the exec, which the selftest
+        // intercepts): it runs last, whatever its place in `--only`.
+        "manager-wipe", "manager-mind", "manager-life", "manager-restart",
     ]
     static let groups = hostGroups + managerGroups + ["off"]
 
@@ -111,6 +117,10 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
             case "host-removal": await Self.hostRemoval(log, group)
             case "host-reset": await Self.hostReset(log, group)
             case "host-pairing2": await Self.hostPairing2(log, group)
+            case "host-exit": await Self.hostExit(log, group)
+            case "host-wipe": await Self.hostWipe(log, group)
+            case "host-filewipe": await Self.hostFileWipe(log, group)
+            case "host-life": await Self.hostLife(log, group)
             case "menu-phone": await Self.menuPhone(log)
             case "off": await Self.switchOff(log, group)
             default: break
@@ -122,12 +132,19 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
             try await harness.runPhoneChannel(managed, log, group)
         }
         try? await group.shutdownGracefully()
+        if Self.summary(log) != 0 { throw ExitCode(1) }
+    }
+
+    /// The last line of a run, and its exit status. (`manager-restart`
+    /// prints it from inside the intercepted exec, where the process ends.)
+    static func summary(_ log: TransportLog) -> Int32 {
         let counts = log.counts
         if counts.failed > 0 {
             print("\n\(counts.failed) of \(counts.total) phone channel check(s) FAILED")
-            throw ExitCode(1)
+            return 1
         }
         print("\nAll \(counts.total) phone channel checks passed")
+        return 0
     }
 
     static func reexecIsolated(only: [String], stopAfter: String?, phone: Bool) throws {
