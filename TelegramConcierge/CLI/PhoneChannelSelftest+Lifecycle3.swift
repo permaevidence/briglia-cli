@@ -49,6 +49,7 @@ extension PhoneManagerLab {
         await restartChannel()
         await statusAndDoctor()
         lifeStatics()
+        execSites()
         await releasedQuestions()
         await stopKeepsTheLink()
     }

@@ -360,12 +360,13 @@ extension PhoneChannelSelftest {
         await world.phones[0].simulator.stop()
         _ = world.service.post("LF1 still in the log when the switch went off")
         await world.service.stop()
-        // The experiment is off: nobody holds the files.
-        let loads = world.keys.counts.loads
+        // The experiment is off: nobody holds the files. (The function
+        // is given the disk and nothing else: it has no key store to read.
+        // That is by construction and is not checked here.)
         let accepted = await world.accepted()
         let relaysBefore = world.fileBytes(PhoneLinkDisk.relaysFileName)
         let result = PhoneLinkService.wipeFiles(disk: world.disk, now: world.clock.now())
-        let fileWork = world.keys.counts.loads == loads && generationOnDisk(world) == 1 && !world.outboxHolds("LF1 still in the log when the switch went off")
+        let fileWork = generationOnDisk(world) == 1 && !world.outboxHolds("LF1 still in the log when the switch went off")
             && world.fileBytes(PhoneLinkDisk.relaysFileName) == relaysBefore
         let dialled = await world.accepted() - accepted
         // The experiment is switched on again.
@@ -375,7 +376,7 @@ extension PhoneChannelSelftest {
         await world.phones[0].simulator.start()
         let erased = await transportEventually(10) { erasedCount(world.phones[0]) >= 1 }
         let acknowledged = await transportEventually(10) { world.service.snapshot().devices.first?.wipeAcknowledged == 1 }
-        log.check("LF1 /deleteuserdata with no phone link in the process (the experimental switch off): file work only. The generation is raised in the pairings file and the outgoing log's entries are gone; the key store is not read, no relay is dialled, the relay list and the pairing stay. When the experiment is switched on again the link recovers at the raised generation and the phone erases its chat at its next session",
+        log.check("LF1 /deleteuserdata with no phone link in the process (the experimental switch off): file work only. The generation is raised in the pairings file and the outgoing log's entries are gone; no relay is dialled, the relay list and the pairing stay. When the experiment is switched on again the link recovers at the raised generation and the phone erases its chat at its next session",
                   result == .taken(clean: true) && fileWork && dialled == 0 && back.wipeGeneration == 1 && back.devices.count == 1 && erased && acknowledged,
                   "result \(result) fileWork \(fileWork) dialled \(dialled) generation \(back.wipeGeneration) devices \(back.devices.count) erased \(erased) acked \(acknowledged)")
         await world.stop()

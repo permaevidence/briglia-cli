@@ -68,12 +68,15 @@ extension PhoneManagerLab {
         defer {
             ConversationManager.phoneWipeCommitForTesting = nil
             ConversationManager.wipeAfterPhoneCommitForTesting = nil
+            ConversationManager.wipeAfterFinalCheckForTesting = nil
             ConversationManager.phoneWipeQuietSecondsForTesting = nil
             lifeSwitch(true)
         }
         await wipePaired()
         await wipeUnsettled()
         await wipeRefused()
+        await wipeNotKnown()
+        await wipeTextAtCommit()
         await wipeAfterReset()
         await wipeSwitchOff()
         await wipeSwitchOffFiles()
@@ -167,9 +170,16 @@ extension PhoneManagerLab {
         manager.phoneExitPending = true
         _ = try? await phone.simulator.say("WM6 waiting for the assistant")
         let waits = await transportEventually { service.snapshot().waiting == 1 }
+        // (The wipe asks the same question a second time, right before it
+        // marks anything: this refusal must be the first one, made before
+        // any of the wipe's own quiesce steps ran.)
+        final class Reached { var finalCheck = false }
+        let reached = Reached()
+        ConversationManager.wipeAfterFinalCheckForTesting = { @MainActor in reached.finalCheck = true }
         let busy = await manager.deleteAllMemory()
+        ConversationManager.wipeAfterFinalCheckForTesting = nil
         let untouched = savedHistory().count == kept && generationOnDisk() == 0 && !manager.isRestoringMind
-            && ((try? ReplacementEpoch.read()) ?? -2) == epoch
+            && ((try? ReplacementEpoch.read()) ?? -2) == epoch && !reached.finalCheck
         manager.phoneExitPending = false
         h.server.script([MidturnHarness.chatText("WM6 answered afterwards")])
         let answered = await transportEventually { self.shown.last == "WM6 answered afterwards" }
@@ -178,7 +188,80 @@ extension PhoneManagerLab {
         log.check("WM6 a text of a phone that the assistant has not finished taking in holds the wipe back: it waits (bounded), then refuses before anything is cancelled or marked, with nothing deleted and the gate down again; the text is taken afterwards, once",
                   waits && busy.count == 1 && aborted(busy) && (busy.first ?? "").contains("still being taken in") && untouched && answered
                     && savedHistory().filter { $0.content == "WM6 waiting for the assistant" }.count == 1,
-                  "waits \(waits) busy \(busy) untouched \(untouched) answered \(answered)")
+                  "waits \(waits) busy \(busy) untouched \(untouched) reached its final check \(reached.finalCheck) answered \(answered)")
+    }
+
+    /// The save of the generation takes effect, reports a failure and
+    /// cannot be read back: at the wipe's commit point the outcome is not
+    /// known. (Second session: the builder's weak spot 1.)
+    private func wipeNotKnown() async {
+        guard let (manager, _, service) = await pairedWithHistory("WM10") else { return }
+        let disk = service.diskForTesting
+        let epoch = (try? ReplacementEpoch.read()) ?? -1
+        let kept = savedHistory().count
+        disk.failNextSaveForTesting(of: Self.pairingsFile, .after, thenUnreadable: true)
+        let first = await manager.deleteAllMemory()
+        let said = first.count == 1 && aborted(first) && (first.first ?? "").contains("could not confirm")
+            && (first.first ?? "").contains("run /deleteuserdata again")
+        let whole = kept >= 2 && savedHistory().count == kept && manager._testMessages.count == kept && !manager.isRestoringMind
+        let marked = ((try? ReplacementEpoch.read()) ?? -2) > epoch
+        // Asked again while the files still cannot be read: refused before
+        // anything is cancelled or marked.
+        let between = (try? ReplacementEpoch.read()) ?? -2
+        let again = await manager.deleteAllMemory()
+        let early = again.count == 1 && aborted(again) && (again.first ?? "").contains("nothing was deleted") && savedHistory().count == kept
+            && ((try? ReplacementEpoch.read()) ?? -3) == between
+        disk.setUnreadableForTesting(Self.pairingsFile, false)
+        _ = await transportEventually { service.snapshot().pause == nil }
+        let recovered = service.snapshot().wipeGeneration
+        let stillWhole = savedHistory().count == kept
+        let second = await manager.deleteAllMemory()
+        log.check("WM10 the save of the generation at the wipe's commit point takes effect, reports a failure and cannot be read back: the wipe aborts and says that it could not confirm and that /deleteuserdata must be run again; the conversation is whole (nothing is half deleted), the gate is down. Asked again while the files still cannot be read it refuses before it marks anything. When the files can be read the link recovers at the raised generation with the conversation still whole, and /deleteuserdata then finishes: the conversation is deleted and the generation raised once more",
+                  said && whole && marked && early && recovered == 1 && stillWhole && !aborted(second) && savedHistory().isEmpty
+                    && manager._testMessages.isEmpty && service.snapshot().wipeGeneration == 2 && generationOnDisk() == 2,
+                  "first \(first) whole \(whole) marked \(marked) again \(again) early \(early) recovered \(recovered) second \(second) generation \(generationOnDisk() as Any)")
+    }
+
+    /// A phone's text that a relay delivers while the wipe is in its own
+    /// quiesce steps, after the first look found the phone link quiet.
+    /// (Second session, finding 1.)
+    private func wipeTextAtCommit() async {
+        guard let (manager, phone, service) = await pairedWithHistory("WM11") else { return }
+        guard case .value(let device) = phone.store.loadKey(),
+              let hex = KeychainHelper.load(key: KeychainHelper.phoneLinkKeyKey), let assistant = try? LinkSecretKey(hex: hex) else {
+            log.check("WM11 the keys of the pairing", false)
+            return
+        }
+        var entropy = SystemEntropy()
+        let text = "WM11 arrives as the wipe is about to commit"
+        let envelope = LinkEnvelope(
+            body: .chat(text), sentAt: clock.now(), messageID: "c1d2e3f4a5b60718", number: 2, generation: service.snapshot().wipeGeneration)
+        guard let rumor = try? envelope.rumor(from: device.publicKey, to: assistant.publicKey),
+              let wrap = try? GiftWrap.wrap(rumor, author: device, recipient: assistant.publicKey, delivery: .durable, now: clock.now().seconds, entropy: &entropy)
+        else {
+            log.check("WM11 the hand-made item", false)
+            return
+        }
+        final class Seen { var busy = false, delivered = false }
+        let seen = Seen()
+        let epoch = (try? ReplacementEpoch.read()) ?? -1
+        let before = requests
+        // The hook runs after the wipe's last suspending step: the wrap is
+        // handed to the host as a relay hands it, in the same step.
+        ConversationManager.wipeAfterFinalCheckForTesting = { @MainActor in
+            guard let set = service.currentSetForTesting() else { return }
+            service.deliverForTesting(.wrap(wrap, relay: 0), from: set)
+            seen.delivered = true
+            seen.busy = !service.isQuietForReplacement
+        }
+        let results = await manager.deleteAllMemory()
+        ConversationManager.wipeAfterFinalCheckForTesting = nil
+        await transportPause(0.4)
+        _ = await manager._testAwaitIdle()
+        log.check("WM11 a text of a phone that a relay delivers while the wipe is in its own quiesce steps (after the first look found the phone link quiet) does not make the wipe abort after it has marked the replacement: the wipe looks again immediately before it marks anything, waits for the host to hand the text over and get its answer (not stored: the gate is up), and goes on. The conversation is deleted, the generation raised, and the text starts no turn and is in no store",
+                  seen.delivered && seen.busy && !aborted(results) && savedHistory().isEmpty && manager._testMessages.isEmpty
+                    && service.snapshot().wipeGeneration == 1 && requests == before && ((try? ReplacementEpoch.read()) ?? -2) > epoch,
+                  "delivered \(seen.delivered) busy at the hook \(seen.busy) results \(results) generation \(service.snapshot().wipeGeneration) requests \(requests - before)")
     }
 
     /// A phone link with no key (after a reset): nothing to raise.

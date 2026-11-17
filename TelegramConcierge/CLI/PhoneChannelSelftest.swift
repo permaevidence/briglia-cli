@@ -61,6 +61,15 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
     ]
     static let groups = hostGroups + managerGroups + ["off"]
 
+    /// (Stage S7, second session.) Not among the groups a plain run makes:
+    /// asked for with `--only manager-kill`. Its first child ends itself
+    /// with SIGKILL at the wipe's commit point (a real kill of a real
+    /// process over real files); a second child over the same scratch
+    /// home and preference domain is the process that starts afterwards
+    /// (`afterKillGroup`, never asked for by hand).
+    static let killGroup = "manager-kill"
+    static let afterKillGroup = "manager-afterkill"
+
     @Flag(name: .long, help: .hidden) var child = false
     @Option(name: .long, help: .hidden) var only: String?
     @Option(name: .long, help: .hidden) var stopAfter: String?
@@ -76,8 +85,9 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
         let wanted = only.map { $0.split(separator: ",").map(String.init) } ?? Self.groups
         guard child else {
             // Two children: the switch on (everything but `off`), then off.
-            let on = wanted.filter { $0 != "off" }
+            let on = wanted.filter { $0 != "off" && $0 != Self.killGroup }
             if !on.isEmpty { try Self.reexecIsolated(only: on, stopAfter: stopAfter, phone: true) }
+            if wanted.contains(Self.killGroup) { try Self.reexecKilled(stopAfter: stopAfter) }
             if wanted.contains("off") { try Self.reexecIsolated(only: ["off"], stopAfter: stopAfter, phone: false) }
             return
         }
@@ -126,7 +136,7 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
             default: break
             }
         }
-        let managed = wanted.filter { Self.managerGroups.contains($0) }
+        let managed = wanted.filter { Self.managerGroups.contains($0) || $0 == Self.killGroup || $0 == Self.afterKillGroup }
         if !managed.isEmpty {
             let harness = MidturnHarness(only: nil)
             try await harness.runPhoneChannel(managed, log, group)
@@ -150,10 +160,47 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
     static func reexecIsolated(only: [String], stopAfter: String?, phone: Bool) throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent(rootPrefix + UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let domain = linkName + "-" + UUID().uuidString.prefix(8).lowercased()
+        let ended = try runChild(only: only, stopAfter: stopAfter, phone: phone, root: root, domain: domain)
+        TestPrefsDomains.purge(domain)
+        TestPrefsDomains.finalSweep()
+        if ended.status != 0 || ended.signalled { throw ExitCode(ended.status == 0 ? 1 : ended.status) }
+    }
+
+    /// `--only manager-kill`: two processes, one after the other, over one
+    /// scratch home and one preference domain. The first must end by
+    /// SIGKILL (it kills itself at the wipe's commit point); the second is
+    /// the assistant that starts afterwards and makes the checks.
+    static func reexecKilled(stopAfter: String?) throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(rootPrefix + UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let domain = linkName + "-" + UUID().uuidString.prefix(8).lowercased()
+        defer {
+            TestPrefsDomains.purge(domain)
+            TestPrefsDomains.finalSweep()
+        }
+        let first = try runChild(only: [killGroup], stopAfter: nil, phone: true, root: root, domain: domain)
+        guard first.signalled, first.status == SIGKILL else {
+            print("✖ KX1 the first process did not end by SIGKILL at the wipe's commit point (status \(first.status), by a signal: \(first.signalled))")
+            print("\n1 of 1 phone channel check(s) FAILED")
+            throw ExitCode(1)
+        }
+        print("· the first process ended by SIGKILL at the wipe's commit point; the next one starts over the same files")
+        let second = try runChild(only: [afterKillGroup], stopAfter: stopAfter, phone: true, root: root, domain: domain)
+        if second.status != 0 || second.signalled { throw ExitCode(second.status == 0 ? 1 : second.status) }
+    }
+
+    /// One child in the scratch home `root` (made here if it is not
+    /// there), under the process name `domain` (its preference domain).
+    /// Says how the child ended; the caller removes the home and the
+    /// domain.
+    static func runChild(only: [String], stopAfter: String?, phone: Bool, root: URL, domain: String) throws -> (status: Int32, signalled: Bool) {
+        let fm = FileManager.default
         for sub in ["home", "home/.config", "home/.local/share", "tmp"] {
             try fm.createDirectory(at: root.appendingPathComponent(sub), withIntermediateDirectories: true)
         }
-        defer { try? fm.removeItem(at: root) }
         let home = root.appendingPathComponent("home").path
         var env = ProcessInfo.processInfo.environment
         env["HOME"] = home
@@ -168,9 +215,8 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
         // The preference domain is the process name: one per run, so that
         // runs at the same time (the load and stress runs) do not read each
         // other's saved latest channel.
-        let domain = linkName + "-" + UUID().uuidString.prefix(8).lowercased()
         let linked = root.appendingPathComponent(domain)
-        if link(source.path, linked.path) != 0 { try fm.copyItem(at: source, to: linked) }
+        if !fm.fileExists(atPath: linked.path), link(source.path, linked.path) != 0 { try fm.copyItem(at: source, to: linked) }
         let process = Process()
         process.executableURL = linked
         process.arguments = ["__phone-channel-selftest", "--child", "--only", only.joined(separator: ",")]
@@ -178,9 +224,7 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
         process.environment = env
         try process.run()
         process.waitUntilExit()
-        TestPrefsDomains.purge(domain)
-        TestPrefsDomains.finalSweep()
-        if process.terminationStatus != 0 { throw ExitCode(process.terminationStatus) }
+        return (process.terminationStatus, process.terminationReason == .uncaughtSignal)
     }
 
     /// The answer to an item that was dealt with: its recorded outcome,
