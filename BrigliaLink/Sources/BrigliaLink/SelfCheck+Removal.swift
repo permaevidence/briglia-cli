@@ -3,7 +3,10 @@
 /// leaves the chat on the phone; "Remove and erase" asks the phone to erase
 /// it. Either is told again when the removed key is heard, for 30 days
 /// from the removal. A phone that forgets the assistant keeps its chat
-/// unless the app says otherwise, and is owed nothing.
+/// unless the app says otherwise, and is owed nothing. A farewell ends
+/// whatever the phone's file holds for the assistant: a pairing, or a
+/// request to be paired whose answer never arrived (the assistant commits
+/// a pairing before the phone has its `pair_ok`).
 extension BrigliaLinkSelfCheck {
     static func checkRemoval(_ log: CheckLog) {
         removalPlain(log)
@@ -18,6 +21,10 @@ extension BrigliaLinkSelfCheck {
         removalForget(log)
         removalSaveFails(log)
         removalPins(log)
+        removalWhilePairing(log)
+        removalWhilePairingFails(log)
+        removalAfterUnansweredPairing(log)
+        removalForgetWhilePairing(log)
     }
 
     private static func removed(_ lab: Lab, _ index: Int = 0, erase: Bool) {
@@ -218,19 +225,231 @@ extension BrigliaLinkSelfCheck {
             lab.pair()
             lab.cut(1)
             lab.assistant.disk.failNext = [(.pairings, fault)]
+            // (The call is made directly and it throws: it returns nothing
+            // that could be transmitted. What the assistant transmits is
+            // looked at only after the restart, below.)
             let threw = (try? lab.assistant.machine.unpair(phone.key, erase: true, now: lab.now)) == nil
-            let nothingSent = farewells(lab).isEmpty
             lab.restartAssistant()
             lab.advance(AssistantLink.farewellSpacingSeconds + 1)
             lab.inject(hello, stored: false)
             let took = fault == .after
-            log.check("RE31 the save of a removal reports a failure (the file \(took ? "was replaced" : "is as it was")): the removal is refused and no farewell is made from memory; after a restart the file decides: \(took ? "the phone is removed, its record is there, and it is told when it is heard" : "the phone is still paired and nothing is recorded")",
-                      threw && nothingSent && lab.assistant.machine.devices.count == (took ? 0 : 1)
+            log.check("RE31 the save of a removal reports a failure (the file \(took ? "was replaced" : "is as it was")): the removal is refused (the call throws and hands back nothing to transmit); after a restart the file decides: \(took ? "the phone is removed, its record is there, and it is told when it is heard" : "the phone is still paired, nothing is recorded, and no farewell is ever made")",
+                      threw && lab.assistant.machine.devices.count == (took ? 0 : 1)
                           && lab.assistant.machine.erasuresOwed(now: lab.now).count == (took ? 1 : 0)
                           && (took ? !farewells(lab).isEmpty && farewells(lab).allSatisfy { $0.flag("erase") == true } : farewells(lab).isEmpty)
                           && (took ? lab.assistant.count(.removedHeard) >= 1 : lab.assistant.count(.removedHeard) == 0),
-                      "threw \(threw) sent \(!nothingSent) devices \(lab.assistant.machine.devices.count) owed \(lab.assistant.machine.erasuresOwed(now: lab.now).count) farewells \(farewells(lab).count)")
+                      "threw \(threw) devices \(lab.assistant.machine.devices.count) owed \(lab.assistant.machine.erasuresOwed(now: lab.now).count) farewells \(farewells(lab).count)")
         }
+    }
+
+    // MARK: A removal while the phone still waits for its `pair_ok`
+
+    /// A phone that was paired before, kept its chat (a plain removal),
+    /// and asks to be paired again with a new key. The assistant takes
+    /// the request; every `pair_ok` is lost on its way. Returns whether
+    /// that is the state: the assistant has the phone, the phone waits.
+    private static func pairedOnTheComputerOnly(_ lab: Lab, label: String) -> Bool {
+        let phone = lab.phones[0]
+        lab.pair()
+        lab.post("della prima volta")
+        removed(lab, erase: false)
+        _ = phone.newKey(label: label)
+        lab.plugIn(1)
+        lab.passes = { end, transmission in !(end == 0 && Lab.isControl(transmission, .pairOK)) }
+        let paired = lab.pair()
+        return !paired && phone.machine.currentPhase == .pairing && lab.assistant.machine.devices.count == 1
+            && LinkText.same(lab.assistant.machine.device(0).key.hex, phone.key.hex) && phone.stored == ["della prima volta"]
+    }
+
+    private static func removalWhilePairing(_ log: CheckLog) {
+        for erase in [true, false] {
+            let lab = Lab("re-pending-\(erase)")
+            let phone = lab.phones[0]
+            let waits = pairedOnTheComputerOnly(lab, label: "re-pending-\(erase)-second-key")
+            let ended = phone.unpairedCount
+            removed(lab, erase: erase)
+            let took = phone.machine.currentPhase == .unpaired && phone.unpairedCount == ended + 1 && phone.machine.assistant == nil
+            if erase {
+                log.check("RE32 the answer to a pairing request was lost (the computer has the phone, the phone still waits) and the phone is removed with erase: it takes the farewell, the request ends, and it erases the chat it kept from an earlier pairing with this assistant, once",
+                          waits && took && phone.erased == 1 && phone.eraseAsked == 1 && phone.stored.isEmpty && !phone.machine.mustErase
+                              && farewells(lab).last?.flag("erase") == true,
+                          "waits \(waits) phase \(phone.machine.currentPhase) unpaired \(phone.unpairedCount - ended) erased \(phone.erased) stored \(phone.stored)")
+            } else {
+                log.check("RE33 the same with a plain removal: the phone takes the farewell, the request ends, nothing is erased and the chat of the earlier pairing stays",
+                          waits && took && phone.erased == 0 && phone.eraseAsked == 0 && phone.stored == ["della prima volta"]
+                              && !phone.machine.mustErase,
+                          "waits \(waits) phase \(phone.machine.currentPhase) unpaired \(phone.unpairedCount - ended) erased \(phone.erased) stored \(phone.stored)")
+            }
+            // The farewell again (a relay hands a stored wrap over twice),
+            // and a `pair_ok` that arrives after all: the phone's file names
+            // no assistant any more, so neither is opened. And the phone
+            // does not ask again: its request went with the farewell.
+            let sent = phone.transmitted.count
+            let before = (phone.unpairedCount, phone.eraseAsked, phone.pairedCount)
+            lab.passes = { _, _ in true }
+            lab.assistant.run([lab.assistant.machine.farewell(to: phone.key.hex, erase: erase, now: lab.now)].compactMap { $0 }, lab)
+            let late = try? ControlMessage(.pairOK, [.number("pairing", 2), .number("wipe", 0)])
+            lab.assistant.run([late.flatMap { lab.assistant.machine.transmission($0, to: phone.key.hex, now: lab.now) }].compactMap { $0 }, lab)
+            lab.settle()
+            lab.advance(400)
+            log.check("RE34 after it (\(erase ? "erase" : "plain")): the farewell delivered again and a `pair_ok` that arrives late change nothing (the chat is not erased twice, the phone is not paired), and the phone does not repeat its request",
+                      phone.machine.currentPhase == .unpaired && (phone.unpairedCount, phone.eraseAsked, phone.pairedCount) == before
+                          && phone.transmitted.count == sent && phone.erased == (erase ? 1 : 0),
+                      "phase \(phone.machine.currentPhase) unpaired \(phone.unpairedCount) asked \(phone.eraseAsked) paired \(phone.pairedCount) sent \(phone.transmitted.count - sent)")
+        }
+        // The first farewell is lost as well: the phone repeats its
+        // request, the assistant hears a removed key and tells it again.
+        let lab = Lab("re-pending-lost")
+        let phone = lab.phones[0]
+        let waits = pairedOnTheComputerOnly(lab, label: "re-pending-lost-second-key")
+        var dropped = 0
+        lab.passes = { end, transmission in
+            guard end == 0 else { return true }
+            if Lab.isControl(transmission, .pairOK) { return false }
+            guard Lab.isControl(transmission, .unpaired), dropped < 1 else { return true }
+            dropped += 1
+            return false
+        }
+        let told = farewells(lab).count
+        removed(lab, erase: true)
+        let still = phone.machine.currentPhase == .pairing && phone.erased == 0
+        lab.advance(AssistantLink.farewellSpacingSeconds + 1)
+        log.check("RE35 the first farewell is lost too: the phone's own repeat of its request is heard as a removed key, it is told again (never paired, no `pair_ok`), and then it erases",
+                  waits && dropped == 1 && still && farewells(lab).count == told + 2 && lab.assistant.count(.removedHeard) >= 1
+                      && lab.assistant.machine.devices.isEmpty && phone.machine.currentPhase == .unpaired && phone.erased == 1
+                      && phone.stored.isEmpty && phone.pairedCount == 1,
+                  "waits \(waits) dropped \(dropped) still \(still) farewells \(farewells(lab).count - told) phase \(phone.machine.currentPhase) erased \(phone.erased)")
+        // What is not the farewell is still not read while the phone waits.
+        let other = Lab("re-pending-other")
+        let third = other.phones[0]
+        let ready = pairedOnTheComputerOnly(other, label: "re-pending-other-second-key")
+        let hello = try? ControlMessage(.hello, [.text("n", "00112233445566778899aabbccddeeff"), .number("s", 1)])
+        let refused = third.count(.notReconciled)
+        other.assistant.run([hello.flatMap { other.assistant.machine.transmission($0, to: third.key.hex, now: other.now) }].compactMap { $0 }, other)
+        other.settle()
+        log.check("RE36 while the phone waits for its `pair_ok`, nothing but the farewell and the `pair_ok` is read: a hello of the assistant is refused as before and the phone goes on waiting",
+                  ready && third.count(.notReconciled) == refused + 1 && third.machine.currentPhase == .pairing && third.unpairedCount == 1)
+    }
+
+    /// The phone's own save fails, or the phone dies, as it takes the
+    /// farewell while it waits for its `pair_ok`.
+    private static func removalWhilePairingFails(_ log: CheckLog) {
+        for fault in [LabDisk.Fault.before, .after] {
+            // The save reports a failure; the app goes on running.
+            let lab = Lab("re-pending-save-\(fault)")
+            let phone = lab.phones[0]
+            let waits = pairedOnTheComputerOnly(lab, label: "re-pending-save-\(fault)-second-key")
+            phone.disk.failNext = [(.app, fault)]
+            removed(lab, erase: true)
+            let took = fault == .after
+            // (The file was replaced: the link started again from it and
+            // holds the duty; nothing was handed to the app yet. The file
+            // is as it was: the phone still waits, and its secret is there.)
+            let between = took
+                ? phone.machine.currentPhase == .unpaired && phone.machine.mustErase && phone.erased == 0
+                : phone.machine.currentPhase == .pairing && !phone.machine.mustErase && phone.erased == 0
+            if took { phone.run(phone.machine.beginSession(now: lab.now, entropy: &lab.entropy), lab) }
+            lab.advance(AssistantLink.farewellSpacingSeconds + 1)
+            log.check("RE37 the phone's save of that farewell reports a failure (the file \(took ? "was replaced: the duty is in it and is named at the next attempt to open a session" : "is as it was: the phone goes on waiting, and is told again at its next repeat")): in the end the pairing request is over and the chat is erased, once",
+                      waits && between && phone.machine.currentPhase == .unpaired && phone.erased == 1 && phone.stored.isEmpty
+                          && !phone.machine.mustErase,
+                      "waits \(waits) between \(between) phase \(phone.machine.currentPhase) erased \(phone.erased) stored \(phone.stored)")
+            // The app dies at that save and starts again.
+            let crash = Lab("re-pending-crash-\(fault)")
+            let dying = crash.phones[0]
+            let ready = pairedOnTheComputerOnly(crash, label: "re-pending-crash-\(fault)-second-key")
+            dying.disk.crashAt = dying.disk.points + 1
+            dying.disk.crashFault = fault
+            removed(crash, erase: true)
+            crash.advance(AssistantLink.farewellSpacingSeconds + 1)
+            log.check("RE38 the app dies as it saves that farewell (the save \(took ? "took effect: the duty is in the file" : "did not take effect: after the restart the file names the assistant and no pairing, the secret is gone, and the relay hands the stored farewell over again")): after its restart the chat is erased, once, and the file names no assistant",
+                      ready && dying.machine.currentPhase == .unpaired && dying.erased == 1 && dying.stored.isEmpty && !dying.machine.mustErase
+                          && dying.machine.assistant == nil,
+                      "ready \(ready) phase \(dying.machine.currentPhase) erased \(dying.erased) stored \(dying.stored) assistant \(dying.machine.assistant?.hex ?? "none")")
+        }
+    }
+
+    /// The app ended while its request to be paired was unanswered: after
+    /// its restart the file names the assistant and no pairing, and the
+    /// secret is gone (it is never stored). The assistant had taken the
+    /// request, and removes the phone afterwards.
+    private static func removalAfterUnansweredPairing(_ log: CheckLog) {
+        for erase in [true, false] {
+            let lab = Lab("re-leftover-\(erase)")
+            let phone = lab.phones[0]
+            let waits = pairedOnTheComputerOnly(lab, label: "re-leftover-\(erase)-second-key")
+            phone.start(lab)
+            lab.plugIn(1)
+            lab.settle()
+            let sent = phone.transmitted.count
+            lab.advance(400)
+            let leftover = phone.machine.currentPhase == .unpaired && LinkText.same(phone.machine.assistant?.hex, lab.assistant.secret.publicKey.hex)
+                && phone.machine.pairRequest == nil && phone.transmitted.count == sent && phone.pairedCount == 1
+            // A `pair_ok` that a relay still held is not the farewell: it
+            // is not taken (an unanswered pairing does not survive the app).
+            let late = try? ControlMessage(.pairOK, [.number("pairing", 2), .number("wipe", 0)])
+            lab.passes = { _, _ in true }
+            let unknown = phone.count(.unknownSender)
+            lab.assistant.run([late.flatMap { lab.assistant.machine.transmission($0, to: phone.key.hex, now: lab.now) }].compactMap { $0 }, lab)
+            lab.settle()
+            let notPaired = phone.machine.currentPhase == .unpaired && phone.count(.unknownSender) == unknown + 1 && phone.pairedCount == 1
+            let ended = phone.unpairedCount
+            removed(lab, erase: erase)
+            log.check("RE39 the app was restarted while its pairing request was unanswered (the secret is gone and is not restored; the phone asks for nothing and a late `pair_ok` is not taken), then the computer removes the phone \(erase ? "with erase: the farewell is taken and the chat of the earlier pairing is erased, once" : "plainly: the farewell is taken and the chat of the earlier pairing stays"); the file names no assistant afterwards",
+                      waits && leftover && notPaired && phone.machine.currentPhase == .unpaired && phone.unpairedCount == ended + 1
+                          && phone.machine.assistant == nil && phone.erased == (erase ? 1 : 0)
+                          && phone.stored == (erase ? [] : ["della prima volta"]) && !phone.machine.mustErase,
+                      "waits \(waits) leftover \(leftover) notPaired \(notPaired) unpaired \(phone.unpairedCount - ended) erased \(phone.erased) stored \(phone.stored)")
+        }
+        // Only the assistant the file names, and only its farewell in a
+        // stored wrap: the same message outside one is not taken.
+        let lab = Lab("re-leftover-shape")
+        let phone = lab.phones[0]
+        let waits = pairedOnTheComputerOnly(lab, label: "re-leftover-shape-second-key")
+        phone.start(lab)
+        lab.plugIn(1)
+        lab.settle()
+        let unknown = phone.count(.unknownSender)
+        if let message = try? ControlMessage(.unpaired, [.flag("erase", true)]),
+           let rumor = try? LinkEnvelope(body: .control(message), sentAt: lab.now).rumor(from: lab.assistant.secret.publicKey, to: phone.key) {
+            lab.publish(Transmission(recipient: phone.key, rumor: rumor, delivery: .ephemeral), author: lab.assistant.secret, from: 0, anyway: true)
+            lab.settle()
+        }
+        log.check("RE40 a farewell that does not travel as a farewell does (outside a stored wrap) is not taken by a phone whose file names the assistant and no pairing: nothing is erased",
+                  waits && phone.count(.unknownSender) == unknown + 1 && phone.erased == 0 && phone.stored == ["della prima volta"]
+                      && phone.machine.assistant != nil,
+                  "unknown \(phone.count(.unknownSender) - unknown) erased \(phone.erased)")
+    }
+
+    /// The phone's own forget while its request to be paired is unanswered.
+    private static func removalForgetWhilePairing(_ log: CheckLog) {
+        for restarted in [false, true] {
+            let lab = Lab("re-pending-forget-\(restarted)")
+            let phone = lab.phones[0]
+            let waits = pairedOnTheComputerOnly(lab, label: "re-pending-forget-\(restarted)-second-key")
+            if restarted {
+                phone.start(lab)
+                lab.plugIn(1)
+                lab.settle()
+            }
+            phone.run(phone.machine.forget(erase: true, now: lab.now), lab)
+            lab.settle()
+            log.check("RE41 'forget' with erase while the request to be paired is unanswered\(restarted ? ", after a restart of the app" : ""): the duty to erase the chat of that assistant is in the save that ends the request, and the chat the phone kept from an earlier pairing is erased, once",
+                      waits && phone.machine.currentPhase == .unpaired && phone.machine.assistant == nil && phone.erased == 1
+                          && phone.stored.isEmpty && !phone.machine.mustErase,
+                      "waits \(waits) phase \(phone.machine.currentPhase) erased \(phone.erased) stored \(phone.stored)")
+        }
+        let lab = Lab("re-pending-forget-plain")
+        let phone = lab.phones[0]
+        let waits = pairedOnTheComputerOnly(lab, label: "re-pending-forget-plain-second-key")
+        let sent = phone.transmitted.count
+        phone.run(phone.machine.forget(now: lab.now), lab)
+        lab.settle()
+        lab.advance(400)
+        log.check("RE42 a plain 'forget' while the request is unanswered: the request ends, the chat stays, nothing is erased; the assistant is told nothing (stated: the computer goes on listing a phone that left, until it is removed there)",
+                  waits && phone.machine.currentPhase == .unpaired && phone.erased == 0 && phone.stored == ["della prima volta"]
+                      && phone.transmitted.count == sent && lab.assistant.machine.devices.count == 1,
+                  "waits \(waits) phase \(phone.machine.currentPhase) sent \(phone.transmitted.count - sent) devices \(lab.assistant.machine.devices.count)")
     }
 
     /// The bytes: a plain farewell is what it was before this stage.
@@ -399,16 +618,20 @@ extension BrigliaLinkSelfCheck {
         lab.pair()
         lab.post("uno")
         let assistantBefore = phone.machine.assistant?.hex
-        // The phone is away when the user types: the item waits.
+        // The phone is away when the user types: the items wait. One is a
+        // short text, the other is long enough to travel in parts: each
+        // part is an item of its own in the file, under the text's one id.
         lab.cut(1)
         lab.say("non ancora risposto")
+        lab.say(String(repeating: "lungo abbastanza da viaggiare in parti. ", count: 3_000))
         let waiting = phone.machine.unansweredItemIDs
+        let parts = phone.machine.unanswered
         lab.mend(1)
         lab.session()
-        log.check("RE16 the app can ask which of its items the assistant has not answered: the one that waits, once, by its id; none once it is answered",
-                  waiting.count == 1 && phone.machine.unanswered == 0 && phone.machine.unansweredItemIDs.isEmpty
-                      && !phone.states(of: waiting.first ?? "").isEmpty,
-                  "waiting \(waiting) unanswered \(phone.machine.unanswered) states \(phone.states(of: waiting.first ?? ""))")
+        log.check("RE16 the app can ask which of its items the assistant has not answered: each text that waits, once, by its id (a text that travels in parts is several items under one id, and is named once); none once they are answered",
+                  waiting.count == 2 && Set(waiting).count == 2 && parts > 2 && phone.machine.unanswered == 0
+                      && phone.machine.unansweredItemIDs.isEmpty && waiting.allSatisfy { !phone.states(of: $0).isEmpty },
+                  "waiting \(waiting) items \(parts) unanswered \(phone.machine.unanswered) states \(waiting.map { phone.states(of: $0) })")
         removed(lab, erase: false)
         _ = phone.newKey(label: "re-again-second-key")
         lab.plugIn(1)
