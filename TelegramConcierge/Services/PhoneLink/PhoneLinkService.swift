@@ -872,7 +872,11 @@ final class PhoneLinkService: ChatChannel {
     }
 
     /// The number of the offer that is open now; 0 when none is, or when
-    /// the open one was made by an earlier process (its surface is gone).
+    /// the open one's number is not known: it was made by an earlier
+    /// process, or before the link was last recovered from its files. (A
+    /// surface that showed that code may still be there: it stops showing
+    /// it and says the code is no longer tracked, although the code may
+    /// still be good.)
     var openOfferSerial: Int {
         guard started, pause == nil, let link = machine, link.pairingIsOpen(now: clock.now()) else { return 0 }
         return openOffer

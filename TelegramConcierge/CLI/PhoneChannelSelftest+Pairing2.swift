@@ -232,10 +232,13 @@ final class MenuPhoneStandIn {
     var nextReply: [String: Any]?
     /// The number of the offer that is open (stage S6, second session).
     var serial = 0
+    /// False: the assistant recovered its phone link from its files and
+    /// no longer knows the number of the code that is open.
+    var serialKnown = true
 
     func status() -> [String: Any] {
-        ["available": true, "phones": phones, "known": true, "pairing_open": pairingOpen, "pairing_serial": pairingOpen ? serial : 0,
-         "erase_owed": 0]
+        ["available": true, "phones": phones, "known": true, "pairing_open": pairingOpen,
+         "pairing_serial": pairingOpen && serialKnown ? serial : 0, "erase_owed": 0]
     }
 
     func answer(_ request: [String: Any]) -> [String: Any] {
@@ -305,8 +308,8 @@ extension PhoneChannelSelftest {
     @MainActor
     private static func menuPhoneRevoked(
         _ interfere: @escaping @Sendable (MenuAuthoritySeam, MenuWorkflow) -> Void
-    ) async -> (refused: Int, changes: [String], pageKept: Bool, interfered: Int, detail: String) {
-        var refused = 0, interfered = 0, pageKept = true
+    ) async -> (refused: Int, changes: [String], pageKept: Bool, interfered: Int, ordered: Int, detail: String) {
+        var refused = 0, interfered = 0, ordered = 0, pageKept = true
         var changes: [String] = [], detail: [String] = []
         for action in ["phone_pair", "phone_pair_cancel", "phone_remove", "phone_reset"] {
             let assistant = MenuPhoneStandIn()
@@ -320,9 +323,20 @@ extension PhoneChannelSelftest {
             if action != "phone_pair" { _ = menu.phoneAction("phone_pair", [:]) }
             let before = assistant.requests.count
             let shown = menu.phoneCode != nil
+            // The three points, written down as they happen: the request
+            // is admitted (the first check after `arm()`), its authority is
+            // taken away (`interfere` notes it when it has run), and the
+            // deferred action asks before it changes anything (every later
+            // check). The order is asserted, not assumed.
             menu.validity.authCheck = { [weak menu] generation in
+                if seam.fire() {
+                    guard generation == seam.current else { throw PageAuthorizer.Superseded() }
+                    seam.note("admitted")
+                    if let menu { interfere(seam, menu) }
+                    return
+                }
+                seam.note("action")
                 guard generation == seam.current else { throw PageAuthorizer.Superseded() }
-                if seam.fire(), let menu { interfere(seam, menu) }
             }
             seam.arm()
             let reply = await menu.handle(["action": action, "id": "0a0b0c0d", "name": "iPhone", "erase": true], generation: 1)
@@ -331,11 +345,12 @@ extension PhoneChannelSelftest {
             let made = assistant.requests[before...].compactMap { $0["action"] as? String }.filter { $0 != "status" }
             if reply == nil { refused += 1 }
             if seam.order.contains("interfered") { interfered += 1 }
+            if Array(seam.order.prefix(3)) == ["admitted", "interfered", "action"] { ordered += 1 }
             if (menu.phoneCode != nil) != shown { pageKept = false }
             changes += made
             detail.append("\(action): reply \(reply == nil ? "none" : "given") changes \(made) order \(seam.order)")
         }
-        return (refused, changes, pageKept, interfered, detail.joined(separator: "; "))
+        return (refused, changes, pageKept, interfered, ordered, detail.joined(separator: "; "))
     }
 
     @MainActor
@@ -348,7 +363,7 @@ extension PhoneChannelSelftest {
             seam.note("interfered")
         }
         log.check("ME10 a phone request of the page whose link is replaced after it was admitted and before its task runs changes nothing in the assistant: pair, cancel, remove and reset each get no answer, make no request that changes anything, and leave the page's own code as it was",
-                  rotated.refused == 4 && rotated.changes.isEmpty && rotated.pageKept && rotated.interfered == 4, rotated.detail)
+                  rotated.refused == 4 && rotated.changes.isEmpty && rotated.pageKept && rotated.interfered == 4 && rotated.ordered == 4, rotated.detail)
         // The page is closed or the menu shuts down in between (every
         // ticket is voided), with the link's generation unchanged: a ticket
         // taken when the task runs would be of the new epoch, and valid.
@@ -358,13 +373,14 @@ extension PhoneChannelSelftest {
                 seam.note("interfered")
             }
         }
-        log.check("ME11 the same when every ticket of the menu is voided in between (the page closed, the menu shutting down) and the link's generation is unchanged: the request acts on the ticket it was admitted under, not on one taken when its task runs",
-                  voided.refused == 4 && voided.changes.isEmpty && voided.pageKept && voided.interfered == 4, voided.detail)
+        log.check("ME11 the same when every ticket of the menu is voided in between (the page closed, the menu shutting down) and the link's generation is unchanged: the request acts on the ticket it was admitted under, not on one taken when its task runs; the three points happened in this order for each request: admitted, voided, the deferred action's check",
+                  voided.refused == 4 && voided.changes.isEmpty && voided.pageKept && voided.interfered == 4 && voided.ordered == 4, voided.detail)
         // The control: with its authority intact each request reaches the
         // assistant, once, through the same path.
         let intact = await menuPhoneRevoked { seam, _ in seam.note("interfered") }
         log.check("ME12 the control: through the same path, with the link and the tickets as they were, each of the four requests is answered and makes its one change in the assistant",
-                  intact.refused == 0 && intact.changes == ["pair", "pair_cancel", "unpair", "reset"] && intact.interfered == 4, intact.detail)
+                  intact.refused == 0 && intact.changes == ["pair", "pair_cancel", "unpair", "reset"] && intact.interfered == 4 && intact.ordered == 4,
+                  intact.detail)
         // Stated, not a guard: nothing of the menu's own end cancels a code.
         let assistant = MenuPhoneStandIn()
         var live = MenuEnvironment()
@@ -422,7 +438,7 @@ extension PhoneChannelSelftest {
         _ = menu.phoneAction("phone_pair", [:])
         assistant.pairingOpen = false
         let ended = menu.phoneStatus()
-        log.check("ME5 a code that ended without a new phone (it ran out, or another code replaced it) is taken off the page and said",
+        log.check("ME5 a code that ended without a new phone (it ran out, was used up or cancelled: no code is open) is taken off the page and said as ended",
                   ended?["code_ended"] as? Bool == true && ended?["code"] == nil && menu.phoneCode == nil)
         _ = menu.phoneAction("phone_pair", [:])
         _ = menu.phoneAction("phone_pair_cancel", [:])
@@ -442,6 +458,27 @@ extension PhoneChannelSelftest {
                     && assistant.serial == mine + 1
                     && assistant.requests.filter { $0["action"] as? String == "pair_cancel" }.count == cancelsBefore,
                   "mine \(mine) serial \(assistant.serial) replaced \(String(describing: replaced?["code_ended"])) open \(assistant.pairingOpen)")
+        // The assistant recovered its phone link from its files (a save
+        // reported a failure) or was started again: a code is open and its
+        // number is not known any more. The page's code may still be good.
+        _ = menu.phoneAction("phone_pair", [:])
+        let shownAgain = menu.phoneStatus()?["code"] != nil
+        assistant.serialKnown = false
+        let untracked = menu.phoneStatus()
+        let once = menu.phoneStatus()
+        assistant.serialKnown = true
+        log.check("ME14 when the assistant no longer knows the number of the code that is open (it recovered its phone link from its files, or was started again) the page stops showing its code and says that the code is no longer tracked, once; it does not say that the code ended",
+                  shownAgain && untracked?["code_untracked"] as? Bool == true && untracked?["code_ended"] == nil && untracked?["code"] == nil
+                    && menu.phoneCode == nil && assistant.pairingOpen && once?["code_untracked"] == nil,
+                  "\(String(describing: untracked?["code_untracked"])) \(String(describing: untracked?["code_ended"]))")
+        typealias Wait = PhoneCommand.WaitVerdict
+        log.check("ME15 briglia phone pair, while it waits: a code that is open under its own number is waited for; one that is no longer open, or open under another number, ended; one that is open with no number known is said as no longer tracked, in words that do not call it invalid",
+                  PhoneCommand.waitVerdict(open: true, openSerial: 7, mine: 7) == Wait.waiting
+                    && PhoneCommand.waitVerdict(open: false, openSerial: 0, mine: 7) == Wait.ended
+                    && PhoneCommand.waitVerdict(open: true, openSerial: 8, mine: 7) == Wait.ended
+                    && PhoneCommand.waitVerdict(open: true, openSerial: 0, mine: 7) == Wait.untracked
+                    && PhoneCommand.untrackedCodeWords.contains("no longer tracked") && PhoneCommand.untrackedCodeWords.contains("may still work")
+                    && !PhoneCommand.untrackedCodeWords.contains("no longer valid"))
         assistant.pairingOpen = false
         let erased = menu.phoneAction("phone_remove", ["id": "0a0b0c0d", "name": "iPhone", "erase": true])
         let sent = assistant.requests.last

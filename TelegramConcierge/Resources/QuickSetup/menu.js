@@ -380,6 +380,9 @@
     } else if (P.code_ended) {
       local.phone = { notice: { kind: 'info', text: T('The code is no longer valid. Make a new one to pair a phone.', 'Il codice non è più valido. Creane uno nuovo per abbinare un telefono.') } };
       kids[2] = notice('phone');
+    } else if (P.code_untracked) {
+      local.phone = { notice: { kind: 'info', text: T('This code is no longer tracked here, so it is not shown any more. Make a new one to pair a phone.', 'Questo codice non è più seguito qui, quindi non viene più mostrato. Creane uno nuovo per abbinare un telefono.') } };
+      kids[2] = notice('phone');
     }
     if (P.code) {
       var left = P.code.seconds_left || 0;

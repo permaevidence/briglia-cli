@@ -117,6 +117,32 @@ struct PhoneCommand: AsyncParsableCommand {
         }
     }
 
+    /// What the wait makes of the assistant's status.
+    enum WaitVerdict: Equatable {
+        /// This command's code is the open one.
+        case waiting
+        /// No code is open (it ran out, was used up or cancelled), or
+        /// another surface made a newer code, which ended this one: a
+        /// phone that appears from now on is not this command's.
+        case ended
+        /// A code is open and the assistant no longer knows its number (it
+        /// recovered its phone link from its files, or was started again).
+        /// Whether it is this command's cannot be told from here, so it is
+        /// not said as "no longer valid".
+        case untracked
+    }
+
+    static func waitVerdict(open: Bool, openSerial: Int, mine: Int) -> WaitVerdict {
+        guard open else { return .ended }
+        if openSerial == 0 { return .untracked }
+        return openSerial == mine ? .waiting : .ended
+    }
+
+    /// What the wait says when the assistant lost track of which code is
+    /// open (not an expiry and not a replacement: the code may still work).
+    static let untrackedCodeWords =
+        "This code is no longer tracked here. It may still work until its ten minutes are over; to be sure, run briglia phone pair again for a new one."
+
     private func pair() async throws {
         guard let before = Self.ask(["action": "status"]) else { throw ExitCode(1) }
         let known = Set(Self.phones(before).map(\.id))
@@ -137,7 +163,7 @@ struct PhoneCommand: AsyncParsableCommand {
         guard !noWait else { return }
         let expires = (reply["expires_at"] as? NSNumber)?.doubleValue ?? Date().timeIntervalSince1970 + 600
         let serial = (reply["serial"] as? NSNumber)?.intValue ?? 0
-        while Date().timeIntervalSince1970 < expires {
+        wait: while Date().timeIntervalSince1970 < expires {
             try? await Task.sleep(nanoseconds: 2_000_000_000)
             guard let now = Self.ask(["action": "status"], timeout: 5) else { throw ExitCode(1) }
             if let joined = Self.phones(now).first(where: { !known.contains($0.id) }) {
@@ -145,10 +171,18 @@ struct PhoneCommand: AsyncParsableCommand {
                 return
             }
             let status = now["status"] as? [String: Any] ?? [:]
-            if status["pairing_open"] as? Bool != true { break }
-            // Another surface made a newer code: this one is dead, and a
-            // phone that appears from now on is not this command's.
-            if ((status["pairing_serial"] as? NSNumber)?.intValue ?? 0) != serial { break }
+            switch Self.waitVerdict(
+                open: status["pairing_open"] as? Bool == true, openSerial: (status["pairing_serial"] as? NSNumber)?.intValue ?? 0,
+                mine: serial)
+            {
+            case .waiting:
+                continue
+            case .untracked:
+                print(Self.untrackedCodeWords)
+                throw ExitCode(1)
+            case .ended:
+                break wait
+            }
         }
         print("The code is no longer valid. Run briglia phone pair again for a new one.")
         throw ExitCode(1)

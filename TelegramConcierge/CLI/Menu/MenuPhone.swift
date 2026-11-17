@@ -5,11 +5,16 @@ struct MenuPhoneCode {
     let payload: String
     let expiresAt: Int64
     let qr: [String]
-    /// The phones that were paired when the code was made (their ids): a
-    /// new one in the list is the phone that used it.
+    /// The phones that were paired when the code was made (their ids). A
+    /// phone that appears in the list while the code is showing is
+    /// reported as paired; whose code it used is not known (another
+    /// surface's newer code may have paired it).
     let before: [String]
     /// The offer's number in the running assistant: the code is shown
-    /// only while that offer is the open one.
+    /// only while the assistant says that offer is the open one. The
+    /// number says which offer is open; it is not an identity of a
+    /// completed pairing, and the assistant forgets it at every recovery
+    /// of its phone link (the code may then still be good).
     var serial = 0
 }
 
@@ -43,16 +48,28 @@ extension MenuWorkflow {
         if let code = phoneCode {
             let open = out["pairing_open"] as? Bool ?? false
             let ids = ((out["phones"] as? [[String: Any]]) ?? []).compactMap { $0["id"] as? String }
+            let serial = (out["pairing_serial"] as? NSNumber)?.intValue ?? 0
             if let joined = ids.first(where: { !code.before.contains($0) }) {
-                // The code was used: the page says which phone it was.
+                // A phone appeared while the code was showing: the page
+                // says which phone was paired. (Not a statement about
+                // whose code it used: see `MenuPhoneCode.before`.)
                 phoneCode = nil
                 out["just_paired"] = joined
-            } else if !open || Int64(now().timeIntervalSince1970) >= code.expiresAt
-                        || ((out["pairing_serial"] as? NSNumber)?.intValue ?? 0) != code.serial {
-                // Run out, cancelled, or ended by a newer code that another
-                // surface made: this page's code is dead and is not shown.
+            } else if !open || Int64(now().timeIntervalSince1970) >= code.expiresAt || (serial != 0 && serial != code.serial) {
+                // Run out, cancelled, used up, or ended by a newer code
+                // that another surface made: this page's code is dead and
+                // is not shown.
                 phoneCode = nil
                 out["code_ended"] = true
+            } else if serial != code.serial {
+                // A code is open and the assistant no longer knows its
+                // number (it recovered its phone link from its files, or
+                // was started again): this page cannot tell whether the
+                // open code is the one it shows. It stops showing it and
+                // says that, not that the code is dead: after a save that
+                // failed with the file as it was, the code is still good.
+                phoneCode = nil
+                out["code_untracked"] = true
             } else {
                 out["code"] = ["payload": code.payload, "expires_at": code.expiresAt, "qr": code.qr,
                                "seconds_left": max(0, code.expiresAt - Int64(now().timeIntervalSince1970))] as [String: Any]

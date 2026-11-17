@@ -150,6 +150,16 @@ const words = {
       check(`${lang}: a phone used the code — the page says which one`, s.text().includes(w.paired), s.text().slice(0, 300));
     }
     {
+      const ended = await session({ posts: [], status: () => baseStatus(lang, true, { running: true, phones: [], known: true, pairing_open: false, code_ended: true }), act: () => ({}) });
+      const validWords = lang === 'en' ? 'The code is no longer valid' : 'Il codice non è più valido';
+      const trackedWords = lang === 'en' ? 'no longer tracked here' : 'non è più seguito qui';
+      check(`${lang}: a code that ended (ran out, used up, cancelled, replaced) — the page says it is no longer valid and offers a new one`,
+            ended.text().includes(validWords) && !ended.text().includes(trackedWords) && !!ended.el('phone-pair'), ended.text().slice(0, 300));
+      const lost = await session({ posts: [], status: () => baseStatus(lang, true, { running: true, phones: [], known: true, pairing_open: true, code_untracked: true }), act: () => ({}) });
+      check(`${lang}: a code the assistant no longer tracks (it recovered its phone link) — the page says so and does not call the code invalid`,
+            lost.text().includes(trackedWords) && !lost.text().includes(validWords) && !lost.el('phone-qr'), lost.text().slice(0, 300));
+    }
+    {
       const s = await session({ posts: [], status: () => baseStatus(lang, true, { running: true, phones: PHONES, known: true, pairing_open: false, held: 'restoring' }), act: () => ({}) });
       const pair = s.el('phone-pair'), remove = s.el('phone-remove-0a0b0c0d'), reset = s.el('phone-reset');
       check(`${lang}: while Briglia replaces its memory every phone button is off`, !!pair && 'disabled' in pair.attrs && !!remove && 'disabled' in remove.attrs && !!reset && 'disabled' in reset.attrs);

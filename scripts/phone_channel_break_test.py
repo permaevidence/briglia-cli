@@ -40,6 +40,7 @@ QR = "TelegramConcierge/Utilities/QRCode.swift"
 MENUPHONE = "TelegramConcierge/CLI/Menu/MenuPhone.swift"
 MENUWORKFLOW = "TelegramConcierge/CLI/Menu/MenuWorkflow.swift"
 CATALOG = "TelegramConcierge/Utilities/CredentialCatalog.swift"
+PHONECOMMAND = "TelegramConcierge/CLI/PhoneCommand.swift"
 COMMAND = "__phone-channel-selftest"
 
 ENTRY = "        guard started else { return .refused(.stopped) }\n        guard usable(), var link = machine else { return .refused(.filesNotKnown) }\n"
@@ -529,7 +530,7 @@ BREAKS = [
     ("P38 a surface that ends its own offer ends whatever offer is open", "PH4", SERVICE,
      "        if let serial, serial != openOffer { return }\n", "", "host-pairing2"),
     ("P39 the menu page goes on showing a code that a newer one ended", "ME9", MENUPHONE,
-     "            } else if !open || Int64(now().timeIntervalSince1970) >= code.expiresAt\n                        || ((out[\"pairing_serial\"] as? NSNumber)?.intValue ?? 0) != code.serial {\n",
+     "            } else if !open || Int64(now().timeIntervalSince1970) >= code.expiresAt || (serial != 0 && serial != code.serial) {\n",
      "            } else if !open || Int64(now().timeIntervalSince1970) >= code.expiresAt {\n", "menu-phone"),
     ("P40 the relay connections stay for ever when nothing is left to hear", "PH6", SERVICE,
      "        flush()\n        unplugIfIdle()\n", "        flush()\n", "host-pairing2"),
@@ -584,6 +585,11 @@ BREAKS = [
      "        // used, runs out or is replaced.\n        openOffer = 0\n", "        // used, runs out or is replaced.\n", "host-pairing2"),
     ("P62 a code whose save failed is said in the words of a save that changed nothing", "MQ9", PAIRING,
      "        case .failure(.storage):\n", "        case .failure(.storage) where false:\n", "manager-pairing2"),
+    # ---- stage S7, step 0 (Codex's notes on S6, round 2)
+    ("P63 a code whose number the assistant no longer knows is said by the page as no longer valid", "ME14", MENUPHONE,
+     "|| (serial != 0 && serial != code.serial) {\n", "|| serial != code.serial {\n", "menu-phone"),
+    ("P64 briglia phone pair says a code whose number the assistant no longer knows has ended", "ME15", PHONECOMMAND,
+     "        if openSerial == 0 { return .untracked }\n", "", "menu-phone"),
 ]
 
 
