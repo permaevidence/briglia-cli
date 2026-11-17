@@ -678,9 +678,9 @@ BREAKS = [
     ('N7 with the switch off a phone file that cannot be read does not stop the wipe', 'WM9', LIFE,
      '            case .unreadable(let file):\n                return .refused(',
      '            case .unreadable(let file):\n                if !file.isEmpty { return .done(note: nil) }\n                return .refused(', 'manager-wipe'),
-    ('N8 with no phone key the wipe is refused', 'WM7', LIFE,
-     '        case .refused(.filesNotKnown), .refused(.stopped):\n            return .refused(Self.phoneWipeFilesWords)\n        case .refused(.storage):',
-     '        case .refused(.filesNotKnown), .refused(.stopped), .taken:\n            return .refused(Self.phoneWipeFilesWords)\n        case .refused(.storage):', 'manager-wipe'),
+    ('N8 with a phone link that has no key (after a reset) the wipe is refused', 'WM7', LIFE,
+     '        guard let link = phoneLink else { return nil }\n        return link.canWipeNow ? nil : Self.phoneWipeFilesWords\n',
+     '        guard let link = phoneLink, link.snapshot().pause == nil else { return phoneLink == nil ? nil : Self.phoneWipeFilesWords }\n        return link.canWipeNow ? nil : Self.phoneWipeFilesWords\n', 'manager-wipe'),
     ("N9 a Mind export carries the phone link's outgoing log", 'MI1', MINDEXPORT,
      '            "todos.json"\n        ] {\n            try copyItemIfExists(',
      '            "todos.json",\n            "phone-outbox.json"\n        ] {\n            try copyItemIfExists(', 'manager-mind'),
@@ -765,6 +765,9 @@ BREAKS = [
     ('N36 after a reset every reply for the app chat is held back, also to a message of the new phone', 'RQ3', LIFE,
      '        return !isProtectedPhoneCarrier(question)\n',
      '        return phoneCarriersReleasedThrough != nil\n', 'manager-life'),
+    ("N37 without a phone link the hook before an exec marks the process's sockets all the same", 'XL1', LIFE,
+     '        guard let service = phoneLink else { return }\n        await service.settleBeforeExit(',
+     '        guard let service = phoneLink else {\n            phoneSocketsMarkedAtExit += PhoneLinkService.markInternetSocketsCloseOnExec()\n            return\n        }\n        await service.settleBeforeExit(', 'manager-life'),
 ]
 
 
