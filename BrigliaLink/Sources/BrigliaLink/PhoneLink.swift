@@ -408,14 +408,20 @@ public struct PhoneLink {
     /// assistant continues below it). `erase: true` is the app's explicit
     /// "forget and delete the chat": the duty to erase it is saved in the
     /// same write that ends the pairing, so a crash right after cannot
-    /// leave the chat behind. Either way an erase that is already owed (a
-    /// wipe, a "Remove and erase" that arrived) stays owed: a forget never
-    /// cancels it.
+    /// leave the chat behind. That holds for a request to be paired too
+    /// (answered or not): the phone may hold a chat of an earlier pairing
+    /// with the assistant the file names. Either way an erase that is
+    /// already owed (a wipe, a "Remove and erase" that arrived) stays
+    /// owed: a forget never cancels it.
+    ///
+    /// The assistant is told only by a phone that knows it is paired. One
+    /// that still waits for its `pair_ok` says nothing: its request may
+    /// yet be on its way, and would pair the key after any farewell.
     public mutating func forget(erase: Bool = false, now: LinkTime) -> [PhoneEffect] {
         let farewell = phase == .paired ? (try? ControlMessage(.unpair)).flatMap { transmission($0, now: now) } : nil
         var next = Document()
         next.duties = document.duties
-        if erase, document.paired, let chat = document.assistant, !LinkText.list(next.duties, has: chat) { next.duties.append(chat) }
+        if erase, let chat = document.assistant, !LinkText.list(next.duties, has: chat) { next.duties.append(chat) }
         guard save(next) else { return [] }
         return [farewell, .unpaired].compactMap { $0 } + start()
     }
@@ -582,6 +588,17 @@ public struct PhoneLink {
     public mutating func receive(
         _ opened: LinkIntake.Opened, now: LinkTime, entropy: inout some LinkEntropySource
     ) -> [PhoneEffect] {
+        if phase == .unpaired {
+            // The file still names an assistant and no pairing: a request
+            // to be paired that was not answered before the app ended (its
+            // secret was never stored, and is not restored). The assistant
+            // may have taken that request all the same, and have removed
+            // this phone since. Its farewell is the one thing read here.
+            guard document.assistant != nil, admitsSigner(opened.signer), let message = farewell(in: opened) else {
+                return [.counted(.unknownSender)]
+            }
+            return ended(by: message)
+        }
         // Only the assistant, whatever a tag says.
         guard phase == .paired || phase == .pairing, admitsSigner(opened.signer) else { return [.counted(.unknownSender)] }
         let envelope = opened.envelope
@@ -589,22 +606,13 @@ public struct PhoneLink {
             guard let transport = message.transport(sentBy: .assistant), transport != .numbered,
                   (transport == .durable) == opened.stored else { return [.counted(.refusedShape)] }
             if message.type == .pairOK { return pairOK(message, now: now, entropy: &entropy) }
+            // The farewell is taken while the phone still waits for its
+            // `pair_ok` too: the assistant commits a pairing before the
+            // phone has the answer, so it can remove a phone that does not
+            // know yet that it was paired (the answer was lost).
+            if message.type == .unpaired { return ended(by: message) }
             guard phase == .paired else { return [.counted(.notReconciled)] }
             if message.type == .hello { return hello(message, now: now, entropy: &entropy) }
-            if message.type == .unpaired {
-                // The pairing ends; erasing that is owed stays owed. With
-                // `erase` (the computer's "Remove and erase") the chat of
-                // this assistant goes too: the duty is in the save that
-                // ends the pairing, as for the app's own "forget and delete
-                // the chat". Without it the chat stays on the phone.
-                var next = Document()
-                next.duties = document.duties
-                if message.flag("erase") == true, let chat = document.assistant, !LinkText.list(next.duties, has: chat) {
-                    next.duties.append(chat)
-                }
-                guard save(next) else { return [] }
-                return [.unpaired] + start()
-            }
             if message.type == .wipe {
                 // Not believed by itself: a session tells the truth.
                 guard (message.number("gen") ?? 0) > document.generation else { return [] }
@@ -635,6 +643,30 @@ public struct PhoneLink {
             waiting[number] = envelope
         }
         return drain()
+    }
+
+    /// The assistant's farewell, if that is what was opened: `unpaired`
+    /// outside the numbered stream, in a stored wrap.
+    private func farewell(in opened: LinkIntake.Opened) -> ControlMessage? {
+        guard case .control(let message) = opened.envelope.body, opened.envelope.number == nil, message.type == .unpaired,
+              message.transport(sentBy: .assistant) == .durable, opened.stored else { return nil }
+        return message
+    }
+
+    /// The farewell of the assistant the file names ends whatever the file
+    /// holds for it: a pairing, or a request to be paired, answered or
+    /// not. Erasing that is owed stays owed. With `erase` (the computer's
+    /// "Remove and erase") the chat of this assistant goes too: the duty
+    /// is in the save that ends the pairing, as for the app's own "forget
+    /// and delete the chat". Without it the chat stays on the phone.
+    private mutating func ended(by message: ControlMessage) -> [PhoneEffect] {
+        var next = Document()
+        next.duties = document.duties
+        if message.flag("erase") == true, let chat = document.assistant, !LinkText.list(next.duties, has: chat) {
+            next.duties.append(chat)
+        }
+        guard save(next) else { return [] }
+        return [.unpaired] + start()
     }
 
     /// The assistant's `sync`: it echoes our challenge of the session
