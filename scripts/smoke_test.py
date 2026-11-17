@@ -753,6 +753,19 @@ def main():
           and result.stdout.count("phone channel checks passed") == 2,
           ("\n".join(failed[:6]) or (result.stdout + result.stderr).strip()[-600:]))
 
+    # 3c5-quater-ter-quater. /deleteuserdata with a paired phone, its process
+    # really killed (SIGKILL) at the commit point of the phone link's wipe
+    # generation, before the first deletion; a second process over the same
+    # scratch home is the assistant that starts afterwards (phone channel
+    # stage S7). Not among the groups of the plain run above: its first
+    # child does not end with a summary.
+    result = run_selftest([os.path.abspath(ADA), "__phone-channel-selftest", "--only", "manager-kill"],
+                          capture_output=True, text=True, timeout=300)
+    failed = [line for line in result.stdout.splitlines() if line.startswith("✖")]
+    check("phone-channel-selftest: a process killed at the wipe's commit point", result.returncode == 0 and not failed
+          and "ended by SIGKILL" in result.stdout and "All 1 phone channel checks passed" in result.stdout,
+          ("\n".join(failed[:6]) or (result.stdout + result.stderr).strip()[-600:]))
+
     # 3c5-quater-quater. /status never lists unknown-charge incidents; one
     # "Paid work paused" line only with a spending limit while paid work is
     # paused; /spend keeps the full list. Private scratch home.
