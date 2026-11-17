@@ -46,6 +46,7 @@ BARRIER = S + "ConversationManager+UpgradeBarrier.swift"
 MODEL = S + "ConversationManager+ModelCommands.swift"
 MINDEXPORT = S + "MindExportService.swift"
 SERVICEUNIT = "TelegramConcierge/CLI/ServiceCommand.swift"
+UPGRADESERVICE = "TelegramConcierge/CLI/UpgradeService.swift"
 PROFILES = "TelegramConcierge/CLI/ProfilesCommand.swift"
 COMMAND = "__phone-channel-selftest"
 
@@ -768,6 +769,25 @@ BREAKS = [
     ("N37 without a phone link the hook before an exec marks the process's sockets all the same", 'XL1', LIFE,
      '        guard let service = phoneLink else { return }\n        await service.settleBeforeExit(',
      '        guard let service = phoneLink else {\n            phoneSocketsMarkedAtExit += PhoneLinkService.markInternetSocketsCloseOnExec()\n            return\n        }\n        await service.settleBeforeExit(', 'manager-life'),
+    # ---- stage S7, second session
+    ('N38 a fifth path ends in the exec, outside the folder XL11 reads and without the hook', 'XL12', UPGRADESERVICE,
+     '    @MainActor\n    static func restartNow() -> Never {\n',
+     '    @MainActor\n    static func restartAgain() -> Never { restartNow() }\n\n    @MainActor\n    static func restartNow() -> Never {\n', 'manager-life'),
+    ('N39 a new place replaces the process image, in a file that is not declared', 'XL12', SERVICEUNIT,
+     '    static func phoneUnitLine(_ on: Bool) -> String {\n',
+     '    static func again() { execv("/usr/bin/true", [nil]) }\n\n    static func phoneUnitLine(_ on: Bool) -> String {\n', 'manager-life'),
+    ("N40 a wipe whose phone commit could not be confirmed goes on and deletes", 'WM10', LIFE,
+     '        case .unknown:\n            return .notKnown("the phone link could not confirm',
+     '        case .unknown:\n            return .done(note: "the phone link could not confirm', 'manager-wipe'),
+    ("N41 the wipe does not look at the phone link again before it marks the replacement", 'WM11', PERSISTENCE,
+     '        if let why = await phoneLinkQuietForReplacement(timeoutSeconds: Self.phoneWipeQuietSecondsForTesting ?? 10) {\n            await restartEmailPollingAfterAbortedWipe()\n            return ["ABORTED: \\(why) — nothing was deleted; try again in a moment"]\n        }\n',
+     '', 'manager-wipe'),
+    ("N42 the phone link's generation is not yet on disk at the point where the process is killed (the commit comes after it)", 'KX1', PERSISTENCE,
+     ('        if let hook = Self.wipeAfterPhoneCommitForTesting { await hook() }\n\n        // Past the last abort point:',
+      '        switch commitPhoneWipe() {\n        case .done(let note):\n'),
+     ('\n        // Past the last abort point:',
+      '        if let hook = Self.wipeAfterPhoneCommitForTesting { await hook() }\n        switch commitPhoneWipe() {\n        case .done(let note):\n'),
+     'manager-kill'),
 ]
 
 
