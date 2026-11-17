@@ -251,6 +251,13 @@ REVIEWED_DEFAULTS_DELTAS = {
     # link to ask). New key; no existing key is touched, and a conversation
     # with no phone message never reaches either access.
     "TelegramConcierge/Services/ConversationManager+PhonePairing.swift:defaults": (None, 2),
+    # Phone channel stage S7 (BRIGLIA_APP_PLAN §30 row 15): a Mind import
+    # moves the same mark past the messages of phones that came with the
+    # archive (one write, in `releaseImportedPhoneCarriers`, reached only
+    # when the imported conversation holds a message whose origin is the app
+    # chat). The same key as stage S6's; no existing key is touched, and an
+    # import with no phone message reaches no access.
+    "TelegramConcierge/Services/ConversationManager+PhoneLifecycle.swift:defaults": (None, 1),
 }
 
 
