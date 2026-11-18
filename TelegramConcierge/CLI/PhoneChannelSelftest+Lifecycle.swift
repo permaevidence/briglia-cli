@@ -65,30 +65,40 @@ extension PhoneChannelSelftest {
     /// A text the host kept in memory is in the log's file before the
     /// link stops, and the phone has it before the exec.
     ///
-    /// The failed save makes the host recover its link from the files,
-    /// and a recovery asks every paired phone to open a new session
-    /// (`finishRecovery` nudges). A phone shows a numbered entry only in a
-    /// reconciled session, and only a running assistant answers one. So
-    /// the check waits until the phone has reconciled the session that
-    /// recovery asked for before it asks for the exit: what `got` then
-    /// measures is the hook (written, published, accepted), not whether
-    /// the phone's session handshake happened to finish before the link
-    /// stopped. (Without that wait, a phone whose hello reached the host
-    /// after the host's last publish was accepted kept the text unshown
-    /// until the next process's session: the smoke run of the S7 gate
-    /// chain on `eca7e495`. That is the stated limit, write-up 12.6.)
+    /// The failed save makes the host recover its link from the files: the
+    /// recovery ends the relay set and dials a new one, and asks every
+    /// paired phone to open a new session (`finishRecovery` nudges). The
+    /// phone opens it at once, or, when it was asked less than five seconds
+    /// before (`PhoneLink.helloSpacingSeconds`), at its tick after them. A
+    /// phone shows a numbered entry only in a reconciled session, and only
+    /// a running assistant answers one. So the check waits until the phone
+    /// has saved a newer session number than before the failed save, and
+    /// that session is reconciled and nothing is being opened, before it
+    /// asks for the exit: what `got` then measures is the hook (written,
+    /// published, accepted), not whether the new connection or the phone's
+    /// handshake happened to be done before the link stopped. (Without that
+    /// wait LX1 failed once in the smoke run of the S7 gate chain on
+    /// `eca7e495` and once in 42 runs of the group alone. The race is the
+    /// stated limit of write-up 12.6, item 8.)
     @MainActor
     private static func exitDrains(_ log: TransportLog, _ group: MultiThreadedEventLoopGroup) async {
         let world = ChannelWorld(log, group, tick: longTick)
         guard await world.startPaired() else { log.check("LX1 the world started", false); await world.stop(); return }
-        let sessionsBefore = await world.phones[0].simulator.snapshot().sessions
+        // The phone's saved session number (its app file): every session
+        // it opens, by its own rule or because it was asked, raises it.
+        func savedSession() -> Int64? {
+            guard case .bytes(let bytes) = world.phones[0].store.disk.load(.app),
+                  let json = try? JSONSerialization.jsonObject(with: Data(bytes)) as? [String: Any] else { return nil }
+            return (json["session"] as? NSNumber)?.int64Value
+        }
+        let sessionBefore = savedSession() ?? -1
         world.disk.failNextSaveForTesting(of: outboxFile, .before)
         try? await world.service.sendText(chatId: PhoneLinkService.chatId, text: "LX1 kept in memory when the restart was asked")
         let kept = world.service.snapshot().heldSends
         let unwritten = !world.outboxHolds("LX1 kept in memory when the restart was asked")
-        let resettled = await transportEventually(10) {
+        let resettled = await transportEventually(15) {
             let phone = await world.phones[0].simulator.snapshot()
-            return phone.sessions > sessionsBefore && phone.reconciled
+            return (savedSession() ?? -1) > sessionBefore && phone.reconciled && !phone.opening
         }
         await world.service.settleBeforeExit(drainSeconds: 3)
         let after = world.service.snapshot()
