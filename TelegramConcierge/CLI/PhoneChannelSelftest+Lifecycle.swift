@@ -64,22 +64,40 @@ extension PhoneChannelSelftest {
 
     /// A text the host kept in memory is in the log's file before the
     /// link stops, and the phone has it before the exec.
+    ///
+    /// The failed save makes the host recover its link from the files,
+    /// and a recovery asks every paired phone to open a new session
+    /// (`finishRecovery` nudges). A phone shows a numbered entry only in a
+    /// reconciled session, and only a running assistant answers one. So
+    /// the check waits until the phone has reconciled the session that
+    /// recovery asked for before it asks for the exit: what `got` then
+    /// measures is the hook (written, published, accepted), not whether
+    /// the phone's session handshake happened to finish before the link
+    /// stopped. (Without that wait, a phone whose hello reached the host
+    /// after the host's last publish was accepted kept the text unshown
+    /// until the next process's session: the smoke run of the S7 gate
+    /// chain on `eca7e495`. That is the stated limit, write-up 12.6.)
     @MainActor
     private static func exitDrains(_ log: TransportLog, _ group: MultiThreadedEventLoopGroup) async {
         let world = ChannelWorld(log, group, tick: longTick)
         guard await world.startPaired() else { log.check("LX1 the world started", false); await world.stop(); return }
+        let sessionsBefore = await world.phones[0].simulator.snapshot().sessions
         world.disk.failNextSaveForTesting(of: outboxFile, .before)
         try? await world.service.sendText(chatId: PhoneLinkService.chatId, text: "LX1 kept in memory when the restart was asked")
         let kept = world.service.snapshot().heldSends
         let unwritten = !world.outboxHolds("LX1 kept in memory when the restart was asked")
+        let resettled = await transportEventually(10) {
+            let phone = await world.phones[0].simulator.snapshot()
+            return phone.sessions > sessionsBefore && phone.reconciled
+        }
         await world.service.settleBeforeExit(drainSeconds: 3)
         let after = world.service.snapshot()
         let got = await transportEventually(5) { world.shown() == ["LX1 kept in memory when the restart was asked"] }
         let refused = world.service.post("LX1 after the exit hook")
         log.check("LX1 before the process is replaced: a text the host kept in memory is written into the outgoing log, a relay's acceptance is awaited, then the link is stopped (nothing acts after it, no relay set is left); the phone has the text before the exec",
-                  kept == 1 && unwritten && after.heldSends == 0 && after.lostSends == 0 && !after.started && !after.hasSet && after.exitDrained == true
-                    && got && refused == .refused(.stopped),
-                  "kept \(kept) held \(after.heldSends) lost \(after.lostSends) started \(after.started) set \(after.hasSet) drained \(after.exitDrained as Any) got \(got) refused \(refused)")
+                  kept == 1 && unwritten && resettled && after.heldSends == 0 && after.lostSends == 0 && !after.started && !after.hasSet
+                    && after.exitDrained == true && got && refused == .refused(.stopped),
+                  "kept \(kept) resettled \(resettled) held \(after.heldSends) lost \(after.lostSends) started \(after.started) set \(after.hasSet) drained \(after.exitDrained as Any) got \(got) refused \(refused)")
         await world.stop()
     }
 
