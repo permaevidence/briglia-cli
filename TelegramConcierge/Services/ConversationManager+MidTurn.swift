@@ -474,6 +474,26 @@ extension ConversationManager {
             try? FileManager.default.removeItem(at: pendingMidTurnFileURL)
             return
         }
+        // (S7 correction round 4, Codex R6: a batch with a phone's message is
+        // taken only once its record is on disk: the record of the turn it
+        // starts, or, when no turn starts on it (the /stop marker cannot be
+        // read), a record the next turn carries. If that cannot be written,
+        // nothing is taken: the queue file stays, its messages wait in the
+        // queue in memory, and no turn starts on them.)
+        let entries = allStopEntries
+        let willHold = Set(uncommitted.filter { m in entries.contains { $0.holds(m) } }.map(\.id))
+        let recoveredTrigger = uncommitted.last(where: { !willHold.contains($0.id) })
+        let turnWillStart = !stopIntent.isUnknown && activeRunId == nil && activeProcessingTask == nil && recoveredTrigger != nil
+        var committed: TurnRecordCommit?
+        if Self.holdsPhoneCarrier(uncommitted.filter { !willHold.contains($0.id) }) {
+            let commit = commitTurnRecord(trigger: turnWillStart ? recoveredTrigger : nil, taking: uncommitted)
+            guard commit != .refused else {
+                print("[ConversationManager] Phone app: the record of the recovered messages could not be saved; they stay queued")
+                hydrateHeldQueueFromDisk()
+                return
+            }
+            committed = commit
+        }
         print("[ConversationManager] Recovered \(uncommitted.count) queued mid-turn message(s) from before restart")
         messages.append(contentsOf: fresh)
         let held = appendHeldPreStopNotes(for: uncommitted)
@@ -500,8 +520,9 @@ extension ConversationManager {
         guard !stopIntent.isUnknown else { return }
         if activeRunId == nil, activeProcessingTask == nil, let trigger = uncommitted.last(where: { !held.contains($0.id) }) {
             statusMessage = "Generating response..."
-            // (S7 correction round 3, Codex R3: the whole recovered batch.)
-            startActiveProcessing(for: trigger, phoneBatch: uncommitted)
+            // (S7 correction rounds 3 and 4, Codex R3/R6: the whole recovered
+            // batch, its record committed above.)
+            startActiveProcessing(for: trigger, record: committed)
         }
     }
 
@@ -583,9 +604,15 @@ extension ConversationManager {
     /// the stall retry re-runs remarkActiveTurnIfNeeded, the confirm cannot
     /// happen until the marker actually exists.
     @discardableResult
-    func writeActiveTurnMarker(for message: Message, phoneQuestions: [PhoneQuestionRef] = [], phoneQuestionsUnknown: Bool = false,
-                               keepingStart: Bool = false) -> Bool {
-        guard message.kind == .userText || message.kind == .reminderFired else { return true }
+    func writeActiveTurnMarker(for message: Message) -> Bool {
+        // (S7 correction round 4: through the one choke point, which keeps
+        // what a marker already on disk records.)
+        commitTurnRecord(trigger: message).markerOnDisk
+    }
+
+    /// The one write of the active-turn marker file (`commitTurnRecord` and
+    /// `keepMarkerAsCarriedOrClear` only).
+    func persistActiveTurnMarker(_ marker: ActiveTurnMarker) -> Bool {
         // Shares the durability fault hook so the stall tests cover the
         // marker path too. Inert in normal operation.
         if let flag = ProcessInfo.processInfo.environment["BRIGLIA_TEST_DURABILITY_FAULT_FLAG"],
@@ -593,23 +620,6 @@ extension ConversationManager {
             print("[ConversationManager] FAILED to write active-turn marker: injected test fault")
             return false
         }
-        // (`keepingStart`: a rewrite of the same turn's marker when a phone
-        // message joins it keeps the time the turn started, which a /stop of
-        // an unreadable marker compares with.)
-        var startedAt = Date()
-        if keepingStart, case .readable(let current) = readActiveTurnMarkerState(), current.triggerMessageId == message.id {
-            startedAt = current.startedAt
-        }
-        var marker = ActiveTurnMarker(triggerMessageId: message.id, startedAt: startedAt)
-        // (Experimental phone channel, S7 correction round 3: the phone
-        // messages the turn answers, with what a marker already on disk
-        // records: a turn this write replaces may be one whose work this
-        // turn takes over. Nothing is added for a turn with no phone
-        // message: the marker is then as shipped.)
-        let onDisk = phoneQuestionsOnDisk()
-        let questions = Self.mergedPhoneQuestions(phoneQuestions, onDisk.refs)
-        if !questions.isEmpty { marker.phoneQuestions = questions }
-        if phoneQuestionsUnknown || onDisk.unknown { marker.phoneQuestionsUnknown = true }
         if let fault = Self.activeTurnMarkerWriteFaultForTesting, fault() {
             print("[ConversationManager] FAILED to write active-turn marker: injected test fault")
             return false
@@ -635,9 +645,7 @@ extension ConversationManager {
     /// in flight that a later power failure couldn't resume.
     func remarkActiveTurnIfNeeded() -> Bool {
         guard let trigger = activeTurnTriggerMessage else { return true }
-        let run = activeRunId
-        return writeActiveTurnMarker(for: trigger, phoneQuestions: run.flatMap { turnPhoneQuestions[$0] } ?? [],
-                                     phoneQuestionsUnknown: run.map { turnPhoneQuestionsUnknown.contains($0) } ?? false)
+        return commitTurnRecord(trigger: trigger, current: activeRunId.map { turnRecord(of: $0) }, keepingStart: true).markerOnDisk
     }
 
     /// Unconditional removal — reserved for the startup resume path, which
@@ -664,47 +672,66 @@ extension ConversationManager {
     /// re-deliver) but no outcome ever landed. Runs at startPolling AFTER
     /// mid-turn queue recovery — if that recovery already started a turn, the
     /// unanswered message is part of its context and a second turn would
-    /// answer twice, so the marker is just cleared.
+    /// answer twice, so the marker is not resumed. (S7 correction round 4:
+    /// a marker that is not resumed is removed only when it records no
+    /// phone question; otherwise it stays as the record the next turn
+    /// carries, `keepMarkerAsCarriedOrClear`.)
     func resumeInterruptedActiveTurnIfNeeded() {
         guard workHeldReason == nil else { return }  // marker kept until history and the held-message file load
-        guard let data = try? Data(contentsOf: activeTurnMarkerFileURL) else { return }
-        // A turn started by an earlier startup pass (e.g. queue recovery of
-        // messages held while history was unreadable) has already replaced
-        // the file with its OWN marker — keep it, so that turn stays
-        // crash-resumable (1a round 4).
-        if activeRunId != nil || activeProcessingTask != nil,
-           let own = try? JSONDecoder().decode(ActiveTurnMarker.self, from: data),
-           own.triggerMessageId == activeTurnTriggerMessage?.id {
+        let state = readActiveTurnMarkerState()
+        if case .absent = state { return }
+        // A turn started by an earlier startup pass (queue recovery, a
+        // recovered job's wake) has already replaced the file with its OWN
+        // record, the work it takes over included — keep it, so that turn
+        // stays crash-resumable (1a round 4).
+        if activeRunId != nil || activeProcessingTask != nil {
+            if case .readable(let own) = state, own.triggerMessageId == activeTurnTriggerMessage?.id { return }
+            // (S7 correction round 4: that turn's own write failed, and this
+            // file is the durable record of what it took over: kept as a
+            // record the next turn carries when it holds a phone question or
+            // "not known"; removed as shipped otherwise.)
+            keepMarkerAsCarriedOrClear(state)
             return
         }
-        clearActiveTurnMarker()
-        guard activeRunId == nil, activeProcessingTask == nil, !recoveryBlocked else { return }
-        guard let marker = try? JSONDecoder().decode(ActiveTurnMarker.self, from: data),
-              let trigger = messages.last(where: { $0.id == marker.triggerMessageId }) else { return }
-        // A turn stopped by /stop is never resumed; with an unreadable stop
-        // marker nothing is resumed (§3.9.3).
-        guard !stopIntent.isUnknown,
-              !allStopEntries.contains(where: { $0.coversInterruptedTurn(triggerId: marker.triggerMessageId, startedAt: marker.startedAt) }) else {
-            print("[ConversationManager] Not resuming the interrupted turn: it was stopped by /stop (or the stop marker is unreadable)")
+        // (S7 correction round 4, Codex R7: never deleted before it is
+        // decoded. A file that cannot be decoded becomes a "not known"
+        // record, or is removed as shipped on an install with no phone.)
+        guard case .readable(let marker) = state else {
+            keepMarkerAsCarriedOrClear(state)
+            return
+        }
+        // A turn stopped by /stop is never resumed, and its record goes with
+        // it (the /stop's disposition, §3.9.3).
+        if allStopEntries.contains(where: { $0.coversInterruptedTurn(triggerId: marker.triggerMessageId, startedAt: marker.startedAt) }) {
+            print("[ConversationManager] Not resuming the interrupted turn: it was stopped by /stop")
+            clearActiveTurnMarker()
+            return
+        }
+        // Resumed only: a committed message of a resumable kind, not a
+        // record kept for the next turn, nothing in the way. Otherwise the
+        // record stays for the next turn to carry (or goes, as shipped, when
+        // it holds no phone question).
+        guard !recoveryBlocked, !stopIntent.isUnknown, marker.carryOnly != true,
+              let trigger = messages.last(where: { $0.id == marker.triggerMessageId }),
+              trigger.kind == .userText || trigger.kind == .reminderFired,
+              lastSavedMessageIDs.contains(trigger.id) else {
+            if stopIntent.isUnknown { print("[ConversationManager] Not resuming the interrupted turn: the stop marker is unreadable") }
+            keepMarkerAsCarriedOrClear(state)
             return
         }
         print("[ConversationManager] Resuming turn interrupted by shutdown (trigger message \(marker.triggerMessageId.uuidString.prefix(8)))")
         statusMessage = "Generating response..."
-        // (S7 correction round 3, Codex R4: the phone messages the turn was
-        // answering, as its marker recorded them; the marker was removed
-        // above.)
-        startActiveProcessing(for: trigger, inheritedPhoneQuestions: marker.phoneQuestions ?? [],
-                              phoneQuestionsUnknown: marker.phoneQuestionsUnknown == true)
+        // (S7 correction round 4: the marker is not removed first; the
+        // resumed turn's record is committed over it and carries all it
+        // records, the trigger included.)
+        startActiveProcessing(for: trigger)
     }
 
-    /// `phoneBatch`: the batch the turn starts with (a follow-up, the queue
-    /// recovered at startup); `inheritedPhoneQuestions` and
-    /// `phoneQuestionsUnknown`: what the marker of the turn it resumes
-    /// recorded. (Experimental phone channel, S7 correction round 3: they
-    /// and what a marker still on disk records are the phone messages the
-    /// turn answers from its start.)
-    func startActiveProcessing(for userMessage: Message, phoneBatch: [Message] = [],
-                               inheritedPhoneQuestions: [PhoneQuestionRef] = [], phoneQuestionsUnknown: Bool = false) {
+    /// `record`: the record the caller committed before it took the work
+    /// (`commitTurnRecord`); nil when the work holds no phone message, and
+    /// the record is committed here (the shipped order: Telegram, the
+    /// terminal, ambient turns, the resume, a recovered job's wake).
+    func startActiveProcessing(for userMessage: Message, record committed: TurnRecordCommit? = nil) {
         guard activeRunId == nil, activeProcessingTask == nil else {
             print("[ConversationManager] Ignoring startActiveProcessing because a run is already active")
             return
@@ -722,20 +749,21 @@ extension ConversationManager {
         // its disk record. If storage is still unavailable, the normal local
         // error path below refuses model work.
         if recoveryBlocked { recoverInterruptedTurnSalvageIfNeeded() }
+        // (S7 correction round 4: the turn's record, through the one choke
+        // point. A caller that took a phone's message committed it before
+        // taking it; here the work holds none, so a failed write can only be
+        // `.covered`.)
+        let commit = committed ?? commitTurnRecord(trigger: userMessage)
+        guard let record = commit.record else {
+            print("[ConversationManager] Not starting a turn: its record of phone questions could not be saved")
+            phoneLink?.noteMarkerFailure()
+            return
+        }
         let runId = UUID()
         activeRunId = runId
         activeTurnTriggerMessage = userMessage
-        // (Experimental phone channel, S7 correction round 3, Codex R3/R4:
-        // nothing is read or kept for a turn with no phone message.)
-        let onDisk = phoneQuestionsOnDisk()
-        var questions = Self.mergedPhoneQuestions(inheritedPhoneQuestions, onDisk.refs)
-        // (The message that starts the turn is not added: the rule reads it
-        // itself, and a resume is given it again.)
-        questions = Self.mergedPhoneQuestions(questions, Self.phoneQuestionRefs(phoneBatch.filter { $0.id != userMessage.id }))
-        if !questions.isEmpty { turnPhoneQuestions[runId] = questions }
-        let unknown = phoneQuestionsUnknown || onDisk.unknown
-        if unknown { turnPhoneQuestionsUnknown.insert(runId) }
-        if !writeActiveTurnMarker(for: userMessage, phoneQuestions: questions, phoneQuestionsUnknown: unknown) {
+        adoptTurnRecord(record, for: runId)
+        if !commit.markerOnDisk {
             // The flag is Telegram's: it holds back the confirmation of the
             // update being processed, so that Telegram delivers it again.
             // A turn a phone message started has no such update (its
@@ -1467,6 +1495,24 @@ extension ConversationManager {
         if isPolling, activeRunId == nil, activeProcessingTask == nil,
            workHeldReason == nil, !pendingMidTurnMessages.isEmpty {
             let queued = pendingMidTurnMessages
+            // (S7 correction round 4, Codex R6: a batch with a phone's message
+            // is taken only once the turn it starts has its record on disk,
+            // the whole batch in it; held messages too, conservatively: they
+            // are in the context it starts with. If that cannot be written,
+            // nothing is taken: the batch stays queued, in memory and in the
+            // queue file, for a later boundary or the next startup.)
+            let entries = allStopEntries
+            let willHold = Set(queued.filter { m in entries.contains { $0.holds(m) } }.map(\.id))
+            var committed: TurnRecordCommit?
+            if Self.holdsPhoneCarrier(queued), let trigger = queued.last(where: { !willHold.contains($0.id) }) {
+                let commit = commitTurnRecord(trigger: trigger, taking: queued)
+                guard commit != .refused else {
+                    print("[ConversationManager] Phone app: the follow-up turn's record could not be saved; the batch stays queued")
+                    phoneLink?.noteMarkerFailure()
+                    return
+                }
+                committed = commit
+            }
             pendingMidTurnMessages.removeAll()
             // Id-dedup: a batch requeued after an aborted annotation
             // render already has its history copies from the drain.
@@ -1494,11 +1540,10 @@ extension ConversationManager {
             if let trigger = queued.last(where: { !held.contains($0.id) }) {
                 print("[ConversationManager] Starting follow-up turn for \(queued.count) queued mid-turn message(s)")
                 statusMessage = "Generating response..."
-                // (Experimental phone channel, S7 correction round 3, Codex
-                // R3: the turn answers the whole batch, not only its last
-                // message; held messages too, conservatively: they are in
-                // the context it starts with.)
-                startActiveProcessing(for: trigger, phoneBatch: queued)
+                // (Experimental phone channel, S7 correction rounds 3 and 4,
+                // Codex R3/R6: the turn answers the whole batch, its record
+                // committed above.)
+                startActiveProcessing(for: trigger, record: committed)
             } else {
                 print("[ConversationManager] Kept \(queued.count) message(s) sent before /stop for the next request (no turn started)")
             }

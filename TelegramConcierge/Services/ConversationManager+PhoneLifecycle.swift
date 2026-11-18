@@ -239,24 +239,224 @@ extension ConversationManager {
         return (turnPhoneQuestions[run] ?? []).contains { $0.sentAt <= released }
     }
 
-    /// A mid-turn batch joins the running turn: its phone messages are added
-    /// to the turn's record, in memory and in the active-turn marker, before
-    /// they are delivered (a resume after the process is lost reads the
-    /// marker). False, with nothing changed, when the marker could not be
-    /// written: the caller leaves the batch queued for a later boundary. A
-    /// batch with no phone message, or a turn whose kind has no marker,
-    /// writes nothing. (S7 correction round 3, Codex R4.)
+    // MARK: The turn's record (S7 correction round 4: Codex R5, R6, R7)
+
+    /// The phone messages a turn answers, as one value: the record kept in
+    /// the active-turn marker, and its in-memory copy (`turnPhoneQuestions`).
+    struct TurnRecord: Equatable {
+        var questions: [PhoneQuestionRef] = []
+        var unknown = false
+        var isEmpty: Bool { questions.isEmpty && !unknown }
+
+        /// Whether everything in `self` is in `other` (what a failed write
+        /// would leave on disk).
+        func isCovered(by other: TurnRecord) -> Bool {
+            let ids = Set(other.questions.map(\.id))
+            return questions.allSatisfy { ids.contains($0.id) } && (!unknown || other.unknown)
+        }
+    }
+
+    /// What `commitTurnRecord` did.
+    enum TurnRecordCommit: Equatable {
+        /// The marker on disk is the turn's record now.
+        case written(TurnRecord)
+        /// Nothing had to be written (a turn of a kind with no marker that
+        /// answers no phone question): as shipped.
+        case notNeeded(TurnRecord)
+        /// The write failed, but everything the record holds was already on
+        /// disk (a turn of Telegram, the terminal or a reminder, which adds
+        /// no phone question): the work may be taken, as shipped.
+        case covered(TurnRecord)
+        /// The write failed and the record holds a phone question (or "not
+        /// known") that is not on disk: nothing may be taken.
+        case refused
+
+        var record: TurnRecord? {
+            switch self {
+            case .written(let r), .notNeeded(let r), .covered(let r): return r
+            case .refused: return nil
+            }
+        }
+        /// The marker on disk is this turn's (or none was needed).
+        var markerOnDisk: Bool {
+            switch self {
+            case .written, .notNeeded: return true
+            case .covered, .refused: return false
+            }
+        }
+    }
+
+    /// THE choke point of the invariant (S7 correction round 4): before any
+    /// work counts as taken (a message saved to history, removed from the
+    /// queue, a job's or a reminder's wake consumed), the turn that takes it
+    /// has a durable record of every phone question it answers, its trigger
+    /// included. Every turn start, every takeover, every mid-turn join and
+    /// the stall's re-mark go through here; nothing else writes the
+    /// active-turn marker.
+    ///
+    /// The record is: what the marker on disk carries (`carriedRecordOnDisk`:
+    /// a turn that starts while it is there takes that work over, the old
+    /// trigger included; read from disk, never from a copy in memory), plus
+    /// `current` (the running turn's record, for a join and the re-mark),
+    /// plus the phone messages among `trigger` and `taking`.
+    ///
+    /// `trigger` nil: no turn starts on the work (the startup queue taken
+    /// while the /stop marker cannot be read), and the record is kept for
+    /// the next turn to carry (`carryOnly`).
+    ///
+    /// A marker is written when the trigger's kind is resumable (as
+    /// shipped: user text and reminder/watcher fires) or the record is not
+    /// empty; a marker of another kind, or with no trigger, is `carryOnly`.
+    /// A record with no phone question writes the marker as shipped.
+    func commitTurnRecord(trigger: Message?, taking work: [Message] = [], current: TurnRecord? = nil,
+                          keepingStart: Bool = false) -> TurnRecordCommit {
+        let disk = readActiveTurnMarkerState()
+        let carried = carriedRecordOnDisk(disk)
+        var record = carried
+        if let current {
+            record.questions = Self.mergedPhoneQuestions(record.questions, current.questions)
+            record.unknown = record.unknown || current.unknown
+        }
+        record.questions = Self.mergedPhoneQuestions(record.questions, Self.turnMembers(trigger: trigger, work: work))
+        let resumable = trigger.map { $0.kind == .userText || $0.kind == .reminderFired } ?? false
+        guard resumable || !record.isEmpty else { return .notNeeded(record) }
+        // (`keepingStart`: a rewrite of the same turn's marker keeps the time
+        // the turn started, which a /stop of an unreadable marker compares
+        // with.)
+        var startedAt = Date()
+        var triggerId = trigger?.id ?? UUID()
+        if case .readable(let current) = disk {
+            if keepingStart, current.triggerMessageId == trigger?.id { startedAt = current.startedAt }
+            // (No trigger: the record keeps the trigger and start of the
+            // marker it replaces, which a /stop's coverage compares with.)
+            if trigger == nil { triggerId = current.triggerMessageId; startedAt = current.startedAt }
+        }
+        var marker = ActiveTurnMarker(triggerMessageId: triggerId, startedAt: startedAt)
+        if !record.questions.isEmpty { marker.phoneQuestions = record.questions }
+        if record.unknown { marker.phoneQuestionsUnknown = true }
+        if !resumable { marker.carryOnly = true }
+        if persistActiveTurnMarker(marker) { return .written(record) }
+        return record.isCovered(by: carried) ? .covered(record) : .refused
+    }
+
+    /// What the marker on disk carries for a turn that starts while it is
+    /// there: its phone questions, its trigger when that is a phone's message
+    /// (looked up in history and the queue: markers written before this
+    /// round did not list it), and "not known" for a file that cannot be
+    /// read or a trigger of a list-less marker that cannot be found, when the
+    /// install has phone evidence (`hasPhoneEvidence`), whatever the switch.
+    /// An install that never had a phone reads nothing more than shipped.
+    func carriedRecordOnDisk(_ state: TurnMarkerState) -> TurnRecord {
+        switch state {
+        case .absent:
+            return TurnRecord()
+        case .unreadable:
+            return TurnRecord(questions: [], unknown: hasPhoneEvidence)
+        case .readable(let marker):
+            var record = TurnRecord(questions: marker.phoneQuestions ?? [], unknown: marker.phoneQuestionsUnknown == true)
+            if let trigger = (messages + pendingMidTurnMessages).last(where: { $0.id == marker.triggerMessageId }) {
+                record.questions = Self.mergedPhoneQuestions(record.questions, Self.turnMembers(trigger: trigger, work: []))
+            } else if marker.phoneQuestions == nil, marker.phoneQuestionsUnknown == nil, marker.carryOnly == nil, hasPhoneEvidence {
+                // (Not in history or the queue, so no turn has it in its
+                // context; but a list-less marker cannot say what it was.)
+                record.unknown = true
+            }
+            return record
+        }
+    }
+
+    /// Whether this install has ever had the phone app: the switch, a
+    /// release mark, or a phone link's file in the data folder. Read only
+    /// where a record cannot be read or resolved.
+    var hasPhoneEvidence: Bool {
+        PhoneExperiment.isEnabled() || phoneCarriersReleasedThrough != nil || !PhoneDoctor.filesOnDisk(in: appFolder).isEmpty
+    }
+
+    /// A marker that no turn resumes now (startup did not resume it, a
+    /// takeover's own write failed, salvage recovery recorded an
+    /// interruption): kept as the record the next turn carries when it
+    /// carries a phone question or "not known" (rewritten `carryOnly`, so
+    /// that no startup resumes it; a file that cannot be read is replaced by
+    /// a "not known" record and never deleted first). Removed as shipped
+    /// otherwise: a readable marker, or bytes that do not decode, are
+    /// removed; a file whose bytes cannot be read stays (as the startup pass
+    /// always did), unless `removingUnreadable` (salvage recovery, which
+    /// always removed it). A rewrite that fails leaves the file as it is.
+    func keepMarkerAsCarriedOrClear(_ state: TurnMarkerState, removingUnreadable: Bool = false) {
+        let record = carriedRecordOnDisk(state)
+        guard !record.isEmpty else {
+            switch state {
+            case .absent: return
+            case .readable: clearActiveTurnMarker()
+            case .unreadable:
+                if removingUnreadable || (try? Data(contentsOf: activeTurnMarkerFileURL)) != nil { clearActiveTurnMarker() }
+            }
+            return
+        }
+        var marker: ActiveTurnMarker
+        switch state {
+        case .readable(let old): marker = ActiveTurnMarker(triggerMessageId: old.triggerMessageId, startedAt: old.startedAt)
+        default: marker = ActiveTurnMarker(triggerMessageId: UUID(), startedAt: Date())
+        }
+        marker.phoneQuestions = record.questions.isEmpty ? nil : record.questions
+        marker.phoneQuestionsUnknown = record.unknown ? true : nil
+        marker.carryOnly = true
+        if !persistActiveTurnMarker(marker) {
+            print("[ConversationManager] Phone app: the record of interrupted work could not be rewritten; the file is kept as it is.")
+        }
+    }
+
+    /// After a Mind import replaced the conversation: a record of phone
+    /// questions refers to messages of the conversation that is gone, and is
+    /// discarded (the import's own disposal rule). A marker with no phone
+    /// field is left as shipped.
+    func discardPhoneRecordAfterReplacement() {
+        switch readActiveTurnMarkerState() {
+        case .absent: return
+        case .readable(let marker):
+            guard marker.phoneQuestions != nil || marker.phoneQuestionsUnknown != nil || marker.carryOnly != nil else { return }
+        case .unreadable:
+            guard hasPhoneEvidence else { return }
+        }
+        clearActiveTurnMarker()
+    }
+
+    /// A mid-turn batch joins the running turn: its phone messages join the
+    /// turn's record, on disk, before they are delivered. False, with
+    /// nothing changed, when that cannot be done: the caller leaves the batch
+    /// queued for a later boundary. A batch with no phone message writes
+    /// nothing. (Through `commitTurnRecord`, for every kind of turn: a turn
+    /// a finished job started gets its `carryOnly` marker here.)
     func recordJoiningPhoneQuestions(_ batch: [Message]) -> Bool {
         let joining = Self.phoneQuestionRefs(batch)
-        guard !joining.isEmpty, let run = activeRunId else { return true }
-        let all = Self.mergedPhoneQuestions(turnPhoneQuestions[run] ?? [], joining)
-        if let trigger = activeTurnTriggerMessage,
-           !writeActiveTurnMarker(for: trigger, phoneQuestions: all, phoneQuestionsUnknown: turnPhoneQuestionsUnknown.contains(run), keepingStart: true) {
+        guard !joining.isEmpty, let run = activeRunId, let trigger = activeTurnTriggerMessage else { return true }
+        let commit = commitTurnRecord(trigger: trigger, taking: batch, current: turnRecord(of: run), keepingStart: true)
+        // (`.covered` only when every joining message is already on disk.)
+        guard let record = commit.record else {
             print("[ConversationManager] Phone app: the turn's record could not be saved; the messages wait for the next boundary.")
             return false
         }
-        turnPhoneQuestions[run] = all
+        adoptTurnRecord(record, for: run)
         return true
+    }
+
+    /// The running turn's record, from memory.
+    func turnRecord(of run: UUID) -> TurnRecord {
+        TurnRecord(questions: turnPhoneQuestions[run] ?? [], unknown: turnPhoneQuestionsUnknown.contains(run))
+    }
+
+    /// The in-memory copy of a run's record.
+    func adoptTurnRecord(_ record: TurnRecord, for run: UUID) {
+        if record.questions.isEmpty { turnPhoneQuestions[run] = nil } else { turnPhoneQuestions[run] = record.questions }
+        if record.unknown { turnPhoneQuestionsUnknown.insert(run) } else { turnPhoneQuestionsUnknown.remove(run) }
+    }
+
+    /// The phone messages a turn answers by what starts it and what it
+    /// takes: its trigger (when a phone's) and the work. The one place
+    /// trigger membership is decided, for a turn that starts and for the
+    /// record a later turn takes over.
+    static func turnMembers(trigger: Message?, work: [Message]) -> [PhoneQuestionRef] {
+        phoneQuestionRefs((trigger.map { [$0] } ?? []) + work)
     }
 
     /// The phone messages of a batch, as the reset rule reads them.
@@ -268,20 +468,6 @@ extension ConversationManager {
     static func mergedPhoneQuestions(_ first: [PhoneQuestionRef], _ second: [PhoneQuestionRef]) -> [PhoneQuestionRef] {
         var seen = Set(first.map(\.id))
         return first + second.filter { seen.insert($0.id).inserted }
-    }
-
-    /// What the active-turn marker on disk records of the phone messages of
-    /// the turn it names: a turn that starts while it is there takes that
-    /// turn's work over (a resume, or a startup turn that answers the
-    /// interrupted one's messages in its context). A marker that cannot be
-    /// read: not known, with the experimental switch on (with it off the
-    /// marker is as shipped and nothing is read from it).
-    func phoneQuestionsOnDisk() -> (refs: [PhoneQuestionRef], unknown: Bool) {
-        switch readActiveTurnMarkerState() {
-        case .absent: return ([], false)
-        case .readable(let marker): return (marker.phoneQuestions ?? [], marker.phoneQuestionsUnknown == true)
-        case .unreadable: return ([], PhoneExperiment.isEnabled())
-        }
     }
 
     // MARK: /status and doctor

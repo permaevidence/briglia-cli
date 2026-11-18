@@ -634,6 +634,20 @@ extension ConversationManager {
             return .queuedForRunningTurn(saved: persisted)
         }
 
+        // (Experimental phone channel, S7 correction round 4: a phone's
+        // message is taken only once the turn it starts has its record on
+        // disk, the message in it. If that cannot be written, nothing is
+        // stored: `not_saved`, and the phone sends it again.)
+        var committed: TurnRecordCommit?
+        if Self.isPhoneCarrier(userMessage) {
+            let commit = commitTurnRecord(trigger: userMessage)
+            if commit == .refused {
+                phoneLink?.noteMarkerFailure()
+                transport.notDurablyAccepted()
+                return .notSaved
+            }
+            committed = commit
+        }
         messages.append(userMessage)
         let saved = saveConversation()
         if !saved {
@@ -651,7 +665,7 @@ extension ConversationManager {
         }
 
         statusMessage = "Generating response..."
-        startActiveProcessing(for: userMessage)
+        startActiveProcessing(for: userMessage, record: committed)
         return .startedTurn(saved: saved)
     }
 

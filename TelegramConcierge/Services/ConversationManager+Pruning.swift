@@ -1316,14 +1316,17 @@ extension ConversationManager {
             let original = try JSONDecoder().decode(TurnCheckpoint.self, from: data)
             try original.validate(history: messages)
             if messages.contains(where: { $0.id == original.outcomeMessageID }), !original.pendingRecovery {
-                if saveConversation() { clearTurnSalvageFile(); clearActiveTurnMarker(); recoveryBlocked = false }
+                if saveConversation() { clearTurnSalvageFile(); keepMarkerAsCarriedOrClear(readActiveTurnMarkerState(), removingUnreadable: true); recoveryBlocked = false }
                 return
             }
             let checkpoint = try boundInterruptedCheckpoint(original)
             let outcome = checkpoint.outcome(text: "⛔ Work interrupted by shutdown. Completed work and its snapshot have been preserved; tools were not restarted.")
             if !messages.contains(where: { $0.id == outcome.id }) { messages.append(outcome) }
             guard saveConversation() else { throw PruneArchiveStore.Failure("Recovery conversation save failed") }
-            clearTurnSalvageFile(); clearActiveTurnMarker(); recoveryBlocked = false
+            // (S7 correction round 4: the interrupted turn's record of phone
+            // questions stays for the next turn to carry; removed as shipped
+            // when it holds none.)
+            clearTurnSalvageFile(); keepMarkerAsCarriedOrClear(readActiveTurnMarkerState(), removingUnreadable: true); recoveryBlocked = false
         } catch {
             recoveryBlocked = true
             showMaintenanceNotice("Turn checkpoint preserved: \(error.localizedDescription)")

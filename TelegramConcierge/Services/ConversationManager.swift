@@ -612,19 +612,21 @@ class ConversationManager: ObservableObject {
     var phoneExitsSettled = 0
     var phoneSocketsMarkedAtExit = 0
     var phoneRepliesNotSent = 0
-    /// (Experimental phone channel, S7 correction rounds 2 and 3.) The
+    /// (Experimental phone channel, S7 correction rounds 2 to 4.) The
     /// messages of phones each running turn answers, by run: the one that
     /// started it, the batch it started with (the follow-up of a finished
     /// turn, the queue recovered at startup), what the active-turn marker
-    /// on disk records (a turn this one resumes or takes over), and every
-    /// one that joined it while it ran (the two mid-turn drains). Kept in
-    /// the active-turn marker too, so that it survives the process. Removed
-    /// when the turn ends. A reply of the turn for the app chat is answered
-    /// for them all, so the rule for a question that a reset released reads
+    /// on disk records (a turn this one resumes or takes over, its trigger
+    /// included), and every one that joined it while it ran (the two
+    /// mid-turn drains). The in-memory copy of the turn's record; the
+    /// record itself is the active-turn marker, written by
+    /// `commitTurnRecord` before any of that work is taken. Removed when
+    /// the turn ends. A reply of the turn for the app chat is answered for
+    /// them all, so the rule for a question that a reset released reads
     /// them all (`phoneTurnReplyIsReleased`).
     var turnPhoneQuestions: [UUID: [PhoneQuestionRef]] = [:]
-    /// (S7 correction round 3.) Runs that took over an active-turn marker
-    /// that could not be read: what they answer is not known.
+    /// (S7 correction rounds 3 and 4.) Runs that took over a record that
+    /// could not be read: what they answer is not known.
     var turnPhoneQuestionsUnknown: Set<UUID> = []
     /// The user message whose turn is currently running — lets the stall
     /// recovery recreate a failed active-turn marker for the LIVE turn
@@ -1121,6 +1123,13 @@ class ConversationManager: ObservableObject {
         /// The turn took over a marker that could not be read: what it was
         /// answering is not known. Absent when false.
         var phoneQuestionsUnknown: Bool? = nil
+        /// (S7 correction round 4.) A record that no startup resumes: the
+        /// marker of a turn whose kind is never resumed (a finished job, a
+        /// subagent, an email) that answers a phone question, or the record
+        /// of interrupted work that no turn resumed (kept for the next turn
+        /// to carry: `keepMarkerAsCarriedOrClear`). Absent when false: every
+        /// marker with no phone field is as shipped.
+        var carryOnly: Bool? = nil
     }
 
     /// A phone message a turn answers, by what the reset rule needs: its id

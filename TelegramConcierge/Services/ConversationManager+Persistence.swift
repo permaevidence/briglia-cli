@@ -1350,6 +1350,9 @@ extension ConversationManager {
         // came with the archive are not held by the rule for "no phone
         // link to ask". Nothing is read or written when there is none.
         releaseImportedPhoneCarriers()
+        // (S7 correction round 4: a record of phone questions refers to the
+        // conversation that was replaced.)
+        discardPhoneRecordAfterReplacement()
         // No post-apply watcher mutation: the reloaded reminders.json IS
         // the staged file prepareStagedReminders already rebased and
         // quarantined (with checked persistence) before the barrier ran.
