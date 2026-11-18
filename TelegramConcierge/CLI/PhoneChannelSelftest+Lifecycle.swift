@@ -375,6 +375,7 @@ extension PhoneChannelSelftest {
         await fileWipeNothing(log, group)
         await fileWipeUnreadable(log, group)
         await fileWipeFaults(log, group)
+        await hostFileWipeNotKnown(log, group)
     }
 
     /// A paired state on disk and no link object: the wipe is file work.

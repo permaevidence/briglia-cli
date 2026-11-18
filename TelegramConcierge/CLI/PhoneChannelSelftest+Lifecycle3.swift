@@ -51,6 +51,7 @@ extension PhoneManagerLab {
         lifeStatics()
         execSites()
         await releasedQuestions()
+        await releasedQuestionsJoined()
         await stopKeepsTheLink()
     }
 

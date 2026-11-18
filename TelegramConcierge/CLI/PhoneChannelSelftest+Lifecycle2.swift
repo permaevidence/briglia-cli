@@ -79,6 +79,7 @@ extension PhoneManagerLab {
         await wipeTextAtCommit()
         await wipeAfterReset()
         await wipeSwitchOff()
+        await wipeSwitchOffNotKnown()
         await wipeSwitchOffFiles()
     }
 
