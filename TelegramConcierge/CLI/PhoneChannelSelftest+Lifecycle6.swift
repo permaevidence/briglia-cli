@@ -15,6 +15,10 @@ import Foundation
 // over them: what survives a kill is the files (the preferences and the
 // phone key were written before the copy and are not touched).
 
+/// The trigger of the turn the startup passes started (which path took
+/// the interrupted work over).
+@MainActor private var startedAtStartup: Message?
+
 extension PhoneManagerLab {
     func s7Batch() async {
         ConversationManager.phoneSecurityNoticesMutedForTesting = true
@@ -27,8 +31,9 @@ extension PhoneManagerLab {
         await batchInProcess("RQ10", error: true)
         await batchControl()
         await batchAtStartup()
-        await resumeAfterKill("RQ12", queueNewQuestion: false)
-        await resumeAfterKill("RQ13", queueNewQuestion: true)
+        await resumeAfterKill("RQ12", path: .resume)
+        await resumeAfterKill("RQ13", path: .queue)
+        await resumeAfterKill("RQ21", path: .wake)
         await resumeControl()
         await twoJoined()
         await markerWriteFault()
@@ -102,6 +107,7 @@ extension PhoneManagerLab {
         manager = next
         h.server.script(script, statuses: statuses)
         next._testStartupPasses()
+        startedAtStartup = next.activeTurnTriggerMessage
         return next
     }
 
@@ -235,23 +241,45 @@ extension PhoneManagerLab {
 
     // MARK: R4
 
+    enum TakeOver { case resume, queue, wake }
+
     /// A reminder's turn; phone A's question joins it; the link is reset
-    /// and phone B paired; the process is lost while the model works.
-    /// `queueNewQuestion`: B's question is also waiting in the queue at the
-    /// kill, so at startup the queue recovery's turn takes the interrupted
-    /// work over (the resume then only clears the old marker).
-    private func resumeAfterKill(_ tag: String, queueNewQuestion: Bool) async {
+    /// and phone B paired; the process is lost while the model works. At
+    /// startup the interrupted work is taken over by one path, asserted by
+    /// the trigger of the turn the startup passes start:
+    /// `.resume`: the reminder's own turn is resumed (no background job,
+    /// nothing queued). `.queue`: B's question waits in the queue at the
+    /// kill; the queue recovery's turn takes the work over (the resume then
+    /// only clears the old marker). `.wake`: the turn ran a background job;
+    /// its record makes the startup wake a turn that takes the work over.
+    private func resumeAfterKill(_ tag: String, path: TakeOver) async {
         guard let (old, first, _) = await pairedWithHistory(tag) else { return }
         let askedA = "\(tag) asked on the first phone while the reminder ran"
+        let fired = "\(tag) a reminder fired"
+        let holdStart = RequestHold(fired)
         let hold = RequestHold(askedA)
-        h.server.requestObserver = { hold.observe($0) }
-        h.server.script([
-            MidturnHarness.chatTools([(id: "\(tag.lowercased())a", name: "bash", args: ["command": "sleep 2", "wait_seconds": 60])]),
-            MidturnHarness.chatText("\(tag) never served: the process is lost first"),
-        ])
-        old._testStartTurn(for: reminder("\(tag) a reminder fired"))
-        guard await h.waitForRunningJob() != nil else { hold.open(); h.server.requestObserver = nil; log.check("\(tag) the job started", false); return }
-        _ = try? await first.simulator.say(askedA)
+        h.server.requestObserver = { holdStart.observe($0); hold.observe($0) }
+        let firstTool = path == .wake
+            ? MidturnHarness.chatTools([(id: "\(tag.lowercased())a", name: "bash", args: ["command": "sleep 2", "wait_seconds": 60])])
+            : MidturnHarness.chatTools([(id: "\(tag.lowercased())a", name: "mid_turn_message_user", args: ["text": "\(tag) working on the reminder"])])
+        h.server.script([firstTool, MidturnHarness.chatText("\(tag) never served: the process is lost first")])
+        old._testStartTurn(for: reminder(fired))
+        let begun: Bool
+        if path == .wake {
+            // A's question arrives while the job runs: the turn is woken and
+            // the job goes on detached, with a durable record (the record is
+            // what makes the next process wake a turn).
+            holdStart.open()
+            begun = await h.waitForRunningJob() != nil
+            _ = try? await first.simulator.say(askedA)
+        } else {
+            // The first model request is held while A's question arrives: it
+            // joins the turn at the next boundary. No background job.
+            begun = await transportEventually(30) { holdStart.hasArrived }
+            _ = try? await first.simulator.say(askedA)
+            _ = await transportEventually(10) { old.pendingMidTurnMessages.contains { $0.content == askedA } }
+            holdStart.open()
+        }
         let joined = await transportEventually(30) { hold.hasArrived }
         _ = await transportEventually(10) { old.phoneLink?.isQuietForReplacement ?? true }
         let reset = old.resetPhoneLink()
@@ -259,7 +287,7 @@ extension PhoneManagerLab {
         guard let second = await pair(old) else { hold.open(); h.server.requestObserver = nil; log.check("\(tag) a second phone paired", false); return }
         var queuedB = true
         let askedB = "\(tag) asked on the new phone before the process was lost"
-        if queueNewQuestion {
+        if path == .queue {
             _ = try? await second.simulator.say(askedB)
             queuedB = await transportEventually(10) { old.pendingMidTurnMessages.contains { $0.content == askedB } }
         }
@@ -271,17 +299,26 @@ extension PhoneManagerLab {
             MidturnHarness.chatTools([(id: "\(tag.lowercased())m", name: "mid_turn_message_user", args: ["text": "\(tag) the answer in the middle after the restart"])]),
             MidturnHarness.chatText("\(tag) the final answer after the restart"),
         ])
-        let resumed = await transportEventually(10) { next.activeProcessingTask != nil || next._testMessages.contains { $0.content == "\(tag) the final answer after the restart" } }
+        let took = startedAtStartup
+        let rightPath: Bool
+        switch path {
+        case .resume: rightPath = took?.content == fired
+        case .queue: rightPath = took?.content == askedB
+        case .wake: rightPath = took?.kind == .bashComplete
+        }
         _ = await next._testAwaitIdle(timeout: 90)
         await transportPause(1.5)
         let newOnB = Array(second.reports.shown.dropFirst(shownBefore).map(\.text))
         let inHistory = next._testMessages.contains { $0.content == "\(tag) the final answer after the restart" }
-        let how = queueNewQuestion
-            ? "the new phone's question was waiting in the queue at the kill, so at startup the queue recovery's turn takes the interrupted work over (the resume only clears the old marker)"
-            : "at startup the interrupted reminder's turn is resumed"
-        log.check("\(tag) a reminder's turn that the first phone's question joined; the phone link is reset and a new phone paired; the process is lost before the turn ends; \(how): the mid-turn answer and the final reply of the turn after the restart stay in history and are not sent to the phone paired now (Codex R4: the phone questions of an unfinished turn survive the process)",
-                  joined && reset.ok && queuedB && resumed && inHistory && newOnB.isEmpty && next.phoneRepliesNotSent == 2,
-                  "joined \(joined) reset \(reset.code) queuedB \(queuedB) resumed \(resumed) inHistory \(inHistory) shown on the new phone \(newOnB) not sent \(next.phoneRepliesNotSent)")
+        let how: String
+        switch path {
+        case .resume: how = "at startup the interrupted reminder's own turn is resumed"
+        case .queue: how = "the new phone's question was waiting in the queue at the kill, so at startup the queue recovery's turn takes the interrupted work over (the resume only clears the old marker)"
+        case .wake: how = "the turn had run a background job, so at startup the recovered job's wake starts a turn that takes the interrupted work over"
+        }
+        log.check("\(tag) a reminder's turn that the first phone's question joined; the phone link is reset and a new phone paired; the process is lost before the turn ends; \(how) (asserted by the trigger of the turn the startup starts): the mid-turn answer and the final reply of the turn after the restart stay in history and are not sent to the phone paired now (Codex R4: the phone questions of an unfinished turn survive the process)",
+                  begun && joined && reset.ok && queuedB && rightPath && inHistory && newOnB.isEmpty && next.phoneRepliesNotSent == 2,
+                  "begun \(begun) joined \(joined) reset \(reset.code) queuedB \(queuedB) path \(rightPath) (trigger \(took?.content.prefix(60) ?? "none")) inHistory \(inHistory) shown on the new phone \(newOnB) not sent \(next.phoneRepliesNotSent)")
     }
 
     /// The control: a reminder's turn that no phone question joined, lost
@@ -304,10 +341,11 @@ extension PhoneManagerLab {
             MidturnHarness.chatTools([(id: "rq18m", name: "mid_turn_message_user", args: ["text": "RQ18 the reminder's progress after the restart"])]),
             MidturnHarness.chatText("RQ18 the reminder's answer after the restart"),
         ])
+        let resumedRQ18 = startedAtStartup?.content == "RQ18 a reminder fired"
         _ = await next._testAwaitIdle(timeout: 90)
         let answered = await transportEventually(10) { Array(second.reports.shown.dropFirst(shownBefore).map(\.text)).suffix(2) == ["RQ18 the reminder's progress after the restart", "RQ18 the reminder's answer after the restart"] }
         log.check("RQ18 the control: a reminder's turn that no phone question joined, lost after a reset and a new pairing and resumed at startup, sends its mid-turn text and its reply to the phone paired now",
-                  reset.ok && asked && answered && next.phoneRepliesNotSent == 0,
+                  reset.ok && asked && resumedRQ18 && answered && next.phoneRepliesNotSent == 0,
                   "reset \(reset.code) asked \(asked) shown \(second.reports.shown.dropFirst(shownBefore).map(\.text)) not sent \(next.phoneRepliesNotSent)")
     }
 
@@ -471,10 +509,11 @@ extension PhoneManagerLab {
             MidturnHarness.chatTools([(id: "rq20m", name: "mid_turn_message_user", args: ["text": "RQ20 the answer in the middle after the restart"])]),
             MidturnHarness.chatText("RQ20 the final answer after the restart"),
         ])
+        let resumedRQ20 = startedAtStartup?.content == "RQ20 a reminder fired"
         _ = await next._testAwaitIdle(timeout: 90)
         await transportPause(1.5)
         let newOnB = Array(second.reports.shown.dropFirst(shownBefore).map(\.text))
-        let resumed = next._testMessages.contains { $0.content == "RQ20 the final answer after the restart" }
+        let resumed = resumedRQ20 && next._testMessages.contains { $0.content == "RQ20 the final answer after the restart" }
         log.check("RQ20 after a reset, a reminder's turn that started over an active-turn marker that could not be read is lost before it ends and resumed at startup: what it answers is still not known, and the resumed turn's mid-turn answer and final reply are not sent to the phone paired now",
                   reset.ok && asked && resumed && newOnB.isEmpty && next.phoneRepliesNotSent == 2,
                   "reset \(reset.code) asked \(asked) resumed \(resumed) shown on the new phone \(newOnB) not sent \(next.phoneRepliesNotSent)")
