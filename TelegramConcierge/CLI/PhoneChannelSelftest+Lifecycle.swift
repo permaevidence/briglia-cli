@@ -116,6 +116,16 @@ extension PhoneChannelSelftest {
     @MainActor
     private static func exitBounded(_ log: TransportLog, _ group: MultiThreadedEventLoopGroup) async {
         let world = ChannelWorld(log, group, tick: longTick)
+        // The bound must be the only way out of the wait within this check.
+        // With the tests' timing a relay that answers no publish has the
+        // publish given up after 1.5 s and its line dropped as silent; the
+        // wait then ends because no relay is connected, at about the time a
+        // bound that ran past its limit would (planted bug L2 went uncaught
+        // that way in the S7 round-2 chain). Here the relay is given 30 s.
+        var configuration = ChannelWorld.configuration(tick: longTick)
+        configuration.timing.publishTimeout = .seconds(30)
+        world.service = PhoneLinkService(
+            disk: world.disk, keys: world.keys.store, loop: group.next(), clock: world.clock, configuration: configuration, carriers: world.store)
         guard await world.startPaired() else { log.check("LX2 the world started", false); await world.stop(); return }
         await world.servers[0].setFaults { $0.silentToPublishes = true }
         let posted = world.service.post("LX2 on its way when the restart was asked")
