@@ -879,7 +879,7 @@ BREAKS = [
      '        PhoneExperiment.isEnabled()\n', 'manager-record'),
     ("N71 a marker with no phone question is kept as a record (an install that never had a phone no longer behaves as shipped)", 'RQ31', LIFE,
      '        guard !record.isEmpty else {\n            switch state {\n',
-     '        guard false else {\n            switch state {\n', 'manager-record'),
+     '        guard true else {\n            switch state {\n', 'manager-record'),
     ("N72 a turn whose kind has no marker writes none even when it answers a phone question (Codex R6)", 'RQ27', LIFE,
      '        guard resumable || !record.isEmpty else { return .notNeeded(record) }\n',
      '        guard resumable else { return .notNeeded(record) }\n', 'manager-record'),
