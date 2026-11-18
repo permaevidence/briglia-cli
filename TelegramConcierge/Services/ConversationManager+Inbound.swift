@@ -797,6 +797,14 @@ extension ConversationManager {
         // The wake note (§3.11): harness status of work still running,
         // rendered after and outside the direct-user block.
         let annotation = built.withBackgroundStatus(backgroundStatus)
+        // (Experimental phone channel, S7 correction round 3, Codex R4:
+        // the phone messages of the batch join the turn's record before
+        // they are delivered; when the marker cannot record them the batch
+        // stays queued for a later boundary.)
+        guard recordJoiningPhoneQuestions(drained) else {
+            statusMessage = "Mid-turn delivery deferred (the turn's record could not be saved)"
+            return false
+        }
 
         pendingMidTurnMessages.removeAll()
         defer { persistPendingMidTurnQueue() }  // after saveConversation below
@@ -810,7 +818,6 @@ extension ConversationManager {
             if let origin = message.originChannel {
                 lastMidTurnUserAddress = origin
             }
-            if Self.isPhoneCarrier(message), let run = activeRunId { turnPhoneQuestions[run, default: []].append(message) }
             DebugTelemetry.log(
                 .info,
                 summary: "delivered mid-turn msg to model (typed annotation)",
@@ -835,6 +842,11 @@ extension ConversationManager {
     private func deliverMidTurnMessagesLegacy(into results: inout [ToolResultMessage],
                                               backgroundStatus: HarnessBackgroundStatus? = nil) -> Bool {
         let drained = pendingMidTurnMessages
+        // (S7 correction round 3: as in the typed delivery.)
+        guard recordJoiningPhoneQuestions(drained) else {
+            statusMessage = "Mid-turn delivery deferred (the turn's record could not be saved)"
+            return false
+        }
         pendingMidTurnMessages.removeAll()
         defer { persistPendingMidTurnQueue() }  // after saveConversation below
 
@@ -846,7 +858,6 @@ extension ConversationManager {
             if let origin = message.originChannel {
                 lastMidTurnUserAddress = origin
             }
-            if Self.isPhoneCarrier(message), let run = activeRunId { turnPhoneQuestions[run, default: []].append(message) }
             var block = """
             [USER MESSAGE — arrived while you were working. This is the user speaking, with the same authority as any chat message. Factor it into the current task — adjust course if it asks you to, and make sure your final reply addresses it. If it needs an answer before your work completes, reply right away with the mid_turn_message_user tool.]
             \(message.content)

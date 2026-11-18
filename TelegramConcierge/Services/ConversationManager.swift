@@ -612,13 +612,20 @@ class ConversationManager: ObservableObject {
     var phoneExitsSettled = 0
     var phoneSocketsMarkedAtExit = 0
     var phoneRepliesNotSent = 0
-    /// (Experimental phone channel, S7 correction round 2.) The messages
-    /// of phones that joined each running turn while it ran (the two
-    /// mid-turn drains append them), by run; removed when the turn ends.
-    /// A reply of the turn for the app chat is answered for them too, so
-    /// the rule for a question that a reset released reads them all
-    /// (`phoneTurnReplyIsReleased`).
-    var turnPhoneQuestions: [UUID: [Message]] = [:]
+    /// (Experimental phone channel, S7 correction rounds 2 and 3.) The
+    /// messages of phones each running turn answers, by run: the one that
+    /// started it, the batch it started with (the follow-up of a finished
+    /// turn, the queue recovered at startup), what the active-turn marker
+    /// on disk records (a turn this one resumes or takes over), and every
+    /// one that joined it while it ran (the two mid-turn drains). Kept in
+    /// the active-turn marker too, so that it survives the process. Removed
+    /// when the turn ends. A reply of the turn for the app chat is answered
+    /// for them all, so the rule for a question that a reset released reads
+    /// them all (`phoneTurnReplyIsReleased`).
+    var turnPhoneQuestions: [UUID: [PhoneQuestionRef]] = [:]
+    /// (S7 correction round 3.) Runs that took over an active-turn marker
+    /// that could not be read: what they answer is not known.
+    var turnPhoneQuestionsUnknown: Set<UUID> = []
     /// The user message whose turn is currently running — lets the stall
     /// recovery recreate a failed active-turn marker for the LIVE turn
     /// before confirming its update.
@@ -1104,6 +1111,24 @@ class ConversationManager: ObservableObject {
     struct ActiveTurnMarker: Codable {
         let triggerMessageId: UUID
         let startedAt: Date
+        /// (Experimental phone channel, S7 correction round 3.) The phone
+        /// messages the turn answers (`turnPhoneQuestions`), so that a turn
+        /// resumed or taken over after the process was lost applies the
+        /// reset rule to them. Absent (and not written) when there are none:
+        /// the marker of a turn with no phone message is as shipped, and an
+        /// older build ignores the field.
+        var phoneQuestions: [PhoneQuestionRef]? = nil
+        /// The turn took over a marker that could not be read: what it was
+        /// answering is not known. Absent when false.
+        var phoneQuestionsUnknown: Bool? = nil
+    }
+
+    /// A phone message a turn answers, by what the reset rule needs: its id
+    /// and the time it was stored (released when not later than the mark of
+    /// the last reset, `phoneCarriersReleasedThrough`).
+    struct PhoneQuestionRef: Codable, Equatable {
+        let id: UUID
+        let sentAt: Date
     }
     
     /// Response collector for ONE local command invocation (terminal REPL or

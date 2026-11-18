@@ -232,7 +232,56 @@ extension ConversationManager {
     /// the turn.)
     func phoneTurnReplyIsReleased(run: UUID, trigger: Message?) -> Bool {
         if phoneReplyIsReleased(question: trigger) { return true }
-        return (turnPhoneQuestions[run] ?? []).contains { phoneReplyIsReleased(question: $0) }
+        guard let released = phoneCarriersReleasedThrough else { return false }
+        // (Round 3: a turn that took over a marker that could not be read
+        // may answer a message of before the reset.)
+        if turnPhoneQuestionsUnknown.contains(run) { return true }
+        return (turnPhoneQuestions[run] ?? []).contains { $0.sentAt <= released }
+    }
+
+    /// A mid-turn batch joins the running turn: its phone messages are added
+    /// to the turn's record, in memory and in the active-turn marker, before
+    /// they are delivered (a resume after the process is lost reads the
+    /// marker). False, with nothing changed, when the marker could not be
+    /// written: the caller leaves the batch queued for a later boundary. A
+    /// batch with no phone message, or a turn whose kind has no marker,
+    /// writes nothing. (S7 correction round 3, Codex R4.)
+    func recordJoiningPhoneQuestions(_ batch: [Message]) -> Bool {
+        let joining = Self.phoneQuestionRefs(batch)
+        guard !joining.isEmpty, let run = activeRunId else { return true }
+        let all = Self.mergedPhoneQuestions(turnPhoneQuestions[run] ?? [], joining)
+        if let trigger = activeTurnTriggerMessage,
+           !writeActiveTurnMarker(for: trigger, phoneQuestions: all, phoneQuestionsUnknown: turnPhoneQuestionsUnknown.contains(run), keepingStart: true) {
+            print("[ConversationManager] Phone app: the turn's record could not be saved; the messages wait for the next boundary.")
+            return false
+        }
+        turnPhoneQuestions[run] = all
+        return true
+    }
+
+    /// The phone messages of a batch, as the reset rule reads them.
+    static func phoneQuestionRefs(_ batch: [Message]) -> [PhoneQuestionRef] {
+        batch.filter(isPhoneCarrier).map { PhoneQuestionRef(id: $0.id, sentAt: $0.timestamp) }
+    }
+
+    /// Two lists of phone messages as one, each message once, in order.
+    static func mergedPhoneQuestions(_ first: [PhoneQuestionRef], _ second: [PhoneQuestionRef]) -> [PhoneQuestionRef] {
+        var seen = Set(first.map(\.id))
+        return first + second.filter { seen.insert($0.id).inserted }
+    }
+
+    /// What the active-turn marker on disk records of the phone messages of
+    /// the turn it names: a turn that starts while it is there takes that
+    /// turn's work over (a resume, or a startup turn that answers the
+    /// interrupted one's messages in its context). A marker that cannot be
+    /// read: not known, with the experimental switch on (with it off the
+    /// marker is as shipped and nothing is read from it).
+    func phoneQuestionsOnDisk() -> (refs: [PhoneQuestionRef], unknown: Bool) {
+        switch readActiveTurnMarkerState() {
+        case .absent: return ([], false)
+        case .readable(let marker): return (marker.phoneQuestions ?? [], marker.phoneQuestionsUnknown == true)
+        case .unreadable: return ([], PhoneExperiment.isEnabled())
+        }
     }
 
     // MARK: /status and doctor
