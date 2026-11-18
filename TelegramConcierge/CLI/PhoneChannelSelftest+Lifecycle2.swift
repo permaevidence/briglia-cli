@@ -341,11 +341,12 @@ extension PhoneManagerLab {
             return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
         }
         guard archiveTool("zip") != nil, archiveTool("unzip") != nil else {
-            print("· MI1 to MI3 not run: zip and unzip are not installed here (a Mind archive cannot be made or opened)")
+            print("· MI1 to MI4 not run: zip and unzip are not installed here (a Mind archive cannot be made or opened)")
             return
         }
         await mindExportAndImport()
         await mindImportedCarriers()
+        await mindDiscardsRecord()
     }
 
     private func scratchFile(_ name: String) -> URL {

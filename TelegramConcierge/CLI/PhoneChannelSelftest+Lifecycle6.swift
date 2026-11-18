@@ -17,7 +17,10 @@ import Foundation
 
 /// The trigger of the turn the startup passes started (which path took
 /// the interrupted work over).
-@MainActor private var startedAtStartup: Message?
+@MainActor var startedAtStartup: Message?
+/// (S7 correction round 4, Codex note.) Files the kill copy or its restore
+/// could not copy, list or remove: a kill check with any is failed, by name.
+@MainActor var killCopyFailures: [String] = []
 
 extension PhoneManagerLab {
     func s7Batch() async {
@@ -46,24 +49,26 @@ extension PhoneManagerLab {
 
     /// Every regular file and folder of the data root, copied (sockets and
     /// other special files are left out: a new process makes its own).
-    private func copyTree(_ from: URL, to: URL) {
+    func copyTree(_ from: URL, to: URL) {
         let fm = FileManager.default
-        try? fm.createDirectory(at: to, withIntermediateDirectories: true)
-        guard let names = try? fm.contentsOfDirectory(atPath: from.path) else { return }
+        do { try fm.createDirectory(at: to, withIntermediateDirectories: true) } catch { killCopyFailures.append("mkdir \(to.lastPathComponent): \(error)") }
+        let names: [String]
+        do { names = try fm.contentsOfDirectory(atPath: from.path) } catch { killCopyFailures.append("list \(from.lastPathComponent): \(error)"); return }
         for name in names {
             let source = from.appendingPathComponent(name)
             let target = to.appendingPathComponent(name)
             var info = stat()
-            guard lstat(source.path, &info) == 0 else { continue }
+            guard lstat(source.path, &info) == 0 else { continue }  // (gone meanwhile: not part of the kill point)
             switch info.st_mode & S_IFMT {
             case S_IFDIR: copyTree(source, to: target)
-            case S_IFREG: try? fm.copyItem(at: source, to: target)
+            case S_IFREG:
+                do { try fm.copyItem(at: source, to: target) } catch { killCopyFailures.append("copy \(name): \(error)") }
             default: continue
             }
         }
     }
 
-    private func killPointCopy() -> URL {
+    func killPointCopy() -> URL {
         let scratch = ProcessInfo.processInfo.environment["TMPDIR"].map { URL(fileURLWithPath: $0) } ?? FileManager.default.temporaryDirectory
         let copy = scratch.appendingPathComponent("briglia-killpoint-\(UUID().uuidString)")
         copyTree(StoragePaths.dataRoot, to: copy)
@@ -72,7 +77,7 @@ extension PhoneManagerLab {
 
     /// The data root as it was at the kill point: what the old manager
     /// wrote after it is gone again.
-    private func restoreKillPoint(_ copy: URL) {
+    func restoreKillPoint(_ copy: URL) {
         let fm = FileManager.default
         let root = StoragePaths.dataRoot
         for name in (try? fm.contentsOfDirectory(atPath: root.path)) ?? [] {
@@ -80,7 +85,9 @@ extension PhoneManagerLab {
             var info = stat()
             guard lstat(item.path, &info) == 0 else { continue }
             let kind = info.st_mode & S_IFMT
-            if kind == S_IFDIR || kind == S_IFREG || kind == S_IFLNK { try? fm.removeItem(at: item) }
+            if kind == S_IFDIR || kind == S_IFREG || kind == S_IFLNK {
+                do { try fm.removeItem(at: item) } catch { killCopyFailures.append("remove \(name): \(error)") }
+            }
         }
         copyTree(copy, to: root)
         try? fm.removeItem(at: copy)
@@ -89,7 +96,7 @@ extension PhoneManagerLab {
     /// The old manager is torn down without letting it act again: its phone
     /// link is stopped first (nothing more reaches a phone through it), its
     /// turn is cancelled, a held model request is let go.
-    private func tearDown(_ old: ConversationManager, _ hold: RequestHold?) async {
+    func tearDown(_ old: ConversationManager, _ hold: RequestHold?) async {
         await old.stopPhoneLink()
         old.activeProcessingTask?.cancel()
         hold?.open()
@@ -101,8 +108,12 @@ extension PhoneManagerLab {
     /// A new process over the files at the kill point; its startup passes
     /// (queue recovery, the wake, the resume) run as `startPolling` runs
     /// them.
-    private func restartAtKillPoint(_ copy: URL, script: [String], statuses: [Int] = []) async -> ConversationManager {
+    func restartAtKillPoint(_ copy: URL, script: [String], statuses: [Int] = []) async -> ConversationManager {
         restoreKillPoint(copy)
+        if !killCopyFailures.isEmpty {
+            log.check("the kill copy and its restore are complete", false, killCopyFailures.joined(separator: "; "))
+            killCopyFailures = []
+        }
         let next = await h.restart()
         manager = next
         h.server.script(script, statuses: statuses)
@@ -111,7 +122,7 @@ extension PhoneManagerLab {
         return next
     }
 
-    private func reminder(_ text: String) -> Message {
+    func reminder(_ text: String) -> Message {
         Message(role: .user, content: text, kind: .reminderFired)
     }
 
@@ -417,7 +428,16 @@ extension PhoneManagerLab {
             count.faults += 1
             return true
         }
+        // (Round 4, Codex note: at the request that first carries the
+        // question, held there, the marker on disk names it.)
+        let hold = RequestHold(asked)
+        h.server.requestObserver = { hold.observe($0) }
         _ = try? await phone.simulator.say(asked)
+        let carried = await transportEventually(60) { hold.hasArrived }
+        let askedId = manager._testMessages.first { $0.content == asked }?.id.uuidString
+        let named = askedId.map { markerQuestionIds(manager).contains($0) } ?? false
+        hold.open()
+        h.server.requestObserver = nil
         _ = await manager._testAwaitIdle(timeout: 90)
         ConversationManager.activeTurnMarkerWriteFaultForTesting = nil
         let bodies = h.server.completeRequests.dropFirst(before).map { String(decoding: $0.body, as: UTF8.self) }
@@ -425,9 +445,9 @@ extension PhoneManagerLab {
         // Request 1 starts the turn; request 2 follows the first job (the
         // boundary where the marker could not be written); request 3
         // follows the second job.
-        log.check("RQ15 a phone question that joins a turn at a boundary where the active-turn marker cannot be written is not delivered there (a resume after a kill would not know it); it is delivered at the next boundary, where the marker names it",
-                  count.faults == 1 && bodies.count >= 3 && firstWith == 2,
-                  "faults \(count.faults) requests \(bodies.count) first request with the question \(firstWith as Any)")
+        log.check("RQ15 a phone question that joins a turn at a boundary where the active-turn marker cannot be written is not delivered there (a resume after a kill would not know it); it is delivered at the next boundary, where the marker names it (read from disk while that request is held)",
+                  count.faults == 1 && bodies.count >= 3 && firstWith == 2 && carried && named,
+                  "faults \(count.faults) requests \(bodies.count) first request with the question \(firstWith as Any) held \(carried) marker names it \(named)")
     }
 
     /// An active-turn marker that cannot be read when a turn starts: what

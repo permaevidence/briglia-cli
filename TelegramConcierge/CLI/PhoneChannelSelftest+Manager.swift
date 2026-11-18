@@ -73,6 +73,7 @@ extension MidturnHarness {
             case "manager-mind": await lab.s7Mind()
             case "manager-life": await lab.s7Life()
             case "manager-batch": await lab.s7Batch()
+            case "manager-record": await lab.s7Record()
             case PhoneChannelSelftest.killGroup: await lab.s7Kill()
             case PhoneChannelSelftest.afterKillGroup: await lab.s7AfterKill()
             default: break
@@ -533,21 +534,31 @@ final class PhoneManagerLab {
         let marker = StoragePaths.dataRoot.appendingPathComponent("active_turn.json")
         try? FileManager.default.removeItem(at: marker)
         try? FileManager.default.createDirectory(at: marker, withIntermediateDirectories: false)
+        // (S7 correction round 4, the invariant: a phone's message is not
+        // taken before the turn it starts has its record on disk. Before this
+        // round the turn ran and the link counted the failure.)
         let before = service.snapshot().markerFailures
+        let outcomesBefore = outcomes.count
         h.server.script([MidturnHarness.chatText("CG8 answered"), MidturnHarness.chatText("CG8 control answered")])
         _ = try? await phone.simulator.say("CG8 the marker cannot be written")
-        _ = await transportEventually { self.shown.last == "CG8 answered" }
-        _ = await manager._testAwaitIdle()
+        let refused = await transportEventually { self.outcomes.dropFirst(outcomesBefore).first == "not_saved" }
+        let notTaken = !manager._testIsActive && !manager._testMessages.contains { $0.content == "CG8 the marker cannot be written" }
         let phoneFlag = manager._testInboundDurabilityFailure
         let counted = service.snapshot().markerFailures - before
+        try? FileManager.default.removeItem(at: marker)
+        clock.advance(seconds: 6)
+        let resent = await transportEventually { self.shown.last == "CG8 answered" }
+        _ = await manager._testAwaitIdle()
+        try? FileManager.default.createDirectory(at: marker, withIntermediateDirectories: false)
         _ = await manager.acceptInbound(
             InboundItem(content: "CG8 the same from Telegram", origin: MidturnHarness.inboundTelegramOrigin), via: InboundTransportLog().transport())
         _ = await manager._testAwaitIdle()
         let telegramFlag = manager._testInboundDurabilityFailure
         try? FileManager.default.removeItem(at: marker)
         manager._testClearInboundDurabilityFailure()
-        log.check("CG8 the active-turn marker cannot be written: a turn a phone message started does not set Telegram's durability flag (the link counts it); a Telegram turn sets it, as before",
-                  !phoneFlag && counted == 1 && telegramFlag, "phone \(phoneFlag) counted \(counted) telegram \(telegramFlag)")
+        log.check("CG8 the active-turn marker cannot be written: a phone's message is not taken (`not_saved`, not in history, no turn; S7 correction round 4: nothing is taken before its record is on disk), the link counts it and Telegram's durability flag is not set; the phone's resend is answered once storage is back; a Telegram turn runs and sets the flag, as before",
+                  refused && notTaken && !phoneFlag && counted >= 1 && resent && telegramFlag,
+                  "refused \(refused) not taken \(notTaken) phone flag \(phoneFlag) counted \(counted) resent \(resent) telegram \(telegramFlag)")
     }
 }
 
