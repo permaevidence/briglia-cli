@@ -1114,6 +1114,7 @@ final class PhoneLinkService: ChatChannel {
             case .nothing, .taken: outcome = .taken
             case .unreadable: outcome = .refused(.filesNotKnown)
             case .failed: outcome = .refused(.storage)
+            case .notKnown: outcome = .unknown
             }
         } else {
             outcome = wipe()
@@ -1135,8 +1136,14 @@ final class PhoneLinkService: ChatChannel {
         /// A file cannot be read, or is not what this build wrote: nothing
         /// was changed. (Never taken for empty.)
         case unreadable(String)
-        /// The generation could not be saved: nothing was changed.
+        /// The generation could not be saved: nothing was changed (read
+        /// back: the pairings file holds the old generation).
         case failed
+        /// The save of the generation reported a failure and the pairings
+        /// file could not be read back: the generation may be raised on
+        /// disk or not. Not a refusal: what it said takes effect at the
+        /// next start if it was saved (S7 correction round 2, Codex R2).
+        case notKnown
     }
 
     /// `/deleteuserdata` when no phone link runs in this process (the
@@ -1184,14 +1191,18 @@ final class PhoneLinkService: ChatChannel {
         // removes what an interrupted wipe left of the log and the receipts.
         let after = recovered()
         guard after.currentPhase == .ready else {
-            if case .paused(let file) = after.currentPhase, file != .pairings {
-                // The generation's own file reads; one that follows from
-                // it does not. Decided by the generation.
-                var probe = AssistantLink(assistant: nobody, storage: PairingsOnly(disk: disk))
-                _ = probe.beginRecovery()
-                if probe.wipeGeneration > before { return .taken(clean: false) }
-            }
-            return .failed
+            // Decided by the generation alone, read from the pairings file
+            // (another file of the link may not read: one that follows
+            // from the generation). If the pairings file itself cannot be
+            // read back after the save was tried, the outcome is not known:
+            // the save may have replaced the file before it failed. (The
+            // probe never saves: with the pairings file alone there is
+            // nothing to repair in it, so a pause on it means only that it
+            // could not be loaded.)
+            var probe = AssistantLink(assistant: nobody, storage: PairingsOnly(disk: disk))
+            _ = probe.beginRecovery()
+            if case .paused(.pairings) = probe.currentPhase { return .notKnown }
+            return probe.wipeGeneration > before ? .taken(clean: false) : .failed
         }
         guard after.wipeGeneration > before else { return .failed }
         return .taken(clean: disk.failedSaves == failures)

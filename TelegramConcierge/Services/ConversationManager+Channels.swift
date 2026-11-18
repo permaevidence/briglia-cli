@@ -263,8 +263,10 @@ extension ConversationManager {
         // (Experimental phone channel, plan §29 row 30: an answer to a
         // phone's message that a reset of the phone link released is not
         // sent to the phones that are paired now. It is in history, above.
-        // A turn nobody asked for has no such question.)
-        if let target, target.kind == .phone, !ambientTurn, phoneReplyIsReleased(question: phoneMidTurnQuestion) {
+        // Also in a turn nobody asked for: a phone's message can join it
+        // while it runs, and it is that message the answer is for. S7
+        // correction round 2, Codex R1.)
+        if let target, target.kind == .phone, phoneTurnReplyIsReleased(run: runId, trigger: activeTurnTriggerMessage) {
             notePhoneReplyNotSent()
             return
         }

@@ -763,6 +763,9 @@ extension ConversationManager {
             // /stop visibility: this run's own phase record (run-keyed; a
             // newer run's entry is never touched).
             runPhases.removeValue(forKey: runId)
+            // (Experimental phone channel: the phone messages that joined
+            // this run, read by its replies, which are all sent by now.)
+            turnPhoneQuestions.removeValue(forKey: runId)
             if activeRunId == runId {
                 activeRunId = nil
                 activeProcessingTask = nil
@@ -962,9 +965,10 @@ extension ConversationManager {
                     // (Experimental phone channel, plan §29 row 30: a
                     // reply to a phone's message that a reset of the phone
                     // link released stays in history and is not sent to
-                    // the phones that are paired now. False, with nothing
-                    // read, for every other question.)
-                    if replyTo.kind == .phone, phoneReplyIsReleased(question: userMessage) {
+                    // the phones that are paired now: the message that
+                    // started the turn, or any phone's message that joined
+                    // it. False, with nothing read, for every other turn.)
+                    if replyTo.kind == .phone, phoneTurnReplyIsReleased(run: runId, trigger: userMessage) {
                         notePhoneReplyNotSent()
                     } else {
                         try await sendText(finalResponse, to: replyTo)
@@ -1102,7 +1106,7 @@ extension ConversationManager {
             do {
                 // (Experimental phone channel: as for the final reply.)
                 let errorTo = userMessage.originChannel ?? replyAddress
-                if errorTo?.kind == .phone, phoneReplyIsReleased(question: userMessage) {
+                if errorTo?.kind == .phone, phoneTurnReplyIsReleased(run: runId, trigger: userMessage) {
                     notePhoneReplyNotSent()
                 } else {
                     try await sendText(errText, to: errorTo)

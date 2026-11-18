@@ -612,6 +612,13 @@ class ConversationManager: ObservableObject {
     var phoneExitsSettled = 0
     var phoneSocketsMarkedAtExit = 0
     var phoneRepliesNotSent = 0
+    /// (Experimental phone channel, S7 correction round 2.) The messages
+    /// of phones that joined each running turn while it ran (the two
+    /// mid-turn drains append them), by run; removed when the turn ends.
+    /// A reply of the turn for the app chat is answered for them too, so
+    /// the rule for a question that a reset released reads them all
+    /// (`phoneTurnReplyIsReleased`).
+    var turnPhoneQuestions: [UUID: [Message]] = [:]
     /// The user message whose turn is currently running — lets the stall
     /// recovery recreate a failed active-turn marker for the LIVE turn
     /// before confirming its update.

@@ -810,6 +810,7 @@ extension ConversationManager {
             if let origin = message.originChannel {
                 lastMidTurnUserAddress = origin
             }
+            if Self.isPhoneCarrier(message), let run = activeRunId { turnPhoneQuestions[run, default: []].append(message) }
             DebugTelemetry.log(
                 .info,
                 summary: "delivered mid-turn msg to model (typed annotation)",
@@ -845,6 +846,7 @@ extension ConversationManager {
             if let origin = message.originChannel {
                 lastMidTurnUserAddress = origin
             }
+            if Self.isPhoneCarrier(message), let run = activeRunId { turnPhoneQuestions[run, default: []].append(message) }
             var block = """
             [USER MESSAGE — arrived while you were working. This is the user speaking, with the same authority as any chat message. Factor it into the current task — adjust course if it asks you to, and make sure your final reply addresses it. If it needs an answer before your work completes, reply right away with the mid_turn_message_user tool.]
             \(message.content)

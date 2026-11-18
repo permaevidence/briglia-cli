@@ -125,7 +125,8 @@ extension ConversationManager {
     func commitPhoneWipe() -> PhoneWipeCommit {
         if let hook = Self.phoneWipeCommitForTesting { hook() }
         guard let link = phoneLink else {
-            switch PhoneLinkService.wipeFiles(disk: PhoneLinkDisk(directory: appFolder), now: (Self.phoneLinkClockForTesting ?? PhoneLinkClock()).now()) {
+            let disk = Self.phoneFileWipeDiskForTesting?(appFolder) ?? PhoneLinkDisk(directory: appFolder)
+            switch PhoneLinkService.wipeFiles(disk: disk, now: (Self.phoneLinkClockForTesting ?? PhoneLinkClock()).now()) {
             case .nothing, .taken(clean: true):
                 return .done(note: nil)
             case .taken(clean: false):
@@ -134,6 +135,8 @@ extension ConversationManager {
                 return .refused("a file of the phone app (\(file)) cannot be read, so the phones could not be told to erase their chats. Reset the phone link (briglia phone reset, which needs the phone app switched on: \(PhoneExperiment.key)=1) and delete again")
             case .failed:
                 return .refused("the phone app's files could not be saved")
+            case .notKnown:
+                return .notKnown(Self.phoneWipeNotKnownWords)
             }
         }
         switch link.wipeForUserData() {
@@ -149,13 +152,24 @@ extension ConversationManager {
         case .refused:
             return .refused("the phone link refused")
         case .unknown:
-            return .notKnown("the phone link could not confirm that its part was saved (the disk reported a failure). The phones may be told to erase their chats all the same")
+            return .notKnown(Self.phoneWipeNotKnownWords)
         }
     }
+
+    /// What the wipe says when the phone link's part may or may not be on
+    /// disk: with a phone link and with none (the switch off), the same
+    /// words. The wipe aborts before anything else is deleted and asks to
+    /// be run again.
+    static let phoneWipeNotKnownWords = "the phone link could not confirm that its part was saved (the disk reported a failure). The phones may be told to erase their chats all the same"
 
     /// Selftests only: runs at the wipe's commit point, before the phone
     /// link is asked (a crash there, a phone that pairs there).
     nonisolated(unsafe) static var phoneWipeCommitForTesting: (@MainActor () -> Void)?
+
+    /// Selftests only: the disk the wipe with no phone link works on (a
+    /// disk with a fault injected, S7 correction round 2). nil in
+    /// production: a new disk over the data folder.
+    nonisolated(unsafe) static var phoneFileWipeDiskForTesting: ((URL) -> PhoneLinkDisk)?
 
     // MARK: Mind import
 
@@ -201,12 +215,24 @@ extension ConversationManager {
         print("[ConversationManager] Phone app: a reply was not sent to the app chat, because the phone link was reset after its question was asked. It is in the conversation.")
     }
 
-    /// The question a mid-turn answer for the app chat answers: the
-    /// latest message of a phone that joined the turn, or the message
-    /// that started it.
-    var phoneMidTurnQuestion: Message? {
-        if lastMidTurnUserAddress?.kind == .phone { return messages.last(where: Self.isPhoneCarrier) }
-        return activeTurnTriggerMessage
+    /// Whether a reply of a turn for the app chat (a mid-turn answer, the
+    /// final reply, the error reply) must not be sent: a message of a
+    /// phone that the turn answers was released by a reset. Those are the
+    /// message that started the turn and every phone's message that
+    /// joined it while it ran (`turnPhoneQuestions`), whatever started
+    /// the turn (a reminder or a finished job too) and in whatever order
+    /// they came: one released message is enough, because the reply may
+    /// be for it, and the phones paired now are another audience. A
+    /// message stored after the reset is never released
+    /// (`savePhoneCarrierReportingFirst` stamps it later than the mark),
+    /// so this holds back only replies of turns that contain a message of
+    /// before the reset. False, with nothing read, for a turn with no
+    /// phone's message. (S7 correction round 2: Codex R1, and the final
+    /// and error replies, which looked only at the message that started
+    /// the turn.)
+    func phoneTurnReplyIsReleased(run: UUID, trigger: Message?) -> Bool {
+        if phoneReplyIsReleased(question: trigger) { return true }
+        return (turnPhoneQuestions[run] ?? []).contains { phoneReplyIsReleased(question: $0) }
     }
 
     // MARK: /status and doctor
