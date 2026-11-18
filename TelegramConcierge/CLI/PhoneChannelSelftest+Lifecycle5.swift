@@ -180,16 +180,25 @@ extension PhoneManagerLab {
             MidturnHarness.chatTools([(id: "rq8b", name: "mid_turn_message_user", args: ["text": "RQ8 the answer in the middle"])]),
             MidturnHarness.chatText("RQ8 the final answer"),
         ])
+        // (Codex round 2: the new phone's question must be seen in a model
+        // request before the answers are served, or the check would pass
+        // on the released trigger alone.)
+        let askedB = "RQ8 asked on the new phone while that turn ran"
+        let holdB = RequestHold(askedB)
+        h.server.requestObserver = { holdB.observe($0) }
         manager._testStartTurn(for: Message(role: .user, content: "RQ8 queued before the reset", timestamp: old.timestamp, originChannel: PhoneLinkService.address))
         let running = await h.waitForRunningJob() != nil
-        _ = try? await second.simulator.say("RQ8 asked on the new phone while that turn ran")
+        _ = try? await second.simulator.say(askedB)
+        let joinedB = await transportEventually(30) { holdB.hasArrived }
+        holdB.open()
         _ = await manager._testAwaitIdle()
+        h.server.requestObserver = nil
         await transportPause(0.8)
         let newer = Array(second.reports.shown.dropFirst(before).map(\.text))
         let leaked = newer.contains("RQ8 the answer in the middle") || newer.contains("RQ8 the final answer")
-        log.check("RQ8 a turn that a question of before the reset started (it waited in the queue across the reset) and that the new phone's question joins: neither the mid-turn answer nor the final reply goes to the phone paired now; it may be the old question they answer (S7 correction round 2: the mid-turn rule looked only at the latest phone's question)",
-                  running && !leaked && manager.phoneRepliesNotSent - notSent == 2,
-                  "running \(running) shown since \(newer) not sent \(manager.phoneRepliesNotSent - notSent)")
+        log.check("RQ8 a turn that a question of before the reset started (it waited in the queue across the reset) and that the new phone's question joins: neither the mid-turn answer nor the final reply goes to the phone paired now; it may be the old question they answer (S7 correction round 2: the mid-turn rule looked only at the latest phone's question). The new phone's question is seen in a model request before the answers are served (round 3)",
+                  running && joinedB && !leaked && manager.phoneRepliesNotSent - notSent == 2,
+                  "running \(running) joinedB \(joinedB) shown since \(newer) not sent \(manager.phoneRepliesNotSent - notSent)")
     }
 
     // MARK: manager-wipe
