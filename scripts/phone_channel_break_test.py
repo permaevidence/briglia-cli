@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deliberate breaks for the phone channel inside the assistant (stages S5a, S5b, S6 and S7).
+"""Deliberate breaks for the phone channel inside the assistant (stages S5a, S5b, S6, S7 and S8).
 
 Method (as scripts/inbound_adapter_break_test.py): copy the tree to a
 scratch directory, build the real binary once (positive control: every
@@ -48,6 +48,9 @@ MINDEXPORT = S + "MindExportService.swift"
 SERVICEUNIT = "TelegramConcierge/CLI/ServiceCommand.swift"
 UPGRADESERVICE = "TelegramConcierge/CLI/UpgradeService.swift"
 PROFILES = "TelegramConcierge/CLI/ProfilesCommand.swift"
+REQUESTS = S + "ConversationManager+PhoneRequests.swift"
+SNAPSHOT = S + "PhoneStateSnapshot.swift"
+ROUTES = "TelegramConcierge/CLI/Menu/PhoneRoutes.swift"
 COMMAND = "__phone-channel-selftest"
 
 ENTRY = "        guard started else { return .refused(.stopped) }\n        guard usable(), var link = machine else { return .refused(.filesNotKnown) }\n"
@@ -655,8 +658,8 @@ BREAKS = [
      '        handing = true\n        let reply = await carriers.takePhoneSignIn(text)\n',
      '        let reply = await carriers.takePhoneSignIn(text)\n', 'host-life'),
     ('L19 a text that waits for the assistant does not hold a replacement back', 'LO3', SERVICE,
-     '    var isQuietForReplacement: Bool { !started || (!draining && !handing && waiting.isEmpty) }\n',
-     '    var isQuietForReplacement: Bool { !started || !handing }\n', 'host-life'),
+     '    var isQuietForReplacement: Bool { !started || (!draining && !handing && waiting.isEmpty && requestsInFlight == 0) }\n',
+     '    var isQuietForReplacement: Bool { !started || !handing }\n', 'host-life'),  # (S8: anchor follows the requests-in-flight term)
     ("L20 a wipe is asked for while the link's files are not known", 'LW4', SERVICE,
      '        if pause == .noKey { return true }\n        return usable()\n',
      '        return true\n', 'host-wipe'),
@@ -730,8 +733,9 @@ BREAKS = [
      '        case .telegram where carried == telegramAddress:\n',
      '        case .telegram:\n', 'manager-life'),
     ('N24 the restart record gains a channel without a phone link', 'XL5', LIFE,
-     '        guard phoneLink != nil, let address = replyAddress, address.kind == .telegram || address.kind == .phone else { return nil }\n',
-     '        guard let address = replyAddress ?? telegramAddress, address.kind == .telegram || address.kind == .phone else { return nil }\n', 'manager-life'),
+     "        guard phoneLink != nil else { return nil }\n        // Stage S8: a phone's command (its capture names the app chat).\n        if let phone = Self.phoneCommandChannel { return phone }\n        guard let address = replyAddress, address.kind == .telegram || address.kind == .phone else { return nil }\n",
+     '        guard let address = replyAddress ?? telegramAddress, address.kind == .telegram || address.kind == .phone else { return nil }\n',
+     'manager-life'),  # (S8: the anchor follows the guard split by S8; the mutation is the same)
     ('N25 /status does not say which channel is the latest', 'XL7', LIFE,
      '            if telegramAddress != nil {\n                line += " · latest channel: "',
      '            if telegramAddress == nil {\n                line += " · latest channel: "', 'manager-life'),
@@ -911,7 +915,83 @@ BREAKS = [
      '                                keepingStart: true).markerOnDisk\n', 'manager-dispose'),
     ("N80 with phone evidence the stall's re-mark takes a new start time", 'RQ38', MIDTURN,
      '                                keepingStart: hasPhoneEvidence).markerOnDisk\n',
-     '                                keepingStart: false).markerOnDisk\n', 'manager-dispose'),
+     '                                keepingStart: false).markerOnDisk\n', 'manager-dispose'),    # ---- stage S8: Settings, Status and Stop from the phone (plan §3.8)
+    ("N81 a phone's `state_get` is left unanswered (the host does not take it)", 'SG1', SERVICE,
+     '        case .stateGet:\n            // An inquiry: no number, no record; asking twice is harmless.\n            guard item.receipts.isEmpty else { return nil }\n',
+     '        case .stateGet:\n            // An inquiry: no number, no record; asking twice is harmless.\n            guard item.receipts.isEmpty else { return nil }\n            if item.receipts.isEmpty { return nil }\n',
+     'manager-settings'),
+    ("N82 `state_get` moves the latest channel (it counts as use)", 'SG2', REQUESTS,
+     '        await PhoneStateSnapshot.build(self, request: request, context: context)\n',
+     '        noteUserActivity(on: context.address)\n        return await PhoneStateSnapshot.build(self, request: request, context: context)\n',
+     'manager-settings'),
+    ("N83 the state document carries a secret value of the store", 'SG3', SNAPSHOT,
+     '            .init("your_name", .string(store[KeychainHelper.userNameKey] ?? "")),\n',
+     '            .init("your_name", .string(store[KeychainHelper.openAICompatibleApiKeyKey] ?? "")),\n',
+     'manager-settings'),
+    ("N84 a line outside the table runs as a terminal command", 'SG5', REQUESTS,
+     '        guard let entry = entries.first(where: { $0.command == word }) else { return .refused(unknownCommand) }\n',
+     '        guard let entry = entries.first(where: { $0.command == word }) else { return .accepted(line) }\n',
+     'manager-settings'),
+    ("N85 `/spend` takes any argument (it can change limits)", 'SG5', REQUESTS,
+     '        Entry(command: "/spend", bare: true, argument: nil, control: "Settings › Spending"),\n',
+     '        Entry(command: "/spend", bare: true, argument: .text(100), control: "Settings › Spending"),\n',
+     'manager-settings'),
+    ("N86 the table word is read without regard to case", 'SG5', REQUESTS,
+     '        guard let entry = entries.first(where: { $0.command == word }) else { return .refused(unknownCommand) }\n',
+     '        guard let entry = entries.first(where: { $0.command == word.lowercased() }) else { return .refused(unknownCommand) }\n',
+     'manager-settings'),
+    ("N87 an entry of the coverage list is missing from the table (`/rotateaffinity`)", 'SG4', REQUESTS,
+     '        Entry(command: "/rotateaffinity", bare: true, argument: nil, control: "Settings › Advanced › Use a fresh session identity"),\n',
+     '',
+     'manager-settings'),
+    ("N88 no `state_changed` after a phone's settings command", 'SG9', REQUESTS,
+     '        let result = Self.phoneResult(box.lines)\n        sendPhoneStateChanged()\n',
+     '        let result = Self.phoneResult(box.lines)\n',
+     'manager-settings'),
+    ("N89 a phone's command does not count as use of the app chat", 'SG10', REQUESTS,
+     '        noteUserActivity(on: context.address)\n        switch request.type {\n',
+     '        switch request.type {\n',
+     'manager-settings'),
+    ("N90 a phone's requests run one after another (a later `stop` waits for an earlier request)", 'SG11', SERVICE,
+     '            Task { @MainActor [weak self, weak carriers] in\n                let early:',
+     '            Task { @MainActor [weak self, weak carriers] in\n                while (self?.requestsInFlight ?? 0) > 1 { try? await Task.sleep(nanoseconds: 50_000_000) }\n                let early:',
+     'manager-settings'),
+    ("N91 a request in flight does not keep the link from being quiet for a wipe", 'SG11', SERVICE,
+     'waiting.isEmpty && requestsInFlight == 0) }',
+     'waiting.isEmpty) }',
+     'manager-settings'),
+    ("N92 the phone's `stop` is not the `/stop` operation", 'SG12', REQUESTS,
+     '            return await runPhoneCommandLine("/stop", context: context, deliver: deliver)\n',
+     '            return await runPhoneCommandLine("/status", context: context, deliver: deliver)\n',
+     'manager-settings'),
+    ("N93 a `state` is sent to every paired phone, not only the one that asked", 'SG13', SERVICE,
+     '              let effects = try? link.unnumbered(state, to: context.device, now: clock.now()) else {\n',
+     '              let effects = try? link.devices.flatMap({ try link.unnumbered(state, to: $0.key, now: clock.now()) }) else {\n',
+     'manager-settings'),
+    ("N94 a `route_set` is applied without comparing its basis with the store", 'RS1', ROUTES,
+     '        if let refusal = Self.checkExpect(request, current: current, change: change) { return refusal }\n',
+     '',
+     'manager-routes'),
+    ("N95 a `route_set` with several changes is taken (the first one)", 'RS2', ROUTES,
+     '        guard named.count == 1, let change = named.first,',
+     '        guard named.count >= 1, let change = named.first,',
+     'manager-routes'),
+    ("N96 a change saved as waiting is reported as applied", 'RS4', ROUTES,
+     'code: menu.lastHandlePending ? "pending" : "applied"',
+     'code: "applied"',
+     'manager-routes'),
+    ("N97 an OpenCode model change from the phone keeps an effort the new model does not take", 'RS5', ROUTES,
+     '                if let effort = current.effort, let repaired = OpenCodeGo.compatibleEffort(effort, for: value), repaired != effort {\n                    body["effort"] = repaired\n                }\n',
+     '',
+     'manager-routes'),
+    ("N98 the menu's model change ignores the repaired OpenCode effort", 'RS5', MENUWORKFLOW,
+     '            effort = wanted\n',
+     '            _ = wanted\n',
+     'manager-routes'),
+    ("N99 a phone's OpenRouter model change skips the menu's host-pin handling", 'RS6', MENUWORKFLOW,
+     '        if let orKey {\n            extra = try await openRouterPinFields(model: model, apiKey: orKey, checkpoint: checkpoint)\n        }\n',
+     '        if let orKey, origin == "menu" {\n            extra = try await openRouterPinFields(model: model, apiKey: orKey, checkpoint: checkpoint)\n        }\n',
+     'manager-routes'),
 ]
 
 
