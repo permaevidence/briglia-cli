@@ -764,6 +764,10 @@ extension ConversationManager {
         activeTurnTriggerMessage = userMessage
         adoptTurnRecord(record, for: runId)
         if !commit.markerOnDisk {
+            // (S7 correction round 4: a turn that takes a phone's message has
+            // its record committed before; a phone trigger reaches here with
+            // `.covered` only when everything is on disk already, e.g. a
+            // resumed phone turn whose rewrite failed.)
             // The flag is Telegram's: it holds back the confirmation of the
             // update being processed, so that Telegram delivers it again.
             // A turn a phone message started has no such update (its

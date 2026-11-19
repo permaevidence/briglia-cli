@@ -422,9 +422,12 @@ extension ConversationManager {
     }
 
     /// A mid-turn batch joins the running turn: its phone messages join the
-    /// turn's record, on disk, before they are delivered. False, with
-    /// nothing changed, when that cannot be done: the caller leaves the batch
-    /// queued for a later boundary. A batch with no phone message writes
+    /// turn's record, on disk, before they are delivered. False when that
+    /// cannot be done: nothing is delivered or taken, the in-memory record is
+    /// unchanged, and the caller leaves the batch queued for a later boundary.
+    /// (A write that failed after it replaced the file may leave the joining
+    /// messages in the record on disk: a conservative extra reference, never
+    /// a rollback.) A batch with no phone message writes
     /// nothing. (Through `commitTurnRecord`, for every kind of turn: a turn
     /// a finished job started gets its `carryOnly` marker here.)
     func recordJoiningPhoneQuestions(_ batch: [Message]) -> Bool {
