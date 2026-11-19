@@ -216,9 +216,11 @@ BREAKS = [
     ("M16 a replacement asks only what memory holds", "CG4", PHONE,
      "        case .blocked:\n            return \"a message from the phone app has not been confirmed to it yet\"\n",
      "        case .blocked:\n            return nil\n", "manager-gate"),
-    ("M17 a phone turn's marker failure sets Telegram's flag", "CG8", MIDTURN,
-     "            if userMessage.originChannel?.kind == .phone {\n                phoneLink?.noteMarkerFailure()\n            } else {\n                inboundDurabilityFailure = true\n            }\n",
-     "            inboundDurabilityFailure = true\n", "manager-gate"),
+    # (S7 correction round 4: a phone's message whose turn's record cannot be written is refused before any
+    # turn starts, so CG8 now exercises the refusal in the inbound core, not the branch in startActiveProcessing.)
+    ("M17 a phone message's refused record sets Telegram's flag instead of the link's count", "CG8", INBOUND,
+     "            if commit == .refused {\n                phoneLink?.noteMarkerFailure()\n",
+     "            if commit == .refused {\n                inboundDurabilityFailure = true\n", "manager-gate"),
     ("M18 the phone's intake has no guard during a memory replacement", "CG9", PHONE,
      "        guard !admissionPaused, !isRestoringMind else { return (.uncertain, false) }\n", "", "manager-gate"),
     ("M23 the phone's intake has no guard during an update pause", "CG9", PHONE,
@@ -807,7 +809,9 @@ BREAKS = [
     ("N48 the rule reads the trigger and only the latest phone's message that joined the turn", 'RQ14', LIFE,
      '        return (turnPhoneQuestions[run] ?? []).contains { $0.sentAt <= released }\n',
      '        guard let latest = turnPhoneQuestions[run]?.last else { return false }\n        return latest.sentAt <= released\n', 'manager-batch'),
-    ("N49 any phone's message the turn answers holds the reply back, released or not", 'RQ7', LIFE,
+    # (S7 correction round 4: the trigger is in the record now, so this mutation holds back every reply
+    # after a reset, a new phone's own question included: RQ3 is that control.)
+    ("N49 any phone's message the turn answers holds the reply back, released or not", 'RQ3', LIFE,
      '        return (turnPhoneQuestions[run] ?? []).contains { $0.sentAt <= released }\n',
      '        return (turnPhoneQuestions[run] ?? []).contains { _ in true }\n', 'manager-life'),
     ("N51 the file-only wipe says failed when the pairings file cannot be read back (Codex R2)", 'LF5', SERVICE,
