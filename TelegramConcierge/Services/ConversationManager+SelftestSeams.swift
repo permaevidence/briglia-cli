@@ -114,6 +114,7 @@ extension ConversationManager {
     var _testHistoryLoadFailure: String? { historyLoadFailure }
     func _testExpectCompletionAck(messageId: UUID, jobId: UUID) { pendingCompletionAcks[messageId] = jobId }
     func _testWriteActiveTurnMarker(for message: Message) { _ = writeActiveTurnMarker(for: message) }
+    func _testRemark() -> Bool { remarkActiveTurnIfNeeded() }
     func _testPersistQueue(_ queue: [Message]) { pendingMidTurnMessages = queue; _ = persistPendingMidTurnQueue() }
     var _testSeenGeneration: UInt64 { seenGenerationAtRequest }
     var _testToolLog: [(label: String, failed: Bool)] { currentTurnToolLog.map { ($0.label, $0.failed) } }

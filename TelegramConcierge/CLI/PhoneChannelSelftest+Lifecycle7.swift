@@ -508,13 +508,15 @@ extension PhoneManagerLab {
         let discarded = !FileManager.default.fileExists(atPath: manager._testActiveTurnMarkerURL.path)
         let plain = ConversationManager.ActiveTurnMarker(triggerMessageId: UUID(), startedAt: Date())
         try? JSONEncoder().encode(plain).write(to: manager._testActiveTurnMarkerURL)
-        _ = await manager.performMindImport(from: file)
+        let secondOutcome = await manager.performMindImport(from: file)
+        var secondImported = false
+        if case .success = secondOutcome { secondImported = true }
         let left = FileManager.default.fileExists(atPath: manager._testActiveTurnMarkerURL.path)
         try? FileManager.default.removeItem(at: manager._testActiveTurnMarkerURL)
         Prefs.store.removeObject(forKey: ConversationManager.phoneCarriersReleasedKey)
         log.check("MI4 a Mind import discards a record of phone questions on disk (it refers to the conversation the import replaced); a marker with no phone field is left as shipped (S7 correction round 4, the import's disposal rule)",
-                  exported && imported && discarded && left,
-                  "exported \(exported) imported \(first) discarded \(discarded) plain left \(left)")
+                  exported && imported && discarded && secondImported && left,
+                  "exported \(exported) imported \(first) discarded \(discarded) second import \(secondOutcome) plain left \(left)")
     }
 
     // MARK: control: an install that never had a phone

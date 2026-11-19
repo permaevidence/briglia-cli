@@ -57,7 +57,7 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
         // Stage S7 (lifecycle). `manager-restart` ends the process the
         // way a real `/restart` does (at the exec, which the selftest
         // intercepts): it runs last, whatever its place in `--only`.
-        "manager-wipe", "manager-mind", "manager-life", "manager-batch", "manager-record", "manager-restart",
+        "manager-wipe", "manager-mind", "manager-life", "manager-batch", "manager-record", "manager-dispose", "manager-restart",
     ]
     static let groups = hostGroups + managerGroups + ["off"]
 

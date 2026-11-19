@@ -58,7 +58,12 @@ extension PhoneManagerLab {
             let source = from.appendingPathComponent(name)
             let target = to.appendingPathComponent(name)
             var info = stat()
-            guard lstat(source.path, &info) == 0 else { continue }  // (gone meanwhile: not part of the kill point)
+            guard lstat(source.path, &info) == 0 else {
+                // (Gone meanwhile is not part of the kill point; any other
+                // error is a failure of the copy. Round 5, Codex note.)
+                if errno != ENOENT { killCopyFailures.append("lstat \(name): errno \(errno)") }
+                continue
+            }
             switch info.st_mode & S_IFMT {
             case S_IFDIR: copyTree(source, to: target)
             case S_IFREG:
@@ -80,10 +85,18 @@ extension PhoneManagerLab {
     func restoreKillPoint(_ copy: URL) {
         let fm = FileManager.default
         let root = StoragePaths.dataRoot
-        for name in (try? fm.contentsOfDirectory(atPath: root.path)) ?? [] {
+        let names: [String]
+        do { names = try fm.contentsOfDirectory(atPath: root.path) } catch {
+            killCopyFailures.append("list the data root: \(error)")
+            names = []
+        }
+        for name in names {
             let item = root.appendingPathComponent(name)
             var info = stat()
-            guard lstat(item.path, &info) == 0 else { continue }
+            guard lstat(item.path, &info) == 0 else {
+                if errno != ENOENT { killCopyFailures.append("lstat \(name) in the data root: errno \(errno)") }
+                continue
+            }
             let kind = info.st_mode & S_IFMT
             if kind == S_IFDIR || kind == S_IFREG || kind == S_IFLNK {
                 do { try fm.removeItem(at: item) } catch { killCopyFailures.append("remove \(name): \(error)") }
