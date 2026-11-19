@@ -1290,7 +1290,7 @@ extension ConversationManager {
         return "Running in the background:\n" + lines.joined(separator: "\n")
     }
 
-    private func formatContextGaugeLine() -> String {
+    func formatContextGaugeLine() -> String {
         let max = configuredMaxContextTokens()
         if let current = lastPromptTokens {
             let currentStr = Self.formatTokenCountCompact(current)
@@ -1733,7 +1733,7 @@ extension ConversationManager {
     /// a spending limit is set AND unknown charges are pausing paid work.
     /// Without a limit, unknown charges never appear in /status; /spend and
     /// `briglia doctor` keep every incident.
-    private func statusSpendPauseLine() -> String? {
+    func statusSpendPauseLine() -> String? {
         currentSpendLimitStatus(referenceDate: Date()).unverifiable ? "⏸ Paid work paused — see /spend" : nil
     }
 

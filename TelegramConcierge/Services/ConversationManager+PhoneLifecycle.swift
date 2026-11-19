@@ -43,14 +43,28 @@ extension ConversationManager {
     /// online" goes where it always went. The terminal and the app window
     /// are not carried (their answer is the line the new process prints).
     var restartCommandChannel: ChannelAddress? {
-        guard phoneLink != nil, let address = replyAddress, address.kind == .telegram || address.kind == .phone else { return nil }
+        guard phoneLink != nil else { return nil }
+        // Stage S8: a phone's command (its capture names the app chat).
+        if let phone = Self.phoneCommandChannel { return phone }
+        guard let address = replyAddress, address.kind == .telegram || address.kind == .phone else { return nil }
+        return address
+    }
+
+    /// Stage S8: the app chat, while a phone's captured command is handled
+    /// (the terminal's and the app socket's captures name nothing).
+    static var phoneCommandChannel: ChannelAddress? {
+        guard let capture = commandCapture, capture.isOpen, let address = capture.followUpAddress, address.kind == .phone else { return nil }
         return address
     }
 
     /// The same for a command whose channel was read when it was given
     /// (the coordinated upgrade keeps it while the others pause).
     func restartChannel(carrying address: ChannelAddress?) -> ChannelAddress? {
-        guard phoneLink != nil, let address, address.kind == .telegram || address.kind == .phone else { return nil }
+        guard phoneLink != nil else { return nil }
+        // Stage S8: a phone's `/upgrade` read the capture's address (the app
+        // window's) when it was given; its capture names the app chat.
+        if address?.kind == .app, let phone = Self.phoneCommandChannel { return phone }
+        guard let address, address.kind == .telegram || address.kind == .phone else { return nil }
         return address
     }
 
@@ -376,8 +390,10 @@ extension ConversationManager {
     }
 
     /// Whether this install has ever had the phone app: the switch, a
-    /// release mark, or a phone link's file in the data folder. Read only
-    /// where a record cannot be read or resolved.
+    /// release mark, or a phone link's file in the data folder. Read where
+    /// a record cannot be read or resolved, and (since S7 round 5) by the
+    /// startup resume and the stall re-mark, which keep the shipped
+    /// behaviour on an install without it.
     var hasPhoneEvidence: Bool {
         PhoneExperiment.isEnabled() || phoneCarriersReleasedThrough != nil || !PhoneDoctor.filesOnDisk(in: appFolder).isEmpty
     }

@@ -49,6 +49,20 @@ protocol PhoneLinkCarriers: AnyObject {
     /// try of the code is spent, and the phone's own repeats finish the
     /// pairing afterwards if the code still stands.
     var phonePairingIsAdmitted: Bool { get }
+    /// Stage S8: the `state` that answers a phone's `state_get`, built
+    /// read-only (no turn, no write, not history, the latest channel
+    /// unmoved). Nil: no answer (the phone's own rule covers an unanswered
+    /// inquiry).
+    func phoneState(_ request: ControlMessage, context: PhoneRequestContext) async -> ControlMessage?
+    /// Stage S8: runs a phone's `command`, `route_set` or `stop` and says
+    /// what its `result` is. `deliver` may be called with the result as
+    /// soon as it is known, before the return: a captured command does so
+    /// before its follow-up notices are released (they come after the
+    /// result), and a command that replaces the process before it returns
+    /// (`/restart`, `/upgrade`) does so before the exec. The first of the
+    /// two is the one taken.
+    func runPhoneRequest(_ request: ControlMessage, context: PhoneRequestContext,
+                         deliver: @escaping @MainActor (PhoneRequestResult) -> Void) async -> PhoneRequestResult
 }
 
 extension PhoneLinkCarriers {
@@ -61,6 +75,39 @@ extension PhoneLinkCarriers {
     func phoneWasPaired(_ device: LinkDevice) {}
     func phoneAudienceChanged() {}
     var phonePairingIsAdmitted: Bool { true }
+    func phoneState(_ request: ControlMessage, context: PhoneRequestContext) async -> ControlMessage? { nil }
+    func runPhoneRequest(_ request: ControlMessage, context: PhoneRequestContext,
+                         deliver: @escaping @MainActor (PhoneRequestResult) -> Void) async -> PhoneRequestResult {
+        PhoneRequestResult(ok: false, code: PhoneLinkService.unsupportedCode, lines: [])
+    }
+}
+
+/// Stage S8 (plan §3.8): what a typed request is handled with, made when
+/// the link handed it on and passed explicitly into the handler and into
+/// anything it defers. Nothing is read from a service-wide "current
+/// request".
+struct PhoneRequestContext: Sendable, Equatable {
+    /// The phone that sent it (the seal's signer).
+    let device: LinkPublicKey
+    let requestID: String
+    /// Its pairing generation, and the assistant's wipe generation, when
+    /// the request was accepted.
+    let pairingGeneration: Int64
+    let wipeGeneration: Int64
+    /// Where its follow-up notices go: the app chat.
+    var address: ChannelAddress { PhoneLinkService.address }
+
+    static func == (one: PhoneRequestContext, other: PhoneRequestContext) -> Bool {
+        one.device.hex == other.device.hex && one.requestID == other.requestID
+            && one.pairingGeneration == other.pairingGeneration && one.wipeGeneration == other.wipeGeneration
+    }
+}
+
+/// Stage S8: what a request's `result` says.
+struct PhoneRequestResult: Sendable, Equatable {
+    var ok: Bool
+    var code: String
+    var lines: [String]
 }
 
 /// Why the host did not take something.
@@ -342,6 +389,13 @@ final class PhoneLinkService: ChatChannel {
     private var offers = 0
     private var openOffer = 0
     private var idleUnplugs = 0
+    /// Stage S8: typed requests of a phone whose handler is still running
+    /// (a `state_get` being read, a `command`, `route_set` or `stop`).
+    private var requestsInFlight = 0
+    /// Stage S8: `state` answers given, and those dropped because the link
+    /// or the phone changed while the state was read.
+    private var statesAnswered = 0
+    private var statesDropped = 0
     /// (Stage S7.) When each paired phone was last heard in this run.
     /// Memory only: what `/status` calls "connected". A recovery from the
     /// files does not unhear a phone; a phone that is no longer paired is
@@ -1027,7 +1081,7 @@ final class PhoneLinkService: ChatChannel {
     /// wipe needs before it raises the generation (the link refuses a
     /// wipe while a handler of its own is alive, and the host knows of
     /// handlers the link does not: `wipe()`).
-    var isQuietForReplacement: Bool { !started || (!draining && !handing && waiting.isEmpty) }
+    var isQuietForReplacement: Bool { !started || (!draining && !handing && waiting.isEmpty && requestsInFlight == 0) }
 
     /// Whether a wipe can be asked for at all: the link runs and its files
     /// are known now, or there is no phone key (nothing is paired; what
@@ -1467,11 +1521,12 @@ final class PhoneLinkService: ChatChannel {
         case .file:
             // Stage S10. Settled in one save, never a message.
             return link.carrierOutcome(item, .saved(.refused(code: Self.unsupportedCode)), now: clock.now())
-        case .request:
+        case .request(let message):
+            if let taken = takeRequest(item, message, link: link) { return taken }
             switch item.requestClass {
             case .inquiry?, .secretInquiry?, nil:
-                // Stages S8 and S9: no answer; the phone's own rule covers
-                // an unanswered inquiry.
+                // Stage S9: no answer; the phone's own rule covers an
+                // unanswered inquiry.
                 counted["inquiry", default: 0] += 1
                 return []
             case .mutation?, .secretMutation?:
@@ -1484,6 +1539,147 @@ final class PhoneLinkService: ChatChannel {
             }
         }
     }
+
+    // MARK: Typed requests (stage S8, plan §3.8)
+
+    /// The requests this stage answers; nil for any other (refused or left
+    /// unanswered as before). Each runs in a task of its own: the link has
+    /// admitted the numbered ones in order, and a later `stop` is not
+    /// queued behind an earlier request that is still running (plan §3.8,
+    /// "Order and waiting").
+    private func takeRequest(_ item: LinkInboundItem, _ message: ControlMessage, link: AssistantLink) -> [AssistantEffect]? {
+        guard let carriers, let context = requestContext(of: item, in: link) else { return nil }
+        switch message.type {
+        case .stateGet:
+            // An inquiry: no number, no record; asking twice is harmless.
+            guard item.receipts.isEmpty else { return nil }
+            let mine = epoch
+            requestsInFlight += 1
+            Task { @MainActor [weak self, weak carriers] in
+                let state = await carriers?.phoneState(message, context: context)
+                guard let self else { return }
+                self.requestsInFlight -= 1
+                self.answer(state, context: context, epoch: mine)
+            }
+            return []
+        case .command, .routeSet, .stop:
+            // A numbered mutation: the link recorded its receipt as begun,
+            // durably, when it admitted it (an effect has no carrier: S3,
+            // plan §4.7 item 11), so a crash from here on settles it
+            // `uncertain` at the next start and it is never run twice.
+            guard !item.receipts.isEmpty else { return nil }
+            let mine = epoch
+            let once = RequestOnce()
+            requestsInFlight += 1
+            Task { @MainActor [weak self, weak carriers] in
+                let early: @MainActor (PhoneRequestResult) -> Void = { [weak self] result in
+                    self?.finishRequest(item, result, epoch: mine, once: once)
+                }
+                let result = await carriers?.runPhoneRequest(message, context: context, deliver: early)
+                    ?? PhoneRequestResult(ok: false, code: Self.unsupportedCode, lines: [])
+                self?.finishRequest(item, result, epoch: mine, once: once)
+            }
+            return []
+        default:
+            return nil
+        }
+    }
+
+    /// The context a request is handled with: made now, from the link as it
+    /// admitted the request. Nil when its phone is not paired.
+    private func requestContext(of item: LinkInboundItem, in link: AssistantLink) -> PhoneRequestContext? {
+        guard let device = link.devices.first(where: { LinkText.same($0.key.hex, item.device.hex) }) else { return nil }
+        return PhoneRequestContext(device: item.device, requestID: item.itemID,
+                                   pairingGeneration: device.pairingGeneration, wipeGeneration: link.wipeGeneration)
+    }
+
+    /// One request's end is given to the link once: a request that gives
+    /// it early (`deliver`) is not given it again at its return.
+    @MainActor
+    private final class RequestOnce {
+        var done = false
+    }
+
+    /// A request ended: its `result` goes into the requesting phone's
+    /// numbered stream, then its receipts are settled (`finishEffect`). A
+    /// link that is not the one the request was admitted under (a stop, a
+    /// recovery, a failed save meanwhile) is not told: the recovery finds
+    /// the receipts begun and settles them `uncertain`; nothing runs twice.
+    private func finishRequest(_ item: LinkInboundItem, _ result: PhoneRequestResult, epoch mine: Int, once: RequestOnce) {
+        guard !once.done else { return }
+        once.done = true
+        requestsInFlight -= 1
+        guard started, mine == epoch, usable(), var link = machine else {
+            recoverSoon = true
+            return
+        }
+        let reply = try? ControlMessage(.result, [
+            .init("id", .string(item.itemID)), .init("ok", .bool(result.ok)), .init("code", .string(Self.code(result.code))),
+            .init("lines", .array(Self.boundedLines(result.lines).map { .string($0) })),
+        ])
+        let effects = link.finishEffect(item, outcome: .result(ok: result.ok, code: Self.code(result.code)), reply: reply,
+                                        now: clock.now(), entropy: &entropy)
+        machine = link
+        run(effects)
+    }
+
+    /// The `state` for a `state_get`, sent to the asking phone alone, and
+    /// only to the link and the pairing it was asked under: a state read
+    /// across a stop, a recovery, a wipe or a new pairing of that phone is
+    /// dropped (the phone asks again).
+    private func answer(_ state: ControlMessage?, context: PhoneRequestContext, epoch mine: Int) {
+        guard let state, started, mine == epoch, usable(), let link = machine,
+              link.wipeGeneration == context.wipeGeneration,
+              link.devices.contains(where: { LinkText.same($0.key.hex, context.device.hex) && $0.pairingGeneration == context.pairingGeneration }),
+              let effects = try? link.unnumbered(state, to: context.device, now: clock.now()) else {
+            statesDropped += 1
+            return
+        }
+        statesAnswered += 1
+        for case .transmit(let transmission) in effects { set?.transmit(transmission) }
+    }
+
+    /// Ephemeral: "an open page should read `state` again", to the phones
+    /// heard in the last two minutes (plan §3.8). A lost one is lost.
+    func sendStateChanged() {
+        guard started, usable(), let link = machine, let message = try? ControlMessage(.stateChanged, []) else { return }
+        for device in link.devices where isConnected(device.key) {
+            guard let effects = try? link.unnumbered(message, to: device.key, now: clock.now()) else { continue }
+            for case .transmit(let transmission) in effects { set?.transmit(transmission) }
+            stateHints += 1
+        }
+    }
+    private var stateHints = 0
+
+    /// What a request's answer may carry: the closed schema's limits
+    /// (`code` a token of at most 32 bytes; at most 200 lines of at most
+    /// 4,096 bytes), and one wrap for the whole result (the lines are cut,
+    /// with a last line that says so, rather than the result lost).
+    static func code(_ code: String) -> String {
+        let allowed = code.unicodeScalars.allSatisfy { $0.isASCII && (CharacterSet.alphanumerics.contains($0) || "_.-".unicodeScalars.contains($0)) }
+        return allowed && !code.isEmpty && code.utf8.count <= 32 ? code : "error"
+    }
+
+    static let maximumResultBytes = 20_000
+
+    static func boundedLines(_ lines: [String]) -> [String] {
+        var out: [String] = []
+        var total = 0
+        for (index, line) in lines.enumerated() {
+            var piece = line
+            while piece.utf8.count > 4_000 { piece.removeLast() }
+            if out.count == 199 || total + piece.utf8.count > maximumResultBytes {
+                out.append("… \(lines.count - index) more line\(lines.count - index == 1 ? "" : "s") on the computer")
+                return out
+            }
+            out.append(piece)
+            total += piece.utf8.count
+        }
+        return out
+    }
+
+    var requestsInFlightForTesting: Int { requestsInFlight }
+    var stateCountsForTesting: (answered: Int, dropped: Int, hints: Int) { (statesAnswered, statesDropped, stateHints) }
 
     // MARK: The inbound core
 

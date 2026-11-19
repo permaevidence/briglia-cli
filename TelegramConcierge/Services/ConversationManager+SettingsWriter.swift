@@ -45,6 +45,9 @@ extension ConversationManager: SettingsOwnerHost, SettingsApplyKicking {
         }
         IdentityChange.finishDeferred(quiescent: lastEmailResetQuiescent)
         serviceConfigStamp = Self.serviceCredentialDigest(KeychainHelper.loadSnapshot())
+        // Stage S8: a present phone reads its settings again (nothing
+        // without a phone link).
+        sendPhoneStateChanged()
     }
 
     var toolSwitches: SettingsToolSwitches { SettingsToolSwitches.current(switchDefaults) }
@@ -165,6 +168,9 @@ extension ConversationManager: SettingsOwnerHost, SettingsApplyKicking {
         if SettingsSupersede.hasUnflushedInvalidations {
             try? await self.sendText("⚠️ " + SettingsSupersede.unflushedMessage)
         }
+        // Stage S8: a present phone reads its settings again (nothing
+        // without a phone link).
+        self.sendPhoneStateChanged()
         self.kickSettingsApply()
     }
 

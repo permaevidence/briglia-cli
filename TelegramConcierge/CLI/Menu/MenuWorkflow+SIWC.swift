@@ -83,20 +83,21 @@ extension MenuWorkflow {
         case "chatgpt_model":
             let model = str(body, "model")
             guard ResponsesAdapter.subscriptionModelChoices.contains(where: { $0.id == model }) else { return (false, L("Unknown model.", "Modello sconosciuto.")) }
-            result = await siwcFlow.activate(origin: "menu", model: model)
+            result = await siwcFlow.activate(origin: origin, model: model, effort: requestedEffort(body, model: model))
         case "effort" where activeLane == .chatgpt:
             let effort = str(body, "effort")
             let model = KeychainHelper.load(key: ChatGPTRoute.siwcModelKey) ?? ResponsesAdapter.subscriptionDefaultModel
             guard ResponsesAdapter.allowedEfforts(model: model).contains(effort) else { return (false, L("This model doesn\u{2019}t take that effort.", "Questo modello non accetta quel livello.")) }
-            result = await siwcFlow.activate(origin: "menu", effort: effort)
+            result = await siwcFlow.activate(origin: origin, effort: effort)
         case "chatgpt_use", "chatgpt_browser", "chatgpt_code":
             guard action == "chatgpt_use" else { return nil }
-            result = await siwcFlow.activate(origin: "menu")
+            result = await siwcFlow.activate(origin: origin)
         default: return nil
         }
         await reload()
         switch result {
         case .success(let applied):
+            siwcEditPending = !applied
             return (true, applied ? L("Saved.", "Salvato.") : L("Saved. Briglia applies it when its current task finishes.", "Salvato. Briglia lo applica quando finisce il lavoro in corso."))
         case .failure(let why): return (false, why)
         }

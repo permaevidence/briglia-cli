@@ -160,6 +160,17 @@ final class MenuWorkflow {
 
     private(set) var snapshot = MenuSnapshot()
 
+    /// Who asks (stage S8 of the phone channel): "menu" for the page, as
+    /// always; "phone" for a phone's route change, which runs the page's
+    /// own actions (`PhoneRoutes`). Recorded with a waiting change.
+    var origin = "menu"
+    /// Whether the last action `handle` answered `ok` left its change
+    /// waiting for an idle point (read by `PhoneRoutes`; the page reads the
+    /// message instead).
+    private(set) var lastHandlePending = false
+    /// A Sign in with ChatGPT route edit that was saved but waits.
+    var siwcEditPending = false
+
     /// Set by a write whose change was staged (see init).
     final class PendingBox: @unchecked Sendable { var pending = false }
     private let pendingBox = PendingBox()
@@ -864,6 +875,8 @@ final class MenuWorkflow {
         requestTasks[id] = work
         defer { requestTasks[id] = nil }
         pendingBox.pending = false
+        siwcEditPending = false
+        lastHandlePending = false
         var result: (Bool, String?)
         do { result = try await work.value }
         catch MenuValidity.Voided.superseded {
@@ -871,6 +884,7 @@ final class MenuWorkflow {
         } catch {
             return nil
         }
+        lastHandlePending = result.0 && (pendingBox.pending || siwcEditPending)
         if result.0, pendingBox.pending { result.1 = pendingNote }
         pendingBox.pending = false
         var out: [String: Any] = ["ok": result.0, "status": status(generation: g)]
@@ -1042,7 +1056,10 @@ final class MenuWorkflow {
             let model = str(body, "model")
             guard ResponsesAdapter.subscriptionModelChoices.contains(where: { $0.id == model }) else { return (false, L("Unknown model.", "Modello sconosciuto.")) }
             try checkpoint()
-            let effort = compatibleEffort(currentEffort ?? "high", model: model)
+            // (Phone route changes, stage S8: the stored effort repaired by
+            // the Telegram command's rule, when it differs. The page never
+            // sends `effort` here.)
+            let effort = requestedEffort(body, model: model) ?? compatibleEffort(currentEffort ?? "high", model: model)
             guard let result = try await guardedAIWrite(basis, { await self.env.subscription(["action": "select", "model": model, "effort": effort], checkpoint) }) else {
                 return (false, staleMessage)
             }
@@ -1364,6 +1381,13 @@ final class MenuWorkflow {
     }
     private func compatibleEffort(_ effort: String, model: String) -> String {
         ResponsesAdapter.allowedEfforts(model: model).contains(effort) ? effort : "high"
+    }
+
+    /// An `effort` member of a ChatGPT model change (phone route changes
+    /// only), when it is one the model takes.
+    func requestedEffort(_ body: [String: Any], model: String) -> String? {
+        guard let effort = body["effort"] as? String, ResponsesAdapter.allowedEfforts(model: model).contains(effort) else { return nil }
+        return effort
     }
 
     private func startSignIn(browser: Bool, checkpoint: @escaping @Sendable () throws -> Void) async -> (Bool, String?) {
@@ -1802,8 +1826,15 @@ final class MenuWorkflow {
         if let orKey {
             extra = try await openRouterPinFields(model: model, apiKey: orKey, checkpoint: checkpoint)
         }
+        // (Phone route changes, stage S8: an OpenCode effort repaired by the
+        // Telegram command's rule, when it is one the new model takes. The
+        // page never sends `effort` here.)
+        var effort: String? = stored.effort.isEmpty ? nil : stored.effort
+        if lane == .opencode, let wanted = body["effort"] as? String, OpenCodeGo.compatibleEffort(wanted, for: model) == wanted {
+            effort = wanted
+        }
         return try await saveProvider(lane, profile: lane.profile, apiKey: nil, model: model, baseURL: nil, textOnly: vision,
-                                      effort: stored.effort.isEmpty ? nil : stored.effort,
+                                      effort: effort,
                                       activate: activatesOnSave(lane, isActive: activeLane == lane), extra: extra, basis: basis, checkpoint: checkpoint)
     }
 

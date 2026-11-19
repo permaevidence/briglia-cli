@@ -27,8 +27,9 @@ enum MenuSettings {
     static let defaultCommit: Commit = { await SettingsClient.commit($0, stillValid: $1) }
 
     @MainActor
-    static func apply(_ request: [String: Any], checkpoint: @escaping () throws -> Void, commit: Commit = defaultCommit) async -> [String: Any] {
-        await SettingsClient.prepareAndCommit(origin: "menu", label: label(request), acceptPending: true, checkpoint: checkpoint, commit: commit) {
+    static func apply(_ request: [String: Any], checkpoint: @escaping () throws -> Void, commit: Commit = defaultCommit,
+                      origin: String = "menu") async -> [String: Any] {
+        await SettingsClient.prepareAndCommit(origin: origin, label: label(request), acceptPending: true, checkpoint: checkpoint, commit: commit) {
             await SetupAPICore.apply(request, ownsLease: true, checkpoint: checkpoint)
         }
     }
@@ -36,13 +37,14 @@ enum MenuSettings {
     /// Reads (status, probe) and the login network flow (start, poll's
     /// waiting) run directly; select, logout and cancel are commits.
     @MainActor
-    static func subscription(_ request: [String: Any], checkpoint: @escaping () throws -> Void, commit: Commit = defaultCommit) async -> [String: Any] {
+    static func subscription(_ request: [String: Any], checkpoint: @escaping () throws -> Void, commit: Commit = defaultCommit,
+                             origin: String = "menu") async -> [String: Any] {
         let action = request["action"] as? String ?? ""
         guard ["select", "logout", "cancel", "poll"].contains(action) else {
             return await SubscriptionSetup().perform(request, ownsLease: true, checkpoint: checkpoint)
         }
         let label = action == "logout" ? "ChatGPT sign-out" : action == "select" ? "ChatGPT model" : "ChatGPT sign-in"
-        return await SettingsClient.prepareAndCommit(origin: "menu", label: label, acceptPending: true, checkpoint: checkpoint, commit: commit) {
+        return await SettingsClient.prepareAndCommit(origin: origin, label: label, acceptPending: true, checkpoint: checkpoint, commit: commit) {
             await SubscriptionSetup().perform(request, ownsLease: true, checkpoint: checkpoint)
         }
     }

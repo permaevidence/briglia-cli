@@ -672,6 +672,8 @@ extension ConversationManager {
     /// next turn carries it; with none they are removed, as shipped. A file
     /// whose bytes cannot be read is left alone, as before.
     func clearActiveTurnMarker(ownedBy triggerId: UUID) {
+        // (Selftests only: the disposal ran, whichever way it went.)
+        defer { Self.ownedMarkerClearObservedForTesting?(triggerId) }
         guard let data = try? Data(contentsOf: activeTurnMarkerFileURL) else { return }
         if let marker = try? JSONDecoder().decode(ActiveTurnMarker.self, from: data) {
             guard marker.triggerMessageId == triggerId else { return }
@@ -817,6 +819,10 @@ extension ConversationManager {
     /// SIWC selftest seam (stage C, Codex round 2): runs after the final
     /// history save and before the final delivery decision. nil in production.
     nonisolated(unsafe) static var beforeFinalDeliveryForTesting: (@MainActor () async -> Void)?
+    /// Selftests only: told the trigger id each time a finishing turn's
+    /// ownership-scoped marker clear has run (RQ39 waits for it instead of
+    /// a pause; Codex S7 round-5 note).
+    nonisolated(unsafe) static var ownedMarkerClearObservedForTesting: (@MainActor (UUID) -> Void)?
 
     private func runActiveProcessing(
         for userMessage: Message,
@@ -1266,9 +1272,12 @@ extension ConversationManager {
     /// `drainBeforeExit` runs after `deliver` only when the command restarts
     /// the process before returning (S3-R2-4): it must block until the
     /// client has the lines (the app socket's queued write).
-    func handleTerminalCommand(_ text: String, deliver: @escaping ([String]?) -> Void,
+    func handleTerminalCommand(_ text: String, followUps: ChannelAddress? = nil, deliver: @escaping ([String]?) -> Void,
                                drainBeforeExit: (() -> Void)? = nil) async {
         let capture = CommandResponseCapture()
+        // Stage S8: a phone's command names the app chat; the terminal and
+        // the app socket name nothing (their local default, unchanged).
+        capture.followUpAddress = followUps
         capture.exitDelivery = { lines in deliver(lines); drainBeforeExit?() }
         let handled = await Self.$commandCapture.withValue(capture) {
             await handleControlCommandIfNeeded(text)

@@ -1,0 +1,200 @@
+import BrigliaLink
+import Foundation
+
+// MARK: - Settings, Status and Stop from the phone (experimental, stage S8: plan §3.8)
+//
+// Behind `BRIGLIA_EXPERIMENTAL_PHONE=1` like every phone file: nothing here
+// runs without a phone link (no link object exists with the switch off),
+// and nothing here changes what the terminal, the app socket or Telegram do.
+//
+// - `state_get` → `state` (`PhoneStateSnapshot`): read-only; no turn, no
+//   write, not history, the latest channel not moved.
+// - `command` → `result`: a CLOSED table (`PhoneCommandTable`) with the
+//   argument grammar of each entry; an accepted line runs through the
+//   terminal's captured entry (`handleTerminalCommand`), so it takes the same
+//   admission gates, the settings token and the same handlers; the captured
+//   lines are the result. Anything else is refused and never reaches the
+//   model.
+// - `stop` → `result`: `/stop` through the same entry.
+// - `route_set` → `result`: `PhoneRoutes` (the browser menu's own preparation
+//   rules, committed by this assistant's settings writer, staged while busy).
+// - `state_changed`: a hint to the phones that are present, after a
+//   settings commit.
+
+/// The commands a phone may send (plan §3.8, `UI_COVERAGE.md`): each the
+/// app's control for one Telegram command, with the arguments that control
+/// can send. Nothing outside the table is a command, and a table word with
+/// another argument is refused: `/spend` only bare (with arguments it changes
+/// limits), `/prune` only bare (not `nosnapshot`), `/freesearch` not `reset`.
+/// Not in the table, on purpose: `/stop` (its own request), `/provider`,
+/// `/model`, `/effort`, `/orprovider` (`route_set`), `/subscription`
+/// (stage S9b), `/deleteuserdata`, `/importmind`, `/switchbot`,
+/// `/newassistant`, `/resumewatcher`, `/hide`, `/show`, `/status` (the
+/// `state` document), `/commands`, `/continue`, `/cachestats`, `/phones`
+/// (the `phones` section). Aliases (`/pulisci`, `/riavvia`, …) are not
+/// accepted: the app sends the canonical word.
+enum PhoneCommandTable {
+    enum Argument: Equatable {
+        /// One of these words (compared lower-cased).
+        case word([String])
+        /// A number in the range, or one of the words.
+        case count(ClosedRange<Int>, words: [String])
+        /// Free text of 1...n characters on one line (a name).
+        case text(Int)
+    }
+
+    struct Entry: Equatable {
+        let command: String
+        /// Whether the bare word is accepted (it shows the current value).
+        let bare: Bool
+        let argument: Argument?
+        /// The app's control (`UI_COVERAGE.md`).
+        let control: String
+    }
+
+    static let onOff = Argument.word(["on", "off"])
+
+    static let entries: [Entry] = [
+        Entry(command: "/prune", bare: true, argument: nil, control: "Settings › Memory › Free up memory now"),
+        Entry(command: "/keepsummaries", bare: true, argument: .count(1...50, words: ["all"]), control: "Settings › Memory › Recent tasks kept in detail"),
+        Entry(command: "/prunebackground", bare: true, argument: onOff, control: "Settings › Memory › Tidy up in the background"),
+        Entry(command: "/archiveinline", bare: true, argument: onOff, control: "Settings › Advanced › Wait for archiving before replying"),
+        Entry(command: "/gptpatch", bare: true, argument: onOff, control: "Settings › Advanced › GPT models edit files with patches"),
+        Entry(command: "/websearch", bare: true, argument: .word(["openai", "opencode", "openrouter"]), control: "Settings › Web › Reading pages"),
+        Entry(command: "/freesearch", bare: true, argument: onOff, control: "Settings › Web › Searching"),
+        Entry(command: "/websubagent", bare: true, argument: onOff, control: "Settings › Web › Web researcher"),
+        Entry(command: "/subagents", bare: true, argument: onOff, control: "Settings › Helpers › Use helpers"),
+        Entry(command: "/subagentmodels", bare: true, argument: nil, control: "Settings › Helpers › Helper models (shown, not editable)"),
+        Entry(command: "/spend", bare: true, argument: nil, control: "Settings › Spending"),
+        Entry(command: "/more1", bare: true, argument: nil, control: "Settings › Spending › Allow more today (+$1)"),
+        Entry(command: "/more5", bare: true, argument: nil, control: "Settings › Spending › Allow more today (+$5)"),
+        Entry(command: "/more10", bare: true, argument: nil, control: "Settings › Spending › Allow more today (+$10)"),
+        Entry(command: "/transcribe_local", bare: true, argument: nil, control: "Settings › Voice notes"),
+        Entry(command: "/transcribe_openai", bare: true, argument: nil, control: "Settings › Voice notes"),
+        Entry(command: "/upgrade", bare: true, argument: .word(["status", "cancel"]), control: "Status › Update"),
+        Entry(command: "/upgradecheck", bare: true, argument: onOff, control: "Settings › Notifications › Tell me about updates"),
+        Entry(command: "/restart", bare: true, argument: nil, control: "Settings › Advanced › Restart"),
+        Entry(command: "/setname", bare: true, argument: .text(100), control: "Settings › Advanced › Your name"),
+        Entry(command: "/assistantname", bare: true, argument: .text(64), control: "Settings › Rename"),
+        Entry(command: "/board", bare: true, argument: nil, control: "Assistants"),
+        Entry(command: "/exportmind", bare: true, argument: .word(["lite"]), control: "Settings › Advanced › Save a memory backup on the computer"),
+        Entry(command: "/rotateaffinity", bare: true, argument: nil, control: "Settings › Advanced › Use a fresh session identity"),
+        Entry(command: "/unpair", bare: false, argument: .text(80), control: "Settings › Connection › Remove a phone"),
+    ]
+
+    enum Check: Equatable {
+        /// The line, as it is run (its word and argument as the table read them).
+        case accepted(String)
+        /// `unknown_command` or `bad_argument`.
+        case refused(String)
+    }
+
+    static let unknownCommand = "unknown_command"
+    static let badArgument = "bad_argument"
+
+    /// Whether a line is in the table. Read by bytes: one line, no control
+    /// character, the word exactly as in the table (lower case), at most one
+    /// space before the argument.
+    static func check(_ line: String) -> Check {
+        guard !line.isEmpty, line.utf8.count <= 512,
+              !line.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) || CharacterSet.newlines.contains($0) }) else {
+            return .refused(unknownCommand)
+        }
+        let word: String
+        let argument: String?
+        if let space = line.firstIndex(of: " ") {
+            word = String(line[..<space])
+            argument = String(line[line.index(after: space)...])
+        } else {
+            word = line
+            argument = nil
+        }
+        guard let entry = entries.first(where: { $0.command == word }) else { return .refused(unknownCommand) }
+        guard let argument else { return entry.bare ? .accepted(word) : .refused(badArgument) }
+        guard let rule = entry.argument, !argument.isEmpty, argument == argument.trimmingCharacters(in: .whitespaces) else {
+            return .refused(badArgument)
+        }
+        switch rule {
+        case .word(let words):
+            return words.contains(argument.lowercased()) ? .accepted("\(word) \(argument.lowercased())") : .refused(badArgument)
+        case .count(let range, let words):
+            if words.contains(argument.lowercased()) { return .accepted("\(word) \(argument.lowercased())") }
+            guard argument.range(of: #"^[1-9][0-9]*$"#, options: .regularExpression) != nil, argument.count <= 3,
+                  let value = Int(argument), range.contains(value) else { return .refused(badArgument) }
+            return .accepted("\(word) \(value)")
+        case .text(let maximum):
+            guard argument.count <= maximum else { return .refused(badArgument) }
+            return .accepted("\(word) \(argument)")
+        }
+    }
+}
+
+extension ConversationManager {
+    // MARK: state_get
+
+    func phoneState(_ request: ControlMessage, context: PhoneRequestContext) async -> ControlMessage? {
+        await PhoneStateSnapshot.build(self, request: request, context: context)
+    }
+
+    // MARK: command, route_set, stop
+
+    /// A phone's typed mutation. Counts as use of the app chat, as a
+    /// Telegram command or button counts for Telegram (a `state_get` does
+    /// not).
+    func runPhoneRequest(_ request: ControlMessage, context: PhoneRequestContext,
+                         deliver: @escaping @MainActor (PhoneRequestResult) -> Void) async -> PhoneRequestResult {
+        noteUserActivity(on: context.address)
+        switch request.type {
+        case .stop:
+            return await runPhoneCommandLine("/stop", context: context, deliver: deliver)
+        case .command:
+            switch PhoneCommandTable.check(request.text("line") ?? "") {
+            case .refused(let code):
+                return PhoneRequestResult(ok: false, code: code, lines: [])
+            case .accepted(let line):
+                return await runPhoneCommandLine(line, context: context, deliver: deliver)
+            }
+        case .routeSet:
+            let result = await phoneRoutes.apply(request)
+            sendPhoneStateChanged()
+            return result
+        default:
+            return PhoneRequestResult(ok: false, code: PhoneLinkService.unsupportedCode, lines: [])
+        }
+    }
+
+    /// The captured entry of the terminal and the app socket, with the app
+    /// chat as the destination of the command's follow-up notices (a
+    /// stopped request's "still finishing" and completion) and as the
+    /// channel a `/restart` or `/upgrade` was asked on. The capture hands
+    /// its lines over (`deliver`) before it releases the follow-ups, and
+    /// before an exec when the command replaces the process: the result is
+    /// written into the requesting phone's stream then, so it comes first,
+    /// and is in the outgoing log before an exec.
+    private func runPhoneCommandLine(_ line: String, context: PhoneRequestContext,
+                                     deliver: @escaping @MainActor (PhoneRequestResult) -> Void) async -> PhoneRequestResult {
+        let box = PhoneCaptureBox()
+        await handleTerminalCommand(line, followUps: context.address, deliver: { lines in
+            box.lines = lines
+            deliver(Self.phoneResult(lines))
+        })
+        let result = Self.phoneResult(box.lines)
+        sendPhoneStateChanged()
+        return result
+    }
+
+    static func phoneResult(_ lines: [String]?) -> PhoneRequestResult {
+        guard let lines else { return PhoneRequestResult(ok: false, code: PhoneCommandTable.unknownCommand, lines: []) }
+        return PhoneRequestResult(ok: true, code: "done", lines: lines)
+    }
+
+    /// "Read `state` again", to the phones that are present (ephemeral).
+    func sendPhoneStateChanged() {
+        phoneLink?.sendStateChanged()
+    }
+}
+
+@MainActor
+private final class PhoneCaptureBox {
+    var lines: [String]?
+}

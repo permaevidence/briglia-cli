@@ -54,14 +54,14 @@ final class MenuHost {
     /// a key replacement applies at once, even mid-task; a change of what
     /// the model, its tools or the media and email paths use waits for an
     /// idle point (staged, shown as waiting). No save waits for an idle agent.
-    static func wireLive(_ env: inout MenuEnvironment, manager: ConversationManager) {
+    static func wireLive(_ env: inout MenuEnvironment, manager: ConversationManager, origin: String = "menu") {
         // Every commit goes to THIS agent's writer.
         let commit: MenuSettings.Commit = { [weak manager] change, stillValid in
             guard let manager else { return .refused("Briglia has stopped; nothing was saved.") }
             return await manager.settingsWriter.commit(change, stillValid: stillValid)
         }
-        env.apply = { await MenuSettings.apply($0, checkpoint: $1, commit: commit) }
-        env.subscription = { await MenuSettings.subscription($0, checkpoint: $1, commit: commit) }
+        env.apply = { await MenuSettings.apply($0, checkpoint: $1, commit: commit, origin: origin) }
+        env.subscription = { await MenuSettings.subscription($0, checkpoint: $1, commit: commit, origin: origin) }
         env.publishLogin = { try await MenuSettings.publishLogin($0, checkpoint: $1, commit: commit) }
         env.markComplete = { await MenuSettings.markComplete(commit: commit) }
         // Assistants page (§28.3): every action is refused while a wipe or a

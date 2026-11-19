@@ -430,7 +430,7 @@ extension ConversationManager {
         if let slot, fillRepeatSlot(slot, text: text) { return }
         if let capture = Self.commandCapture, capture.isOpen, address == nil || address?.kind == .app {
             _ = capture.append(text)
-            if let series = runNoticeSeries(run, target: .local, awaitingCapture: true) {
+            if let series = runNoticeSeries(run, target: Self.captureFollowUpTarget(capture), awaitingCapture: true) {
                 capture.onDelivered { [weak series] in series?.releaseCapture() }
             }
             return
@@ -453,7 +453,7 @@ extension ConversationManager {
         guard let entry = stoppedRunsFinishing[run], entry.announced,
               entry.ended == nil, !entry.completionQueued else { return nil }
         if let capture = Self.commandCapture, capture.isOpen, address == nil || address?.kind == .app {
-            guard let series = runNoticeSeries(run, target: .local, awaitingCapture: true) else { return nil }
+            guard let series = runNoticeSeries(run, target: Self.captureFollowUpTarget(capture), awaitingCapture: true) else { return nil }
             capture.onDelivered { [weak series] in series?.releaseCapture() }
             return .capture
         }
@@ -480,6 +480,13 @@ extension ConversationManager {
         case .series(let series, let reservation):
             return series.resolve(reservation, text: text)
         }
+    }
+
+    /// Where a captured command's follow-up notices go: the terminal and the
+    /// app socket's local stream, as always; for a phone's command (stage
+    /// S8) the app chat, ordered after the command's result.
+    static func captureFollowUpTarget(_ capture: CommandResponseCapture) -> NoticeSeries.Target {
+        capture.followUpAddress.map { .wire($0) } ?? .local
     }
 
     /// The run's series for `target`: the open one (repeat replies join it),
@@ -528,6 +535,9 @@ extension ConversationManager {
                 },
                 afterDelivery: { [weak self] in await self?.flushParkedOutbound() }
             )
+            // Stage S8: a phone's captured command holds its notices until
+            // its result was handed over (no wire series asked this before).
+            if awaitingCapture { series.holdForCapture() }
         }
         series.log = { print("[ConversationManager] \($0)") }
         series.onFinished = { [weak self] finished in

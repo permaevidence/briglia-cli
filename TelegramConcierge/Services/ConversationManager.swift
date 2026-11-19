@@ -1159,6 +1159,12 @@ class ConversationManager: ObservableObject {
         }
         func close() { isOpen = false }
 
+        /// Stage S8 (phone channel): where the follow-up notices of this
+        /// command go (a stopped request's "still finishing" and its
+        /// completion), and the channel a `/restart` or `/upgrade` was asked
+        /// on. Nil for the terminal and the app socket: their local default.
+        var followUpAddress: ChannelAddress?
+
         /// Codex stage-3 S3-R2-4: set by `handleTerminalCommand` for the
         /// duration of the handler — hands the captured lines to the client
         /// (and waits until they are written) when the handler will never
@@ -1189,6 +1195,16 @@ class ConversationManager: ObservableObject {
         }
     }
     @TaskLocal static var commandCapture: CommandResponseCapture?
+
+    /// Stage S8 (phone channel): the phone's route changes, made on first
+    /// use (never with the switch off: only a phone's `route_set` asks).
+    var phoneRoutesStorage: PhoneRoutes?
+    var phoneRoutes: PhoneRoutes {
+        if let routes = phoneRoutesStorage { return routes }
+        let routes = PhoneRoutes(manager: self)
+        phoneRoutesStorage = routes
+        return routes
+    }
 
     /// Experimental phone channel (routing): something that came from
     /// Telegram is being handled. A reply goes to the channel its message
