@@ -214,7 +214,7 @@ extension PhoneChannelSelftest {
         // A save that fails between two effects of one call.
         do {
             let world = ChannelWorld(log, group)
-            guard await world.startPaired(), let one = command("h1", "/prune"), let two = command("h2", "/prune"),
+            guard await world.startPaired(), let one = laterRequest("h1"), let two = laterRequest("h2"),
                   let first = world.handMade(.control(one), number: 1, id: "h1"),
                   let second = world.handMade(.control(two), number: 2, id: "h2"),
                   let set = world.service.currentSetForTesting() else {

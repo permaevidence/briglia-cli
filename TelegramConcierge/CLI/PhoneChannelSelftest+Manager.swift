@@ -75,6 +75,8 @@ extension MidturnHarness {
             case "manager-batch": await lab.s7Batch()
             case "manager-record": await lab.s7Record()
             case "manager-dispose": await lab.s7Dispose()
+            case "manager-settings": await lab.s8Settings()
+            case "manager-routes": await lab.s8Routes()
             case PhoneChannelSelftest.killGroup: await lab.s7Kill()
             case PhoneChannelSelftest.afterKillGroup: await lab.s7AfterKill()
             default: break

@@ -29,6 +29,8 @@ import Darwin
 /// `manager-rule`, `manager-matrix`, `manager-replies`, `manager-latest`,
 /// `manager-startup`, `manager-command`, `manager-triggers`,
 /// `manager-twophones`, `manager-recovery`.
+/// Stage S8 groups: `manager-settings` (`state_get`, the closed command
+/// table, `stop`, `state_changed`), `manager-routes` (`route_set`).
 /// `off`: the experimental switch unset, with phone files present.
 ///
 /// Re-executes itself in a private scratch home and preference domain,
@@ -57,7 +59,10 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
         // Stage S7 (lifecycle). `manager-restart` ends the process the
         // way a real `/restart` does (at the exec, which the selftest
         // intercepts): it runs last, whatever its place in `--only`.
-        "manager-wipe", "manager-mind", "manager-life", "manager-batch", "manager-record", "manager-dispose", "manager-restart",
+        "manager-wipe", "manager-mind", "manager-life", "manager-batch", "manager-record", "manager-dispose",
+        // Stage S8 (Settings, Status and Stop from the phone).
+        "manager-settings", "manager-routes",
+        "manager-restart",
     ]
     static let groups = hostGroups + managerGroups + ["off"]
 
@@ -236,5 +241,13 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
 
     static func command(_ id: String, _ line: String) -> ControlMessage? {
         try? ControlMessage(.command, [.init("id", .string(id)), .init("line", .string(line))])
+    }
+
+    /// A numbered request of a later stage than S8 (`remove`, stage S9b):
+    /// since S8 a `command` is taken, so the S5a checks of "a request this
+    /// stage does not do" use this one.
+    static func laterRequest(_ id: String) -> ControlMessage? {
+        try? ControlMessage(.removal, [.init("id", .string(id)), .init("provider", .string("openrouter")),
+                                       .init("expect", .object([.init("revision", .string("r1"))]))])
     }
 }

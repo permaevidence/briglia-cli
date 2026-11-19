@@ -79,8 +79,13 @@ extension PhoneManagerLab {
             second = await pair(manager)
             try? Data("{\"not\":\"a marker".utf8).write(to: manager._testActiveTurnMarkerURL)
         }
+        // The stopped turn's late cleanup is awaited by its own signal (it
+        // names T's trigger), not by a pause (Codex S7 round-5 note).
+        let cleanup = RoutingTaskBox()
+        ConversationManager.ownedMarkerClearObservedForTesting = { id in if id == typed.id { cleanup.flag = true } }
         gate.release()
-        await transportPause(1.0)
+        let cleaned = await transportEventually(20) { cleanup.flag }
+        ConversationManager.ownedMarkerClearObservedForTesting = nil
         let present = FileManager.default.fileExists(atPath: manager._testActiveTurnMarkerURL.path)
         let stillU = (markerJSON(manager)?["triggerMessageId"] as? String) == aId
         let copy = killPointCopy()
@@ -91,14 +96,14 @@ extension PhoneManagerLab {
             let nothingTook = startedAtStartup == nil
             let asked = await newPhoneAsksAfterRestart(next, second, tag)
             log.check("\(tag) a turn stopped by /stop is still unwinding when phone A's question starts the next turn U; the link is reset, phone B paired, U's marker becomes bytes that cannot be decoded, then the stopped turn's late cleanup runs and the process is lost: the cleanup does not delete U's record (it has no authority over it), nothing takes the work over at startup (asserted), and B's next question starts a turn whose mid-turn answer and final reply are not sent to B (Codex R8)",
-                      held && cleared && uStarted && reset && present && nothingTook && asked.answered && asked.shown.isEmpty && asked.notSent == 2,
+                      held && cleared && uStarted && reset && cleaned && present && nothingTook && asked.answered && asked.shown.isEmpty && asked.notSent == 2,
                       "held \(held) cleared \(cleared) U started \(uStarted) reset \(reset) record present after the late cleanup \(present) nothing took \(nothingTook) answered \(asked.answered) shown \(asked.shown) not sent \(asked.notSent)")
         } else {
             let next = await restartAtKillPoint(copy, script: [MidturnHarness.chatText("\(tag) U answered after the restart")])
             let resumed = startedAtStartup?.content == askedA
             _ = await next._testAwaitIdle(timeout: 60)
             log.check("\(tag) the control: the same with U's marker valid: the stopped turn's late cleanup leaves U's marker (it names U), and at startup U is resumed",
-                      held && cleared && uStarted && present && stillU && resumed,
+                      held && cleared && uStarted && cleaned && present && stillU && resumed,
                       "held \(held) cleared \(cleared) U started \(uStarted) present \(present) names U \(stillU) resumed \(resumed) (trigger \(startedAtStartup?.content.prefix(50) ?? "none"))")
         }
     }

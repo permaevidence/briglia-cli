@@ -82,15 +82,16 @@ extension PhoneChannelSelftest {
         log.check("CX7 the texts reach the core one at a time, in order: the second waits while the first is in the core",
                   first && onlyOne && both, "\(world.store.saveCalls) \(world.store.order)")
 
-        // Requests are later stages: settled as refused, nothing runs.
-        if let request = command("c1", "/prune") { try? await phone.simulator.request(request) }
+        // A request of a later stage (since S8, `remove`): settled as
+        // refused, nothing runs.
+        if let request = laterRequest("c1") { try? await phone.simulator.request(request) }
         let refused = await transportEventually {
             phone.reports.reports.contains {
                 if case .outcome(let id, let state, _, let code, _) = $0 { return id == "c1" && state == "refused" && code == PhoneLinkService.unsupportedCode }
                 return false
             }
         }
-        log.check("CX8 a typed request is settled `refused`, code `unsupported`; no carrier, nothing run",
+        log.check("CX8 a typed request of a later stage (`remove`) is settled `refused`, code `unsupported`; no carrier, nothing run",
                   refused && world.store.order.count == 3 && world.store.signInRuns.isEmpty, "\(phone.reports.outcomes)")
         await world.stop()
     }
