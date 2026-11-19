@@ -291,8 +291,9 @@ extension ConversationManager {
     /// queue, a job's or a reminder's wake consumed), the turn that takes it
     /// has a durable record of every phone question it answers, its trigger
     /// included. Every turn start, every takeover, every mid-turn join and
-    /// the stall's re-mark go through here; nothing else writes the
-    /// active-turn marker.
+    /// the stall's re-mark go through here. The marker's content has two
+    /// writers, this and `keepMarkerAsCarriedOrClear` (a record no turn
+    /// resumes), both through the one encoder `turnMarker`.
     ///
     /// The record is: what the marker on disk carries (`carriedRecordOnDisk`:
     /// a turn that starts while it is there takes that work over, the old
@@ -331,12 +332,21 @@ extension ConversationManager {
             // marker it replaces, which a /stop's coverage compares with.)
             if trigger == nil { triggerId = current.triggerMessageId; startedAt = current.startedAt }
         }
+        let marker = Self.turnMarker(triggerId: triggerId, startedAt: startedAt, record: record, carryOnly: !resumable)
+        if persistActiveTurnMarker(marker) { return .written(record) }
+        return record.isCovered(by: carried) ? .covered(record) : .refused
+    }
+
+    /// The one encoding of a record into a marker (S7 correction round 5:
+    /// shared by `commitTurnRecord` and `keepMarkerAsCarriedOrClear`, the two
+    /// writers of the marker's content). A record with no phone question and
+    /// no "not known", not carry-only, is the marker as shipped.
+    static func turnMarker(triggerId: UUID, startedAt: Date, record: TurnRecord, carryOnly: Bool) -> ActiveTurnMarker {
         var marker = ActiveTurnMarker(triggerMessageId: triggerId, startedAt: startedAt)
         if !record.questions.isEmpty { marker.phoneQuestions = record.questions }
         if record.unknown { marker.phoneQuestionsUnknown = true }
-        if !resumable { marker.carryOnly = true }
-        if persistActiveTurnMarker(marker) { return .written(record) }
-        return record.isCovered(by: carried) ? .covered(record) : .refused
+        if carryOnly { marker.carryOnly = true }
+        return marker
     }
 
     /// What the marker on disk carries for a turn that starts while it is
@@ -393,14 +403,11 @@ extension ConversationManager {
             }
             return
         }
-        var marker: ActiveTurnMarker
+        let marker: ActiveTurnMarker
         switch state {
-        case .readable(let old): marker = ActiveTurnMarker(triggerMessageId: old.triggerMessageId, startedAt: old.startedAt)
-        default: marker = ActiveTurnMarker(triggerMessageId: UUID(), startedAt: Date())
+        case .readable(let old): marker = Self.turnMarker(triggerId: old.triggerMessageId, startedAt: old.startedAt, record: record, carryOnly: true)
+        default: marker = Self.turnMarker(triggerId: UUID(), startedAt: Date(), record: record, carryOnly: true)
         }
-        marker.phoneQuestions = record.questions.isEmpty ? nil : record.questions
-        marker.phoneQuestionsUnknown = record.unknown ? true : nil
-        marker.carryOnly = true
         if !persistActiveTurnMarker(marker) {
             print("[ConversationManager] Phone app: the record of interrupted work could not be rewritten; the file is kept as it is.")
         }

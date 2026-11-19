@@ -645,26 +645,44 @@ extension ConversationManager {
     /// in flight that a later power failure couldn't resume.
     func remarkActiveTurnIfNeeded() -> Bool {
         guard let trigger = activeTurnTriggerMessage else { return true }
-        return commitTurnRecord(trigger: trigger, current: activeRunId.map { turnRecord(of: $0) }, keepingStart: true).markerOnDisk
+        // (S7 correction round 5, Codex R9: with no phone evidence the
+        // rewrite takes a new start time, as shipped; with phone evidence it
+        // keeps the turn's, which a /stop of an unreadable marker compares
+        // with.)
+        return commitTurnRecord(trigger: trigger, current: activeRunId.map { turnRecord(of: $0) },
+                                keepingStart: hasPhoneEvidence).markerOnDisk
     }
 
-    /// Unconditional removal — reserved for the startup resume path, which
-    /// consumes the marker it just read.
+    /// Unconditional removal, for the callers that have established their
+    /// authority first: the startup resume (a marker it consumes, or one a
+    /// covering /stop disposed of), `applyPersistedStopMarker` (a readable
+    /// marker a /stop covers), `keepMarkerAsCarriedOrClear` (a marker that
+    /// records no phone question), a Mind import's discard, and the
+    /// ownership-scoped clear below.
     func clearActiveTurnMarker() {
         try? FileManager.default.removeItem(at: activeTurnMarkerFileURL)
     }
 
     /// Ownership-scoped removal for a finishing turn: a stale defer from a
     /// cancelled turn that unwinds AFTER a newer turn started must not
-    /// delete the newer turn's marker. A file that no longer decodes is
-    /// removed regardless — it protects nothing.
+    /// delete the newer turn's marker. (S7 correction round 5, Codex R8.)
+    /// Bytes that cannot be decoded name no owner, so no turn has the
+    /// authority to delete them: on an install with phone evidence they are
+    /// made a durable "not known" record (`keepMarkerAsCarriedOrClear`), the
+    /// next turn carries it; with none they are removed, as shipped. A file
+    /// whose bytes cannot be read is left alone, as before.
     func clearActiveTurnMarker(ownedBy triggerId: UUID) {
         guard let data = try? Data(contentsOf: activeTurnMarkerFileURL) else { return }
-        if let marker = try? JSONDecoder().decode(ActiveTurnMarker.self, from: data),
-           marker.triggerMessageId != triggerId {
+        if let marker = try? JSONDecoder().decode(ActiveTurnMarker.self, from: data) {
+            guard marker.triggerMessageId == triggerId else { return }
+            clearActiveTurnMarker()
             return
         }
-        try? FileManager.default.removeItem(at: activeTurnMarkerFileURL)
+        if hasPhoneEvidence {
+            keepMarkerAsCarriedOrClear(.unreadable)
+        } else {
+            clearActiveTurnMarker()
+        }
     }
 
     /// Resume a turn a crashed process left mid-flight: the trigger message
@@ -721,9 +739,12 @@ extension ConversationManager {
         }
         print("[ConversationManager] Resuming turn interrupted by shutdown (trigger message \(marker.triggerMessageId.uuidString.prefix(8)))")
         statusMessage = "Generating response..."
-        // (S7 correction round 4: the marker is not removed first; the
-        // resumed turn's record is committed over it and carries all it
-        // records, the trigger included.)
+        // (S7 correction round 4: with phone evidence the marker is not
+        // removed first; the resumed turn's record is committed over it and
+        // carries all it records, the trigger included. Round 5, Codex R9:
+        // with no phone evidence it is consumed before the turn starts, as
+        // shipped, so a failed rewrite leaves nothing to resume twice.)
+        if !hasPhoneEvidence { clearActiveTurnMarker() }
         startActiveProcessing(for: trigger)
     }
 
