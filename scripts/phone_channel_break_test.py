@@ -893,6 +893,25 @@ BREAKS = [
     ("N74 a Mind import keeps a record of phone questions that refers to the conversation it replaced", 'MI4', PERSISTENCE,
      '        discardPhoneRecordAfterReplacement()\n',
      '', 'manager-mind'),
+    # round 5 (Codex round 4: R8, R9)
+    ("N75 a turn's cleanup deletes a marker it cannot decode on an install with phone evidence (Codex R8)", 'RQ39', MIDTURN,
+     '        if hasPhoneEvidence {\n            keepMarkerAsCarriedOrClear(.unreadable)\n',
+     '        if hasPhoneEvidence {\n            clearActiveTurnMarker()\n', 'manager-dispose'),
+    ("N76 a turn's cleanup deletes a readable marker that names another turn (ownership not checked)", 'RQ40', MIDTURN,
+     '            guard marker.triggerMessageId == triggerId else { return }\n',
+     '', 'manager-dispose'),
+    ("N77 with no phone evidence the resume keeps the marker it consumes (Codex R9)", 'RQ35', MIDTURN,
+     '        if !hasPhoneEvidence { clearActiveTurnMarker() }\n        startActiveProcessing(for: trigger)\n',
+     '        startActiveProcessing(for: trigger)\n', 'manager-dispose'),
+    ("N78 with phone evidence the resume consumes the marker before its record is committed", 'RQ37', MIDTURN,
+     '        if !hasPhoneEvidence { clearActiveTurnMarker() }\n        startActiveProcessing(for: trigger)\n',
+     '        clearActiveTurnMarker()\n        startActiveProcessing(for: trigger)\n', 'manager-dispose'),
+    ("N79 with no phone evidence the stall's re-mark keeps the start time (Codex R9)", 'RQ36', MIDTURN,
+     '                                keepingStart: hasPhoneEvidence).markerOnDisk\n',
+     '                                keepingStart: true).markerOnDisk\n', 'manager-dispose'),
+    ("N80 with phone evidence the stall's re-mark takes a new start time", 'RQ38', MIDTURN,
+     '                                keepingStart: hasPhoneEvidence).markerOnDisk\n',
+     '                                keepingStart: false).markerOnDisk\n', 'manager-dispose'),
 ]
 
 
