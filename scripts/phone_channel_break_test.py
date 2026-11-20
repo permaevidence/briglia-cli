@@ -53,6 +53,8 @@ SNAPSHOT = S + "PhoneStateSnapshot.swift"
 ROUTES = "TelegramConcierge/CLI/Menu/PhoneRoutes.swift"
 SIWCFLOW = S + "SIWC/SIWCFlow.swift"
 MENUWORKFLOWSIWC = "TelegramConcierge/CLI/Menu/MenuWorkflow+SIWC.swift"
+SETTINGSWRITER = S + "Settings/SettingsWriter.swift"
+MULTI = S + "ConversationManager+MultiAssistant.swift"
 COMMAND = "__phone-channel-selftest"
 
 ENTRY = "        guard started else { return .refused(.stopped) }\n        guard usable(), var link = machine else { return .refused(.filesNotKnown) }\n"
@@ -919,8 +921,8 @@ BREAKS = [
      '                                keepingStart: hasPhoneEvidence).markerOnDisk\n',
      '                                keepingStart: false).markerOnDisk\n', 'manager-dispose'),    # ---- stage S8: Settings, Status and Stop from the phone (plan §3.8)
     ("N81 a phone's `state_get` is left unanswered (the host does not take it)", 'SG1', SERVICE,
-     '        case .stateGet:\n            // An inquiry: no number, no record; asking twice is harmless.\n            guard item.receipts.isEmpty else { return nil }\n',
-     '        case .stateGet:\n            // An inquiry: no number, no record; asking twice is harmless.\n            guard item.receipts.isEmpty else { return nil }\n            if item.receipts.isEmpty { return nil }\n',
+     '        case .stateGet:\n            // An inquiry: no number, no record; asking twice is harmless.\n            guard item.receipts.isEmpty, let context = requestContext(of: item, in: link) else { return nil }\n',
+     '        case .stateGet:\n            // An inquiry: no number, no record; asking twice is harmless.\n            guard item.receipts.isEmpty, let context = requestContext(of: item, in: link) else { return nil }\n            if item.receipts.isEmpty { return nil }\n',
      'manager-settings'),
     ("N82 `state_get` moves the latest channel (it counts as use)", 'SG2', REQUESTS,
      '        return await PhoneStateSnapshot.build(self, request: request, context: context)\n',
@@ -1003,8 +1005,8 @@ BREAKS = [
      '        if Self.phoneCommandChannel != nil { Self.commandCapture?.deliverBeforeExit() }\n',
      '', 'manager-exec-restart'),
     ("N101 the result of a phone's exec command is handed over only after the drain", 'XE2', LIFE,
-     '        if Self.phoneCommandChannel != nil { Self.commandCapture?.deliverBeforeExit() }\n        if let hook = Self.phoneBeforeExecDrainForTesting { hook() }\n        guard let service = phoneLink else { return }\n        await service.settleBeforeExit(drainSeconds: Self.phoneExitDrainSecondsForTesting ?? 3)\n',
-     '        if let hook = Self.phoneBeforeExecDrainForTesting { hook() }\n        guard let service = phoneLink else { return }\n        await service.settleBeforeExit(drainSeconds: Self.phoneExitDrainSecondsForTesting ?? 3)\n        if Self.phoneCommandChannel != nil { Self.commandCapture?.deliverBeforeExit() }\n',
+     '        if Self.phoneCommandChannel != nil { Self.commandCapture?.deliverBeforeExit() }\n        if let hook = Self.phoneBeforeExecDrainForTesting { await hook() }\n        guard let service = phoneLink else { return }\n        await service.settleBeforeExit(drainSeconds: Self.phoneExitDrainSecondsForTesting ?? 3)\n',
+     '        if let hook = Self.phoneBeforeExecDrainForTesting { await hook() }\n        guard let service = phoneLink else { return }\n        await service.settleBeforeExit(drainSeconds: Self.phoneExitDrainSecondsForTesting ?? 3)\n        if Self.phoneCommandChannel != nil { Self.commandCapture?.deliverBeforeExit() }\n',
      'manager-exec-upgrade'),
     ("N102 a request is finished twice (early delivery and return; RequestOnce gone)", 'SG7', SERVICE,
      '        guard !once.done else { return }\n        once.done = true\n        requestsInFlight -= 1\n',
@@ -1024,13 +1026,13 @@ BREAKS = [
      '            guard Self.aiState(await self.env.snapshot()) == basis else { stale = true; return }\n            try scope?.checkBasis()\n',
      '            guard Self.aiState(await self.env.snapshot()) == basis else { stale = true; return }\n', 'manager-routes2'),
     ("N107 on Sign in with ChatGPT the request's basis is not checked after the preparation (Codex R4)", 'RS13', SIWCFLOW,
-     '        do { try basis?() } catch { return .failure(SIWCFlow.cancelledMessage) }\n', '', 'manager-routes2'),
+     '            do { try basis(stored) } catch { return .failure(SIWCFlow.cancelledMessage) }\n', '', 'manager-routes2'),
     ("N108 ChatGPT chosen from the phone takes the legacy login's path although Sign in with ChatGPT is saved (Codex R3)", 'RS7', ROUTES,
      '            if value == "chatgpt", SIWCSelection.selectsSIWC(KeychainHelper.loadSnapshot()) {\n',
      '            if value == "chatgpt", SIWCSelection.selectsSIWC(KeychainHelper.loadSnapshot()), false {\n', 'manager-routes2'),
     ("N109 a change the page staged is not recorded for the request that made it", 'RS4', MENUWORKFLOW,
-     '            if reply["state"] as? String == "pending" { box.pending = true; scope?.markPending() }\n            return reply\n        }\n        env.subscription',
-     '            if reply["state"] as? String == "pending" { box.pending = true }\n            return reply\n        }\n        env.subscription', 'manager-routes'),
+     '            if reply["state"] as? String == "pending" { box?.pending = true; scope?.markPending() }\n            return reply\n        }\n        env.subscription',
+     '            if reply["state"] as? String == "pending" { box?.pending = true }\n            return reply\n        }\n        env.subscription', 'manager-routes'),
     ("N110 a Sign in with ChatGPT change saved as waiting is reported as applied", 'RS9', MENUWORKFLOWSIWC,
      '            if !applied { scope?.markPending() }\n', '', 'manager-routes2'),
     ("N111 from the phone, a name ending in \"erase\" is read as the erase option (Codex note)", 'UP1', PAIRING,
@@ -1043,7 +1045,11 @@ BREAKS = [
      '        guard let state, started, usable(), let link = machine,\n', 'manager-authority'),
     ("N114 a `state` read across a wipe is still answered (wipe-generation guard gone)", 'ST2', SERVICE,
      '              link.wipeGeneration == context.wipeGeneration,\n', '', 'manager-authority'),
-    ("N115 a `state` read for a phone that was removed is still answered to the new pairing (device guard gone)", 'ST3', SERVICE,
+    # (Composite, as Codex round 2 noted: the device/generation guard removed
+    # AND the answer fanned out to every paired device. It proves ST3 catches
+    # a `state` reaching the wrong phone, not that the host guard alone is
+    # needed: the link's single-recipient send also refuses a removed one.)
+    ("N115 a `state` read for a phone that was removed is fanned out to every paired phone, the new pairing included (device guard gone AND single-recipient send replaced: composite)", 'ST3', SERVICE,
      '              link.devices.contains(where: { LinkText.same($0.key.hex, context.device.hex) && $0.pairingGeneration == context.pairingGeneration }),\n              let effects = try? link.unnumbered(state, to: context.device, now: clock.now()) else {\n',
      '              let effects = try? link.devices.flatMap({ try link.unnumbered(state, to: $0.key, now: clock.now()) }) else {\n', 'manager-authority'),
     ("N116 a phone's `/stop` notices are not held until its result was handed over (Codex note, SG12)", 'SG14', STOP,
@@ -1051,6 +1057,38 @@ BREAKS = [
      '', 'manager-settings'),
     ("N117 a phone's `/stop` follow-up notices lose their destination (they go to the local default)", 'SG14', STOP,
      '        capture.followUpAddress.map { .wire($0) } ?? .local\n', '        .local\n', 'manager-settings'),
+    # ---- stage S8, correction round 2 (Codex round 2: C1-C4 and the notes)
+    ("N118 a route change whose barrier wait failed is saved as waiting without its caller's validity checked again (Codex C1)", 'AU6', SETTINGSWRITER,
+     '                    do { try stillValid?() } catch {\n                        var r = SettingsCommitResult.refused((error as? SetupAPICore.CheckpointRevoked)?.message\n                            ?? "this action was superseded; nothing was saved")\n                        r.code = "admission"\n                        return r\n                    }\n                    return stageOrBusy(change)\n',
+     '                    return stageOrBusy(change)\n', 'manager-authority2'),
+    ("N119 a phone's `/upgrade` on one assistant goes on to the download after its phone was removed during the check (Codex C2)", 'XR1', CONTROL,
+     '        if let phoneValidity, !phoneValidity.isValid { return }\n        for warning in trustWarnings {',
+     '        for warning in trustWarnings {', 'manager-upgrade-revoked'),
+    ("N120 a phone's `/upgrade` swaps in the downloaded update after its phone was removed during the download (the last decision before the swap gone)", 'XR2', UPGRADESERVICE,
+     '            try await override(update)\n            try proceed()\n', '            try await override(update)\n', 'manager-upgrade-revoked'),
+    ("N121 a coordinated phone `/upgrade` goes on to staging after its phone was removed during the check", 'XR3', CONTROL,
+     '        if revoked() { return }\n        for w in warnings { await say(w) }', '        for w in warnings { await say(w) }', 'manager-upgrade-revoked'),
+    ("N122 a coordinated phone `/upgrade` starts the coordinator after its phone was removed during the staging", 'XR4', CONTROL,
+     '        guard !upgradeCancelFlag.value else { await say("✖ Update cancelled; nothing was installed."); return }\n        if revoked() { return }\n',
+     '        guard !upgradeCancelFlag.value else { await say("✖ Update cancelled; nothing was installed."); return }\n', 'manager-upgrade-revoked'),
+    ("N123 the coordinator's cancel points do not see a phone request whose authority ended", 'XR5', MULTI,
+     '        settings.cancelRequested = { flag.value || phoneValidity.map { !$0.isValid } ?? false }\n',
+     '        settings.cancelRequested = { flag.value }\n', 'manager-upgrade-revoked'),
+    ("N124 a phone's stop makes its follow-up series although its authority ended during the grace (Codex C3)", 'AU9', STOP,
+     '            if let validity = capture.validity, !validity.isValid { return }\n', '', 'manager-authority2'),
+    ("N125 a phone's Sign in with ChatGPT activation is not bound to the route snapshot its basis was checked against (Codex C4)", 'RS14', SIWCFLOW,
+     '            change.routeDigest = SettingsKeyRoles.routeDigest(stored)\n', '', 'manager-routes3'),
+    ("N126 the waiting activation keeps no route snapshot either (staging path of C4)", 'RS16', SIWCFLOW,
+     '            change.routeDigest = SettingsKeyRoles.routeDigest(stored)\n', '', 'manager-routes3'),
+    ("N127 a route change refused after its basis moved is reported `refused`, not `stale`", 'RS14', ROUTES,
+     '        if Self.checkExpect(request, current: PhoneRoute.current(), change: change) != nil { return Self.refused("stale", Self.staleLine) }\n',
+     '', 'manager-routes3'),
+    ("N128 a change saved as waiting is not recorded for its own request's reply text (Codex note)", 'RS17', MENUWORKFLOW,
+     '            if reply["state"] as? String == "pending" { box?.pending = true; scope?.markPending() }\n            return reply\n        }\n        env.subscription',
+     '            if reply["state"] as? String == "pending" { scope?.markPending() }\n            return reply\n        }\n        env.subscription', 'manager-routes3'),
+    ("N129 every typed request registers its authority before its type is known (Codex note)", 'TR1', SERVICE,
+     '        guard let carriers else { return nil }\n        // (Codex round 2, a note:',
+     '        guard let carriers, requestContext(of: item, in: link) != nil || true else { return nil }\n        // (Codex round 2, a note:', 'manager-authority2'),
 ]
 
 

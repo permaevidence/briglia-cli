@@ -386,7 +386,10 @@ BREAKS = [
     ("D30 a callback with an attachment bypasses the interceptor", "R1: encoded parameter names and callbacks with an attachment", S + "ConversationManager+Channels.swift",
      "        if CallbackPaste.looksLikeCallback(trimmed) {", "        if attachments.isEmpty, CallbackPaste.looksLikeCallback(trimmed) {", "d-telegram"),
     ("D31 the activation does not carry the session's validity", "R2: cancelled at activation admission", W + "SIWCFlow.swift",
-     "        let r = await commitActivation(change, validity.map { v in { try v.check() } })", "        let r = await commitActivation(change, nil)", "d-round1"),
+     # (Re-anchored in stage S8, Codex round 2: S8's round 1 combined the
+     # session's validity with a phone request's decision; the session
+     # path, with no decision, is where the validity is dropped.)
+     "        case (let v?, nil): check = { try v.check() }", "        case (let v?, nil): check = nil", "d-round1"),
     ("D32 cancel does not revoke a running save/activation", "R2: cancel while the save returns", W + "SIWCFlow.swift",
      "        s.validity.revoke()\n        // A publication in flight", "        // A publication in flight", "d-round1"),
     ("D33 the notice transport ignores the bot generation", "R3: the sign-in result is not sent through a replaced bot", S + "TelegramBotService.swift",
