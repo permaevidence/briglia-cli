@@ -1010,9 +1010,12 @@ BREAKS = [
     ("N104 stopping the link does not revoke its requests in flight", 'AU3', SERVICE,
      '        started = false\n        epoch += 1\n        revokeRequests { _, _ in true }\n',
      '        started = false\n        epoch += 1\n', 'manager-authority'),
-    ("N105 a settings command does not check its request's authority after the wait for the settings token", 'AU1', CONTROL,
-     '                if let validity = Self.commandCapture?.validity, !validity.isValid {\n',
-     '                if let validity = Self.commandCapture?.validity, !validity.isValid, false {\n', 'manager-authority'),
+    # (Re-targeted: the check right after the settings-token wait and the
+    # command entry's own check, which a settings command passes again after
+    # that wait, cover for each other, so removing either alone changes
+    # nothing observable. The capture not carrying the authority removes both.)
+    ("N105 a phone's command does not carry its request's authority into the command entry (both checks of a settings command skipped)", 'AU1', MIDTURN,
+     '        capture.validity = validity\n', '        capture.validity = nil\n', 'manager-authority'),
     ("N106 the page's step does not carry the request's basis to its decision point (Codex R4)", 'RS11', MENUWORKFLOW,
      '            guard Self.aiState(await self.env.snapshot()) == basis else { stale = true; return }\n            try scope?.checkBasis()\n',
      '            guard Self.aiState(await self.env.snapshot()) == basis else { stale = true; return }\n', 'manager-routes2'),
