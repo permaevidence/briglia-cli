@@ -749,8 +749,11 @@ def main():
     result = run_selftest([os.path.abspath(ADA), "__phone-channel-selftest"], capture_output=True,
                           text=True, timeout=900)
     failed = [line for line in result.stdout.splitlines() if line.startswith("✖")]
+    # One summary per child: the switch-on groups, the three exec-path
+    # groups of stage S8 (each ends its own process at the intercepted
+    # exec), and the switch-off group.
     check("phone-channel-selftest", result.returncode == 0 and not failed
-          and result.stdout.count("phone channel checks passed") == 2,
+          and result.stdout.count("phone channel checks passed") == 5,
           ("\n".join(failed[:6]) or (result.stdout + result.stderr).strip()[-600:]))
 
     # 3c5-quater-ter-quater. /deleteuserdata with a paired phone, its process
