@@ -970,9 +970,13 @@ BREAKS = [
      '              let effects = try? link.unnumbered(state, to: context.device, now: clock.now()) else {\n',
      '              let effects = try? link.devices.flatMap({ try link.unnumbered(state, to: $0.key, now: clock.now()) }) else {\n',
      'manager-settings'),
+    # (Re-targeted in correction round 1: the basis is now compared twice,
+    # before the page's step and at its decision point, so dropping only the
+    # first comparison changes nothing observable. The comparison itself is
+    # removed here: both places then accept a stale basis.)
     ("N94 a `route_set` is applied without comparing its basis with the store", 'RS1', ROUTES,
-     '        if let refusal = Self.checkExpect(request, current: current, change: change) { return refusal }\n',
-     '',
+     '            guard let wanted = member.value.stringValue, let have = stored[member.name] ?? nil, LinkText.same(wanted, have) else {\n',
+     '            guard let wanted = member.value.stringValue, let have = stored[member.name] ?? nil, LinkText.same(wanted, have) || true else {\n',
      'manager-routes'),
     ("N95 a `route_set` with several changes is taken (the first one)", 'RS2', ROUTES,
      '        guard named.count == 1, let change = named.first,',
