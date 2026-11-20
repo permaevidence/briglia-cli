@@ -182,11 +182,12 @@ final class MenuWorkflow {
     final class RequestScope: @unchecked Sendable {
         private let lock = NSLock()
         private let authority: @Sendable () -> String?
-        private let basis: @Sendable () -> String?
+        /// The request's `expect` against a store (the code of a refusal).
+        private let basis: @Sendable ([String: String]) -> String?
         private var failed: String?
         private var staged = false
         private(set) var basisChecks = 0
-        init(authority: @escaping @Sendable () -> String?, basis: @escaping @Sendable () -> String?) {
+        init(authority: @escaping @Sendable () -> String?, basis: @escaping @Sendable ([String: String]) -> String?) {
             self.authority = authority; self.basis = basis
         }
         private func fail(_ why: String) throws -> Never {
@@ -198,18 +199,27 @@ final class MenuWorkflow {
         func check() throws {
             if let why = authority() { try fail(why) }
         }
-        /// The decision point: authority, then the request's `expect`.
-        func checkBasis() throws {
+        /// The decision point: authority, then the request's `expect`
+        /// against the store as it is now.
+        func checkBasis() throws { try checkBasis(against: KeychainHelper.loadSnapshot()) }
+        /// The same against a snapshot the caller holds (Codex round 2, C4:
+        /// the snapshot a Sign in with ChatGPT activation was prepared from).
+        func checkBasis(against store: [String: String]) throws {
             try check()
             lock.lock(); basisChecks += 1; lock.unlock()
-            if let why = basis() { try fail(why) }
+            if let why = basis(store) { try fail(why) }
         }
         var failure: String? { lock.lock(); defer { lock.unlock() }; return failed }
         func markPending() { lock.lock(); staged = true; lock.unlock() }
         var pending: Bool { lock.lock(); defer { lock.unlock() }; return staged }
     }
     @TaskLocal static var requestScope: RequestScope?
-    private let pendingBox = PendingBox()
+    /// Selftests only: runs after an action's step returned, before its
+    /// reply is made (stage S8, Codex round 2, the pending-text note).
+    nonisolated(unsafe) static var afterPerformForTesting: (@MainActor (String) async -> Void)?
+    /// This request's own "saved as waiting" flag (Codex round 2, the
+    /// pending-text note: never a field shared by concurrent requests).
+    @TaskLocal static var requestPending: PendingBox?
     var pendingNote: String {
         L("Saved. Briglia is busy with a task, so this change applies when it finishes \u{2014} the page shows it as waiting until then.",
           "Salvato. Briglia sta lavorando a un compito, quindi questa modifica si applica quando finisce: fino ad allora la pagina la mostra in attesa.")
@@ -293,18 +303,17 @@ final class MenuWorkflow {
         // busy is staged and applies at the next idle point): the action that
         // caused it says so instead of claiming the change is in use.
         var env = env
-        let box = pendingBox
         let apply = env.apply, subscription = env.subscription
         env.apply = { request, checkpoint in
-            let scope = MenuWorkflow.requestScope
+            let scope = MenuWorkflow.requestScope, box = MenuWorkflow.requestPending
             let reply = await apply(request, checkpoint)
-            if reply["state"] as? String == "pending" { box.pending = true; scope?.markPending() }
+            if reply["state"] as? String == "pending" { box?.pending = true; scope?.markPending() }
             return reply
         }
         env.subscription = { request, checkpoint in
-            let scope = MenuWorkflow.requestScope
+            let scope = MenuWorkflow.requestScope, box = MenuWorkflow.requestPending
             let reply = await subscription(request, checkpoint)
-            if reply["state"] as? String == "pending" { box.pending = true; scope?.markPending() }
+            if reply["state"] as? String == "pending" { box?.pending = true; scope?.markPending() }
             return reply
         }
         self.env = env
@@ -910,20 +919,23 @@ final class MenuWorkflow {
         defer { inFlight -= 1 }
         let action = body["action"] as? String ?? ""
         let id = UUID()
-        let work = Task { @MainActor in try await self.perform(action, body, g, admission) }
+        let pending = PendingBox()
+        let work = Self.$requestPending.withValue(pending) {
+            Task { @MainActor in try await self.perform(action, body, g, admission) }
+        }
         requestTasks[id] = work
         defer { requestTasks[id] = nil }
-        pendingBox.pending = false
         siwcEditPending = false
         var result: (Bool, String?)
-        do { result = try await work.value }
-        catch MenuValidity.Voided.superseded {
+        do {
+            result = try await work.value
+            if let hook = Self.afterPerformForTesting { await hook(action) }
+        } catch MenuValidity.Voided.superseded {
             return ["ok": false, "superseded": true, "status": status(generation: g)]
         } catch {
             return nil
         }
-        if result.0, pendingBox.pending { result.1 = pendingNote }
-        pendingBox.pending = false
+        if result.0, pending.pending { result.1 = pendingNote }
         var out: [String: Any] = ["ok": result.0, "status": status(generation: g)]
         if let message = result.1 { out["message"] = message }
         return out

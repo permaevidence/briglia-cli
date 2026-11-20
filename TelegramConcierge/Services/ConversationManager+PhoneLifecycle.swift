@@ -34,7 +34,7 @@ extension ConversationManager {
         // calls this hook on the line before the exec (XL11); the terminal's
         // and the app socket's captures are not touched here.
         if Self.phoneCommandChannel != nil { Self.commandCapture?.deliverBeforeExit() }
-        if let hook = Self.phoneBeforeExecDrainForTesting { hook() }
+        if let hook = Self.phoneBeforeExecDrainForTesting { await hook() }
         guard let service = phoneLink else { return }
         await service.settleBeforeExit(drainSeconds: Self.phoneExitDrainSecondsForTesting ?? 3)
         phoneExitsSettled += 1
@@ -46,7 +46,7 @@ extension ConversationManager {
 
     /// Selftests only: runs after the result was handed over and before the
     /// drain (what is durable at that moment).
-    nonisolated(unsafe) static var phoneBeforeExecDrainForTesting: (@MainActor () -> Void)?
+    nonisolated(unsafe) static var phoneBeforeExecDrainForTesting: (@MainActor () async -> Void)?
     /// Selftests only: runs after the drain, in place of what follows it.
     nonisolated(unsafe) static var phoneExecObservedForTesting: (@MainActor () async -> Void)?
 

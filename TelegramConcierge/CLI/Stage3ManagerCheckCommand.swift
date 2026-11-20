@@ -1166,7 +1166,7 @@ struct Stage3ManagerCheckCommand: AsyncParsableCommand {
             StagedUpgrade(version: u.version, sequence: u.sequence, binary: URL(fileURLWithPath: "/nonexistent/briglia"),
                           bundle: URL(fileURLWithPath: "/nonexistent/bundle"), tempDirectory: nil)
         }
-        UpgradeCoordinator.runOverrideForTesting = { staged, afterCommit in
+        UpgradeCoordinator.runOverrideForTesting = { staged, _, afterCommit in
             let record = UpgradeBarrier.Record(id: "s3r24", state: .committed, targetVersion: staged.version, targetSequence: staged.sequence,
                                                openedAt: Date(), coordinator: .init(lease: lease.uuid, pid: getpid(), processStartTime: ProcessIdentity.selfStartTime),
                                                participants: nil, committedBinarySHA256: nil, reason: nil)

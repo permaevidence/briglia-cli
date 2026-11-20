@@ -34,26 +34,44 @@ struct PhoneRoute: Equatable {
     /// and the model (what the menu's `expected_basis` compares).
     var basis: String?
 
+    /// Read from `store` only (stage S8, Codex round 2, C4: the basis a
+    /// Sign in with ChatGPT activation is checked against is the very
+    /// snapshot it was prepared from). Same values as the profile readers.
     static func current(_ store: [String: String] = KeychainHelper.loadSnapshot()) -> PhoneRoute {
+        func value(_ key: String) -> String? {
+            let trimmed = store[key]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (trimmed?.isEmpty ?? true) ? nil : trimmed
+        }
         var out = PhoneRoute()
-        guard let active = ProviderProfiles.activeProfile() else { return out }
+        guard let active = value(ProviderProfiles.activeProfileKey).flatMap(ProviderProfiles.Profile.init(rawValue:)) else { return out }
         switch active {
         case .chatgpt:
             out.provider = "chatgpt"
             let siwc = SIWCSurface.route(store) == "siwc"
             out.route = siwc ? "siwc" : "legacy"
-            out.model = ProviderProfiles.configuredModel(.chatgpt)
-            out.effort = siwc ? store[ChatGPTRoute.siwcEffortKey] : ProviderProfiles.configuredEffort(.chatgpt)
+            out.model = value(ChatGPTRoute.routeKey) == "siwc" ? value(ChatGPTRoute.siwcModelKey) : value(ProviderProfiles.subscriptionModelKey)
+            out.effort = siwc ? store[ChatGPTRoute.siwcEffortKey] : value(ProviderProfiles.subscriptionEffortKey)
         case .custom, .local:
             out.provider = "server"
             out.server = ProviderServers.activeServerID(store)
             let server = out.server.flatMap { id in ProviderServers.list(store)?.first { $0.id == id } }
             out.model = server?.model
             out.effort = server?.effort
-        default:
+        case .openai:
             out.provider = active.rawValue
-            out.model = ProviderProfiles.configuredModel(active)
-            out.effort = ProviderProfiles.configuredEffort(active)
+            out.model = value(ProviderProfiles.openaiModelKey)
+            out.effort = value(ProviderProfiles.openaiEffortKey)
+        case .opencode:
+            out.provider = active.rawValue
+            out.model = value(ProviderProfiles.opencodeModelKey)
+            out.effort = value(ProviderProfiles.opencodeReasoningEffortKey)
+        case .openrouter:
+            out.provider = active.rawValue
+            // (As `ProviderProfiles.configuredModel(.openrouter)`: only with
+            // a key, then its runtime default when no model is saved.)
+            out.model = value(KeychainHelper.openRouterApiKeyKey) == nil ? nil
+                : (value(KeychainHelper.openRouterModelKey) ?? OpenRouterPinMap.implicitDefaultModel)
+            out.effort = value(KeychainHelper.openRouterReasoningEffortKey)
         }
         if active == .openrouter {
             let basis = OpenRouterPinMap.RoutingBasis.of(MenuSnapshot.orStore(from: store))
@@ -146,7 +164,7 @@ final class PhoneRoutes {
         // own checkpoints and decision point, after its probe and waits.
         let scope = MenuWorkflow.RequestScope(
             authority: { validity.isValid ? nil : "revoked" },
-            basis: { Self.checkExpect(request, current: PhoneRoute.current(), change: change)?.code })
+            basis: { store in Self.checkExpect(request, current: PhoneRoute.current(store), change: change)?.code })
         let reply = await menu.handle(body, scope: scope)
         if let failure = scope.failure {
             return failure == "revoked" ? Self.refused("revoked", "")
@@ -159,6 +177,10 @@ final class PhoneRoutes {
         }
         if reply["superseded"] as? Bool == true { return Self.refused("superseded", "A newer change replaced this one; nothing was saved.") }
         if message == menu.staleMessage { return Self.refused("stale", message ?? "") }
+        // (Codex round 2, C4) Refused while the settings it was chosen
+        // against are no longer the stored ones (the writer found the route
+        // changed after the basis was checked): `stale`, as before the step.
+        if Self.checkExpect(request, current: PhoneRoute.current(), change: change) != nil { return Self.refused("stale", Self.staleLine) }
         return Self.refused("refused", message ?? "Nothing was saved.")
     }
 

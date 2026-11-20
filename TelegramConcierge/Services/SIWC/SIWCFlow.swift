@@ -335,29 +335,38 @@ final class SIWCFlow {
 
     enum ActivationResult: Equatable { case success(applied: Bool), failure(String) }
 
+    /// Selftests only: runs after a phone request's basis was checked and
+    /// before the activation is committed (stage S8, Codex round 2, C4).
+    nonisolated(unsafe) static var afterBasisForTesting: (@MainActor () async -> Void)?
+
     /// Activate the store's saved login for this assistant (D): applied now,
     /// or staged until idle. Model/effort: this assistant's SIWC choices, or
     /// the default for new sign-ins.
     func activate(store: SIWCStore = SIWCStore.resolved(), clientId: String? = nil, origin: String,
                   model newModel: String? = nil, effort newEffort: String? = nil, validity: Validity? = nil,
                   decide: (@Sendable () throws -> Void)? = nil,
-                  basis: (() throws -> Void)? = nil) async -> ActivationResult {
+                  basis: (([String: String]) throws -> Void)? = nil) async -> ActivationResult {
         let stored = KeychainHelper.loadSnapshot()
         let model = newModel ?? stored[ChatGPTRoute.siwcModelKey] ?? ResponsesAdapter.subscriptionDefaultModel
         var effort = newEffort ?? stored[ChatGPTRoute.siwcEffortKey] ?? "high"
         if !ResponsesAdapter.allowedEfforts(model: model).contains(effort) { effort = ResponsesAdapter.allowedEfforts(model: model).first ?? "high" }
-        let change: PreparedChange
+        var change: PreparedChange
         do {
             change = try SIWCSettings.prepareActivation(store: store, clientId: clientId ?? SIWCSurface.savedTarget(store), model: model, effort: effort,
                                                         textOnly: stored[ChatGPTRoute.siwcTextOnlyKey] == "true",
                                                         origin: origin, acceptPending: true)
         } catch { return .failure((error as? SIWCError)?.message ?? "\(error)") }
-        // (Stage S8, R4) A phone request's basis, checked against the store
-        // AFTER this preparation captured its expectations: a change before
-        // the capture fails here, a change after it fails the writer's own
-        // expectations at the decision point. (Not checked inside the
-        // decision point itself, which runs under the store's lock.)
-        do { try basis?() } catch { return .failure(SIWCFlow.cancelledMessage) }
+        // (Stage S8, R4; Codex round 2, C4) A phone request's basis, checked
+        // against `stored`, the snapshot this activation was prepared from;
+        // the writer then refuses it, at its decision point or from the
+        // waiting slot, unless the store's route state is still that
+        // snapshot's (`routeDigest`, compared under the store's lock with
+        // no further read). (Not checked inside the decision point itself.)
+        if let basis {
+            do { try basis(stored) } catch { return .failure(SIWCFlow.cancelledMessage) }
+            change.routeDigest = SettingsKeyRoles.routeDigest(stored)
+        }
+        if basis != nil, let hook = Self.afterBasisForTesting { await hook() }
         let check: (@Sendable () throws -> Void)?
         switch (validity, decide) {
         case (nil, nil): check = nil

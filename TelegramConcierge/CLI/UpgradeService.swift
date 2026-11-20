@@ -228,6 +228,10 @@ enum UpgradeService {
     /// Selftests (development builds only): the single-assistant install
     /// swap, synthetic (nothing is downloaded or replaced).
     nonisolated(unsafe) static var installOverrideForTesting: ((Update) async throws -> Void)?
+    /// Selftests only (with `installOverrideForTesting`): runs when the swap
+    /// begins; then the swap is counted (stage S8, Codex round 2, C2).
+    nonisolated(unsafe) static var swapStartedForTesting: (() async -> Void)?
+    nonisolated(unsafe) static var swapsForTesting = 0
     /// Selftests (development builds only): runs instead of the exec, then
     /// the process exits 0 (the restart never returns).
     nonisolated(unsafe) static var restartInterceptForTesting: (@MainActor () -> Void)?
@@ -273,12 +277,25 @@ enum UpgradeService {
     /// Download, verify, unpack, and swap the installed binary + bundle.
     /// `allowSudo: false` (the chat path) requires a writable install dir —
     /// callers check `installDirWritable()` first for a friendlier message.
+    /// `proceed`: the caller's last decision, made after the download and
+    /// its verification and right before the swap (a throw: nothing is
+    /// changed); once the swap has begun it finishes (stage S8, Codex
+    /// round 2, C2: a phone's request whose authority ended meanwhile).
     static func downloadAndInstall(
         _ update: Update,
         allowSudo: Bool,
+        proceed: () throws -> Void = {},
         progress: (String) -> Void
     ) async throws {
-        if adaCLIVersion.hasSuffix("-dev"), let override = installOverrideForTesting { return try await override(update) }
+        if adaCLIVersion.hasSuffix("-dev"), let override = installOverrideForTesting {
+            // (The override stands for the download and its verification;
+            // what follows it, for the swap.)
+            try await override(update)
+            try proceed()
+            if let hook = swapStartedForTesting { await hook() }
+            swapsForTesting += 1
+            return
+        }
         try TurnCheckpointStore.refuseReplacementWithUnfinishedEnvelope()
         progress("Downloading…")
         let fm = FileManager.default
@@ -320,6 +337,7 @@ enum UpgradeService {
 
         let executable = executableURL
         let installedBundle = installDir.appendingPathComponent(bundleName)
+        try proceed()
         progress("Installing to \(installDir.path)…")
         if fm.isWritableFile(atPath: installDir.path) {
             try atomicSwap(newBinary: newBinary, newBundle: newBundle,

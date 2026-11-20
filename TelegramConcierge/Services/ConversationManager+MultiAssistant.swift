@@ -97,12 +97,15 @@ extension ConversationManager {
 
     /// Settings for the coordinator task: progress to the address that asked,
     /// waiting list and cancel flag on this manager.
-    func coordinatorSettings(address: ChannelAddress?) -> UpgradeCoordinator.Settings {
+    func coordinatorSettings(address: ChannelAddress?, phoneValidity: PhoneRequestValidity? = nil) -> UpgradeCoordinator.Settings {
         var settings = UpgradeCoordinator.Settings()
         settings.progress = { [weak self] line in Task { @MainActor in try? await self?.sendText(line, to: address) } }
         settings.onWaiting = { [weak self] names in Task { @MainActor in self?.upgradeWaitingFor = names } }
         let flag = upgradeCancelFlag
-        settings.cancelRequested = { flag.value }
+        // (Stage S8, Codex round 2, C2: a phone's request whose authority
+        // ended counts as a cancel, at the coordinator's own cancel points,
+        // which end before the swap.)
+        settings.cancelRequested = { flag.value || phoneValidity.map { !$0.isValid } ?? false }
         return settings
     }
 }

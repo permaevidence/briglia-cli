@@ -1543,8 +1543,13 @@ extension ConversationManager {
             try? await sendText("⏳ A turn is running — send /upgrade again when Briglia is idle (or /stop first).")
             return
         }
+        // Stage S8 (Codex round 2, C2): a phone's `/upgrade` installs only
+        // while the request keeps the authority it was admitted under:
+        // checked after every wait up to the last decision before the swap
+        // (nil for the terminal, the app socket and Telegram: unchanged).
+        let phoneValidity = Self.commandCapture?.validity
         if CoordinationMode.active {
-            await handleUpgradeCoordinated()
+            await handleUpgradeCoordinated(phoneValidity: phoneValidity)
             return
         }
         // During a durability stall an earlier update in this very batch is
@@ -1579,6 +1584,7 @@ extension ConversationManager {
         var checkedManifest: ReleaseSigning.Manifest? = nil
         let checkResult = await UpgradeService.check(warn: { trustWarnings.append($0) },
                                                      onManifest: { checkedManifest = $0 })
+        if let phoneValidity, !phoneValidity.isValid { return }
         for warning in trustWarnings {
             try? await sendText(warning)
         }
@@ -1612,7 +1618,9 @@ extension ConversationManager {
             }
             try? await sendText("⬇ Updating \(adaCLIVersion) → \(update.version)…")
             do {
-                try await UpgradeService.downloadAndInstall(update, allowSudo: false) { _ in }
+                try await UpgradeService.downloadAndInstall(update, allowSudo: false, proceed: {
+                    if let phoneValidity, !phoneValidity.isValid { throw UpgradeService.UpgradeError(message: Self.phoneUpgradeRevokedMessage) }
+                }) { _ in }
                 UpgradeService.writeRestartMarker(version: update.version, channel: restartCommandChannel)
                 saveConversation()
                 try? await sendText("✅ \(update.version) installed — restarting now. I'll confirm when I'm back online.")
@@ -1647,7 +1655,12 @@ extension ConversationManager {
     /// assistant is the coordinator AND a participant — its monitor parks it
     /// under the same readiness rules as everyone (only this handler is not
     /// a turn). After the commit it confirms only its own update and execs.
-    private func handleUpgradeCoordinated() async {
+    /// A phone's `/upgrade` whose request lost its authority before the
+    /// swap (stage S8, Codex round 2, C2): the phone is not told (its
+    /// result goes nowhere); the terminal never sees this.
+    static let phoneUpgradeRevokedMessage = "the phone that asked for this update was removed or paired again, or its link restarted; nothing was installed"
+
+    private func handleUpgradeCoordinated(phoneValidity: PhoneRequestValidity? = nil) async {
         guard stalledConfirmUpdateId == nil else {
             try? await sendText("✖ Briglia can't persist state to disk right now; /upgrade is deferred until storage recovers.")
             return
@@ -1670,7 +1683,7 @@ extension ConversationManager {
         try? await sendText("🔎 Checking for an update… (/status shows progress; /upgrade cancel stops it before anything is installed)")
         let task = Task { @MainActor [weak self] in
             guard let self else { lock.release(); return }
-            await self.runCoordinatedUpgrade(holding: lock, address: address)
+            await self.runCoordinatedUpgrade(holding: lock, address: address, phoneValidity: phoneValidity)
             lock.release()
             self.upgradeCoordinatorTask = nil
             self.upgradeWaitingFor = []
@@ -1689,13 +1702,16 @@ extension ConversationManager {
         }
     }
 
-    private func runCoordinatedUpgrade(holding lock: ProfileFileLock, address: ChannelAddress?) async {
+    private func runCoordinatedUpgrade(holding lock: ProfileFileLock, address: ChannelAddress?,
+                                       phoneValidity: PhoneRequestValidity? = nil) async {
         func say(_ text: String) async { try? await sendText(text, to: address) }
-        let settings = coordinatorSettings(address: address)
+        let revoked = { phoneValidity.map { !$0.isValid } ?? false }
+        let settings = coordinatorSettings(address: address, phoneValidity: phoneValidity)
         if let why = UpgradeCoordinator.settlePrevious(settings) { await say("✖ \(why)"); return }
         var checkedManifest: ReleaseSigning.Manifest?
         var warnings: [String] = []
         let result = await UpgradeService.check(warn: { warnings.append($0) }, onManifest: { checkedManifest = $0 })
+        if revoked() { return }
         for w in warnings { await say(w) }
         if let note = Self.upgradeDisplayNote(manifest: checkedManifest, installed: adaCLIReleaseSequence,
                                               observed: Self.observedForUpgradeDisplay()) {
@@ -1724,6 +1740,7 @@ extension ConversationManager {
         }
         defer { if let tmp = staged.tempDirectory { try? FileManager.default.removeItem(at: tmp) } }
         guard !upgradeCancelFlag.value else { await say("✖ Update cancelled; nothing was installed."); return }
+        if revoked() { return }
         MemberEntry.isCoordinator = true
         defer { MemberEntry.isCoordinator = false }
         archiveExitPending = true

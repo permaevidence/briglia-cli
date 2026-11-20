@@ -1592,11 +1592,14 @@ final class PhoneLinkService: ChatChannel {
     /// queued behind an earlier request that is still running (plan §3.8,
     /// "Order and waiting").
     private func takeRequest(_ item: LinkInboundItem, _ message: ControlMessage, link: AssistantLink) -> [AssistantEffect]? {
-        guard let carriers, let context = requestContext(of: item, in: link) else { return nil }
+        guard let carriers else { return nil }
+        // (Codex round 2, a note: a request's validity is registered only
+        // for a type this stage handles, once its shape is checked; nothing
+        // is left registered for one settled as before.)
         switch message.type {
         case .stateGet:
             // An inquiry: no number, no record; asking twice is harmless.
-            guard item.receipts.isEmpty else { return nil }
+            guard item.receipts.isEmpty, let context = requestContext(of: item, in: link) else { return nil }
             let mine = epoch
             requestsInFlight += 1
             Task { @MainActor [weak self, weak carriers] in
@@ -1612,7 +1615,7 @@ final class PhoneLinkService: ChatChannel {
             // durably, when it admitted it (an effect has no carrier: S3,
             // plan §4.7 item 11), so a crash from here on settles it
             // `uncertain` at the next start and it is never run twice.
-            guard !item.receipts.isEmpty else { return nil }
+            guard !item.receipts.isEmpty, let context = requestContext(of: item, in: link) else { return nil }
             let mine = epoch
             let once = RequestOnce()
             requestsInFlight += 1
@@ -1729,6 +1732,7 @@ final class PhoneLinkService: ChatChannel {
 
     var requestsInFlightForTesting: Int { requestsInFlight }
     var requestsRevokedForTesting: Int { requestsRevoked }
+    var liveRequestsForTesting: Int { liveRequests.count }
     var stateCountsForTesting: (answered: Int, dropped: Int, hints: Int) { (statesAnswered, statesDropped, stateHints) }
 
     // MARK: The inbound core

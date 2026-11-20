@@ -83,7 +83,7 @@ extension PhoneManagerLab {
         }
         if path == "coordinated" {
             setenv(AssistantProfile.experimentalKey, "1", 1)
-            UpgradeCoordinator.runOverrideForTesting = { staged, afterCommit in
+            UpgradeCoordinator.runOverrideForTesting = { staged, _, afterCommit in
                 let record = UpgradeBarrier.Record(id: "s8xe3", state: .committed, targetVersion: staged.version, targetSequence: staged.sequence,
                                                    openedAt: Date(), coordinator: .init(lease: "s8-xe3", pid: getpid(), processStartTime: ProcessIdentity.selfStartTime),
                                                    participants: nil, committedBinarySHA256: nil, reason: nil)

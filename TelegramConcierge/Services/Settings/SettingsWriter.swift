@@ -172,6 +172,16 @@ final class SettingsWriter {
                 barrier = await cancellable(token) { await host.beginRouteBarrier() } ?? false
                 guard barrier else {
                     if gate.admissionClosedReason != nil { return .refused(gate.admissionClosedReason!) }
+                    // Staging is this change's first durable effect: the
+                    // caller's own validity is checked again after the
+                    // barrier wait, as at the decision point (stage S8,
+                    // Codex round 2, C1). Synchronous with the staging.
+                    do { try stillValid?() } catch {
+                        var r = SettingsCommitResult.refused((error as? SetupAPICore.CheckpointRevoked)?.message
+                            ?? "this action was superseded; nothing was saved")
+                        r.code = "admission"
+                        return r
+                    }
                     return stageOrBusy(change)
                 }
             }

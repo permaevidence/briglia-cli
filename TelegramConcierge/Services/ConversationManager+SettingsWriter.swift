@@ -18,8 +18,19 @@ extension ConversationManager: SettingsOwnerHost, SettingsApplyKicking {
     func beginRouteBarrier() async -> Bool {
         // A settings command body committing its own change (/subscription
         // logout) runs inside its own counted ingress.
-        await beginBrowserSettingsMutation(ownCommandIngress: Self.settingsCommandToken != nil ? 1 : 0)
+        let began = await beginBrowserSettingsMutation(ownCommandIngress: Self.settingsCommandToken != nil ? 1 : 0)
+        guard let hook = Self.routeBarrierAttemptForTesting else { return began }
+        // Selftests only: the hook may hold the answer, and may report a
+        // busy assistant (a barrier it was told to deny is released here).
+        let answer = await hook(began)
+        if began, !answer { endBrowserSettingsMutation() }
+        return began && answer
     }
+
+    /// Selftests only: runs when a route barrier attempt has its answer,
+    /// before the writer acts on it; returns the answer to report (stage
+    /// S8, Codex round 2, C1).
+    nonisolated(unsafe) static var routeBarrierAttemptForTesting: (@MainActor (Bool) async -> Bool)?
 
     func endRouteBarrier() { endBrowserSettingsMutation() }
 

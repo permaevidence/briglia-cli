@@ -183,6 +183,7 @@ extension ConversationManager {
             isSettled: { job in await BackgroundProcessRegistry.shared.settlementInfo(uuid: job).settled },
             turnEnded: observedRun.map { run in { [weak self] in self?.stoppedRunHasEnded(run) ?? true } }
         )
+        if let hook = Self.stopGraceEndedForTesting { await hook() }
 
         // 6. Reply: "stopped" only for confirmed exits. Decided ONCE, here,
         //    synchronously: either the captured run ended (today's text) or
@@ -430,6 +431,12 @@ extension ConversationManager {
         if let slot, fillRepeatSlot(slot, text: text) { return }
         if let capture = Self.commandCapture, capture.isOpen, address == nil || address?.kind == .app {
             _ = capture.append(text)
+            // (Stage S8, Codex round 2, C3) A phone's request whose
+            // authority ended during the stop's grace (its phone removed or
+            // paired again, the link stopped, recovered or wiped) makes no
+            // follow-up series: the phones paired now are not the ones that
+            // asked. The stopped run still finishes under the stop's rules.
+            if let validity = capture.validity, !validity.isValid { return }
             if let series = runNoticeSeries(run, target: Self.captureFollowUpTarget(capture), awaitingCapture: true) {
                 capture.onDelivered { [weak series] in series?.releaseCapture() }
             }
@@ -485,6 +492,10 @@ extension ConversationManager {
     /// Where a captured command's follow-up notices go: the terminal and the
     /// app socket's local stream, as always; for a phone's command (stage
     /// S8) the app chat, ordered after the command's result.
+    /// Selftests only: runs when a stop's grace wait has ended, before its
+    /// reply is decided (stage S8, Codex round 2, C3).
+    nonisolated(unsafe) static var stopGraceEndedForTesting: (@MainActor () async -> Void)?
+
     static func captureFollowUpTarget(_ capture: CommandResponseCapture) -> NoticeSeries.Target {
         capture.followUpAddress.map { .wire($0) } ?? .local
     }

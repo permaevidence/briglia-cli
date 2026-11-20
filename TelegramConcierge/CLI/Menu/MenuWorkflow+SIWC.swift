@@ -86,10 +86,12 @@ extension MenuWorkflow {
         // (A phone request's scope is checked at the writer's decision point.)
         let scope = Self.requestScope
         // (Its authority at the writer's decision point, which runs under
-        // the store's lock: a flag, no store read. Its basis right after the
-        // preparation, outside that lock.)
+        // the store's lock: a flag, no store read. Its basis against the
+        // snapshot the activation is prepared from, outside that lock; the
+        // writer then requires the route to be that snapshot's: Codex
+        // round 2, C4.)
         let decide: (@Sendable () throws -> Void)? = scope.map { s in { try s.check() } }
-        let basis: (() throws -> Void)? = scope.map { s in { try s.checkBasis() } }
+        let basis: (([String: String]) throws -> Void)? = scope.map { s in { store in try s.checkBasis(against: store) } }
         let result: SIWCFlow.ActivationResult
         switch action {
         case "chatgpt_model":
