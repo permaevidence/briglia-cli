@@ -79,6 +79,9 @@ extension MidturnHarness {
             case "manager-routes": await lab.s8Routes()
             case "manager-authority": await lab.s8Authority()
             case "manager-routes2": await lab.s8Routes2()
+            case "manager-authority2": await lab.s8Authority2()
+            case "manager-routes3": await lab.s8Routes3()
+            case "manager-upgrade-revoked": await lab.s8UpgradeRevoked()
             case PhoneChannelSelftest.killGroup: await lab.s7Kill()
             case PhoneChannelSelftest.afterKillGroup: await lab.s7AfterKill()
             default: break

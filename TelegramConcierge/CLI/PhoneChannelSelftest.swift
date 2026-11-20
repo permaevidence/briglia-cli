@@ -63,6 +63,9 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
         // Stage S8 (Settings, Status and Stop from the phone), and its
         // Codex round 1 groups.
         "manager-settings", "manager-routes", "manager-authority", "manager-routes2",
+        // Codex round 2. (`manager-upgrade-revoked` last among them: an
+        // exec it reached would be held for good.)
+        "manager-authority2", "manager-routes3", "manager-upgrade-revoked",
         "manager-restart",
     ] + execGroups
 

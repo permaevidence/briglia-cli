@@ -173,9 +173,13 @@ extension PhoneManagerLab {
     }
 
     /// AU2: the same, while the phone link is reset and a phone paired
-    /// again. (A phone key is one pairing: the app makes a new key each
-    /// time and the link refuses a retired one, so the same key comes back
-    /// only across a reset, which ends the link's epoch.)
+    /// again. (The app makes a new key for each pairing. The link refuses a
+    /// retired key only while it is on its retired list, which keeps the
+    /// latest 256; an older key can be paired again. What revokes the
+    /// request is not that list but the pairing generation: a request
+    /// admitted under one generation loses its authority when the device's
+    /// generation differs, whatever its key; AU2 pairs another simulated
+    /// phone after a reset and does not itself reuse a key.)
     private func auRepair() async {
         let manager = await fresh()
         guard let phone = await pair(manager), let service = manager.phoneLink else { log.check("AU2 a phone paired", false); return }
