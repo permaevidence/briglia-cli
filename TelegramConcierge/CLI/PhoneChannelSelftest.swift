@@ -60,10 +60,15 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
         // way a real `/restart` does (at the exec, which the selftest
         // intercepts): it runs last, whatever its place in `--only`.
         "manager-wipe", "manager-mind", "manager-life", "manager-batch", "manager-record", "manager-dispose",
-        // Stage S8 (Settings, Status and Stop from the phone).
-        "manager-settings", "manager-routes",
+        // Stage S8 (Settings, Status and Stop from the phone), and its
+        // Codex round 1 groups.
+        "manager-settings", "manager-routes", "manager-authority", "manager-routes2",
         "manager-restart",
-    ]
+    ] + execGroups
+
+    /// (Stage S8, Codex round 1, R1.) Each ends its process at the exec, as
+    /// `manager-restart` does: each runs in a child of its own.
+    static let execGroups = ["manager-exec-restart", "manager-exec-upgrade", "manager-exec-coordinated"]
     static let groups = hostGroups + managerGroups + ["off"]
 
     /// (Stage S7, second session.) Not among the groups a plain run makes:
@@ -90,8 +95,11 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
         let wanted = only.map { $0.split(separator: ",").map(String.init) } ?? Self.groups
         guard child else {
             // Two children: the switch on (everything but `off`), then off.
-            let on = wanted.filter { $0 != "off" && $0 != Self.killGroup }
+            let on = wanted.filter { $0 != "off" && $0 != Self.killGroup && !Self.execGroups.contains($0) }
             if !on.isEmpty { try Self.reexecIsolated(only: on, stopAfter: stopAfter, phone: true) }
+            for exec in Self.execGroups where wanted.contains(exec) {
+                try Self.reexecIsolated(only: [exec], stopAfter: stopAfter, phone: true)
+            }
             if wanted.contains(Self.killGroup) { try Self.reexecKilled(stopAfter: stopAfter) }
             if wanted.contains("off") { try Self.reexecIsolated(only: ["off"], stopAfter: stopAfter, phone: false) }
             return

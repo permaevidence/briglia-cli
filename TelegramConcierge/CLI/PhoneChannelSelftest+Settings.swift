@@ -96,10 +96,14 @@ extension PhoneManagerLab {
             (try? Data(contentsOf: StoragePaths.dataRoot.appendingPathComponent(name))).map { "\($0.count):\($0.hashValue)" } ?? "absent"
         }
         let secrets = KeychainHelper.loadSnapshot().sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "|")
-        let prefs = (Prefs.store.dictionaryRepresentation().keys.sorted()).joined(separator: ",")
+        // (Codex round 1: the preference VALUES of this process's private
+        // domain, and the waiting settings' bytes, not names and a length.)
+        let domain = Prefs.store.dictionaryRepresentation()
+        let prefs = domain.keys.sorted().map { key in "\(key)=\(String(describing: domain[key] ?? "nil"))" }.joined(separator: "|")
+        let pending = (try? Data(contentsOf: SettingsPendingStore.url))?.base64EncodedString() ?? "none"
         return [bytes("conversation.json"), bytes("pending_midturn.json"), SettingsPendingStore.url.path,
-                (try? Data(contentsOf: SettingsPendingStore.url)).map { "\($0.count)" } ?? "none",
-                "\(secrets.hashValue)", "\(prefs.hashValue)", "\(requests)", "\(manager._testMessages.count)"].joined(separator: " ")
+                PhoneRoute.digest(pending), PhoneRoute.digest(secrets), PhoneRoute.digest(prefs),
+                "\(requests)", "\(manager._testMessages.count)"].joined(separator: " ")
     }
 
     // MARK: manager-settings
@@ -113,6 +117,7 @@ extension PhoneManagerLab {
         await sgRuns(manager, phone)
         await sgLaterStop(manager, phone)
         await sgStopTurn(manager, phone, telegram)
+        await sgStopOrder()
         await sgTwoPhones()
     }
 
@@ -126,8 +131,10 @@ extension PhoneManagerLab {
         await transportPause(0.4)
         let sections = state?.value("sections")?.members ?? []
         let names = sections.map(\.name)
-        log.check("SG1 a phone's `state_get` is answered with one `state` (version 1) to that phone, with every section asked for",
-                  state != nil && state?.number("v") == 1 && names == all, "state \(state?.encoded().prefix(300) ?? "none")")
+        let matching = sgNotices(phone).filter { $0.type == .state && $0.text("id") == "sg1" }.count
+        log.check("SG1 a phone's `state_get` is answered with exactly one `state` (version 1) to that phone, with every section asked for",
+                  state != nil && matching == 1 && state?.number("v") == 1 && names == all,
+                  "matching \(matching) state \(state?.encoded().prefix(300) ?? "none")")
         let after = sgFootprint(manager)
         log.check("SG2 `state_get` is read-only: no model request, no turn, nothing in the conversation, the queue, the waiting settings, the secret store or the preferences changed, and the latest channel is still Telegram",
                   state != nil && before == after && !manager._testIsActive && manager.ambientAddress == telegramAddress
@@ -186,9 +193,13 @@ extension PhoneManagerLab {
         let hintsBefore = sgNotices(phone).filter { $0.type == .stateChanged }.count
         await sgCommand(phone, "sg7", "/keepsummaries 12")
         let result = await sgAwaitResult(phone, "sg7")
-        log.check("SG7 `/keepsummaries 12` from the phone runs through the terminal's captured entry: the setting is 12 and the result's lines are the command's own reply",
+        await transportPause(0.4)
+        let results = sgResults(phone).filter { $0.id == "sg7" }.count
+        let inFlight = manager.phoneLink?.requestsInFlightForTesting ?? -99
+        log.check("SG7 `/keepsummaries 12` from the phone runs through the terminal's captured entry: the setting is 12, the result's lines are the command's own reply, the phone is shown exactly one result, and the request is finished once (none left in flight)",
                   result?.ok == true && result?.code == "done" && KeepSummariesSetting.current() == .count(12)
-                    && (result?.lines.joined(separator: " ").contains("12") ?? false), "\(String(describing: result))")
+                    && (result?.lines.joined(separator: " ").contains("12") ?? false) && results == 1 && inFlight == 0,
+                  "\(String(describing: result)) results \(results) in flight \(inFlight)")
         await sgCommand(phone, "sg8", "/keepsummaries")
         let shown = await sgAwaitResult(phone, "sg8")
         log.check("SG8 the bare word shows the current value, changing nothing", shown?.ok == true && !(shown?.lines.isEmpty ?? true)
@@ -252,6 +263,54 @@ extension PhoneManagerLab {
                   "result \(String(describing: result)) ended and no job \(ended) after \(after.map { $0.prefix(60) }) telegram \(telegram.delivered.dropFirst(telegramBefore))")
     }
 
+    /// SG14 (Codex round 1): a phone's `stop` of a run that does not end
+    /// within the grace: the result first, then "still finishing", then the
+    /// completion, all to the asking phone, none to Telegram.
+    private func sgStopOrder() async {
+        let manager = await fresh()
+        guard let phone = await pair(manager) else { log.check("SG14 a phone paired", false); return }
+        let telegram = addTelegram(manager)
+        let gate = LifeGate()
+        ConversationManager.beforeFinalDeliveryForTesting = { @MainActor in await gate.wait() }
+        defer { ConversationManager.beforeFinalDeliveryForTesting = nil }
+        let local = rsLocalModel()
+        h.server.script([MidturnHarness.chatText("SG14 the answer of the stopped turn")])
+        _ = try? await phone.simulator.say("SG14 typed on the phone")
+        let held = await transportEventually { gate.hasEntered }
+        // The stopped turn ends after the stop's reply was made and before
+        // it is handed over: its completion notice is made then, and must
+        // still reach the phone after the result.
+        final class Ended: @unchecked Sendable { var before = false }
+        let ended = Ended()
+        ConversationManager.beforeCaptureDeliveryForTesting = { [self] line in
+            guard line == "/stop" else { return }
+            gate.release()
+            ConversationManager.beforeFinalDeliveryForTesting = nil
+            ended.before = await manager._testAwaitIdle(timeout: 20)
+            await transportPause(1.5)
+        }
+        defer { ConversationManager.beforeCaptureDeliveryForTesting = nil }
+        await sgStop(phone, "sg14")
+        let result = await sgAwaitResult(phone, "sg14", 40)
+        _ = await manager._testAwaitIdle(timeout: 20)
+        let done = await transportEventually(15) { phone.reports.shown.contains { $0.text.hasPrefix("✅") } }
+        await transportPause(0.5)
+        let shown = phone.reports.shown.map(\.text)
+        let resultAt = shown.firstIndex { $0.contains("\"sg14\"") }
+        let doneAt = shown.firstIndex { $0.hasPrefix("✅") }
+        // Everything the phone was shown from the stop on, in order: the
+        // result (whose lines are the `/stop` reply, "still finishing"),
+        // and after it the completion; nothing of the stop before the result.
+        let beforeResult = resultAt.map { Array(shown[..<$0]) } ?? shown
+        let still = result?.lines.contains { $0.hasPrefix("⛔") && $0.contains("still finishing") } ?? false
+        let ordered = resultAt.flatMap { r in doneAt.map { d in r < d } } ?? false
+        log.check("SG14 a phone's `stop` of a turn (on the local test model) that outlasts the grace: the phone is shown the result first (its lines are the stop's \"still finishing\" reply), nothing of the stop before it, and the completion after it; the stopped answer is never shown and nothing reaches Telegram",
+                  local && held && ended.before && result?.ok == true && still && done && ordered
+                    && !beforeResult.contains { $0.hasPrefix("⛔") || $0.hasPrefix("✅") }
+                    && !shown.contains("SG14 the answer of the stopped turn") && telegram.delivered.isEmpty,
+                  "local \(local) held \(held) ended before hand-over \(ended.before) result \(String(describing: result)) still \(still) done \(done) order \(String(describing: resultAt)) \(String(describing: doneAt)) shown \(shown.map { $0.prefix(50) }) telegram \(telegram.delivered)")
+    }
+
     /// SG13: a result goes to the asking phone only.
     private func sgTwoPhones() async {
         let manager = await fresh()
@@ -297,7 +356,7 @@ extension PhoneManagerLab {
     }
 
     /// Puts the secret store back as it was before the route groups.
-    private func sgRestore(_ saved: [String: String]) async {
+    func sgRestore(_ saved: [String: String]) async {
         let now = KeychainHelper.loadSnapshot()
         var changes: [String: String?] = [:]
         for key in now.keys where saved[key] == nil { changes[key] = .some(nil) }
@@ -306,7 +365,7 @@ extension PhoneManagerLab {
     }
 
     /// An OpenRouter profile saved, in use or not, as setup-api saves it.
-    private func sgSaveOpenRouter(model: String, activate: Bool) async {
+    func sgSaveOpenRouter(model: String, activate: Bool) async {
         _ = await SetupAPICore.apply(["provider": ["profile": "openrouter", "api_key": "sk-or-v1-s8fixture00000000000000000000000000",
                                                    "model": model, "activate": activate, "effort": "high",
                                                    "host_listing": ["skip": true]] as [String: Any]], ownsLease: true)
@@ -317,6 +376,7 @@ extension PhoneManagerLab {
         let manager = await fresh()
         guard let phone = await pair(manager) else { log.check("RS0 a phone paired", false); return }
         await sgSaveOpenRouter(model: "x-ai/grok-5-fast", activate: true)
+        let requests0 = requests
         let before = KeychainHelper.loadSnapshot()
         var stale = PhoneRoute.current()
         stale.model = "another/model"
@@ -334,9 +394,10 @@ extension PhoneManagerLab {
                   "\(String(describing: second)) \(String(describing: third))")
         await sgRoute(phone, "rs4", [.init("effort", .string("low"))])
         let applied = await sgAwaitResult(phone, "rs4")
-        log.check("RS3 (control) the same effort change with the stored route as its basis, Briglia idle: applied at once",
-                  applied?.ok == true && applied?.code == "applied" && ProviderProfiles.configuredEffort(.openrouter) == "low",
-                  "\(String(describing: applied)) effort \(ProviderProfiles.configuredEffort(.openrouter) ?? "none")")
+        log.check("RS3 (control) the same effort change with the stored route as its basis, Briglia idle: applied at once; across RS1–RS3 no model was asked anything (no turn ran on the provider they saved)",
+                  applied?.ok == true && applied?.code == "applied" && ProviderProfiles.configuredEffort(.openrouter) == "low"
+                    && requests == requests0 && !manager._testIsActive,
+                  "\(String(describing: applied)) effort \(ProviderProfiles.configuredEffort(.openrouter) ?? "none") requests \(requests0)→\(requests)")
     }
 
     /// RS4: staged while a turn runs, applied at idle.
@@ -374,11 +435,12 @@ extension PhoneManagerLab {
                                                    "model": "glm-5.3-flash", "activate": true, "effort": "minimal"] as [String: Any],
                                       "openai": ["api_key": "sk-proj-s8fixture00000000000000000000000000000000"]], ownsLease: true)
         let stored = ProviderProfiles.configuredEffort(.opencode)
+        let requests0 = requests
         await sgRoute(phone, "rs5", [.init("model", .string("gpt-5.6-luna"))])
         let result = await sgAwaitResult(phone, "rs5")
         log.check("RS5 an OpenCode model change from the phone keeps the menu's own save and repairs the stored effort the new model does not take, as `/model` does (`minimal` → `low`)",
                   stored == "minimal" && result?.ok == true && ProviderProfiles.configuredModel(.opencode) == "gpt-5.6-luna"
-                    && ProviderProfiles.configuredEffort(.opencode) == "low",
+                    && ProviderProfiles.configuredEffort(.opencode) == "low" && requests == requests0 && !manager._testIsActive,
                   "stored \(stored ?? "none") \(String(describing: result)) model \(ProviderProfiles.configuredModel(.opencode) ?? "none") effort \(ProviderProfiles.configuredEffort(.opencode) ?? "none")")
     }
 
@@ -389,12 +451,14 @@ extension PhoneManagerLab {
         guard let phone = await pair(manager) else { log.check("RS6 a phone paired", false); return }
         await sgSaveOpenRouter(model: "x-ai/grok-5-fast", activate: true)
         let model = "deepseek/deepseek-v4.1-flash-1017"
+        let requests0 = requests
         await sgRoute(phone, "rs6", [.init("model", .string(model))])
         let result = await sgAwaitResult(phone, "rs6")
         let store = MenuSnapshot.orStore(from: KeychainHelper.loadSnapshot())
         let status = OpenRouterPresets.hostStatus(model: model, store: store)
         log.check("RS6 an OpenRouter model change from the phone goes through the menu's pin handling: the preset model runs on its preset host (Together), checked against the host list",
-                  result?.ok == true && ProviderProfiles.configuredModel(.openrouter) == model && status.state == .autoPinned,
+                  result?.ok == true && ProviderProfiles.configuredModel(.openrouter) == model && status.state == .autoPinned
+                    && requests == requests0 && !manager._testIsActive,
                   "\(String(describing: result)) state \(status.state.rawValue) hosts \(status.hosts)")
     }
 }

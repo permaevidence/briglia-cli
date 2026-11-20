@@ -77,6 +77,8 @@ extension MidturnHarness {
             case "manager-dispose": await lab.s7Dispose()
             case "manager-settings": await lab.s8Settings()
             case "manager-routes": await lab.s8Routes()
+            case "manager-authority": await lab.s8Authority()
+            case "manager-routes2": await lab.s8Routes2()
             case PhoneChannelSelftest.killGroup: await lab.s7Kill()
             case PhoneChannelSelftest.afterKillGroup: await lab.s7AfterKill()
             default: break
@@ -84,6 +86,9 @@ extension MidturnHarness {
         }
         // Last, wherever it was named: it ends the process at the exec.
         if groups.contains("manager-restart") { await lab.s7Restart() }
+        if let exec = groups.first(where: { PhoneChannelSelftest.execGroups.contains($0) }) {
+            await lab.s8Exec(String(exec.dropFirst("manager-exec-".count)))
+        }
         await lab.end()
     }
 }
@@ -150,9 +155,10 @@ final class PhoneManagerLab {
 
     /// Pairs a simulated phone with the manager's assistant, the way the
     /// product pairs.
-    func pair(_ manager: ConversationManager) async -> TransportPhone? {
+    func pair(_ manager: ConversationManager, deviceName: String? = nil) async -> TransportPhone? {
         let reports = TransportReports()
         var configuration = PhoneSimulator.Configuration()
+        if let deviceName { configuration.deviceName = deviceName }
         configuration.tickMilliseconds = 40
         configuration.sessionSpacing = 0
         configuration.timing = RelayTiming.forTests
