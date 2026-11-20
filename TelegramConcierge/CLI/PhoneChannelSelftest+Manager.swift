@@ -103,6 +103,7 @@ final class PhoneManagerLab {
     var addresses: [String] = []
     var manager: ConversationManager?
     var phone: TransportPhone?
+    var pairedPhones: [TransportPhone] = []
 
     static let phoneFiles = [LinkFile.pairings.rawValue, LinkFile.outbox.rawValue, LinkFile.receipts.rawValue, PhoneLinkDisk.relaysFileName]
 
@@ -138,6 +139,11 @@ final class PhoneManagerLab {
     func endSection() async {
         if let phone { await phone.simulator.stop() }
         phone = nil
+        // (Every simulated phone a section paired, not only the last one: a
+        // running one would schedule on the event loops after they shut
+        // down at the end of the process.)
+        for other in pairedPhones { await other.simulator.stop() }
+        pairedPhones = []
         if let manager {
             _ = await manager._testAwaitIdle(timeout: 10)
             await manager.stopPhoneLink()
@@ -171,6 +177,7 @@ final class PhoneManagerLab {
         let reconciled = await transportEventually { await simulator.snapshot().reconciled }
         guard reconciled else { return nil }
         phone = made
+        pairedPhones.append(made)
         return made
     }
 

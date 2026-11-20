@@ -319,12 +319,13 @@ extension PhoneManagerLab {
         // (After a stop and recovery the link is a new one, and the phone
         // asks again: an inquiry, answered by the new link. Only answers of
         // the new link may reach it.)
+        // (A new link object counts from zero: every answer it made, made
+        // before or after the release, is a new link's.)
         let current = manager.phoneLink
-        let answered0 = current === service ? nil : current?.stateCountsForTesting.answered
         gate.release()
         let counted = await transportEventually(10) { service.stateCountsForTesting.dropped > dropped }
         await transportPause(0.8)
-        let fresh = answered0.flatMap { a in current.map { $0.stateCountsForTesting.answered - a } } ?? 0
+        let fresh = current === service ? 0 : (current?.stateCountsForTesting.answered ?? 0)
         let states = sgNotices(phone).filter { $0.type == .state && $0.text("id") == id }.count - fresh
             + (other.map { o in sgNotices(o).filter { $0.type == .state && $0.text("id") == id }.count } ?? 0)
         let what = ["ST1": "the phone link is stopped and recovered", "ST2": "a wipe raises the generation",
