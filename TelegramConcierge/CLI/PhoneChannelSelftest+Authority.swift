@@ -304,10 +304,15 @@ extension PhoneManagerLab {
         let held = await transportEventually(10) { gate.hasEntered }
         var other: TransportPhone?
         var done = false
+        var answeredBefore = 0
         switch label {
         case "ST1":
-            await manager.stopPhoneLink()
-            manager.startPhoneLinkIfPaired()
+            // The same link object stopped and started again (recovered
+            // from its files): only its epoch tells the held answer is of
+            // before (a new object would refuse for not being started).
+            answeredBefore = service.stateCountsForTesting.answered
+            await service.stop()
+            service.start()
             done = await transportEventually(20) { await phone.simulator.snapshot().reconciled && (manager.phoneLink?.snapshot().relaysUp ?? 0) > 0 }
         case "ST2":
             done = service.wipe() == .taken
@@ -316,16 +321,15 @@ extension PhoneManagerLab {
             other = await pair(manager)
             done = done && other != nil
         }
-        // (After a stop and recovery the link is a new one, and the phone
-        // asks again: an inquiry, answered by the new link. Only answers of
-        // the new link may reach it.)
-        // (A new link object counts from zero: every answer it made, made
-        // before or after the release, is a new link's.)
-        let current = manager.phoneLink
+        // (After a stop and a start the phone asks again: an inquiry,
+        // answered by the link as it is now. Only those answers may reach it.)
+        // (Every answer the link made since it started again is to the
+        // phone's resend; the held copy, if it leaked, would be one more
+        // state and no drop.)
         gate.release()
         let counted = await transportEventually(10) { service.stateCountsForTesting.dropped > dropped }
         await transportPause(0.8)
-        let fresh = current === service ? 0 : (current?.stateCountsForTesting.answered ?? 0)
+        let fresh = label == "ST1" ? service.stateCountsForTesting.answered - answeredBefore : 0
         let states = sgNotices(phone).filter { $0.type == .state && $0.text("id") == id }.count - fresh
             + (other.map { o in sgNotices(o).filter { $0.type == .state && $0.text("id") == id }.count } ?? 0)
         let what = ["ST1": "the phone link is stopped and recovered", "ST2": "a wipe raises the generation",
