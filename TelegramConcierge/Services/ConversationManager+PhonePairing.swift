@@ -397,14 +397,19 @@ extension ConversationManager {
     }
 
     /// `/unpair <name or id> [erase]`.
-    func handleUnpairCommand(_ argument: String, fromTelegram: Bool) async {
+    /// The option that asks a phone's `/unpair` to erase (stage S8): the
+    /// app's "Remove and erase" (a lost phone) sends `/unpair --erase <name>`.
+    static let phoneUnpairEraseOption = "--erase"
+
+    func handleUnpairCommand(_ argument: String, fromTelegram: Bool, explicitErase: Bool? = nil) async {
         var parts = argument.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
-        var erase = false
+        var erase = explicitErase ?? false
         // The whole argument first: a phone whose name ends in the word
-        // keeps its name, and is removed without the erase.
+        // keeps its name, and is removed without the erase. (From the
+        // phone the erase is explicit: the name is taken as it is.)
         var wholeIsAPhone = false
         if case .success = resolvePhone(parts.joined(separator: " ")) { wholeIsAPhone = true }
-        if !wholeIsAPhone, let last = parts.last, ["erase", "cancella"].contains(last.lowercased()), parts.count > 1 {
+        if explicitErase == nil, !wholeIsAPhone, let last = parts.last, ["erase", "cancella"].contains(last.lowercased()), parts.count > 1 {
             erase = true
             parts.removeLast()
         }

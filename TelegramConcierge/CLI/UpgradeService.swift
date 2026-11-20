@@ -225,6 +225,9 @@ enum UpgradeService {
     /// installs it later under the journal. The caller removes `tempDirectory`.
     /// Selftests (development builds only): a synthetic staged pair.
     nonisolated(unsafe) static var stageOverrideForTesting: ((Update) async throws -> StagedUpgrade)?
+    /// Selftests (development builds only): the single-assistant install
+    /// swap, synthetic (nothing is downloaded or replaced).
+    nonisolated(unsafe) static var installOverrideForTesting: ((Update) async throws -> Void)?
     /// Selftests (development builds only): runs instead of the exec, then
     /// the process exits 0 (the restart never returns).
     nonisolated(unsafe) static var restartInterceptForTesting: (@MainActor () -> Void)?
@@ -275,6 +278,7 @@ enum UpgradeService {
         allowSudo: Bool,
         progress: (String) -> Void
     ) async throws {
+        if adaCLIVersion.hasSuffix("-dev"), let override = installOverrideForTesting { return try await override(update) }
         try TurnCheckpointStore.refuseReplacementWithUnfinishedEnvelope()
         progress("Downloading…")
         let fm = FileManager.default

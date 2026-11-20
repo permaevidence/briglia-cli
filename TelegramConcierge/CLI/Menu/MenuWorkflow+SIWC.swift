@@ -77,27 +77,40 @@ extension MenuWorkflow {
 
     /// ChatGPT model/effort/use on the SIWC route (nil = not this route).
     func performSIWCRouteEdit(_ action: String, _ body: [String: Any]) async -> (Bool, String?)? {
-        guard SIWCSurface.route() == "siwc" else { return nil }
+        // Stage S8 (Codex round 1, R3): a phone choosing ChatGPT again while
+        // this assistant's saved ChatGPT selection is on Sign in with
+        // ChatGPT re-activates that route (never the legacy login's).
+        let reactivate = action == "chatgpt_use" && body["route"] as? String == "siwc"
+            && SIWCSelection.selectsSIWC(KeychainHelper.loadSnapshot())
+        guard reactivate || SIWCSurface.route() == "siwc" else { return nil }
+        // (A phone request's scope is checked at the writer's decision point.)
+        let scope = Self.requestScope
+        // (Its authority at the writer's decision point, which runs under
+        // the store's lock: a flag, no store read. Its basis right after the
+        // preparation, outside that lock.)
+        let decide: (@Sendable () throws -> Void)? = scope.map { s in { try s.check() } }
+        let basis: (() throws -> Void)? = scope.map { s in { try s.checkBasis() } }
         let result: SIWCFlow.ActivationResult
         switch action {
         case "chatgpt_model":
             let model = str(body, "model")
             guard ResponsesAdapter.subscriptionModelChoices.contains(where: { $0.id == model }) else { return (false, L("Unknown model.", "Modello sconosciuto.")) }
-            result = await siwcFlow.activate(origin: origin, model: model, effort: requestedEffort(body, model: model))
+            result = await siwcFlow.activate(origin: origin, model: model, effort: requestedEffort(body, model: model), decide: decide, basis: basis)
         case "effort" where activeLane == .chatgpt:
             let effort = str(body, "effort")
             let model = KeychainHelper.load(key: ChatGPTRoute.siwcModelKey) ?? ResponsesAdapter.subscriptionDefaultModel
             guard ResponsesAdapter.allowedEfforts(model: model).contains(effort) else { return (false, L("This model doesn\u{2019}t take that effort.", "Questo modello non accetta quel livello.")) }
-            result = await siwcFlow.activate(origin: origin, effort: effort)
+            result = await siwcFlow.activate(origin: origin, effort: effort, decide: decide, basis: basis)
         case "chatgpt_use", "chatgpt_browser", "chatgpt_code":
             guard action == "chatgpt_use" else { return nil }
-            result = await siwcFlow.activate(origin: origin)
+            result = await siwcFlow.activate(origin: origin, decide: decide, basis: basis)
         default: return nil
         }
         await reload()
         switch result {
         case .success(let applied):
             siwcEditPending = !applied
+            if !applied { scope?.markPending() }
             return (true, applied ? L("Saved.", "Salvato.") : L("Saved. Briglia applies it when its current task finishes.", "Salvato. Briglia lo applica quando finisce il lavoro in corso."))
         case .failure(let why): return (false, why)
         }

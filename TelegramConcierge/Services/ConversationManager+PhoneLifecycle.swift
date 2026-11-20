@@ -27,11 +27,28 @@ extension ConversationManager {
     /// close-on-exec, and before this stage every restart left the relay
     /// connections open in the next image).
     func settlePhoneLinkBeforeExec() async {
+        // Stage S8 (Codex round 1, R1): a phone's command that ends in the
+        // exec (`/restart`, `/upgrade` alone or coordinated) hands its
+        // captured result over first, so it is in the requesting phone's
+        // outgoing log before the drain below publishes it. Every exec path
+        // calls this hook on the line before the exec (XL11); the terminal's
+        // and the app socket's captures are not touched here.
+        if Self.phoneCommandChannel != nil { Self.commandCapture?.deliverBeforeExit() }
+        if let hook = Self.phoneBeforeExecDrainForTesting { hook() }
         guard let service = phoneLink else { return }
         await service.settleBeforeExit(drainSeconds: Self.phoneExitDrainSecondsForTesting ?? 3)
         phoneExitsSettled += 1
         phoneSocketsMarkedAtExit += PhoneLinkService.markInternetSocketsCloseOnExec()
+        // (Selftests only: what the exec would find; the hook ends the
+        // process itself, as the restart intercept does.)
+        if let hook = Self.phoneExecObservedForTesting { await hook() }
     }
+
+    /// Selftests only: runs after the result was handed over and before the
+    /// drain (what is durable at that moment).
+    nonisolated(unsafe) static var phoneBeforeExecDrainForTesting: (@MainActor () -> Void)?
+    /// Selftests only: runs after the drain, in place of what follows it.
+    nonisolated(unsafe) static var phoneExecObservedForTesting: (@MainActor () async -> Void)?
 
     /// Selftests only: the bound of the relay drain before an exec.
     nonisolated(unsafe) static var phoneExitDrainSecondsForTesting: Double?

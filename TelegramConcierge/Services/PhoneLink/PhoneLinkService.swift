@@ -82,6 +82,27 @@ extension PhoneLinkCarriers {
     }
 }
 
+/// Stage S8 (Codex round 1, R2): whether a phone's request still has the
+/// authority it was admitted under. Revoked by the host when that ends:
+/// its phone is removed or paired again (a new pairing generation), the
+/// link is stopped or recovered from its files, or the wipe generation
+/// moves. Lock-protected: read at the settings writer's decision point,
+/// from any executor. Checked before a handler starts, after every wait,
+/// and before the first write; work that is already writing finishes
+/// under the lifecycle rules it always had.
+final class PhoneRequestValidity: @unchecked Sendable {
+    private let lock = NSLock()
+    private var revoked = false
+    func revoke() { lock.lock(); revoked = true; lock.unlock() }
+    var isValid: Bool { lock.lock(); defer { lock.unlock() }; return !revoked }
+
+    struct Revoked: Error, CustomStringConvertible {
+        var description: String { "the phone request lost its authority (its phone was removed or paired again, or the link was stopped or recovered)" }
+    }
+
+    func check() throws { if !isValid { throw Revoked() } }
+}
+
 /// Stage S8 (plan §3.8): what a typed request is handled with, made when
 /// the link handed it on and passed explicitly into the handler and into
 /// anything it defers. Nothing is read from a service-wide "current
@@ -94,6 +115,8 @@ struct PhoneRequestContext: Sendable, Equatable {
     /// the request was accepted.
     let pairingGeneration: Int64
     let wipeGeneration: Int64
+    /// Revoked when that authority ends (Codex round 1, R2).
+    let validity: PhoneRequestValidity
     /// Where its follow-up notices go: the app chat.
     var address: ChannelAddress { PhoneLinkService.address }
 
@@ -396,6 +419,20 @@ final class PhoneLinkService: ChatChannel {
     /// or the phone changed while the state was read.
     private var statesAnswered = 0
     private var statesDropped = 0
+    /// The requests in flight and the authority each was admitted under:
+    /// device key → (pairing generation, its validity). Revoked when the
+    /// device leaves or is paired again, and all of them at a stop, a
+    /// recovery or a wipe (Codex round 1, R2).
+    private var liveRequests: [(device: String, pairing: Int64, validity: PhoneRequestValidity)] = []
+    private var requestsRevoked = 0
+
+    private func revokeRequests(_ which: (String, Int64) -> Bool) {
+        for entry in liveRequests where which(entry.device, entry.pairing) && entry.validity.isValid {
+            entry.validity.revoke()
+            requestsRevoked += 1
+        }
+        liveRequests.removeAll { !$0.validity.isValid }
+    }
     /// (Stage S7.) When each paired phone was last heard in this run.
     /// Memory only: what `/status` calls "connected". A recovery from the
     /// files does not unhear a phone; a phone that is no longer paired is
@@ -469,6 +506,7 @@ final class PhoneLinkService: ChatChannel {
     func stop() async {
         started = false
         epoch += 1
+        revokeRequests { _, _ in true }
         pause = .stopped
         ticker?.cancel()
         ticker = nil
@@ -511,6 +549,7 @@ final class PhoneLinkService: ChatChannel {
     private func revive() -> AssistantLink? {
         retire()
         epoch += 1
+        revokeRequests { _, _ in true }
         recoverSoon = false
         waiting = []
         intake = LinkIntake()
@@ -946,6 +985,8 @@ final class PhoneLinkService: ChatChannel {
         do {
             let effects = try link.wipe(now: clock.now(), entropy: &entropy)
             machine = link
+            // (Stage S8: nothing admitted before the wipe acts after it.)
+            revokeRequests { _, _ in true }
             run(effects)
             return .taken
         } catch {
@@ -1464,6 +1505,9 @@ final class PhoneLinkService: ChatChannel {
         for device in now { known[device.key.hex] = device.key }
         var current: [String: Int64] = [:]
         for device in now { current[device.key.hex] = device.pairingGeneration }
+        // A request admitted under a pairing that is no longer the one
+        // there (removed, or paired again) has lost its authority.
+        revokeRequests { device, pairing in current[device] != pairing }
         if audience != current {
             audience = current
             carriers?.phoneAudienceChanged()
@@ -1559,6 +1603,7 @@ final class PhoneLinkService: ChatChannel {
                 let state = await carriers?.phoneState(message, context: context)
                 guard let self else { return }
                 self.requestsInFlight -= 1
+                self.liveRequests.removeAll { $0.validity === context.validity }
                 self.answer(state, context: context, epoch: mine)
             }
             return []
@@ -1573,11 +1618,11 @@ final class PhoneLinkService: ChatChannel {
             requestsInFlight += 1
             Task { @MainActor [weak self, weak carriers] in
                 let early: @MainActor (PhoneRequestResult) -> Void = { [weak self] result in
-                    self?.finishRequest(item, result, epoch: mine, once: once)
+                    self?.finishRequest(item, result, epoch: mine, once: once, validity: context.validity)
                 }
                 let result = await carriers?.runPhoneRequest(message, context: context, deliver: early)
                     ?? PhoneRequestResult(ok: false, code: Self.unsupportedCode, lines: [])
-                self?.finishRequest(item, result, epoch: mine, once: once)
+                self?.finishRequest(item, result, epoch: mine, once: once, validity: context.validity)
             }
             return []
         default:
@@ -1589,8 +1634,10 @@ final class PhoneLinkService: ChatChannel {
     /// admitted the request. Nil when its phone is not paired.
     private func requestContext(of item: LinkInboundItem, in link: AssistantLink) -> PhoneRequestContext? {
         guard let device = link.devices.first(where: { LinkText.same($0.key.hex, item.device.hex) }) else { return nil }
+        let validity = PhoneRequestValidity()
+        liveRequests.append((device: item.device.hex, pairing: device.pairingGeneration, validity: validity))
         return PhoneRequestContext(device: item.device, requestID: item.itemID,
-                                   pairingGeneration: device.pairingGeneration, wipeGeneration: link.wipeGeneration)
+                                   pairingGeneration: device.pairingGeneration, wipeGeneration: link.wipeGeneration, validity: validity)
     }
 
     /// One request's end is given to the link once: a request that gives
@@ -1605,10 +1652,12 @@ final class PhoneLinkService: ChatChannel {
     /// link that is not the one the request was admitted under (a stop, a
     /// recovery, a failed save meanwhile) is not told: the recovery finds
     /// the receipts begun and settles them `uncertain`; nothing runs twice.
-    private func finishRequest(_ item: LinkInboundItem, _ result: PhoneRequestResult, epoch mine: Int, once: RequestOnce) {
+    private func finishRequest(_ item: LinkInboundItem, _ result: PhoneRequestResult, epoch mine: Int, once: RequestOnce,
+                               validity: PhoneRequestValidity) {
         guard !once.done else { return }
         once.done = true
         requestsInFlight -= 1
+        liveRequests.removeAll { $0.validity === validity }
         guard started, mine == epoch, usable(), var link = machine else {
             recoverSoon = true
             return
@@ -1679,6 +1728,7 @@ final class PhoneLinkService: ChatChannel {
     }
 
     var requestsInFlightForTesting: Int { requestsInFlight }
+    var requestsRevokedForTesting: Int { requestsRevoked }
     var stateCountsForTesting: (answered: Int, dropped: Int, hints: Int) { (statesAnswered, statesDropped, stateHints) }
 
     // MARK: The inbound core

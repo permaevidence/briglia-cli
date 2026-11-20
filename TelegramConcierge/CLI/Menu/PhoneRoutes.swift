@@ -118,30 +118,53 @@ final class PhoneRoutes {
         return made
     }
 
-    func apply(_ request: ControlMessage) async -> PhoneRequestResult {
+    /// Selftests only: runs after the page step was prepared and before it
+    /// is handed to the page (a delayed preparation, Codex round 1 R2).
+    nonisolated(unsafe) static var beforeStepForTesting: (@MainActor () async -> Void)?
+
+    /// Selftests only: the page made and loaded, as a first request makes
+    /// it (its load may settle a legacy local endpoint into a named server).
+    func prepareForTesting() async { if let menu = await menu() { await menu.reload() } }
+
+    func apply(_ request: ControlMessage, validity: PhoneRequestValidity) async -> PhoneRequestResult {
         let named = Self.changes.filter { request.has($0) }
         guard named.count == 1, let change = named.first, let value = request.text(change), !value.isEmpty else {
             return Self.refused("bad_request", "One change per request: a provider, a server, a model, a thinking effort or the host.")
         }
-        guard let menu = await menu() else { return Self.refused("error", "Briglia has stopped; nothing was saved.") }
+        guard validity.isValid, let menu = await menu() else { return Self.refused("error", "Briglia has stopped; nothing was saved.") }
         // The basis the page showed, against the store as it is now.
         await menu.reload()
+        guard validity.isValid else { return Self.refused("revoked", "") }
         let current = PhoneRoute.current()
         if let refusal = Self.checkExpect(request, current: current, change: change) { return refusal }
         guard let body = Self.action(change, value, current: current) else {
             return Self.refused("unsupported", "This change can't be made from the phone for the provider in use.")
         }
-        guard let reply = await menu.handle(body) else { return Self.refused("error", "Nothing was saved.") }
+        if let hook = Self.beforeStepForTesting { await hook() }
+        // (Codex round 1, R4) The request's authority and its `expect` go
+        // into the page's step with it, per request: checked at the step's
+        // own checkpoints and decision point, after its probe and waits.
+        let scope = MenuWorkflow.RequestScope(
+            authority: { validity.isValid ? nil : "revoked" },
+            basis: { Self.checkExpect(request, current: PhoneRoute.current(), change: change)?.code })
+        let reply = await menu.handle(body, scope: scope)
+        if let failure = scope.failure {
+            return failure == "revoked" ? Self.refused("revoked", "")
+                : Self.refused(failure, failure == "stale" ? Self.staleLine : "Nothing was saved.")
+        }
+        guard let reply else { return Self.refused("error", "Nothing was saved.") }
         let message = reply["message"] as? String
         if reply["ok"] as? Bool == true {
-            return PhoneRequestResult(ok: true, code: menu.lastHandlePending ? "pending" : "applied", lines: message.map { [$0] } ?? [])
+            return PhoneRequestResult(ok: true, code: scope.pending ? "pending" : "applied", lines: message.map { [$0] } ?? [])
         }
         if reply["superseded"] as? Bool == true { return Self.refused("superseded", "A newer change replaced this one; nothing was saved.") }
         if message == menu.staleMessage { return Self.refused("stale", message ?? "") }
         return Self.refused("refused", message ?? "Nothing was saved.")
     }
 
-    static func refused(_ code: String, _ line: String) -> PhoneRequestResult {
+    nonisolated static let staleLine = "Your settings were changed elsewhere since the app showed them, so nothing was saved. Read them again and try once more."
+
+    nonisolated static func refused(_ code: String, _ line: String) -> PhoneRequestResult {
         PhoneRequestResult(ok: false, code: code, lines: line.isEmpty ? [] : [line])
     }
 
@@ -149,7 +172,7 @@ final class PhoneRoutes {
     /// provider (and the server, when a server runs), the model, the ChatGPT
     /// route on ChatGPT, the effort for an effort change and the basis for a
     /// host change. Every member it names must be the stored value.
-    static func checkExpect(_ request: ControlMessage, current: PhoneRoute, change: String) -> PhoneRequestResult? {
+    nonisolated static func checkExpect(_ request: ControlMessage, current: PhoneRoute, change: String) -> PhoneRequestResult? {
         guard let expect = request.value("expect"), let members = expect.members else {
             return refused("bad_request", "The request does not say which settings it was chosen against.")
         }
@@ -167,7 +190,7 @@ final class PhoneRoutes {
         }
         for member in members {
             guard let wanted = member.value.stringValue, let have = stored[member.name] ?? nil, LinkText.same(wanted, have) else {
-                return refused("stale", "Your settings were changed elsewhere since the app showed them, so nothing was saved. Read them again and try once more.")
+                return refused("stale", staleLine)
             }
         }
         return nil
@@ -178,6 +201,11 @@ final class PhoneRoutes {
         switch change {
         case "provider":
             guard ["chatgpt", "opencode", "openrouter", "openai"].contains(value) else { return nil }
+            // (Codex round 1, R3) ChatGPT whose saved selection is Sign in
+            // with ChatGPT takes that route, not the legacy login's.
+            if value == "chatgpt", SIWCSelection.selectsSIWC(KeychainHelper.loadSnapshot()) {
+                return ["action": "chatgpt_use", "route": "siwc"]
+            }
             return ["action": "lane_select", "lane": value]
         case "server":
             return ["action": "lane_select", "lane": "server", "id": value]

@@ -166,6 +166,12 @@ extension ConversationManager {
     static let memoryReplacementRefusal = "⏳ A memory operation (/deleteuserdata, /importmind or /exportmind) is in progress; send this again when it finishes. / ⏳ È in corso un'operazione sulla memoria (/deleteuserdata, /importmind o /exportmind); invialo di nuovo quando è finita."
 
     func handleControlCommandIfNeeded(_ text: String) async -> Bool {
+        // Stage S8 (Codex round 1, R2): a phone's command whose request lost
+        // its authority (its phone removed or paired again, the link
+        // stopped or recovered) runs nothing. Checked here, at the entry,
+        // which a settings command passes a second time after its wait for
+        // the settings token. Nothing without a phone's capture.
+        if let capture = Self.commandCapture, capture.isOpen, let validity = capture.validity, !validity.isValid { return true }
         let token = commandToken(from: text)
         // Parked for an update (§6.4, Codex stage-2 R2): terminal/app commands
         // reach this without the poll loop; only read-only /status runs.
@@ -183,6 +189,12 @@ extension ConversationManager {
             if Self.commandCapture?.isOpen == true {
                 guard let settingsToken = await settingsWriter.gate.acquire() else {
                     try? await sendText(settingsWriter.gate.admissionClosedReason ?? MemoryReplacementLock.busyMessage)
+                    return true
+                }
+                // Stage S8 (R2): after the wait, before anything is written.
+                if let validity = Self.commandCapture?.validity, !validity.isValid {
+                    settingsWriter.gate.release(settingsToken)
+                    kickSettingsApply()
                     return true
                 }
                 do { try SettingsSupersede.flushUnflushedInvalidations() } catch {
@@ -296,7 +308,16 @@ extension ConversationManager {
             await handlePhonesCommand()
             return true
         case "/unpair" where PhoneExperiment.isEnabled():
-            await handleUnpairCommand(commandArgument(from: text), fromTelegram: Self.telegramReplyScope?.isOpen == true)
+            // Stage S8: from the phone, "erase" is an explicit option
+            // (`--erase <name>`), never read from the end of a name.
+            if Self.phoneCommandChannel != nil {
+                let argument = commandArgument(from: text)
+                let erase = argument.hasPrefix(Self.phoneUnpairEraseOption + " ")
+                await handleUnpairCommand(erase ? String(argument.dropFirst(Self.phoneUnpairEraseOption.count + 1)) : argument,
+                                          fromTelegram: false, explicitErase: erase)
+            } else {
+                await handleUnpairCommand(commandArgument(from: text), fromTelegram: Self.telegramReplyScope?.isOpen == true)
+            }
             return true
         case "/commands", "/comandi":
             var list = ChatCommandRegistry.commandsListText()

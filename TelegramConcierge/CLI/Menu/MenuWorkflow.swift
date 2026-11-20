@@ -164,15 +164,51 @@ final class MenuWorkflow {
     /// always; "phone" for a phone's route change, which runs the page's
     /// own actions (`PhoneRoutes`). Recorded with a waiting change.
     var origin = "menu"
-    /// Whether the last action `handle` answered `ok` left its change
-    /// waiting for an idle point (read by `PhoneRoutes`; the page reads the
-    /// message instead).
-    private(set) var lastHandlePending = false
     /// A Sign in with ChatGPT route edit that was saved but waits.
     var siwcEditPending = false
 
     /// Set by a write whose change was staged (see init).
     final class PendingBox: @unchecked Sendable { var pending = false }
+
+    /// Stage S8 (Codex round 1, R4): what one phone request carries into
+    /// the page's step, per request (never a field shared by concurrent
+    /// requests). `authority` (the phone request's validity, R2) is checked
+    /// with the action's own checkpoint, before every write and after every
+    /// probe and wait. `basis` (its `expect` against the store as it is
+    /// then) is checked at the step's decision point, inside the settings
+    /// barrier right before the write, where the page compares its own
+    /// basis (after a write the store is the new one: not compared then).
+    /// `pending` records that THIS request's change was staged.
+    final class RequestScope: @unchecked Sendable {
+        private let lock = NSLock()
+        private let authority: @Sendable () -> String?
+        private let basis: @Sendable () -> String?
+        private var failed: String?
+        private var staged = false
+        private(set) var basisChecks = 0
+        init(authority: @escaping @Sendable () -> String?, basis: @escaping @Sendable () -> String?) {
+            self.authority = authority; self.basis = basis
+        }
+        private func fail(_ why: String) throws -> Never {
+            lock.lock(); if failed == nil { failed = why }; lock.unlock()
+            throw MenuValidity.Voided.revoked
+        }
+        /// Throws (and remembers why: a code for the phone's result) when
+        /// the request may no longer write.
+        func check() throws {
+            if let why = authority() { try fail(why) }
+        }
+        /// The decision point: authority, then the request's `expect`.
+        func checkBasis() throws {
+            try check()
+            lock.lock(); basisChecks += 1; lock.unlock()
+            if let why = basis() { try fail(why) }
+        }
+        var failure: String? { lock.lock(); defer { lock.unlock() }; return failed }
+        func markPending() { lock.lock(); staged = true; lock.unlock() }
+        var pending: Bool { lock.lock(); defer { lock.unlock() }; return staged }
+    }
+    @TaskLocal static var requestScope: RequestScope?
     private let pendingBox = PendingBox()
     var pendingNote: String {
         L("Saved. Briglia is busy with a task, so this change applies when it finishes \u{2014} the page shows it as waiting until then.",
@@ -260,13 +296,15 @@ final class MenuWorkflow {
         let box = pendingBox
         let apply = env.apply, subscription = env.subscription
         env.apply = { request, checkpoint in
+            let scope = MenuWorkflow.requestScope
             let reply = await apply(request, checkpoint)
-            if reply["state"] as? String == "pending" { box.pending = true }
+            if reply["state"] as? String == "pending" { box.pending = true; scope?.markPending() }
             return reply
         }
         env.subscription = { request, checkpoint in
+            let scope = MenuWorkflow.requestScope
             let reply = await subscription(request, checkpoint)
-            if reply["state"] as? String == "pending" { box.pending = true }
+            if reply["state"] as? String == "pending" { box.pending = true; scope?.markPending() }
             return reply
         }
         self.env = env
@@ -860,7 +898,8 @@ final class MenuWorkflow {
     /// link was revoked (the router answers 404). An action replaced by a
     /// newer one on the same setting answers `{ok: false, superseded: true}`
     /// with nothing written.
-    func handle(_ body: [String: Any], generation g: Int = 0) async -> [String: Any]? {
+    func handle(_ body: [String: Any], generation g: Int = 0, scope: RequestScope? = nil) async -> [String: Any]? {
+        if let scope { return await Self.$requestScope.withValue(scope) { await self.handle(body, generation: g) } }
         // The ticket this request was admitted under. It travels with the
         // request into the task below (`perform` reads it for the phone
         // actions): a ticket taken when that task runs would carry the
@@ -876,7 +915,6 @@ final class MenuWorkflow {
         defer { requestTasks[id] = nil }
         pendingBox.pending = false
         siwcEditPending = false
-        lastHandlePending = false
         var result: (Bool, String?)
         do { result = try await work.value }
         catch MenuValidity.Voided.superseded {
@@ -884,7 +922,6 @@ final class MenuWorkflow {
         } catch {
             return nil
         }
-        lastHandlePending = result.0 && (pendingBox.pending || siwcEditPending)
         if result.0, pendingBox.pending { result.1 = pendingNote }
         pendingBox.pending = false
         var out: [String: Any] = ["ok": result.0, "status": status(generation: g)]
@@ -930,7 +967,10 @@ final class MenuWorkflow {
         let validity = self.validity
         /// Checked before every write; handed to setup-api / the subscription
         /// store, which call it again right before their own writes.
-        let checkpoint: @Sendable () throws -> Void = { try validity.check(ticket) }
+        // (Stage S8, R4: a phone request's scope, captured here, is checked
+        // with it at every write.)
+        let scope = Self.requestScope
+        let checkpoint: @Sendable () throws -> Void = { try validity.check(ticket); try scope?.check() }
         if let result = try await performAssistantAction(action, body, checkpoint: checkpoint) { return result }
         // The phone actions change the running assistant in the call
         // itself (no setup-api, no settings writer behind them to check
@@ -1527,8 +1567,10 @@ final class MenuWorkflow {
     /// prove it answers.
     private func selectAndProbe(basis: MenuAIState, _ checkpoint: @escaping @Sendable () throws -> Void) async throws -> (Bool, String?) {
         var selection: (Bool, String?) = (false, nil)
+        let scope = Self.requestScope
         let entered = try await env.barrier(0) {
             guard Self.aiState(await self.env.snapshot()) == basis else { selection = (false, nil); return }
+            try scope?.checkBasis()
             selection = try await self.selectChatGPT(checkpoint)
             if selection == (false, nil) { selection = (false, self.applyError(MenuHost.busyAnswer)) }
         }
@@ -1604,8 +1646,10 @@ final class MenuWorkflow {
     private func guardedAIWrite(_ basis: MenuAIState, _ write: @escaping () async -> [String: Any]) async throws -> [String: Any]? {
         var result = MenuHost.busyAnswer
         var stale = false
+        let scope = Self.requestScope
         let entered = try await env.barrier(0) {
             guard Self.aiState(await self.env.snapshot()) == basis else { stale = true; return }
+            try scope?.checkBasis()
             result = await write()
         }
         guard entered else { return MenuHost.busyAnswer }

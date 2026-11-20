@@ -1256,6 +1256,11 @@ extension ConversationManager {
     /// email alerts) away from the user's phone. The capture window instead
     /// makes `replyAddress` resolve to the wireless app channel for the
     /// command's own task only.
+    /// Selftests only: awaited after a captured command's handler returned
+    /// and before its lines are handed over (follow-ups made meanwhile must
+    /// wait for that hand-over).
+    nonisolated(unsafe) static var beforeCaptureDeliveryForTesting: (@MainActor (String) async -> Void)?
+
     func handleTerminalCommand(_ text: String) async -> [String]? {
         var result: [String]? = nil
         await handleTerminalCommand(text) { result = $0 }
@@ -1272,12 +1277,14 @@ extension ConversationManager {
     /// `drainBeforeExit` runs after `deliver` only when the command restarts
     /// the process before returning (S3-R2-4): it must block until the
     /// client has the lines (the app socket's queued write).
-    func handleTerminalCommand(_ text: String, followUps: ChannelAddress? = nil, deliver: @escaping ([String]?) -> Void,
-                               drainBeforeExit: (() -> Void)? = nil) async {
+    func handleTerminalCommand(_ text: String, followUps: ChannelAddress? = nil, validity: PhoneRequestValidity? = nil,
+                               deliver: @escaping ([String]?) -> Void, drainBeforeExit: (() -> Void)? = nil) async {
         let capture = CommandResponseCapture()
-        // Stage S8: a phone's command names the app chat; the terminal and
-        // the app socket name nothing (their local default, unchanged).
+        // Stage S8: a phone's command names the app chat and carries its
+        // request's authority; the terminal and the app socket name
+        // nothing (their local default, unchanged).
         capture.followUpAddress = followUps
+        capture.validity = validity
         capture.exitDelivery = { lines in deliver(lines); drainBeforeExit?() }
         let handled = await Self.$commandCapture.withValue(capture) {
             await handleControlCommandIfNeeded(text)
@@ -1285,6 +1292,7 @@ extension ConversationManager {
         capture.close()
         capture.exitDelivery = nil
         guard !capture.isDelivered else { return }
+        if let hook = Self.beforeCaptureDeliveryForTesting { await hook(text) }
         deliver(handled ? capture.lines : nil)
         capture.markDelivered()
     }

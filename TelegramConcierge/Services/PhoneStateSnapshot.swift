@@ -100,7 +100,8 @@ enum PhoneStateSnapshot {
     }
 
     static func providers() -> LinkJSON {
-        let route = PhoneRoute.current()
+        let stored = KeychainHelper.loadSnapshot()
+        let route = PhoneRoute.current(stored)
         let lanes: [ProviderProfiles.Profile] = [.chatgpt, .opencode, .openrouter, .openai]
         let list: [LinkJSON] = lanes.map { profile in
             var members: [LinkJSON.Member] = [
@@ -109,7 +110,11 @@ enum PhoneStateSnapshot {
                 .init("active", .bool(route.provider == profile.rawValue)),
             ]
             if let model = ProviderProfiles.configuredModel(profile) { members.append(.init("model", .string(model))) }
-            if let effort = ProviderProfiles.configuredEffort(profile) { members.append(.init("effort", .string(effort))) }
+            // (ChatGPT on Sign in with ChatGPT, in use or saved, keeps the
+            // route's own effort: Codex round 1 note.)
+            let effort = profile == .chatgpt && SIWCSelection.selectsSIWC(stored) ? stored[ChatGPTRoute.siwcEffortKey]
+                : ProviderProfiles.configuredEffort(profile)
+            if let effort { members.append(.init("effort", .string(effort))) }
             return .object(members)
         }
         return .object([.init("list", .array(list))])

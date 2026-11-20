@@ -1164,6 +1164,11 @@ class ConversationManager: ObservableObject {
         /// completion), and the channel a `/restart` or `/upgrade` was asked
         /// on. Nil for the terminal and the app socket: their local default.
         var followUpAddress: ChannelAddress?
+        /// Stage S8 (Codex round 1, R2): a phone's command runs only while
+        /// the request still has the authority it was admitted under;
+        /// checked at the command's entry, which a settings command passes
+        /// again after it waited for the settings token.
+        var validity: PhoneRequestValidity?
 
         /// Codex stage-3 S3-R2-4: set by `handleTerminalCommand` for the
         /// duration of the handler — hands the captured lines to the client
@@ -1199,6 +1204,9 @@ class ConversationManager: ObservableObject {
     /// Stage S8 (phone channel): the phone's route changes, made on first
     /// use (never with the switch off: only a phone's `route_set` asks).
     var phoneRoutesStorage: PhoneRoutes?
+    /// Selftests: phone requests whose handler actually ran (a command line
+    /// from the table, a `stop`, a route change).
+    var phoneRequestsRunForTesting = 0
     var phoneRoutes: PhoneRoutes {
         if let routes = phoneRoutesStorage { return routes }
         let routes = PhoneRoutes(manager: self)

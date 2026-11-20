@@ -79,6 +79,9 @@ enum PhoneCommandTable {
         Entry(command: "/board", bare: true, argument: nil, control: "Assistants"),
         Entry(command: "/exportmind", bare: true, argument: .word(["lite"]), control: "Settings › Advanced › Save a memory backup on the computer"),
         Entry(command: "/rotateaffinity", bare: true, argument: nil, control: "Settings › Advanced › Use a fresh session identity"),
+        // (`/unpair <name>`, or `/unpair --erase <name>` for "Remove and
+        // erase": a phone may remove-and-erase another, the lost-phone
+        // case; the erase is never read from the end of a name.)
         Entry(command: "/unpair", bare: false, argument: .text(80), control: "Settings › Connection › Remove a phone"),
     ]
 
@@ -133,7 +136,8 @@ extension ConversationManager {
     // MARK: state_get
 
     func phoneState(_ request: ControlMessage, context: PhoneRequestContext) async -> ControlMessage? {
-        await PhoneStateSnapshot.build(self, request: request, context: context)
+        if let hook = Self.phoneRequestStartForTesting { await hook(request) }
+        return await PhoneStateSnapshot.build(self, request: request, context: context)
     }
 
     // MARK: command, route_set, stop
@@ -143,6 +147,10 @@ extension ConversationManager {
     /// not).
     func runPhoneRequest(_ request: ControlMessage, context: PhoneRequestContext,
                          deliver: @escaping @MainActor (PhoneRequestResult) -> Void) async -> PhoneRequestResult {
+        // (Codex round 1, R2: at the handler's start, nothing runs for a
+        // request that lost its authority while it waited for its task.)
+        if let hook = Self.phoneRequestStartForTesting { await hook(request) }
+        guard context.validity.isValid else { return Self.revokedResult }
         noteUserActivity(on: context.address)
         switch request.type {
         case .stop:
@@ -155,7 +163,8 @@ extension ConversationManager {
                 return await runPhoneCommandLine(line, context: context, deliver: deliver)
             }
         case .routeSet:
-            let result = await phoneRoutes.apply(request)
+            phoneRequestsRunForTesting += 1
+            let result = await phoneRoutes.apply(request, validity: context.validity)
             sendPhoneStateChanged()
             return result
         default:
@@ -174,7 +183,8 @@ extension ConversationManager {
     private func runPhoneCommandLine(_ line: String, context: PhoneRequestContext,
                                      deliver: @escaping @MainActor (PhoneRequestResult) -> Void) async -> PhoneRequestResult {
         let box = PhoneCaptureBox()
-        await handleTerminalCommand(line, followUps: context.address, deliver: { lines in
+        phoneRequestsRunForTesting += 1
+        await handleTerminalCommand(line, followUps: context.address, validity: context.validity, deliver: { lines in
             box.lines = lines
             deliver(Self.phoneResult(lines))
         })
@@ -182,6 +192,14 @@ extension ConversationManager {
         sendPhoneStateChanged()
         return result
     }
+
+    /// Selftests only: awaited when a request's handler starts, before its
+    /// authority is checked (a delayed start, Codex round 1 R2).
+    nonisolated(unsafe) static var phoneRequestStartForTesting: (@MainActor (ControlMessage) async -> Void)?
+
+    /// What a request that lost its authority answers (nobody is told: the
+    /// host does not give a result to a link or pairing that is gone).
+    static let revokedResult = PhoneRequestResult(ok: false, code: "revoked", lines: [])
 
     static func phoneResult(_ lines: [String]?) -> PhoneRequestResult {
         guard let lines else { return PhoneRequestResult(ok: false, code: PhoneCommandTable.unknownCommand, lines: []) }

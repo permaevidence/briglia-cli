@@ -339,7 +339,9 @@ final class SIWCFlow {
     /// or staged until idle. Model/effort: this assistant's SIWC choices, or
     /// the default for new sign-ins.
     func activate(store: SIWCStore = SIWCStore.resolved(), clientId: String? = nil, origin: String,
-                  model newModel: String? = nil, effort newEffort: String? = nil, validity: Validity? = nil) async -> ActivationResult {
+                  model newModel: String? = nil, effort newEffort: String? = nil, validity: Validity? = nil,
+                  decide: (@Sendable () throws -> Void)? = nil,
+                  basis: (() throws -> Void)? = nil) async -> ActivationResult {
         let stored = KeychainHelper.loadSnapshot()
         let model = newModel ?? stored[ChatGPTRoute.siwcModelKey] ?? ResponsesAdapter.subscriptionDefaultModel
         var effort = newEffort ?? stored[ChatGPTRoute.siwcEffortKey] ?? "high"
@@ -350,7 +352,20 @@ final class SIWCFlow {
                                                         textOnly: stored[ChatGPTRoute.siwcTextOnlyKey] == "true",
                                                         origin: origin, acceptPending: true)
         } catch { return .failure((error as? SIWCError)?.message ?? "\(error)") }
-        let r = await commitActivation(change, validity.map { v in { try v.check() } })
+        // (Stage S8, R4) A phone request's basis, checked against the store
+        // AFTER this preparation captured its expectations: a change before
+        // the capture fails here, a change after it fails the writer's own
+        // expectations at the decision point. (Not checked inside the
+        // decision point itself, which runs under the store's lock.)
+        do { try basis?() } catch { return .failure(SIWCFlow.cancelledMessage) }
+        let check: (@Sendable () throws -> Void)?
+        switch (validity, decide) {
+        case (nil, nil): check = nil
+        case (let v?, nil): check = { try v.check() }
+        case (nil, let d?): check = d
+        case (let v?, let d?): check = { try v.check(); try d() }
+        }
+        let r = await commitActivation(change, check)
         if let validity, validity.isRevoked, r.state != .applied, r.state != .pending { return .failure(Self.savedNotSwitchedMessage) }
         switch r.state {
         case .applied:
