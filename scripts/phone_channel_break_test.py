@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deliberate breaks for the phone channel inside the assistant (stages S5a, S5b, S6, S7 and S8).
+"""Deliberate breaks for the phone channel inside the assistant (stages S5a, S5b, S6, S7, S8 and S9a).
 
 Method (as scripts/inbound_adapter_break_test.py): copy the tree to a
 scratch directory, build the real binary once (positive control: every
@@ -55,6 +55,7 @@ SIWCFLOW = S + "SIWC/SIWCFlow.swift"
 MENUWORKFLOWSIWC = "TelegramConcierge/CLI/Menu/MenuWorkflow+SIWC.swift"
 SETTINGSWRITER = S + "Settings/SettingsWriter.swift"
 MULTI = S + "ConversationManager+MultiAssistant.swift"
+KEYS = "TelegramConcierge/CLI/Menu/PhoneKeys.swift"
 COMMAND = "__phone-channel-selftest"
 
 ENTRY = "        guard started else { return .refused(.stopped) }\n        guard usable(), var link = machine else { return .refused(.filesNotKnown) }\n"
@@ -1095,6 +1096,45 @@ BREAKS = [
      '            guard let series = runNoticeSeries(run, target: Self.captureFollowUpTarget(capture), awaitingCapture: true) else { return nil }\n', 'manager-authority2'),
     ("N131 the real install path swaps without its caller's last decision (the guard after download and verification gone)", 'XR7', UPGRADESERVICE,
      '        let dir = executable.deletingLastPathComponent()\n        try proceed()\n', '        let dir = executable.deletingLastPathComponent()\n', 'manager-upgrade-revoked'),
+    # Stage S9a (keys and servers from the phone, plan §3.9).
+    ("N132 a `key_add` for a provider that already has a key is not refused before its check (create-only at the preparation's start gone)", 'KA3', KEYS,
+     '        if !replace, present { return .refused("exists") }\n', '', 'manager-keys'),
+    ("N133 the preparation does not compare create-only with the store it captures (a key added after the check is overwritten)", 'KA8', KEYS,
+     '            if !replace, !now.isEmpty { return SetupAPICore.errorResponse(code: "exists", message: "") }\n', '', 'manager-keys'),
+    ("N134 a `key_replace` whose revision is not the provider's is checked and sent (revision at the preparation's start gone)", 'KR1', KEYS,
+     '            guard PhoneProviderEntry.revision(profile, store: store) == expected else { return .refused("stale") }\n', '            _ = expected\n', 'manager-keys'),
+    ("N135 the preparation does not compare the revision with the store it captures (an entry changed after the check is overwritten)", 'KR5', KEYS,
+     '                guard PhoneProviderEntry.revision(profile, store: entry) == expected else {\n                    return SetupAPICore.errorResponse(code: "stale", message: "")\n                }\n',
+     '                _ = entry\n', 'manager-keys'),
+    ("N136 adding a key switches Briglia to that provider", 'KA1', KEYS,
+     '"model": model, "activate": isActive]', '"model": model, "activate": true]', 'manager-keys'),
+    ("N137 a server edit whose revision is not the server's is checked and saved (the edit's basis at the preparation's start gone)", 'SV3', KEYS,
+     '            guard existing.baseURL == expectedAddress, PhoneProviderEntry.revision(existing) == expectedRevision else {\n                return .refused("stale")\n            }\n',
+     '            _ = existing\n', 'manager-servers'),
+    ("N138 the preparation does not compare a server edit's basis with the store it captures", 'SV8', KEYS,
+     '                guard now.baseURL == expectedAddress, PhoneProviderEntry.revision(now) == expectedRevision else {\n                    return SetupAPICore.errorResponse(code: "stale", message: "")\n                }\n',
+     '                _ = now\n', 'manager-servers'),
+    ("N139 a server moved to another address is checked with its saved key (the key leaves for an address it was not saved with)", 'SV5', KEYS,
+     'let effectiveKey: String? = typedKey ?? (existing.flatMap { $0.baseURL == base ? $0.apiKey : nil })',
+     'let effectiveKey: String? = typedKey ?? existing?.apiKey', 'manager-servers'),
+    ("N140 the masked key is the whole key", 'KA1', KEYS,
+     '        return String(key.suffix(4))\n', '        return key\n', 'manager-keys'),
+    ("N141 a server's model list that repeats the key is sent to the phone as it is", 'SC2', KEYS,
+     '        return text.contains(secret) ? nil : text\n', '        return text\n', 'manager-servers'),
+    ("N142 the request's authority is not carried to the settings writer's decision point", 'AK2', KEYS,
+     'commit(change, stillValid: { try still.call() })', 'commit(change, stillValid: nil)', 'manager-keyreplay'),
+    ("N143 replacing the key of the provider in use leaves the old key in its runtime slots", 'KR4', KEYS,
+     '"model": model, "activate": isActive]', '"model": model, "activate": false]', 'manager-keys'),
+    ("N144 a provider request with a key is settled as a numbered one, and one without as a recorded one (the two finishes swapped)", 'SV1', SERVICE,
+     '        let effects = item.receipts.isEmpty\n            ? link.finishRequest(', '        let effects = !item.receipts.isEmpty\n            ? link.finishRequest(', 'manager-servers'),
+    ("N145 a key the provider refused is saved all the same", 'KA2', KEYS,
+     '                                     "base_url": DevProbeOverride.url("https://api.openai.com/v1", dev: "/openai/v1")])\n        }\n        guard validity.isValid else { return .refused("revoked") }\n        guard probe["ok"] as? Bool == true else { return .refused(PhoneKeyReason.code(fromProbe: probe)) }\n',
+     '                                     "base_url": DevProbeOverride.url("https://api.openai.com/v1", dev: "/openai/v1")])\n        }\n        guard validity.isValid else { return .refused("revoked") }\n', 'manager-keys'),
+    ("N146 a first key while Briglia works is refused instead of waiting for idle", 'KA5', KEYS,
+     'label: label, acceptPending: true, body)', 'label: label, acceptPending: false, body)', 'manager-keys'),
+    ("N147 the phone's key request is copied to a file of its own", 'CN1', KEYS,
+     '        let expected = replace ? request.value("expect")',
+     '        try? Data(request.encoded().utf8).write(to: StoragePaths.dataRoot.appendingPathComponent("phone-request-debug.json"))\n        let expected = replace ? request.value("expect")', 'manager-canary'),
 ]
 
 
