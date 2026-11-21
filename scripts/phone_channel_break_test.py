@@ -1103,7 +1103,7 @@ BREAKS = [
      '            if !replace, !now.isEmpty { return SetupAPICore.errorResponse(code: "exists", message: "") }\n', '', 'manager-keys'),
     ("N134 a `key_replace` whose revision is not the provider's is checked and sent (revision at the preparation's start gone)", 'KR1', KEYS,
      '            guard PhoneProviderEntry.revision(profile, store: store) == expected else { return .refused("stale") }\n', '            _ = expected\n', 'manager-keys'),
-    ("N135 the preparation does not compare the revision with the store it captures (an entry changed after the check is overwritten)", 'KR5', KEYS,
+    ("N135 the preparation does not compare the revision with the store it captures (an entry changed after the check is overwritten; on OpenCode Go, where it is the only guard)", 'KR6', KEYS,
      '                guard PhoneProviderEntry.revision(profile, store: entry) == expected else {\n                    return SetupAPICore.errorResponse(code: "stale", message: "")\n                }\n',
      '                _ = entry\n', 'manager-keys'),
     ("N136 adding a key switches Briglia to that provider", 'KA1', KEYS,
