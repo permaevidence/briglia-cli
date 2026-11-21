@@ -31,6 +31,9 @@ import Darwin
 /// `manager-twophones`, `manager-recovery`.
 /// Stage S8 groups: `manager-settings` (`state_get`, the closed command
 /// table, `stop`, `state_changed`), `manager-routes` (`route_set`).
+/// Stage S9a groups: `manager-keys`, `manager-servers`, `manager-keyreplay`,
+/// `manager-canary` (`key_add`, `key_replace`, `server_save`,
+/// `server_check`; their checks go to a loopback fake provider).
 /// `off`: the experimental switch unset, with phone files present.
 ///
 /// Re-executes itself in a private scratch home and preference domain,
@@ -66,6 +69,8 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
         // Codex round 2. (`manager-upgrade-revoked` last among them: an
         // exec it reached would be held for good.)
         "manager-authority2", "manager-routes3", "manager-upgrade-revoked",
+        // Stage S9a (keys and servers from the phone).
+        "manager-keys", "manager-servers", "manager-keyreplay", "manager-canary",
         "manager-restart",
     ] + execGroups
 

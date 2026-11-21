@@ -24,6 +24,9 @@ extension MidturnHarness {
             ConversationManager.historyPostWriteFaultForTesting = nil
         }
         try configureProvider()
+        // Stage S9a: the fake provider every check goes to, its address the
+        // development probe base before anything in this process reads it.
+        if groups.contains(where: PhoneManagerLab.keyGroups.contains) { PhoneManagerLab.startFakeProvider() }
         // No manager of this battery polls (see `runInboundAdapter`).
         ConversationManager().shouldResumePollingOnLaunch = false
         ConversationManager.phoneLinkConfigurationForTesting = ChannelWorld.configuration()
@@ -82,6 +85,10 @@ extension MidturnHarness {
             case "manager-authority2": await lab.s8Authority2()
             case "manager-routes3": await lab.s8Routes3()
             case "manager-upgrade-revoked": await lab.s8UpgradeRevoked()
+            case "manager-keys": await lab.s9aKeys()
+            case "manager-servers": await lab.s9aServers()
+            case "manager-keyreplay": await lab.s9aReplay()
+            case "manager-canary": await lab.s9aCanary()
             case PhoneChannelSelftest.killGroup: await lab.s7Kill()
             case PhoneChannelSelftest.afterKillGroup: await lab.s7AfterKill()
             default: break
@@ -93,6 +100,7 @@ extension MidturnHarness {
             await lab.s8Exec(String(exec.dropFirst("manager-exec-".count)))
         }
         await lab.end()
+        PhoneManagerLab.fakeProvider?.stop()
     }
 }
 
