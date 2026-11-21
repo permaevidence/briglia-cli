@@ -460,6 +460,14 @@ extension ConversationManager {
         guard let entry = stoppedRunsFinishing[run], entry.announced,
               entry.ended == nil, !entry.completionQueued else { return nil }
         if let capture = Self.commandCapture, capture.isOpen, address == nil || address?.kind == .app {
+            // (Stage S8, Codex round 3, C3) A phone's repeat whose authority
+            // ended at the stop's cutoffs (its phone removed or paired again,
+            // the link stopped, recovered or wiped) neither creates nor joins
+            // a follow-up series: the phones paired now are not the ones that
+            // asked. Checked in the same synchronous step as the reservation.
+            // No slot: its reply then takes the unreserved path, which makes
+            // no series for it either (`deliverStillFinishingReply`).
+            if let validity = capture.validity, !validity.isValid { return nil }
             guard let series = runNoticeSeries(run, target: Self.captureFollowUpTarget(capture), awaitingCapture: true) else { return nil }
             capture.onDelivered { [weak series] in series?.releaseCapture() }
             return .capture

@@ -335,19 +335,31 @@ enum UpgradeService {
             throw UpgradeError(message: "the downloaded build failed verification (\(error.localizedDescription)) — nothing was changed, still on \(adaCLIVersion)")
         }
 
-        let executable = executableURL
-        let installedBundle = installDir.appendingPathComponent(bundleName)
+        try installVerified(newBinary: newBinary, newBundle: newBundle, executable: executableURL,
+                            installedBundle: installDir.appendingPathComponent(bundleName),
+                            allowSudo: allowSudo, proceed: proceed, progress: progress)
+    }
+
+    /// The tail of `downloadAndInstall`, after the download and its
+    /// verification: the caller's last decision (`proceed`; a throw leaves
+    /// the installation as it was), then the swap. One function so the
+    /// decision before the swap is exercised by a selftest on a scratch
+    /// installation (stage S8, Codex round 3 note); its behaviour is the
+    /// previous inline code's.
+    static func installVerified(newBinary: URL, newBundle: URL, executable: URL, installedBundle: URL,
+                                allowSudo: Bool, proceed: () throws -> Void, progress: (String) -> Void) throws {
+        let dir = executable.deletingLastPathComponent()
         try proceed()
-        progress("Installing to \(installDir.path)…")
-        if fm.isWritableFile(atPath: installDir.path) {
+        progress("Installing to \(dir.path)…")
+        if FileManager.default.isWritableFile(atPath: dir.path) {
             try atomicSwap(newBinary: newBinary, newBundle: newBundle,
                            executable: executable, installedBundle: installedBundle)
         } else if allowSudo {
-            progress("(\(installDir.path) is not writable — sudo may ask for your password)")
+            progress("(\(dir.path) is not writable — sudo may ask for your password)")
             try sudoSwap(newBinary: newBinary, newBundle: newBundle,
                          executable: executable, installedBundle: installedBundle)
         } else {
-            throw UpgradeError(message: "\(installDir.path) is not writable and sudo is not available here — nothing was changed")
+            throw UpgradeError(message: "\(dir.path) is not writable and sudo is not available here — nothing was changed")
         }
     }
 
