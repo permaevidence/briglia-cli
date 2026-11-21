@@ -106,6 +106,9 @@ extension PhoneManagerLab {
         if r2Want("AU9") { await auStopGrace("AU9", revoke: true) }
         if r2Want("AU10") { await auStopGrace("AU10", revoke: false) }
         if r2Want("TR1") { await trUnhandled() }
+        // (Codex round 3: the repeated stop.)
+        if r2Want("AU11") { await auRepeatStop("AU11", revoke: true) }
+        if r2Want("AU12") { await auRepeatStop("AU12", revoke: false) }
     }
 
     /// AU6–AU8 (C1): a route change waits for the route barrier; the
@@ -322,16 +325,25 @@ extension PhoneManagerLab {
         await sgRoute(phone, "rs16", [.init("provider", .string("chatgpt"))])
         let result = await sgAwaitResult(phone, "rs16")
         let waiting = manager.settingsChangesStaged()
+        let results0 = (try? SettingsPendingStore.read())?.lastResults.count ?? 0
         let moved = await r2HostEdit(manager)
         control.busy = false
         manager.kickSettingsApply()
         await transportPause(1.5)
-        _ = await transportEventually(10) { !manager.settingsChangesStaged() }
+        let drained = await transportEventually(10) { !manager.settingsChangesStaged() }
         let active = ProviderProfiles.activeProfile()
-        log.check("RS16 ChatGPT chosen from the phone while Briglia is busy is saved as waiting (`pending`); when another writer then changes only OpenRouter's host for the model in use, the waiting activation is not applied when Briglia is idle again (OpenRouter still in use, the selection still only saved); no model was asked anything",
-                  result?.ok == true && result?.code == "pending" && waiting && moved && active == .openrouter
+        // (Codex round 3 note) The waiting slot is gone, and its final
+        // result is recorded: dropped as superseded, nothing applied.
+        let newResults = ((try? SettingsPendingStore.read())?.lastResults ?? []).dropFirst(results0)
+        // (Dropped either when the host edit superseded it in the slot, or
+        // by the writer's conflict check when idle applied it: both say the
+        // settings changed; never `applied`.)
+        let dropped = newResults.contains { $0.state == "dropped" && ($0.message == SettingsWriter.supersededMessage || ($0.message ?? "").hasPrefix("Your settings changed elsewhere")) }
+        let appliedAny = newResults.contains { $0.state == "applied" }
+        log.check("RS16 ChatGPT chosen from the phone while Briglia is busy is saved as waiting (`pending`); when another writer then changes only OpenRouter's host for the model in use, the waiting slot is emptied, its recorded result is `dropped` (superseded or refused as changed) and none `applied`, and the activation is not applied when Briglia is idle again (OpenRouter still in use, the selection still only saved); no model was asked anything",
+                  result?.ok == true && result?.code == "pending" && waiting && moved && drained && dropped && !appliedAny && active == .openrouter
                     && SIWCSelection.selectsSIWC(KeychainHelper.loadSnapshot()) && requests == requests0 && !manager._testIsActive,
-                  "result \(String(describing: result)) waiting \(waiting) moved \(moved) active \(active?.rawValue ?? "none") requests \(requests0)→\(requests)")
+                  "result \(String(describing: result)) waiting \(waiting) moved \(moved) drained \(drained) new results \(newResults.map { "\($0.state):\($0.message?.prefix(30) ?? "")" }) active \(active?.rawValue ?? "none") requests \(requests0)→\(requests)")
         await sgRestore(saved)
     }
 
@@ -409,6 +421,8 @@ extension PhoneManagerLab {
         if r2Want("XR3") { await xrRun("XR3", coordinated: true, hold: .check, exec: exec) }
         if r2Want("XR4") { await xrRun("XR4", coordinated: true, hold: .stage, exec: exec) }
         if r2Want("XR5") { await xrRun("XR5", coordinated: true, hold: .readiness, exec: exec) }
+        // (Codex round 3 note: the real path's decision before the swap.)
+        if r2Want("XR7") { xrRealSwapGuard() }
         // Last: it reaches the exec (held for good).
         if r2Want("XR6") { await xrRun("XR6", coordinated: false, hold: .swap, exec: exec) }
     }
