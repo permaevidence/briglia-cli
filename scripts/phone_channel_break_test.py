@@ -1089,6 +1089,12 @@ BREAKS = [
     ("N129 every typed request registers its authority before its type is known (Codex note)", 'TR1', SERVICE,
      '        guard let carriers else { return nil }\n        // (Codex round 2, a note:',
      '        guard let carriers, requestContext(of: item, in: link) != nil || true else { return nil }\n        // (Codex round 2, a note:', 'manager-authority2'),
+    # ---- stage S8, correction round 3 (Codex round 3: C3, the repeated stop; a note)
+    ("N130 a phone's repeated stop whose authority ended at the stop's cutoff still reserves (makes) a follow-up series (Codex round 3, C3)", 'AU11', STOP,
+     '            if let validity = capture.validity, !validity.isValid { return nil }\n            guard let series = runNoticeSeries(run, target: Self.captureFollowUpTarget(capture), awaitingCapture: true) else { return nil }\n',
+     '            guard let series = runNoticeSeries(run, target: Self.captureFollowUpTarget(capture), awaitingCapture: true) else { return nil }\n', 'manager-authority2'),
+    ("N131 the real install path swaps without its caller's last decision (the guard after download and verification gone)", 'XR7', UPGRADESERVICE,
+     '        let dir = executable.deletingLastPathComponent()\n        try proceed()\n', '        let dir = executable.deletingLastPathComponent()\n', 'manager-upgrade-revoked'),
 ]
 
 
