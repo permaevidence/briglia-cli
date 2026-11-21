@@ -63,6 +63,11 @@ protocol PhoneLinkCarriers: AnyObject {
     /// two is the one taken.
     func runPhoneRequest(_ request: ControlMessage, context: PhoneRequestContext,
                          deliver: @escaping @MainActor (PhoneRequestResult) -> Void) async -> PhoneRequestResult
+    /// Stage S9a: runs a phone's `key_add`, `key_replace`, `server_save`
+    /// or `server_check` and says what its `provider_result` is. Nothing of
+    /// the request (its key) is kept: only the result's code and masked
+    /// state come back.
+    func runPhoneProviderRequest(_ request: ControlMessage, context: PhoneRequestContext) async -> PhoneProviderResult
 }
 
 extension PhoneLinkCarriers {
@@ -79,6 +84,9 @@ extension PhoneLinkCarriers {
     func runPhoneRequest(_ request: ControlMessage, context: PhoneRequestContext,
                          deliver: @escaping @MainActor (PhoneRequestResult) -> Void) async -> PhoneRequestResult {
         PhoneRequestResult(ok: false, code: PhoneLinkService.unsupportedCode, lines: [])
+    }
+    func runPhoneProviderRequest(_ request: ControlMessage, context: PhoneRequestContext) async -> PhoneProviderResult {
+        .refused(PhoneLinkService.unsupportedCode)
     }
 }
 
@@ -419,6 +427,9 @@ final class PhoneLinkService: ChatChannel {
     /// or the phone changed while the state was read.
     private var statesAnswered = 0
     private var statesDropped = 0
+    /// Stage S9a: `server_check` answers given, and those dropped.
+    private var checksAnswered = 0
+    private var checksDropped = 0
     /// The requests in flight and the authority each was admitted under:
     /// device key → (pairing generation, its validity). Revoked when the
     /// device leaves or is paired again, and all of them at a stop, a
@@ -1628,9 +1639,94 @@ final class PhoneLinkService: ChatChannel {
                 self?.finishRequest(item, result, epoch: mine, once: once, validity: context.validity)
             }
             return []
+        case .keyAdd, .keyReplace, .serverSave:
+            // Stage S9a (plan §3.9). With a key: outside the numbered
+            // stream, recorded by the link as begun before it was handed on
+            // (a resend while this runs is "in progress"; one that finds
+            // only "begun" after a restart is `uncertain`, never run
+            // again). `server_save` without a key: numbered, its receipt
+            // begun when the link admitted it, as a `route_set`.
+            let numbered = !item.receipts.isEmpty
+            guard numbered == (message.type == .serverSave && !message.has("key")),
+                  let context = requestContext(of: item, in: link) else { return nil }
+            let mine = epoch
+            let once = RequestOnce()
+            requestsInFlight += 1
+            Task { @MainActor [weak self, weak carriers] in
+                let result = await carriers?.runPhoneProviderRequest(message, context: context) ?? .refused(Self.unsupportedCode)
+                self?.finishProviderRequest(item, result, epoch: mine, once: once, validity: context.validity)
+            }
+            return []
+        case .serverCheck:
+            // An inquiry (no number, no record: asking twice is harmless),
+            // answered to the asking phone alone, under the link and the
+            // pairing it was asked under.
+            guard item.receipts.isEmpty, let context = requestContext(of: item, in: link) else { return nil }
+            let mine = epoch
+            requestsInFlight += 1
+            Task { @MainActor [weak self, weak carriers] in
+                let result = await carriers?.runPhoneProviderRequest(message, context: context) ?? .refused(Self.unsupportedCode)
+                guard let self else { return }
+                self.requestsInFlight -= 1
+                self.liveRequests.removeAll { $0.validity === context.validity }
+                self.answerCheck(item, result, context: context, epoch: mine)
+            }
+            return []
         default:
             return nil
         }
+    }
+
+    /// The `provider_result` of a provider request (stage S9a): no free
+    /// text, a closed code, the masked state.
+    static func providerReply(_ id: String, _ result: PhoneProviderResult) -> ControlMessage? {
+        var members: [LinkJSON.Member] = [.init("id", .string(id)), .init("ok", .bool(result.ok)), .init("code", .string(code(result.code)))]
+        if let status = result.status, status == "applied" || status == "pending" { members.append(.init("status", .string(status))) }
+        if let state = result.state, state.members != nil { members.append(.init("state", state)) }
+        return try? ControlMessage(.providerResult, members)
+    }
+
+    /// A provider request ended: its `provider_result` goes into the
+    /// requesting phone's numbered stream, then its record (with a key) or
+    /// its receipts (without) are settled. A link that is not the one the
+    /// request was admitted under is not told: the next start finds the
+    /// request begun and settles it `uncertain`; nothing runs twice.
+    private func finishProviderRequest(_ item: LinkInboundItem, _ result: PhoneProviderResult, epoch mine: Int, once: RequestOnce,
+                                       validity: PhoneRequestValidity) {
+        // (Once, as `finishRequest`.)
+        if once.done { return }
+        once.done = true
+        requestsInFlight -= 1
+        liveRequests.removeAll { $0.validity === validity }
+        guard started, mine == epoch, usable(), var link = machine else {
+            recoverSoon = true
+            return
+        }
+        let reply = Self.providerReply(item.itemID, result)
+        let outcome = ItemOutcome.result(ok: result.ok, code: Self.code(result.code))
+        let effects = item.receipts.isEmpty
+            ? link.finishRequest(item, outcome: outcome, reply: reply, now: clock.now(), entropy: &entropy)
+            : link.finishEffect(item, outcome: outcome, reply: reply, now: clock.now(), entropy: &entropy)
+        machine = link
+        run(effects)
+    }
+
+    /// The answer to a `server_check`: a numbered `provider_result` to the
+    /// asking phone alone, only under the link, the wipe and the pairing it
+    /// was asked under (a check read across a stop, a recovery, a wipe or a
+    /// new pairing of that phone is dropped: the phone asks again).
+    private func answerCheck(_ item: LinkInboundItem, _ result: PhoneProviderResult, context: PhoneRequestContext, epoch mine: Int) {
+        guard started, mine == epoch, usable(), var link = machine, context.validity.isValid,
+              context.wipeGeneration == link.wipeGeneration,
+              link.devices.contains(where: { LinkText.same($0.key.hex, context.device.hex) && $0.pairingGeneration == context.pairingGeneration }),
+              let reply = Self.providerReply(item.itemID, result),
+              let effects = try? link.post(.control(reply), to: .only(context.device), now: clock.now(), entropy: &entropy) else {
+            checksDropped += 1
+            return
+        }
+        machine = link
+        checksAnswered += 1
+        run(effects)
     }
 
     /// The context a request is handled with: made now, from the link as it
@@ -1734,6 +1830,7 @@ final class PhoneLinkService: ChatChannel {
     var requestsRevokedForTesting: Int { requestsRevoked }
     var liveRequestsForTesting: Int { liveRequests.count }
     var stateCountsForTesting: (answered: Int, dropped: Int, hints: Int) { (statesAnswered, statesDropped, stateHints) }
+    var checkCountsForTesting: (answered: Int, dropped: Int) { (checksAnswered, checksDropped) }
 
     // MARK: The inbound core
 

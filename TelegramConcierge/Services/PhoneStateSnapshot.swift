@@ -9,8 +9,12 @@ import Foundation
 // `/status` and `setup-api status` read; the text of `/status` is not
 // touched. (The spend pause line of `/status` is not read: its first read
 // initialises the spend ledger's preference keys, a write. The Spending page
-// runs `/spend`.) No key material at all (not even masked keys or revisions: those
-// are stage S9a's). Integers and text only (the wire's JSON has no
+// runs `/spend`.) Since stage S9a (plan §3.9) `providers` and `servers`
+// also carry, per entry, its opaque revision, whether a key is set, its last
+// four characters (never more; nothing for a key shorter than eight) and
+// whether a change to it waits for idle: what `key_replace` and a server
+// edit name in `expect`. No other key material. The version stays 1 (the
+// members are added). Integers and text only (the wire's JSON has no
 // fractions). A section that does not fit the one wrap a `state` travels
 // in is replaced by `{"omitted": "too_large"}`.
 
@@ -115,6 +119,13 @@ enum PhoneStateSnapshot {
             let effort = profile == .chatgpt && SIWCSelection.selectsSIWC(stored) ? stored[ChatGPTRoute.siwcEffortKey]
                 : ProviderProfiles.configuredEffort(profile)
             if let effort { members.append(.init("effort", .string(effort))) }
+            // (Stage S9a) the keyed providers' revision, key and waiting
+            // state (`PhoneProviderEntry`).
+            if PhoneProviderEntry.keyed.contains(profile), case .object(let extra) = PhoneProviderEntry.json(profile, store: stored, active: false) {
+                for member in extra where ["name", "revision", "key_set", "key_last4", "pending"].contains(member.name) {
+                    members.append(member)
+                }
+            }
             return .object(members)
         }
         return .object([.init("list", .array(list))])
@@ -123,13 +134,10 @@ enum PhoneStateSnapshot {
     static func servers() -> LinkJSON {
         let route = PhoneRoute.current()
         guard let list = ProviderServers.list() else { return .object([.init("unreadable", .bool(true))]) }
+        // (Stage S9a) address, protocol, revision, key set, last four,
+        // waiting state (`PhoneProviderEntry`).
         return .object([.init("list", .array(list.map { server in
-            var members: [LinkJSON.Member] = [
-                .init("id", .string(server.id)), .init("name", .string(server.name)), .init("model", .string(server.model)),
-                .init("active", .bool(route.provider == "server" && route.server == server.id)),
-            ]
-            if let effort = server.effort { members.append(.init("effort", .string(effort))) }
-            return .object(members)
+            PhoneProviderEntry.json(server, active: route.provider == "server" && route.server == server.id)
         }))])
     }
 

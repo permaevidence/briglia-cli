@@ -172,6 +172,25 @@ extension ConversationManager {
         }
     }
 
+    // MARK: key_add, key_replace, server_save, server_check (stage S9a)
+
+    /// A phone's provider request (plan §3.9). A save counts as use of the
+    /// app chat, as a `route_set` does; a check does not (it changes
+    /// nothing). The request's key lives only in this call: nothing of it
+    /// is recorded, printed or sent back.
+    func runPhoneProviderRequest(_ request: ControlMessage, context: PhoneRequestContext) async -> PhoneProviderResult {
+        if let hook = Self.phoneRequestStartForTesting { await hook(request) }
+        guard context.validity.isValid else { return .refused("revoked") }
+        let saves = request.type != .serverCheck
+        if saves {
+            noteUserActivity(on: context.address)
+            phoneRequestsRunForTesting += 1
+        }
+        let result = await PhoneKeys(manager: self).run(request, validity: context.validity)
+        if saves { sendPhoneStateChanged() }
+        return result
+    }
+
     /// The captured entry of the terminal and the app socket, with the app
     /// chat as the destination of the command's follow-up notices (a
     /// stopped request's "still finishing" and completion) and as the
