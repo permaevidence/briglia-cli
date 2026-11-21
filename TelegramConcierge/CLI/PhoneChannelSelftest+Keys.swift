@@ -274,6 +274,28 @@ extension PhoneManagerLab {
         } else {
             log.check("KR5 the revision", false, "\(state3)")
         }
+        // KR6: the same on OpenCode Go, where nothing but the capture's own
+        // comparison guards it (OpenRouter's save also compares its settings
+        // digest, a second guard KR5 meets first).
+        let o1 = kpKey("good"), o2 = kpKey("good")
+        await kpSend(phone, kpKeyAdd("kr6a", "opencode", o1, model: OpenCodeGo.defaultModel))
+        _ = await kpAwait(phone, "kr6a")
+        let state6 = await kpProviderState(phone, "kr6s", "opencode")
+        if case .string(let r6)? = state6["revision"] {
+            PhoneKeys.afterCheckForTesting = { id in
+                if id == "kr6" { try? KeychainHelper.save(key: ProviderProfiles.opencodeReasoningEffortKey, value: "medium") }
+            }
+            await kpSend(phone, kpKeyReplace("kr6", "opencode", o2, revision: r6, model: OpenCodeGo.defaultModel))
+            let captured = await kpAwait(phone, "kr6")
+            PhoneKeys.afterCheckForTesting = nil
+            log.check("KR6 on OpenCode Go (no settings digest of its own): an entry changed after the check and before the preparation is refused `stale` by the capture's comparison alone; the other client's change and the stored key stay",
+                      captured?.code == "stale" && kpOpenCode() == o1 && KeychainHelper.load(key: ProviderProfiles.opencodeReasoningEffortKey) == "medium",
+                      "\(String(describing: captured)) effort \(KeychainHelper.load(key: ProviderProfiles.opencodeReasoningEffortKey) ?? "none")")
+        } else {
+            log.check("KR6 the revision", false, "\(state6)")
+        }
+        await sgRestore(saved)
+        ProviderProfiles.ensureMigrated()
         // KR4: the provider in use takes the new key in its runtime slots.
         _ = await SetupAPICore.apply(["openai": ["api_key": kpKey("good")] as [String: Any]], ownsLease: true)
         let k4 = kpKey("good"), k5 = kpKey("good")
