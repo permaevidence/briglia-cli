@@ -369,13 +369,18 @@ extension PhoneManagerLab {
         let hold = siHold("sl3", commit: true)
         await kpSend(phone, siSignIn("sl3", "use", login: (before.client, before.generation)))
         let held = await transportEventually(10) { hold.entered }
-        // The same account (same registration, same fingerprint) signs in again: a new generation.
+        // The same account (same registration, same fingerprint) signs in
+        // again: a new generation in the sign-in store. Its login is saved,
+        // not switched to: the settings are put back exactly as they were,
+        // so only the store's generation differs from what the request was
+        // prepared from (not a settings-key conflict).
+        let keep = KeychainHelper.loadSnapshot()
         _ = try? await SIWCSelftest.liveSelection(clientId: "oaiappS8SL1", sub: "sub-s8-SL1")
-        await sgRestore(saved.merging(KeychainHelper.loadSnapshot().filter { SIWCSelection.selectionKeys.contains($0.key) }) { _, new in new })
+        await sgRestore(keep)
         let again = siOfficialLogin()
         hold.released = true
         let refused = await kpAwait(phone, "sl3")
-        log.check("SL3 the same account signs in again while a `siwc use` waits after its basis was read: the settings writer checks the login generation it was prepared from and refuses; the phone is told `stale`, the local model stays in use",
+        log.check("SL3 the same account signs in again (saved, not switched to; the settings unchanged) while a `siwc use` waits after its basis was read: the settings writer checks the login generation it was prepared from and refuses; the phone is told `stale`, the local model stays in use",
                   held && again?.client == before.client && again?.generation != before.generation && refused?.code == "stale" && rsLocalModel(),
                   "held \(held) same client \(again?.client == before.client) new gen \(again?.generation != before.generation) \(String(describing: refused))")
     }
