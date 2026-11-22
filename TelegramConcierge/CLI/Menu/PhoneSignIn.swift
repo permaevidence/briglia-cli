@@ -81,6 +81,96 @@ enum PhoneSignInState {
     }
 }
 
+/// What the app chat is told about Sign in with ChatGPT (stage S9b): the
+/// app's own words, English or Italian (the computer's language, as the
+/// update notices choose it). Never a slash command or a terminal command:
+/// the app has none, it signs in and switches from its Settings. Telegram's
+/// texts are not these and do not change.
+enum PhoneSignInText {
+    static func language() -> String { MenuEnvironment.defaultLanguage() }
+
+    private static func L(_ lang: String, _ en: String, _ it: String) -> String { lang == "it" ? it : en }
+
+    static func invitation(_ lang: String) -> String {
+        L(lang, "Use your ChatGPT plan in Briglia: sign in with ChatGPT in Settings › ChatGPT. Your current ChatGPT sign-in keeps working until you do.",
+          "Usa il tuo piano ChatGPT in Briglia: accedi con ChatGPT in Impostazioni › ChatGPT. L’accesso ChatGPT attuale continua a funzionare finché non lo fai.")
+    }
+
+    static func signInAgain(_ lang: String) -> String {
+        L(lang, "ChatGPT sign-in for Briglia has expired or was revoked. Sign in again in Settings › ChatGPT.",
+          "L’accesso a ChatGPT per Briglia è scaduto o è stato revocato. Accedi di nuovo in Impostazioni › ChatGPT.")
+    }
+
+    static func limitReached(_ lang: String) -> String {
+        L(lang, "ChatGPT usage limit reached for Briglia. Paused until your plan has room again. You can manage it at chatgpt.com/settings/usage.",
+          "Limite di utilizzo di ChatGPT raggiunto per Briglia. In pausa finché il piano non ha di nuovo spazio. Puoi gestirlo su chatgpt.com/settings/usage.")
+    }
+
+    static func notAvailable(_ lang: String, reason: String?) -> String {
+        let code = reason.map { " (\($0))" } ?? ""
+        return L(lang, "ChatGPT says this account or workspace can’t use its plan in Briglia\(code). Nothing will be retried.",
+                 "ChatGPT dice che questo account o workspace non può usare il piano in Briglia\(code). Non verrà ritentato nulla.")
+    }
+
+    static func working(_ lang: String) -> String {
+        L(lang, "✅ ChatGPT plan working again.", "✅ Il piano ChatGPT funziona di nuovo.")
+    }
+
+    /// A plan-state notice (§5.1 of the SIWC plan) for the app chat.
+    static func plan(_ notice: SIWCPlanState.PendingNotice, _ lang: String) -> String {
+        if notice.recovery { return working(lang) }
+        switch notice.state {
+        case .ok: return working(lang)
+        case .limitReached: return limitReached(lang)
+        case .signInRequired: return signInAgain(lang)
+        case .notAvailable:
+            let reason = notice.text.range(of: #"\(([a-z0-9_]+)\)"#, options: .regularExpression).map { String(notice.text[$0].dropFirst().dropLast()) }
+            return notAvailable(lang, reason: reason)
+        }
+    }
+
+    /// The end of a sign-in a phone started, by its outcome.
+    static func end(_ final: SIWCFlow.Status, _ lang: String) -> String {
+        var text: String
+        switch final.outcome {
+        case "signed_in":
+            text = L(lang, "Signed in. Briglia now uses ChatGPT (Sign in with ChatGPT).", "Accesso fatto. Ora Briglia usa ChatGPT (Accedi con ChatGPT).")
+        case "pending":
+            text = L(lang, "Signed in. Briglia is busy with a task, so it switches to ChatGPT when the task finishes.",
+                     "Accesso fatto. Briglia sta lavorando: passa a ChatGPT quando ha finito.")
+        case "saved":
+            text = L(lang, "Your ChatGPT sign-in is saved, but Briglia didn’t switch to it. To use it, choose ChatGPT in Settings.",
+                     "L’accesso a ChatGPT è salvato, ma Briglia non è passata a ChatGPT. Per usarlo, scegli ChatGPT nelle Impostazioni.")
+        case "plan_usage_off":
+            text = L(lang, "The sign-in finished, but plan usage for Briglia is off, so nothing changed. Sign in again in Settings › ChatGPT and allow plan usage.",
+                     "L’accesso è finito, ma l’uso del piano per Briglia è disattivato, quindi non è cambiato nulla. Accedi di nuovo in Impostazioni › ChatGPT e consenti l’uso del piano.")
+        case "cancelled":
+            text = L(lang, "ChatGPT sign-in cancelled.", "Accesso a ChatGPT annullato.")
+        case "expired":
+            text = L(lang, "The ChatGPT sign-in expired before it was finished. Start it again in Settings › ChatGPT.",
+                     "L’accesso a ChatGPT è scaduto prima di essere completato. Ricomincia in Impostazioni › ChatGPT.")
+        case "browser_error", "browser_failed":
+            text = L(lang, "ChatGPT didn’t complete the sign-in; the page in your browser says why. Nothing changed.",
+                     "ChatGPT non ha completato l’accesso; la pagina nel browser spiega il motivo. Non è cambiato nulla.")
+        default:
+            text = L(lang, "The ChatGPT sign-in didn’t finish; nothing changed. You can try again in Settings › ChatGPT.",
+                     "L’accesso a ChatGPT non è stato completato; non è cambiato nulla. Puoi riprovare in Impostazioni › ChatGPT.")
+        }
+        if final.firstUse, final.outcome == "signed_in" || final.outcome == "pending" {
+            text += "\n\n" + L(lang, "You’re using your ChatGPT plan. Briglia appears in ChatGPT Settings › Usage, where you can set its limit.",
+                                "Stai usando il tuo piano ChatGPT. Briglia compare in ChatGPT, Impostazioni › Utilizzo, dove puoi impostarne il limite.")
+        }
+        return text
+    }
+
+    /// Whether a text names a slash command (`/subscription`, `/provider`,
+    /// …) or the computer's `briglia` command: what the app's words never do.
+    static func namesCommand(_ text: String) -> Bool {
+        text.range(of: #"(^|[\s(“"'])/[A-Za-z]"#, options: .regularExpression) != nil
+            || text.range(of: #"\bbriglia (menu|setup|subscription|chat)\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+}
+
 @MainActor
 struct PhoneSignIn {
     weak var manager: ConversationManager?

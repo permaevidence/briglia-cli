@@ -278,7 +278,8 @@ extension ConversationManager {
         refreshSIWCDestination()
         if let invite = SIWCSurface.invitation(stored), stored[SIWCSurface.invitedKey] != "1",
            let phone = SIWCNoticeDestination.currentPhone, SIWCNoticeDestination.chosen == phone {
-            let text = invite + " — sign in with ChatGPT in Settings › ChatGPT to switch to \(SIWCSurface.label). Your current ChatGPT sign-in keeps working until you do."
+            _ = invite
+            let text = PhoneSignInText.invitation(PhoneSignInText.language())
             if phoneLink?.sendBoundNotice(text, identity: phone) == true { await SIWCSurface.markInvited(origin: "phone") }
             return
         }
@@ -292,10 +293,6 @@ extension ConversationManager {
 
     // MARK: The app chat (experimental phone channel, stage S9b)
 
-    /// What the app chat is told instead of Telegram's command words (the
-    /// app has no commands: it signs in from its Settings).
-    static let phoneSignInOffer = "Sign in again in Settings › ChatGPT in the app, or in briglia menu on the computer."
-
     /// One plan-state notice for the app chat, only while the app chat is
     /// still the destination it was queued for. A sign-in notice does not
     /// open a sign-in here (on Telegram it carries a paste-back link): the
@@ -305,10 +302,8 @@ extension ConversationManager {
     func deliverSIWCNoticeToPhone(_ notice: SIWCPlanState.PendingNotice, store: SIWCStore, identity: String,
                                   stillBound: () -> Bool) async {
         guard stillBound(), SIWCPlanState.stillDue(store, notice) else { return }
-        var text = notice.text
-        if !notice.recovery, notice.state == .signInRequired {
-            text = SIWCPlanState.signInNotice + " " + Self.phoneSignInOffer
-        }
+        // The app's own words (English or Italian), never a command.
+        let text = PhoneSignInText.plan(notice, PhoneSignInText.language())
         guard let phoneLink, phoneLink.sendBoundNotice(text, identity: identity) else {
             print("[SIWC] plan notice for the app not delivered now; it stays queued unless the app chat changed")
             return
@@ -322,8 +317,9 @@ extension ConversationManager {
     /// only while the app chat is still that.
     func reportPhoneSignInFinish(_ final: SIWCFlow.Status, identity: String?) async {
         guard let identity, let phoneLink else { return }
-        var text = final.message ?? "ChatGPT sign-in finished."
-        if final.firstUse, final.outcome == "signed_in" || final.outcome == "pending" { text += "\n\n" + SIWCFlow.firstUseNotice }
+        // The app's own words for the outcome (the flow's messages name
+        // Telegram and terminal commands), never a command.
+        let text = PhoneSignInText.end(final, PhoneSignInText.language())
         _ = phoneLink.sendBoundNotice(text, identity: identity)
     }
 }
