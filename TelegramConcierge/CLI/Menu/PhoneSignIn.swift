@@ -307,9 +307,8 @@ struct PhoneSignIn {
         case .pending:
             return PhoneProviderResult(ok: true, code: "pending", status: "pending")
         default:
-            // Refused because the login is no longer the one named (the
-            // same account signed in again meanwhile): `stale`.
-            if validity.isValid, (try? store.readTokens())??.record(clientId)?.generation != generation { return .refused("stale") }
+            // (The writer refuses a login generation that moved since the
+            // preparation as a conflict: `stale`, `writerCode`.)
             return .refused(Self.writerCode(result, validity: validity))
         }
     }
