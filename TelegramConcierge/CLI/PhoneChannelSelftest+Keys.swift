@@ -87,14 +87,17 @@ extension PhoneManagerLab {
         let good = kpKey("good")
         await kpSend(phone, kpKeyAdd("ka1", "openrouter", good))
         let first = await kpAwait(phone, "ka1")
+        // (The result and the link's answer about the request are two
+        // messages in no fixed order: wait for the answer too.)
+        let acked = await transportEventually(10) { self.kpOutcomes(phone, "ka1").last == "result" }
         let seen = kpSeen(good)
         log.check("KA1 `key_add` while Briglia is idle: the check went once to the provider with the key in its authentication header only, then the key was saved (`applied`); the provider in use did not change (adding a key never switches), no model was asked anything, and the result's state shows the last four characters and not the key",
                   first?.ok == true && first?.code == "applied" && first?.status == "applied" && kpOpenRouter() == good
                     && ProviderProfiles.activeProfile() != .openrouter && rsLocalModel() && requests == requests0
                     && seen.header == 1 && seen.elsewhere == 0
                     && (first?.state ?? "").contains("\"key_last4\":\"\(good.suffix(4))\"") && !(first?.state ?? "").contains(good)
-                    && kpOutcomes(phone, "ka1").last == "result",
-                  "\(String(describing: first)) seen \(seen) active \(ProviderProfiles.activeProfile()?.rawValue ?? "none") requests \(requests0)→\(requests) outcomes \(kpOutcomes(phone, "ka1"))")
+                    && acked,
+                  "outcomes \(kpOutcomes(phone, "ka1")) last4 \(first?.state?.contains("\"key_last4\":\"\(good.suffix(4))\"") == true) stored \(kpOpenRouter() == good) local \(rsLocalModel()) :: \(String(describing: first)) seen \(seen) active \(ProviderProfiles.activeProfile()?.rawValue ?? "none") requests \(requests0)→\(requests) outcomes \(kpOutcomes(phone, "ka1"))")
 
         let bad = kpKey("bad")
         let store = auStore()
@@ -546,10 +549,11 @@ extension PhoneManagerLab {
         let nothingYet = kpResults(phone, "rq2").isEmpty && kpOpenRouter() == nil
         hold.released = true
         let result = await kpAwait(phone, "rq2")
+        let acked = await transportEventually(10) { self.kpOutcomes(phone, "rq2").last == "result" }
         await transportPause(0.4)
         log.check("RQ2 a resend that arrives while the handler is still running is answered `in_progress` and settles nothing; the request then ends once (one check, one result, one save)",
                   held && progress && nothingYet && result?.code == "applied" && kpResults(phone, "rq2").count == 1 && kpSeen(key).header == 1
-                    && kpOpenRouter() == key && kpOutcomes(phone, "rq2").last == "result",
+                    && kpOpenRouter() == key && acked,
                   "held \(held) outcomes \(kpOutcomes(phone, "rq2")) results \(kpResults(phone, "rq2").count) checks \(kpSeen(key).header)")
     }
 
