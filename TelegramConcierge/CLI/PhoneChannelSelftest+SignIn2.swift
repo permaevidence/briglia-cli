@@ -251,6 +251,7 @@ extension PhoneManagerLab {
         await siClean(saved); await snInvitation(saved, phoneLatest: true)
         await siClean(saved); await snInvitation(saved, phoneLatest: false)
         await siClean(saved); snIdentity()
+        await siClean(saved); await snNoCommands(saved)
         await siClean(saved)
     }
 
@@ -284,11 +285,11 @@ extension PhoneManagerLab {
         let wire0 = wire.texts.count
         let ticket = SIWCPlanState.Ticket(storeDirectory: store.directory, clientId: clientId, generation: record.generation, episode: episode, userTurn: false)
         let opened = SIWCPlanState.observe(ticket, .failure(SIWCError(.limitReached, SIWCError.limitMessage)))
-        let shown = await transportEventually(10) { self.siTexts(phone).contains(SIWCPlanState.entryText(.limitReached, reason: nil)) }
+        let shown = await transportEventually(10) { self.siTexts(phone).contains(PhoneSignInText.limitReached(PhoneSignInText.language())) }
         await transportPause(0.3)
         log.check("SN2 the plan reaches its limit while the app chat is latest: the notice is queued for the app chat's identity and delivered to the app chat once, marked delivered; Telegram gets nothing",
                   opened != .none && shown && snEntry()?.destination == phoneID && snEntry()?.entryNotice == "delivered"
-                    && wire.texts.count == wire0 && siTexts(phone).filter { $0 == SIWCPlanState.entryText(.limitReached, reason: nil) }.count == 1,
+                    && wire.texts.count == wire0 && siTexts(phone).filter { $0 == PhoneSignInText.limitReached(PhoneSignInText.language()) }.count == 1,
                   "opened \(opened) entry \(String(describing: snEntry())) telegram \(wire.texts.dropFirst(wire0))")
     }
 
@@ -304,9 +305,9 @@ extension PhoneManagerLab {
         manager.noteUserActivity(on: appChat)
         _ = snQueue(.signInRequired, destination: phoneID)
         await manager.deliverSIWCNotices()
-        let expected = SIWCPlanState.signInNotice + " " + ConversationManager.phoneSignInOffer
+        let expected = PhoneSignInText.signInAgain(PhoneSignInText.language())
         let shown = await transportEventually(10) { self.siTexts(phone).contains(expected) }
-        log.check("SN3 a sign-in-required notice for the app chat: the app's wording (sign in from its Settings), no sign-in opened by the notice and no sign-in link in the chat; marked delivered",
+        log.check("SN3 a sign-in-required notice for the app chat: the app's wording (sign in from its Settings, no command), no sign-in opened by the notice and no sign-in link in the chat; marked delivered",
                   shown && !SIWCFlow.shared.isWaiting && !siTexts(phone).contains(where: { $0.contains(SIWCEndpoint.authorizeURL) })
                     && snEntry()?.entryNotice == "delivered", "texts \(siTexts(phone)) waiting \(SIWCFlow.shared.isWaiting)")
 
@@ -317,7 +318,7 @@ extension PhoneManagerLab {
         await transportPause(0.5)
         log.check("SN4 a notice queued for the app chat, then another phone is paired before it is delivered: the app chat is another destination now, so the notice goes to nobody (neither phone) and is dropped",
                   snEntry()?.entryNotice == "dropped" && siTexts(phone).count == texts0
-                    && !siTexts(second).contains(SIWCPlanState.entryText(.limitReached, reason: nil)),
+                    && !siTexts(second).contains(PhoneSignInText.limitReached(PhoneSignInText.language())),
                   "entry \(String(describing: snEntry())) first \(siTexts(phone).dropFirst(texts0)) second \(siTexts(second))")
     }
 
@@ -342,6 +343,7 @@ extension PhoneManagerLab {
         await transportPause(0.3)
         log.check("SN5 a notice queued for Telegram while Telegram was latest stays Telegram's after the app chat becomes latest: it is delivered to Telegram (the recorded destination) and not to the phone",
                   telegramID != nil && sent && wire.texts.dropFirst(wire0).contains(SIWCPlanState.entryText(.limitReached, reason: nil))
+                    && !siTexts(phone).contains(PhoneSignInText.limitReached(PhoneSignInText.language()))
                     && !siTexts(phone).contains(SIWCPlanState.entryText(.limitReached, reason: nil)) && snEntry()?.entryNotice == "delivered",
                   "telegram \(wire.texts.dropFirst(wire0)) phone \(siTexts(phone)) entry \(String(describing: snEntry()))")
 
@@ -357,7 +359,7 @@ extension PhoneManagerLab {
         await transportPause(0.5)
         log.check("SN8 Telegram's stale-recipient rule is as it was: a notice queued for a bot that was replaced since goes to nobody (not through the new bot, not to the phone) and is dropped",
                   wire.texts.count == wire8 && snEntry()?.entryNotice == "dropped"
-                    && siTexts(phone).filter { $0 == SIWCPlanState.entryText(.limitReached, reason: nil) }.isEmpty,
+                    && siTexts(phone).filter { $0 == PhoneSignInText.limitReached(PhoneSignInText.language()) }.isEmpty,
                   "telegram \(wire.texts.dropFirst(wire8)) entry \(String(describing: snEntry()))")
     }
 
@@ -381,17 +383,105 @@ extension PhoneManagerLab {
         let wire0 = wire.texts.count
         await manager.sendSIWCInvitationIfDue()
         await transportPause(0.5)
-        let invitedPhone = siTexts(phone).contains { $0.hasPrefix(SIWCSurface.invitationText) && $0.contains("Settings › ChatGPT") }
-        let invitedTelegram = wire.texts.dropFirst(wire0).contains { $0.hasPrefix(SIWCSurface.invitationText) && $0.contains("/subscription login") }
+        let invitedPhone = siTexts(phone).contains { $0 == PhoneSignInText.invitation(PhoneSignInText.language()) }
+        // (Telegram's invitation, byte for byte as before S9b.)
+        let telegramInvite = SIWCSurface.invitationText + " — send /subscription login to switch to \(SIWCSurface.label). Your current ChatGPT sign-in keeps working until you do."
+        let invitedTelegram = wire.texts.dropFirst(wire0).contains { $0 == telegramInvite }
         let marked = KeychainHelper.load(key: SIWCSurface.invitedKey) == "1"
         if phoneLatest {
-            log.check("SN6 the invitation while the app chat is latest: to the app chat in the app's words (its Settings, no command), once; Telegram gets nothing; marked sent",
+            log.check("SN6 the invitation while the app chat is latest: to the app chat in the app's words (its Settings, no command, the computer's language), once; Telegram gets nothing; marked sent",
                       invitedPhone && !invitedTelegram && marked && wire.texts.count == wire0, "phone \(siTexts(phone)) telegram \(wire.texts.dropFirst(wire0))")
         } else {
-            log.check("SN7 the invitation while Telegram is latest: to Telegram exactly as before (with its command), not to the app chat; marked sent",
+            log.check("SN7 the invitation while Telegram is latest: to Telegram byte for byte as before S9b (with its command), not to the app chat; marked sent",
                       invitedTelegram && !invitedPhone && marked, "phone \(siTexts(phone)) telegram \(wire.texts.dropFirst(wire0))")
         }
         await sgRestore(saved)
+    }
+
+    /// SN10: what the app chat is told about Sign in with ChatGPT is the
+    /// app's own wording and never names a command: every plan notice
+    /// delivered to it (limit, sign in again, not available, working again),
+    /// the end of a sign-in a phone started for every outcome (with the
+    /// first-use line), and the invitation. The detector's positive
+    /// control: Telegram's texts, which name `/subscription`, are found.
+    private func snNoCommands(_ saved: [String: String]) async {
+        let manager = await fresh()
+        _ = siFlow(manager, SICodes())
+        guard await rsSIWCFixture("SN10", legacy: false, active: false, saved: KeychainHelper.loadSnapshot()),
+              let phone = await pair(manager), let phoneID = manager.phoneLink?.noticeIdentity,
+              let clientId = SIWCSurface.savedTarget(SIWCStore.resolved()) else { log.check("SN10 the fixture and a phone", false); return }
+        manager.noteUserActivity(on: appChat)
+        let lang = PhoneSignInText.language()
+        let store = SIWCStore.resolved()
+        let fp = SIWCEndpoint.registrationFingerprint(clientId: clientId)
+        var expected: [String] = []
+        // The plan notices, one at a time through the delivery pass.
+        for (state, reason) in [(SIWCPlanEntry.State.limitReached, nil), (.signInRequired, nil), (.notAvailable, "v2_client_not_enabled")] as [(SIWCPlanEntry.State, String?)] {
+            SIWCPlanState.mutate(store) { file in
+                var entry = file.entries[fp] ?? SIWCPlanEntry()
+                entry.episode += 1; entry.state = state; entry.reason = reason; entry.openedBy = SIWCPlanState.me
+                entry.destination = phoneID; entry.entryNotice = "queued"
+                file.entries[fp] = entry
+            }
+            await manager.deliverSIWCNotices()
+            switch state {
+            case .limitReached: expected.append(PhoneSignInText.limitReached(lang))
+            case .signInRequired: expected.append(PhoneSignInText.signInAgain(lang))
+            default: expected.append(PhoneSignInText.notAvailable(lang, reason: reason))
+            }
+        }
+        SIWCPlanState.mutate(store) { file in
+            var entry = file.entries[fp] ?? SIWCPlanEntry()
+            entry.state = .ok; entry.reason = nil
+            entry.recoveryEpisode = entry.episode; entry.recoveryClaimedBy = SIWCPlanState.me
+            entry.recoveryDestination = phoneID; entry.recoveryNotice = "queued"
+            file.entries[fp] = entry
+        }
+        await manager.deliverSIWCNotices()
+        expected.append(PhoneSignInText.working(lang))
+        // The end of a sign-in, every outcome, as the flow reports it (its
+        // own message is Telegram's wording).
+        let outcomes: [(String, String?)] = [("signed_in", "Signed in. Briglia now uses ChatGPT (Sign in with ChatGPT)."), ("pending", nil),
+                                              ("saved", SIWCFlow.savedNotSwitchedMessage), ("plan_usage_off", SIWCError.planUsageOffMessage),
+                                              ("cancelled", SIWCFlow.cancelledMessage), ("expired", nil), ("browser_error", nil), ("error", nil)]
+        for (outcome, message) in outcomes {
+            var final = SIWCFlow.Status(state: "done", message: message, outcome: outcome)
+            final.firstUse = outcome == "signed_in"
+            await manager.reportPhoneSignInFinish(final, identity: phoneID)
+            expected.append(PhoneSignInText.end(final, lang))
+        }
+        // The invitation (ChatGPT on the older route, opted in, not yet invited).
+        var delta: [String: String?] = [ProviderProfiles.activeProfileKey: "chatgpt", SIWCSurface.optInKey: "1", SIWCSurface.invitedKey: String?.none]
+        for key in SIWCSelection.selectionKeys { delta[key] = String?.none }
+        var legacy = SubscriptionAuthState(generation: UUID().uuidString)
+        legacy.credential = SubscriptionCredential(access: "synthetic-legacy-access-SN10", refresh: "synthetic-legacy-refresh-SN10",
+                                                   expires: Date().addingTimeInterval(86_400), account: "acct-SN10", residency: nil)
+        try? SubscriptionAuthStore().write(legacy)
+        try? KeychainHelper.saveBatch(delta)
+        if SIWCSurface.invitation() != nil {
+            await manager.sendSIWCInvitationIfDue()
+            expected.append(PhoneSignInText.invitation(lang))
+        }
+        await sgRestore(saved)
+        let got = await transportEventually(10) { self.siTexts(phone).count >= expected.count }
+        await transportPause(0.3)
+        let texts = siTexts(phone)
+        let commands = texts.filter(PhoneSignInText.namesCommand)
+        var bothLanguages: [String] = []
+        for l in ["en", "it"] {
+            bothLanguages += [PhoneSignInText.invitation(l), PhoneSignInText.signInAgain(l), PhoneSignInText.limitReached(l),
+                              PhoneSignInText.notAvailable(l, reason: "x"), PhoneSignInText.working(l)]
+            for (outcome, _) in outcomes {
+                var final = SIWCFlow.Status(outcome: outcome); final.firstUse = true
+                bothLanguages.append(PhoneSignInText.end(final, l))
+            }
+        }
+        let detector = PhoneSignInText.namesCommand(SIWCPlanState.signInOffer) && PhoneSignInText.namesCommand(SIWCFlow.savedNotSwitchedMessage)
+            && PhoneSignInText.namesCommand("Open briglia menu on the computer.") && !PhoneSignInText.namesCommand("chatgpt.com/settings/usage")
+        log.check("SN10 everything the app chat is told about Sign in with ChatGPT (4 plan notices, 8 sign-in endings, the invitation: \(expected.count) texts) is the app's own wording in the computer's language and names no command (no slash command, no `briglia menu`); neither do the Italian and English texts; the detector finds Telegram's `/subscription` wording (its positive control)",
+                  got && texts == expected && commands.isEmpty && bothLanguages.allSatisfy { !PhoneSignInText.namesCommand($0) } && detector
+                    && Set(bothLanguages).count == bothLanguages.count,
+                  "got \(got) texts \(texts.count)/\(expected.count) equal \(texts == expected) commands \(commands) detector \(detector) first difference \(zip(texts, expected).first { $0.0 != $0.1 }.map { "\($0.0) ≠ \($0.1)" } ?? "none")")
     }
 
     /// SN9: the app chat's identity changes with the wipe generation, the

@@ -300,9 +300,9 @@ extension PhoneManagerLab {
         let sent0 = manager.phoneLink?.boundNoticeCountsForTesting.sent ?? -1
         // Ended on the computer, as `/subscription cancel` does.
         _ = await flow.cancel()
-        let told = await transportEventually(10) { self.siTexts(phone).contains(SIWCFlow.cancelledMessage) }
+        let told = await transportEventually(10) { self.siTexts(phone).contains(PhoneSignInText.end(SIWCFlow.Status(outcome: "cancelled"), PhoneSignInText.language())) }
         log.check("SI8 a sign-in a phone started that ends elsewhere (cancelled on the computer): its end is told to the app chat, once, bound to the app chat it was started from",
-                  second?.code == "waiting" && told && siTexts(phone).filter { $0 == SIWCFlow.cancelledMessage }.count == 1
+                  second?.code == "waiting" && told && siTexts(phone).filter { $0 == PhoneSignInText.end(SIWCFlow.Status(outcome: "cancelled"), PhoneSignInText.language()) }.count == 1
                     && manager.phoneLink?.boundNoticeCountsForTesting.sent == sent0 + 1,
                   "texts \(siTexts(phone)) sent \(sent0)→\(manager.phoneLink?.boundNoticeCountsForTesting.sent ?? -1)")
     }
@@ -323,8 +323,8 @@ extension PhoneManagerLab {
         let counted = await transportEventually(10) { (manager.phoneLink?.boundNoticeCountsForTesting.refused ?? -1) > refused0 }
         await transportPause(0.5)
         log.check("SI9 the phone that started a sign-in is removed and a new one paired: when the sign-in ends its notice goes to nobody (the app chat is another destination now), the new phone is not told and the attempt counts as refused at the send",
-                  started?.code == "waiting" && removed && counted && !siTexts(second).contains(SIWCFlow.cancelledMessage)
-                    && !siTexts(first).contains(SIWCFlow.cancelledMessage),
+                  started?.code == "waiting" && removed && counted && !siTexts(second).contains(PhoneSignInText.end(SIWCFlow.Status(outcome: "cancelled"), PhoneSignInText.language()))
+                    && !siTexts(first).contains(PhoneSignInText.end(SIWCFlow.Status(outcome: "cancelled"), PhoneSignInText.language())),
                   "removed \(removed) counted \(counted) second \(siTexts(second)) first \(siTexts(first))")
     }
 

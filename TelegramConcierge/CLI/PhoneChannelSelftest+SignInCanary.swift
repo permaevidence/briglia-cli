@@ -157,10 +157,16 @@ extension PhoneManagerLab {
                     && slots.allSatisfy { $0 == KeychainHelper.openAICompatibleApiKeyKey },
                   "before \(beforeServer) pending \(String(describing: pending)) waiting \(waiting) applied \(applied) after \(afterServer) slots \(slots)")
 
+        // (Not vacuous: the phone must have been shown both removals'
+        // results, each naming the removed entry, before "no key in them"
+        // means anything; old code shows none and fails here.)
+        let results = kpResults(phone, "sc4") + kpResults(phone, "sc5")
+        let named = siState(removed, "removed") == "opencode" && siState(pending, "removed") == loop.id
         let shown = phone.reports.shown.contains { $0.text.contains(provider) || $0.text.contains(serverKey) }
         let inHistory = manager._testMessages.contains { $0.content.contains(provider) || $0.content.contains(serverKey) }
-        log.check("SC6 neither removed key was ever shown to the phone (the results carry four characters at most) or reached the conversation",
-                  !shown && !inHistory, "shown \(shown) history \(inHistory)")
+        log.check("SC6 both removals' results reached the phone and name what was removed, and neither removed key was in them or in anything else the phone was shown, nor in the conversation",
+                  results.count == 2 && named && !shown && !inHistory,
+                  "results \(results.count) named \(named) shown \(shown) history \(inHistory)")
         await sgRestore(saved)
     }
 }
