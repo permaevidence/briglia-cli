@@ -334,6 +334,14 @@ extension PhoneManagerLab {
         let counted = await transportEventually(10) { service.stateCountsForTesting.dropped > dropped }
         await transportPause(0.8)
         let fresh = label == "ST1" ? service.stateCountsForTesting.answered - answeredBefore : 0
+        // (S9a stress: the host counts an answer when it makes it; the phone
+        // may not have it yet on a loaded Mac. Wait until every answer the
+        // new link made has reached the phone, so a leaked held copy still
+        // shows as one more `state`, never as a negative count.)
+        if fresh > 0 {
+            _ = await transportEventually(10) { self.sgNotices(phone).filter { $0.type == .state && $0.text("id") == id }.count >= fresh }
+            await transportPause(0.3)
+        }
         let states = sgNotices(phone).filter { $0.type == .state && $0.text("id") == id }.count - fresh
             + (other.map { o in sgNotices(o).filter { $0.type == .state && $0.text("id") == id }.count } ?? 0)
         let what = ["ST1": "the phone link is stopped and recovered", "ST2": "a wipe raises the generation",
