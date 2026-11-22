@@ -82,7 +82,7 @@ extension PhoneChannelSelftest {
         log.check("CX7 the texts reach the core one at a time, in order: the second waits while the first is in the core",
                   first && onlyOne && both, "\(world.store.saveCalls) \(world.store.order)")
 
-        // A request of a later stage (since S8, `remove`): settled as
+        // A request of a later stage (since S9b, `push_register`): settled as
         // refused, nothing runs.
         if let request = laterRequest("c1") { try? await phone.simulator.request(request) }
         let refused = await transportEventually {
@@ -91,7 +91,7 @@ extension PhoneChannelSelftest {
                 return false
             }
         }
-        log.check("CX8 a typed request of a later stage (`remove`) is settled `refused`, code `unsupported`; no carrier, nothing run",
+        log.check("CX8 a typed request of a later stage (`push_register`) is settled `refused`, code `unsupported`; no carrier, nothing run",
                   refused && world.store.order.count == 3 && world.store.signInRuns.isEmpty, "\(phone.reports.outcomes)")
         await world.stop()
     }

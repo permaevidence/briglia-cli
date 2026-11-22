@@ -34,6 +34,10 @@ import Darwin
 /// Stage S9a groups: `manager-keys`, `manager-servers`, `manager-keyreplay`,
 /// `manager-canary` (`key_add`, `key_replace`, `server_save`,
 /// `server_check`; their checks go to a loopback fake provider).
+/// Stage S9b groups: `manager-signin`, `manager-signin-login`,
+/// `manager-remove`, `manager-siwcnotice`, `manager-signin-canary` (`siwc`,
+/// `chatgpt_computer_login`, `remove`, the Sign in with ChatGPT notices;
+/// OAuth answered in process, Telegram a recording transport).
 /// `off`: the experimental switch unset, with phone files present.
 ///
 /// Re-executes itself in a private scratch home and preference domain,
@@ -71,6 +75,8 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
         "manager-authority2", "manager-routes3", "manager-upgrade-revoked",
         // Stage S9a (keys and servers from the phone).
         "manager-keys", "manager-servers", "manager-keyreplay", "manager-canary",
+        // Stage S9b (sign-in and provider lifecycle from the phone).
+        "manager-signin", "manager-signin-login", "manager-remove", "manager-siwcnotice", "manager-signin-canary",
         "manager-restart",
     ] + execGroups
 
@@ -259,11 +265,11 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
         try? ControlMessage(.command, [.init("id", .string(id)), .init("line", .string(line))])
     }
 
-    /// A numbered request of a later stage than S8 (`remove`, stage S9b):
-    /// since S8 a `command` is taken, so the S5a checks of "a request this
-    /// stage does not do" use this one.
+    /// A numbered request of a later stage (`push_register`, stage S11):
+    /// since S8 a `command` is taken and since S9b a `remove`, so the S5a
+    /// checks of "a request this stage does not do" use this one.
     static func laterRequest(_ id: String) -> ControlMessage? {
-        try? ControlMessage(.removal, [.init("id", .string(id)), .init("provider", .string("openrouter")),
-                                       .init("expect", .object([.init("revision", .string("r1"))]))])
+        try? ControlMessage(.pushRegister, [.init("id", .string(id)), .init("token", .string("synthetic-push-token")),
+                                            .init("capability", .string("synthetic-capability")), .init("environment", .string("sandbox"))])
     }
 }
