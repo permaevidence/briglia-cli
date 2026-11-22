@@ -1209,8 +1209,8 @@ BREAKS = [
      '        if let phone, phoneLatest || value == nil { return phone }\n', '        if let phone, value == nil { return phone }\n', 'manager-siwcnotice'),
     ("N178 a notice queued for the app chat is not delivered to it", 'SN2', SIWCCM,
      '            if let phoneDestination, notice.destination == phoneDestination {\n', '            if let phoneDestination, notice.destination == phoneDestination, false {\n', 'manager-siwcnotice'),
-    ("N179 the app chat's sign-in notice keeps Telegram's command words", 'SN3', SIWCCM,
-     '            text = SIWCPlanState.signInNotice + " " + Self.phoneSignInOffer\n', '', 'manager-siwcnotice'),
+    ("N179 the app chat's plan notices keep Telegram's words (the sign-in one with its `/subscription login`)", 'SN3', SIWCCM,
+     '        let text = PhoneSignInText.plan(notice, PhoneSignInText.language())\n', '        let text = notice.text\n', 'manager-siwcnotice'),
     ("N180 the delivery pass keeps only notices queued for its first destination", 'SN2', PLANSTATE,
      '                if let destination = entry.destination, destinations.contains(destination) {\n',
      '                if let destination = entry.destination, destinations.first == destination {\n', 'manager-siwcnotice'),
@@ -1229,6 +1229,12 @@ BREAKS = [
      '        try? Data(address.utf8).write(to: StoragePaths.dataRoot.appendingPathComponent("phone-signin-debug.txt"))\n        _ = await flow.paste(address)\n', 'manager-signin-canary'),
     ("N186 `state` does not list ChatGPT's logins and the sign-in in progress", 'SI2', SNAPSHOT,
      '            if profile == .chatgpt { members.append(contentsOf: PhoneSignInState.members(stored: stored, flow: SIWCFlow.shared.status)) }\n', '', 'manager-signin'),
+    # Stage S9b follow-ups: the app's own wording; SC6 made a real check.
+    ("N187 the end of a phone's sign-in is told to the app chat in the flow's own words (Telegram's, with `/subscription` commands)", 'SN10', SIWCCM,
+     '        let text = PhoneSignInText.end(final, PhoneSignInText.language())\n', '        let text = final.message ?? ""\n', 'manager-siwcnotice'),
+    ("N188 a removal's result carries the removed provider's key", 'SC6', SIGNIN,
+     '        var members: [LinkJSON.Member] = [.init("removed", .string(profile?.rawValue ?? serverID ?? ""))]\n',
+     '        var members: [LinkJSON.Member] = [.init("removed", .string(profile?.rawValue ?? serverID ?? "")),\n                                          .init("was", .string(profile.flatMap { PhoneProviderEntry.credentialKey($0) }.flatMap { store[$0] } ?? ""))]\n', 'manager-signin-canary'),
 ]
 
 
