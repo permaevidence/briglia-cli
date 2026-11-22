@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deliberate breaks for the phone channel inside the assistant (stages S5a, S5b, S6, S7, S8 and S9a).
+"""Deliberate breaks for the phone channel inside the assistant (stages S5a, S5b, S6, S7, S8, S9a and S9b).
 
 Method (as scripts/inbound_adapter_break_test.py): copy the tree to a
 scratch directory, build the real binary once (positive control: every
@@ -57,6 +57,10 @@ SETTINGSWRITER = S + "Settings/SettingsWriter.swift"
 MULTI = S + "ConversationManager+MultiAssistant.swift"
 KEYS = "TelegramConcierge/CLI/Menu/PhoneKeys.swift"
 MENUENV = "TelegramConcierge/CLI/Menu/MenuEnvironment.swift"
+SIGNIN = "TelegramConcierge/CLI/Menu/PhoneSignIn.swift"
+SIWCCM = S + "ConversationManager+SIWC.swift"
+PLANSTATE = S + "SIWC/SIWCPlanState.swift"
+WRITERSIWC = S + "Settings/SettingsWriter+SIWC.swift"
 COMMAND = "__phone-channel-selftest"
 
 ENTRY = "        guard started else { return .refused(.stopped) }\n        guard usable(), var link = machine else { return .refused(.filesNotKnown) }\n"
@@ -1161,6 +1165,70 @@ BREAKS = [
      'return saved.count >= 8 ? text.contains(saved) : text == saved', 'return text == saved', 'manager-servers'),
     ("N155 the short-key threshold lowered: a short saved key inside a longer field is refused too", 'KS6', KEYS,
      'return saved.count >= 8 ? text.contains(saved) : text == saved', 'return saved.count >= 4 ? text.contains(saved) : text == saved', 'manager-servers'),
+    # Stage S9b (sign-in and provider lifecycle from the phone, plan §3.4, §3.9).
+    ("N160 a phone's `siwc start` opens the sign-in in browser mode (a browser on the computer) instead of paste mode", 'SI1', SIGNIN,
+     'let status = await flow.start(mode: .paste, onFinish:', 'let status = await flow.start(mode: .browser, onFinish:', 'manager-signin'),
+    ("N161 a `finish` is handed to the waiting sign-in whatever attempt it names", 'SI3', SIGNIN,
+     '        guard flow.isWaiting, flow.status.pending == attempt else { return .refused("stale") }\n',
+     '        guard flow.isWaiting else { return .refused("stale") }\n', 'manager-signin'),
+    ("N162 a sign-in a phone's `finish` ended also sends its own end notice to the app chat", 'SI5', SIGNIN,
+     '            if let attempt = box.attempt, Self.finishingByRequest == attempt { return }\n', '', 'manager-signin'),
+    ("N163 `siwc use` and `logout` do not compare the login generation they name with the stored one", 'SL2', SIGNIN,
+     '        guard PhoneLoginGeneration.token(record.generation) == generation else { return .refused("stale") }\n', '', 'manager-signin-login'),
+    ("N164 a `siwc use` the writer refused because the same account signed in again is reported `refused`, not `stale`", 'SL3', SIGNIN,
+     '            if validity.isValid, (try? store.readTokens())??.record(clientId)?.generation != generation { return .refused("stale") }\n', '', 'manager-signin-login'),
+    ("N165 a phone's `siwc logout` does not carry its request's authority into the settings writer", 'SL6', SIGNIN,
+     '}, stillValid: { try validity.check() })', '}, stillValid: nil)', 'manager-signin-login'),
+    ("N166 the writer's sign-out does not check a caller's authority before it interrupts anything", 'SL6', WRITERSIWC,
+     '        if let stillValid {\n            do { try stillValid() } catch { return .refused(Self.revokedLogoutMessage) }\n        }\n', '', 'manager-signin-login'),
+    ("N167 `chatgpt_computer_login` does not compare the generation it names with the computer login's", 'SL8', SIGNIN,
+     '        guard PhoneLoginGeneration.token(state.generation) == generation else { return (nil, "stale") }\n', '', 'manager-signin-login'),
+    ("N168 a `remove` of the provider in use does not switch to another in the same change", 'RM2', SIGNIN,
+     '            if let replacement {\n                let switched = await SetupAPICore.apply(replacement, ownsLease: true, checkpoint: checkpoint)\n                guard switched["ok"] as? Bool == true else { return switched }\n            }\n',
+     '            _ = replacement\n', 'manager-remove'),
+    ("N169 the removal's preparation does not compare the revision with the store it captures", 'RM6', SIGNIN,
+     '                guard PhoneProviderEntry.revision(profile, store: entry) == revision else {\n                    return SetupAPICore.errorResponse(code: "stale", message: "")\n                }\n',
+     '                _ = entry\n', 'manager-remove'),
+    ("N170 the removal's preparation does not check that the provider in use is still the one its basis read (its switch undoes another client's)", 'RM11', SIGNIN,
+     '            guard KeychainHelper.load(key: ProviderProfiles.activeProfileKey) == activeBefore,\n                  ProviderServers.activeServerID(KeychainHelper.loadSnapshot()) == activeServerBefore else {\n                return SetupAPICore.errorResponse(code: "stale", message: "")\n            }\n',
+     '            _ = (activeBefore, activeServerBefore)\n', 'manager-remove'),
+    ("N171 a `remove` of the only provider goes ahead instead of `last_provider`", 'RM3', SIGNIN,
+     '            case .none: return .refused("last_provider")\n', '            case .none: break\n', 'manager-remove'),
+    ("N172 ChatGPT as the only other provider is not told apart (the phone is told `last_provider`)", 'RM8', SIGNIN,
+     '        if excludingProfile != .chatgpt, ProviderProfiles.isConfigured(.chatgpt) { return .onlyChatGPT }\n', '', 'manager-remove'),
+    ("N173 `remove` of ChatGPT is not refused `unsupported`", 'RM9', SIGNIN,
+     '            if providerName == "chatgpt" { return .refused(PhoneLinkService.unsupportedCode) }\n', '', 'manager-remove'),
+    ("N174 the app chat's notice identity ignores which phones are paired", 'SN4', SERVICE,
+     '        let phones = link.devices.map { $0.key.hex.lowercased() + ":" + String($0.pairingGeneration) }.sorted().joined(separator: ",")\n',
+     '        let phones = ""\n', 'manager-siwcnotice'),
+    ("N175 the app chat's notice identity ignores the wipe generation", 'SN9', SERVICE,
+     '+ ":w" + String(wipe) + ":"', '+ ":w" + ":"', 'manager-siwcnotice'),
+    ("N176 a notice bound to the app chat is sent without comparing the app chat's identity at the send", 'SI9', SERVICE,
+     '        guard noticeIdentity == identity else {\n', '        guard noticeIdentity != nil || true else {\n', 'manager-signin'),
+    ("N177 a Sign in with ChatGPT notice is queued for Telegram while the app chat is the latest channel", 'SN1', SIWCCM,
+     '        if let phone, phoneLatest || value == nil { return phone }\n', '        if let phone, value == nil { return phone }\n', 'manager-siwcnotice'),
+    ("N178 a notice queued for the app chat is not delivered to it", 'SN2', SIWCCM,
+     '            if let phoneDestination, notice.destination == phoneDestination {\n', '            if let phoneDestination, notice.destination == phoneDestination, false {\n', 'manager-siwcnotice'),
+    ("N179 the app chat's sign-in notice keeps Telegram's command words", 'SN3', SIWCCM,
+     '            text = SIWCPlanState.signInNotice + " " + Self.phoneSignInOffer\n', '', 'manager-siwcnotice'),
+    ("N180 the delivery pass keeps only notices queued for its first destination", 'SN2', PLANSTATE,
+     '                if let destination = entry.destination, destinations.contains(destination) {\n',
+     '                if let destination = entry.destination, destinations.first == destination {\n', 'manager-siwcnotice'),
+    ("N181 the invitation for the app chat is not sent to it", 'SN6', SIWCCM,
+     '           let phone = SIWCNoticeDestination.currentPhone, SIWCNoticeDestination.chosen == phone {\n',
+     '           let phone = SIWCNoticeDestination.currentPhone, SIWCNoticeDestination.chosen == phone, false {\n', 'manager-siwcnotice'),
+    ("N182 the phone's sign-in, older-login and removal requests are run as key requests (refused `unsupported`)", 'SI1', REQUESTS,
+     '        case .signIn, .computerLogin, .removal:\n            result = await PhoneSignIn(', '        case .pushRegister:\n            result = await PhoneSignIn(', 'manager-signin'),
+    ("N183 a `siwc finish` (outside the numbered stream) is not taken: the host expects it numbered", 'SI5', SERVICE,
+     '            guard numbered == (message.requestClass == .mutation), let context = requestContext(of: item, in: link) else { return nil }\n',
+     '            guard numbered == (message.requestClass != .inquiry), let context = requestContext(of: item, in: link) else { return nil }\n', 'manager-signin'),
+    ("N184 the authority of a `finish` is not watched while its address is exchanged (a removed phone's sign-in still switches Briglia)", 'SI10', SIGNIN,
+     '                if !validity.isValid { _ = await SIWCFlow.shared.cancel(); return }\n', '', 'manager-signin'),
+    ("N185 a phone's sign-in address is copied to a file of its own", 'SC2', SIGNIN,
+     '        _ = await flow.paste(address)\n',
+     '        try? Data(address.utf8).write(to: StoragePaths.dataRoot.appendingPathComponent("phone-signin-debug.txt"))\n        _ = await flow.paste(address)\n', 'manager-signin-canary'),
+    ("N186 `state` does not list ChatGPT's logins and the sign-in in progress", 'SI2', SNAPSHOT,
+     '            if profile == .chatgpt { members.append(contentsOf: PhoneSignInState.members(stored: stored, flow: SIWCFlow.shared.status)) }\n', '', 'manager-signin'),
 ]
 
 
