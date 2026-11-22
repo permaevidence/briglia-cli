@@ -101,6 +101,9 @@ extension ConversationManager {
         if let data = try? JSONEncoder().encode(address) {
             Prefs.store.set(data, forKey: lastUserChannelDefaultsKey)
         }
+        // (Phone channel, stage S9b: where a Sign in with ChatGPT notice
+        // opened now is queued. Nothing with no phone link.)
+        refreshSIWCPhoneDestination()
     }
 
     func loadLastUserChannelAddress() {

@@ -66,7 +66,8 @@ protocol PhoneLinkCarriers: AnyObject {
     /// Stage S9a: runs a phone's `key_add`, `key_replace`, `server_save`
     /// or `server_check` and says what its `provider_result` is. Nothing of
     /// the request (its key) is kept: only the result's code and masked
-    /// state come back.
+    /// state come back. Stage S9b: also `siwc`, `chatgpt_computer_login`
+    /// and `remove` (the sign-in address is kept nowhere either).
     func runPhoneProviderRequest(_ request: ControlMessage, context: PhoneRequestContext) async -> PhoneProviderResult
 }
 
@@ -430,6 +431,10 @@ final class PhoneLinkService: ChatChannel {
     /// Stage S9a: `server_check` answers given, and those dropped.
     private var checksAnswered = 0
     private var checksDropped = 0
+    /// Stage S9b: Sign in with ChatGPT notices bound to the app chat's
+    /// identity, sent and refused (the identity had changed).
+    private var boundNoticesSent = 0
+    private var boundNoticesRefused = 0
     /// The requests in flight and the authority each was admitted under:
     /// device key → (pairing generation, its validity). Revoked when the
     /// device leaves or is paired again, and all of them at a stop, a
@@ -1672,8 +1677,75 @@ final class PhoneLinkService: ChatChannel {
                 self.answerCheck(item, result, context: context, epoch: mine)
             }
             return []
+        case .signIn, .computerLogin, .removal:
+            // Stage S9b (plan §3.9). `siwc status` asks (no number, no
+            // record: answered as a `server_check`); `siwc finish` carries
+            // the sign-in address (outside the numbered stream, recorded by
+            // the link as begun before it was handed on); every other
+            // action, `chatgpt_computer_login` and `remove` are numbered,
+            // their receipts begun when the link admitted them.
+            let inquiry = message.requestClass == .inquiry
+            let numbered = !item.receipts.isEmpty
+            guard numbered == (message.requestClass == .mutation), let context = requestContext(of: item, in: link) else { return nil }
+            let mine = epoch
+            requestsInFlight += 1
+            if inquiry {
+                Task { @MainActor [weak self, weak carriers] in
+                    let result = await carriers?.runPhoneProviderRequest(message, context: context) ?? .refused(Self.unsupportedCode)
+                    guard let self else { return }
+                    self.requestsInFlight -= 1
+                    self.liveRequests.removeAll { $0.validity === context.validity }
+                    self.answerCheck(item, result, context: context, epoch: mine)
+                }
+                return []
+            }
+            let once = RequestOnce()
+            Task { @MainActor [weak self, weak carriers] in
+                let result = await carriers?.runPhoneProviderRequest(message, context: context) ?? .refused(Self.unsupportedCode)
+                self?.finishProviderRequest(item, result, epoch: mine, once: once, validity: context.validity)
+            }
+            return []
         default:
             return nil
+        }
+    }
+
+    // MARK: The app chat as a destination of Sign in with ChatGPT notices (stage S9b)
+
+    /// The app chat's identity as the destination of a notice that must
+    /// never reach another audience (plan §3.4, the Sign in with ChatGPT
+    /// exception): this assistant's key, its wipe generation, and every
+    /// paired phone with its pairing generation. Any of them changing (a
+    /// wipe, a reset with a new key, a phone paired, removed or paired
+    /// again) makes it another destination. Nil when no phone can get a
+    /// text now. A digest of public values only; never a key.
+    var noticeIdentity: String? {
+        guard reach == .paired, let link = machine, let key = secret?.publicKey else { return nil }
+        let phones = link.devices.map { $0.key.hex.lowercased() + ":" + String($0.pairingGeneration) }.sorted().joined(separator: ",")
+        return Self.noticeIdentity(assistant: key.hex.lowercased(), wipe: link.wipeGeneration, phones: phones)
+    }
+
+    static func noticeIdentity(assistant: String, wipe: Int64, phones: String) -> String {
+        "phone:" + SettingsDigest.of("briglia-siwc-phone-assistant:" + assistant) + ":w" + String(wipe) + ":"
+            + SettingsDigest.of("briglia-siwc-phone-audience:" + phones)
+    }
+
+    /// A notice for the app chat, written only while the app chat is still
+    /// `identity`: the identity is read and the text handed to the outgoing
+    /// log in one step of this actor, as Telegram's transport rechecks its
+    /// generation at the send. False when it went nowhere.
+    func sendBoundNotice(_ text: String, identity: String) -> Bool {
+        guard noticeIdentity == identity else {
+            boundNoticesRefused += 1
+            return false
+        }
+        do {
+            try deliver(text, role: .assistant, only: nil)
+            boundNoticesSent += 1
+            return true
+        } catch {
+            refusedSends += 1
+            return false
         }
     }
 
@@ -1831,6 +1903,7 @@ final class PhoneLinkService: ChatChannel {
     var liveRequestsForTesting: Int { liveRequests.count }
     var stateCountsForTesting: (answered: Int, dropped: Int, hints: Int) { (statesAnswered, statesDropped, stateHints) }
     var checkCountsForTesting: (answered: Int, dropped: Int) { (checksAnswered, checksDropped) }
+    var boundNoticeCountsForTesting: (sent: Int, refused: Int) { (boundNoticesSent, boundNoticesRefused) }
 
     // MARK: The inbound core
 

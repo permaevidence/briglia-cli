@@ -339,12 +339,25 @@ enum SIWCPlanState {
         let recovery: Bool
         let text: String
         let state: SIWCPlanEntry.State
+        /// The destination it was queued for (phone channel, stage S9b:
+        /// one of the destinations asked about).
+        var destination: String? = nil
     }
 
     /// Notices THIS assistant owns and has not delivered, for `destination`.
     /// A notice queued for another destination (a replaced bot, a wipe) is
     /// dropped here, never sent through the new one.
     static func pendingNotices(_ store: SIWCStore, destination: String?) -> [PendingNotice] {
+        pendingNotices(store, destinations: destination.map { [$0] } ?? [])
+    }
+
+    /// The same for several current destinations at once (phone channel,
+    /// stage S9b: the Telegram chat and the app chat). A notice is kept for
+    /// the destination it was queued for while that destination is still
+    /// one of `destinations`, whichever channel is the latest now; any
+    /// other is dropped. With one destination this is `pendingNotices(_:
+    /// destination:)` exactly.
+    static func pendingNotices(_ store: SIWCStore, destinations: [String]) -> [PendingNotice] {
         guard let registrations = try? store.readRegistrations() else { return [] }
         var out: [PendingNotice] = []
         var drop: [(String, Bool)] = []
@@ -353,16 +366,17 @@ enum SIWCPlanState {
             let fp = SIWCEndpoint.registrationFingerprint(clientId: registration.clientId)
             guard let entry = file.entries[fp] else { continue }
             if entry.entryNotice == "queued", entry.openedBy == me, entry.state != .ok {
-                if entry.destination == destination, destination != nil {
+                if let destination = entry.destination, destinations.contains(destination) {
                     out.append(PendingNotice(clientId: registration.clientId, episode: entry.episode, recovery: false,
-                                             text: entryText(entry.state, reason: entry.reason), state: entry.state))
+                                             text: entryText(entry.state, reason: entry.reason), state: entry.state,
+                                             destination: destination))
                 } else { drop.append((fp, false)) }
             }
             if entry.recoveryNotice == "queued", entry.recoveryClaimedBy == me, entry.state == .ok,
                entry.recoveryEpisode == entry.episode {
-                if entry.recoveryDestination == destination, destination != nil {
+                if let destination = entry.recoveryDestination, destinations.contains(destination) {
                     out.append(PendingNotice(clientId: registration.clientId, episode: entry.episode, recovery: true,
-                                             text: recoveryNotice, state: .ok))
+                                             text: recoveryNotice, state: .ok, destination: destination))
                 } else { drop.append((fp, true)) }
             }
         }

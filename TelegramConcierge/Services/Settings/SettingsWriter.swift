@@ -34,6 +34,9 @@ final class SettingsWriter {
     nonisolated static func attemptMarkerKey(_ category: String) -> String { attemptMarkerPrefix + category }
 
     nonisolated static let epochMessage = "Briglia's data was replaced (memory deleted or imported) while this was open; nothing was saved — reopen the menu and try again."
+    /// Stage S9b (phone channel): a phone's sign-out refused because its
+    /// request lost its authority (its phone was removed or paired again).
+    nonisolated static let revokedLogoutMessage = "The request lost its authority; nothing was signed out."
     nonisolated static func conflictMessage(_ keys: [String]) -> String {
         "Your settings changed elsewhere after this was prepared (\(keys.prefix(6).joined(separator: ", "))); nothing was saved — check the current settings and try again."
     }

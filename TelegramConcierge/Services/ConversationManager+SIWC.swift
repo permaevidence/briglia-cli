@@ -18,6 +18,25 @@ enum SIWCNoticeDestination {
     static var current: String? { lock.lock(); defer { lock.unlock() }; return value }
     static func set(_ new: String?) { lock.lock(); value = new; lock.unlock() }
 
+    // (Experimental phone channel, stage S9b: plan §3.4.) The app chat's
+    // identity (assistant key, wipe generation, paired phones with their
+    // pairing generations; nil when no phone can get a text) and whether
+    // it is the latest channel. Nil and false with the switch off.
+    nonisolated(unsafe) private static var phone: String?
+    nonisolated(unsafe) private static var phoneLatest = false
+    static var currentPhone: String? { lock.lock(); defer { lock.unlock() }; return phone }
+    static func setPhone(_ identity: String?, latest: Bool) { lock.lock(); phone = identity; phoneLatest = latest; lock.unlock() }
+
+    /// Where a notice opened now is queued for, as the latest-channel rule
+    /// chooses (`ambientAddress`): the app chat when it is the latest
+    /// channel, or when there is no Telegram destination; otherwise the
+    /// Telegram identity exactly as before (always so with no phone).
+    static var chosen: String? {
+        lock.lock(); defer { lock.unlock() }
+        if let phone, phoneLatest || value == nil { return phone }
+        return value
+    }
+
     static func identity(token: String?, chat: Int?) -> String? {
         guard let token, !token.isEmpty, let chat, chat > 0 else { return nil }
         let digest = SHA256.hash(data: Data(("briglia-siwc-destination:" + token).utf8)).map { String(format: "%02x", $0) }.joined()
@@ -163,11 +182,19 @@ extension ConversationManager {
     func refreshSIWCDestination() {
         let token = KeychainHelper.load(key: KeychainHelper.telegramBotTokenKey)
         SIWCNoticeDestination.set(SIWCNoticeDestination.identity(token: token, chat: pairedChatId))
+        refreshSIWCPhoneDestination()
+    }
+
+    /// Stage S9b: the app chat's part of the destination (nothing with the
+    /// switch off or no phone link: no phone identity).
+    func refreshSIWCPhoneDestination() {
+        guard let phoneLink else { SIWCNoticeDestination.setPhone(nil, latest: false); return }
+        SIWCNoticeDestination.setPhone(phoneLink.noticeIdentity, latest: lastUserChannelAddress?.kind == .phone)
     }
 
     func startSIWCSurfaces() {
         refreshSIWCDestination()
-        SIWCPlanState.destination = { SIWCNoticeDestination.current }
+        SIWCPlanState.destination = { SIWCNoticeDestination.chosen }
         SIWCPlanState.onNotice = { [weak self] in Task { @MainActor in await self?.deliverSIWCNotices() } }
         Task { @MainActor [weak self] in
             await self?.deliverSIWCNotices()
@@ -189,14 +216,32 @@ extension ConversationManager {
         // credential capture by the transport.
         let generation = NoticeChannelGenerations.current(.telegram)
         let destination = SIWCNoticeDestination.current
-        guard let address = telegramAddress, let chat = pairedChatId else { return }
+        // (Stage S9b) The app chat is a destination of its own, bound the
+        // same way: its identity and its channel generation, rechecked
+        // after every await and at the send itself.
+        let phoneGeneration = NoticeChannelGenerations.current(.phone)
+        let phoneDestination = SIWCNoticeDestination.currentPhone
+        let telegram = telegramAddress.flatMap { address in pairedChatId.map { (address, $0) } }
+        guard telegram != nil || phoneDestination != nil else { return }
         func stillBound() -> Bool {
-            NoticeChannelGenerations.current(.telegram) == generation && pairedChatId == chat
+            guard let (_, chat) = telegram else { return false }
+            return NoticeChannelGenerations.current(.telegram) == generation && pairedChatId == chat
                 && SIWCNoticeDestination.identity(token: KeychainHelper.load(key: KeychainHelper.telegramBotTokenKey), chat: pairedChatId) == destination
         }
+        func phoneStillBound() -> Bool {
+            NoticeChannelGenerations.current(.phone) == phoneGeneration && phoneLink?.noticeIdentity == phoneDestination
+        }
+        // (With no phone this asks for Telegram's destination alone, as
+        // before; with no Telegram, for the app chat's alone.)
+        let destinations = (telegram != nil ? [destination].compactMap { $0 } : []) + [phoneDestination].compactMap { $0 }
         // The store lock (bounded) is never waited for on the main actor.
-        let due = await Task.detached { SIWCPlanState.pendingNotices(store, destination: destination) }.value
+        let due = await Task.detached { SIWCPlanState.pendingNotices(store, destinations: destinations) }.value
         for notice in due {
+            if let phoneDestination, notice.destination == phoneDestination {
+                await deliverSIWCNoticeToPhone(notice, store: store, identity: phoneDestination, stillBound: phoneStillBound)
+                continue
+            }
+            guard let (address, chat) = telegram else { continue }
             guard stillBound(), SIWCPlanState.stillDue(store, notice) else { continue }
             var text = notice.text
             var startedFlow = false
@@ -228,11 +273,57 @@ extension ConversationManager {
 
     func sendSIWCInvitationIfDue() async {
         let stored = KeychainHelper.loadSnapshot()
+        // (Stage S9b) To the app chat when the rule chooses it (it is the
+        // latest channel, or there is no Telegram), bound to its identity.
+        refreshSIWCDestination()
+        if let invite = SIWCSurface.invitation(stored), stored[SIWCSurface.invitedKey] != "1",
+           let phone = SIWCNoticeDestination.currentPhone, SIWCNoticeDestination.chosen == phone {
+            let text = invite + " — sign in with ChatGPT in Settings › ChatGPT to switch to \(SIWCSurface.label). Your current ChatGPT sign-in keeps working until you do."
+            if phoneLink?.sendBoundNotice(text, identity: phone) == true { await SIWCSurface.markInvited(origin: "phone") }
+            return
+        }
         guard let invite = SIWCSurface.invitation(stored), stored[SIWCSurface.invitedKey] != "1",
               let chat = pairedChatId, chat > 0 else { return }
         do {
             try await telegramService.sendMessage(chatId: chat, text: invite + " — send /subscription login to switch to \(SIWCSurface.label). Your current ChatGPT sign-in keeps working until you do.")
             await SIWCSurface.markInvited(origin: "telegram")
         } catch {}
+    }
+
+    // MARK: The app chat (experimental phone channel, stage S9b)
+
+    /// What the app chat is told instead of Telegram's command words (the
+    /// app has no commands: it signs in from its Settings).
+    static let phoneSignInOffer = "Sign in again in Settings › ChatGPT in the app, or in briglia menu on the computer."
+
+    /// One plan-state notice for the app chat, only while the app chat is
+    /// still the destination it was queued for. A sign-in notice does not
+    /// open a sign-in here (on Telegram it carries a paste-back link): the
+    /// app starts its own from Settings. Marked delivered after it is in
+    /// the outgoing log; one that went nowhere stays queued and is dropped
+    /// at the next pass if the app chat's identity changed.
+    func deliverSIWCNoticeToPhone(_ notice: SIWCPlanState.PendingNotice, store: SIWCStore, identity: String,
+                                  stillBound: () -> Bool) async {
+        guard stillBound(), SIWCPlanState.stillDue(store, notice) else { return }
+        var text = notice.text
+        if !notice.recovery, notice.state == .signInRequired {
+            text = SIWCPlanState.signInNotice + " " + Self.phoneSignInOffer
+        }
+        guard let phoneLink, phoneLink.sendBoundNotice(text, identity: identity) else {
+            print("[SIWC] plan notice for the app not delivered now; it stays queued unless the app chat changed")
+            return
+        }
+        _ = await Task.detached { SIWCPlanState.markDelivered(store, notice) }.value
+    }
+
+    /// The end of a sign-in a phone started, when no `siwc finish` of a
+    /// phone ended it (it expired, was cancelled elsewhere, or a paste on
+    /// another channel ended it): to the app chat it was started from, and
+    /// only while the app chat is still that.
+    func reportPhoneSignInFinish(_ final: SIWCFlow.Status, identity: String?) async {
+        guard let identity, let phoneLink else { return }
+        var text = final.message ?? "ChatGPT sign-in finished."
+        if final.firstUse, final.outcome == "signed_in" || final.outcome == "pending" { text += "\n\n" + SIWCFlow.firstUseNotice }
+        _ = phoneLink.sendBoundNotice(text, identity: identity)
     }
 }

@@ -114,6 +114,9 @@ extension ConversationManager: PhoneLinkCarriers {
     func phoneAudienceChanged() {
         NoticeChannelGenerations.bump(.phone)
         invalidateNoticeSeries(kind: .phone)
+        // (Stage S9b) A Sign in with ChatGPT notice is queued for the app
+        // chat as it is now.
+        refreshSIWCPhoneDestination()
     }
 
     // MARK: The inbound core, for the phone

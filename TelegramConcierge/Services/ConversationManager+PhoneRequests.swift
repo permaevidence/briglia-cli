@@ -181,12 +181,19 @@ extension ConversationManager {
     func runPhoneProviderRequest(_ request: ControlMessage, context: PhoneRequestContext) async -> PhoneProviderResult {
         if let hook = Self.phoneRequestStartForTesting { await hook(request) }
         guard context.validity.isValid else { return .refused("revoked") }
-        let saves = request.type != .serverCheck
+        // (Stage S9b: a `siwc status` asks, as a check does.)
+        let saves = request.type != .serverCheck && request.requestClass != .inquiry
         if saves {
             noteUserActivity(on: context.address)
             phoneRequestsRunForTesting += 1
         }
-        let result = await PhoneKeys(manager: self).run(request, validity: context.validity)
+        let result: PhoneProviderResult
+        switch request.type {
+        case .signIn, .computerLogin, .removal:
+            result = await PhoneSignIn(manager: self, context: context).run(request)
+        default:
+            result = await PhoneKeys(manager: self).run(request, validity: context.validity)
+        }
         if saves { sendPhoneStateChanged() }
         return result
     }

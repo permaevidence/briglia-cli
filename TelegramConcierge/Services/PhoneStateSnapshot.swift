@@ -14,7 +14,11 @@ import Foundation
 // four characters (never more; nothing for a key shorter than eight) and
 // whether a change to it waits for idle: what `key_replace` and a server
 // edit name in `expect`. No other key material. The version stays 1 (the
-// members are added). Integers and text only (the wire's JSON has no
+// members are added). Since stage S9b the ChatGPT entry also lists its
+// logins (`official` with its registration fingerprint, `computer`), each
+// with its login generation as a number, its state and the plan state, and
+// a sign-in in progress with its attempt id: what the sign-in requests name
+// in `expect` (never a token). Integers and text only (the wire's JSON has no
 // fractions). A section that does not fit the one wrap a `state` travels
 // in is replaced by `{"omitted": "too_large"}`.
 
@@ -103,6 +107,7 @@ enum PhoneStateSnapshot {
         ])
     }
 
+    @MainActor
     static func providers() -> LinkJSON {
         let stored = KeychainHelper.loadSnapshot()
         let route = PhoneRoute.current(stored)
@@ -126,6 +131,10 @@ enum PhoneStateSnapshot {
                     members.append(member)
                 }
             }
+            // (Stage S9b) ChatGPT's logins (route, registration, login
+            // generation, plan state) and a sign-in in progress: what the
+            // sign-in requests name in `expect`.
+            if profile == .chatgpt { members.append(contentsOf: PhoneSignInState.members(stored: stored, flow: SIWCFlow.shared.status)) }
             return .object(members)
         }
         return .object([.init("list", .array(list))])

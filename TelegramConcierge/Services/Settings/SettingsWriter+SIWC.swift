@@ -386,7 +386,8 @@ extension SettingsWriter {
     /// caller flag. `clientId` nil = the store's active registration.
     func commitSIWCLogout(store: SIWCStore, clientId: String? = nil, expectedGeneration: String? = nil,
                           revoke: @escaping (SIWCStore.Tombstone) async -> Bool,
-                          drainTimeout: TimeInterval = 10) async -> SIWCLogoutOutcome {
+                          drainTimeout: TimeInterval = 10,
+                          stillValid: (() throws -> Void)? = nil) async -> SIWCLogoutOutcome {
         lastLogoutStoppedJobs = 0
         guard let (token, reused) = await acquireOrReuse() else {
             return .refused(gate.admissionClosedReason ?? "Briglia is busy; try again in a moment. Nothing changed.")
@@ -425,6 +426,12 @@ extension SettingsWriter {
         // write-free wait → refused, nothing interrupted.
         if let why = host?.admissionRefusal() ?? gate.admissionClosedReason { return .refused(why + " Nothing changed.") }
         guard (try? ReplacementEpoch.read()) == epoch else { return .refused(Self.epochMessage) }
+        // (Phone channel, stage S9b: a phone's sign-out carries its
+        // request's authority to this last decision before anything is
+        // interrupted. Nil for every other caller: unchanged.)
+        if let stillValid {
+            do { try stillValid() } catch { return .refused(Self.revokedLogoutMessage) }
+        }
         // 2. Fence this process's sends, in the same step as the gate phase.
         let key = SIWCFence.key(store: store.directory, clientId: target.clientId)
         gate.enterInterruptingPhase(token)
