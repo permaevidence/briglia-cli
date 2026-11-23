@@ -63,6 +63,13 @@ extension PhoneChannelSelftest {
                       && production.blobEndpoint("https://nostr.download") != nil && production.blobHosts == nil && lab.count == 1,
                   "testing \(String(describing: testing.blobHosts)) production \(String(describing: production.blobHosts))")
 
+        // The guard of this very process (on in every phone selftest).
+        let publicHost = try? BlobEndpoint(url: "https://nostr.download/x")
+        let loopbackSeam = try? BlobEndpoint(loopback: "http://127.0.0.1:9/x")
+        log.check("FB16 the network guard is on in this selftest: a public host name is refused before it is even looked up; the loopback seam is not",
+                  BlobHTTP.networkGuard && publicHost.map(BlobHTTP.guardRefusesLookup) == true && loopbackSeam.map(BlobHTTP.guardRefusesLookup) == false
+                      && BlobHTTP.isLoopback(try! SocketAddress(ipAddress: "127.0.0.1", port: 1)) && !BlobHTTP.isLoopback(try! SocketAddress(ipAddress: "93.184.216.34", port: 1)))
+
         // What the computer dials for a URL a phone names.
         func refused(_ text: String, _ why: BlobEndpoint.Refusal) -> Bool {
             do { _ = try BlobEndpoint(url: text); return false } catch let refusal as BlobEndpoint.Refusal { return refusal == why } catch { return false }
@@ -97,10 +104,13 @@ extension PhoneChannelSelftest {
             return
         }
         defer { Task { await host.stop() } }
+        // (The answers are a private and a documentation address, neither
+        // routed on the internet; and should a planted bug take the check
+        // away, the network guard refuses the socket: nothing is dialled.)
         BlobHTTP.resolverForTesting = { name in
             switch name {
             case "inside.example": return [BlobAddress(literal: "10.0.0.7")!]
-            case "mixed.example": return [BlobAddress(literal: "93.184.216.34")!, BlobAddress(literal: "127.0.0.1")!]
+            case "mixed.example": return [BlobAddress(literal: "192.0.2.1")!, BlobAddress(literal: "127.0.0.1")!]
             default: return nil
             }
         }

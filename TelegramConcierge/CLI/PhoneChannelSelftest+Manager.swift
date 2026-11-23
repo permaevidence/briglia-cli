@@ -100,6 +100,7 @@ extension MidturnHarness {
             case PhoneChannelSelftest.afterKillGroup: await lab.s7AfterKill()
             default: break
             }
+            PhoneChannelSelftest.networkGuardCheck(log, name)
         }
         // Last, wherever it was named: it ends the process at the exec.
         if groups.contains("manager-restart") { await lab.s7Restart() }

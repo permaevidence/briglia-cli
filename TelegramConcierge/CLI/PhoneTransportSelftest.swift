@@ -37,6 +37,8 @@ struct PhoneTransportSelftest: AsyncParsableCommand {
 
     func run() async throws {
         let wanted = only.map { $0.split(separator: ",").map(String.init) } ?? PhoneTransportSelftest.groups
+        // (Stage S10) No blob request of this process leaves loopback.
+        BlobHTTP.networkGuard = true
         let log = TransportLog()
         log.stopAfter = stopAfter
         let group = MultiThreadedEventLoopGroup(numberOfThreads: 2)

@@ -129,6 +129,8 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
         }
         let log = TransportLog()
         log.stopAfter = stopAfter
+        // (Stage S10) No blob request of this process leaves loopback.
+        BlobHTTP.networkGuard = true
         let group = MultiThreadedEventLoopGroup(numberOfThreads: 2)
         for name in wanted.filter({ Self.hostGroups.contains($0) || $0 == "off" }) {
             print("— \(name)")
@@ -167,6 +169,7 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
             case "off": await Self.switchOff(log, group)
             default: break
             }
+            Self.networkGuardCheck(log, name)
         }
         let managed = wanted.filter { Self.managerGroups.contains($0) || $0 == Self.killGroup || $0 == Self.afterKillGroup }
         if !managed.isEmpty {
@@ -175,6 +178,17 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
         }
         try? await group.shutdownGracefully()
         if Self.summary(log) != 0 { throw ExitCode(1) }
+    }
+
+    /// (Stage S10) After every group: nothing of this process left the
+    /// loopback interface for a file (the guard refused nothing), and no
+    /// phone link was made with the production configuration (every group
+    /// brings its own). Counts are of the whole process so far.
+    static func networkGuardCheck(_ log: TransportLog, _ name: String) {
+        let refused = BlobHTTP.guardRefusals
+        let production = PhoneLinkService.productionLinksMade
+        log.check("NG \(name): no blob request left loopback (the network guard refused none) and no phone link with the production configuration was made in this process",
+                  BlobHTTP.networkGuard && refused == 0 && production == 0, "guard \(BlobHTTP.networkGuard) refused \(refused) production links \(production)")
     }
 
     /// The last line of a run, and its exit status. (`manager-restart`
