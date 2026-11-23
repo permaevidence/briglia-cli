@@ -27,10 +27,15 @@ extension MidturnHarness {
         // Stage S9a: the fake provider every check goes to, its address the
         // development probe base before anything in this process reads it.
         if groups.contains(where: { PhoneManagerLab.keyGroups.contains($0) || $0 == "manager-signin-canary" }) { PhoneManagerLab.startFakeProvider() }
-        // No manager of this battery polls (see `runInboundAdapter`).
-        ConversationManager().shouldResumePollingOnLaunch = false
+        // (Stage S10) The battery's own configuration and clock before any
+        // manager is made: a manager's start makes the phone link when a
+        // phone key is in the store (`manager-afterkill` finds the killed
+        // process's), and the throwaway manager below made it with the
+        // production configuration (the NG check found it).
         ConversationManager.phoneLinkConfigurationForTesting = ChannelWorld.configuration()
         ConversationManager.phoneLinkClockForTesting = lab.clock
+        // No manager of this battery polls (see `runInboundAdapter`).
+        ConversationManager().shouldResumePollingOnLaunch = false
         // No manager of the S5a groups runs a startup: the phone's texts
         // are taken without one (the routing groups turn this off).
         ConversationManager.phoneIntakeIgnoresStartupForTesting = true
