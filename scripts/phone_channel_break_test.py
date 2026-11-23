@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deliberate breaks for the phone channel inside the assistant (stages S5a, S5b, S6, S7, S8, S9a and S9b).
+"""Deliberate breaks for the phone channel inside the assistant (stages S5a, S5b, S6, S7, S8, S9a, S9b and S10).
 
 Method (as scripts/inbound_adapter_break_test.py): copy the tree to a
 scratch directory, build the real binary once (positive control: every
@@ -58,6 +58,12 @@ MULTI = S + "ConversationManager+MultiAssistant.swift"
 KEYS = "TelegramConcierge/CLI/Menu/PhoneKeys.swift"
 MENUENV = "TelegramConcierge/CLI/Menu/MenuEnvironment.swift"
 SIGNIN = "TelegramConcierge/CLI/Menu/PhoneSignIn.swift"
+# Stage S10 (files and voice).
+BLOBT = "TelegramConcierge/Services/PhoneLink/BlobTransport.swift"
+BLOSSOM = "TelegramConcierge/Services/PhoneLink/BlossomClient.swift"
+BLOBS = "TelegramConcierge/Services/PhoneLink/PhoneBlobs.swift"
+PFILES = "TelegramConcierge/Services/ConversationManager+PhoneFiles.swift"
+CHANNELTEST = "TelegramConcierge/CLI/PhoneChannelSelftest.swift"
 SIWCCM = S + "ConversationManager+SIWC.swift"
 PLANSTATE = S + "SIWC/SIWCPlanState.swift"
 WRITERSIWC = S + "Settings/SettingsWriter+SIWC.swift"
@@ -91,7 +97,7 @@ BREAKS = [
      "        started = true\n        ticker?.cancel()\n", "        started = true\n", "host-stop"),
     # ---- acknowledgement after durability, the drain
     ("H9 the receipt is settled before the carrier is saved", "CX3", SERVICE,
-     "            let saved = await carriers.savePhoneCarrierReportingFirst(id: carrierID, text: text)\n",
+     "            let saved = await carriers.savePhoneCarrierReportingFirst(id: carrierID, text: text, itemID: item.itemID, device: item.device.hex)\n",
      "            let saved = (outcome: CarrierOutcome.saved(.message), first: false)\n            Task { _ = await carriers.savePhoneCarrier(id: carrierID, text: text) }\n", "host-exchange"),
     ("H10 the channel takes another chat id", "CX6", SERVICE,
      "            guard chatId == Self.chatId else { throw PhoneLinkRefusal.address }\n", "", "host-exchange"),
@@ -191,8 +197,8 @@ BREAKS = [
     ("M1 a phone's text is accepted without a saved carrier", "CE2", PHONE,
      "InboundItem(message: message, requireSavedCarrier: true)", "InboundItem(message: message, requireSavedCarrier: false)", "manager-exchange"),
     ("M2 the message's id is not the carrier's", "CE6", PHONE,
-     "        let message = Message(id: carrier, role: .user, content: text, timestamp: stamp, originChannel: PhoneLinkService.address)\n",
-     "        let message = Message(role: .user, content: text, timestamp: stamp, originChannel: PhoneLinkService.address)\n", "manager-exchange"),
+     "        let message = Message(id: carrier, role: .user, content: text, timestamp: phoneCarrierStamp(), originChannel: PhoneLinkService.address)\n",
+     "        let message = Message(role: .user, content: text, timestamp: phoneCarrierStamp(), originChannel: PhoneLinkService.address)\n", "manager-exchange"),
     ("M3 no link is made at launch although a key exists", "CE4", PHONE,
      "        if case .absent = PhoneLinkKeyStore.secretStore.load() { return }\n        ensurePhoneLink()\n",
      "        if case .absent = PhoneLinkKeyStore.secretStore.load() { return }\n", "manager-exchange"),
@@ -555,7 +561,7 @@ BREAKS = [
      "            } else if !open || Int64(now().timeIntervalSince1970) >= code.expiresAt || (serial != 0 && serial != code.serial) {\n",
      "            } else if !open || Int64(now().timeIntervalSince1970) >= code.expiresAt {\n", "menu-phone"),
     ("P40 the relay connections stay for ever when nothing is left to hear", "PH6", SERVICE,
-     "        flush()\n        unplugIfIdle()\n", "        flush()\n", "host-pairing2"),
+     "        upkeepFiles()\n        unplugIfIdle()\n", "        upkeepFiles()\n", "host-pairing2"),
     ("P41 a notice that cannot be kept for the other phones is dropped without a count", "PH8", SERVICE,
      "            // the notice is not kept for whoever the recovery finds. Said.\n            lostSends += 1\n", "            // the notice is not kept for whoever the recovery finds. Said.\n", "host-pairing2"),
     ("P42 a text kept with no phone link to ask is bound to whoever is paired when it is next looked at", "PH13", SERVICE,
@@ -662,8 +668,8 @@ BREAKS = [
      '    var isHandingOver: Bool { started && handing }\n',
      '    var isHandingOver: Bool { started && (handing || !waiting.isEmpty) }\n', 'host-life'),
     ('L17 a text handed to the inbound core is not counted as inside the assistant', 'LO3', SERVICE,
-     '            handing = true\n            let saved = await carriers.savePhoneCarrierReportingFirst(id: carrierID, text: text)\n',
-     '            let saved = await carriers.savePhoneCarrierReportingFirst(id: carrierID, text: text)\n', 'host-life'),
+     '            handing = true\n            let saved = await carriers.savePhoneCarrierReportingFirst(id: carrierID, text: text, itemID: item.itemID, device: item.device.hex)\n',
+     '            let saved = await carriers.savePhoneCarrierReportingFirst(id: carrierID, text: text, itemID: item.itemID, device: item.device.hex)\n', 'host-life'),
     ('L18 an address handed to the sign-in is not counted as inside the assistant', 'LO3', SERVICE,
      '        handing = true\n        let reply = await carriers.takePhoneSignIn(text)\n',
      '        let reply = await carriers.takePhoneSignIn(text)\n', 'host-life'),
@@ -1265,6 +1271,111 @@ BREAKS = [
     ("N195 a durable notice whose save failed is also kept by the host (the plan pass and the host's queue both send it)", 'SN13', SERVICE,
      '        case .unknown, .refused(.filesNotKnown), .refused(.storage):\n            boundNoticesDeferred += 1\n',
      '        case .unknown, .refused(.filesNotKnown), .refused(.storage):\n            keep(Kept(text: text, role: .assistant, only: nil, scope: usable() ? machine.map { Scope($0) } : nil))\n            boundNoticesDeferred += 1\n', 'manager-siwcnotice'),
+    # Stage S10: files and voice notes.
+    ("N200 a phone's URL may be plain http in production", 'FB1', BLOBT,
+     '        guard parts.scheme == "https" else { throw parts.scheme == "http" ? Refusal.plaintext : Refusal.notAnAddress }\n',
+     '        guard parts.scheme == "https" || parts.scheme == "http" else { throw Refusal.notAnAddress }\n', 'host-blobs'),
+    ("N201 a literal private or loopback address in a phone's URL is not refused", 'FB2', BLOBT,
+     '        if let literal = BlobAddress(literal: parts.host), literal.isForbidden { throw Refusal.forbiddenAddress }\n',
+     '        if let literal = BlobAddress(literal: parts.host), literal.isForbidden, false { throw Refusal.forbiddenAddress }\n', 'host-blobs'),
+    ('N202 a name that resolves to a private address is dialled', 'FB6', BLOBT,
+     '            guard addresses.allSatisfy({ !$0.isForbidden }) else { throw Failure.forbiddenResolution }\n',
+     '            guard addresses.allSatisfy({ !$0.isForbidden }) || true else { throw Failure.forbiddenResolution }\n', 'host-blobs'),
+    ('N203 an IPv4-mapped IPv6 address escapes the IPv4 ranges', 'FB2', BLOBT,
+     '        if bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xff && bytes[11] == 0xff {\n            return BlobAddress.forbiddenIPv4(Array(bytes[12..<16]))\n',
+     '        if bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xff && bytes[11] == 0xff {\n            return false\n', 'host-blobs'),
+    ('N204 a body over the cap is taken whole', 'FB7', BLOBT,
+     '            guard body.count + buffer.readableBytes <= maximumBody else {\n',
+     '            guard body.count + buffer.readableBytes <= maximumBody || true else {\n', 'host-blobs'),
+    ('N205 a Content-Length over the cap is not refused from the header', 'FB8', BLOBT,
+     '            if let length = head.headers.first(name: "Content-Length").flatMap(Int.init), length > maximumBody {\n',
+     '            if let length = head.headers.first(name: "Content-Length").flatMap(Int.init), length > maximumBody, false {\n', 'host-blobs'),
+    ("N206 an upload counts as taken whatever hash the host's descriptor names", 'FB12', BLOSSOM,
+     '              let sha = descriptor["sha256"] as? String, LinkText.same(sha, sha256Hex) else {\n',
+     '              let sha = descriptor["sha256"] as? String, !sha.isEmpty else {\n', 'host-blobs'),
+    ('N207 a sent file is deleted from its hosts before every phone acknowledged it', 'FO4', BLOBS,
+     '            if !owed {\n',
+     '            if !owed || true {\n', 'manager-files'),
+    ('N208 a file no phone owes any more is not deleted from its hosts', 'FO3', BLOBS,
+     '            if !owed {\n                // Every upload is deleted, then the bytes and the record.\n                var all = true\n',
+     '            if !owed {\n                // Every upload is deleted, then the bytes and the record.\n                var all = true\n                if true { continue }\n', 'manager-files'),
+    ('N209 no 72-hour sweep while a phone still owes the file', 'FO5', BLOBS,
+     '            for upload in record.uploads where !upload.gone && nowMS - upload.at > Self.sweepSeconds * 1_000 {\n',
+     '            for upload in record.uploads where !upload.gone && nowMS - upload.at > Self.sweepSeconds * 1_000 * 100 {\n', 'manager-files'),
+    ('N210 a swept file is never uploaded again for a phone that still owes it', 'FO5', BLOBS,
+     '            guard anyPhonePresent, !record.inline,',
+     '            guard anyPhonePresent, false, !record.inline,', 'manager-files'),
+    ('N211 a file over 256 KB that no host takes goes through the relays anyway', 'FO8', BLOBS,
+     '        guard sealed.stored.count <= BlossomClient.maximumInlineBytes else { return .failure(.noHost) }\n',
+     '', 'manager-files'),
+    ('N212 the 50 MB cap is not checked before the upload', 'FO10', SERVICE,
+     '        guard data.count <= BlossomClient.maximumFileBytes else { try refuse(.tooLarge) }\n',
+     '', 'manager-files'),
+    ('N213 one upload key serves every host of a file', 'FO2', BLOBS,
+     '            var entropy = SystemEntropy()\n            let key = LinkSecretKey.generate(entropy: &entropy)\n            // The key is written down before the host can hold anything.\n',
+     '            let key = (try? LinkSecretKey(hex: String(repeating: "11", count: 32)))!\n            // The key is written down before the host can hold anything.\n', 'manager-files'),
+    ('N214 an unreadable record file is overwritten by a send', 'FO12', BLOBS,
+     '        guard case .known(var list) = records else { return .failure(.storage) }\n',
+     '        var list: [Record] = { if case .known(let found) = records { return found }; return [] }()\n', 'manager-files'),
+    ('N215 a send whose entry was never written is never cleaned up (it stays `sending`)', 'FO11', BLOBS,
+     '        defer { sending.remove(sha) }\n',
+     '', 'manager-files'),
+    ('N216 a file is refused at the first URL whose bytes do not match, without trying the fallback', 'FN4', SERVICE,
+     '                if let plain = try? BlobCipher.decrypt(stored, description: description) { return .plain(plain) }\n',
+     '                if let plain = try? BlobCipher.decrypt(stored, description: description) { return .plain(plain) } else { return .refused("file_unavailable") }\n', 'manager-files-in'),
+    ("N217 a file's declared size is not checked against the cap before it is fetched", 'FN6', SERVICE,
+     '        if let size = description.encryptedSize, size > Int64(cap) { return .refused("too_large") }\n',
+     '', 'manager-files-in'),
+    ('N218 a file no host serves now is refused for good instead of `not_saved`', 'FN2', SERVICE,
+     '        if transient { return .notNow }\n',
+     '        if transient { return .refused("file_unavailable") }\n', 'manager-files-in'),
+    ('N219 a URL the computer does not fetch counts as not reachable now (the phone resends it for ever)', 'FN16', SERVICE,
+     '            case .refusedAddress:\n                refusedAddresses += 1\n',
+     '            case .refusedAddress:\n                transient = true\n', 'manager-files-in'),
+    ('N220 a voice note is not transcribed (it becomes a file)', 'FN9', PFILES,
+     '        let isVoice = file.fileClass == .voice\n',
+     '        let isVoice = file.fileClass == .voice && false\n', 'manager-files-in'),
+    ('N221 a voice note that cannot be transcribed becomes an empty message, and the phone is not told', 'FN10', PFILES,
+     '            case .failed(let notice):\n                return PhoneFileOutcome(outcome: .saved(.refused(code: "transcription")), notice: notice)\n',
+     '            case .failed:\n                let message = Message(id: carrier, role: .user, content: "", timestamp: phoneCarrierStamp(), originChannel: PhoneLinkService.address)\n                return PhoneFileOutcome(outcome: await acceptPhoneMessage(message).outcome, notice: nil)\n', 'manager-files-in'),
+    ("N222 a document's bytes are not stored before its carrier", 'FN1', PFILES,
+     '            try PrivateStorage.writeAtomically(Data(file.bytes), to: documentsDirectory.appendingPathComponent(name), mode: 0o600)\n',
+     '            if isPhoto { try PrivateStorage.writeAtomically(Data(file.bytes), to: documentsDirectory.appendingPathComponent(name), mode: 0o600) }\n', 'manager-files-in'),
+    ('N223 a photo is not put in the images folder', 'FN3', PFILES,
+     '            if isPhoto { try PrivateStorage.writeAtomically(Data(file.bytes), to: imagesDirectory.appendingPathComponent(name), mode: 0o600) }\n',
+     '', 'manager-files-in'),
+    ('N224 a file that names its text does not wait for it (it starts a turn of its own)', 'FN12', PFILES,
+     '        if let of = file.attachedTo {\n',
+     '        if let of = file.attachedTo, false {\n', 'manager-files-in'),
+    ('N225 a file whose text never comes waits for ever', 'FN13', PFILES,
+     '            guard now - entry.at >= Self.phoneMediaWindowSeconds, let carrier',
+     '            guard false, now - entry.at >= Self.phoneMediaWindowSeconds, let carrier', 'manager-files-in'),
+    ('N226 the carrier lookup does not look at the files waiting for their text', 'FN14', PHONE,
+     '        if let waiting = lookupPhoneMedia(id) { return waiting }\n',
+     '', 'manager-files-in'),
+    ('N227 a waiting-files list that cannot be read is read as empty', 'FN15', PFILES,
+     '        guard let list = readPhoneMedia() else { return .unreadable }\n',
+     '        guard let list = readPhoneMedia() else { return nil }\n', 'manager-files-in'),
+    ('N228 /deleteuserdata leaves the files that waited for their text', 'FN17', PERSISTENCE,
+     '        if let problem = discardPhoneMediaAfterReplacement() { failures.append(problem) }\n',
+     '', 'manager-files-in'),
+    ('N229 doctor reports a file list that cannot be read as readable', 'FB13', LIFE,
+     '        let readable = number("records") >= 0 && number("waiting_text") >= 0 && number("hosts") >= 0\n',
+     '        let readable = true\n', 'host-blobs'),
+    ('N230 `briglia phone blobs add` takes a plain http host (as https)', 'FB14', PHONECOMMAND,
+     '            guard words.count == 2, let endpoint = try? BlobEndpoint(url: words[1]), endpoint.path == "/" else {\n',
+     '            guard words.count == 2, let endpoint = (try? BlobEndpoint(url: words[1])) ?? (try? BlobEndpoint(url: words[1].replacingOccurrences(of: "http://", with: "https://"))), endpoint.path == "/" else {\n', 'host-blobs'),
+    ("N231 a configuration made for a test or a lab reaches the network's file hosts", 'FB15', SERVICE,
+     '        var blobEndpoint: @Sendable (String) -> BlobEndpoint? = { _ in nil }\n',
+     '        var blobEndpoint: @Sendable (String) -> BlobEndpoint? = { try? BlobEndpoint(url: $0) }\n', 'host-blobs'),
+    ("N232 the 13:31 shape: a configuration that does not override the default reaches the user's and the public file hosts (the network guard refuses it and the group's NG check fails)", 'NG', SERVICE,
+     "        var blobEndpoint: @Sendable (String) -> BlobEndpoint? = { _ in nil }\n        /// Stage S10: the file hosts. By default none (a test or a lab:\n        /// a file goes through the relays or is refused). Nil: the\n        /// user's own, then the default list (production only).\n        var blobHosts: [String]? = []\n",
+     "        var blobEndpoint: @Sendable (String) -> BlobEndpoint? = { try? BlobEndpoint(url: $0) }\n        /// Stage S10: the file hosts. By default none (a test or a lab:\n        /// a file goes through the relays or is refused). Nil: the\n        /// user's own, then the default list (production only).\n        var blobHosts: [String]?\n", 'host-exchange'),
+    ("N233 the selftest leaves the network guard off (a selftest process could reach the network unnoticed)", 'FB16', CHANNELTEST,
+     '        BlobHTTP.networkGuard = true\n', '        BlobHTTP.networkGuard = false\n', 'host-blobs'),
+    ("N234 the network guard is on and still lets a host name be looked up", 'FB16', BLOBT,
+     '        networkGuard && endpoint.usesTLS && resolverForTesting == nil && BlobAddress(literal: endpoint.host) == nil\n',
+     '        false && networkGuard && endpoint.usesTLS && resolverForTesting == nil && BlobAddress(literal: endpoint.host) == nil\n', 'host-blobs'),
 ]
 
 
@@ -1283,6 +1394,9 @@ def build(tree, scratch):
 
 def selftest(binary, workdir, group, stop_after=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("BRIGLIA_")}
+    # (Stage S10) The network guard, on for every run (the selftest also
+    # turns it on itself).
+    env["BRIGLIA_BLOB_GUARD"] = "1"
     env["XDG_CONFIG_HOME"] = str(Path(workdir) / "outer-config")
     env["XDG_DATA_HOME"] = str(Path(workdir) / "outer-data")
     extra = ["--stop-after", stop_after] if stop_after else []
