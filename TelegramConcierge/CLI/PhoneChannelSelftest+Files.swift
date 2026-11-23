@@ -53,6 +53,16 @@ extension PhoneChannelSelftest {
         log.check("FB0 BrigliaLink's AES-256-GCM decryption agrees with the platform's open on 40 files, and both refuse each of them with one bit changed",
                   agree == 40 && refusedBoth == 40, "agree \(agree) refused \(refusedBoth)")
 
+        // Which configuration may reach a file host at all (constructing an
+        // endpoint dials nothing).
+        let testing = PhoneLinkService.Configuration()
+        let production = ConversationManager.phoneLinkProductionConfiguration()
+        let lab = ConversationManager.phoneLabRelays(["BRIGLIA_EXPERIMENTAL_PHONE": "1", "BRIGLIA_PHONE_LAB_RELAYS": "ws://127.0.0.1:7777"])
+        log.check("FB15 a configuration made for a test or a lab reaches no file host (no endpoint, no host); only the production one has the https rule and the user's and default hosts",
+                  testing.blobEndpoint("https://nostr.download") == nil && testing.blobHosts == []
+                      && production.blobEndpoint("https://nostr.download") != nil && production.blobHosts == nil && lab.count == 1,
+                  "testing \(String(describing: testing.blobHosts)) production \(String(describing: production.blobHosts))")
+
         // What the computer dials for a URL a phone names.
         func refused(_ text: String, _ why: BlobEndpoint.Refusal) -> Bool {
             do { _ = try BlobEndpoint(url: text); return false } catch let refusal as BlobEndpoint.Refusal { return refusal == why } catch { return false }

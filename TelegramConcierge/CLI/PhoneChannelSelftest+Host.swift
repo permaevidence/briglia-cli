@@ -54,19 +54,22 @@ extension PhoneChannelSelftest {
         let savesBefore = world.disk.activity.saves
         do { try await world.service.sendText(chatId: "elsewhere", text: "not for the app chat") } catch { wrongAddress = false }
         wrongAddress = wrongAddress && world.service.snapshot().refusedSends == 1 && world.disk.activity.saves == savesBefore
+        // (Stage S10) Files are sent: with no file host in a test's
+        // configuration (the default: nothing on the network can be
+        // reached), a small one goes through the relays.
         var media = 0
-        do { try await world.service.sendPhoto(chatId: PhoneLinkService.chatId, imageData: Data([1]), caption: nil, mimeType: "image/png") } catch {
-            if (error as? PhoneLinkRefusal) == .notInThisStage { media += 1 }
-        }
+        do { try await world.service.sendPhoto(chatId: PhoneLinkService.chatId, imageData: Data([1]), caption: nil, mimeType: "image/png"); media += 1 } catch {}
         do {
             try await world.service.sendDocument(
                 chatId: PhoneLinkService.chatId, documentData: Data([1]), filename: "a.pdf", caption: nil, mimeType: "application/pdf")
-        } catch {
-            if (error as? PhoneLinkRefusal) == .notInThisStage { media += 1 }
-        }
+            media += 1
+        } catch {}
         try? await world.service.sendText(chatId: PhoneLinkService.chatId, text: "through the channel")
-        let channel = await transportEventually { world.shown() == ["the reply", "through the channel"] }
-        log.check("CX6 the channel: a text to the app chat is delivered; another chat id is refused (counted, not thrown, nothing written); files are refused in this stage",
+        let channel = await transportEventually {
+            let seen = world.shown()
+            return seen.count == 4 && seen[0] == "the reply" && seen[1].hasPrefix("inline ") && seen[2].hasPrefix("inline ") && seen[3] == "through the channel"
+        }
+        log.check("CX6 the channel: a text to the app chat is delivered; another chat id is refused (counted, not thrown, nothing written); files are sent (stage S10: through the relays, with no file host configured)",
                   wrongAddress && media == 2 && channel && world.service.snapshot().refusedSends == 1,
                   "\(wrongAddress) \(media) \(world.shown()) refused \(world.service.snapshot().refusedSends)")
 
