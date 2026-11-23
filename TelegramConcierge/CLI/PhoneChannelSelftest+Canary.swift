@@ -1,5 +1,8 @@
 import BrigliaLink
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 // Stage S9a, `manager-canary` (plan §14.1 row S9a, §15.1 "Keys"): two
 // synthetic keys followed through their whole life. The provider canary
@@ -263,10 +266,23 @@ extension PhoneManagerLab {
         _ = await kpAwait(phone, "cn14o")
         fake.extraHeaders = nil
         let openCached = URLCache.shared.cachedResponse(for: URLRequest(url: URL(string: fake.base + "/srv-open/v1/models")!)) != nil
+        // (Linux: corelibs Foundation's shared URL cache kept no cacheable
+        // reply in the S9a round-1 probe, the keyless control included, so
+        // "not kept" would prove nothing there. CN14 then reports itself as
+        // not run instead of passing on an empty observation. Only there:
+        // on Darwin a missing control is a failure, never a skip.)
+        var skipped = false
+        #if canImport(FoundationNetworking)
+        skipped = !openCached
+        #endif
+        if skipped {
+            print("· CN14 not run on this platform: the shared URL cache kept no cacheable reply, not even the keyless control (keyed reply cached \(keyedCached)); the observation would prove nothing")
+        } else {
         log.check("CN14 a `server_check` whose server lists the key as a model in a cacheable reply: answered `checked` without that model; the reply is not kept by the process's URL cache (a keyless cacheable reply is, the control), the key is in no file (this process's cache folders included) and in nothing the phone was shown",
                   check14?.code == "checked" && !keyedCached && openCached && files14.allowed.isEmpty && files14.other.isEmpty && !shown14.contains(cached)
                     && fake.requests.contains { $0.target.hasSuffix("/srv-echo/v1/models") && FakeProviderAnswers.key($0) == cached },
                   "\(String(describing: check14)) keyed reply cached \(keyedCached) keyless control cached \(openCached) files \(files14) cache roots \(cacheRoots.map(\.lastPathComponent))")
+        }
         await kpClean(saved)
     }
 }
