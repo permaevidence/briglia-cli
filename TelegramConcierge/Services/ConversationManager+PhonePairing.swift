@@ -81,7 +81,13 @@ extension ConversationManager {
     nonisolated static func phoneLinkProductionConfiguration() -> PhoneLinkService.Configuration {
         var configuration = PhoneLinkService.Configuration()
         let lab = phoneLabRelays()
-        guard !lab.isEmpty else { return configuration }
+        guard !lab.isEmpty else {
+            // (Stage S10) The file hosts: production only. A lab (loopback
+            // relays) keeps the default of no host at all.
+            configuration.blobEndpoint = { try? BlobEndpoint(url: $0) }
+            configuration.blobHosts = nil
+            return configuration
+        }
         let canonical = Set(lab.compactMap { try? RelayEndpoint(loopback: $0).text })
         configuration.endpoint = { address in
             if let endpoint = try? RelayEndpoint(address: address) { return endpoint }

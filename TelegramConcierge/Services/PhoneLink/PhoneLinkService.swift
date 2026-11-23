@@ -263,12 +263,15 @@ final class PhoneLinkService: ChatChannel {
         /// Production: `wss://` with the system trust store, nothing else.
         var endpoint: @Sendable (String) -> RelayEndpoint? = { try? RelayEndpoint(address: $0) }
         /// Stage S10: how a file host or a file URL becomes an endpoint.
-        /// Production: `https://` with the system trust store, no private
-        /// address (`BlobEndpoint`).
-        var blobEndpoint: @Sendable (String) -> BlobEndpoint? = { try? BlobEndpoint(url: $0) }
-        /// Stage S10: the file hosts, in place of the user's own and the
-        /// default list (selftests: the fake hosts). Nil in production.
-        var blobHosts: [String]?
+        /// By default nothing: a configuration made for a test or a lab
+        /// can never reach a host on the network. Production
+        /// (`phoneLinkProductionConfiguration`): `https://` with the system
+        /// trust store, no private address (`BlobEndpoint`).
+        var blobEndpoint: @Sendable (String) -> BlobEndpoint? = { _ in nil }
+        /// Stage S10: the file hosts. By default none (a test or a lab:
+        /// a file goes through the relays or is refused). Nil: the
+        /// user's own, then the default list (production only).
+        var blobHosts: [String]? = []
         var blobTiming = BlossomClient.Timing()
     }
 
