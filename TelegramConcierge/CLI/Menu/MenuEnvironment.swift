@@ -410,13 +410,25 @@ struct MenuEnvironment {
 
     /// Asks a server which models it serves, with its API key when it needs
     /// one. Short timeout: the page offers the answer as a list to pick from.
+    /// A model list asked WITH a key goes through this session: no URL
+    /// cache, so neither the request nor a reply that repeats the key is
+    /// kept by the process's shared cache (S9a round 1, Codex note; CN14).
+    /// Created once and never deallocated (see SharedURLSession: a
+    /// deallocated session can crash corelibs Foundation on Linux).
+    static let uncachedKeyedSession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: configuration)
+    }()
+
     static func listLocalModels(baseURL: String, apiKey: String?) async -> Result<[String], MenuLocalModelsError> {
         guard let base = MenuEnvironment.localBase(baseURL), let url = URL(string: base + "/models") else { return .failure(.badAddress) }
         var request = URLRequest(url: url)
         request.timeoutInterval = 8
         if let apiKey { request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization") }
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await (apiKey == nil ? URLSession.shared : uncachedKeyedSession).data(for: request)
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             return interpretModels(data: data, status: status)
         } catch {
