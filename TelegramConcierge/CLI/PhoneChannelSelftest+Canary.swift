@@ -269,11 +269,13 @@ extension PhoneManagerLab {
         // (Linux: corelibs Foundation's shared URL cache kept no cacheable
         // reply in the S9a round-1 probe, the keyless control included, so
         // "not kept" would prove nothing there. CN14 then reports itself as
-        // not run instead of passing on an empty observation. Only there:
-        // on Darwin a missing control is a failure, never a skip.)
+        // not run instead of passing on an empty observation. Only there,
+        // and only when NEITHER reply is cached: a keyed reply that is
+        // cached fails on every platform; on Darwin a missing control is a
+        // failure, never a skip.)
         var skipped = false
         #if canImport(FoundationNetworking)
-        skipped = !openCached
+        skipped = !openCached && !keyedCached
         #endif
         if skipped {
             print("· CN14 not run on this platform: the shared URL cache kept no cacheable reply, not even the keyless control (keyed reply cached \(keyedCached)); the observation would prove nothing")
