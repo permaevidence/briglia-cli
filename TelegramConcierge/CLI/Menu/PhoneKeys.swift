@@ -237,6 +237,17 @@ struct PhoneKeys {
         return text.contains(secret) ? nil : text
     }
 
+    /// Whether a text field of a request carries a key already saved for
+    /// the entry it changes (Codex S9a round 1, C2): it would be sent as
+    /// text in the check and saved and shown as text. A saved key of eight
+    /// characters or more is refused anywhere in the field; a shorter one
+    /// only as the whole field, so an ordinary name or model is not refused
+    /// for containing a short word that happens to be a saved key.
+    nonisolated static func carries(_ text: String, _ saved: String?) -> Bool {
+        guard let saved, !saved.isEmpty else { return false }
+        return saved.count >= 8 ? text.contains(saved) : text == saved
+    }
+
     private static func checkpoint(_ validity: PhoneRequestValidity) -> () throws -> Void {
         { if !validity.isValid { throw SetupAPICore.CheckpointRevoked("the phone request lost its authority") } }
     }
@@ -273,8 +284,9 @@ struct PhoneKeys {
             return value.isEmpty ? nil : value
         }()
         let requested = request.text("model")
-        // The key typed into another field would be saved and shown as text.
-        if let requested, requested.contains(key) { return .refused("bad_request") }
+        // The key typed into another field would be saved and shown as text;
+        // so would the key this one replaces (C2).
+        if let requested, requested.contains(key) || Self.carries(requested, store[credentialKey]) { return .refused("bad_request") }
         let model: String
         switch profile {
         case .opencode:
@@ -309,8 +321,13 @@ struct PhoneKeys {
         guard validity.isValid else { return .refused("revoked") }
         // The section the menu prepares for that key (`saveProviderKey` /
         // `saveProvider`), except that adding a key never switches to it.
-        let isActive = store[ProviderProfiles.activeProfileKey] == profile.rawValue
-        var section: [String: Any] = ["profile": profile.rawValue, "api_key": key, "model": model, "activate": isActive]
+        // Whether a replacement re-activates (so the key reaches the runtime
+        // slots of the provider in use) is decided inside the preparation,
+        // from the store it captures (C1, below), never from this earlier
+        // read: the route may have moved during the check. A provider
+        // without a key cannot be the one in use (`isConfigured`), so a
+        // first key never activates.
+        var section: [String: Any] = ["profile": profile.rawValue, "api_key": key, "model": model, "activate": false]
         let storedEffort: String? = {
             let key: String
             switch profile {
@@ -357,6 +374,7 @@ struct PhoneKeys {
             // reads here becomes the change's preconditions.
             let now = KeychainHelper.load(key: credentialKey) ?? ""
             if !replace, !now.isEmpty { return SetupAPICore.errorResponse(code: "exists", message: "") }
+            var prepared = section
             if replace {
                 var entry: [String: String] = [:]
                 for name in PhoneProviderEntry.keys(profile) { if let value = KeychainHelper.load(key: name) { entry[name] = value } }
@@ -364,8 +382,13 @@ struct PhoneKeys {
                 guard PhoneProviderEntry.revision(profile, store: entry) == expected else {
                     return SetupAPICore.errorResponse(code: "stale", message: "")
                 }
+                // C1: the provider in use, read from the captured store; the
+                // read is one of the change's preconditions, so a route that
+                // moves after the preparation refuses the change (`stale`)
+                // at the writer's commit or when a waiting change applies.
+                prepared["activate"] = ProviderProfiles.activeProfile() == profile
             }
-            return await SetupAPICore.apply(["provider": section], ownsLease: true, checkpoint: Self.checkpoint(validity))
+            return await SetupAPICore.apply(["provider": prepared], ownsLease: true, checkpoint: Self.checkpoint(validity))
         }
         switch outcome {
         case .failed(let code):
@@ -415,6 +438,11 @@ struct PhoneKeys {
         } else if list.count >= ProviderServers.maxServers {
             return .refused("servers_full")
         }
+        // The key saved for the server being edited, typed into a text field
+        // (C2): a keyless edit would send it as text in the check and save
+        // and show it as text. Checked against the address as typed and as
+        // normalised.
+        if [name, rawAddress, base, model].contains(where: { Self.carries($0, existing?.apiKey) }) { return .refused("bad_request") }
         if ProviderServers.nameProblem(name, in: list, excluding: existing?.id) != nil { return .refused("bad_name") }
         // The key the check is made with: the typed one, else (an edit to
         // the same address) the saved one, read with its address in the
