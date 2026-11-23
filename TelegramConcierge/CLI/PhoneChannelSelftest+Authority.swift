@@ -335,9 +335,12 @@ extension PhoneManagerLab {
         await transportPause(0.8)
         let fresh = label == "ST1" ? service.stateCountsForTesting.answered - answeredBefore : 0
         // (S9a stress: the host counts an answer when it makes it; the phone
-        // may not have it yet on a loaded Mac. Wait until every answer the
-        // new link made has reached the phone, so a leaked held copy still
-        // shows as one more `state`, never as a negative count.)
+        // may not have it yet on a loaded Mac, so wait for it. A `state` is
+        // unnumbered and sent once (no retransmission; the phone asks again),
+        // so an answer the restarted link made may never arrive: the phone
+        // can hold FEWER than `fresh`, never more. The held copy's fate is
+        // the drop counter (`counted`): a leaked copy is answered instead of
+        // dropped, and would be inside `fresh` too.)
         if fresh > 0 {
             _ = await transportEventually(10) { self.sgNotices(phone).filter { $0.type == .state && $0.text("id") == id }.count >= fresh }
             await transportPause(0.3)
@@ -347,7 +350,7 @@ extension PhoneManagerLab {
         let what = ["ST1": "the phone link is stopped and recovered", "ST2": "a wipe raises the generation",
                     "ST3": "its phone is removed and another one paired"][label] ?? label
         log.check("\(label) a `state_get` whose answer is read while \(what) is not answered: no `state` reaches any phone and the host counts it as dropped",
-                  held && done && counted && states == 0, "held \(held) done \(done) counted \(counted) states not from a new link \(states) new link's answers \(fresh)")
+                  held && done && counted && (label == "ST1" ? states <= 0 : states == 0), "held \(held) done \(done) counted \(counted) states not from a new link \(states) new link's answers \(fresh)")
     }
 
     /// UP1–UP3: `/unpair` from the phone takes the erase only as the
