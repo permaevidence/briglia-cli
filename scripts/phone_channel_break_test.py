@@ -56,6 +56,7 @@ MENUWORKFLOWSIWC = "TelegramConcierge/CLI/Menu/MenuWorkflow+SIWC.swift"
 SETTINGSWRITER = S + "Settings/SettingsWriter.swift"
 MULTI = S + "ConversationManager+MultiAssistant.swift"
 KEYS = "TelegramConcierge/CLI/Menu/PhoneKeys.swift"
+MENUENV = "TelegramConcierge/CLI/Menu/MenuEnvironment.swift"
 COMMAND = "__phone-channel-selftest"
 
 ENTRY = "        guard started else { return .refused(.stopped) }\n        guard usable(), var link = machine else { return .refused(.filesNotKnown) }\n"
@@ -1107,7 +1108,7 @@ BREAKS = [
      '                guard PhoneProviderEntry.revision(profile, store: entry) == expected else {\n                    return SetupAPICore.errorResponse(code: "stale", message: "")\n                }\n',
      '                _ = entry\n', 'manager-keys'),
     ("N136 adding a key switches Briglia to that provider", 'KA1', KEYS,
-     '"model": model, "activate": isActive]', '"model": model, "activate": true]', 'manager-keys'),
+     '"model": model, "activate": false]', '"model": model, "activate": true]', 'manager-keys'),
     ("N137 a server edit whose revision is not the server's is checked and saved (the edit's basis at the preparation's start gone)", 'SV3', KEYS,
      '            guard existing.baseURL == expectedAddress, PhoneProviderEntry.revision(existing) == expectedRevision else {\n                return .refused("stale")\n            }\n',
      '            _ = existing\n', 'manager-servers'),
@@ -1124,7 +1125,7 @@ BREAKS = [
     ("N142 the request's authority is not carried to the settings writer's decision point", 'AK2', KEYS,
      'commit(change, stillValid: { try still.call() })', 'commit(change, stillValid: nil)', 'manager-keyreplay'),
     ("N143 replacing the key of the provider in use leaves the old key in its runtime slots", 'KR4', KEYS,
-     '"model": model, "activate": isActive]', '"model": model, "activate": false]', 'manager-keys'),
+     '                prepared["activate"] = ProviderProfiles.activeProfile() == profile\n', '                prepared["activate"] = false\n', 'manager-keys'),
     ("N144 a provider request with a key is settled as a numbered one, and one without as a recorded one (the two finishes swapped)", 'SV1', SERVICE,
      '        let effects = item.receipts.isEmpty\n            ? link.finishRequest(', '        let effects = !item.receipts.isEmpty\n            ? link.finishRequest(', 'manager-servers'),
     ("N145 a key the provider refused is saved all the same", 'KA2', KEYS,
@@ -1140,6 +1141,22 @@ BREAKS = [
     ("N148 a stale `state` is counted as dropped but delivered all the same (ST1's upper bound)", 'ST1', SERVICE,
      '            statesDropped += 1\n            return\n',
      '            statesDropped += 1\n            if let state, let link = machine, let effects = try? link.unnumbered(state, to: context.device, now: clock.now()) { for case .transmit(let transmission) in effects { set?.transmit(transmission) } }\n            return\n', 'manager-authority'),
+    # S9a correction round 1 (Codex round 1: C1, C2, the cacheable model list).
+    ("N149 a key replacement decides re-activation from the store read before its check (C1 reverted)", 'KC1', KEYS,
+     '                prepared["activate"] = ProviderProfiles.activeProfile() == profile\n',
+     '                prepared["activate"] = store[ProviderProfiles.activeProfileKey] == profile.rawValue\n', 'manager-keys'),
+    ("N151 a server edit's text fields are not checked against the server's saved key (C2 reverted)", 'KS1', KEYS,
+     '        if [name, rawAddress, base, model].contains(where: { Self.carries($0, existing?.apiKey) }) { return .refused("bad_request") }\n',
+     '', 'manager-servers'),
+    ("N152 a key replacement's model is not checked against the key it replaces (C2 reverted)", 'KS3', KEYS,
+     'requested.contains(key) || Self.carries(requested, store[credentialKey])',
+     'requested.contains(key)', 'manager-keys'),
+    ("N153 a server edit's name is not checked against the saved key (only address and model)", 'KS2', KEYS,
+     '[name, rawAddress, base, model].contains(where:',
+     '[rawAddress, base, model].contains(where:', 'manager-servers'),
+    ("N154 a model list asked with a key goes through the shared, caching URL session again", 'CN14', MENUENV,
+     '(apiKey == nil ? URLSession.shared : uncachedKeyedSession).data(for: request)',
+     'URLSession.shared.data(for: request)', 'manager-canary'),
 ]
 
 
