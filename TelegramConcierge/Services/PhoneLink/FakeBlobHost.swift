@@ -28,6 +28,9 @@ final class FakeBlobHost: @unchecked Sendable {
         var redirectTo: String?
         /// Downloads claim this Content-Length and send the blob.
         var claimedLength: Int?
+        /// Answers carry no Content-Length (the encoder sends them chunked):
+        /// only the size of what arrives tells how large a body is.
+        var omitLength = false
     }
 
     struct Request: Sendable, Equatable {
@@ -129,6 +132,7 @@ final class FakeBlobHost: @unchecked Sendable {
             record(200)
             var headers: [(String, String)] = [("Content-Type", "application/octet-stream")]
             if let claimed = faults.claimedLength { headers.append(("X-Claimed-Length", String(claimed))) }
+            if faults.omitLength { headers.append(("X-Omit-Length", "1")) }
             return (200, headers, bytes)
         case (.DELETE, _):
             guard let signer = try? BlossomAuth.check(header: authorization, .delete, sha256Hex: name, now: now()) else {
@@ -170,9 +174,11 @@ private final class FakeBlobHandler: ChannelInboundHandler, @unchecked Sendable 
             guard let head else { return }
             let answer = host.answer(head, body)
             var response = HTTPResponseHead(version: .http1_1, status: HTTPResponseStatus(statusCode: answer.status))
-            for (name, value) in answer.headers where name != "X-Claimed-Length" { response.headers.add(name: name, value: value) }
+            for (name, value) in answer.headers where name != "X-Claimed-Length" && name != "X-Omit-Length" { response.headers.add(name: name, value: value) }
             if let claimed = answer.headers.first(where: { $0.0 == "X-Claimed-Length" })?.1 {
                 response.headers.add(name: "Content-Length", value: claimed)
+            } else if answer.headers.contains(where: { $0.0 == "X-Omit-Length" }) {
+                response.headers.add(name: "Transfer-Encoding", value: "chunked")
             } else {
                 response.headers.add(name: "Content-Length", value: String(answer.body.count))
             }

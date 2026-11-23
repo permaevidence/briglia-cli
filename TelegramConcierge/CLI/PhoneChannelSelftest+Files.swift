@@ -136,8 +136,20 @@ extension PhoneChannelSelftest {
         }
         var whole: BlobHTTP.Response?
         if let target { whole = try? await BlobHTTP.exchange(.GET, target, maximumBody: 5_000, timeoutSeconds: 5, group: group) }
-        log.check("FB7 a body one byte over the cap is refused while it arrives; at the cap it is whole",
-                  capped == .tooLarge && whole?.status == 200 && whole?.body == blob, "\(String(describing: capped))")
+        // The same with no Content-Length (chunked): only what arrives counts.
+        var chunkedFaults = FakeBlobHost.Faults()
+        chunkedFaults.omitLength = true
+        host.faults = chunkedFaults
+        var streamed: BlobHTTP.Failure?
+        if let target {
+            do { _ = try await BlobHTTP.exchange(.GET, target, maximumBody: 4_999, timeoutSeconds: 5, group: group) } catch { streamed = error as? BlobHTTP.Failure }
+        }
+        var streamedWhole: BlobHTTP.Response?
+        if let target { streamedWhole = try? await BlobHTTP.exchange(.GET, target, maximumBody: 5_000, timeoutSeconds: 5, group: group) }
+        host.faults = FakeBlobHost.Faults()
+        log.check("FB7 a body one byte over the cap is refused: from its Content-Length, and (sent chunked, with none) while it arrives; at the cap it is whole both ways",
+                  capped == .tooLarge && whole?.status == 200 && whole?.body == blob && streamed == .tooLarge && streamedWhole?.body == blob,
+                  "\(String(describing: capped)) \(String(describing: streamed)) \(streamedWhole?.body.count ?? -1)")
         var faults = host.faults
         faults.claimedLength = 60_000_000
         host.faults = faults
