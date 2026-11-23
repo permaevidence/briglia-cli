@@ -1,5 +1,8 @@
 import BrigliaLink
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 // Stage S9b groups of `__phone-channel-selftest` (plan §3.4 the Sign in with
 // ChatGPT exception, §3.9 `siwc`, `chatgpt_computer_login`, `remove`, §14.1
