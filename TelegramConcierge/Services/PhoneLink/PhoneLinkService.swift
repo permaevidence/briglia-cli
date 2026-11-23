@@ -863,7 +863,6 @@ final class PhoneLinkService: ChatChannel {
         let sent = await blobs.send(sealed, mid: mid, hosts: hosts, client: blobClient, now: { self.clock.now().milliseconds })
         let body: LinkEnvelope.Body
         switch sent {
-        case .failure(.tooLarge): try refuse(.tooLarge)
         case .failure(.noHost): try refuse(.noHost)
         case .failure(.storage): try refuse(.notNow)
         case .success(.uploaded(let urls)):

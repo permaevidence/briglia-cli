@@ -155,7 +155,6 @@ final class PhoneBlobs {
     }
 
     enum SendFailure: Error, Equatable {
-        case tooLarge
         /// No host took it and it is too large for the relays.
         case noHost
         /// The record file cannot be read or written.
@@ -165,7 +164,7 @@ final class PhoneBlobs {
     /// Stores a sealed file and uploads it to `copies` hosts of `hosts`, in
     /// order. The record exists before the first upload is tried.
     func send(_ sealed: BlobCipher.Sealed, mid: String, hosts: [String], client: BlossomClient, now: @MainActor () -> Int64) async -> Result<Sent, SendFailure> {
-        guard sealed.stored.count <= BlossomClient.maximumStoredBytes else { return .failure(.tooLarge) }
+        // (The 50 MB cap is the caller's, before anything is encrypted.)
         guard case .known(var list) = records else { return .failure(.storage) }
         let sha = sealed.storedSHA256
         sending.insert(sha)
