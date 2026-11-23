@@ -194,6 +194,45 @@ extension PhoneManagerLab {
                   name?.code == "bad_request" && fake.requests.count == checks && auStore() == store && !leaked(),
                   "\(String(describing: name)) requests \(checks)→\(fake.requests.count) shown \(phone.reports.shown.contains { $0.text.contains(k) })")
 
+        // KS4: a saved key of 8 characters or more inside a longer field.
+        let now4 = (ProviderServers.list() ?? []).first { $0.id == server.id } ?? server
+        store = auStore()
+        checks = fake.requests.count
+        await kpSend(phone, kpServerSave("ks4", name: now4.name, address: keyed, model: "x-" + k + "-q4", server: server.id,
+                                         expectAddress: keyed, expectRevision: PhoneProviderEntry.revision(now4)))
+        let inside = await kpAwait(phone, "ks4")
+        log.check("KS4 (C2, the substring rule) a saved key of 8 characters or more anywhere inside a longer model: `bad_request` before any check; nothing saved and the key in no answer",
+                  inside?.code == "bad_request" && fake.requests.count == checks && auStore() == store && !leaked(),
+                  "\(String(describing: inside)) requests \(checks)→\(fake.requests.count)")
+
+        // KS5, KS6: a saved key SHORTER than 8 characters (a server that
+        // accepts any key: the fake's open path). Refused as the whole field;
+        // accepted inside a longer field: the trade-off, on purpose, so an
+        // ordinary model or name is not refused for containing a short word
+        // that happens to be a saved key.
+        let open = fake.base + "/srv-open/v1"
+        let short = "ab" + String(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(4))
+        await kpSend(phone, kpServerSave("ks5a", name: "Short key", address: open, key: short))
+        let savedShort = await kpAwait(phone, "ks5a")
+        guard let shortServer = (ProviderServers.list() ?? []).first(where: { $0.name == "Short key" }), shortServer.apiKey == short else {
+            log.check("KS5 a server with a short saved key", false, "\(String(describing: savedShort))"); await sgRestore(saved); return
+        }
+        store = auStore()
+        checks = fake.requests.count
+        await kpSend(phone, kpServerSave("ks5", name: "Short key", address: open, model: short, server: shortServer.id,
+                                         expectAddress: open, expectRevision: PhoneProviderEntry.revision(shortServer)))
+        let whole = await kpAwait(phone, "ks5")
+        log.check("KS5 (C2, the short-key rule) a saved key shorter than 8 characters as the whole model: `bad_request` before any check; nothing saved",
+                  short.count < 8 && whole?.code == "bad_request" && fake.requests.count == checks && auStore() == store,
+                  "\(String(describing: whole)) requests \(checks)→\(fake.requests.count)")
+        let contained = "llama-" + short + "-q4"
+        await kpSend(phone, kpServerSave("ks6", name: "Short key", address: open, model: contained, server: shortServer.id,
+                                         expectAddress: open, expectRevision: PhoneProviderEntry.revision(shortServer)))
+        let accepted = await kpAwait(phone, "ks6")
+        let after6 = (ProviderServers.list() ?? []).first { $0.id == shortServer.id }
+        log.check("KS6 (control: the documented trade-off) the same short saved key only inside a longer model: accepted (`applied`, saved with that model), so an ordinary model is not refused for containing a short saved key",
+                  accepted?.code == "applied" && after6?.model == contained && after6?.apiKey == short,
+                  "\(String(describing: accepted))")
         await sgRestore(saved)
     }
 }
