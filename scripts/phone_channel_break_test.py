@@ -1157,6 +1157,10 @@ BREAKS = [
     ("N154 a model list asked with a key goes through the shared, caching URL session again", 'CN14', MENUENV,
      '(apiKey == nil ? URLSession.shared : uncachedKeyedSession).data(for: request)',
      'URLSession.shared.data(for: request)', 'manager-canary'),
+    ("N150 a saved key of 8+ characters is refused only as the whole field, not inside a longer one (the substring branch gone)", 'KS4', KEYS,
+     'return saved.count >= 8 ? text.contains(saved) : text == saved', 'return text == saved', 'manager-servers'),
+    ("N155 the short-key threshold lowered: a short saved key inside a longer field is refused too", 'KS6', KEYS,
+     'return saved.count >= 8 ? text.contains(saved) : text == saved', 'return saved.count >= 4 ? text.contains(saved) : text == saved', 'manager-servers'),
 ]
 
 
