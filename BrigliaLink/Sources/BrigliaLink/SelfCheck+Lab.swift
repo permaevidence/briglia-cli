@@ -205,6 +205,8 @@ final class LabAssistant {
             return carrier(item, text, lab)
         case .file(let description, _):
             return carrier(item, "file " + description.url, lab)
+        case .inlineFile(let description, let data, _):
+            return carrier(item, "inline " + description.encryptedSHA256 + " " + String(data.utf8.count), lab)
         case .request(let message):
             if item.requestClass == .inquiry || item.requestClass == .secretInquiry {
                 guard let reply = try? ControlMessage(.state, [
@@ -343,6 +345,7 @@ final class LabPhone {
         switch body {
         case .chat(let text): return text
         case .file(let description): return "file " + description.url
+        case .inlineFile(let description, let data): return "inline " + description.encryptedSHA256 + " " + String(data.utf8.count)
         case .control(let message): return message.encoded()
         }
     }

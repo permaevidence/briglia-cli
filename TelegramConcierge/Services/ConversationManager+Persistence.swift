@@ -680,6 +680,9 @@ extension ConversationManager {
         pendingReplyContext = nil
         pendingAttachmentNotes.removeAll()
         persistPendingInboundBuffers()
+        // (Phone channel stage S10) the files of a phone that waited for
+        // their text: their files are deleted with the rest.
+        if let problem = discardPhoneMediaAfterReplacement() { failures.append(problem) }
         setPendingContinuation(nil)
         parkedOutbound.removeAll()
         retireVisibilityNoticesForWipe()
@@ -1353,6 +1356,9 @@ extension ConversationManager {
         // (S7 correction round 4: a record of phone questions refers to the
         // conversation that was replaced.)
         discardPhoneRecordAfterReplacement()
+        // (Stage S10) The files that waited for their text referred to the
+        // folders the import replaced.
+        _ = discardPhoneMediaAfterReplacement()
         // No post-apply watcher mutation: the reloaded reminders.json IS
         // the staged file prepareStagedReminders already rebased and
         // quarantined (with checked persistence) before the barrier ran.

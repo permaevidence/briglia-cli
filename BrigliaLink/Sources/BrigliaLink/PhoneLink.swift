@@ -24,6 +24,10 @@ public struct ShownEntry: Sendable {
     /// The entry's number (its last, for a text that came in parts). The
     /// app stores the entry under it and reports it with `stored`.
     public let number: Int64
+    /// A file's `name` and `as` tags (stage S10). The app reports a file
+    /// with `stored` only once its bytes are fetched, checked and kept.
+    public var fileName: String? = nil
+    public var fileClass: LinkEnvelope.FileClass? = nil
 }
 
 public enum PhoneEffect: Sendable {
@@ -711,13 +715,24 @@ public struct PhoneLink {
             delivered = number
             guard let messageID = envelope.messageID else { continue }
             func entry(_ body: LinkEnvelope.Body) -> PhoneEffect {
-                .show(ShownEntry(
+                var shown = ShownEntry(
                     body: body, messageID: messageID, role: envelope.role, originDevice: envelope.originDevice,
-                    attachedTo: envelope.attachedTo, sentAt: envelope.sentAt, number: number))
+                    attachedTo: envelope.attachedTo, sentAt: envelope.sentAt, number: number)
+                shown.fileName = envelope.fileName
+                shown.fileClass = envelope.fileClass
+                return .show(shown)
             }
             if case .chat(let text) = envelope.body, let part = envelope.part {
                 if case .complete(let whole, _) = assembler.take(part, text: text, number: number) {
                     effects.append(entry(.chat(whole)))
+                }
+                continue
+            }
+            if case .inlineFile(let description, let data) = envelope.body, let part = envelope.part {
+                // (Stage S10) A group is of one kind: a text's part does not
+                // continue a file's group, nor the other way round.
+                if case .complete(let whole, _) = assembler.take(part, text: data, number: number, file: true) {
+                    effects.append(entry(.inlineFile(description, whole)))
                 }
                 continue
             }
@@ -748,11 +763,25 @@ public struct PhoneLink {
     /// A text or a file from the user: numbered in the current
     /// generation, saved, then transmitted, and transmitted again until
     /// the assistant answers.
+    ///
+    /// Stage S10: a file carries its name and class; an inline file is
+    /// split like a text. `itemID`, when given, is the item's id (a file
+    /// is uploaded before it is composed, and a text's files name the
+    /// text's id in `of` before the text is written): a token of at most
+    /// 64 bytes.
     public mutating func compose(
-        _ body: LinkEnvelope.Body, attachedTo: String? = nil, now: LinkTime, entropy: inout some LinkEntropySource
+        _ body: LinkEnvelope.Body, attachedTo: String? = nil, now: LinkTime, entropy: inout some LinkEntropySource,
+        itemID chosen: String? = nil, fileName: String? = nil, fileClass: LinkEnvelope.FileClass? = nil
     ) throws -> [PhoneEffect] {
         if case .control = body { throw LinkFailure.transport }
-        return try enqueue(body, itemID: LinkHex.encode(entropy.nextBytes(8)), attachedTo: attachedTo, now: now)
+        if let chosen {
+            guard LinkText.isToken(chosen, maximumBytes: 64), !document.items.contains(where: { LinkText.same($0.itemID, chosen) }) else {
+                throw LinkFailure.transport
+            }
+        }
+        return try enqueue(
+            body, itemID: chosen ?? LinkHex.encode(entropy.nextBytes(8)), attachedTo: attachedTo, now: now,
+            fileName: fileName, fileClass: fileClass)
     }
 
     /// A typed request. A mutation without a secret is numbered and kept
@@ -783,16 +812,27 @@ public struct PhoneLink {
         return [effect]
     }
 
-    private mutating func enqueue(_ body: LinkEnvelope.Body, itemID: String, attachedTo: String?, now: LinkTime) throws -> [PhoneEffect] {
+    private mutating func enqueue(
+        _ body: LinkEnvelope.Body, itemID: String, attachedTo: String?, now: LinkTime,
+        fileName: String? = nil, fileClass: LinkEnvelope.FileClass? = nil
+    ) throws -> [PhoneEffect] {
         // Nothing is written while erasing is owed: the erase would take
         // it with the old chat.
         guard phase == .paired, document.duties.isEmpty else { throw LinkFailure.notReady }
-        var envelope = LinkEnvelope(body: body, sentAt: now, messageID: itemID, generation: document.generation, attachedTo: attachedTo)
+        var envelope = LinkEnvelope(
+            body: body, sentAt: now, messageID: itemID, generation: document.generation, attachedTo: attachedTo,
+            fileName: fileName, fileClass: fileClass)
         var next = document
         var added: [Item] = []
         do {
             var pieces: [String?] = [nil]
-            if case .chat(let text) = body {
+            var splittable: String?
+            switch body {
+            case .chat(let text): splittable = text
+            case .inlineFile(_, let data): splittable = data
+            case .file, .control: splittable = nil
+            }
+            if let text = splittable {
                 // Measured with the acknowledgement tag every transmission adds, at its widest.
                 var measured = envelope
                 measured.acknowledges = LinkNumber.maximum
@@ -800,7 +840,10 @@ public struct PhoneLink {
             }
             for (offset, piece) in pieces.enumerated() {
                 if let piece {
-                    envelope.body = .chat(piece)
+                    switch body {
+                    case .inlineFile(let description, _): envelope.body = .inlineFile(description, piece)
+                    default: envelope.body = .chat(piece)
+                    }
                     envelope.part = pieces.count > 1 ? LinkEnvelope.Part(index: offset + 1, count: pieces.count, group: itemID) : nil
                 }
                 let tags = try envelope.sharedTags()

@@ -121,13 +121,25 @@ extension AssistantLink {
     ) -> [AssistantEffect] {
         let envelope = opened.envelope
         func item(_ kind: InboundItem.Kind, _ numbers: [Int64], carrier: Bool, requestClass: RequestClass? = nil) -> InboundItem {
-            InboundItem(
+            var made = InboundItem(
                 device: opened.signer, kind: kind, itemID: itemID, sentAt: envelope.sentAt,
                 receipts: numbers.map { ReceiptKey(device: key.device, generation: key.generation, number: $0) },
                 carrierID: carrier ? LinkIdentity.carrierID(device: key.device, generation: key.generation, itemID: itemID) : nil,
                 requestClass: requestClass)
+            made.fileName = envelope.fileName
+            made.fileClass = envelope.fileClass
+            return made
         }
-        if case .chat(let text) = envelope.body, envelope.part != nil {
+        // A part of a text, or (stage S10) of an inline file. The piece is
+        // kept with a mark of what it is a piece of ("c" text, "f" file):
+        // a group whose pieces are not all of one kind is refused whole.
+        var piece: (mark: String, text: String)?
+        switch envelope.body {
+        case .chat(let text) where envelope.part != nil: piece = ("c", text)
+        case .inlineFile(_, let data) where envelope.part != nil: piece = ("f", data)
+        default: piece = nil
+        }
+        if let (mark, text) = piece {
             // A part: its text is kept until every part of its group is
             // there, in whatever order they come (after a restart the
             // texts come back with the phone's resends). A handler exists
@@ -136,9 +148,10 @@ extension AssistantLink {
             case .broken:
                 return refuseBroken(around: key, now: now)
             case .possible(let numbers):
-                pieces[key.device, default: [:]][key.number] = text
+                pieces[key.device, default: [:]][key.number] = mark + text
                 let held = numbers.compactMap { pieces[key.device]?[$0] }
-                guard held.reduce(0, { $0 + $1.utf8.count }) <= LinkChunks.maximumGroupBytes else {
+                guard held.reduce(0, { $0 + $1.utf8.count - 1 }) <= LinkChunks.maximumGroupBytes,
+                      held.allSatisfy({ $0.utf8.first == mark.utf8.first }) else {
                     // Too long to be one text: refused whole.
                     for number in numbers { pieces[key.device]?[number] = nil }
                     let keys = numbers.map { ReceiptKey(device: key.device, generation: key.generation, number: $0) }
@@ -152,7 +165,11 @@ extension AssistantLink {
                     pieces[key.device]?[number] = nil
                     live.insert(ReceiptKey(device: key.device, generation: key.generation, number: number))
                 }
-                return [.process(item(.chat(held.joined()), numbers, carrier: true))]
+                let whole = held.map { String($0.dropFirst()) }.joined()
+                if case .inlineFile(let description, _) = envelope.body {
+                    return [.process(item(.inlineFile(description, base64: whole, attachedTo: envelope.attachedTo), numbers, carrier: true))]
+                }
+                return [.process(item(.chat(whole), numbers, carrier: true))]
             }
         }
         live.insert(key)
@@ -161,6 +178,8 @@ extension AssistantLink {
             return [.process(item(.chat(text), [key.number], carrier: true))]
         case .file(let description):
             return [.process(item(.file(description, attachedTo: envelope.attachedTo), [key.number], carrier: true))]
+        case .inlineFile(let description, let data):
+            return [.process(item(.inlineFile(description, base64: data, attachedTo: envelope.attachedTo), [key.number], carrier: true))]
         case .control(let message):
             return [.process(item(.request(message), [key.number], carrier: false, requestClass: message.requestClass))]
         }

@@ -78,17 +78,28 @@ enum LinkMeasure {
     /// The pieces of a chat text whose envelope is `envelope` (its `part`
     /// is ignored and measured at its widest).
     static func pieces(of text: String, envelope: LinkEnvelope) throws -> [String] {
+        if case .inlineFile(let description, _) = envelope.body {
+            // (Stage S10) The tags do not depend on the data: measured with
+            // a one-character stand-in, which every piece replaces.
+            return try pieces(of: text, envelope: envelope, kind: DirectMessage.fileKind, placeholder: .inlineFile(description, "A"))
+        }
+        return try pieces(of: text, envelope: envelope, kind: DirectMessage.chatKind, placeholder: .chat(""))
+    }
+
+    /// The pieces of a text (a chat text, or an inline file's base64) of
+    /// the given kind; `placeholder` is the body whose tags are measured.
+    static func pieces(of text: String, envelope: LinkEnvelope, kind: Int, placeholder: LinkEnvelope.Body) throws -> [String] {
         var whole = envelope
-        whole.body = .chat("")
+        whole.body = placeholder
         whole.part = nil
         var widest = whole
         widest.part = LinkEnvelope.Part(index: LinkChunks.maximumParts, count: LinkChunks.maximumParts, group: envelope.messageID ?? "")
         let wholeTags = try whole.sharedTags()
         let partTags = try widest.sharedTags()
-        if text.utf8.count <= LinkChunks.pieceCeilingBytes, fits(kind: DirectMessage.chatKind, content: text, sharedTags: wholeTags) {
+        if text.utf8.count <= LinkChunks.pieceCeilingBytes, fits(kind: kind, content: text, sharedTags: wholeTags) {
             return [text]
         }
-        return try LinkChunks.split(text) { fits(kind: DirectMessage.chatKind, content: $0, sharedTags: partTags) }
+        return try LinkChunks.split(text) { fits(kind: kind, content: $0, sharedTags: partTags) }
     }
 }
 
@@ -109,6 +120,8 @@ struct ChunkAssembler: Sendable {
     }
 
     private var group: [UInt8] = []
+    /// Stage S10: whether the open group is an inline file's.
+    private var file = false
     private var count = 0
     private var numbers: [Int64] = []
     private var pieces: [String] = []
@@ -120,6 +133,7 @@ struct ChunkAssembler: Sendable {
 
     mutating func reset() {
         group = []
+        file = false
         count = 0
         numbers = []
         pieces = []
@@ -133,13 +147,14 @@ struct ChunkAssembler: Sendable {
         return number == last + 1
     }
 
-    mutating func take(_ part: LinkEnvelope.Part, text: String, number: Int64) -> Step {
+    mutating func take(_ part: LinkEnvelope.Part, text: String, number: Int64, file: Bool = false) -> Step {
         if part.index == 1 {
             reset()
             group = Array(part.group.utf8)
+            self.file = file
             count = part.count
         } else {
-            guard continues(part, number: number) else {
+            guard continues(part, number: number), self.file == file else {
                 reset()
                 return .broken
             }

@@ -12,6 +12,12 @@
 ///     ["part","i/n",<group>] one part of a split text
 ///     ["of", <mid>]         the message a file belongs to
 ///     ["ack", <n>]          the sender's cumulative acknowledgement
+///     ["name", <text>]      kind 15 only: the file's name, for display (stage S10)
+///     ["as", <class>]       kind 15 only: voice | photo | file (stage S10)
+///     ["inline", "1"]       kind 15 only: the relay fallback (stage S10). The
+///                           content is base64 of the encrypted file, not a
+///                           URL; a file larger than one wrap is split with
+///                           `part`, which kind 15 may carry only with this tag
 ///
 /// The schema is closed: a tag this table does not define is refused, a tag
 /// of ours appears at most once, and numbers are plain decimals. `role` and
@@ -28,8 +34,24 @@ public struct LinkEnvelope: Sendable {
     public enum Body: Sendable {
         case chat(String)
         case file(DirectMessage.FileDescription)
+        /// Stage S10, the relay fallback: a file whose encrypted bytes travel
+        /// in the rumor itself, as standard base64 (a part of it when split).
+        /// The description's `url` is `DirectMessage.inlineURL` and it has no
+        /// fallback URLs; on the wire there is no URL at all.
+        case inlineFile(DirectMessage.FileDescription, String)
         case control(ControlMessage)
     }
+
+    /// What a file is to the receiver (stage S10, the `as` tag).
+    public enum FileClass: String, Sendable, CaseIterable {
+        /// A voice note: transcribed by the assistant.
+        case voice
+        case photo
+        case file
+    }
+
+    /// The longest file name the `name` tag carries, in UTF-8 bytes.
+    public static let maximumFileNameBytes = 255
 
     public enum Role: String, Sendable, CaseIterable {
         case assistant, user, notice
@@ -75,11 +97,14 @@ public struct LinkEnvelope: Sendable {
     public var part: Part?
     public var attachedTo: String?
     public var acknowledges: Int64?
+    /// Kind 15 only (stage S10).
+    public var fileName: String?
+    public var fileClass: FileClass?
 
     public init(
         body: Body, sentAt: LinkTime, messageID: String? = nil, number: Int64? = nil, generation: Int64? = nil,
         role: Role? = nil, originDevice: String? = nil, part: Part? = nil, attachedTo: String? = nil,
-        acknowledges: Int64? = nil
+        acknowledges: Int64? = nil, fileName: String? = nil, fileClass: FileClass? = nil
     ) {
         self.body = body
         self.sentAt = sentAt
@@ -91,14 +116,40 @@ public struct LinkEnvelope: Sendable {
         self.part = part
         self.attachedTo = attachedTo
         self.acknowledges = acknowledges
+        self.fileName = fileName
+        self.fileClass = fileClass
     }
 
-    static let ownTags = ["bl", "mid", "seq", "gen", "ts", "role", "dev", "part", "of", "ack"]
+    static let ownTags = ["bl", "mid", "seq", "gen", "ts", "role", "dev", "part", "of", "ack", "name", "as", "inline"]
+
+    /// Whether the body is a file (kind 15), by URL or inline.
+    var isFile: Bool {
+        switch body {
+        case .file, .inlineFile: return true
+        case .chat, .control: return false
+        }
+    }
+
+    /// A file name the `name` tag may carry: 1 to 255 bytes, no control
+    /// character. (What the receiver makes of it is its own matter.)
+    static func plausibleFileName(_ text: String) -> Bool {
+        let bytes = Array(text.utf8)
+        return !bytes.isEmpty && bytes.count <= maximumFileNameBytes && text.unicodeScalars.allSatisfy { $0.value >= 0x20 && $0.value != 0x7f }
+    }
+
+    /// Standard base64 text (RFC 4648 §4, padded): what an inline file's
+    /// content may hold, whole or a piece of it.
+    static func plausibleBase64Piece(_ text: String) -> Bool {
+        !text.isEmpty && text.utf8.allSatisfy { byte in
+            (0x41...0x5a).contains(byte) || (0x61...0x7a).contains(byte) || (0x30...0x39).contains(byte)
+                || byte == 0x2b || byte == 0x2f || byte == 0x3d
+        }
+    }
 
     public var kind: Int {
         switch body {
         case .chat: return DirectMessage.chatKind
-        case .file: return DirectMessage.fileKind
+        case .file, .inlineFile: return DirectMessage.fileKind
         case .control: return LinkEnvelope.controlKind
         }
     }
@@ -107,6 +158,7 @@ public struct LinkEnvelope: Sendable {
         switch body {
         case .chat(let text): return text
         case .file(let description): return description.url
+        case .inlineFile(_, let data): return data
         case .control(let message): return message.encoded()
         }
     }
@@ -122,11 +174,29 @@ public struct LinkEnvelope: Sendable {
     /// The recipient and the number are added per device by `rumor(…)`.
     func sharedTags() throws -> [[String]] {
         var tags: [[String]] = []
-        if case .file(let description) = body {
+        switch body {
+        case .file(let description):
             // The file tags in NIP-17's order, built and checked by the
             // file builder; its own `p` tag is dropped again.
             let probe = try LinkEnvelope.mapped { try DirectMessage.file(description, from: LinkEnvelope.probeKey, to: LinkEnvelope.probeKey, createdAt: 0) }
             tags = Array(probe.tags.dropFirst())
+        case .inlineFile(let description, let data):
+            // The same tags without a URL: no fallback, and the content is
+            // the data (checked here as the reader checks it).
+            guard description.fallbackURLs.isEmpty, LinkText.same(description.url, DirectMessage.inlineURL) else {
+                throw Failure.misplaced("inline")
+            }
+            guard LinkEnvelope.plausibleBase64Piece(data) else { throw Failure.tag("inline") }
+            let probe = try LinkEnvelope.mapped { try DirectMessage.file(description, from: LinkEnvelope.probeKey, to: LinkEnvelope.probeKey, createdAt: 0) }
+            tags = Array(probe.tags.dropFirst())
+        case .chat, .control:
+            break
+        }
+        if fileName != nil || fileClass != nil {
+            guard isFile else { throw Failure.misplaced(fileName != nil ? "name" : "as") }
+        }
+        if let fileName {
+            guard LinkEnvelope.plausibleFileName(fileName) else { throw Failure.tag("name") }
         }
         tags.append(["bl", LinkEnvelope.version])
         if let messageID { tags.append(["mid", messageID]) }
@@ -137,6 +207,9 @@ public struct LinkEnvelope: Sendable {
         if let part { tags.append(["part", "\(part.index)/\(part.count)", part.group]) }
         if let attachedTo { tags.append(["of", attachedTo]) }
         if let acknowledges { tags.append(["ack", String(acknowledges)]) }
+        if let fileName { tags.append(["name", fileName]) }
+        if let fileClass { tags.append(["as", fileClass.rawValue]) }
+        if case .inlineFile = body { tags.append(["inline", "1"]) }
         return tags
     }
 
@@ -246,18 +319,53 @@ public struct LinkEnvelope: Sendable {
         } else {
             part = nil
         }
+        // Stage S10: the file's name and class, and the relay fallback.
+        if let tag = try single("name") {
+            guard LinkEnvelope.plausibleFileName(tag[1]) else { throw Failure.tag("name") }
+            fileName = tag[1]
+        } else {
+            fileName = nil
+        }
+        if let tag = try single("as") {
+            guard let value = FileClass.allCases.first(where: { LinkText.same($0.rawValue, tag[1]) }) else { throw Failure.tag("as") }
+            fileClass = value
+        } else {
+            fileClass = nil
+        }
+        let inline: Bool
+        if let tag = try single("inline") {
+            guard LinkText.same(tag[1], "1") else { throw Failure.tag("inline") }
+            inline = true
+        } else {
+            inline = false
+        }
+        if !isFile, fileName != nil { throw Failure.misplaced("name") }
+        if !isFile, fileClass != nil { throw Failure.misplaced("as") }
+        if !isFile, inline { throw Failure.misplaced("inline") }
         // Where a tag may be.
         if self.number != nil, messageID == nil { throw Failure.missing("mid") }
         // A generation belongs to a numbered item, or to a control
         // message outside the numbered stream (a request issued under it).
         if generation != nil, self.number == nil, rumor.kind != LinkEnvelope.controlKind { throw Failure.misplaced("gen") }
-        if part != nil, self.number == nil || rumor.kind != DirectMessage.chatKind { throw Failure.misplaced("part") }
+        // A part is a piece of a numbered text, or (stage S10) of a
+        // numbered inline file; nothing else is split.
+        if part != nil, self.number == nil || !(rumor.kind == DirectMessage.chatKind || (isFile && inline)) {
+            throw Failure.misplaced("part")
+        }
         if attachedTo != nil, !isFile { throw Failure.misplaced("of") }
         if rumor.kind == LinkEnvelope.controlKind, role != nil { throw Failure.misplaced("role") }
         if rumor.kind == LinkEnvelope.controlKind, originDevice != nil { throw Failure.misplaced("dev") }
 
         if rumor.kind == DirectMessage.chatKind {
             body = .chat(rumor.content)
+        } else if isFile, inline {
+            // No URL and no fallback: the content is the data.
+            guard LinkEnvelope.plausibleBase64Piece(rumor.content) else { throw Failure.tag("inline") }
+            let description = try LinkEnvelope.mapped {
+                try DirectMessage.fileDescription(of: rumor, recipient: recipient, content: DirectMessage.inlineURL)
+            }
+            guard description.fallbackURLs.isEmpty else { throw Failure.misplaced("fallback") }
+            body = .inlineFile(description, rumor.content)
         } else if isFile {
             body = .file(try LinkEnvelope.mapped { try DirectMessage.fileDescription(of: rumor, recipient: recipient) })
         } else {

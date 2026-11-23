@@ -563,6 +563,26 @@ extension ConversationManager {
             "kept": snapshot.heldSends, "lost": snapshot.lostSends, "outdated": snapshot.outdatedSends, "refused": snapshot.refusedSends,
             "unknown_wraps": snapshot.unknownWraps, "marker_failures": snapshot.markerFailures,
             "connected": snapshot.devices.filter { link.isConnected($0.key) }.count,
+            "files": phoneFilesDoctorReport(link),
+        ]
+    }
+
+    /// Stage S10: the files of the app chat, for `doctor` (counts and host
+    /// addresses, nothing of a file). -1: that list cannot be read. What it
+    /// says about the hosts is what this run saw when it used them: `doctor`
+    /// contacts no host.
+    func phoneFilesDoctorReport(_ link: PhoneLinkService) -> [String: Any] {
+        let counts = link.fileCountsForTesting
+        let uploads = link.blobs.lastUpload
+        return [
+            "hosts": link.blobHosts?.count ?? -1,
+            "own_hosts": PhoneBlobs.ownHosts(in: appFolder)?.count ?? -1,
+            "records": link.blobs.known?.count ?? -1,
+            "waiting_text": readPhoneMedia()?.count ?? -1,
+            "hosts_ok": uploads.filter { $0.value.ok }.map(\.key).sorted(),
+            "hosts_failed": uploads.filter { !$0.value.ok }.map(\.key).sorted(),
+            "taken": counts.taken, "refused": counts.refused, "not_fetched": counts.notFetched, "sent": counts.sent, "inline": counts.inline,
+            "failed_deletes": link.blobs.failedDeletes,
         ]
     }
 }
@@ -617,6 +637,28 @@ enum PhoneDoctor {
             if value > 0, let words = counters[key] { noted.append("\(value) \(words)") }
         }
         if !noted.isEmpty { out.append(Finding(text: "phone link counters: " + noted.joined(separator: "; "), kind: .note)) }
+        out += fileFindings(report["files"] as? [String: Any])
+        return out
+    }
+
+    /// Stage S10: the file hosts and the files of the app chat. Recorded
+    /// health only: `doctor` uploads nothing and asks no host.
+    static func fileFindings(_ files: [String: Any]?) -> [Finding] {
+        guard let files else { return [] }
+        func number(_ key: String) -> Int { (files[key] as? NSNumber)?.intValue ?? 0 }
+        var out: [Finding] = []
+        let readable = number("records") >= 0 && number("waiting_text") >= 0 && number("hosts") >= 0
+        out.append(Finding(
+            text: "phone app's file lists readable", kind: readable ? .passed : .failed,
+            hint: readable ? nil : "\(PhoneBlobs.recordsFileName), \(ConversationManager.phoneMediaFileName) or \(PhoneBlobs.hostsFileName) cannot be read; files are not sent (or taken with their text) until it can. Move the file aside and restart Briglia"))
+        let ok = files["hosts_ok"] as? [String] ?? []
+        let failed = files["hosts_failed"] as? [String] ?? []
+        var line = "phone app files: \(max(number("hosts"), 0)) file host\(number("hosts") == 1 ? "" : "s") (\(max(number("own_hosts"), 0)) your own)"
+        line += ok.isEmpty && failed.isEmpty ? "; no upload yet in this run" : "; last upload accepted by \(ok.isEmpty ? "none" : ok.joined(separator: ", "))" + (failed.isEmpty ? "" : ", refused or unreachable: \(failed.joined(separator: ", "))")
+        line += "; \(max(number("records"), 0)) sent file\(number("records") == 1 ? "" : "s") still on hosts or waiting for deletion; \(max(number("waiting_text"), 0)) waiting for their text"
+        line += "; this run: \(number("sent")) sent (\(number("inline")) through the relays), \(number("taken")) taken, \(number("refused")) refused, \(number("not_fetched")) not fetched yet"
+        if number("failed_deletes") > 0 { line += "; \(number("failed_deletes")) deletions to retry" }
+        out.append(Finding(text: line, kind: .note))
         return out
     }
 

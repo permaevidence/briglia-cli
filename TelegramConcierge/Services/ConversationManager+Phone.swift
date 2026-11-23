@@ -124,7 +124,7 @@ extension ConversationManager: PhoneLinkCarriers {
     /// The phone's transport callbacks do nothing: what Telegram does at
     /// those points (the durability flag, the notices, the 👀) the phone
     /// gets as the outcome in its acknowledgement.
-    private var phoneInboundTransport: InboundTransport {
+    var phoneInboundTransport: InboundTransport {
         InboundTransport(
             notDurablyAccepted: {},
             heldUntilHistoryLoads: { _ in },
@@ -161,9 +161,23 @@ extension ConversationManager: PhoneLinkCarriers {
         // A text that would have replaced it comes back `saveUncertain`.)
         // (Stage S6: never stamped at or before the last reset of the phone
         // link, whatever the clock says: `isProtectedPhoneCarrier`.)
+        let message = Message(id: carrier, role: .user, content: text, timestamp: phoneCarrierStamp(), originChannel: PhoneLinkService.address)
+        return await acceptPhoneMessage(message)
+    }
+
+    /// A carrier's timestamp: now, and never at or before the last reset
+    /// of the phone link, whatever the clock says (stage S6).
+    func phoneCarrierStamp() -> Date {
         var stamp = Date()
         if let released = phoneCarriersReleasedThrough, stamp <= released { stamp = released.addingTimeInterval(0.001) }
-        let message = Message(id: carrier, role: .user, content: text, timestamp: stamp, originChannel: PhoneLinkService.address)
+        return stamp
+    }
+
+    /// The shared part of a phone's carrier (a text; since stage S10 also
+    /// a file and a text with its files): the inbound core under "nothing
+    /// starts before the carrier is saved", and what became of it.
+    func acceptPhoneMessage(_ message: Message) async -> (outcome: CarrierOutcome, first: Bool) {
+        let carrier = message.id
         let acceptance = await acceptInbound(InboundItem(message: message, requireSavedCarrier: true), via: phoneInboundTransport)
         // Routing (S5b): a text the assistant took counts as use of the
         // app chat. Only a first acceptance: a resend of a text that is
@@ -216,6 +230,8 @@ extension ConversationManager: PhoneLinkCarriers {
     func lookupPhoneCarrier(id: String) -> LookupResult {
         guard let carrier = UUID(uuidString: id) else { return .absent }
         guard !isRestoringMind else { return .unreadable }
+        // (Stage S10) A file of a phone that waits for its text.
+        if let waiting = lookupPhoneMedia(id) { return waiting }
         if pendingMidTurnMessages.contains(where: { $0.id == carrier }) {
             return .found(historyLoadFailure != nil ? .held : .queued)
         }

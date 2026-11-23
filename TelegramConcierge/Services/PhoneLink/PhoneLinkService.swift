@@ -69,9 +69,25 @@ protocol PhoneLinkCarriers: AnyObject {
     /// state come back. Stage S9b: also `siwc`, `chatgpt_computer_login`
     /// and `remove` (the sign-in address is kept nowhere either).
     func runPhoneProviderRequest(_ request: ControlMessage, context: PhoneRequestContext) async -> PhoneProviderResult
+    /// Stage S10: a text of a phone, with the item id and the phone, so
+    /// that the files it sent ahead of it (`of` naming this id) join it.
+    func savePhoneCarrierReportingFirst(id: String, text: String, itemID: String, device: String) async -> (outcome: CarrierOutcome, first: Bool)
+    /// Stage S10: a file of a phone, fetched, checked and decrypted. Its
+    /// carrier is saved only once its bytes are durably stored, so the
+    /// acknowledgement means the bytes are safely held.
+    func savePhoneFile(_ file: PhoneInboundFile) async -> PhoneFileOutcome
+    /// Stage S10: time passes for the files that wait for their text.
+    func phoneFilesTick() async
 }
 
 extension PhoneLinkCarriers {
+    func savePhoneCarrierReportingFirst(id: String, text: String, itemID: String, device: String) async -> (outcome: CarrierOutcome, first: Bool) {
+        await savePhoneCarrierReportingFirst(id: id, text: text)
+    }
+    func savePhoneFile(_ file: PhoneInboundFile) async -> PhoneFileOutcome {
+        PhoneFileOutcome(outcome: .saved(.refused(code: PhoneLinkService.unsupportedCode)), notice: nil)
+    }
+    func phoneFilesTick() async {}
     var phoneIntakeIsOpen: Bool { true }
     func savePhoneCarrierReportingFirst(id: String, text: String) async -> (outcome: CarrierOutcome, first: Bool) {
         let outcome = await savePhoneCarrier(id: id, text: text)
@@ -246,6 +262,14 @@ final class PhoneLinkService: ChatChannel {
         /// How an address of the relays file becomes an endpoint.
         /// Production: `wss://` with the system trust store, nothing else.
         var endpoint: @Sendable (String) -> RelayEndpoint? = { try? RelayEndpoint(address: $0) }
+        /// Stage S10: how a file host or a file URL becomes an endpoint.
+        /// Production: `https://` with the system trust store, no private
+        /// address (`BlobEndpoint`).
+        var blobEndpoint: @Sendable (String) -> BlobEndpoint? = { try? BlobEndpoint(url: $0) }
+        /// Stage S10: the file hosts, in place of the user's own and the
+        /// default list (selftests: the fake hosts). Nil in production.
+        var blobHosts: [String]?
+        var blobTiming = BlossomClient.Timing()
     }
 
     /// Why the link is not running.
@@ -491,6 +515,32 @@ final class PhoneLinkService: ChatChannel {
         self.clock = clock
         self.configuration = configuration
         self.carriers = carriers
+        blobs = PhoneBlobs(directory: disk.directory)
+    }
+
+    // MARK: Files (stage S10)
+
+    /// The files sent to the app chat and their uploads.
+    let blobs: PhoneBlobs
+    private var blobUpkeep: Task<Void, Never>?
+    /// Incoming files: refused for good, taken, and not fetched now.
+    private var filesTaken = 0
+    private var filesRefused = 0
+    private var filesNotFetched = 0
+    private var filesSent = 0
+    private var filesInline = 0
+
+    var blobClient: BlossomClient {
+        var client = BlossomClient(endpoint: configuration.blobEndpoint, group: loop)
+        client.timing = configuration.blobTiming
+        return client
+    }
+
+    /// The hosts a file goes to: the configured ones in a test, else the
+    /// user's own first, then the default list. Nil when the user's list
+    /// cannot be read.
+    var blobHosts: [String]? {
+        configuration.blobHosts ?? PhoneBlobs.hosts(in: disk.directory, defaults: BlossomClient.defaultHosts)
     }
 
     // MARK: Start, stop
@@ -761,11 +811,96 @@ final class PhoneLinkService: ChatChannel {
     }
 
     func sendPhoto(chatId: String, imageData: Data, caption: String?, mimeType: String) async throws {
-        throw started ? PhoneLinkRefusal.notInThisStage : PhoneLinkRefusal.stopped
+        try await sendFile(chatId: chatId, data: imageData, name: nil, caption: caption, mimeType: mimeType, fileClass: .photo)
     }
 
     func sendDocument(chatId: String, documentData: Data, filename: String, caption: String?, mimeType: String) async throws {
-        throw started ? PhoneLinkRefusal.notInThisStage : PhoneLinkRefusal.stopped
+        try await sendFile(chatId: chatId, data: documentData, name: filename, caption: caption, mimeType: mimeType, fileClass: .file)
+    }
+
+    /// Why a file was not sent to the app chat (stage S10). The phone is
+    /// told too: `sendFile` posts a notice before it throws.
+    enum FileRefusal: Error, Equatable, CustomStringConvertible {
+        case tooLarge
+        case noHost
+        case notNow
+        var description: String {
+            switch self {
+            case .tooLarge: return "the file is larger than 50 MB, the limit for the phone app"
+            case .noHost: return "no file host accepted it, and files over 256 KB cannot go through the relays; add a file host of your own with `briglia phone blobs add https://…`"
+            case .notNow: return "the phone link cannot send files right now"
+            }
+        }
+    }
+
+    /// A file for the app chat (stage S10, plan §6.1): checked against the
+    /// cap, encrypted with a fresh key, stored and recorded, uploaded to
+    /// two hosts (or sent through the relays when no host takes it and it
+    /// is 256 KB or less), then posted as one entry for every paired
+    /// phone. A caption follows as a text. When it cannot be sent the
+    /// phones are told why and the call throws.
+    private func sendFile(
+        chatId: String, data: Data, name: String?, caption: String?, mimeType: String, fileClass: LinkEnvelope.FileClass
+    ) async throws {
+        guard chatId == Self.chatId else { throw PhoneLinkRefusal.address }
+        guard started else { throw PhoneLinkRefusal.stopped }
+        let label = name ?? "the photo"
+        func refuse(_ why: FileRefusal) throws -> Never {
+            refusedSends += 1
+            try? deliver("⚠️ I couldn't send \(label) to the app: \(why).", role: .notice, only: nil)
+            throw why
+        }
+        guard data.count <= BlossomClient.maximumFileBytes else { try refuse(.tooLarge) }
+        guard usable(), let link = machine, !link.devices.isEmpty, let hosts = blobHosts else { try refuse(.notNow) }
+        let sealed: BlobCipher.Sealed
+        do {
+            sealed = try BlobCipher.seal([UInt8](data), entropy: &entropy)
+        } catch {
+            try refuse(.notNow)
+        }
+        let mid = LinkHex.encode(entropy.nextBytes(8))
+        let mine = epoch
+        let sent = await blobs.send(sealed, mid: mid, hosts: hosts, client: blobClient, now: { self.clock.now().milliseconds })
+        let body: LinkEnvelope.Body
+        switch sent {
+        case .failure(.tooLarge): try refuse(.tooLarge)
+        case .failure(.noHost): try refuse(.noHost)
+        case .failure(.storage): try refuse(.notNow)
+        case .success(.uploaded(let urls)):
+            body = .file(BlobCipher.description(of: sealed, url: urls[0], fallbackURLs: Array(urls.dropFirst()), mimeType: mimeType))
+        case .success(.inline):
+            body = .inlineFile(BlobCipher.description(of: sealed, url: DirectMessage.inlineURL, mimeType: mimeType), BlobCipher.base64(sealed.stored))
+        }
+        // The link may have changed while the file was uploaded.
+        guard started, mine == epoch else { try refuse(.notNow) }
+        if hasKept { flush() }
+        guard !hasKept, usable(), var current = machine, !current.devices.isEmpty else { try refuse(.notNow) }
+        let failuresBefore = disk.failedSaves
+        do {
+            let effects = try current.post(
+                body, role: .assistant, to: .everyDevice, now: clock.now(), entropy: &entropy, messageID: mid,
+                fileName: name.map(Self.wireFileName), fileClass: fileClass)
+            machine = current
+            run(effects)
+        } catch {
+            machine = current
+            if disk.failedSaves != failuresBefore { recoverSoon = true }
+            // (The record stays: the tick deletes what reached a host,
+            // since no entry holds it.)
+            try refuse(.notNow)
+        }
+        filesSent += 1
+        if case .inlineFile = body { filesInline += 1 }
+        if let caption, !caption.isEmpty { try? deliver(caption, role: .assistant, only: nil) }
+    }
+
+    /// A name the `name` tag may carry: the last path component, control
+    /// characters removed, at most 255 bytes.
+    static func wireFileName(_ name: String) -> String {
+        let last = name.split(separator: "/").last.map(String.init) ?? name
+        var out = String(String.UnicodeScalarView(last.unicodeScalars.filter { $0.value >= 0x20 && $0.value != 0x7f }))
+        while out.utf8.count > LinkEnvelope.maximumFileNameBytes { out.removeLast() }
+        return out.isEmpty ? "file" : out
     }
 
     /// Each paired phone's outgoing counter: a new entry moves the counter
@@ -1491,6 +1626,7 @@ final class PhoneLinkService: ChatChannel {
         run(effects)
         // (What a recovery inside `post`, `unpair` or `wipe` left kept.)
         flush()
+        upkeepFiles()
         unplugIfIdle()
     }
 
@@ -1586,9 +1722,11 @@ final class PhoneLinkService: ChatChannel {
         case .chat:
             waiting.append(item)
             return []
-        case .file:
-            // Stage S10. Settled in one save, never a message.
-            return link.carrierOutcome(item, .saved(.refused(code: Self.unsupportedCode)), now: clock.now())
+        case .file, .inlineFile:
+            // Stage S10: in order with the texts (a text's files come
+            // before it).
+            waiting.append(item)
+            return []
         case .request(let message):
             if let taken = takeRequest(item, message, link: link) { return taken }
             switch item.requestClass {
@@ -1978,6 +2116,16 @@ final class PhoneLinkService: ChatChannel {
             guard carriers.phoneIntakeIsOpen else { return }
             let item = waiting.removeFirst()
             let mine = epoch
+            switch item.kind {
+            case .file(let description, let of):
+                await takeFile(item, description, inline: nil, attachedTo: of, carriers: carriers, epoch: mine)
+                continue
+            case .inlineFile(let description, let data, let of):
+                await takeFile(item, description, inline: data, attachedTo: of, carriers: carriers, epoch: mine)
+                continue
+            case .chat, .request:
+                break
+            }
             guard case .chat(let text) = item.kind, let carrierID = item.carrierID else { continue }
             if carriers.isPhoneSignInAddress(text) {
                 await takeSignIn(item, text, carriers: carriers, epoch: mine)
@@ -1990,7 +2138,7 @@ final class PhoneLinkService: ChatChannel {
             // pairing).
             let audience = machine.map { Scope($0) }
             handing = true
-            let saved = await carriers.savePhoneCarrierReportingFirst(id: carrierID, text: text)
+            let saved = await carriers.savePhoneCarrierReportingFirst(id: carrierID, text: text, itemID: item.itemID, device: item.device.hex)
             handing = false
             // The link this piece was working for is gone (a stop, a
             // recovery, a failed save meanwhile): nothing is given to the
@@ -2035,6 +2183,125 @@ final class PhoneLinkService: ChatChannel {
             mirrored += 1
         }
         flush()
+    }
+
+    /// What fetching a phone's file came to.
+    enum Fetched: Equatable {
+        case plain([UInt8])
+        /// Refused for good, with the code the phone is told.
+        case refused(String)
+        /// Not now (no host answered): the phone sends it again.
+        case notNow
+    }
+
+    /// The file's bytes: from the item itself (the relay fallback), or from
+    /// its URL, then each fallback URL, in order. A URL that is not one the
+    /// computer fetches (`BlobEndpoint`), a 404 and bytes that do not hash
+    /// to `x` move on to the next; a size over the cap ends it at once.
+    /// Nothing is decrypted before its hash is checked.
+    func fetch(_ description: DirectMessage.FileDescription, inline: String?) async -> Fetched {
+        let cap = BlossomClient.maximumStoredBytes
+        if let size = description.encryptedSize, size > Int64(cap) { return .refused("too_large") }
+        if let inline {
+            guard let stored = BlobCipher.fromBase64(inline), stored.count <= BlossomClient.maximumInlineBytes else {
+                return .refused("file_unavailable")
+            }
+            guard let plain = try? BlobCipher.decrypt(stored, description: description) else { return .refused("file_unavailable") }
+            return .plain(plain)
+        }
+        var transient = false
+        var refusedAddresses = 0
+        let urls = [description.url] + description.fallbackURLs
+        for url in urls {
+            switch await blobClient.download(url, maximumBytes: cap) {
+            case .bytes(let stored):
+                if let plain = try? BlobCipher.decrypt(stored, description: description) { return .plain(plain) }
+            case .gone:
+                continue
+            case .refusedAddress:
+                refusedAddresses += 1
+            case .tooLarge:
+                return .refused("too_large")
+            case .unavailable:
+                transient = true
+            }
+        }
+        if transient { return .notNow }
+        return .refused(refusedAddresses == urls.count ? "file_address" : "file_unavailable")
+    }
+
+    /// A phone's file: fetched, then handed to the assistant, whose saved
+    /// carrier settles the item. While it is fetched the item's receipt is
+    /// admitted with a live handler (a resend is "in progress"); a file
+    /// that cannot be fetched now settles nothing (`not_saved`, the phone
+    /// sends it again).
+    private func takeFile(
+        _ item: LinkInboundItem, _ description: DirectMessage.FileDescription, inline: String?, attachedTo: String?,
+        carriers: PhoneLinkCarriers, epoch mine: Int
+    ) async {
+        guard let carrierID = item.carrierID else { return }
+        handing = true
+        let fetched = await fetch(description, inline: inline)
+        var notice: String?
+        let outcome: CarrierOutcome
+        switch fetched {
+        case .refused(let code):
+            filesRefused += 1
+            outcome = .saved(.refused(code: code))
+        case .notNow:
+            filesNotFetched += 1
+            outcome = .notSaved
+        case .plain(let bytes):
+            guard started, mine == epoch, usable() else {
+                handing = false
+                recoverSoon = true
+                return
+            }
+            let taken = await carriers.savePhoneFile(PhoneInboundFile(
+                carrierID: carrierID, itemID: item.itemID, device: item.device.hex, bytes: bytes,
+                mimeType: description.mimeType, name: item.fileName, fileClass: item.fileClass, attachedTo: attachedTo))
+            if case .saved(.refused) = taken.outcome { filesRefused += 1 } else if case .saved = taken.outcome { filesTaken += 1 }
+            outcome = taken.outcome
+            notice = taken.notice
+        }
+        handing = false
+        guard started, mine == epoch, usable(), var link = machine else {
+            recoverSoon = true
+            return
+        }
+        let effects = link.carrierOutcome(item, outcome, now: clock.now())
+        machine = link
+        run(effects)
+        if let notice { try? deliver(notice, role: .notice, only: item.device) }
+    }
+
+    /// Stage S10: deletes what no phone owes any more, sweeps old uploads,
+    /// uploads again what a present phone still owes, and lets the files
+    /// that waited too long for their text go on alone. Never two at once.
+    private func upkeepFiles() {
+        guard blobUpkeep == nil, started, usable(), let link = machine else { return }
+        let present = link.devices.contains { isConnected($0.key) }
+        let client = blobClient
+        blobUpkeep = Task { [weak self] in
+            guard let self else { return }
+            await self.blobs.tick(owes: { [weak self] mid in self?.machine?.owes(messageID: mid) }, anyPhonePresent: present,
+                                  client: client, now: { self.clock.now().milliseconds })
+            await self.carriers?.phoneFilesTick()
+            self.blobUpkeep = nil
+        }
+    }
+
+    var assistantKeyHexForTesting: String? { secret?.publicKey.hex }
+
+    var fileCountsForTesting: (taken: Int, refused: Int, notFetched: Int, sent: Int, inline: Int) {
+        (filesTaken, filesRefused, filesNotFetched, filesSent, filesInline)
+    }
+
+    /// Selftests: one upkeep pass, awaited.
+    func upkeepFilesForTesting() async {
+        if let running = blobUpkeep { await running.value }
+        upkeepFiles()
+        if let running = blobUpkeep { await running.value }
     }
 
     /// A sign-in address typed as text: an effect, recorded as begun in

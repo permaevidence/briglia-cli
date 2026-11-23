@@ -6,6 +6,9 @@ public enum DirectMessage {
     public static let chatKind = 14
     public static let fileKind = 15
     public static let fileEncryption = "aes-gcm"
+    /// Stage S10: the `url` of a file whose bytes travel inline (Briglia
+    /// Link's relay fallback). Never on the wire.
+    public static let inlineURL = "briglia-inline"
 
     public enum Failure: Error, Equatable, Sendable {
         case wrongKind
@@ -147,6 +150,12 @@ public enum DirectMessage {
     /// one at most once; a tag of a known name without a value is refused,
     /// not skipped; an encryption algorithm other than AES-GCM is refused.
     public static func fileDescription(of rumor: NostrRumor, recipient: LinkPublicKey) throws -> FileDescription {
+        try fileDescription(of: rumor, recipient: recipient, content: nil)
+    }
+
+    /// The same, reading `content` in the place of the rumor's (stage S10:
+    /// an inline file's content is its data, not a URL).
+    static func fileDescription(of rumor: NostrRumor, recipient: LinkPublicKey, content: String?) throws -> FileDescription {
         guard rumor.kind == fileKind else { throw Failure.wrongKind }
         try requireRecipient(rumor, recipient)
         func single(_ name: String) throws -> String {
@@ -171,7 +180,7 @@ public enum DirectMessage {
             size = value
         }
         let description = FileDescription(
-            url: rumor.content, mimeType: try single("file-type"), keyHex: try single("decryption-key"),
+            url: content ?? rumor.content, mimeType: try single("file-type"), keyHex: try single("decryption-key"),
             nonceHex: try single("decryption-nonce"), encryptedSHA256: try single("x"),
             originalSHA256: try atMostOne("ox"), encryptedSize: size, dimensions: try atMostOne("dim"),
             fallbackURLs: fallbacks)

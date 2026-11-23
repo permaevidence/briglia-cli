@@ -403,6 +403,11 @@ struct OutboxEntry: Sendable {
             (try? LinkEnvelope(rumor: rumor, recipient: LinkEnvelope.probeKey)) != nil else { throw LinkRecord.Failure() }
     }
 
+    /// Whether an entry id is the message `messageID` or one of its parts.
+    static func belongs(_ id: String, to messageID: String) -> Bool {
+        LinkText.same(id, messageID) || id.utf8.starts(with: Array((messageID + ".").utf8))
+    }
+
     /// The entry's number for this pairing of this device, if it is for it.
     func number(for device: DeviceRecord) -> Int64? {
         recipients.first { LinkText.same($0.key, device.key) && $0.pairing == device.pairing }?.number

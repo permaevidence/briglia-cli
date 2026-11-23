@@ -454,6 +454,10 @@ class ConversationManager: ObservableObject {
     /// a pairing was asked for in this process); see
     /// ConversationManager+Phone.swift.
     var phoneLink: PhoneLinkService?
+    /// Stage S10: the claims on files of a phone that wait for their text
+    /// (`phone-media.json`): in memory, so that a text and the window's
+    /// pass never take the same file twice in this process.
+    var phoneMediaClaimed: Set<String> = []
     /// Until this process has written or recovered the mid-turn queue
     /// file, that file is ahead of memory: it holds what an earlier
     /// process queued. Read by `lookupPhoneCarrier`,

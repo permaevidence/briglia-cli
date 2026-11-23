@@ -48,6 +48,9 @@ public struct InboundItem: Sendable {
     public enum Kind: Sendable {
         case chat(String)
         case file(DirectMessage.FileDescription, attachedTo: String?)
+        /// Stage S10: a file sent through the relays (the fallback), whole:
+        /// its encrypted bytes as the base64 text its parts carried.
+        case inlineFile(DirectMessage.FileDescription, base64: String, attachedTo: String?)
         case request(ControlMessage)
     }
 
@@ -65,6 +68,9 @@ public struct InboundItem: Sendable {
     public let carrierID: String?
     /// For a request: its class.
     public let requestClass: RequestClass?
+    /// For a file (stage S10): the `name` and `as` tags, as sent.
+    public var fileName: String? = nil
+    public var fileClass: LinkEnvelope.FileClass? = nil
 }
 
 /// The host is asked whether the carrier of an unsettled item is in its
@@ -569,6 +575,15 @@ public struct AssistantLink {
     }
 
     /// Whether carriers may be removed from the host's stores.
+    /// Stage S10: whether the outgoing log still holds the message
+    /// `messageID` (or a part of it) for some device: a file the host
+    /// uploaded is deleted from its hosts once this is false. Nil until
+    /// recovery has finished: then nothing is known.
+    public func owes(messageID: String) -> Bool? {
+        guard phase == .ready else { return nil }
+        return outbox.entries.contains { OutboxEntry.belongs($0.id, to: messageID) }
+    }
+
     public func removalGate() -> RemovalGate {
         guard phase == .ready else { return .unknown }
         var ids: [String] = []

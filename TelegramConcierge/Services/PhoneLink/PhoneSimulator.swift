@@ -469,6 +469,69 @@ actor PhoneSimulator {
         return machine.unanswered
     }
 
+    /// Stage S10: a text with an id chosen by the app (its files name it
+    /// in `of` before it is written). The same outcomes as `say`.
+    @discardableResult
+    func say(_ text: String, itemID: String) throws -> Int {
+        try submit(.text(text)) { machine, now, entropy in
+            try machine.compose(.chat(text), now: now, entropy: &entropy, itemID: itemID)
+        }
+        return machine.unanswered
+    }
+
+    /// Stage S10: a file of the app. Sealed with a fresh key, uploaded to
+    /// the first two of `hosts` that take it (or, with `inline`, or when
+    /// none does and it is small enough, sent through the relays), then
+    /// composed. Returns the item id. Throws `FileFailure.noHost` when no
+    /// host took it and it is too large for the relays.
+    enum FileFailure: Error, Equatable { case noHost }
+
+    @discardableResult
+    func sendFile(
+        _ bytes: [UInt8], mimeType: String, name: String? = nil, fileClass: LinkEnvelope.FileClass? = nil,
+        attachedTo: String? = nil, hosts: [String], client: BlossomClient?, inline: Bool = false,
+        description adjust: ((DirectMessage.FileDescription) -> DirectMessage.FileDescription)? = nil
+    ) async throws -> String {
+        var source = SystemEntropy()
+        let sealed = try BlobCipher.seal(bytes, entropy: &source)
+        var urls: [String] = []
+        if !inline, let client {
+            for host in hosts where urls.count < 2 {
+                let key = LinkSecretKey.generate(entropy: &source)
+                uploadKeys[sealed.storedSHA256 + " " + host] = key
+                if case .success(let url) = await client.upload(sealed.stored, sha256Hex: sealed.storedSHA256, to: host, secret: key, now: clock.now().seconds) {
+                    urls.append(url)
+                }
+            }
+        }
+        var description: DirectMessage.FileDescription
+        let body: LinkEnvelope.Body
+        if let first = urls.first {
+            description = BlobCipher.description(of: sealed, url: first, fallbackURLs: Array(urls.dropFirst()), mimeType: mimeType)
+            if let adjust { description = adjust(description) }
+            body = .file(description)
+        } else {
+            guard sealed.stored.count <= BlossomClient.maximumInlineBytes else { throw FileFailure.noHost }
+            description = BlobCipher.description(of: sealed, url: DirectMessage.inlineURL, mimeType: mimeType)
+            if let adjust { description = adjust(description) }
+            body = .inlineFile(description, BlobCipher.base64(sealed.stored))
+        }
+        let itemID = LinkHex.encode(source.nextBytes(8))
+        try submit(.text("file " + itemID)) { machine, now, entropy in
+            try machine.compose(body, attachedTo: attachedTo, now: now, entropy: &entropy, itemID: itemID, fileName: name, fileClass: fileClass)
+        }
+        return itemID
+    }
+
+    /// Stage S10: the per-upload keys this "app" used (hash and host).
+    private var uploadKeys: [String: LinkSecretKey] = [:]
+    func uploadKey(sha: String, host: String) -> LinkSecretKey? { uploadKeys[sha + " " + host] }
+
+    /// Stage S10: the files the assistant sent, as shown (description,
+    /// name, class, inline data), in order.
+    private(set) var filesShown: [(number: Int64, body: LinkEnvelope.Body, name: String?, fileClass: LinkEnvelope.FileClass?)] = []
+    func shownFiles() -> [(number: Int64, body: LinkEnvelope.Body, name: String?, fileClass: LinkEnvelope.FileClass?)] { filesShown }
+
     /// A request of the app, with the same three outcomes as a text. A
     /// request that is not numbered (an inquiry, a request that carries a
     /// secret) is never saved, so it is never `undetermined`.
@@ -814,6 +877,10 @@ actor PhoneSimulator {
                     continue
                 }
                 report(.shown(stored))
+                switch entry.body {
+                case .file, .inlineFile: filesShown.append((entry.number, entry.body, entry.fileName, entry.fileClass))
+                default: break
+                }
                 // A failed save here was handled inside the link (it read
                 // its file again); the session rule does the rest.
                 queue += (try? machine.stored(through: entry.number, now: clock.now())) ?? []
@@ -860,6 +927,7 @@ actor PhoneSimulator {
         switch body {
         case .chat(let text): return text
         case .file(let description): return "file " + description.url
+        case .inlineFile(let description, let data): return "inline " + description.encryptedSHA256 + " " + String(data.utf8.count)
         case .control(let message): return message.encoded()
         }
     }

@@ -293,9 +293,15 @@ extension AssistantLink {
     /// one's next number. With no device in the audience nothing is
     /// written. A text that does not fit one wrap is split into parts with
     /// consecutive numbers.
+    ///
+    /// Stage S10: a file may carry its name and class; an inline file is
+    /// split like a text; `messageID`, when given, is the entry's id (the
+    /// host names the entry a file belongs to before it is written; a
+    /// token of at most 64 bytes, never one the outbox holds).
     public mutating func post(
         _ body: LinkEnvelope.Body, role: LinkEnvelope.Role? = nil, typedOn origin: LinkPublicKey? = nil,
-        attachedTo: String? = nil, to audience: LinkAudience, now: LinkTime, entropy: inout some LinkEntropySource
+        attachedTo: String? = nil, to audience: LinkAudience, now: LinkTime, entropy: inout some LinkEntropySource,
+        messageID chosen: String? = nil, fileName: String? = nil, fileClass: LinkEnvelope.FileClass? = nil
     ) throws -> [AssistantEffect] {
         guard phase == .ready else { throw LinkFailure.notReady }
         let keys: [String]
@@ -308,16 +314,29 @@ extension AssistantLink {
         }
         guard !keys.isEmpty else { return [] }
         if case .control(let message) = body, message.transport(sentBy: .assistant) != .numbered { throw LinkFailure.transport }
-        let messageID = LinkHex.encode(entropy.nextBytes(8))
+        if let chosen {
+            guard LinkText.isToken(chosen, maximumBytes: 64),
+                  !outbox.entries.contains(where: { OutboxEntry.belongs($0.id, to: chosen) }) else { throw LinkFailure.transport }
+        }
+        let messageID = chosen ?? LinkHex.encode(entropy.nextBytes(8))
         var envelope = LinkEnvelope(
             body: body, sentAt: now, messageID: messageID, role: role, originDevice: origin.map { LinkEnvelope.shortID(of: $0) },
-            attachedTo: attachedTo)
+            attachedTo: attachedTo, fileName: fileName, fileClass: fileClass)
         var entries: [OutboxEntry] = []
         do {
-            if case .chat(let text) = body {
+            var splittable: String?
+            switch body {
+            case .chat(let text): splittable = text
+            case .inlineFile(_, let data): splittable = data
+            case .file, .control: splittable = nil
+            }
+            if let text = splittable {
                 let pieces = try LinkMeasure.pieces(of: text, envelope: envelope)
                 for (offset, piece) in pieces.enumerated() {
-                    envelope.body = .chat(piece)
+                    switch body {
+                    case .inlineFile(let description, _): envelope.body = .inlineFile(description, piece)
+                    default: envelope.body = .chat(piece)
+                    }
                     envelope.part = pieces.count > 1 ? LinkEnvelope.Part(index: offset + 1, count: pieces.count, group: messageID) : nil
                     entries.append(OutboxEntry(
                         id: pieces.count > 1 ? "\(messageID).\(offset + 1)" : messageID, at: now.milliseconds,

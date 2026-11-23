@@ -15,10 +15,10 @@ struct PhoneCommand: AsyncParsableCommand {
         shouldDisplay: false
     )
 
-    @Argument(help: "pair | list | status | unpair <name or id> | reset")
+    @Argument(help: "pair | list | status | unpair <name or id> | reset | blobs [list | add <https URL> | remove <https URL> | reset]")
     var action: String = "list"
 
-    @Argument(help: "For unpair: the phone's name or id")
+    @Argument(help: "For unpair: the phone's name or id. For blobs: list, add, remove or reset, and the host's address")
     var phone: [String] = []
 
     @Flag(name: .long, help: "With unpair: also tell the phone to erase its chat when it is next online (for a lost phone; Briglia keeps trying for 30 days)")
@@ -111,10 +111,56 @@ struct PhoneCommand: AsyncParsableCommand {
             guard let reply = Self.ask(["action": "reset"]) else { throw ExitCode(1) }
             print(reply["message"] as? String ?? "")
             if reply["ok"] as? Bool != true { throw ExitCode(1) }
+        case "blobs":
+            try Self.blobs(phone, directory: StoragePaths.dataRoot)
         default:
-            print("Usage: briglia phone pair | list | unpair <name or id> [--erase] | reset")
+            print("Usage: briglia phone pair | list | unpair <name or id> [--erase] | reset | blobs [list | add <url> | remove <url> | reset]")
             throw ExitCode(2)
         }
+    }
+
+    /// `briglia phone blobs …` (stage S10): the file hosts the assistant
+    /// uploads the app chat's files to. The user's own hosts come first,
+    /// then the default list. A file of this profile's data folder; the
+    /// running Briglia reads it for every file it sends.
+    static func blobs(_ words: [String], directory: URL) throws {
+        let verb = words.first ?? "list"
+        guard var own = PhoneBlobs.ownHosts(in: directory) else {
+            print("The list of your file hosts (\(PhoneBlobs.hostsFileName)) cannot be read. Nothing was changed.")
+            throw ExitCode(1)
+        }
+        switch verb {
+        case "list":
+            print(own.isEmpty ? "Your file hosts: none." : "Your file hosts (tried first):")
+            for host in own { print("  \(host)") }
+            print("Default file hosts:")
+            for host in BlossomClient.defaultHosts { print("  \(host)") }
+            return
+        case "add", "remove":
+            guard words.count == 2, let endpoint = try? BlobEndpoint(url: words[1]), endpoint.path == "/" else {
+                print("Give the host's address, https only, without a path: briglia phone blobs \(verb) https://files.example.org")
+                throw ExitCode(2)
+            }
+            if verb == "add" {
+                guard !own.contains(endpoint.base) else { print("\(endpoint.base) is already in your list."); return }
+                own.insert(endpoint.base, at: 0)
+            } else {
+                guard own.contains(endpoint.base) else { print("\(endpoint.base) is not in your list."); return }
+                own.removeAll { $0 == endpoint.base }
+            }
+        case "reset":
+            own = []
+        default:
+            print("Usage: briglia phone blobs [list | add <https URL> | remove <https URL> | reset]")
+            throw ExitCode(2)
+        }
+        do {
+            try PhoneBlobs.saveOwnHosts(own, in: directory)
+        } catch {
+            print("The list could not be saved: \(error.localizedDescription)")
+            throw ExitCode(1)
+        }
+        print(own.isEmpty ? "Your file hosts: none (the default list is used)." : "Your file hosts: \(own.joined(separator: ", "))")
     }
 
     /// What the wait makes of the assistant's status.
