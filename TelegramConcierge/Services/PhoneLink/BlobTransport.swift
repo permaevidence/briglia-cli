@@ -191,20 +191,19 @@ struct BlobAddress: Equatable, Sendable {
     }
 
     func socketAddress(port: Int) -> SocketAddress? {
-        bytes.withUnsafeBufferPointer { raw -> SocketAddress? in
-            if bytes.count == 4 {
-                var address = sockaddr_in()
-                address.sin_family = sa_family_t(AF_INET)
-                address.sin_port = in_port_t(UInt16(port).bigEndian)
-                memcpy(&address.sin_addr, raw.baseAddress, 4)
-                return SocketAddress(address, host: "")
-            }
-            var address = sockaddr_in6()
-            address.sin6_family = sa_family_t(AF_INET6)
-            address.sin6_port = in_port_t(UInt16(port).bigEndian)
-            memcpy(&address.sin6_addr, raw.baseAddress, 16)
+        if bytes.count == 4 {
+            var address = sockaddr_in()
+            address.sin_family = sa_family_t(AF_INET)
+            address.sin_port = in_port_t(UInt16(port).bigEndian)
+            withUnsafeMutableBytes(of: &address.sin_addr) { $0.copyBytes(from: bytes) }
             return SocketAddress(address, host: "")
         }
+        guard bytes.count == 16 else { return nil }
+        var address = sockaddr_in6()
+        address.sin6_family = sa_family_t(AF_INET6)
+        address.sin6_port = in_port_t(UInt16(port).bigEndian)
+        withUnsafeMutableBytes(of: &address.sin6_addr) { $0.copyBytes(from: bytes) }
+        return SocketAddress(address, host: "")
     }
 
     /// Every address of a host name (getaddrinfo, off the caller's thread).
