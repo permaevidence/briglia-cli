@@ -36,6 +36,13 @@ final class FakeProviderServer: @unchecked Sendable {
         set { lock.lock(); _handler = newValue; lock.unlock() }
     }
     var requests: [FakeProviderRequest] { lock.lock(); defer { lock.unlock() }; return recorded }
+    /// Extra response header lines for a request (CN14: a cacheable model
+    /// list), or nil.
+    private var _extraHeaders: (@Sendable (FakeProviderRequest) -> String?)?
+    var extraHeaders: (@Sendable (FakeProviderRequest) -> String?)? {
+        get { lock.lock(); defer { lock.unlock() }; return _extraHeaders }
+        set { lock.lock(); _extraHeaders = newValue; lock.unlock() }
+    }
     var base: String { "http://127.0.0.1:\(port)" }
 
     init() throws {
@@ -119,9 +126,9 @@ final class FakeProviderServer: @unchecked Sendable {
         }
         let request = FakeProviderRequest(method: line.count > 0 ? String(line[0]) : "", target: line.count > 1 ? String(line[1]) : "",
                                           headers: headers, body: String(decoding: buffer[headerEnd...], as: UTF8.self))
-        lock.lock(); recorded.append(request); let handle = _handler; lock.unlock()
+        lock.lock(); recorded.append(request); let handle = _handler; let extra = _extraHeaders?(request) ?? ""; lock.unlock()
         let (status, body) = handle?(request) ?? (404, "{\"error\":{\"message\":\"not here\"}}")
-        let response = "HTTP/1.1 \(status) X\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+        let response = "HTTP/1.1 \(status) X\r\nContent-Type: application/json\r\n\(extra)Content-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
         let bytes = Array(response.utf8)
         var offset = 0
         while offset < bytes.count {
@@ -317,6 +324,13 @@ extension PhoneManagerLab {
                 roots.insert(URL(fileURLWithPath: path), at: 0)
             }
         }
+        // (S9a round 1, Codex note) The URL cache of this process: on macOS
+        // `URLSession.shared` keeps it under the user's real Caches folder,
+        // named after the process (a private `briglia-s9a-*` name here, never
+        // the live assistant's), outside the scratch home.
+        roots.append(contentsOf: Self.kpProcessCacheRoots())
+        // (Files that cannot be listed or read are skipped: the scan proves
+        // absence only in the files it could read.)
         var seen = Set<String>()
         let bytes = Data(needle.utf8)
         for root in roots {
@@ -338,6 +352,19 @@ extension PhoneManagerLab {
             }
         }
         return (allowed.sorted(), other.sorted())
+    }
+
+    /// This process's own URL-cache folders (only for a private process
+    /// name: never the live assistant's `briglia`).
+    static func kpProcessCacheRoots() -> [URL] {
+        let name = ProcessInfo.processInfo.processName
+        guard name.hasPrefix("briglia-") else { return [] }
+        var out: [URL] = []
+        for base in FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask) {
+            let url = base.appendingPathComponent(name)
+            if FileManager.default.fileExists(atPath: url.path) { out.append(url) }
+        }
+        return out
     }
 
     /// Whether the settings writer's staging file holds `needle`.

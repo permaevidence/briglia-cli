@@ -309,6 +309,14 @@ extension PhoneManagerLab {
         var other: TransportPhone?
         var done = false
         var answeredBefore = 0
+        func phoneStates() -> Int { sgNotices(phone).filter { $0.type == .state && $0.text("id") == id }.count }
+        // (ST1, S9a round 1, Codex note: the held copy observed directly.
+        // Before the gate opens, the phone's resend is answered and its
+        // answer has arrived or is lost; what the phone holds and what the
+        // link has answered are noted. After the gate opens, a `state` the
+        // phone gains with no new answer by the link can only be the held
+        // copy.)
+        var phoneAtRelease = 0, answeredAtRelease = 0
         switch label {
         case "ST1":
             // The same link object stopped and started again (recovered
@@ -318,6 +326,12 @@ extension PhoneManagerLab {
             await service.stop()
             service.start()
             done = await transportEventually(20) { await phone.simulator.snapshot().reconciled && (manager.phoneLink?.snapshot().relaysUp ?? 0) > 0 }
+            _ = await transportEventually(10) { service.stateCountsForTesting.answered > answeredBefore }
+            let madeBefore = service.stateCountsForTesting.answered - answeredBefore
+            _ = await transportEventually(10) { phoneStates() >= madeBefore }
+            await transportPause(0.5)
+            phoneAtRelease = phoneStates()
+            answeredAtRelease = service.stateCountsForTesting.answered
         case "ST2":
             done = service.wipe() == .taken
         default:
@@ -347,10 +361,19 @@ extension PhoneManagerLab {
         }
         let states = sgNotices(phone).filter { $0.type == .state && $0.text("id") == id }.count - fresh
             + (other.map { o in sgNotices(o).filter { $0.type == .state && $0.text("id") == id }.count } ?? 0)
+        // ST1's direct observation: answers the link made after the gate
+        // opened (normally none) and what the phone gained since. With no new
+        // answer, any gain is the held copy; with some, the gain may not
+        // exceed them.
+        let freshAfter = service.stateCountsForTesting.answered - answeredAtRelease
+        let gained = phoneStates() - phoneAtRelease
+        let heldCopyAbsent = freshAfter == 0 ? gained == 0 : gained <= freshAfter
         let what = ["ST1": "the phone link is stopped and recovered", "ST2": "a wipe raises the generation",
                     "ST3": "its phone is removed and another one paired"][label] ?? label
         log.check("\(label) a `state_get` whose answer is read while \(what) is not answered: no `state` reaches any phone and the host counts it as dropped",
-                  held && done && counted && (label == "ST1" ? states <= 0 : states == 0), "held \(held) done \(done) counted \(counted) states not from a new link \(states) new link's answers \(fresh)")
+                  held && done && counted && (label == "ST1" ? states <= 0 && heldCopyAbsent : states == 0),
+                  "held \(held) done \(done) counted \(counted) states not from a new link \(states) new link's answers \(fresh)"
+                    + (label == "ST1" ? " after the gate: link answers \(freshAfter) phone gained \(gained)" : ""))
     }
 
     /// UP1–UP3: `/unpair` from the phone takes the erase only as the

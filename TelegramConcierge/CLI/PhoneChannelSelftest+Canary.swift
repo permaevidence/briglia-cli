@@ -236,6 +236,37 @@ extension PhoneManagerLab {
         log.check("CN12 a `server_check` with a key (the model list asked with it, then one check): answered `checked`; it saved nothing, and the key is in no file of the scratch home (its caches included) or the private TMPDIR, and at the server only in authentication headers",
                   check?.code == "checked" && files12.allowed.isEmpty && files12.other.isEmpty && kpSeen(checked).elsewhere == 0
                     && kpSeen(checked).header >= 2, "\(String(describing: check)) files \(files12) seen \(kpSeen(checked))")
+
+        // CN14 (S9a round 1, Codex note) a `server_check` whose server
+        // answers its model list with the key in it, marked cacheable: the
+        // key must reach no file, this process's URL cache included (the
+        // scan reads it), and not the phone.
+        let cached = "sk-canary-" + Self.canaryMarker + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        fake.extraHeaders = { request in
+            request.target.hasSuffix("/models") ? "Cache-Control: public, max-age=3600\r\nLast-Modified: Mon, 01 Jan 2024 00:00:00 GMT\r\n" : nil
+        }
+        await kpSend(phone, kpServerCheck("cn14", address: fake.base + "/srv-echo/v1", key: cached))
+        let check14 = await kpAwait(phone, "cn14")
+        fake.extraHeaders = nil
+        await transportPause(1.5)
+        let files14 = kpFilesHolding(cached)
+        let cacheRoots = Self.kpProcessCacheRoots()
+        let shown14 = phone.reports.reports.map { "\($0)" }.joined()
+        let keyedCached = URLCache.shared.cachedResponse(for: URLRequest(url: URL(string: fake.base + "/srv-echo/v1/models")!)) != nil
+        // Positive control: the same cacheable reply asked WITHOUT a key
+        // (a keyless check of an open server) is kept by the shared cache,
+        // so "not kept" above is a real observation.
+        fake.extraHeaders = { request in
+            request.target.hasSuffix("/models") ? "Cache-Control: public, max-age=3600\r\nLast-Modified: Mon, 01 Jan 2024 00:00:00 GMT\r\n" : nil
+        }
+        await kpSend(phone, kpServerCheck("cn14o", address: fake.base + "/srv-open/v1"))
+        _ = await kpAwait(phone, "cn14o")
+        fake.extraHeaders = nil
+        let openCached = URLCache.shared.cachedResponse(for: URLRequest(url: URL(string: fake.base + "/srv-open/v1/models")!)) != nil
+        log.check("CN14 a `server_check` whose server lists the key as a model in a cacheable reply: answered `checked` without that model; the reply is not kept by the process's URL cache (a keyless cacheable reply is, the control), the key is in no file (this process's cache folders included) and in nothing the phone was shown",
+                  check14?.code == "checked" && !keyedCached && openCached && files14.allowed.isEmpty && files14.other.isEmpty && !shown14.contains(cached)
+                    && fake.requests.contains { $0.target.hasSuffix("/srv-echo/v1/models") && FakeProviderAnswers.key($0) == cached },
+                  "\(String(describing: check14)) keyed reply cached \(keyedCached) keyless control cached \(openCached) files \(files14) cache roots \(cacheRoots.map(\.lastPathComponent))")
         await kpClean(saved)
     }
 }

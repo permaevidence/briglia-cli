@@ -76,6 +76,8 @@ extension PhoneManagerLab {
         await kpClean(saved); await kaBusySuperseded()
         await kpClean(saved); await krReplace(saved)
         await kpClean(saved); await erCodes()
+        await kpClean(saved); await kcActivation(saved)
+        await kpClean(saved); await ksOpenAIOldKey()
         await kpClean(saved)
     }
 
@@ -485,6 +487,8 @@ extension PhoneManagerLab {
                       "held \(held) removed \(removed) ended \(ended)")
             PhoneKeys.afterCheckForTesting = nil
         }
+        await kpClean(saved)
+        await ksStoredKey(saved)
         await kpClean(saved)
     }
 
