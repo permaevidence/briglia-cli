@@ -278,6 +278,42 @@ enum BlobHTTP {
         case tooLarge
         /// The connection ended before the answer was complete.
         case incomplete
+        /// The network guard refused a socket that would leave loopback.
+        case guarded
+    }
+
+    // MARK: The network guard (selftests and harness runs)
+
+    /// When on, no blob request leaves the loopback interface: a host name
+    /// is refused (`guarded`) and counted before it is looked up, and a
+    /// socket that would go to any address but loopback just before the
+    /// connection, after every other rule.
+    /// On in every phone selftest process (set by the selftest commands
+    /// before anything else) and in any process started with
+    /// `BRIGLIA_BLOB_GUARD=1` (the stage harness exports it). Off in
+    /// production, where nothing sets it.
+    nonisolated(unsafe) static var networkGuard = ProcessInfo.processInfo.environment["BRIGLIA_BLOB_GUARD"] == "1"
+    private static let guardLock = NSLock()
+    nonisolated(unsafe) private static var refusedByGuard = 0
+    /// Exchanges the guard refused in this process.
+    static var guardRefusals: Int { guardLock.withLock { refusedByGuard } }
+
+    /// The guard's first rule, before a name is looked up: with the guard
+    /// on, every host name (not a literal address) of a TLS endpoint is
+    /// refused unless the selftest's resolver seam answers instead of DNS.
+    static func guardRefusesLookup(_ endpoint: BlobEndpoint) -> Bool {
+        networkGuard && endpoint.usesTLS && resolverForTesting == nil && BlobAddress(literal: endpoint.host) == nil
+    }
+
+    static func isLoopback(_ address: SocketAddress) -> Bool {
+        switch address {
+        case .v4(let inner): return UInt32(bigEndian: inner.address.sin_addr.s_addr) >> 24 == 127
+        case .v6(let inner):
+            var copy = inner.address.sin6_addr
+            let bytes = withUnsafeBytes(of: &copy) { Array($0) }
+            return bytes == Array(repeating: 0, count: 15) + [1]
+        default: return false
+        }
     }
 
     /// Test seam (selftests only): the addresses a host name resolves to,
@@ -295,6 +331,12 @@ enum BlobHTTP {
             guard let address = try? SocketAddress(ipAddress: "127.0.0.1", port: endpoint.port) else { throw Failure.connect }
             target = address
         } else {
+            // The guard comes before the name is looked up: a lookup is
+            // traffic too. (The resolver seam answers without any.)
+            if guardRefusesLookup(endpoint) {
+                guardLock.withLock { refusedByGuard += 1 }
+                throw Failure.guarded
+            }
             let addresses: [BlobAddress]
             if let literal = BlobAddress(literal: endpoint.host) {
                 addresses = [literal]
@@ -309,6 +351,10 @@ enum BlobHTTP {
             guard addresses.allSatisfy({ !$0.isForbidden }) else { throw Failure.forbiddenResolution }
             guard let address = addresses[0].socketAddress(port: endpoint.port) else { throw Failure.connect }
             target = address
+        }
+        if networkGuard, !isLoopback(target) {
+            guardLock.withLock { refusedByGuard += 1 }
+            throw Failure.guarded
         }
         let context: NIOSSLContext?
         if endpoint.usesTLS {

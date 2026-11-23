@@ -80,6 +80,7 @@ extension ConversationManager {
     /// for exactly the addresses the laboratory named.
     nonisolated static func phoneLinkProductionConfiguration() -> PhoneLinkService.Configuration {
         var configuration = PhoneLinkService.Configuration()
+        configuration.production = true
         let lab = phoneLabRelays()
         guard !lab.isEmpty else {
             // (Stage S10) The file hosts: production only. A lab (loopback

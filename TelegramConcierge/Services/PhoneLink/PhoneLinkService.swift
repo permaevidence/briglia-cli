@@ -273,7 +273,15 @@ final class PhoneLinkService: ChatChannel {
         /// user's own, then the default list (production only).
         var blobHosts: [String]? = []
         var blobTiming = BlossomClient.Timing()
+        /// Set by `phoneLinkProductionConfiguration` only.
+        var production = false
     }
+
+    /// Phone links made in this process with the production configuration
+    /// (the selftests assert none: their configuration must be their own).
+    nonisolated(unsafe) private static var productionLinks = 0
+    private static let productionLock = NSLock()
+    nonisolated static var productionLinksMade: Int { productionLock.withLock { productionLinks } }
 
     /// Why the link is not running.
     /// Whether a text for the app chat has a phone to go to (routing,
@@ -519,6 +527,7 @@ final class PhoneLinkService: ChatChannel {
         self.configuration = configuration
         self.carriers = carriers
         blobs = PhoneBlobs(directory: disk.directory)
+        if configuration.production { Self.productionLock.withLock { Self.productionLinks += 1 } }
     }
 
     // MARK: Files (stage S10)
