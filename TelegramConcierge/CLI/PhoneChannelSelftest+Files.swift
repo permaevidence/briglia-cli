@@ -1,0 +1,568 @@
+import BrigliaLink
+import Foundation
+import NIOCore
+import NIOPosix
+#if canImport(CryptoKit)
+import CryptoKit
+#else
+import Crypto
+#endif
+
+// Stage S10 groups of `__phone-channel-selftest` (plan §6, §14.1 row S10):
+// files and voice notes between the app chat and the assistant. Every
+// blob request goes to fake Blossom hosts on the loopback interface; no
+// public host, relay or provider is contacted, and no voice note is sent
+// to a transcription service (a test seam answers).
+//
+// `host-blobs`: what the computer will fetch (a URL a phone names: https
+//   only, no private address, literal or resolved), the HTTP exchange's cap
+//   and its refusal to follow a redirect, and the fake host's checks.
+// `manager-files`: computer → phone (`send_document_to_chat` while the app
+//   is the destination): two hosts, the relay fallback, the caps, deletion
+//   only after the phone acknowledged, the 72-hour sweep and the upload
+//   again, a send whose entry was never written.
+// `manager-files-in`: phone → computer: documents, photos, voice notes,
+//   the relay fallback, the acknowledgement only once the bytes are held,
+//   hash mismatch, refusal, size cap, a URL the computer does not fetch, the
+//   files that wait for their text (`of`) and the window.
+
+extension PhoneChannelSelftest {
+    static func hostBlobs(_ log: TransportLog, _ group: MultiThreadedEventLoopGroup) async {
+        // BrigliaLink's AES-GCM decryption (by recomputation) against the
+        // platform's own open, both ways, and on tampered input.
+        var agree = 0
+        var refusedBoth = 0
+        var entropy0 = SystemEntropy()
+        for round in 0..<40 {
+            let plain = entropy0.nextBytes(round * 37 % 900)
+            guard let sealed = try? BlobCipher.seal(plain, entropy: &entropy0),
+                  let key = LinkHex.decode(sealed.keyHex), let nonce = LinkHex.decode(sealed.nonceHex).flatMap({ try? AES.GCM.Nonce(data: $0) }) else { continue }
+            let description = BlobCipher.description(of: sealed, url: "https://example.invalid/x", mimeType: "application/octet-stream")
+            let platform = try? AES.GCM.SealedBox(nonce: nonce, ciphertext: sealed.stored.dropLast(16), tag: sealed.stored.suffix(16))
+            let theirs = platform.flatMap { try? AES.GCM.open($0, using: SymmetricKey(data: key)) }.map { [UInt8]($0) }
+            if (try? BlobCipher.decrypt(sealed.stored, description: description)) == plain, theirs == plain { agree += 1 }
+            var bad = sealed.stored
+            bad[bad.count - 1 - round % 16] ^= UInt8(1 << (round % 8))
+            let badDescription = DirectMessage.FileDescription(
+                url: description.url, mimeType: description.mimeType, keyHex: description.keyHex, nonceHex: description.nonceHex,
+                encryptedSHA256: BlobCipher.sha256Hex(bad))
+            let badBox = try? AES.GCM.SealedBox(nonce: nonce, ciphertext: bad.dropLast(16), tag: bad.suffix(16))
+            let theirsBad = badBox.flatMap { try? AES.GCM.open($0, using: SymmetricKey(data: key)) }
+            if (try? BlobCipher.decrypt(bad, description: badDescription)) == nil, theirsBad == nil { refusedBoth += 1 }
+        }
+        log.check("FB0 BrigliaLink's AES-256-GCM decryption agrees with the platform's open on 40 files, and both refuse each of them with one bit changed",
+                  agree == 40 && refusedBoth == 40, "agree \(agree) refused \(refusedBoth)")
+
+        // What the computer dials for a URL a phone names.
+        func refused(_ text: String, _ why: BlobEndpoint.Refusal) -> Bool {
+            do { _ = try BlobEndpoint(url: text); return false } catch let refusal as BlobEndpoint.Refusal { return refusal == why } catch { return false }
+        }
+        log.check("FB1 a phone's URL in production: https only (http refused), a public name accepted, its own port kept",
+                  refused("http://nostr.download/abc", .plaintext) && (try? BlobEndpoint(url: "https://nostr.download/abc"))?.port == 443
+                      && (try? BlobEndpoint(url: "https://blossom.example:8443/x"))?.port == 8443)
+        let literals = [
+            "https://127.0.0.1/x", "https://127.9.9.9/x", "https://10.1.2.3/x", "https://172.16.0.1/x", "https://172.31.255.255/x",
+            "https://192.168.1.1/x", "https://169.254.169.254/x", "https://0.0.0.0/x", "https://100.64.0.1/x", "https://224.0.0.1/x",
+            "https://[::1]/x", "https://[::]/x", "https://[fc00::1]/x", "https://[fd12:3456::1]/x", "https://[fe80::1]/x",
+            "https://[::ffff:10.0.0.1]/x", "https://[::ffff:127.0.0.1]/x", "https://[ff02::1]/x",
+        ]
+        let blocked = literals.filter { refused($0, .forbiddenAddress) }
+        log.check("FB2 a literal loopback, private (RFC 1918, fc00::/7), shared, link-local, multicast or unspecified address is refused before anything is dialled",
+                  blocked.count == literals.count, "not refused: \(Set(literals).subtracting(blocked).sorted())")
+        let allowed = ["https://93.184.216.34/x", "https://172.32.0.1/x", "https://[2a01:4f8::1]/x", "https://192.169.0.1/x"]
+        log.check("FB3 public literals are not caught by the ranges (172.32, 192.169 and a public IPv6 address are fine)",
+                  allowed.allSatisfy { (try? BlobEndpoint(url: $0)) != nil })
+        let shapes = ["https://user@nostr.download/x", "https://nostr.download/x#frag", "https://nostr.download:0/x", "https://nos tr.download/x",
+                      "ftp://nostr.download/x", "https:///x", "https://[::1/x"]
+        log.check("FB4 an address of another shape (user information, fragment, port 0, space, another scheme, no host) is not an address",
+                  shapes.allSatisfy { refused($0, .notAnAddress) })
+        log.check("FB5 the loopback seam takes http://127.0.0.1 and http://localhost only, never https and never another host",
+                  (try? BlobEndpoint(loopback: "http://127.0.0.1:9/x")) != nil && (try? BlobEndpoint(loopback: "http://localhost:9/x")) != nil
+                      && (try? BlobEndpoint(loopback: "https://127.0.0.1:9/x")) == nil && (try? BlobEndpoint(loopback: "http://10.0.0.1:9/x")) == nil)
+
+        // A name that resolves to a private address: refused, nothing dialled.
+        let host = FakeBlobHost(loop: group.next())
+        guard (try? await host.start()) != nil else {
+            log.check("FB6 the fake host started", false)
+            return
+        }
+        defer { Task { await host.stop() } }
+        BlobHTTP.resolverForTesting = { name in
+            switch name {
+            case "inside.example": return [BlobAddress(literal: "10.0.0.7")!]
+            case "mixed.example": return [BlobAddress(literal: "93.184.216.34")!, BlobAddress(literal: "127.0.0.1")!]
+            default: return nil
+            }
+        }
+        defer { BlobHTTP.resolverForTesting = nil }
+        var inside: BlobHTTP.Failure?
+        var mixed: BlobHTTP.Failure?
+        do { _ = try await BlobHTTP.exchange(.GET, try BlobEndpoint(url: "https://inside.example:\(host.port)/x"), maximumBody: 100, timeoutSeconds: 5, group: group) } catch { inside = error as? BlobHTTP.Failure }
+        do { _ = try await BlobHTTP.exchange(.GET, try BlobEndpoint(url: "https://mixed.example:\(host.port)/x"), maximumBody: 100, timeoutSeconds: 5, group: group) } catch { mixed = error as? BlobHTTP.Failure }
+        log.check("FB6 a name whose answer holds a private address (all of it, or one of several) is refused after the lookup and before any connection",
+                  inside == .forbiddenResolution && mixed == .forbiddenResolution && host.requests.isEmpty,
+                  "\(String(describing: inside)) \(String(describing: mixed)) \(host.requests)")
+        BlobHTTP.resolverForTesting = nil
+
+        // The exchange itself, over the seam.
+        let blob = Array(repeating: UInt8(7), count: 5_000)
+        host.put(blob)
+        let sha = BlobCipher.sha256Hex(blob)
+        let base = host.base
+        let target = try? BlobEndpoint(loopback: base + "/" + sha)
+        var capped: BlobHTTP.Failure?
+        if let target {
+            do { _ = try await BlobHTTP.exchange(.GET, target, maximumBody: 4_999, timeoutSeconds: 5, group: group) } catch { capped = error as? BlobHTTP.Failure }
+        }
+        var whole: BlobHTTP.Response?
+        if let target { whole = try? await BlobHTTP.exchange(.GET, target, maximumBody: 5_000, timeoutSeconds: 5, group: group) }
+        log.check("FB7 a body one byte over the cap is refused while it arrives; at the cap it is whole",
+                  capped == .tooLarge && whole?.status == 200 && whole?.body == blob, "\(String(describing: capped))")
+        var faults = host.faults
+        faults.claimedLength = 60_000_000
+        host.faults = faults
+        var claimed: BlobHTTP.Failure?
+        if let target {
+            do { _ = try await BlobHTTP.exchange(.GET, target, maximumBody: 5_000, timeoutSeconds: 5, group: group) } catch { claimed = error as? BlobHTTP.Failure }
+        }
+        log.check("FB8 a Content-Length over the cap is refused from the header", claimed == .tooLarge)
+        let other = FakeBlobHost(loop: group.next())
+        _ = try? await other.start()
+        other.put(blob)
+        faults = FakeBlobHost.Faults()
+        faults.redirectTo = other.base + "/" + sha
+        host.faults = faults
+        let client = BlossomClient(endpoint: { try? BlobEndpoint(loopback: $0) }, group: group)
+        let redirected = await client.download(base + "/" + sha, maximumBytes: 10_000)
+        log.check("FB9 a redirect is never followed: the download is not available, and the host it points to is never asked",
+                  redirected == .unavailable && other.requests.isEmpty, "\(redirected) \(other.requests)")
+        await other.stop()
+        host.faults = FakeBlobHost.Faults()
+
+        // The fake host checks the authorization (so a check against it means something).
+        var entropy = SystemEntropy()
+        let key = LinkSecretKey.generate(entropy: &entropy)
+        let fresh = Array("another blob".utf8)
+        let now = Int64(Date().timeIntervalSince1970)
+        let uploaded = await client.upload(fresh, sha256Hex: BlobCipher.sha256Hex(fresh), to: base, secret: key, now: now)
+        let wrongHash = await client.upload(fresh, sha256Hex: String(repeating: "0", count: 64), to: base, secret: key, now: now)
+        let expired = await client.upload(Array("third".utf8), sha256Hex: BlobCipher.sha256Hex(Array("third".utf8)), to: base, secret: key, now: now - 7_200)
+        log.check("FB10 the fake host takes an upload signed for its hash, and refuses one signed for another hash or expired",
+                  (try? uploaded.get()) == base + "/" + BlobCipher.sha256Hex(fresh) && wrongHash == .failure(.refused(status: 401))
+                      && expired == .failure(.refused(status: 401)) && host.requests.last?.signer == nil)
+        let deleted = await client.delete(sha256Hex: BlobCipher.sha256Hex(fresh), at: base, secret: key, now: now)
+        log.check("FB11 a delete signed by the upload's key removes the blob", deleted && host.stored[BlobCipher.sha256Hex(fresh)] == nil)
+        faults = FakeBlobHost.Faults()
+        faults.wrongDescriptor = true
+        host.faults = faults
+        let lying = await client.upload(Array("fourth".utf8), sha256Hex: BlobCipher.sha256Hex(Array("fourth".utf8)), to: base, secret: key, now: now)
+        log.check("FB12 a host whose descriptor names another hash has not taken the file", lying == .failure(.refused(status: 200)))
+        host.faults = FakeBlobHost.Faults()
+
+        // doctor: recorded health, and a list that cannot be read is a failure.
+        let healthy = PhoneDoctor.fileFindings(["hosts": 5, "own_hosts": 1, "records": 2, "waiting_text": 0, "hosts_ok": ["https://a.example"],
+                                                "hosts_failed": ["https://b.example"], "sent": 3, "inline": 1, "taken": 2, "refused": 1, "not_fetched": 0, "failed_deletes": 0])
+        let broken = PhoneDoctor.fileFindings(["hosts": 4, "own_hosts": 0, "records": -1, "waiting_text": 0])
+        log.check("FB13 doctor: the file hosts (yours first), what the last uploads of this run did and the counts, from recorded health; a list that cannot be read is a failure with its fix",
+                  healthy.first?.kind == .passed && healthy.last?.text.contains("5 file hosts (1 your own)") == true
+                      && healthy.last?.text.contains("refused or unreachable: https://b.example") == true
+                      && broken.first?.kind == .failed && broken.first?.hint?.contains(PhoneBlobs.recordsFileName) == true,
+                  "\(healthy.map(\.text)) \(broken.map(\.text))")
+
+        // `briglia phone blobs`: the user's own hosts, https only, first.
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("briglia-s10-blobs-\(getpid())")
+        try? PrivateStorage.ensureDirectory(scratch)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let plain = (try? PhoneCommand.blobs(["add", "http://files.example.org"], directory: scratch)) != nil
+        let withPath = (try? PhoneCommand.blobs(["add", "https://files.example.org/upload"], directory: scratch)) != nil
+        let added = (try? PhoneCommand.blobs(["add", "https://files.example.org"], directory: scratch)) != nil
+        let order = PhoneBlobs.hosts(in: scratch, defaults: BlossomClient.defaultHosts)
+        let removed = (try? PhoneCommand.blobs(["remove", "https://files.example.org"], directory: scratch)) != nil
+        log.check("FB14 `briglia phone blobs add`: http and an address with a path refused; an https host is saved and tried before the default list; `remove` takes it out",
+                  !plain && !withPath && added && order?.first == "https://files.example.org" && order?.count == BlossomClient.defaultHosts.count + 1
+                      && removed && PhoneBlobs.ownHosts(in: scratch) == [], "\(String(describing: order))")
+    }
+}
+
+extension PhoneManagerLab {
+    // MARK: Set-up
+
+    func flHosts(_ count: Int) async -> [FakeBlobHost] {
+        var made: [FakeBlobHost] = []
+        let clock = self.clock
+        for _ in 0..<count {
+            let host = FakeBlobHost(loop: group.next(), now: { clock.now().seconds })
+            if (try? await host.start()) != nil { made.append(host) }
+        }
+        return made
+    }
+
+    /// The loopback seam for blobs, these hosts in this order.
+    func flConfigure(_ hosts: [FakeBlobHost], production: Bool = false) {
+        var configuration = ChannelWorld.configuration()
+        if production {
+            configuration.blobEndpoint = { try? BlobEndpoint(url: $0) }
+        } else {
+            configuration.blobEndpoint = { try? BlobEndpoint(loopback: $0) }
+        }
+        configuration.blobHosts = hosts.map(\.base)
+        configuration.blobTiming = BlossomClient.Timing(uploadSeconds: 10, downloadSeconds: 10, deleteSeconds: 5)
+        ConversationManager.phoneLinkConfigurationForTesting = configuration
+    }
+
+    var flClient: BlossomClient { BlossomClient(endpoint: { try? BlobEndpoint(loopback: $0) }, group: group) }
+
+    func flFile(_ count: Int, seed: UInt8 = 1) -> [UInt8] { (0..<count).map { UInt8((($0 * 31) + Int(seed)) & 0xff) } }
+
+    // MARK: manager-files (computer → phone)
+
+    func s10FilesOut() async {
+        let hosts = await flHosts(3)
+        guard hosts.count == 3 else { log.check("FO0 three fake hosts", false); return }
+        defer { for host in hosts { Task { await host.stop() } } }
+        flConfigure(hosts)
+        defer { ConversationManager.phoneLinkConfigurationForTesting = ChannelWorld.configuration() }
+        let manager = await fresh()
+        guard let phone = await pair(manager), let service = manager.phoneLink else { log.check("FO0 a phone paired", false); return }
+
+        // FO1: a document to the app chat.
+        let pdf = flFile(40_000)
+        var threw = false
+        do { try await manager.sendDocument(Data(pdf), filename: "../relazione finale.pdf", caption: "FO1 the report", mimeType: "application/pdf", to: PhoneLinkService.address) } catch { threw = true }
+        let arrived = await transportEventually { await phone.simulator.shownFiles().count == 1 && self.shown.contains("FO1 the report") }
+        let files = await phone.simulator.shownFiles()
+        var opened: [UInt8]?
+        var urls: [String] = []
+        if case .file(let description)? = files.first?.body {
+            urls = [description.url] + description.fallbackURLs
+            if case .bytes(let stored) = await flClient.download(description.url, maximumBytes: 100_000) {
+                opened = try? BlobCipher.decrypt(stored, description: description)
+            }
+        }
+        log.check("FO1 a document for the app chat: uploaded to the first two hosts (URL and fallback, named by the hash), posted as kind 15 with its name and class, the caption after it; the phone opens it",
+                  !threw && arrived && urls.count == 2 && urls[0].hasPrefix(hosts[0].base) && urls[1].hasPrefix(hosts[1].base)
+                      && hosts[2].requests.isEmpty && opened == pdf && files.first?.name == "relazione finale.pdf" && files.first?.fileClass == .file,
+                  "threw \(threw) arrived \(arrived) urls \(urls) opened \(opened?.count ?? -1) \(String(describing: files.first?.name))")
+        let record = service.blobs.known?.first
+        let signers = hosts.prefix(2).compactMap { $0.requests.first(where: { $0.method == "PUT" })?.signer }
+        log.check("FO2 each upload is signed by a key of its own, written down before the upload; neither is the assistant's or the phone's key",
+                  signers.count == 2 && signers[0] != signers[1] && record?.uploads.count == 2
+                      && !signers.contains(service.snapshot().devices.first?.key.hex ?? "") && !signers.contains(service.assistantKeyHexForTesting ?? "-"),
+                  "\(signers) \(String(describing: record))")
+
+        // FO3: deleted on both hosts once the phone acknowledged.
+        let acknowledged = await transportEventually { service.snapshot().devices.first.map { $0.acknowledged >= $0.counter } ?? false }
+        await service.upkeepFilesForTesting()
+        let sha = record?.sha ?? ""
+        let local = service.blobs.filesDirectory.appendingPathComponent(sha).path
+        let deletes = hosts.prefix(2).map { $0.requests.filter { $0.method == "DELETE" && $0.status == 200 }.count }
+        log.check("FO3 the phone acknowledged it: deleted on both hosts with each upload's own key, then the local bytes and the record",
+                  acknowledged && deletes == [1, 1] && hosts[0].stored[sha] == nil && hosts[1].stored[sha] == nil
+                      && !FileManager.default.fileExists(atPath: local) && service.blobs.known?.isEmpty == true,
+                  "acknowledged \(acknowledged) deletes \(deletes) local \(FileManager.default.fileExists(atPath: local)) \(String(describing: service.blobs.known))")
+
+        // FO4: not before the acknowledgement.
+        phone.store.failStores(1_000)
+        try? await manager.sendDocument(Data(flFile(3_000, seed: 2)), filename: "FO4.txt", caption: nil, mimeType: "text/plain", to: PhoneLinkService.address)
+        let pending = service.blobs.known?.last
+        await transportPause(0.6)
+        await service.upkeepFilesForTesting()
+        let early = hosts.prefix(2).map { $0.requests.filter { $0.method == "DELETE" }.count }
+        log.check("FO4 a file the phone has not acknowledged is not deleted (its store fails, so it does not acknowledge)",
+                  pending != nil && early == [1, 1] && hosts[0].stored[pending?.sha ?? ""] != nil, "\(early)")
+
+        // FO5: the 72-hour sweep, then an upload again while the phone still owes it.
+        clock.advance(seconds: PhoneBlobs.sweepSeconds + 60)
+        await service.upkeepFilesForTesting()
+        let swept = hosts[0].stored[pending?.sha ?? ""] == nil && hosts[1].stored[pending?.sha ?? ""] == nil
+        let kept = FileManager.default.fileExists(atPath: service.blobs.filesDirectory.appendingPathComponent(pending?.sha ?? "-").path)
+        // The phone is heard again (a text), so it is present.
+        h.server.script([MidturnHarness.chatText("FO5 answered")])
+        _ = try? await phone.simulator.say("FO5 still here")
+        let device = service.snapshot().devices.first?.key
+        _ = await transportEventually { device.map { service.isConnected($0) } ?? false }
+        _ = await manager._testAwaitIdle()
+        await service.upkeepFilesForTesting()
+        let again = hosts[0].stored[pending?.sha ?? ""] != nil && hosts[1].stored[pending?.sha ?? ""] != nil && service.blobs.reuploads == 2
+        log.check("FO5 72 hours: the uploads are deleted although the phone still owes the file, the local bytes stay, and while the phone is present it is uploaded again to the same hosts (the same URLs)",
+                  swept && kept && again, "swept \(swept) kept \(kept) again \(again) reuploads \(service.blobs.reuploads)")
+        phone.store.failStores(0)
+        _ = await transportEventually { service.snapshot().devices.first.map { $0.acknowledged >= $0.counter } ?? false }
+        await service.upkeepFilesForTesting()
+
+        // FO6: a host that refuses: the next ones are used.
+        var faults = FakeBlobHost.Faults()
+        faults.refuseUploads = 415
+        hosts[0].faults = faults
+        let shownBefore = await phone.simulator.shownFiles().count
+        try? await manager.sendDocument(Data(flFile(2_000, seed: 3)), filename: "FO6.bin", caption: nil, mimeType: "application/octet-stream", to: PhoneLinkService.address)
+        _ = await transportEventually { await phone.simulator.shownFiles().count == shownBefore + 1 }
+        var six: [String] = []
+        if case .file(let description)? = await phone.simulator.shownFiles().last?.body { six = [description.url] + description.fallbackURLs }
+        log.check("FO6 the first host refuses (415): the file goes to the second and third", six.count == 2 && six[0].hasPrefix(hosts[1].base) && six[1].hasPrefix(hosts[2].base), "\(six)")
+
+        // FO7: no host takes it and it is small: through the relays.
+        for host in hosts { host.faults = faults }
+        let small = flFile(120_000, seed: 4)
+        try? await manager.sendPhoto(Data(small), caption: nil, mimeType: "image/jpeg", to: PhoneLinkService.address)
+        let inlineArrived = await transportEventually { await phone.simulator.shownFiles().count == shownBefore + 2 }
+        var inlineOpened = false
+        if case .inlineFile(let description, let data)? = await phone.simulator.shownFiles().last?.body {
+            inlineOpened = BlobCipher.fromBase64(data).flatMap { try? BlobCipher.decrypt($0, description: description) } == small
+        }
+        log.check("FO7 no host takes a 120 KB photo: it goes through the relays (kind 15 `inline`, in parts) and the phone opens it",
+                  inlineArrived && inlineOpened && service.fileCountsForTesting.inline == 1)
+
+        // FO8: no host takes it and it is too large for the relays.
+        let entriesBefore = counter(manager)
+        var refusal: Error?
+        do { try await manager.sendDocument(Data(flFile(300_000, seed: 5)), filename: "big.zip", caption: nil, mimeType: "application/zip", to: PhoneLinkService.address) } catch { refusal = error }
+        let told = await transportEventually { self.shown.contains { $0.contains("big.zip") && $0.contains("briglia phone blobs add") } }
+        log.check("FO8 no host takes a 300 KB file: refused with a clear message to the phone that names the fix; no file entry is written",
+                  (refusal as? PhoneLinkService.FileRefusal) == .noHost && told && counter(manager) == entriesBefore + 1, "\(String(describing: refusal)) \(shown.suffix(2))")
+        await service.upkeepFilesForTesting()
+        log.check("FO9 its record (uploads that every host refused) is cleaned up: nothing is owed for it", service.blobs.known?.isEmpty == true,
+                  "\(String(describing: service.blobs.known))")
+
+        // FO10: the cap, before anything is uploaded.
+        for host in hosts { host.faults = FakeBlobHost.Faults() }
+        let puts = hosts.map { $0.requests.filter { $0.method == "PUT" }.count }
+        var tooLarge: Error?
+        do { try await manager.sendDocument(Data(count: BlossomClient.maximumFileBytes + 1), filename: "huge.bin", caption: nil, mimeType: "application/octet-stream", to: PhoneLinkService.address) } catch { tooLarge = error }
+        let toldTooLarge = await transportEventually { self.shown.contains { $0.contains("huge.bin") && $0.contains("50 MB") } }
+        log.check("FO10 a file of 50 MB and one byte is refused before any upload, and the phone is told",
+                  (tooLarge as? PhoneLinkService.FileRefusal) == .tooLarge && hosts.map { $0.requests.filter { $0.method == "PUT" }.count } == puts && toldTooLarge)
+
+        // FO11: a send whose entry was never written (the process ended
+        // between the upload and the post): the tick deletes the uploads.
+        var entropy = SystemEntropy()
+        if let sealed = try? BlobCipher.seal(flFile(1_000, seed: 6), entropy: &entropy) {
+            _ = await service.blobs.send(sealed, mid: "0123456789abcdef", hosts: hosts.map(\.base), client: service.blobClient, now: { self.clock.now().milliseconds })
+            let reached = hosts[0].stored[sealed.storedSHA256] != nil
+            await service.upkeepFilesForTesting()
+            log.check("FO11 an upload whose entry was never written (a crash before the post) is deleted by the next upkeep",
+                      reached && hosts[0].stored[sealed.storedSHA256] == nil && hosts[1].stored[sealed.storedSHA256] == nil
+                          && service.blobs.known?.contains(where: { $0.sha == sealed.storedSHA256 }) == false)
+        }
+
+        // FO12: a record file that cannot be read stops sends and deletions.
+        let recordsURL = service.blobs.directory.appendingPathComponent(PhoneBlobs.recordsFileName)
+        try? Data("{not json".utf8).write(to: recordsURL)
+        service.blobs.reload()
+        var unread: Error?
+        do { try await manager.sendDocument(Data(flFile(500, seed: 7)), filename: "FO12.txt", caption: nil, mimeType: "text/plain", to: PhoneLinkService.address) } catch { unread = error }
+        let untouched = (try? Data(contentsOf: recordsURL)) == Data("{not json".utf8)
+        log.check("FO12 a record file that cannot be read: a send is refused (not now), and the file is not overwritten",
+                  (unread as? PhoneLinkService.FileRefusal) == .notNow && untouched)
+        try? FileManager.default.removeItem(at: recordsURL)
+        service.blobs.reload()
+        await endSection()
+    }
+
+    // MARK: manager-files-in (phone → computer)
+
+    func s10FilesIn() async {
+        let hosts = await flHosts(2)
+        guard hosts.count == 2 else { log.check("FN0 two fake hosts", false); return }
+        defer { for host in hosts { Task { await host.stop() } } }
+        flConfigure(hosts)
+        defer {
+            ConversationManager.phoneLinkConfigurationForTesting = ChannelWorld.configuration()
+            ConversationManager.phoneVoiceTranscriberForTesting = nil
+            ConversationManager.phoneMediaWindowSeconds = 120
+        }
+        let manager = await fresh()
+        guard let phone = await pair(manager), let service = manager.phoneLink else { log.check("FN0 a phone paired", false); return }
+        let bases = hosts.map(\.base)
+
+        // FN1: a document.
+        let pdf = flFile(30_000, seed: 11)
+        h.server.script([MidturnHarness.chatText("FN1 answered")])
+        let requestsBefore = requests
+        _ = try? await phone.simulator.sendFile(pdf, mimeType: "application/pdf", name: "contratto.pdf", hosts: bases, client: flClient)
+        let accepted = await transportEventually { self.outcomes.last == "message" }
+        _ = await manager._testAwaitIdle()
+        let message = manager._testMessages.last { $0.originChannel?.kind == .phone && !$0.documentFileNames.isEmpty }
+        let stored = message?.documentFileNames.first.flatMap { try? Data(contentsOf: manager.documentsDirectory.appendingPathComponent($0)) }
+        log.check("FN1 a document from the phone: fetched, checked, decrypted, stored in documents, one message with it, one turn; the phone told `message`",
+                  accepted && stored.map { [UInt8]($0) } == pdf && message?.documentFileNames.first?.hasSuffix(".pdf") == true
+                      && requests == requestsBefore + 1 && message?.imageFileNames.isEmpty == true,
+                  "accepted \(accepted) \(outcomes) stored \(stored?.count ?? -1) \(String(describing: message?.documentFileNames))")
+
+        // FN2: no host answers: not saved, nothing stored; the resend is taken once.
+        var faults = FakeBlobHost.Faults()
+        faults.failDownloads = true
+        for host in hosts { host.faults = faults }
+        let photo = flFile(9_000, seed: 12)
+        h.server.script([MidturnHarness.chatText("FN2 answered once")])
+        let countBefore = manager._testMessages.count
+        _ = try? await phone.simulator.sendFile(photo, mimeType: "image/jpeg", fileClass: .photo, hosts: bases, client: flClient)
+        let notNow = await transportEventually { self.outcomes.last == "not_saved" }
+        log.check("FN2 the file cannot be fetched now (both hosts fail): `not_saved`, no message, no turn; the acknowledgement waits for the bytes",
+                  notNow && manager._testMessages.count == countBefore && service.fileCountsForTesting.notFetched >= 1, "\(outcomes)")
+        for host in hosts { host.faults = FakeBlobHost.Faults() }
+        clock.advance(seconds: 6)
+        let later = await transportEventually { self.outcomes.last == "message" }
+        _ = await manager._testAwaitIdle()
+        let photoMessage = manager._testMessages.last { !$0.imageFileNames.isEmpty }
+        let photoName = photoMessage?.imageFileNames.first ?? "-"
+        log.check("FN3 the hosts answer again: the phone's resend is fetched and taken once, as a photo (in images, and in documents as a Telegram photo is)",
+                  later && FileManager.default.fileExists(atPath: manager.imagesDirectory.appendingPathComponent(photoName).path)
+                      && FileManager.default.fileExists(atPath: manager.documentsDirectory.appendingPathComponent(photoName).path)
+                      && manager._testMessages.filter { !$0.imageFileNames.isEmpty }.count == 1,
+                  "\(outcomes) \(String(describing: photoMessage?.imageFileNames))")
+
+        // FN4: the primary's bytes are wrong; the fallback's are right.
+        faults = FakeBlobHost.Faults()
+        faults.corruptDownloads = true
+        hosts[0].faults = faults
+        _ = await manager._testAwaitIdle()
+        var seen = outcomes.count
+        _ = try? await phone.simulator.sendFile(flFile(4_000, seed: 13), mimeType: "text/plain", name: "FN4.txt", hosts: bases, client: flClient)
+        let fromFallback = await transportEventually { self.outcomes.count > seen && (self.outcomes.last == "message" || self.outcomes.last == "queued") }
+        log.check("FN4 the first URL serves changed bytes (refused by the hash): the fallback URL's are taken",
+                  fromFallback && hosts[1].requests.contains { $0.method == "GET" && $0.status == 200 }
+                      && manager._testMessages.contains { $0.documentFileNames.first?.hasSuffix(".txt") == true },
+                  "\(outcomes.suffix(3)) \(hosts[1].requests.suffix(3))")
+        _ = await manager._testAwaitIdle()
+
+        // FN5: every URL serves changed bytes: refused for good.
+        hosts[1].faults = faults
+        let before5 = manager._testMessages.count
+        seen = outcomes.count
+        _ = try? await phone.simulator.sendFile(flFile(4_000, seed: 14), mimeType: "text/plain", name: "FN5.txt", hosts: bases, client: flClient)
+        let refused5 = await transportEventually { self.outcomes.count > seen && self.outcomes.last == "refused" }
+        log.check("FN5 every URL serves bytes that do not hash to `x`: refused (nothing decrypted, nothing stored)",
+                  refused5 && manager._testMessages.count == before5)
+        for host in hosts { host.faults = FakeBlobHost.Faults() }
+
+        // FN6: a declared size over the cap: refused, nothing fetched.
+        let gets = hosts.map { $0.requests.filter { $0.method == "GET" }.count }
+        seen = outcomes.count
+        _ = try? await phone.simulator.sendFile(flFile(1_000, seed: 15), mimeType: "text/plain", name: "FN6.txt", hosts: bases, client: flClient) { description in
+            DirectMessage.FileDescription(
+                url: description.url, mimeType: description.mimeType, keyHex: description.keyHex, nonceHex: description.nonceHex,
+                encryptedSHA256: description.encryptedSHA256, originalSHA256: description.originalSHA256,
+                encryptedSize: Int64(BlossomClient.maximumStoredBytes + 1), fallbackURLs: description.fallbackURLs)
+        }
+        let refused6 = await transportEventually { self.outcomes.count > seen && self.outcomes.last == "refused" }
+        log.check("FN6 a file that says it is over 50 MB is refused before anything is fetched",
+                  refused6 && hosts.map { $0.requests.filter { $0.method == "GET" }.count } == gets)
+
+        // FN7: a host that claims more than the cap while it answers.
+        faults = FakeBlobHost.Faults()
+        faults.claimedLength = BlossomClient.maximumStoredBytes + 100
+        for host in hosts { host.faults = faults }
+        seen = outcomes.count
+        _ = try? await phone.simulator.sendFile(flFile(1_000, seed: 16), mimeType: "text/plain", name: "FN7.txt", hosts: bases, client: flClient)
+        let refused7 = await transportEventually { self.outcomes.count > seen && self.outcomes.last == "refused" }
+        log.check("FN7 a host that answers with more than 50 MB: refused on download (the cap holds whatever the description said)", refused7)
+        for host in hosts { host.faults = FakeBlobHost.Faults() }
+
+        // FN8: the relay fallback from the phone.
+        let small = flFile(60_000, seed: 17)
+        seen = outcomes.count
+        var sendError: Error?
+        do { _ = try await phone.simulator.sendFile(small, mimeType: "application/octet-stream", name: "FN8.bin", hosts: [], client: nil, inline: true) } catch { sendError = error }
+        let inlineTaken = await transportEventually { self.outcomes.count > seen && (self.outcomes.last == "message" || self.outcomes.last == "queued") }
+        _ = await manager._testAwaitIdle()
+        let inlineMessage = manager._testMessages.last { $0.documentFileNames.first?.hasSuffix(".bin") == true }
+        let inlineStored = inlineMessage?.documentFileNames.first.flatMap { try? Data(contentsOf: manager.documentsDirectory.appendingPathComponent($0)) }
+        log.check("FN8 a 60 KB file through the relays (no host): put together, checked, stored, one message",
+                  inlineTaken && inlineStored.map { [UInt8]($0) } == small,
+                  "error \(String(describing: sendError)) \(outcomes.suffix(3)) stored \(inlineStored?.count ?? -1)")
+
+        // FN9: a voice note: transcribed, the transcript is the message.
+        ConversationManager.phoneVoiceTranscriberForTesting = { url in
+            let bytes = (try? Data(contentsOf: url)).map { [UInt8]($0) } ?? []
+            return bytes.count == 2_500 ? .transcribed("FN9 the transcript of the voice note") : .failed(notice: "⚠️ FN10 I couldn't transcribe your voice message.")
+        }
+        h.server.script([MidturnHarness.chatText("FN9 answered")])
+        _ = try? await phone.simulator.sendFile(flFile(2_500, seed: 18), mimeType: "audio/mp4", name: "voice.m4a", fileClass: .voice, hosts: bases, client: flClient)
+        let voiced = await transportEventually { manager._testMessages.contains { $0.content == "FN9 the transcript of the voice note" } }
+        _ = await manager._testAwaitIdle()
+        let voiceMessage = manager._testMessages.first { $0.content == "FN9 the transcript of the voice note" }
+        log.check("FN9 a voice note (`as voice`): transcribed through the voice path; the transcript is the message, with no file attached",
+                  voiced && voiceMessage?.documentFileNames.isEmpty == true && voiceMessage?.imageFileNames.isEmpty == true
+                      && voiceMessage?.originChannel?.kind == .phone)
+        _ = try? await phone.simulator.sendFile(flFile(2_600, seed: 19), mimeType: "audio/mp4", name: "voice2.m4a", fileClass: .voice, hosts: bases, client: flClient)
+        let failedVoice = await transportEventually { self.outcomes.last == "refused" && self.shown.contains { $0.contains("FN10") } }
+        log.check("FN10 a voice note that cannot be transcribed: refused (`transcription`) and that phone is told why, as on Telegram", failedVoice, "\(outcomes.suffix(2)) \(shown.suffix(2))")
+        _ = try? await phone.simulator.sendFile(flFile(2_500, seed: 20), mimeType: "audio/mp4", name: "song.m4a", hosts: bases, client: flClient)
+        let audioFile = await transportEventually { manager._testMessages.contains { $0.documentFileNames.first?.hasSuffix(".m4a") == true } }
+        log.check("FN11 an audio file that is not a voice note (no `as voice`) is a file, never transcribed", audioFile)
+        _ = await manager._testAwaitIdle()
+
+        // FN12: files with `of` wait for their text and join it.
+        let textID = "a1b2c3d4e5f60718"
+        let image = flFile(8_000, seed: 21)
+        _ = try? await phone.simulator.sendFile(image, mimeType: "image/png", fileClass: .photo, attachedTo: textID, hosts: bases, client: flClient)
+        let buffered = await transportEventually { self.outcomes.last == "buffered" }
+        let turnsBefore = requests
+        let waitingCount = manager.readPhoneMedia()?.count ?? -1
+        h.server.script([MidturnHarness.chatText("FN12 answered")])
+        _ = try? await phone.simulator.say("FN12 look at this", itemID: textID)
+        let joined = await transportEventually { manager._testMessages.contains { $0.content == "FN12 look at this" } }
+        _ = await manager._testAwaitIdle()
+        let withImage = manager._testMessages.first { $0.content == "FN12 look at this" }
+        log.check("FN12 a photo that names its text (`of`) waits (`buffered`, no turn); the text comes and is one message with the photo; nothing waits any more",
+                  buffered && waitingCount == 1 && joined && withImage?.imageFileNames.count == 1 && requests == turnsBefore + 1
+                      && manager.readPhoneMedia()?.isEmpty == true, "\(outcomes.suffix(2)) waiting \(waitingCount) \(String(describing: withImage?.imageFileNames))")
+
+        // FN13: the window: a file whose text does not come goes on alone,
+        // and a later unrelated text does not take it.
+        ConversationManager.phoneMediaWindowSeconds = 1
+        _ = try? await phone.simulator.sendFile(flFile(5_000, seed: 22), mimeType: "image/png", fileClass: .photo, attachedTo: "ffffffffffffff01", hosts: bases, client: flClient)
+        _ = await transportEventually { self.outcomes.last == "buffered" }
+        h.server.script([MidturnHarness.chatText("FN13 alone"), MidturnHarness.chatText("FN13 later")])
+        await transportPause(1.3)
+        await service.upkeepFilesForTesting()
+        let alone = await transportEventually { manager._testMessages.contains { $0.content.isEmpty && $0.imageFileNames.count == 1 && $0.originChannel?.kind == .phone } }
+        _ = await manager._testAwaitIdle()
+        _ = try? await phone.simulator.say("FN13 an unrelated text")
+        _ = await transportEventually { manager._testMessages.contains { $0.content == "FN13 an unrelated text" } }
+        _ = await manager._testAwaitIdle()
+        let unrelated = manager._testMessages.first { $0.content == "FN13 an unrelated text" }
+        log.check("FN13 a photo whose text has not come within the window becomes a message of its own; a later unrelated text does not take it",
+                  alone && unrelated?.imageFileNames.isEmpty == true && manager.readPhoneMedia()?.isEmpty == true)
+
+        // FN14: a waiting file is found by the carrier lookup (a restart's recovery).
+        ConversationManager.phoneMediaWindowSeconds = 120
+        _ = try? await phone.simulator.sendFile(flFile(5_000, seed: 23), mimeType: "image/png", fileClass: .photo, attachedTo: "ffffffffffffff02", hosts: bases, client: flClient)
+        _ = await transportEventually { self.outcomes.last == "buffered" }
+        let entry = manager.readPhoneMedia()?.first
+        log.check("FN14 a file that waits for its text is found by the carrier lookup (`buffered`), not absent",
+                  entry.map { manager.lookupPhoneCarrier(id: $0.carrier) == .found(.buffered) } == true)
+        try? Data("{bad".utf8).write(to: manager.phoneMediaURL)
+        log.check("FN15 a waiting-files list that cannot be read is not known: the lookup says unreadable, never absent",
+                  entry.map { manager.lookupPhoneCarrier(id: $0.carrier) == .unreadable } == true)
+        try? FileManager.default.removeItem(at: manager.phoneMediaURL)
+
+        // FN17: /deleteuserdata takes the waiting files with it.
+        _ = try? await phone.simulator.sendFile(flFile(5_000, seed: 25), mimeType: "image/png", fileClass: .photo, attachedTo: "ffffffffffffff03", hosts: bases, client: flClient)
+        let waitingBefore = await transportEventually { manager.readPhoneMedia()?.count == 1 }
+        _ = await manager.deleteAllMemory()
+        log.check("FN17 /deleteuserdata: the files that waited for their text are gone with the rest (the list is deleted)",
+                  waitingBefore && !FileManager.default.fileExists(atPath: manager.phoneMediaURL.path))
+        await endSection()
+
+        // FN16: a URL the computer does not fetch (production rules).
+        let strict = await flHosts(1)
+        guard let only = strict.first else { return }
+        defer { Task { await only.stop() } }
+        flConfigure(strict, production: true)
+        let next = await fresh()
+        guard let phone2 = await pair(next) else { log.check("FN16 a phone paired", false); return }
+        let addresses = ["https://127.0.0.1:\(only.port)", "https://10.0.0.9", "http://example.com"]
+        _ = try? await phone2.simulator.sendFile(flFile(2_000, seed: 24), mimeType: "text/plain", name: "FN16.txt", hosts: [only.base], client: flClient) { description in
+            DirectMessage.FileDescription(
+                url: addresses[0] + "/" + description.encryptedSHA256, mimeType: description.mimeType, keyHex: description.keyHex,
+                nonceHex: description.nonceHex, encryptedSHA256: description.encryptedSHA256, originalSHA256: description.originalSHA256,
+                fallbackURLs: addresses.dropFirst().map { $0 + "/" + description.encryptedSHA256 })
+        }
+        let refused16 = await transportEventually { phone2.reports.outcomes.last == "refused" }
+        log.check("FN16 a file whose URLs are a loopback and a private address over https and a plain http address: refused (`file_address`), and nothing is dialled",
+                  refused16 && only.requests.allSatisfy { $0.method != "GET" }, "\(phone2.reports.outcomes) \(only.requests)")
+        await endSection()
+    }
+}

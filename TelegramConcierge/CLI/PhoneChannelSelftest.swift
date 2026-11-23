@@ -56,6 +56,8 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
         "host-qr", "host-pairing", "host-mirror", "host-removal", "host-reset", "menu-phone", "host-pairing2",
         // Stage S7 (lifecycle).
         "host-exit", "host-wipe", "host-filewipe", "host-life",
+        // Stage S10 (files and voice).
+        "host-blobs",
     ]
     static let managerGroups = [
         "manager-inbound", "manager-exchange", "manager-hostile", "manager-stores", "manager-gate", "manager-switch", "manager-custody",
@@ -77,6 +79,8 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
         "manager-keys", "manager-servers", "manager-keyreplay", "manager-canary",
         // Stage S9b (sign-in and provider lifecycle from the phone).
         "manager-signin", "manager-signin-login", "manager-remove", "manager-siwcnotice", "manager-signin-canary",
+        // Stage S10 (files and voice).
+        "manager-files", "manager-files-in",
         "manager-restart",
     ] + execGroups
 
@@ -158,6 +162,7 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
             case "host-wipe": await Self.hostWipe(log, group)
             case "host-filewipe": await Self.hostFileWipe(log, group)
             case "host-life": await Self.hostLife(log, group)
+            case "host-blobs": await Self.hostBlobs(log, group)
             case "menu-phone": await Self.menuPhone(log)
             case "off": await Self.switchOff(log, group)
             default: break

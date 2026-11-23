@@ -21,6 +21,8 @@ public enum BrigliaLinkSelfCheck {
         "unnumbered", "losses", "relay", "restart",
         // Stage S6: removal with and without erase.
         "removal",
+        // Stage S10: files.
+        "files",
     ]
 
     /// The vector files the host must supply, by file name.
@@ -61,6 +63,7 @@ public enum BrigliaLinkSelfCheck {
         case "relay": checkRelay(log)
         case "restart": checkRestart(log)
         case "removal": checkRemoval(log)
+        case "files": checkFiles(log)
         default: log.check("?? unknown group \(group)", false)
         }
         return log.checks

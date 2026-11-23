@@ -94,6 +94,8 @@ extension MidturnHarness {
             case "manager-remove": await lab.s9bRemove()
             case "manager-siwcnotice": await lab.s9bNotices()
             case "manager-signin-canary": await lab.s9bSignInCanary()
+            case "manager-files": await lab.s10FilesOut()
+            case "manager-files-in": await lab.s10FilesIn()
             case PhoneChannelSelftest.killGroup: await lab.s7Kill()
             case PhoneChannelSelftest.afterKillGroup: await lab.s7AfterKill()
             default: break
