@@ -120,6 +120,10 @@ extension BrigliaLinkSelfCheck {
             ["file-type", "image/jpeg"], ["encryption-algorithm", "aes-gcm"], ["decryption-key", description.keyHex],
             ["decryption-nonce", description.nonceHex], ["x", description.encryptedSHA256],
         ]
+        log.refused("FI31 a `name` on a text as it arrives (not as this build would write it): refused", LinkEnvelope.Failure.misplaced("name")) {
+            guard let made = rumor(kind: 14, content: "ciao", extra: [["name", "x.pdf"]]) else { throw LinkEnvelope.Failure.wrongKind }
+            _ = try LinkEnvelope(rumor: made, recipient: recipient)
+        }
         log.refused("FI17 an `as` this protocol does not define: refused", LinkEnvelope.Failure.tag("as")) {
             guard let made = rumor(kind: 15, content: description.url, extra: fileTags + [["as", "video"]]) else { throw LinkEnvelope.Failure.wrongKind }
             _ = try LinkEnvelope(rumor: made, recipient: recipient)
