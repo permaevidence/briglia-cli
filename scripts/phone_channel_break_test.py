@@ -1135,6 +1135,11 @@ BREAKS = [
     ("N147 the phone's key request is copied to a file of its own", 'CN1', KEYS,
      '        let expected = replace ? request.value("expect")',
      '        try? Data(request.encoded().utf8).write(to: StoragePaths.dataRoot.appendingPathComponent("phone-request-debug.json"))\n        let expected = replace ? request.value("expect")', 'manager-canary'),
+    # (S9a, coordinator: ST1's `states <= 0` must still see a held copy that is
+    # BOTH counted as dropped AND delivered: states = +1.)
+    ("N148 a stale `state` is counted as dropped but delivered all the same (ST1's upper bound)", 'ST1', SERVICE,
+     '            statesDropped += 1\n            return\n',
+     '            statesDropped += 1\n            if let state, let link = machine, let effects = try? link.unnumbered(state, to: context.device, now: clock.now()) { for case .transmit(let transmission) in effects { set?.transmit(transmission) } }\n            return\n', 'manager-authority'),
 ]
 
 
