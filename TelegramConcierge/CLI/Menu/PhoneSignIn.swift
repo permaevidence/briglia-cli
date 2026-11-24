@@ -184,10 +184,6 @@ struct PhoneSignIn {
     /// basis was read) and before a commit.
     nonisolated(unsafe) static var beforeWorkForTesting: (@MainActor (String) async -> Void)?
     nonisolated(unsafe) static var beforeCommitForTesting: (@MainActor (String) async -> Void)?
-    /// Selftests only: how often a `finish` looks at its request's
-    /// authority to end the sign-in (cleanup only; never the authorization
-    /// boundary, Codex S9b round 1, C1).
-    nonisolated(unsafe) static var watchNanosForTesting: UInt64 = 50_000_000
 
     private var validity: PhoneRequestValidity { context.validity }
 
@@ -290,8 +286,11 @@ struct PhoneSignIn {
     /// it to the save's last write-free decision and to the activation's
     /// decision point (Codex S9b round 1, C1): a save that crossed its
     /// decision may finish (the login stays saved), but nothing is saved,
-    /// and nothing is switched to, once the phone is removed. A watcher
-    /// also cancels the sign-in then (cleanup, not the authorization).
+    /// and nothing is switched to, once the phone is removed. (`SIWCFlow`
+    /// also checks it after the exchange, and then revokes what the
+    /// exchange returned. The 50 ms watcher that cancelled the sign-in
+    /// while it ran was removed in stage S10, Codex S9b round 2, Q8: it
+    /// decided nothing those checks do not.)
     private func finish(_ request: ControlMessage) async -> PhoneProviderResult {
         guard let address = request.text("address"), !address.isEmpty,
               let attempt = expect(request, "attempt")?.stringValue else { return .refused("bad_request") }
@@ -299,17 +298,9 @@ struct PhoneSignIn {
         await hold(request)
         guard validity.isValid else { return .refused("revoked") }
         guard flow.isWaiting, flow.status.pending == attempt else { return .refused("stale") }
-        let validity = self.validity
-        let watcher = Task { @MainActor in
-            while !Task.isCancelled {
-                if !validity.isValid { _ = await SIWCFlow.shared.cancel(); return }
-                try? await Task.sleep(nanoseconds: PhoneSignIn.watchNanosForTesting)
-            }
-        }
         Self.finishingByRequest = attempt
         _ = await flow.paste(address, authority: Self.checkpoint(validity))
         if Self.finishingByRequest == attempt { Self.finishingByRequest = nil }
-        watcher.cancel()
         // An address the flow refused (another attempt's, malformed, …):
         // the sign-in still waits.
         if flow.isWaiting, flow.status.pending == attempt { return .refused("bad_address") }
