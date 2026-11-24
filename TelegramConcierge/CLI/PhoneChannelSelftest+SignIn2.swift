@@ -46,6 +46,7 @@ extension PhoneManagerLab {
         await siClean(saved); await rmSwitchedMeanwhile(saved)
         await siClean(saved); await rmLast(saved)
         await siClean(saved); await rmDecision(saved)
+        await s9bRemoveRound1(saved)
         await siClean(saved)
     }
 
@@ -252,6 +253,7 @@ extension PhoneManagerLab {
         await siClean(saved); await snInvitation(saved, phoneLatest: false)
         await siClean(saved); snIdentity()
         await siClean(saved); await snNoCommands(saved)
+        await s9bNoticesRound1(saved)
         await siClean(saved)
     }
 

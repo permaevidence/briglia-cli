@@ -177,6 +177,7 @@ extension PhoneManagerLab {
         await siClean(saved); await siCancelAndElsewhere(saved)
         await siClean(saved); await siElsewhereRePaired(saved)
         await siClean(saved); await siRemovedWhileExchanging(saved)
+        await s9bSignInRound1(saved)
         await siClean(saved)
     }
 
@@ -417,9 +418,12 @@ extension PhoneManagerLab {
                   "\(String(describing: out)) revoked \(revoked0)→\(fake.revoked.count) login \(SIWCSurface.info().login)")
     }
 
-    /// SL6: the phone is removed while its `siwc logout` waits inside the
-    /// settings writer: the writer's last decision before it interrupts
-    /// anything checks the request's authority; nothing is signed out.
+    /// SL6: the phone is removed while its `siwc logout` is held just
+    /// before the logout's commit is entered (the hold sits in the writer
+    /// access, before `commitSIWCLogout`; not inside the writer's wait for
+    /// its token, Codex S9b round 1 note): the writer's last decision before
+    /// it interrupts anything checks the request's authority; nothing is
+    /// signed out.
     private func slLogoutRevoked(_ saved: [String: String]) async {
         let manager = await fresh()
         let fake = siFlow(manager, SICodes())
@@ -435,7 +439,7 @@ extension PhoneManagerLab {
         hold.released = true
         let ended = await transportEventually(10) { service.requestsInFlightForTesting == 0 }
         await transportPause(0.5)
-        log.check("SL6 the phone is removed while its `siwc logout` waits inside the settings writer: the writer checks the request's authority as its last decision before interrupting anything; nothing is signed out or revoked and nobody is told",
+        log.check("SL6 the phone is removed while its `siwc logout` is held just before the logout's commit is entered: the writer checks the request's authority as its last decision before interrupting anything; nothing is signed out or revoked and nobody is told",
                   held && removed && ended && SIWCSurface.info().login == "signed_in" && fake.revoked.count == revoked0 && kpResults(phone, "sl6").isEmpty,
                   "held \(held) removed \(removed) ended \(ended) login \(SIWCSurface.info().login) revoked \(revoked0)→\(fake.revoked.count)")
     }
