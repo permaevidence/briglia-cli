@@ -6,12 +6,13 @@ import Foundation
 // `manager-siwcnotice` (SN11–SN13).
 //
 // C1: a phone's `siwc finish` carries its request's authority to the save's
-// last write-free decision and to the activation's decision; the 50 ms
-// watcher is cleanup only. SI11 holds the settings token so the save waits
-// for it (Codex's recipe, the watcher left at its interval); SI12 disables
-// the watcher and removes the phone at the very start of the activation's
-// commit, so nothing but the decision-point check can refuse it; SI13 is
-// the control (the same seams, nobody removed: saved and switched).
+// last write-free decision and to the activation's decision. SI11 holds the
+// settings token so the save waits for it (Codex's recipe); SI12 removes the
+// phone at the very start of the activation's commit, so nothing but the
+// decision-point check can refuse it; SI13 is the control (the same seams,
+// nobody removed: saved and switched). (Stage S10 removed the 50 ms watcher
+// that also cancelled the sign-in, Codex S9b round 2, Q8; these checks no
+// longer set or wait for it.)
 // C2: RM12, only the replacement's settings change before the capture.
 // Q9: RM13, a waiting removal dropped by a later route write.
 // C3: SN11, SN12, a notice and the invitation whose outbox save failed are
@@ -50,13 +51,12 @@ extension PhoneManagerLab {
         await siClean(saved); await siSaveWindow(saved)
         await siClean(saved); await siActivationWindow(saved, remove: true)
         await siClean(saved); await siActivationWindow(saved, remove: false)
-        PhoneSignIn.watchNanosForTesting = 50_000_000
         SIWCFlow.shared.commitActivation = { await SettingsClient.commit($0, stillValid: $1) }
     }
 
     /// SI11 (C1, the save): the save of a phone's `finish` waits for the
-    /// settings token; meanwhile the phone is removed and the watcher has
-    /// run. Nothing may be saved after that.
+    /// settings token; meanwhile the phone is removed. Nothing may be saved
+    /// after that.
     private func siSaveWindow(_ saved: [String: String]) async {
         let manager = await fresh()
         _ = siFlow(manager, SICodes())
@@ -66,25 +66,22 @@ extension PhoneManagerLab {
         await kpSend(phone, siSignIn("si11", "finish", address: address, attempt: attempt))
         let queued = await transportEventually(10) { manager.settingsWriter.gate.queued >= 1 && SIWCFlow.shared.status.state == "finishing" }
         let removed = manager.pairedPhoneEntries()?.first.map { manager.removePhone($0.id, erase: false).ok } ?? false
-        await transportPause(0.3)   // the 50 ms watcher has seen it (Codex's recipe)
         manager.settingsWriter.gate.release(token)
         let ended = await siSettled(manager)
         await transportPause(0.4)
-        log.check("SI11 the phone that sent `finish` is removed while the save of its login waits for the settings token (the watcher has run): the save's own decision refuses it, so no login is saved or published, Briglia is not switched and nobody is shown a result",
+        log.check("SI11 the phone that sent `finish` is removed while the save of its login waits for the settings token: the save's own decision refuses it, so no login is saved or published, Briglia is not switched and nobody is shown a result",
                   queued && removed && ended && siLoginRecords() == before && KeychainHelper.load(key: ChatGPTRoute.routeKey) != "siwc"
                     && rsLocalModel() && kpResults(phone, "si11").isEmpty,
                   "queued \(queued) removed \(removed) ended \(ended) logins \(before)→\(siLoginRecords()) route \(KeychainHelper.load(key: ChatGPTRoute.routeKey) ?? "none") outcome \(SIWCFlow.shared.status.outcome ?? "nil") results \(kpResults(phone, "si11"))")
     }
 
-    /// SI12 (C1, the activation) and SI13 (the control): the watcher is
-    /// switched off, the activation's commit is entered and, at its start,
-    /// the phone is removed (SI12) or not (SI13). Only the decision point
-    /// can refuse SI12.
+    /// SI12 (C1, the activation) and SI13 (the control): the activation's
+    /// commit is entered and, at its start, the phone is removed (SI12) or
+    /// not (SI13). Only the decision point can refuse SI12.
     private func siActivationWindow(_ saved: [String: String], remove: Bool) async {
         let label = remove ? "SI12" : "SI13"
         let manager = await fresh()
         _ = siFlow(manager, SICodes())
-        PhoneSignIn.watchNanosForTesting = 3_600_000_000_000
         guard let (phone, attempt, address) = await siStarted(manager, label) else { return }
         let removed = SIRound1Box()
         let entered = SIRound1Box()
@@ -102,18 +99,17 @@ extension PhoneManagerLab {
         await transportPause(0.4)
         let route = KeychainHelper.load(key: ChatGPTRoute.routeKey) ?? "none"
         if remove {
-            log.check("SI12 the phone that sent `finish` is removed at the start of the activation's commit, after its login was saved, with the 50 ms watcher switched off: the activation's decision point refuses it (the login stays saved, Briglia is not switched to it) and nobody is shown a result",
+            log.check("SI12 the phone that sent `finish` is removed at the start of the activation's commit, after its login was saved: the activation's decision point refuses it (the login stays saved, Briglia is not switched to it) and nobody is shown a result",
                       entered.value && removed.value && ended && siLoginRecords() == before + 1 && route != "siwc" && rsLocalModel()
                         && kpResults(phone, "si12").isEmpty,
                       "entered \(entered.value) removed \(removed.value) ended \(ended) logins \(before)→\(siLoginRecords()) route \(route) outcome \(SIWCFlow.shared.status.outcome ?? "nil") results \(kpResults(phone, "si12"))")
         } else {
             let result = kpResults(phone, "si13").last
-            log.check("SI13 control for SI11 and SI12: the same seams (the watcher off, the activation's commit wrapped), nobody removed: the login is saved and Briglia switches to it; the phone is told `applied`",
+            log.check("SI13 control for SI11 and SI12: the same seams (the activation's commit wrapped), nobody removed: the login is saved and Briglia switches to it; the phone is told `applied`",
                       entered.value && ended && siLoginRecords() == before + 1 && route == "siwc" && result?.code == "applied",
                       "entered \(entered.value) ended \(ended) logins \(before)→\(siLoginRecords()) route \(route) result \(String(describing: result))")
             await sgRestore(saved)
         }
-        PhoneSignIn.watchNanosForTesting = 50_000_000
         SIWCFlow.shared.commitActivation = { await SettingsClient.commit($0, stillValid: $1) }
     }
 

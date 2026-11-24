@@ -184,8 +184,8 @@ extension PhoneManagerLab {
     /// SI10: the phone that sent `finish` is removed while the address is
     /// being exchanged: the authority check after the exchange cancels the
     /// sign-in (Briglia is not switched to it) and nobody is told a result.
-    /// (The `finish` watcher is cleanup only since S9b correction round 1;
-    /// this check does not depend on it.)
+    /// (It never depended on the `finish` watcher, cleanup only since S9b
+    /// correction round 1 and removed in stage S10.)
     private func siRemovedWhileExchanging(_ saved: [String: String]) async {
         let manager = await fresh()
         let codes = SICodes()
