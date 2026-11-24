@@ -2482,6 +2482,9 @@ final class PhoneLinkService: ChatChannel {
     /// follow.
     private func upkeepRelays(again: Bool) {
         guard pause == nil, filesKnown, var link = machine, var state = delivery.relayState else { return }
+        // (Nothing kept and nothing announced, the usual case: no file is
+        // read.)
+        guard state.announcement != nil || !state.kept.isEmpty else { return }
         let now = clock.now()
         var changed = false
         if var announcement = state.announcement {
