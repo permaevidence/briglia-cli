@@ -435,6 +435,8 @@ final class PhoneLinkService: ChatChannel {
     /// identity, sent and refused (the identity had changed).
     private var boundNoticesSent = 0
     private var boundNoticesRefused = 0
+    /// Durable notices not written now and left to their caller (C3).
+    private var boundNoticesDeferred = 0
     /// The requests in flight and the authority each was admitted under:
     /// device key → (pairing generation, its validity). Revoked when the
     /// device leaves or is paired again, and all of them at a stop, a
@@ -786,8 +788,14 @@ final class PhoneLinkService: ChatChannel {
 
     /// Appends a text to the outgoing log. `only`: for that phone alone.
     @discardableResult
+    ///
+    /// `keepUndetermined` false (a durable notice, whose caller retries
+    /// it): a save whose outcome could not be read back does not leave the
+    /// text with this host to be decided later; it is answered `.unknown`
+    /// and is the caller's.
     func post(
-        _ text: String, role: LinkEnvelope.Role = .assistant, only: LinkPublicKey? = nil, typedOn: LinkPublicKey? = nil
+        _ text: String, role: LinkEnvelope.Role = .assistant, only: LinkPublicKey? = nil, typedOn: LinkPublicKey? = nil,
+        keepUndetermined: Bool = true
     ) -> PhoneLinkOutcome {
         guard started else { return .refused(.stopped) }
         guard usable(), var link = machine else { return .refused(.filesNotKnown) }
@@ -818,7 +826,7 @@ final class PhoneLinkService: ChatChannel {
             // none of the kept sends, whose entries would move the same
             // counters.
             guard let recovered = revive() else {
-                undetermined = (text, role, only, before, scope, typedOn)
+                if keepUndetermined { undetermined = (text, role, only, before, scope, typedOn) }
                 return .unknown
             }
             return wasWritten(since: before, in: recovered) ? .taken : .refused(.storage)
@@ -1730,22 +1738,65 @@ final class PhoneLinkService: ChatChannel {
             + SettingsDigest.of("briglia-siwc-phone-audience:" + phones)
     }
 
+    /// What became of a notice for the app chat.
+    enum BoundNoticeOutcome: Equatable {
+        /// In the outgoing log's file (the link's commit).
+        case written
+        /// Not in the log as far as this host knows, and not kept by it:
+        /// the caller keeps owning the notice and may try it again later.
+        /// (After a save whose outcome could not be read back the entry may
+        /// in fact be in the file: a later try can then send it twice; it
+        /// is never lost.)
+        case notWritten
+        /// Not for this app chat any more, or refused for good.
+        case refused
+    }
+
     /// A notice for the app chat, written only while the app chat is still
     /// `identity`: the identity is read and the text handed to the outgoing
     /// log in one step of this actor, as Telegram's transport rechecks its
-    /// generation at the send. False when it went nowhere.
-    func sendBoundNotice(_ text: String, identity: String) -> Bool {
+    /// generation at the send.
+    ///
+    /// `durable` (the plan notices, the invitation: the caller marks them
+    /// delivered on `.written`): `.written` only when the entry is in the
+    /// log's file. Nothing is kept by this host for them: a text this host
+    /// holds in memory, or one whose save failed, is `.notWritten`, and the
+    /// caller's own retry is the only one, so the notice is never sent by
+    /// both, and never lost to a crash between a mark and a flush (Codex S9b
+    /// round 1, C3). A notice never overtakes a text this host keeps: while
+    /// one stays kept after a flush, the notice waits (`.notWritten`).
+    /// Not `durable` (a sign-in's end, with no mark): as the chat's own
+    /// texts, kept in memory when its save fails (`deliver`).
+    func sendBoundNotice(_ text: String, identity: String, durable: Bool = true) -> BoundNoticeOutcome {
         guard noticeIdentity == identity else {
             boundNoticesRefused += 1
-            return false
+            return .refused
         }
-        do {
-            try deliver(text, role: .assistant, only: nil)
+        guard durable else {
+            do {
+                try deliver(text, role: .assistant, only: nil)
+                boundNoticesSent += 1
+                return .written
+            } catch {
+                refusedSends += 1
+                return .refused
+            }
+        }
+        if hasKept { flush() }
+        if hasKept {
+            boundNoticesDeferred += 1
+            return .notWritten
+        }
+        switch post(text, role: .assistant, only: nil, keepUndetermined: false) {
+        case .taken:
             boundNoticesSent += 1
-            return true
-        } catch {
+            return .written
+        case .unknown, .refused(.filesNotKnown), .refused(.storage):
+            boundNoticesDeferred += 1
+            return .notWritten
+        case .refused:
             refusedSends += 1
-            return false
+            return .refused
         }
     }
 
@@ -1904,6 +1955,7 @@ final class PhoneLinkService: ChatChannel {
     var stateCountsForTesting: (answered: Int, dropped: Int, hints: Int) { (statesAnswered, statesDropped, stateHints) }
     var checkCountsForTesting: (answered: Int, dropped: Int) { (checksAnswered, checksDropped) }
     var boundNoticeCountsForTesting: (sent: Int, refused: Int) { (boundNoticesSent, boundNoticesRefused) }
+    var boundNoticesDeferredForTesting: Int { boundNoticesDeferred }
 
     // MARK: The inbound core
 

@@ -156,6 +156,11 @@ final class SIWCFlow {
         var finished = false
         var waiters: [CheckedContinuation<Void, Never>] = []
         var onFinish: ((Status) -> Void)?
+        /// The authority of the request whose paste is being finished (a
+        /// phone's `siwc finish`): checked at the save's last write-free
+        /// decision and at the activation's decision point (Codex S9b round
+        /// 1, C1). nil for every other paste.
+        var authority: (@Sendable () throws -> Void)?
         init(attempt: SIWCAttempt, signIn: SIWCSignIn, listener: SIWCCallbackListener?, mode: Mode, epoch: Int) {
             self.attempt = attempt; self.signIn = signIn; self.listener = listener; self.mode = mode; self.epoch = epoch
         }
@@ -232,9 +237,12 @@ final class SIWCFlow {
         }
     }
 
-    /// A pasted callback address (Telegram, terminal, setup-api). Returns the
-    /// fixed reply; the text itself is never echoed, logged or stored.
-    func paste(_ text: String) async -> String {
+    /// A pasted callback address (Telegram, terminal, setup-api, a phone).
+    /// Returns the fixed reply; the text itself is never echoed, logged or
+    /// stored. `authority`: the pasting request's own (a phone's `finish`),
+    /// carried to the save's and the activation's decisions; nil for every
+    /// other caller, whose paths are as they were.
+    func paste(_ text: String, authority: (@Sendable () throws -> Void)? = nil) async -> String {
         guard let s = session, status.state == "waiting" else {
             // Caught with no attempt pending (never started, expired,
             // cancelled, superseded, or after a restart).
@@ -253,6 +261,7 @@ final class SIWCFlow {
         let outcome = CallbackPaste.parse(text, expectation: s.attempt.expectation)
         if case .rejected(let reason) = outcome { return reason.rawValue }
         s.task?.cancel()
+        s.authority = authority
         await handle(outcome, s)
         return status.message ?? "Done."
     }
@@ -271,9 +280,10 @@ final class SIWCFlow {
                 await end(s, state: "failed", message: (error as? SIWCError)?.message ?? "ChatGPT sign-in failed; nothing was saved. Try again.", outcome: "error")
                 return
             }
-            // Cancelled while exchanging: nothing is saved; the issued
-            // refresh token is revoked best effort.
-            if s.validity.isRevoked {
+            // Cancelled while exchanging (or the pasting request lost its
+            // authority): nothing is saved; the issued refresh token is
+            // revoked best effort.
+            if s.validity.isRevoked || !Self.authorized(s) {
                 if let refresh = result.tokens?.refresh { await s.signIn.revokeBestEffort(refresh, clientId: result.clientId) }
                 await end(s, state: "cancelled", message: Self.cancelledMessage, outcome: "cancelled")
                 return
@@ -285,7 +295,7 @@ final class SIWCFlow {
     /// Save, then a freshly prepared activation (two commits, §3.9).
     private func publish(_ result: SIWCSignInResult, _ s: Session) async {
         var commit: SIWCSaveCommit = .refused(Self.ownerChangedMessage)
-        let request = SIWCSaveRequest(result: result, attempt: s.attempt, signIn: s.signIn, epoch: s.epoch)
+        let request = SIWCSaveRequest(result: result, attempt: s.attempt, signIn: s.signIn, epoch: s.epoch, stillValid: s.authority)
         if let refusal = await writer.run({ commit = await $0.commitSIWCSave(request) }) {
             await s.signIn.cancel(s.attempt)
             if let refresh = result.tokens?.refresh { await s.signIn.revokeBestEffort(refresh, clientId: result.clientId) }
@@ -294,15 +304,20 @@ final class SIWCFlow {
         }
         switch commit {
         case .saved, .savedUnconfirmed: break
+        case .refused where !Self.authorized(s):
+            // The pasting request's authority ended before the save's
+            // decision: nothing was saved (C1).
+            await end(s, state: "cancelled", message: Self.cancelledMessage, outcome: "cancelled"); return
         case .refused(let why), .failed(let why):
             await end(s, state: "failed", message: "ChatGPT sign-in not saved: " + why, outcome: "refused"); return
         case .uncertain(let why):
             await end(s, state: "failed", message: why, outcome: "error"); return
         }
         let store = s.signIn.store
-        // Cancelled while the save ran: the published login stays (a save
-        // is route-neutral) but nothing is activated, and the user is told.
-        if s.validity.isRevoked {
+        // Cancelled while the save ran (or the pasting request lost its
+        // authority after the save's decision): the published login stays
+        // (a save is route-neutral) but nothing is activated.
+        if s.validity.isRevoked || !Self.authorized(s) {
             await end(s, final: Status(state: "cancelled", mode: s.mode, message: Self.savedNotSwitchedMessage, outcome: "saved"))
             return
         }
@@ -313,13 +328,13 @@ final class SIWCFlow {
         SIWCPlanState.signedIn(store, clientId: result.clientId)
         var message: String
         var outcome = "signed_in"
-        switch await activate(store: store, clientId: result.clientId, origin: "siwc", validity: s.validity) {
+        switch await activate(store: store, clientId: result.clientId, origin: "siwc", validity: s.validity, decide: s.authority) {
         case .success(let applied):
             message = applied ? "Signed in. Briglia now uses ChatGPT (Sign in with ChatGPT)."
                               : "Signed in. Briglia is busy with a task, so it switches to Sign in with ChatGPT when the task finishes."
             if !applied { outcome = "pending" }
         case .failure(let why):
-            if s.validity.isRevoked {
+            if s.validity.isRevoked || !Self.authorized(s) {
                 await end(s, final: Status(state: "cancelled", mode: s.mode, message: Self.savedNotSwitchedMessage, outcome: "saved"))
                 return
             }
@@ -331,6 +346,12 @@ final class SIWCFlow {
         final.firstUse = result.newRegistration
         final.legacyLoginKept = SIWCSurface.legacyLoginPresent()
         await end(s, final: final)
+    }
+
+    /// The pasting request still has its authority (true with none given).
+    private static func authorized(_ s: Session) -> Bool {
+        guard let authority = s.authority else { return true }
+        return (try? authority()) != nil
     }
 
     enum ActivationResult: Equatable { case success(applied: Bool), failure(String) }

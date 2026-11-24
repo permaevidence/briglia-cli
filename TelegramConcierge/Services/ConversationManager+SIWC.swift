@@ -280,7 +280,9 @@ extension ConversationManager {
            let phone = SIWCNoticeDestination.currentPhone, SIWCNoticeDestination.chosen == phone {
             _ = invite
             let text = PhoneSignInText.invitation(PhoneSignInText.language())
-            if phoneLink?.sendBoundNotice(text, identity: phone) == true { await SIWCSurface.markInvited(origin: "phone") }
+            // Marked only once the invitation is in the outgoing log's file;
+            // otherwise the next pass tries again (Codex S9b round 1, C3).
+            if phoneLink?.sendBoundNotice(text, identity: phone) == .written { await SIWCSurface.markInvited(origin: "phone") }
             return
         }
         guard let invite = SIWCSurface.invitation(stored), stored[SIWCSurface.invitedKey] != "1",
@@ -296,15 +298,17 @@ extension ConversationManager {
     /// One plan-state notice for the app chat, only while the app chat is
     /// still the destination it was queued for. A sign-in notice does not
     /// open a sign-in here (on Telegram it carries a paste-back link): the
-    /// app starts its own from Settings. Marked delivered after it is in
-    /// the outgoing log; one that went nowhere stays queued and is dropped
-    /// at the next pass if the app chat's identity changed.
+    /// app starts its own from Settings. Marked delivered only once it is
+    /// in the outgoing log's file (`.written`); one that is not stays
+    /// queued, owned by this pass alone (the phone link keeps no copy of
+    /// it), and is tried again at the next pass or dropped then if the app
+    /// chat's identity changed (Codex S9b round 1, C3).
     func deliverSIWCNoticeToPhone(_ notice: SIWCPlanState.PendingNotice, store: SIWCStore, identity: String,
                                   stillBound: () -> Bool) async {
         guard stillBound(), SIWCPlanState.stillDue(store, notice) else { return }
         // The app's own words (English or Italian), never a command.
         let text = PhoneSignInText.plan(notice, PhoneSignInText.language())
-        guard let phoneLink, phoneLink.sendBoundNotice(text, identity: identity) else {
+        guard let phoneLink, phoneLink.sendBoundNotice(text, identity: identity) == .written else {
             print("[SIWC] plan notice for the app not delivered now; it stays queued unless the app chat changed")
             return
         }
@@ -320,6 +324,7 @@ extension ConversationManager {
         // The app's own words for the outcome (the flow's messages name
         // Telegram and terminal commands), never a command.
         let text = PhoneSignInText.end(final, PhoneSignInText.language())
-        _ = phoneLink.sendBoundNotice(text, identity: identity)
+        // (No mark depends on it: kept in memory as a chat text is.)
+        _ = phoneLink.sendBoundNotice(text, identity: identity, durable: false)
     }
 }

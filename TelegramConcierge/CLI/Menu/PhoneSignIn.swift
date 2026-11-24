@@ -184,6 +184,10 @@ struct PhoneSignIn {
     /// basis was read) and before a commit.
     nonisolated(unsafe) static var beforeWorkForTesting: (@MainActor (String) async -> Void)?
     nonisolated(unsafe) static var beforeCommitForTesting: (@MainActor (String) async -> Void)?
+    /// Selftests only: how often a `finish` looks at its request's
+    /// authority to end the sign-in (cleanup only; never the authorization
+    /// boundary, Codex S9b round 1, C1).
+    nonisolated(unsafe) static var watchNanosForTesting: UInt64 = 50_000_000
 
     private var validity: PhoneRequestValidity { context.validity }
 
@@ -282,10 +286,12 @@ struct PhoneSignIn {
     }
 
     /// The address the browser ended on: handed to the waiting sign-in of
-    /// the attempt it names, never kept. While it is being exchanged and
-    /// saved, the request's authority is watched: if its phone is removed
-    /// the sign-in is cancelled (a login already saved stays saved but is
-    /// not switched to, as a cancel does).
+    /// the attempt it names, never kept. The request's authority goes with
+    /// it to the save's last write-free decision and to the activation's
+    /// decision point (Codex S9b round 1, C1): a save that crossed its
+    /// decision may finish (the login stays saved), but nothing is saved,
+    /// and nothing is switched to, once the phone is removed. A watcher
+    /// also cancels the sign-in then (cleanup, not the authorization).
     private func finish(_ request: ControlMessage) async -> PhoneProviderResult {
         guard let address = request.text("address"), !address.isEmpty,
               let attempt = expect(request, "attempt")?.stringValue else { return .refused("bad_request") }
@@ -297,11 +303,11 @@ struct PhoneSignIn {
         let watcher = Task { @MainActor in
             while !Task.isCancelled {
                 if !validity.isValid { _ = await SIWCFlow.shared.cancel(); return }
-                try? await Task.sleep(nanoseconds: 50_000_000)
+                try? await Task.sleep(nanoseconds: PhoneSignIn.watchNanosForTesting)
             }
         }
         Self.finishingByRequest = attempt
-        _ = await flow.paste(address)
+        _ = await flow.paste(address, authority: Self.checkpoint(validity))
         if Self.finishingByRequest == attempt { Self.finishingByRequest = nil }
         watcher.cancel()
         // An address the flow refused (another attempt's, malformed, …):
@@ -527,10 +533,12 @@ struct PhoneSignIn {
             guard PhoneProviderEntry.revision(server) == revision else { return .refused("stale") }
             active = ProviderServers.activeServerID(store) == server.id && Self.serverLaneActive(store)
         }
-        var replacement: [String: Any]?
+        // The answer when no other provider can replace the one in use,
+        // decided from the basis (the change itself is built from the
+        // store the preparation captures, below).
         if active {
             switch Self.replacement(store: store, excludingProfile: profile, excludingServer: serverID) {
-            case .payload(let payload): replacement = payload
+            case .payload: break
             case .onlyChatGPT: return .refused("switch_first")
             case .none: return .refused("last_provider")
             }
@@ -567,8 +575,18 @@ struct PhoneSignIn {
                 guard PhoneProviderEntry.revision(now) == revision else { return SetupAPICore.errorResponse(code: "stale", message: "") }
             }
             // One prepared change: the switch to another provider (when the
-            // entry is in use) and the removal.
-            if let replacement {
+            // entry is in use) and the removal. The replacement and its
+            // settings (model, effort, image mode) are read from the store
+            // this preparation captured, so they are its preconditions: a
+            // newer choice made meanwhile is used, or a change made after
+            // the capture refuses the commit (Codex S9b round 1, C2). One
+            // that no longer has a replacement is `stale`.
+            if active {
+                let replacement: [String: Any]
+                switch Self.replacement(store: KeychainHelper.loadSnapshot(), excludingProfile: profile, excludingServer: serverID) {
+                case .payload(let payload): replacement = payload
+                case .onlyChatGPT, .none: return SetupAPICore.errorResponse(code: "stale", message: "")
+                }
                 let switched = await SetupAPICore.apply(replacement, ownsLease: true, checkpoint: checkpoint)
                 guard switched["ok"] as? Bool == true else { return switched }
             }

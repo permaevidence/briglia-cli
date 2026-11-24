@@ -216,6 +216,11 @@ struct SIWCSaveRequest {
     /// `ReplacementEpoch` read when the attempt started (a wipe or import
     /// since then refuses the publication).
     let epoch: Int
+    /// The authority of the request that pasted the address (a phone's
+    /// `siwc finish`), checked at the save's last write-free decision,
+    /// after the settings token was waited for (Codex S9b round 1, C1).
+    /// nil for every other caller: their saves are as they were.
+    var stillValid: (@Sendable () throws -> Void)? = nil
 }
 
 enum SIWCSaveCommit: Equatable {
@@ -289,6 +294,12 @@ extension SettingsWriter {
         defer { if !reused { gate.release(token); kickAfterSIWC() } }
         if let why = host?.admissionRefusal() { return await refuse(why) }
         guard (try? ReplacementEpoch.read()) == request.epoch else { return await refuse(Self.epochMessage) }
+        // (Codex S9b round 1, C1) A request whose authority ended while this
+        // save waited for the token saves nothing: this is the last decision
+        // before the first write (the journal), the token held.
+        if let stillValid = request.stillValid {
+            do { try stillValid() } catch { return await refuse(SIWCFlow.cancelledMessage) }
+        }
         let store = request.signIn.store
         let fp = SIWCEndpoint.registrationFingerprint(clientId: request.result.clientId)
         let stored = (try? KeychainHelper.strictSnapshot()) ?? [:]
