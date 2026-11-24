@@ -156,6 +156,11 @@ public enum LinkAudience: Sendable {
     case only(LinkPublicKey)
     /// Every phone but this one (a copy of what was typed on it).
     case allBut(LinkPublicKey)
+    /// Exactly these phones, each of them paired now (stage S10: the copy
+    /// of a phone's file, for the phones that were paired when it arrived).
+    /// A phone that is not paired refuses the whole post (nothing written);
+    /// none at all writes nothing.
+    case devices([LinkPublicKey])
 }
 
 enum LinkIdentity {

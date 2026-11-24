@@ -321,4 +321,10 @@ struct PhoneInboundFile: Sendable {
 struct PhoneFileOutcome: Sendable, Equatable {
     let outcome: CarrierOutcome
     let notice: String?
+    /// Whether this call was the file's first acceptance (a turn started,
+    /// queued or held, or the file newly waiting for its text): false for
+    /// a resend of a file the assistant already holds, and for a file that
+    /// was not taken. A first acceptance is what is copied to the
+    /// assistant's other phones (plan §5.2), once.
+    var first: Bool = false
 }

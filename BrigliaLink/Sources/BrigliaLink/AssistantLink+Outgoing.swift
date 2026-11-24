@@ -311,6 +311,10 @@ extension AssistantLink {
             guard pairings.index(of: device.hex) != nil else { throw LinkFailure.unknownDevice }
             keys = [device.hex]
         case .allBut(let device): keys = pairings.devices.map { $0.key }.filter { !LinkText.same($0, device.hex) }
+        case .devices(let chosen):
+            for device in chosen where pairings.index(of: device.hex) == nil { throw LinkFailure.unknownDevice }
+            // In the pairings' order, each once.
+            keys = pairings.devices.map { $0.key }.filter { key in chosen.contains { LinkText.same($0.hex, key) } }
         }
         guard !keys.isEmpty else { return [] }
         if case .control(let message) = body, message.transport(sentBy: .assistant) != .numbered { throw LinkFailure.transport }

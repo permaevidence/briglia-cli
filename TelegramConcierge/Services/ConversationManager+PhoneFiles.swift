@@ -116,7 +116,8 @@ extension ConversationManager {
                 return PhoneFileOutcome(outcome: .saved(.refused(code: "transcription")), notice: notice)
             case .transcribed(let text):
                 let message = Message(id: carrier, role: .user, content: text, timestamp: phoneCarrierStamp(), originChannel: PhoneLinkService.address)
-                return PhoneFileOutcome(outcome: await acceptPhoneMessage(message).outcome, notice: nil)
+                let accepted = await acceptPhoneMessage(message)
+                return PhoneFileOutcome(outcome: accepted.outcome, notice: nil, first: accepted.first)
             }
         }
 
@@ -144,18 +145,21 @@ extension ConversationManager {
                 carrier: file.carrierID, device: file.device, of: of, at: Date().timeIntervalSince1970,
                 images: images, documents: documents))
             guard writePhoneMedia(list) else {
-                // Read back: in the file or not.
+                // Read back: in the file or not. (In it: this call put it
+                // there, since the list did not hold it before.)
                 guard let after = readPhoneMedia() else { return PhoneFileOutcome(outcome: .uncertain, notice: nil) }
-                return PhoneFileOutcome(outcome: after.contains(where: { $0.carrier == file.carrierID }) ? .saved(.buffered) : .notSaved, notice: nil)
+                let there = after.contains(where: { $0.carrier == file.carrierID })
+                return PhoneFileOutcome(outcome: there ? .saved(.buffered) : .notSaved, notice: nil, first: there)
             }
-            return PhoneFileOutcome(outcome: .saved(.buffered), notice: nil)
+            return PhoneFileOutcome(outcome: .saved(.buffered), notice: nil, first: true)
         }
         let message = Message(
             id: carrier, role: .user, content: "", timestamp: phoneCarrierStamp(),
             imageFileNames: images.map(\.name), documentFileNames: documents.map(\.name),
             imageFileSizes: images.map(\.size), documentFileSizes: documents.map(\.size),
             originChannel: PhoneLinkService.address)
-        return PhoneFileOutcome(outcome: await acceptPhoneMessage(message).outcome, notice: nil)
+        let accepted = await acceptPhoneMessage(message)
+        return PhoneFileOutcome(outcome: accepted.outcome, notice: nil, first: accepted.first)
     }
 
     // MARK: A text and its files

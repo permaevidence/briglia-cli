@@ -541,6 +541,10 @@ final class PhoneLinkService: ChatChannel {
     private var filesNotFetched = 0
     private var filesSent = 0
     private var filesInline = 0
+    /// Copies of a phone's file made for the assistant's other phones, and
+    /// copies that could not be made (plan §5.2; see `mirrorFile`).
+    private var filesMirrored = 0
+    private var fileMirrorsLost = 0
 
     var blobClient: BlossomClient {
         var client = BlossomClient(endpoint: configuration.blobEndpoint, group: loop)
@@ -2251,9 +2255,15 @@ final class PhoneLinkService: ChatChannel {
         carriers: PhoneLinkCarriers, epoch mine: Int
     ) async {
         guard let carrierID = item.carrierID else { return }
+        // Who a copy of the file goes to if the assistant takes it (plan
+        // §5.2): the phones that are paired now, as it is handed over,
+        // before the fetch (a phone paired while the file was fetched or
+        // inside the assistant gets nothing from before its pairing).
+        let audience = machine.map { Scope($0) }
         handing = true
         let fetched = await fetch(description, inline: inline)
         var notice: String?
+        var first = false
         let outcome: CarrierOutcome
         switch fetched {
         case .refused(let code):
@@ -2274,6 +2284,7 @@ final class PhoneLinkService: ChatChannel {
             if case .saved(.refused) = taken.outcome { filesRefused += 1 } else if case .saved = taken.outcome { filesTaken += 1 }
             outcome = taken.outcome
             notice = taken.notice
+            first = taken.first
         }
         handing = false
         guard started, mine == epoch, usable(), var link = machine else {
@@ -2284,7 +2295,92 @@ final class PhoneLinkService: ChatChannel {
         machine = link
         run(effects)
         if let notice { try? deliver(notice, role: .notice, only: item.device) }
+        if first, let audience, case .plain(let bytes) = fetched {
+            await mirrorFile(bytes, mimeType: description.mimeType, from: item, for: audience, epoch: mine)
+        }
     }
+
+    /// The copy of a file a phone sent, for the assistant's other phones
+    /// (plan §5.2, as `mirror` is for a text): made once, at the file's
+    /// first acceptance, for the phones that were paired when the file was
+    /// handed over, under the rule of every kept text: not after a wipe
+    /// taken since, not for a phone that is no longer paired as it was,
+    /// and never back to the phone it came from.
+    ///
+    /// The computer sends its own copy, as it sends any file (a fresh key,
+    /// its own uploads and record in `phone-blobs.json`, or the relays for
+    /// a small file no host takes), as ONE entry for exactly those phones
+    /// (`.devices`), marked `user` and with the sender's short id. So the
+    /// copy's uploads are deleted once every phone it is for acknowledged
+    /// it or was removed (or a wipe or reset emptied the outgoing log), and
+    /// the 72-hour sweep and the upload again count those phones like any
+    /// file the assistant sent. It never overtakes a kept text: when one
+    /// stays kept, the copy is not made.
+    ///
+    /// At most once, and best effort: a copy that cannot be made (no host
+    /// and too large for the relays, the record file or the link's files
+    /// not known, the link recovered meanwhile, the process ending) is
+    /// counted and not tried again. The file is in the assistant's history
+    /// either way; a resend of it is not a first acceptance.
+    private func mirrorFile(
+        _ bytes: [UInt8], mimeType: String, from item: LinkInboundItem, for audience: Scope, epoch mine: Int
+    ) async {
+        let sender = item.device
+        func meant(_ link: AssistantLink) -> [LinkPublicKey] {
+            link.devices
+                .filter { audience.audience[$0.key.hex] == $0.pairingGeneration && !LinkText.same($0.key.hex, sender.hex) }
+                .map { $0.key }
+        }
+        guard let before = machine, before.wipeGeneration == audience.wipe, !meant(before).isEmpty else { return }
+        guard let hosts = blobHosts, let sealed = try? BlobCipher.seal(bytes, entropy: &entropy) else {
+            fileMirrorsLost += 1
+            return
+        }
+        let mid = LinkHex.encode(entropy.nextBytes(8))
+        let sent = await blobs.send(sealed, mid: mid, hosts: hosts, client: blobClient, now: { self.clock.now().milliseconds })
+        let body: LinkEnvelope.Body
+        switch sent {
+        case .failure:
+            // (A record that was written stays for the tick, which deletes
+            // what reached a host: no entry holds it.)
+            fileMirrorsLost += 1
+            return
+        case .success(.uploaded(let urls)):
+            body = .file(BlobCipher.description(of: sealed, url: urls[0], fallbackURLs: Array(urls.dropFirst()), mimeType: mimeType))
+        case .success(.inline):
+            body = .inlineFile(BlobCipher.description(of: sealed, url: DirectMessage.inlineURL, mimeType: mimeType), BlobCipher.base64(sealed.stored))
+        }
+        // The link may have changed while the copy was uploaded.
+        guard started, mine == epoch else {
+            fileMirrorsLost += 1
+            return
+        }
+        if hasKept { flush() }
+        guard !hasKept, usable(), var current = machine else {
+            fileMirrorsLost += 1
+            return
+        }
+        let recipients = meant(current)
+        guard current.wipeGeneration == audience.wipe, !recipients.isEmpty else {
+            outdatedSends += 1
+            return
+        }
+        let failuresBefore = disk.failedSaves
+        do {
+            let effects = try current.post(
+                body, role: .user, typedOn: sender, to: .devices(recipients), now: clock.now(), entropy: &entropy, messageID: mid,
+                fileName: item.fileName, fileClass: item.fileClass)
+            machine = current
+            run(effects)
+            filesMirrored += 1
+        } catch {
+            machine = current
+            if disk.failedSaves != failuresBefore { recoverSoon = true }
+            fileMirrorsLost += 1
+        }
+    }
+
+    var fileMirrorCountsForTesting: (mirrored: Int, lost: Int) { (filesMirrored, fileMirrorsLost) }
 
     /// Stage S10: deletes what no phone owes any more, sweeps old uploads,
     /// uploads again what a present phone still owes, and lets the files
