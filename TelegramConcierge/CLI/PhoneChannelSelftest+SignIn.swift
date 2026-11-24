@@ -182,8 +182,10 @@ extension PhoneManagerLab {
     }
 
     /// SI10: the phone that sent `finish` is removed while the address is
-    /// being exchanged: the sign-in is cancelled (Briglia is not switched
-    /// to it) and nobody is told a result.
+    /// being exchanged: the authority check after the exchange cancels the
+    /// sign-in (Briglia is not switched to it) and nobody is told a result.
+    /// (The `finish` watcher is cleanup only since S9b correction round 1;
+    /// this check does not depend on it.)
     private func siRemovedWhileExchanging(_ saved: [String: String]) async {
         let manager = await fresh()
         let codes = SICodes()
@@ -207,7 +209,7 @@ extension PhoneManagerLab {
         let ended = await transportEventually(15) { service.requestsInFlightForTesting == 0 && !SIWCFlow.shared.isWaiting
             && !["finishing", "cancelling"].contains(SIWCFlow.shared.status.state) }
         await transportPause(0.5)
-        log.check("SI10 the phone that sent `finish` is removed while its address is being exchanged: the request's authority is watched and the sign-in is cancelled (Briglia is not switched to it; the local test model stays in use) and nobody is shown a result",
+        log.check("SI10 the phone that sent `finish` is removed while its address is being exchanged: the request's authority, checked after the exchange, cancels the sign-in (Briglia is not switched to it; the local test model stays in use) and nobody is shown a result",
                   held && removed && ended && rsLocalModel() && KeychainHelper.load(key: ChatGPTRoute.routeKey) != "siwc" && kpResults(phone, "si10").isEmpty,
                   "held \(held) removed \(removed) ended \(ended) route \(KeychainHelper.load(key: ChatGPTRoute.routeKey) ?? "none") state \(SIWCFlow.shared.status.state) results \(kpResults(phone, "si10"))")
     }

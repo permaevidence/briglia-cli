@@ -1222,8 +1222,14 @@ BREAKS = [
     ("N183 a `siwc finish` (outside the numbered stream) is not taken: the host expects it numbered", 'SI5', SERVICE,
      '            guard numbered == (message.requestClass == .mutation), let context = requestContext(of: item, in: link) else { return nil }\n',
      '            guard numbered == (message.requestClass != .inquiry), let context = requestContext(of: item, in: link) else { return nil }\n', 'manager-signin'),
-    ("N184 the authority of a `finish` is not watched while its address is exchanged (a removed phone's sign-in still switches Briglia)", 'SI10', SIGNIN,
-     '                if !validity.isValid { _ = await SIWCFlow.shared.cancel(); return }\n', '', 'manager-signin'),
+    # N184 RETIRED in S9b correction round 1 (its number is not reused). It deleted the `finish` watcher's
+    # `if !validity.isValid { _ = await SIWCFlow.shared.cancel(); return }`. Since C1 the phone's authority is
+    # checked after the exchange (SIWCFlow.handle), at the save (commitSIWCSave stillValid) and at activation
+    # (decide:), and N189-N191 target those three checks. The probe in ~/.cache/briglia-phone-s9b/r1/probes/
+    # (probes_c6cf0773_041104ad.log, PhoneChannelSelftest+ProbeN184.swift) found nothing the watcher still changes:
+    # with and without it, one code exchanged, the refused refresh token revoked (0 -> 1), state `finishing` while
+    # the exchange is held, end state cancelled, nothing saved, route unchanged. The watcher cannot run before the
+    # exchange is sent: both types are @MainActor and nothing suspends between the validity check and the exchange.
     ("N185 a phone's sign-in address is copied to a file of its own", 'SC2', SIGNIN,
      '        _ = await flow.paste(address, authority: Self.checkpoint(validity))\n',
      '        try? Data(address.utf8).write(to: StoragePaths.dataRoot.appendingPathComponent("phone-signin-debug.txt"))\n        _ = await flow.paste(address, authority: Self.checkpoint(validity))\n', 'manager-signin-canary'),
