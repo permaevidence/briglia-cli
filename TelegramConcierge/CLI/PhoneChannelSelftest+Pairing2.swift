@@ -53,24 +53,47 @@ extension PhoneManagerLab {
         let now = clock.now().seconds
         let told = await transportEventually(4) { self.pairingNotices(telegram.delivered).count == 1 }
         let entries = manager.pairedPhoneEntries() ?? []
+        // Positive evidence before "the new phone is told nothing" (S9b correction round 1: P22 was missed once
+        // because MP2 looked before the notice could arrive). A later notice, the sentinel, goes to the phones through
+        // the same held queue. It shows only after every earlier entry meant for that phone:
+        //  - the pairing notice is queued before Telegram is told (`phoneWasPaired`: `notifyPhones` comes before
+        //    the Telegram send);
+        //  - the held queue is first in, first out (`PhoneLinkService.flush`: `held.removeFirst()`; `notifyPhones`
+        //    appends);
+        //  - each phone's entries are numbered in send order (`AssistantLink+Outgoing`: `counter += 1` per device);
+        //  - the phone hands on only the next number (`PhoneLink.drain`: `waiting[delivered + 1]`).
+        // So no grace period is needed: once the sentinel shows and nothing is held, a pairing notice for this phone
+        // would already be showing.
+        let sentinel2 = "MP2 sentinel, queued after the pairing"
+        manager.phoneLink?.notifyPhones(sentinel2, except: nil)
+        let settled2 = await transportEventually(8) {
+            first.phone.reports.shown.map(\.text).contains(sentinel2) && manager.phoneLink?.snapshot().heldSends == 0
+        }
         log.check("MP1 a code from the surface: the phone link is made on first use, the code names this assistant and is good for ten minutes, and its picture is the code's own text",
                   lazy && manager.phoneLink != nil && offer != nil && offer?.name == AssistantName.current()
                     && (now + 590...now + 600).contains(first.code.expiresAt) && first.code.qr == QRCode.encode(first.code.payload)
                     && first.code.qr?.rows.count == first.code.qr?.size,
                   "lazy \(lazy) expires in \(first.code.expiresAt - now)")
-        log.check("MP2 the pairing is told on Telegram, once, naming the phone by its id and saying how to remove it; the new phone itself is told nothing; pairing made the app the latest channel",
-                  told && entries.count == 1 && telegram.delivered.first?.contains("/unpair \(entries.first?.id ?? "?") erase") == true
-                    && first.phone.reports.shown.isEmpty && savedLatest() == appChat && manager.phoneSecurityNotices == 1,
-                  "\(telegram.delivered) shown \(first.phone.reports.shown.map(\.text)) latest \(savedLatest() as Any)")
+        log.check("MP2 the pairing is told on Telegram, once, naming the phone by its id and saying how to remove it; the new phone itself is told nothing (seen against a later notice it did get, nothing held); pairing made the app the latest channel",
+                  told && settled2 && entries.count == 1 && telegram.delivered.first?.contains("/unpair \(entries.first?.id ?? "?") erase") == true
+                    && first.phone.reports.shown.map(\.text) == [sentinel2] && savedLatest() == appChat && manager.phoneSecurityNotices == 1,
+                  "\(telegram.delivered) settled \(settled2) shown \(first.phone.reports.shown.map(\.text)) latest \(savedLatest() as Any)")
 
         guard let second = await pairThroughSurface(manager) else { log.check("MP3 the second phone was paired", false); return }
         let firstTold = await transportEventually(6) { self.pairingNotices(first.phone.reports.shown.map(\.text)).count == 1 }
-        await transportPause(0.4)
+        // The same sentinel evidence as MP2, now for both phones (the ordering argument is MP2's).
+        let sentinel3 = "MP3 sentinel, queued after the second pairing"
+        manager.phoneLink?.notifyPhones(sentinel3, except: nil)
+        let settled3 = await transportEventually(8) {
+            first.phone.reports.shown.map(\.text).contains(sentinel3) && second.phone.reports.shown.map(\.text).contains(sentinel3)
+                && manager.phoneLink?.snapshot().heldSends == 0
+        }
         let all = manager.pairedPhoneEntries() ?? []
-        log.check("MP3 a second pairing is told to the phone that was already paired (as a notice) and on Telegram; the new phone gets nothing from before its pairing",
-                  firstTold && first.phone.reports.shown.first?.role == "notice" && second.phone.reports.shown.isEmpty
+        let firstNotice = first.phone.reports.shown.first { !self.pairingNotices([$0.text]).isEmpty }
+        log.check("MP3 a second pairing is told to the phone that was already paired (as a notice) and on Telegram; the new phone gets nothing from before its pairing (seen against a later notice it did get, nothing held)",
+                  firstTold && settled3 && firstNotice?.role == "notice" && second.phone.reports.shown.map(\.text) == [sentinel3]
                     && pairingNotices(telegram.delivered).count == 2 && all.count == 2,
-                  "\(first.phone.reports.shown) \(second.phone.reports.shown.map(\.text)) \(telegram.delivered.count)")
+                  "settled \(settled3) \(first.phone.reports.shown) \(second.phone.reports.shown.map(\.text)) \(telegram.delivered.count)")
         await s6ListAndRemove(manager, telegram, first: first.phone, second: second.phone, entries: all)
         await first.phone.simulator.stop()
         await second.phone.simulator.stop()
