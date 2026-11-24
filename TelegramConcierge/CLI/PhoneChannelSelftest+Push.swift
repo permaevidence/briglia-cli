@@ -139,12 +139,20 @@ extension PhoneChannelSelftest {
         // A second phone with no registration: never pinged.
         guard await world.pairPhone() else { log.check("PU8 a second phone paired", false); await world.stop(); return }
         await world.phones[1].simulator.stop()
+        await transportPause(0.5)
         world.clock.advance(seconds: 60)
         let noToken = world.service.delivery.counts.pingsNoToken
         await sendInitiated(world, "PU8 two phones, one registered")
-        await lookAfter(world, 1)
+        // (6 s: whether or not a last acknowledgement of the phone was
+        // still on its way when it stopped, the ping is due by then.)
+        await lookAfter(world, 6)
+        let counted = await transportEventually(5) {
+            world.service.tickForTesting()
+            return world.service.delivery.counts.pingsNoToken > noToken
+        }
+        let devices = world.service.snapshot().devices.map { "\($0.name) \($0.counter)/\($0.acknowledged)" }
         log.check("PU8 a phone that never registered for pushes is not pinged (counted); the registered one is",
-                  world.service.delivery.counts.pingsNoToken > noToken, "\(world.service.delivery.counts)")
+                  counted, "\(world.service.delivery.counts) \(devices)")
         // Removal: its registration goes.
         if let device = world.service.snapshot().devices.first?.key {
             _ = world.service.unpair(device)
@@ -165,9 +173,10 @@ extension PhoneChannelSelftest {
         try? await world.phones[0].simulator.request(register)
         _ = await transportEventually(10) { world.phones[0].reports.outcomes.contains("result") }
         await world.phones[0].simulator.stop()
+        await transportPause(0.5)
         world.clock.advance(seconds: 60)
         await sendInitiated(world, "PU10 no endpoint")
-        await lookAfter(world, 1)
+        await lookAfter(world, 6)
         log.check("PU10 with no push endpoint configured (this build) a ping that is due is counted, and nothing is dialled",
                   world.service.delivery.counts.pingsNoEndpoint >= 1 && world.service.delivery.counts.pings == 0, "\(world.service.delivery.counts)")
         await world.stop()
