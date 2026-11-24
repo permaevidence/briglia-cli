@@ -78,6 +78,13 @@ protocol PhoneLinkCarriers: AnyObject {
     func savePhoneFile(_ file: PhoneInboundFile) async -> PhoneFileOutcome
     /// Stage S10: time passes for the files that wait for their text.
     func phoneFilesTick() async
+    /// Stage S11: whether a fallback of a Briglia-initiated message can be
+    /// handed to Telegram now (Telegram is paired and its channel runs).
+    var phoneFallbackIsPossible: Bool { get }
+    /// Stage S11: hands a fallback to Telegram's own send path (its
+    /// retries and parking). Called after the attempt was recorded; the
+    /// text already carries its mark.
+    func handPhoneFallback(_ text: String)
 }
 
 extension PhoneLinkCarriers {
@@ -88,6 +95,8 @@ extension PhoneLinkCarriers {
         PhoneFileOutcome(outcome: .saved(.refused(code: PhoneLinkService.unsupportedCode)), notice: nil)
     }
     func phoneFilesTick() async {}
+    var phoneFallbackIsPossible: Bool { false }
+    func handPhoneFallback(_ text: String) {}
     var phoneIntakeIsOpen: Bool { true }
     func savePhoneCarrierReportingFirst(id: String, text: String) async -> (outcome: CarrierOutcome, first: Bool) {
         let outcome = await savePhoneCarrier(id: id, text: text)
@@ -275,6 +284,13 @@ final class PhoneLinkService: ChatChannel {
         var blobTiming = BlossomClient.Timing()
         /// Set by `phoneLinkProductionConfiguration` only.
         var production = false
+        /// Stage S11: where pings go. By default nowhere (a test or a lab
+        /// can never reach a push service on the network); production
+        /// takes `PhoneDelivery.productionPushEndpoint`, which is none
+        /// until the Worker exists.
+        var pushEndpoint: BlobEndpoint? = nil
+        /// Stage S11: the fallback's switch and delays, the ping rules.
+        var delivery = PhoneDeliveryRules()
     }
 
     /// Phone links made in this process with the production configuration
@@ -439,12 +455,14 @@ final class PhoneLinkService: ChatChannel {
         var scope: Scope?
         /// For the copy of a text a phone typed (stage S6): that phone.
         var typedOn: LinkPublicKey?
+        /// Stage S11: Briglia-initiated, supervised once it is written.
+        var supervised = false
     }
 
     /// A send whose own save reported a failure while the files could not
     /// be read back: decided by the next recovery that ends usable, from
     /// the link as recovered, before anything else is written.
-    private var undetermined: (text: String, role: LinkEnvelope.Role, only: LinkPublicKey?, counters: [String: Int64], scope: Scope, typedOn: LinkPublicKey?)?
+    private var undetermined: (text: String, role: LinkEnvelope.Role, only: LinkPublicKey?, counters: [String: Int64], scope: Scope, typedOn: LinkPublicKey?, supervised: Bool)?
     /// Sends that were refused only because the files were not known, or
     /// because a save failed and nothing was written (see `deliver`).
     private var held: [Kept] = []
@@ -551,8 +569,23 @@ final class PhoneLinkService: ChatChannel {
         self.configuration = configuration
         self.carriers = carriers
         blobs = PhoneBlobs(directory: disk.directory)
+        delivery = PhoneDeliverySupervisor(files: PhoneSideFiles(directory: disk.directory), rules: configuration.delivery)
         if configuration.production { Self.productionLock.withLock { Self.productionLinks += 1 } }
     }
+
+    // MARK: Delivery supervision (stage S11)
+
+    /// The supervisor of Briglia-initiated messages, pings and the relay
+    /// state (`PhoneDelivery.swift`).
+    let delivery: PhoneDeliverySupervisor
+    /// What the relay set said last about each relay (refreshed by the
+    /// tick, read by `/status`, the menu and `doctor`).
+    private(set) var relayHealth: [(address: String, up: Bool, lastAccepted: Int64?)] = []
+    private var healthLooking = false
+    /// The addresses the relay set dials now (the list and the kept ones).
+    private var dialled: [String] = []
+    /// Relay changes taken, refused, and announcements made again.
+    private(set) var relayChanges = (taken: 0, refused: 0, announcedAgain: 0)
 
     // MARK: Files (stage S10)
 
@@ -645,6 +678,8 @@ final class PhoneLinkService: ChatChannel {
         pump = nil
         relaysUp = 0
         relayCount = 0
+        dialled = []
+        relayHealth = []
         set.shut()
     }
 
@@ -714,6 +749,8 @@ final class PhoneLinkService: ChatChannel {
         pause = nil
         failuresSeen = failures
         recoveries += 1
+        // (Stage S11) The supervisor's files, read again with the link's.
+        delivery.load()
         bindKept(to: link)
         plug()
         run(effects)
@@ -731,7 +768,13 @@ final class PhoneLinkService: ChatChannel {
         guard let pending = undetermined else { return }
         undetermined = nil
         if !wasWritten(since: pending.counters, in: link) {
-            held.insert(Kept(text: pending.text, role: pending.role, only: pending.only, scope: pending.scope, typedOn: pending.typedOn), at: 0)
+            held.insert(Kept(text: pending.text, role: pending.role, only: pending.only, scope: pending.scope, typedOn: pending.typedOn,
+                             supervised: pending.supervised), at: 0)
+        } else if pending.supervised {
+            // (Stage S11) Written: supervised from the link as recovered
+            // (the recovery writes nothing, so the counters that moved are
+            // this text's).
+            superviseWritten(pending.text, mid: nil, before: pending.counters, in: link, rumors: [])
         }
     }
 
@@ -758,8 +801,13 @@ final class PhoneLinkService: ChatChannel {
     private func plug() {
         guard set == nil, pause == nil, let secret, let link = machine else { return }
         guard hasSomethingToHear(link) else { return }
-        let endpoints = (relayAddresses() ?? []).compactMap(configuration.endpoint)
+        // (Stage S11) The list, then the addresses it keeps for phones that
+        // were told them (an announced change not acknowledged yet, a
+        // removed phone still to be told).
+        let addresses = dialledAddresses()
+        let endpoints = addresses.compactMap(configuration.endpoint)
         guard !endpoints.isEmpty else { return }
+        dialled = addresses
         let made = RelaySet(endpoints: endpoints, identity: secret, loop: loop, timing: configuration.timing, clock: clock)
         set = made
         relaysUp = 0
@@ -807,7 +855,11 @@ final class PhoneLinkService: ChatChannel {
     func sendText(chatId: String, text: String) async throws {
         do {
             guard chatId == Self.chatId else { throw PhoneLinkRefusal.address }
-            try deliver(text, role: .assistant, only: nil)
+            // (Stage S11) Everything the channel is handed is
+            // Briglia-initiated, but a reply to a phone's message (the
+            // assistant says so around the send): only the former is
+            // supervised and may fall back to Telegram.
+            try deliver(text, role: .assistant, only: nil, supervised: !PhoneDelivery.answeringPhone)
         } catch {
             refusedSends += 1
         }
@@ -827,20 +879,20 @@ final class PhoneLinkService: ChatChannel {
     /// get the text; whether the assistant's history has it is the
     /// caller's matter (a reply and a mid-turn answer are appended there
     /// before they are sent; a notice is not).
-    private func deliver(_ text: String, role: LinkEnvelope.Role, only: LinkPublicKey?) throws {
+    private func deliver(_ text: String, role: LinkEnvelope.Role, only: LinkPublicKey?, supervised: Bool = false) throws {
         if hasKept { flush() }
         // What the text is for, looked at before the try (a failed try
         // that wrote nothing leaves it as it is).
         let scope = usable() ? machine.map { Scope($0) } : nil
         if hasKept {
-            keep(Kept(text: text, role: role, only: only, scope: scope))
+            keep(Kept(text: text, role: role, only: only, scope: scope, supervised: supervised))
             return
         }
-        switch post(text, role: role, only: only) {
+        switch post(text, role: role, only: only, supervised: supervised) {
         case .taken, .unknown:
             return
         case .refused(.filesNotKnown), .refused(.storage):
-            keep(Kept(text: text, role: role, only: only, scope: scope))
+            keep(Kept(text: text, role: role, only: only, scope: scope, supervised: supervised))
         case .refused(let why):
             throw why
         }
@@ -1004,7 +1056,7 @@ final class PhoneLinkService: ChatChannel {
     /// and is the caller's.
     func post(
         _ text: String, role: LinkEnvelope.Role = .assistant, only: LinkPublicKey? = nil, typedOn: LinkPublicKey? = nil,
-        keepUndetermined: Bool = true
+        keepUndetermined: Bool = true, supervised: Bool = false
     ) -> PhoneLinkOutcome {
         guard started else { return .refused(.stopped) }
         guard usable(), var link = machine else { return .refused(.filesNotKnown) }
@@ -1015,11 +1067,24 @@ final class PhoneLinkService: ChatChannel {
         // not taken. The link writes no entry for nobody; nothing is kept
         // for a phone that may be paired later.
         if only == nil, link.devices.isEmpty { return .refused(.noPhone) }
+        // (Stage S11) A supervised text's entry gets an id of the host's,
+        // the id of its record.
+        let chosen = supervised ? LinkHex.encode(entropy.nextBytes(8)) : nil
         do {
             let effects = try link.post(
                 .chat(text), role: role, typedOn: typedOn, to: only.map { .only($0) } ?? .everyDevice, now: clock.now(),
-                entropy: &entropy)
+                entropy: &entropy, messageID: chosen)
             machine = link
+            if supervised {
+                // The entry is committed; its record follows (a crash in
+                // between leaves this text unsupervised: the phone's copy
+                // is unaffected).
+                let rumors = effects.compactMap { effect -> String? in
+                    if case .transmit(let transmission) = effect { return transmission.rumor.id }
+                    return nil
+                }
+                superviseWritten(text, mid: chosen, before: before, in: link, rumors: rumors)
+            }
             // The entry is committed (its file is the commit). If the save
             // of the counters after it reported a failure, `run` ends the
             // transport and the recovery transmits the entry from the file.
@@ -1035,7 +1100,7 @@ final class PhoneLinkService: ChatChannel {
             // none of the kept sends, whose entries would move the same
             // counters.
             guard let recovered = revive() else {
-                if keepUndetermined { undetermined = (text, role, only, before, scope, typedOn) }
+                if keepUndetermined { undetermined = (text, role, only, before, scope, typedOn, supervised) }
                 return .unknown
             }
             return wasWritten(since: before, in: recovered) ? .taken : .refused(.storage)
@@ -1075,10 +1140,12 @@ final class PhoneLinkService: ChatChannel {
                 // One kept text for each phone it was for; none for the
                 // phones paired since.
                 if meant.isEmpty { outdatedSends += 1 }
-                held.insert(contentsOf: meant.map { Kept(text: next.text, role: next.role, only: $0.key, scope: scope, typedOn: next.typedOn) }, at: 0)
+                held.insert(contentsOf: meant.map {
+                    Kept(text: next.text, role: next.role, only: $0.key, scope: scope, typedOn: next.typedOn, supervised: next.supervised)
+                }, at: 0)
                 continue
             }
-            switch post(next.text, role: next.role, only: next.only, typedOn: next.typedOn) {
+            switch post(next.text, role: next.role, only: next.only, typedOn: next.typedOn, supervised: next.supervised) {
             case .taken, .unknown:
                 continue
             case .refused(.filesNotKnown), .refused(.storage):
@@ -1135,6 +1202,10 @@ final class PhoneLinkService: ChatChannel {
         let moved = saved != relays
         if moved {
             guard before.devices.isEmpty else { return .failure(.relays) }
+            // (Stage S11; plan §29 row 22, Codex S6) A removed phone that
+            // is still told so was told the saved addresses: those the new
+            // list drops are kept for it.
+            guard keepForFarewells(dropping: saved.filter { !relays.contains($0) }, in: before) else { return .failure(.storage) }
             guard (try? disk.saveRelays(relays)) != nil else {
                 // (The disk counted the failure: the next look recovers.)
                 suspendIfUnknown()
@@ -1171,7 +1242,10 @@ final class PhoneLinkService: ChatChannel {
     func pairingOffer(name: String, defaultRelays: [String]) -> Result<String, PhoneLinkRefusal> {
         guard started else { return .failure(.stopped) }
         var relays = defaultRelays
-        if pause == nil, filesKnown, let link = machine, !link.devices.isEmpty, let saved = relayAddresses(), !saved.isEmpty {
+        // (Stage S11) Also the user's own list (`briglia phone relays`)
+        // when no phone is paired.
+        let custom = delivery.relayState?.custom ?? false
+        if pause == nil, filesKnown, let link = machine, !link.devices.isEmpty || custom, let saved = relayAddresses(), !saved.isEmpty {
             relays = saved
         }
         return pairingOffer(relays: relays, name: name)
@@ -1222,6 +1296,10 @@ final class PhoneLinkService: ChatChannel {
             endMirrors()
             // (Stage S8: nothing admitted before the wipe acts after it.)
             revokeRequests { _, _ in true }
+            // (Stage S11) No text of before the wipe falls back after it.
+            // (A record that stays because this save fails is of an older
+            // generation: `review` drops it.)
+            delivery.forgetRecords()
             run(effects)
             return .taken
         } catch {
@@ -1335,6 +1413,10 @@ final class PhoneLinkService: ChatChannel {
             // recovers from what the files hold; asking again finishes.)
             guard (try? disk.remove(name)) != nil else { return .unknown }
         }
+        // (Stage S11) The supervisor's records, the push registrations and
+        // the relay state go with the pairings, before the key (a crash
+        // after the key leaves no record of the old phones to fall back).
+        guard delivery.removeAll() else { return .unknown }
         guard (try? keys.remove()) != nil else { return .unknown }
         resets += 1
         // What the files say now: no key, nothing paired.
@@ -1535,6 +1617,10 @@ final class PhoneLinkService: ChatChannel {
             return probe.wipeGeneration > before ? .taken(clean: false) : .failed
         }
         guard after.wipeGeneration > before else { return .failed }
+        // (Stage S11) The texts under supervision are the user's data too.
+        // (Best effort: a record that stays is of an older generation and
+        // is dropped, never handed, when a link runs again.)
+        _ = try? PhoneSideFiles(directory: disk.directory).remove(PhoneSideFiles.deliveryFileName)
         return .taken(clean: disk.failedSaves == failures)
     }
 
@@ -1703,6 +1789,8 @@ final class PhoneLinkService: ChatChannel {
         // (What a recovery inside `post`, `unpair` or `wipe` left kept.)
         flush()
         upkeepFiles()
+        // (Stage S11)
+        superviseDelivery()
         unplugIfIdle()
     }
 
@@ -1744,6 +1832,8 @@ final class PhoneLinkService: ChatChannel {
         // A request admitted under a pairing that is no longer the one
         // there (removed, or paired again) has lost its authority.
         revokeRequests { device, pairing in current[device] != pairing }
+        // (Stage S11) A phone that left takes its push registration along.
+        delivery.dropUnpaired(now)
         if audience != current {
             audience = current
             carriers?.phoneAudienceChanged()
@@ -1771,8 +1861,10 @@ final class PhoneLinkService: ChatChannel {
                 let more = link.lookupResult(lookup.receipt, result, now: clock.now())
                 machine = link
                 queue += more
-            case .notice:
-                break
+            case .notice(let device, let message):
+                // (Stage S11) Whether the app is in front: what the ping
+                // rule reads. Nothing else of a notice is used.
+                if message.type == .presence, let state = message.text("state") { delivery.notePresence(device, state: state) }
             case .paired(let device):
                 paired += 1
                 carriers?.phoneWasPaired(device)
@@ -1804,7 +1896,7 @@ final class PhoneLinkService: ChatChannel {
             waiting.append(item)
             return []
         case .request(let message):
-            if let taken = takeRequest(item, message, link: link) { return taken }
+            if let taken = takeRequest(item, message, link: &link) { return taken }
             switch item.requestClass {
             case .inquiry?, .secretInquiry?, nil:
                 // Stage S9: no answer; the phone's own rule covers an
@@ -1829,7 +1921,7 @@ final class PhoneLinkService: ChatChannel {
     /// admitted the numbered ones in order, and a later `stop` is not
     /// queued behind an earlier request that is still running (plan §3.8,
     /// "Order and waiting").
-    private func takeRequest(_ item: LinkInboundItem, _ message: ControlMessage, link: AssistantLink) -> [AssistantEffect]? {
+    private func takeRequest(_ item: LinkInboundItem, _ message: ControlMessage, link: inout AssistantLink) -> [AssistantEffect]? {
         guard let carriers else { return nil }
         // (Codex round 2, a note: a request's validity is registered only
         // for a type this stage handles, once its shape is checked; nothing
@@ -1899,6 +1991,20 @@ final class PhoneLinkService: ChatChannel {
                 self.answerCheck(item, result, context: context, epoch: mine)
             }
             return []
+        case .pushRegister:
+            // (Stage S11, plan §7.1) Numbered, its receipt begun when the
+            // link admitted it: saved for the phone's current pairing, then
+            // settled with its `result`, in this step. Nothing suspends, so
+            // no authority is registered for it.
+            guard !item.receipts.isEmpty, let device = link.devices.first(where: { LinkText.same($0.key.hex, item.device.hex) }),
+                  let token = message.text("token"), let capability = message.text("capability"),
+                  let environment = message.text("environment") else { return nil }
+            let ok = delivery.register(device: device, token: token, capability: capability, environment: environment, now: clock.now())
+            let code = ok ? "ok" : "storage"
+            let reply = try? ControlMessage(.result, [
+                .init("id", .string(item.itemID)), .init("ok", .bool(ok)), .init("code", .string(code)), .init("lines", .array([])),
+            ])
+            return link.finishEffect(item, outcome: .result(ok: ok, code: code), reply: reply, now: clock.now(), entropy: &entropy)
         case .signIn, .computerLogin, .removal:
             // Stage S9b (plan §3.9). `siwc status` asks (no number, no
             // record: answered as a `server_check`); `siwc finish` carries
@@ -2170,6 +2276,269 @@ final class PhoneLinkService: ChatChannel {
     var checkCountsForTesting: (answered: Int, dropped: Int) { (checksAnswered, checksDropped) }
     var boundNoticeCountsForTesting: (sent: Int, refused: Int) { (boundNoticesSent, boundNoticesRefused) }
     var boundNoticesDeferredForTesting: Int { boundNoticesDeferred }
+
+    // MARK: Delivery supervision (stage S11): records, pings, relays
+
+    /// A supervised text was written: its record, from the counters that
+    /// moved in its commit (one number per phone it went to: its last).
+    private func superviseWritten(_ text: String, mid chosen: String?, before: [String: Int64], in link: AssistantLink, rumors: [String]) {
+        var phones: [PhoneRecipient] = []
+        for device in link.devices {
+            guard let earlier = before[device.key.hex], device.counter > earlier else { continue }
+            phones.append(PhoneRecipient(key: device.key.hex, pairing: device.pairingGeneration, number: device.counter))
+        }
+        let mid = chosen ?? LinkHex.encode(entropy.nextBytes(8))
+        delivery.supervise(
+            mid: mid, text: text, at: clock.now(), phones: phones, wipe: link.wipeGeneration, rumors: rumors,
+            set: rumors.isEmpty || set == nil ? 0 : setsMade)
+    }
+
+    /// One look of the tick: the records (picked up, due, handed), the
+    /// pings, the 2-minute looks, the relay state and the relays' health.
+    private func superviseDelivery() {
+        guard pause == nil, filesKnown, let link = machine else { return }
+        let now = clock.now()
+        let devices = link.devices
+        let possible = carriers?.phoneFallbackIsPossible ?? false
+        delivery.review(now: now, devices: devices, wipe: link.wipeGeneration, telegram: possible) { text in
+            self.carriers?.handPhoneFallback(text)
+        }
+        let pings = delivery.pings(now: now, devices: devices, heard: heard, endpoint: configuration.pushEndpoint != nil)
+        if let endpoint = configuration.pushEndpoint {
+            let group = loop
+            for registration in pings {
+                Task { [weak self] in
+                    let ok = await PhonePush.ping(registration, endpoint: endpoint, group: group)
+                    self?.delivery.notePing(ok: ok)
+                }
+            }
+        }
+        if let set {
+            let mine = setsMade
+            for look in delivery.unacceptedLooks(now: now, set: mine) {
+                Task { [weak self] in
+                    let accepted = await set.anyAccepted(look.rumors)
+                    guard let self, !accepted, self.setsMade == mine, self.set === set else { return }
+                    self.delivery.markUnaccepted(look.mid)
+                }
+            }
+        }
+        upkeepRelays(again: true)
+        refreshRelayHealth()
+    }
+
+    private var healthTicks = 0
+
+    private func refreshRelayHealth() {
+        healthTicks += 1
+        guard let set, !healthLooking, healthTicks % 5 == 1 || relayHealth.isEmpty else { return }
+        healthLooking = true
+        Task { [weak self] in
+            let status = await set.status()
+            guard let self else { return }
+            self.healthLooking = false
+            guard self.set === set else { return }
+            self.relayHealth = status.relays.map { ($0.address, $0.up, $0.lastAccepted) }
+        }
+    }
+
+    /// Selftests: the health is read now.
+    func refreshRelayHealthForTesting() async {
+        guard let set else { return }
+        relayHealth = await set.status().relays.map { ($0.address, $0.up, $0.lastAccepted) }
+    }
+
+    /// The addresses the relay set dials: the list, then the addresses
+    /// kept for phones that were told them.
+    private func dialledAddresses() -> [String] {
+        var out = relayAddresses() ?? []
+        let now = clock.now().seconds
+        for kept in delivery.relayState?.kept ?? [] where kept.until > now && !out.contains(kept.address) { out.append(kept.address) }
+        return out
+    }
+
+    /// The relay list as saved; nil while the file cannot be read.
+    var relayList: [String]? { relayAddresses() }
+
+    /// Where pings go (scheme, host and port), if anywhere.
+    var pushEndpointText: String? { configuration.pushEndpoint?.base }
+
+    static func settled(_ device: LinkDevice) -> Int64 { max(device.acknowledged, device.floor, device.cutoff) }
+
+    /// Addresses a new list drops while a removed phone is still told so
+    /// (it was told them): kept for it. False: the state could not be
+    /// saved (nothing may change then).
+    private func keepForFarewells(dropping addresses: [String], in link: AssistantLink) -> Bool {
+        let now = clock.now()
+        guard !addresses.isEmpty, link.hasRemovedToTell(now: now) else { return true }
+        guard var state = delivery.relayState else { return false }
+        for address in addresses where !state.kept.contains(where: { $0.reason == "farewell" && $0.address == address }) {
+            state.kept.append(PhoneKeptRelay(reason: "farewell", address: address, until: now.seconds + AssistantLink.retentionSeconds))
+        }
+        return delivery.saveRelayState(state)
+    }
+
+    enum RelayChange: Equatable {
+        case add(String)
+        case remove(String)
+        case reset
+    }
+
+    enum RelayRefusal: Error, Equatable {
+        case stopped
+        case filesNotKnown
+        /// Not a relay address this build dials (production: `wss://`).
+        case address
+        /// More than 8 (the most a `relays` announcement carries).
+        case tooMany
+        /// The list would be empty.
+        case empty
+        case storage
+    }
+
+    /// `briglia phone relays add|remove|reset` (plan §4.5, §12): the list
+    /// changes; the paired phones are told on the old set (a numbered
+    /// `relays {version, set}`), and the addresses they were told stay
+    /// dialled until each of them acknowledged it; a removed phone that is
+    /// still told so keeps the addresses it was told (`farewell`).
+    ///
+    /// Order (each step's failure leaves a set the phones can still be
+    /// reached on): the relay state (what is kept, the announcement), then
+    /// the list, then the announcement's entry (written by `upkeepRelays`,
+    /// which writes it again until it is in the log). Returns the new list.
+    func changeRelays(_ change: RelayChange, defaults: [String]) -> Result<[String], RelayRefusal> {
+        guard started else { return .failure(.stopped) }
+        guard usable(), let link = machine, let saved = relayAddresses(), var state = delivery.relayState else {
+            return .failure(.filesNotKnown)
+        }
+        let current = saved.isEmpty ? defaults : saved
+        // Addresses are compared in their canonical form (a code and an
+        // announcement name the same relay however it was written).
+        func canonical(_ text: String) -> String { configuration.endpoint(text)?.text ?? text }
+        var next = current
+        switch change {
+        case .add(let text):
+            guard let endpoint = configuration.endpoint(text) else { return .failure(.address) }
+            if !next.contains(where: { canonical($0) == endpoint.text }) { next.append(endpoint.text) }
+        case .remove(let text):
+            let gone = canonical(text)
+            guard next.contains(where: { canonical($0) == gone }) else { return .success(current) }
+            next.removeAll { canonical($0) == gone }
+            guard !next.isEmpty else { return .failure(.empty) }
+        case .reset:
+            next = defaults
+        }
+        guard next.count <= 8 else { return .failure(.tooMany) }
+        guard !next.isEmpty, next.allSatisfy({ configuration.endpoint($0) != nil }) else { return .failure(.address) }
+        let custom = change != .reset
+        if next.map(canonical) == saved.map(canonical) {
+            guard state.custom != custom else { return .success(next) }
+            state.custom = custom
+            return delivery.saveRelayState(state) ? .success(next) : .failure(.storage)
+        }
+        let now = clock.now()
+        let dropped = saved.filter { old in !next.contains { canonical($0) == canonical(old) } }
+        let previous = state
+        state.custom = custom
+        if !link.devices.isEmpty {
+            state.version += 1
+            for address in dropped where !state.kept.contains(where: { $0.reason == "announced" && $0.address == address }) {
+                state.kept.append(PhoneKeptRelay(reason: "announced", address: address, until: now.seconds + AssistantLink.retentionSeconds))
+            }
+            state.announcement = PhoneRelayAnnouncement(mid: LinkHex.encode(entropy.nextBytes(8)), version: state.version, set: next, phones: nil)
+        }
+        if link.hasRemovedToTell(now: now) {
+            for address in dropped where !state.kept.contains(where: { $0.reason == "farewell" && $0.address == address }) {
+                state.kept.append(PhoneKeptRelay(reason: "farewell", address: address, until: now.seconds + AssistantLink.retentionSeconds))
+            }
+        }
+        guard delivery.saveRelayState(state) else {
+            relayChanges.refused += 1
+            return .failure(.storage)
+        }
+        guard (try? disk.saveRelays(next)) != nil else {
+            // The list is as it was (or the files are read again): the
+            // state goes back too, so no announcement names a list that is
+            // not saved (`upkeepRelays` also drops one that does).
+            _ = delivery.saveRelayState(previous)
+            suspendIfUnknown()
+            relayChanges.refused += 1
+            return .failure(.storage)
+        }
+        relayChanges.taken += 1
+        // The connections follow the list and what it keeps, before the
+        // announcement is written (a set that is replaced drops what it
+        // was publishing).
+        retire()
+        plug()
+        upkeepRelays(again: false)
+        return .success(next)
+    }
+
+    /// The relay state's upkeep: the announcement is written into the log
+    /// (again, until it is there), its phones are noted, and it ends when
+    /// each phone acknowledged it; kept addresses end with it, with the
+    /// last removed phone still told, or at their time. The connections
+    /// follow.
+    private func upkeepRelays(again: Bool) {
+        guard pause == nil, filesKnown, var link = machine, var state = delivery.relayState else { return }
+        let now = clock.now()
+        var changed = false
+        if var announcement = state.announcement {
+            if announcement.set != (relayAddresses() ?? []) || link.devices.isEmpty {
+                // Stale (the list is another one) or nobody to tell.
+                state.announcement = nil
+                changed = true
+            } else if announcement.phones == nil {
+                if link.owes(messageID: announcement.mid) == true {
+                    // In the log already (its numbers were not noted): each
+                    // phone's counter now, an upper bound.
+                    announcement.phones = link.devices.map {
+                        PhoneRecipient(key: $0.key.hex, pairing: $0.pairingGeneration, number: $0.counter)
+                    }
+                } else if let message = try? ControlMessage(.relays, [
+                    .init("version", .integer(announcement.version)), .init("set", .array(announcement.set.map { .string($0) })),
+                ]) {
+                    let before = counters(link)
+                    let failures = disk.failedSaves
+                    do {
+                        let effects = try link.post(.control(message), to: .everyDevice, now: now, entropy: &entropy, messageID: announcement.mid)
+                        machine = link
+                        announcement.phones = link.devices.compactMap { device in
+                            guard let earlier = before[device.key.hex], device.counter > earlier else { return nil }
+                            return PhoneRecipient(key: device.key.hex, pairing: device.pairingGeneration, number: device.counter)
+                        }
+                        if again { relayChanges.announcedAgain += 1 }
+                        run(effects)
+                    } catch {
+                        machine = link
+                        if disk.failedSaves != failures { recoverSoon = true }
+                    }
+                }
+                state.announcement = announcement
+                changed = true
+            } else if let phones = announcement.phones, phones.allSatisfy({ recipient in
+                guard let device = link.devices.first(where: { LinkText.same($0.key.hex, recipient.key) && $0.pairingGeneration == recipient.pairing })
+                else { return true }
+                return Self.settled(device) >= recipient.number
+            }) {
+                state.announcement = nil
+                changed = true
+            }
+        }
+        let tell = link.hasRemovedToTell(now: now)
+        let announced = state.announcement != nil
+        let count = state.kept.count
+        state.kept.removeAll { kept in
+            kept.until <= now.seconds || (kept.reason == "farewell" && !tell) || (kept.reason == "announced" && !announced)
+        }
+        if state.kept.count != count { changed = true }
+        if changed { _ = delivery.saveRelayState(state) }
+        if set != nil, pause == nil, dialledAddresses() != dialled {
+            retire()
+            plug()
+        }
+    }
 
     // MARK: The inbound core
 

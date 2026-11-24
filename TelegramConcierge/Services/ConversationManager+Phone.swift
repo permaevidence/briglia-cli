@@ -24,8 +24,9 @@ import NIOPosix
 // The lifecycle (stage S7: restart, upgrade, `/deleteuserdata`, Mind) is in
 // ConversationManager+PhoneLifecycle.swift.
 //
-// What these stages do not do (later stages): typed requests, files and
-// voice, the fallback to Telegram for a text no phone picked up (S11).
+// Delivery supervision (stage S11: the fallback to Telegram, pings, the
+// relay list) is in PhoneLink/PhoneDelivery.swift and
+// ConversationManager+PhoneDelivery.swift.
 
 extension ConversationManager: PhoneLinkCarriers {
     /// Selftests only: how the next phone link created in this process is

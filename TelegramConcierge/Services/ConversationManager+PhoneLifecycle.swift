@@ -564,6 +564,7 @@ extension ConversationManager {
             "unknown_wraps": snapshot.unknownWraps, "marker_failures": snapshot.markerFailures,
             "connected": snapshot.devices.filter { link.isConnected($0.key) }.count,
             "files": phoneFilesDoctorReport(link),
+            "delivery": phoneDeliveryDoctorReport(link),
         ]
     }
 
@@ -641,6 +642,53 @@ enum PhoneDoctor {
         }
         if !noted.isEmpty { out.append(Finding(text: "phone link counters: " + noted.joined(separator: "; "), kind: .note)) }
         out += fileFindings(report["files"] as? [String: Any])
+        out += deliveryFindings(report["delivery"] as? [String: Any], relays: status["relays"] as? [String: Any])
+        return out
+    }
+
+    /// Stage S11: each relay's reachability and last accepted publish (as
+    /// the running relay set last said: `doctor` dials nothing), the push
+    /// endpoint, and the fallback to Telegram.
+    static func deliveryFindings(_ delivery: [String: Any]?, relays: [String: Any]?) -> [Finding] {
+        var out: [Finding] = []
+        if let relays {
+            let list = relays["list"] as? [String] ?? []
+            let health = relays["health"] as? [[String: Any]] ?? []
+            let formatter = DateFormatter()
+            formatter.dateFormat = "yyyy-MM-dd HH:mm"
+            var parts: [String] = []
+            for address in list + (relays["kept"] as? [String] ?? []) {
+                let bare = address.components(separatedBy: " (").first ?? address
+                guard let entry = health.first(where: { ($0["address"] as? String) == bare }) else {
+                    parts.append("\(address): not dialled now")
+                    continue
+                }
+                let up = entry["up"] as? Bool == true ? "connected" : "not connected"
+                let last = (entry["last_ok"] as? NSNumber).map { "last OK " + formatter.string(from: Date(timeIntervalSince1970: $0.doubleValue)) } ?? "no OK yet"
+                parts.append("\(address): \(up), \(last)")
+            }
+            let readable = relays["known"] as? Bool ?? true
+            out.append(Finding(
+                text: "phone app relays (\(relays["custom"] as? Bool == true ? "your own list" : "default list")\(relays["pending"] as? Bool == true ? "; a change waits for the phones" : "")): " + (parts.isEmpty ? "none" : parts.joined(separator: "; ")),
+                kind: readable ? .note : .failed,
+                hint: readable ? nil : "the relay list or \(PhoneSideFiles.relayStateFileName) cannot be read; Briglia dials the list alone until it can"))
+        }
+        guard let delivery else { return out }
+        func number(_ key: String) -> Int { (delivery[key] as? NSNumber)?.intValue ?? 0 }
+        let readable = number("records") >= 0 && number("registrations") >= 0 && (delivery["relay_state"] as? String) != "unreadable"
+        out.append(Finding(
+            text: "phone app delivery files readable", kind: readable ? .passed : .failed,
+            hint: readable ? nil : "\(PhoneSideFiles.deliveryFileName), \(PhoneSideFiles.pushFileName) or \(PhoneSideFiles.relayStateFileName) cannot be read: nothing falls back to Telegram and no phone is woken until it can. Move the file aside and restart Briglia"))
+        let endpoint = delivery["push_endpoint"] as? String ?? "none"
+        var line = "phone app delivery: fallback to Telegram \(delivery["fallback"] as? String ?? "?"); \(max(number("records"), 0)) message(s) waiting to be picked up"
+        line += "; this run: \(number("supervised")) supervised, \(number("picked_up")) picked up, \(number("handed")) handed to Telegram"
+        if number("not_handed") > 0 { line += ", \(number("not_handed")) not handed (the attempt could not be saved)" }
+        if number("unsupervised") > 0 { line += ", \(number("unsupervised")) not supervised (the record could not be saved)" }
+        line += "; push: " + (endpoint == "none" ? "no push service configured in this build" : endpoint)
+        line += ", \(max(number("registrations"), 0)) phone(s) registered, \(number("pings")) ping(s) sent"
+        if number("ping_failures") > 0 { line += ", \(number("ping_failures")) failed" }
+        if let ok = delivery["last_ping_ok"] as? Bool { line += ok ? ", the last one accepted" : ", the last one refused or unreachable" }
+        out.append(Finding(text: line, kind: .note))
         return out
     }
 
@@ -670,7 +718,7 @@ enum PhoneDoctor {
 
     /// The phone link's files in the data root, by `lstat` only.
     static func filesOnDisk(in directory: URL = StoragePaths.dataRoot) -> [(name: String, bytes: Int)] {
-        (LinkFile.allCases.map(\.rawValue) + [PhoneLinkDisk.relaysFileName]).compactMap { name in
+        (LinkFile.allCases.map(\.rawValue) + [PhoneLinkDisk.relaysFileName] + PhoneSideFiles.all).compactMap { name in
             guard let attributes = try? FileManager.default.attributesOfItem(atPath: directory.appendingPathComponent(name).path),
                   let size = attributes[.size] as? NSNumber else { return nil }
             return (name, size.intValue)

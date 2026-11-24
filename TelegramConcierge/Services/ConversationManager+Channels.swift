@@ -274,7 +274,10 @@ extension ConversationManager {
             return
         }
         if let target, target.kind != .app, channels[target.kind] != nil {
-            try await sendText(text, to: target)
+            // (Stage S11: as for the final reply.)
+            try await PhoneDelivery.$answeringPhone.withValue(turnAnswersPhone(run: runId, trigger: activeTurnTriggerMessage)) {
+                try await sendText(text, to: target)
+            }
         }
     }
 

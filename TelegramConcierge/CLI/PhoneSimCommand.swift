@@ -278,6 +278,7 @@ struct PhoneSimCommand: AsyncParsableCommand {
             }
             members.append(.init("taken", .bool(taken)))
             PhoneToolOutput.line("determined", members)
+        case .relays(let set): PhoneToolOutput.line("relay_set", [.init("set", .array(set.map { .string($0) }))])
         }
     }
 }

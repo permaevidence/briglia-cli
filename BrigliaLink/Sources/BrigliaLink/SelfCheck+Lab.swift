@@ -292,6 +292,8 @@ final class LabPhone {
     /// Called when the app is told to erase, before it does.
     var beforeErase: () -> Void = {}
     var lost: [Int64] = []
+    /// (Stage S11) The relay sets the phone adopted, in order.
+    var adoptedRelays: [[String]] = []
     var pairedCount = 0
     var unpairedCount = 0
     var counted: [LinkCounter] = []
@@ -384,6 +386,8 @@ final class LabPhone {
                 notices.append(message)
             case .counted(let counter):
                 counted.append(counter)
+            case .relaysChanged(let set):
+                adoptedRelays.append(set)
             }
         }
     }

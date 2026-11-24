@@ -51,6 +51,11 @@ public enum PhoneEffect: Sendable {
     /// Unnumbered traffic for the app: `status`, `state`, `state_changed`.
     case notice(ControlMessage)
     case counted(LinkCounter)
+    /// (Stage S11, plan §4.5.) The assistant's relay set is now these
+    /// addresses: saved in the phone's file, in the save that stored the
+    /// `relays` entry that announced it. The host connects to them from
+    /// now on.
+    case relaysChanged([String])
 }
 
 /// The phone's end of the link (the iOS app, the command-line simulator).
@@ -227,6 +232,10 @@ public struct PhoneLink {
     /// The highest number handed to the app or consumed.
     var delivered: Int64 = 0
     var assembler = ChunkAssembler()
+    /// (Stage S11.) A `relays` entry that was handed to the app and is not
+    /// stored yet, by its number: adopted in the save that stores it.
+    /// Memory: after a restart the catch-up brings the entry again.
+    var announcedRelays: [Int64: [String]] = [:]
     var attempts: [Int64: (count: Int, at: LinkTime)] = [:]
     /// Unnumbered mutations, by request id: in memory only, because they
     /// carry a secret (plan §3.9). `issuedAt` is the time every copy of
@@ -319,6 +328,7 @@ public struct PhoneLink {
         promptDeferred = false
         pairRequest = nil
         waiting = [:]
+        announcedRelays = [:]
         assembler.reset()
         attempts = [:]
         pendingRequests = [:]
@@ -403,6 +413,7 @@ public struct PhoneLink {
         pairAt = now
         pairAttempts = 1
         delivered = 0
+        announcedRelays = [:]
         return [transmission(request, now: now)].compactMap { $0 } + eraseEffects()
     }
 
@@ -552,6 +563,7 @@ public struct PhoneLink {
             attempts = [:]
             pendingRequests = [:]
             waiting = [:]
+            announcedRelays = [:]
             assembler.reset()
             return eraseEffects()
         }
@@ -737,6 +749,16 @@ public struct PhoneLink {
                 continue
             }
             assembler.reset()
+            // (Stage S11.) A relay set the assistant announces: shown as
+            // any entry (the app stores it, and shows nothing for it), and
+            // adopted when it is stored. A set that is not one this link
+            // can use (none, more than the schema allows, an address that
+            // is not one) is shown and not adopted.
+            if case .control(let message) = envelope.body, message.type == .relays,
+               let set = message.value("set")?.arrayValue?.compactMap({ $0.stringValue }),
+               !set.isEmpty, set.count <= 8, set.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 512 }) {
+                announcedRelays[number] = set
+            }
             effects.append(entry(envelope.body))
         }
         return effects
@@ -749,8 +771,23 @@ public struct PhoneLink {
         guard number > document.have else { return [] }
         var next = document
         next.have = number
+        // (Stage S11.) The newest relay set announced up to this number is
+        // adopted in the same save.
+        let adopted = announcedRelays.filter { $0.key <= number }.max { $0.key < $1.key }?.value
+        if let adopted { next.relays = adopted }
         guard save(next) else { throw LinkFailure.storage(.app) }
-        return acknowledgement(now: now)
+        announcedRelays = announcedRelays.filter { $0.key > number }
+        return acknowledgement(now: now) + (adopted.map { [PhoneEffect.relaysChanged($0)] } ?? [])
+    }
+
+    /// (Stage S11, plan §7.1.) Whether the app is in front, in the
+    /// background or away: an ephemeral `presence`, never stored, never
+    /// counted as use. Nothing is sent while the link has no session.
+    public func presence(_ state: String, now: LinkTime) throws -> [PhoneEffect] {
+        guard phase == .paired, reconciled else { throw LinkFailure.notReady }
+        let message = try ControlMessage(.presence, [.text("state", state)])
+        guard let effect = transmission(message, now: now) else { throw LinkFailure.transport }
+        return [effect]
     }
 
     func acknowledgement(now: LinkTime) -> [PhoneEffect] {

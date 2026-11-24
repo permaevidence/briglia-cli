@@ -964,7 +964,7 @@ final class MenuWorkflow {
         case "assistant_add": return "assistant_add"
         case "assistant_start", "assistant_stop", "assistant_rename":
             return "assistant:" + ((body["profile"] as? String) ?? "")
-        case "phone_pair", "phone_pair_cancel", "phone_remove", "phone_reset": return "phone"
+        case "phone_pair", "phone_pair_cancel", "phone_remove", "phone_reset", "phone_relay_add", "phone_relay_reset": return "phone"
         default: return nil
         }
     }

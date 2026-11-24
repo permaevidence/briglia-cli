@@ -87,6 +87,9 @@ extension ConversationManager {
             // relays) keeps the default of no host at all.
             configuration.blobEndpoint = { try? BlobEndpoint(url: $0) }
             configuration.blobHosts = nil
+            // (Stage S11) The push endpoint: production only (none until
+            // the Worker exists).
+            configuration.pushEndpoint = PhoneDelivery.productionPushEndpoint.flatMap { try? BlobEndpoint(url: $0) }
             return configuration
         }
         let canonical = Set(lab.compactMap { try? RelayEndpoint(loopback: $0).text })
@@ -166,7 +169,7 @@ extension ConversationManager {
     /// Why a pairing, a removal or a reset cannot be done now, or nil. The
     /// same things that hold a settings change of the menu off: the
     /// assistant's memory is being replaced, or an update has paused it.
-    private var phoneOperationRefusal: PhoneSurfaceRefusal? {
+    var phoneOperationRefusal: PhoneSurfaceRefusal? {
         guard PhoneExperiment.isEnabled() else {
             return PhoneSurfaceRefusal(code: "unavailable", text: "The phone app is not available in this version yet.")
         }
@@ -450,6 +453,8 @@ extension ConversationManager {
         out["erase_owed"] = snapshot?.erasuresOwed ?? 0
         if let refusal = phoneOperationRefusal { out["held"] = refusal.code }
         out["latest"] = lastUserChannelAddress?.kind == .phone
+        // (Stage S11.) The relay list and each relay's health.
+        out["relays"] = phoneRelaysReport()
         // (Stage S7.) What `doctor` prints: numbers and words only.
         out["doctor"] = phoneDoctorReport()
         return out
@@ -486,6 +491,11 @@ extension ConversationManager {
         case "reset":
             let result = resetPhoneLink()
             return ["ok": result.ok, "code": result.code, "message": result.message, "status": phoneStatus()]
+        case "relays":
+            // (Stage S11) `briglia phone relays`, the menu's own relay.
+            var out = phoneRelaysRemote(request)
+            out["status"] = phoneStatus()
+            return out
         default:
             return ["ok": false, "message": "unknown phone action"]
         }

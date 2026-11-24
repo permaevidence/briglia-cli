@@ -1080,7 +1080,12 @@ extension ConversationManager {
                     if replyTo.kind == .phone, phoneTurnReplyIsReleased(run: runId, trigger: userMessage) {
                         notePhoneReplyNotSent()
                     } else {
-                        try await sendText(finalResponse, to: replyTo)
+                        // (Stage S11) A reply to a phone's message never
+                        // falls back to Telegram; a turn nobody asked for
+                        // that answers no phone is Briglia-initiated.
+                        try await PhoneDelivery.$answeringPhone.withValue(turnAnswersPhone(run: runId, trigger: userMessage)) {
+                            try await sendText(finalResponse, to: replyTo)
+                        }
                     }
                 }
 
@@ -1218,7 +1223,9 @@ extension ConversationManager {
                 if errorTo?.kind == .phone, phoneTurnReplyIsReleased(run: runId, trigger: userMessage) {
                     notePhoneReplyNotSent()
                 } else {
-                    try await sendText(errText, to: errorTo)
+                    try await PhoneDelivery.$answeringPhone.withValue(turnAnswersPhone(run: runId, trigger: userMessage)) {
+                        try await sendText(errText, to: errorTo)
+                    }
                 }
             } catch {
                 print("[ConversationManager] Also failed to send error reply: \(TelegramBotService.redactBotTokens(in: "\(error)"))")

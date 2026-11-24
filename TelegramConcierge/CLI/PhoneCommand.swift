@@ -15,7 +15,7 @@ struct PhoneCommand: AsyncParsableCommand {
         shouldDisplay: false
     )
 
-    @Argument(help: "pair | list | status | unpair <name or id> | reset | blobs [list | add <https URL> | remove <https URL> | reset]")
+    @Argument(help: "pair | list | status | unpair <name or id> | reset | relays [list | add <wss URL> | remove <wss URL> | reset] | blobs [list | add <https URL> | remove <https URL> | reset]")
     var action: String = "list"
 
     @Argument(help: "For unpair: the phone's name or id. For blobs: list, add, remove or reset, and the host's address")
@@ -113,10 +113,42 @@ struct PhoneCommand: AsyncParsableCommand {
             if reply["ok"] as? Bool != true { throw ExitCode(1) }
         case "blobs":
             try Self.blobs(phone, directory: StoragePaths.dataRoot)
+        case "relays":
+            try Self.relays(phone)
         default:
-            print("Usage: briglia phone pair | list | unpair <name or id> [--erase] | reset | blobs [list | add <url> | remove <url> | reset]")
+            print("Usage: briglia phone pair | list | unpair <name or id> [--erase] | reset | relays [list | add <url> | remove <url> | reset] | blobs [list | add <url> | remove <url> | reset]")
             throw ExitCode(2)
         }
+    }
+
+    /// `briglia phone relays …` (stage S11, plan §4.5, §12): the relays the
+    /// assistant and its phones meet on. Done by the running Briglia: a
+    /// change is announced to the paired phones on the old set, and the
+    /// old addresses stay until each phone has it.
+    static func relays(_ words: [String]) throws {
+        let verb = words.first ?? "list"
+        let needsAddress = verb == "add" || verb == "remove"
+        guard ["list", "add", "remove", "reset"].contains(verb), words.count == (words.isEmpty ? 0 : (needsAddress ? 2 : 1)) else {
+            print("Usage: briglia phone relays [list | add wss://relay.example.org | remove wss://relay.example.org | reset]")
+            throw ExitCode(2)
+        }
+        var request: [String: Any] = ["action": "relays", "verb": verb]
+        if words.count == 2 { request["address"] = words[1] }
+        guard let reply = ask(request) else { throw ExitCode(1) }
+        if verb != "list", let message = reply["message"] as? String { print(message) }
+        let relays = reply["relays"] as? [String: Any] ?? [:]
+        if relays["known"] as? Bool == false { print("The relay list cannot be read right now. Try again in a moment.") }
+        let list = relays["list"] as? [String] ?? []
+        print(relays["custom"] as? Bool == true ? "Your relays:" : "Relays (the default set):")
+        let health = relays["health"] as? [[String: Any]] ?? []
+        for address in list {
+            let entry = health.first { ($0["address"] as? String) == address }
+            let up = entry.map { $0["up"] as? Bool == true ? "connected" : "not connected" } ?? "not dialled now"
+            print("  \(address)  (\(up))")
+        }
+        for kept in relays["kept"] as? [String] ?? [] { print("  \(kept): kept for phones that were told it") }
+        if relays["pending"] as? Bool == true { print("The paired phones are being told the new list; the old relays stay until each phone has it.") }
+        if reply["ok"] as? Bool != true { throw ExitCode(1) }
     }
 
     /// `briglia phone blobs …` (stage S10): the file hosts the assistant

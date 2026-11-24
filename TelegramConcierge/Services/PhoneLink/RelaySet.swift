@@ -222,6 +222,10 @@ final class RelaySet: @unchecked Sendable {
         let unanswered: Int
         /// The most its session ever kept.
         let peakKept: Int
+        /// (Stage S11) When this relay last accepted a stored publish
+        /// (milliseconds since 1970, the set's clock); nil when it has not
+        /// in this set's life.
+        var lastAccepted: Int64? = nil
     }
 
     struct Status: Sendable {
@@ -278,6 +282,12 @@ final class RelaySet: @unchecked Sendable {
     /// How many connections each relay has had (to tell them apart).
     private var connections: [Int] = []
     private var tickets: [String: Ticket] = [:]
+    /// (Stage S11) The rumors a relay accepted, newest last (bounded), and
+    /// when each relay last accepted a stored publish.
+    private var acceptedRumors: [String] = []
+    private var acceptedSet: Set<String> = []
+    private var lastAccepted: [Int: Int64] = [:]
+    static let maximumAcceptedRumors = 4_096
     /// Ticket keys, oldest first.
     private var order: [String] = []
     /// Tickets that want to be published, in the order they asked.
@@ -568,6 +578,27 @@ final class RelaySet: @unchecked Sendable {
         }
     }
 
+    /// (Stage S11) Whether a relay of this set accepted one of these
+    /// rumors (a stored publish to one of the phones it was for).
+    func anyAccepted(_ rumorIDs: [String]) async -> Bool {
+        (try? await loop.submit { rumorIDs.contains { self.acceptedSet.contains($0) } }.get()) ?? false
+    }
+
+    /// Selftests: the accepted rumors this set remembers.
+    func acceptedRumorsForTesting() async -> [String] {
+        (try? await loop.submit { self.acceptedRumors }.get()) ?? []
+    }
+
+    private func noteAccepted(_ rumorID: String?, relay index: Int) {
+        lastAccepted[index] = clock.now().milliseconds
+        guard let rumorID, !acceptedSet.contains(rumorID) else { return }
+        acceptedRumors.append(rumorID)
+        acceptedSet.insert(rumorID)
+        if acceptedRumors.count > RelaySet.maximumAcceptedRumors {
+            acceptedSet.remove(acceptedRumors.removeFirst())
+        }
+    }
+
     func status() async -> Status {
         (try? await loop.submit {
             self.settle()
@@ -604,7 +635,7 @@ final class RelaySet: @unchecked Sendable {
                     address: lines[index].endpoint.text, up: lines[index].isUp, authenticated: sessions[index].isAuthenticated,
                     caughtUp: caughtUp[index], line: lines[index].health, session: sessions[index].health,
                     handed: handed[index].count, kept: sessions[index].kept, unanswered: sessions[index].unanswered,
-                    peakKept: peakKept[index])
+                    peakKept: peakKept[index], lastAccepted: lastAccepted[index])
             },
             counters: counters, waiting: tickets.count, inboxPeak: inbox.peak)
     }
@@ -943,6 +974,7 @@ final class RelaySet: @unchecked Sendable {
         if accepted {
             // `duplicate:` too: the relay holds the wrap.
             counters.published += 1
+            noteAccepted(tickets[key]?.transmission.rumor.id, relay: index)
             retire(key, withdrawn: false)
             launchReady()
             return

@@ -124,7 +124,7 @@ extension MenuWorkflow {
     func performPhoneAction(
         _ action: String, _ body: [String: Any], checkpoint: () throws -> Void
     ) throws -> (Bool, String?)? {
-        guard ["phone_pair", "phone_pair_cancel", "phone_remove", "phone_reset"].contains(action) else { return nil }
+        guard ["phone_pair", "phone_pair_cancel", "phone_remove", "phone_reset", "phone_relay_add", "phone_relay_reset"].contains(action) else { return nil }
         guard env.phone.enabled() else { return (false, nil) }
         guard let remote = env.phone.remote else {
             return (false, L("Briglia is not running. Start it (top right), then pair the phone.",
@@ -165,6 +165,27 @@ extension MenuWorkflow {
                     "\u{201c}\(name)\u{201d} \u{00e8} stato rimosso. Quando quel telefono torner\u{00e0} online, Briglia gli dir\u{00e0} di cancellare la chat. Briglia continua a provarci per 30 giorni, a meno che tu non azzeri il collegamento con i telefoni.")
                 : L("Removed \u{201c}\(name)\u{201d}. The chat stays readable on that phone.",
                     "\u{201c}\(name)\u{201d} \u{00e8} stato rimosso. La chat resta leggibile su quel telefono."))
+        case "phone_relay_add", "phone_relay_reset":
+            // (Stage S11) The user's own relay: the running assistant
+            // announces the new list to the paired phones first.
+            let add = action == "phone_relay_add"
+            let reply = try change(["action": "relays", "verb": add ? "add" : "reset", "address": str(body, "address")])
+            guard reply["ok"] as? Bool == true else {
+                switch reply["code"] as? String ?? "" {
+                case "address":
+                    return (false, L("That is not a relay address Briglia can use. Give a wss:// address, for example wss://relay.example.org",
+                                     "Questo non \u{00e8} un indirizzo di relay che Briglia pu\u{00f2} usare. Indica un indirizzo wss://, per esempio wss://relay.example.org"))
+                case "too_many":
+                    return (false, L("At most 8 relays. Remove one first.", "Al massimo 8 relay. Rimuovine prima uno."))
+                default:
+                    return (false, phoneRefusalText(reply))
+                }
+            }
+            return (true, add
+                ? L("Relay added. Paired phones are told the new list; the old relays stay until each phone has it.",
+                    "Relay aggiunto. Ai telefoni abbinati viene comunicato il nuovo elenco; i relay precedenti restano finch\u{00e9} ogni telefono non l\u{2019}ha ricevuto.")
+                : L("Back to the default relays. Paired phones are told the new list first.",
+                    "Tornati ai relay predefiniti. Ai telefoni abbinati viene comunicato prima il nuovo elenco."))
         default:
             let reply = try change(["action": "reset"])
             phoneCode = nil

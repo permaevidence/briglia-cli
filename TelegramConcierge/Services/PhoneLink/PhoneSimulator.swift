@@ -186,6 +186,8 @@ actor PhoneSimulator {
         /// taken (the text or the request is queued; the pairing has
         /// ended) or not (nothing of it is in the file).
         case determined(Operation, taken: Bool)
+        /// (Stage S11) The relay set the link adopted.
+        case relays([String])
     }
 
     struct Snapshot: Sendable {
@@ -538,6 +540,12 @@ actor PhoneSimulator {
     /// A request of the app, with the same three outcomes as a text. A
     /// request that is not numbered (an inquiry, a request that carries a
     /// secret) is never saved, so it is never `undetermined`.
+    /// (Stage S11) The app tells its assistant whether it is in front
+    /// (`active`), in the background or away: ephemeral, never stored.
+    func presence(_ state: String) throws {
+        run(try machine.presence(state, now: clock.now()))
+    }
+
     func request(_ message: ControlMessage) throws {
         try submit(.request(id: message.requestID ?? "")) { machine, now, _ in try machine.request(message, now: now) }
     }
@@ -924,6 +932,20 @@ actor PhoneSimulator {
                 report(.notice(message.encoded()))
             case .counted(let counter):
                 counted[counter.rawValue, default: 0] += 1
+            case .relaysChanged(let addresses):
+                // (Stage S11) The assistant's new relay set is in the
+                // link's file: the connections follow it now.
+                report(.relays(addresses))
+                // New connections are a new session (its `sync` carries the
+                // acknowledgement, which the old connections may not have
+                // delivered before they ended).
+                machine.linkDown()
+                retire()
+                do {
+                    try plug(addresses)
+                } catch {
+                    report(.problem("a relay of the new set cannot be dialled"))
+                }
             }
         }
     }

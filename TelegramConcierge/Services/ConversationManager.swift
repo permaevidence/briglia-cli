@@ -619,6 +619,9 @@ class ConversationManager: ObservableObject {
     var phoneExitsSettled = 0
     var phoneSocketsMarkedAtExit = 0
     var phoneRepliesNotSent = 0
+    /// Stage S11: fallbacks of Briglia-initiated messages handed to
+    /// Telegram's send path.
+    var phoneFallbacksHanded = 0
     /// (Experimental phone channel, S7 correction rounds 2 to 4.) The
     /// messages of phones each running turn answers, by run: the one that
     /// started it, the batch it started with (the follow-up of a finished

@@ -434,6 +434,27 @@
         : P.erase_owed + T(' removed phones will be told to erase their chat when they are next online (Briglia keeps trying for 30 days from each removal).',
             ' telefoni rimossi riceveranno l’ordine di cancellare la chat quando torneranno online (Briglia continua a provarci per 30 giorni da ciascuna rimozione).') }));
     }
+    // Stage S11: the relays in one line, and the user's own relay (advanced).
+    var R = P.relays || {};
+    var relayHealth = R.health || [];
+    if (phones.length || R.custom) {
+      var relaysUp = relayHealth.filter(function (r) { return r.up; }).length;
+      kids.push(h('p', { class: 'small', id: 'phone-relay-health', text: T('Relays: ', 'Relay: ') + relaysUp + '/' + (relayHealth.length || (R.list || []).length) +
+        T(' connected', ' connessi') + (R.custom ? T(' (your own list)', ' (il tuo elenco)') : '') +
+        (R.pending ? T('; the phones are being told a new list, and the old relays stay until each phone has it', '; ai telefoni viene comunicato un nuovo elenco, e i relay precedenti restano finché ogni telefono non l’ha ricevuto') : '') }));
+    }
+    var relayAddress = h('input', { type: 'text', id: 'phone-relay-address', maxlength: '200', autocomplete: 'off', placeholder: 'wss://relay.example.org' });
+    var relayActs = [h('button', { class: 'btn secondary small', type: 'button', id: 'phone-relay-add', disabled: inflight > 0 || !!P.held,
+      onclick: function () { act('phone_relay_add', { address: relayAddress.value }, 'phone'); } }, [T('Add relay', 'Aggiungi relay')])];
+    if (R.custom) {
+      relayActs.push(h('button', { class: 'btn ghost small', type: 'button', id: 'phone-relay-reset', disabled: inflight > 0 || !!P.held,
+        onclick: function () { act('phone_relay_reset', {}, 'phone'); } }, [T('Use the default relays', 'Usa i relay predefiniti')]));
+    }
+    kids.push(h('details', { class: 'more', id: 'phone-relay-own' }, [h('summary', { text: T('Use my own relay (advanced)', 'Usa un mio relay (avanzato)') }),
+      h('p', { class: 'small', text: T('Your phones and Briglia meet on public relays, which see encrypted messages but not what they say. A relay of your own (or a paid inbox relay) means no third party sees even how many there are. Paired phones are told the new list first; the old relays stay until each phone has it.',
+        'I tuoi telefoni e Briglia si incontrano su relay pubblici, che vedono i messaggi cifrati ma non il loro contenuto. Con un relay tuo (o un relay a pagamento) nessun terzo vede nemmeno quanti sono. Ai telefoni abbinati viene comunicato prima il nuovo elenco; i relay precedenti restano finché ogni telefono non l’ha ricevuto.') }),
+      (R.list || []).length ? h('div', { class: 'small', id: 'phone-relay-list', text: (R.list || []).join(' · ') }) : null,
+      relayAddress, h('div', { class: 'acts' }, relayActs)]));
     var actions = [];
     if (!P.code) {
       actions.push(h('button', { class: 'btn secondary', type: 'button', id: 'phone-pair', disabled: inflight > 0 || !!P.held,
