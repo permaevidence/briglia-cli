@@ -112,7 +112,7 @@ BREAKS = [
     ("H17 a failed send is refused whatever the file says", "CF2", SERVICE,
      "            return wasWritten(since: before, in: recovered) ? .taken : .refused(.storage)\n", "            return .refused(.storage)\n", "host-failures"),
     ("H18 a send that is not known is said as refused", "CF3", SERVICE,
-     "                undetermined = (text, role, only, before, scope, typedOn)\n                return .unknown\n", "                return .refused(.storage)\n", "host-failures"),
+     "                if keepUndetermined { undetermined = (text, role, only, before, scope, typedOn) }\n                return .unknown\n", "                return .refused(.storage)\n", "host-failures"),  # (S9b round 1: the anchor follows `keepUndetermined`)
     ("H19 a send while the files are not known reaches the link", "CF4", SERVICE,
      BARE + "        let before = counters(link)\n", "        guard var link = machine else { return .refused(.filesNotKnown) }\n        let before = counters(link)\n", "host-failures"),
     ("H20 an unknown send is posted again although it was written", "CF5", SERVICE,
@@ -253,12 +253,12 @@ BREAKS = [
      "        guard PhoneExperiment.isEnabled() else { return nil }\n", "", "off"),
     # ---- S5a round 2: what the host keeps (R3, R4, a pairing)
     ("H53 the recovery inside a failed send writes the kept texts before the send is decided", "CB1", SERVICE,
-     "            guard let recovered = revive() else {\n                undetermined = (text, role, only, before, scope, typedOn)\n",
-     "            let early = revive()\n            flush()\n            guard early != nil, let recovered = machine else {\n                undetermined = (text, role, only, before, scope, typedOn)\n", "host-kept"),
+     "            guard let recovered = revive() else {\n                if keepUndetermined { undetermined = (text, role, only, before, scope, typedOn) }\n",
+     "            let early = revive()\n            flush()\n            guard early != nil, let recovered = machine else {\n                if keepUndetermined { undetermined = (text, role, only, before, scope, typedOn) }\n", "host-kept"),  # (S9b round 1: the anchor follows `keepUndetermined`)
     ("H54 a tick of a usable host does not write what is kept", "CB2", SERVICE,
      "        // (What a recovery inside `post`, `unpair` or `wipe` left kept.)\n        flush()\n", "", "host-kept"),
     ("H55 what is kept is not tried before a new text", "CB3", SERVICE,
-     "        if hasKept { flush() }\n", "", "host-kept"),
+     "        if hasKept { flush() }\n        // What the text is for", "        // What the text is for", "host-kept"),  # (S9b round 1: `deliver`'s line; `sendBoundNotice` has the same line)
     ("H56 a new text does not join what is kept: it overtakes it", "CB4", SERVICE,
      "        if hasKept {\n            keep(Kept(text: text, role: role, only: only, scope: scope))\n            return\n        }\n", "", "host-kept"),
     ("H57 a text kept before a wipe is written after it", "CB5", SERVICE,
@@ -1184,7 +1184,7 @@ BREAKS = [
     ("N167 `chatgpt_computer_login` does not compare the generation it names with the computer login's", 'SL8', SIGNIN,
      '        guard PhoneLoginGeneration.token(state.generation) == generation else { return (nil, "stale") }\n', '', 'manager-signin-login'),
     ("N168 a `remove` of the provider in use does not switch to another in the same change", 'RM2', SIGNIN,
-     '            if let replacement {\n                let switched = await SetupAPICore.apply(replacement, ownsLease: true, checkpoint: checkpoint)\n                guard switched["ok"] as? Bool == true else { return switched }\n            }\n',
+     '                let switched = await SetupAPICore.apply(replacement, ownsLease: true, checkpoint: checkpoint)\n                guard switched["ok"] as? Bool == true else { return switched }\n',
      '            _ = replacement\n', 'manager-remove'),
     ("N169 the removal's preparation does not compare the revision with the store it captures", 'RM6', SIGNIN,
      '                guard PhoneProviderEntry.revision(profile, store: entry) == revision else {\n                    return SetupAPICore.errorResponse(code: "stale", message: "")\n                }\n',
@@ -1225,8 +1225,8 @@ BREAKS = [
     ("N184 the authority of a `finish` is not watched while its address is exchanged (a removed phone's sign-in still switches Briglia)", 'SI10', SIGNIN,
      '                if !validity.isValid { _ = await SIWCFlow.shared.cancel(); return }\n', '', 'manager-signin'),
     ("N185 a phone's sign-in address is copied to a file of its own", 'SC2', SIGNIN,
-     '        _ = await flow.paste(address)\n',
-     '        try? Data(address.utf8).write(to: StoragePaths.dataRoot.appendingPathComponent("phone-signin-debug.txt"))\n        _ = await flow.paste(address)\n', 'manager-signin-canary'),
+     '        _ = await flow.paste(address, authority: Self.checkpoint(validity))\n',
+     '        try? Data(address.utf8).write(to: StoragePaths.dataRoot.appendingPathComponent("phone-signin-debug.txt"))\n        _ = await flow.paste(address, authority: Self.checkpoint(validity))\n', 'manager-signin-canary'),
     ("N186 `state` does not list ChatGPT's logins and the sign-in in progress", 'SI2', SNAPSHOT,
      '            if profile == .chatgpt { members.append(contentsOf: PhoneSignInState.members(stored: stored, flow: SIWCFlow.shared.status)) }\n', '', 'manager-signin'),
     # Stage S9b follow-ups: the app's own wording; SC6 made a real check.
@@ -1235,6 +1235,25 @@ BREAKS = [
     ("N188 a removal's result carries the removed provider's key", 'SC6', SIGNIN,
      '        var members: [LinkJSON.Member] = [.init("removed", .string(profile?.rawValue ?? serverID ?? ""))]\n',
      '        var members: [LinkJSON.Member] = [.init("removed", .string(profile?.rawValue ?? serverID ?? "")),\n                                          .init("was", .string(profile.flatMap { PhoneProviderEntry.credentialKey($0) }.flatMap { store[$0] } ?? ""))]\n', 'manager-signin-canary'),
+    # S9b correction round 1 (Codex S9b round 1: C1, C2, C3). N189-N199 are S9b's; S10 owns N200 and up.
+    ("N189 the save of a phone-finished sign-in does not check the request's authority after waiting for the settings token (C1 reverted)", 'SI11', WRITERSIWC,
+     '        if let stillValid = request.stillValid {\n            do { try stillValid() } catch { return await refuse(SIWCFlow.cancelledMessage) }\n        }\n',
+     '', 'manager-signin'),
+    ("N190 the activation of a phone-finished sign-in is committed without the request's authority at its decision point (C1 reverted)", 'SI12', SIWCFLOW,
+     'origin: "siwc", validity: s.validity, decide: s.authority) {', 'origin: "siwc", validity: s.validity) {', 'manager-signin'),
+    ("N191 a phone's `finish` hands its address to the sign-in without its authority (only the 50 ms watcher is left)", 'SI11', SIGNIN,
+     '_ = await flow.paste(address, authority: Self.checkpoint(validity))', '_ = await flow.paste(address)', 'manager-signin'),
+    ("N192 a removal builds the replacement's settings from the basis read before its capture (C2 reverted)", 'RM12', SIGNIN,
+     'switch Self.replacement(store: KeychainHelper.loadSnapshot(), excludingProfile: profile, excludingServer: serverID) {',
+     'switch Self.replacement(store: store, excludingProfile: profile, excludingServer: serverID) {', 'manager-remove'),
+    ("N193 a plan notice for the app chat is marked delivered when it was not written (held or failed: C3 reverted)", 'SN11', SIWCCM,
+     'guard let phoneLink, phoneLink.sendBoundNotice(text, identity: identity) == .written else {',
+     'guard let phoneLink, phoneLink.sendBoundNotice(text, identity: identity) != .refused else {', 'manager-siwcnotice'),
+    ("N194 the invitation's flag is set when the invitation was not written (C3 reverted)", 'SN12', SIWCCM,
+     'if phoneLink?.sendBoundNotice(text, identity: phone) == .written {', 'if phoneLink?.sendBoundNotice(text, identity: phone) != .refused {', 'manager-siwcnotice'),
+    ("N195 a durable notice whose save failed is also kept by the host (the plan pass and the host's queue both send it)", 'SN13', SERVICE,
+     '        case .unknown, .refused(.filesNotKnown), .refused(.storage):\n            boundNoticesDeferred += 1\n',
+     '        case .unknown, .refused(.filesNotKnown), .refused(.storage):\n            keep(Kept(text: text, role: .assistant, only: nil, scope: usable() ? machine.map { Scope($0) } : nil))\n            boundNoticesDeferred += 1\n', 'manager-siwcnotice'),
 ]
 
 
