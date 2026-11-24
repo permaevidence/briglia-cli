@@ -1240,7 +1240,8 @@ BREAKS = [
     # saved, route unchanged. It is not proof that the watcher can never act: in production paste mode a callback
     # listener exists (startListener defaults to true) and `handle` awaits its stop() before the exchange, a real
     # suspension point. A watcher running there only revokes the session (state is already `finishing`) and waits;
-    # the writer decisions still decide. The watcher stays in S9b as cleanup only; removing it is an S10 follow-up.
+    # the writer decisions still decide. The watcher stayed in S9b as cleanup only; stage S10 removed it (with
+    # `watchNanosForTesting`; Codex S9b round 2, Q8), so N184's line no longer exists. Its number stays reserved.
     ("N185 a phone's sign-in address is copied to a file of its own", 'SC2', SIGNIN,
      '        _ = await flow.paste(address, authority: Self.checkpoint(validity))\n',
      '        try? Data(address.utf8).write(to: StoragePaths.dataRoot.appendingPathComponent("phone-signin-debug.txt"))\n        _ = await flow.paste(address, authority: Self.checkpoint(validity))\n', 'manager-signin-canary'),
@@ -1258,7 +1259,7 @@ BREAKS = [
      '', 'manager-signin'),
     ("N190 the activation of a phone-finished sign-in is committed without the request's authority at its decision point (C1 reverted)", 'SI12', SIWCFLOW,
      'origin: "siwc", validity: s.validity, decide: s.authority) {', 'origin: "siwc", validity: s.validity) {', 'manager-signin'),
-    ("N191 a phone's `finish` hands its address to the sign-in without its authority (only the 50 ms watcher is left)", 'SI11', SIGNIN,
+    ("N191 a phone's `finish` hands its address to the sign-in without its authority (nothing else checks it since S10 removed the 50 ms watcher)", 'SI11', SIGNIN,
      '_ = await flow.paste(address, authority: Self.checkpoint(validity))', '_ = await flow.paste(address)', 'manager-signin'),
     ("N192 a removal builds the replacement's settings from the basis read before its capture (C2 reverted)", 'RM12', SIGNIN,
      'switch Self.replacement(store: KeychainHelper.loadSnapshot(), excludingProfile: profile, excludingServer: serverID) {',
@@ -1376,6 +1377,40 @@ BREAKS = [
     ("N234 the network guard is on and still lets a host name be looked up", 'FB16', BLOBT,
      '        networkGuard && endpoint.usesTLS && resolverForTesting == nil && BlobAddress(literal: endpoint.host) == nil\n',
      '        false && networkGuard && endpoint.usesTLS && resolverForTesting == nil && BlobAddress(literal: endpoint.host) == nil\n', 'host-blobs'),
+    # Stage S10 after the rebase onto S9b: a phone's file copied to the assistant's other phones (plan §5.2).
+    ("N235 a phone's file is not copied to the assistant's other phones", 'FC1', SERVICE,
+     '        if first, let audience, case .plain(let bytes) = fetched {\n',
+     '        if false, first, let audience, case .plain(let bytes) = fetched {\n', 'manager-files-copy'),
+    ("N236 the copy of a phone's file also goes back to the phone it came from", 'FC1', SERVICE,
+     ' && !LinkText.same($0.key.hex, sender.hex) }\n', ' }\n', 'manager-files-copy'),
+    ("N237 the copy of a phone's file goes to a phone paired after the file arrived", 'FC4', SERVICE,
+     '.filter { audience.audience[$0.key.hex] == $0.pairingGeneration && ', '.filter { ', 'manager-files-copy'),
+    ("N238 the copy is posted to the phones of the audience as it was, not as they are now (a removed phone refuses the whole post)", 'FC5', SERVICE,
+     '        let recipients = meant(current)\n',
+     '        let recipients = audience.audience.keys.compactMap { try? LinkPublicKey(hex: $0) }.filter { !LinkText.same($0.hex, sender.hex) }\n',
+     'manager-files-copy'),
+    ("N239 a file that waits for its text is not reported as its first acceptance (never copied)", 'FC3', PFILES,
+     '            return PhoneFileOutcome(outcome: .saved(.buffered), notice: nil, first: true)\n',
+     '            return PhoneFileOutcome(outcome: .saved(.buffered), notice: nil, first: false)\n', 'manager-files-copy'),
+    ("N240 a voice note's first acceptance is not reported (never copied)", 'FC4', PFILES,
+     '                return PhoneFileOutcome(outcome: accepted.outcome, notice: nil, first: accepted.first)\n',
+     '                return PhoneFileOutcome(outcome: accepted.outcome, notice: nil)\n', 'manager-files-copy'),
+    ("N241 a document's first acceptance is not reported (never copied)", 'FC1', PFILES,
+     '        let accepted = await acceptPhoneMessage(message)\n        return PhoneFileOutcome(outcome: accepted.outcome, notice: nil, first: accepted.first)\n    }\n',
+     '        let accepted = await acceptPhoneMessage(message)\n        return PhoneFileOutcome(outcome: accepted.outcome, notice: nil)\n    }\n',
+     'manager-files-copy'),
+    ("N242 the copy is posted under another id than its record's: its uploads are deleted before the phone acknowledged it", 'FC6', SERVICE,
+     'to: .devices(recipients), now: clock.now(), entropy: &entropy, messageID: mid,\n',
+     'to: .devices(recipients), now: clock.now(), entropy: &entropy, messageID: nil,\n', 'manager-files-copy'),
+    ("N243 the copy of a phone's file is marked as the assistant's", 'FC1', SERVICE,
+     '                body, role: .user, typedOn: sender, to: .devices(recipients),',
+     '                body, role: .assistant, typedOn: sender, to: .devices(recipients),', 'manager-files-copy'),
+    ("N244 the copy of a phone's file does not say which phone it came from", 'FC1', SERVICE,
+     'typedOn: sender, to: .devices(recipients)', 'typedOn: nil, to: .devices(recipients)', 'manager-files-copy'),
+    ("N245 who a copy goes to is looked at after the file was taken, not as it was handed over", 'FC4', SERVICE,
+     '            await mirrorFile(bytes, mimeType: description.mimeType, from: item, for: audience, epoch: mine)\n',
+     '            await mirrorFile(bytes, mimeType: description.mimeType, from: item, for: machine.map { Scope($0) } ?? audience, epoch: mine)\n',
+     'manager-files-copy'),
 ]
 
 

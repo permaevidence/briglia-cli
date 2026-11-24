@@ -560,6 +560,13 @@ BREAKS = [
     ("bFL15 a phone's file reaches the assistant without its name and class", 'FI24', AIN,
      '            made.fileName = envelope.fileName\n            made.fileClass = envelope.fileClass\n',
      '', 'files'),
+    # Stage S10 after the rebase onto S9b: the audience of the copy of a phone's file (plan §5.2).
+    ("bFL16 `.devices` naming a phone that is not paired writes for the others", 'FI33', AOUT,
+     '            for device in chosen where pairings.index(of: device.hex) == nil { throw LinkFailure.unknownDevice }\n',
+     '', 'files'),
+    ("bFL17 `.devices` writes for every paired phone", 'FI32', AOUT,
+     'keys = pairings.devices.map { $0.key }.filter { key in chosen.contains { LinkText.same($0.hex, key) } }',
+     'keys = pairings.devices.map { $0.key }', 'files'),
 ]
 
 # K3 needs a constructor that skips the curve check; it is appended to the
