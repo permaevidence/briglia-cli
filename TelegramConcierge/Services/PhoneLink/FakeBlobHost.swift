@@ -35,6 +35,9 @@ final class FakeBlobHost: @unchecked Sendable {
         /// send caught in the middle of its upload). Each held upload is
         /// counted when it arrives and answered once the flag is cleared.
         var holdUploads = false
+        /// (Stage S11, the fake push endpoint) `POST /ping` is answered
+        /// with this status (default 200).
+        var pingStatus: Int?
     }
 
     struct Request: Sendable, Equatable {
@@ -48,6 +51,8 @@ final class FakeBlobHost: @unchecked Sendable {
     private let lock = NSLock()
     private var blobs: [String: [UInt8]] = [:]
     private var log: [Request] = []
+    /// (Stage S11) The bodies of the pings received, in order.
+    private var pingBodies: [[UInt8]] = []
     private var faultsValue = Faults()
     private var heldCount = 0
     private let loop: EventLoop
@@ -72,6 +77,7 @@ final class FakeBlobHost: @unchecked Sendable {
     /// How many uploads arrived while `holdUploads` was set.
     var heldUploads: Int { lock.withLock { heldCount } }
     fileprivate func noteHeld() { lock.withLock { heldCount += 1 } }
+    var pings: [[UInt8]] { lock.withLock { pingBodies } }
     var stored: [String: [UInt8]] { lock.withLock { blobs } }
 
     func put(_ bytes: [UInt8]) {
@@ -108,6 +114,12 @@ final class FakeBlobHost: @unchecked Sendable {
         }
         let name = String(path.dropFirst().prefix(64))
         switch (head.method, path) {
+        case (.POST, "/ping"):
+            // (Stage S11) The fake push endpoint: records the body.
+            lock.withLock { pingBodies.append(body) }
+            let status = faults.pingStatus ?? 200
+            record(status)
+            return (status, [], [])
         case (.PUT, "/upload"):
             let sha = BlobCipher.sha256Hex(body)
             guard let signer = try? BlossomAuth.check(header: authorization, .upload, sha256Hex: sha, now: now()) else {

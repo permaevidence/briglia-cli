@@ -104,6 +104,7 @@ extension MidturnHarness {
             case "manager-files-copy": await lab.s10FilesCopy()
             case "manager-files-held": await lab.s10FilesHeld()
             case "manager-files-replace": await lab.s10FilesReplace()
+            case "manager-fallback": await lab.s11Fallback()
             case PhoneChannelSelftest.killGroup: await lab.s7Kill()
             case PhoneChannelSelftest.afterKillGroup: await lab.s7AfterKill()
             default: break
@@ -133,6 +134,7 @@ final class PhoneManagerLab {
     var pairedPhones: [TransportPhone] = []
 
     static let phoneFiles = [LinkFile.pairings.rawValue, LinkFile.outbox.rawValue, LinkFile.receipts.rawValue, PhoneLinkDisk.relaysFileName]
+        + PhoneSideFiles.all  // (Stage S11: the supervisor's files are phone files too)
 
     init(_ h: MidturnHarness, _ log: TransportLog, _ group: MultiThreadedEventLoopGroup) {
         self.h = h

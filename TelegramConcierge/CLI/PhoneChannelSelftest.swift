@@ -58,6 +58,8 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
         "host-exit", "host-wipe", "host-filewipe", "host-life",
         // Stage S10 (files and voice).
         "host-blobs",
+        // Stage S11 (delivery supervision).
+        "host-delivery", "host-push", "host-relays",
     ]
     static let managerGroups = [
         "manager-inbound", "manager-exchange", "manager-hostile", "manager-stores", "manager-gate", "manager-switch", "manager-custody",
@@ -81,6 +83,8 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
         "manager-signin", "manager-signin-login", "manager-remove", "manager-siwcnotice", "manager-signin-canary",
         // Stage S10 (files and voice).
         "manager-files", "manager-files-in", "manager-files-copy", "manager-files-held", "manager-files-replace",
+        // Stage S11 (delivery supervision).
+        "manager-fallback",
         "manager-restart",
     ] + execGroups
 
@@ -165,6 +169,9 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
             case "host-filewipe": await Self.hostFileWipe(log, group)
             case "host-life": await Self.hostLife(log, group)
             case "host-blobs": await Self.hostBlobs(log, group)
+            case "host-delivery": await Self.hostDelivery(log, group)
+            case "host-push": await Self.hostPush(log, group)
+            case "host-relays": await Self.hostRelays(log, group)
             case "menu-phone": await Self.menuPhone(log)
             case "off": await Self.switchOff(log, group)
             default: break
@@ -284,9 +291,9 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
         try? ControlMessage(.command, [.init("id", .string(id)), .init("line", .string(line))])
     }
 
-    /// A numbered request of a later stage (`push_register`, stage S11):
-    /// since S8 a `command` is taken and since S9b a `remove`, so the S5a
-    /// checks of "a request this stage does not do" use this one.
+    /// A numbered request: `push_register`. Since S11 it is taken (the last
+    /// typed request that was not): the S5a check CX8 and the S8 check TR1
+    /// now say it is settled with its result.
     static func laterRequest(_ id: String) -> ControlMessage? {
         try? ControlMessage(.pushRegister, [.init("id", .string(id)), .init("token", .string("synthetic-push-token")),
                                             .init("capability", .string("synthetic-capability")), .init("environment", .string("sandbox"))])

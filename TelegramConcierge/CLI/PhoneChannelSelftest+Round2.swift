@@ -239,14 +239,14 @@ extension PhoneManagerLab {
         if let request = PhoneChannelSelftest.laterRequest("tr1") { _ = try? await phone.simulator.request(request) }
         let refused = await transportEventually {
             phone.reports.reports.contains {
-                if case .outcome(let id, let state, _, let code, _) = $0 { return id == "tr1" && state == "refused" && code == PhoneLinkService.unsupportedCode }
+                if case .outcome(let id, let state, _, _, _) = $0 { return id == "tr1" && state == "result" }
                 return false
             }
         }
         await transportPause(0.4)
-        log.check("TR1 a typed request of a later stage (`remove`) is settled `refused`, code `unsupported`, as before, and leaves no request registered with the host",
+        log.check("TR1 a typed request settled in the step it is admitted (since S11 `push_register`) leaves no request registered with the host",
                   refused && live0 == 0 && service.liveRequestsForTesting == 0,
-                  "refused \(refused) live \(live0)→\(service.liveRequestsForTesting)")
+                  "settled \(refused) live \(live0)→\(service.liveRequestsForTesting)")
     }
 
     // MARK: manager-routes3

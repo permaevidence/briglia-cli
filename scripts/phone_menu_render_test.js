@@ -160,6 +160,29 @@ const words = {
             lost.text().includes(trackedWords) && !lost.text().includes(validWords) && !lost.el('phone-qr'), lost.text().slice(0, 300));
     }
     {
+      // Stage S11: the relays in one line, and the user's own relay.
+      const relays = { list: ['wss://relay.primal.net', 'wss://relay.example.org'], custom: true, pending: true, kept: [],
+        health: [{ address: 'wss://relay.primal.net', up: true, last_ok: 1800000000 }, { address: 'wss://relay.example.org', up: false }] };
+      const state = { posts: [], status: () => baseStatus(lang, true, { running: true, phones: PHONES, known: true, pairing_open: false, relays }), act: () => ({}) };
+      const s = await session(state);
+      const line = s.el('phone-relay-health');
+      const lineWords = lang === 'en' ? ['Relays: 1/2 connected', 'your own list', 'the old relays stay'] : ['Relay: 1/2 connessi', 'il tuo elenco', 'i relay precedenti restano'];
+      const box = s.el('phone-relay-address');
+      if (box) box.value = 'wss://relay.mine.example';
+      await s.click('phone-relay-add');
+      const added = state.posts.some(p => p.action === 'phone_relay_add' && p.address === 'wss://relay.mine.example');
+      await s.click('phone-relay-reset');
+      const reset = state.posts.some(p => p.action === 'phone_relay_reset');
+      check(`${lang}: the card says the relays' health in one line (connected of all, the user's own list, a change on its way); “Use my own relay” sends the address, and the default set can be restored`,
+            !!line && lineWords.every(w => line.textContent.includes(w)) && !!s.el('phone-relay-own') && added && reset,
+            JSON.stringify({ line: line && line.textContent, added, reset }));
+    }
+    {
+      const s = await session({ posts: [], status: () => baseStatus(lang, true, { running: true, phones: [], known: true, pairing_open: false }), act: () => ({}) });
+      check(`${lang}: no phone paired and the default list: no relay line (nothing to say), the own-relay section is there`,
+            !s.el('phone-relay-health') && !!s.el('phone-relay-own') && !s.el('phone-relay-reset'));
+    }
+    {
       const s = await session({ posts: [], status: () => baseStatus(lang, true, { running: true, phones: PHONES, known: true, pairing_open: false, held: 'restoring' }), act: () => ({}) });
       const pair = s.el('phone-pair'), remove = s.el('phone-remove-0a0b0c0d'), reset = s.el('phone-reset');
       check(`${lang}: while Briglia replaces its memory every phone button is off`, !!pair && 'disabled' in pair.attrs && !!remove && 'disabled' in remove.attrs && !!reset && 'disabled' in reset.attrs);

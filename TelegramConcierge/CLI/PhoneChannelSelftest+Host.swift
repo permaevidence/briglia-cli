@@ -85,17 +85,18 @@ extension PhoneChannelSelftest {
         log.check("CX7 the texts reach the core one at a time, in order: the second waits while the first is in the core",
                   first && onlyOne && both, "\(world.store.saveCalls) \(world.store.order)")
 
-        // A request of a later stage (since S9b, `push_register`): settled as
-        // refused, nothing runs.
+        // A typed request that changes something (since S11 every one has
+        // a handler; `push_register` is the last one taken): settled with
+        // its result, no carrier, nothing of the assistant run.
         if let request = laterRequest("c1") { try? await phone.simulator.request(request) }
-        let refused = await transportEventually {
+        let settled = await transportEventually {
             phone.reports.reports.contains {
-                if case .outcome(let id, let state, _, let code, _) = $0 { return id == "c1" && state == "refused" && code == PhoneLinkService.unsupportedCode }
+                if case .outcome(let id, let state, let ok, let code, _) = $0 { return id == "c1" && state == "result" && ok == true && code == "ok" }
                 return false
             }
         }
-        log.check("CX8 a typed request of a later stage (`push_register`) is settled `refused`, code `unsupported`; no carrier, nothing run",
-                  refused && world.store.order.count == 3 && world.store.signInRuns.isEmpty, "\(phone.reports.outcomes)")
+        log.check("CX8 a typed request (`push_register`, stage S11) is settled with its result; no carrier, nothing of the assistant run",
+                  settled && world.store.order.count == 3 && world.store.signInRuns.isEmpty, "\(phone.reports.outcomes)")
         await world.stop()
     }
 

@@ -48,6 +48,12 @@ final class ChannelCarrierStore: PhoneLinkCarriers {
         pairedNotes += 1
         pairedDevices.append(device)
     }
+
+    /// Stage S11: Telegram as the fallback sees it, and what was handed.
+    var telegramPaired = true
+    private(set) var fallbacks: [String] = []
+    var phoneFallbackIsPossible: Bool { telegramPaired }
+    func handPhoneFallback(_ text: String) { fallbacks.append(text) }
     func phoneAudienceChanged() { audienceChanges += 1 }
 
     private var waiters: [CheckedContinuation<Void, Never>] = []
@@ -225,6 +231,9 @@ final class ChannelWorld {
     var service: PhoneLinkService
     var phones: [TransportPhone] = []
     let tick: Int64
+    /// Stage S11: how this world's host is configured beyond the defaults
+    /// (a push endpoint, the fallback's rules), at every start.
+    var adjust: (inout PhoneLinkService.Configuration) -> Void = { _ in }
 
     static func configuration(tick: Int64 = 40) -> PhoneLinkService.Configuration {
         var configuration = PhoneLinkService.Configuration()
@@ -298,8 +307,24 @@ final class ChannelWorld {
     func restart() async {
         await service.stop()
         service = PhoneLinkService(
-            disk: disk, keys: keys.store, loop: group.next(), clock: clock, configuration: ChannelWorld.configuration(tick: tick), carriers: store)
+            disk: disk, keys: keys.store, loop: group.next(), clock: clock, configuration: configured(), carriers: store)
         service.start()
+    }
+
+    /// Stage S11: this world's configuration (`adjust` applied).
+    func configured() -> PhoneLinkService.Configuration {
+        var configuration = ChannelWorld.configuration(tick: tick)
+        adjust(&configuration)
+        return configuration
+    }
+
+    /// Stage S11: a world whose host is made with `adjust` from the start.
+    convenience init(_ log: TransportLog, _ group: MultiThreadedEventLoopGroup, tick: Int64 = 40,
+                     adjust: @escaping (inout PhoneLinkService.Configuration) -> Void) {
+        self.init(log, group, tick: tick)
+        self.adjust = adjust
+        service = PhoneLinkService(
+            disk: disk, keys: keys.store, loop: group.next(), clock: clock, configuration: configured(), carriers: store)
     }
 
     func relaysDown() async {

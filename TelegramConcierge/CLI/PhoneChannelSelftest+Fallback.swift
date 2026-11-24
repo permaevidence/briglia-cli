@@ -1,0 +1,86 @@
+import BrigliaLink
+import Foundation
+
+// Stage S11 manager group of `__phone-channel-selftest`: `manager-fallback`.
+// The real `ConversationManager`: which of its texts for the app chat are
+// Briglia-initiated (supervised, may fall back) and which are replies (never
+// fall back); the hand-over to Telegram's own send path (a recording
+// channel: no real Telegram, no bot token); the relay and delivery surfaces
+// of `briglia phone`, the menu and `doctor`.
+
+extension PhoneManagerLab {
+    func supervised(_ manager: ConversationManager) -> Int { manager.phoneLink?.delivery.counts.supervised ?? -1 }
+
+    func s11Fallback() async {
+        let manager = await fresh()
+        guard let phone = await pair(manager) else { log.check("MF1 a phone paired", false); return }
+        let telegram = addTelegram(manager)
+        manager.noteUserActivity(on: appChat)
+        await phone.simulator.stop()
+        try? await manager.sendText("MF1 a notice nobody asked for")
+        let recorded = supervised(manager) == 1
+        clock.advance(seconds: 601)
+        manager.phoneLink?.tickForTesting()
+        let handed = await transportEventually(10) { telegram.delivered.contains("MF1 a notice nobody asked for\n\n" + PhoneDelivery.fallbackMark) }
+        clock.advance(seconds: 601)
+        manager.phoneLink?.tickForTesting()
+        await transportPause(0.4)
+        log.check("MF1 a notice sent to the app chat (the latest channel) that no phone picked up is handed to Telegram once after 10 minutes, marked, through the ordinary send path",
+                  recorded && handed && telegram.delivered.filter { $0.hasPrefix("MF1 ") }.count == 1 && manager.phoneFallbacksHanded == 1,
+                  "\(telegram.delivered) supervised \(supervised(manager))")
+
+        // A turn nobody asked for (a reminder) answers no phone: its reply
+        // is Briglia-initiated.
+        h.server.script([MidturnHarness.chatText("MF2 the reminder's message")])
+        let before = supervised(manager)
+        manager._testStartTurn(for: h.user("MF2 a reminder fired"))
+        _ = await manager._testAwaitIdle()
+        await transportPause(0.3)
+        log.check("MF2 the reply of a turn nobody asked for, sent to the app chat, is supervised (Briglia-initiated)",
+                  supervised(manager) == before + 1, "\(before)→\(supervised(manager))")
+        await phone.simulator.start()
+        _ = await transportEventually(15) { self.shown.contains("MF2 the reminder's message") }
+
+        // A reply to the phone's own message is not.
+        h.server.script([MidturnHarness.chatText("MF3 the answer")])
+        let beforeReply = supervised(manager)
+        _ = try? await phone.simulator.say("MF3 a question from the phone")
+        let answered = await transportEventually(15) { self.shown.contains("MF3 the answer") }
+        _ = await manager._testAwaitIdle()
+        log.check("MF3 the reply to a phone's message is not supervised (it never falls back to Telegram)",
+                  answered && supervised(manager) == beforeReply, "\(beforeReply)→\(supervised(manager)) \(shown)")
+        let carrier = Message(role: .user, content: "q", originChannel: appChat)
+        log.check("MF4 a turn answers a phone when a phone's message started it; a turn that a reminder started and no phone joined does not",
+                  manager.turnAnswersPhone(run: UUID(), trigger: carrier) && !manager.turnAnswersPhone(run: UUID(), trigger: h.user("x")))
+
+        // Telegram not paired: nothing is handed.
+        await phone.simulator.stop()
+        manager.pairedChatId = nil
+        try? await manager.sendText("MF5 no Telegram")
+        clock.advance(seconds: 601)
+        manager.phoneLink?.tickForTesting()
+        await transportPause(0.4)
+        log.check("MF5 with Telegram not paired a fallback is not handed (the record waits for it)",
+                  !telegram.delivered.contains { $0.hasPrefix("MF5 ") } && manager.phoneFallbacksHanded == 1, "\(telegram.delivered)")
+        await s11Surfaces(manager)
+    }
+
+    /// `briglia phone relays`, the status block and `doctor`.
+    func s11Surfaces(_ manager: ConversationManager) async {
+        let listed = manager.phoneRemote(["action": "relays", "verb": "list"])
+        let relays = listed["relays"] as? [String: Any] ?? [:]
+        log.check("MF6 `briglia phone relays list` (the owner socket's `phone` request) answers the list, whether it is the user's own, and each relay's health",
+                  listed["ok"] as? Bool == true && (relays["list"] as? [String]) == addresses && relays["custom"] as? Bool == false && relays["health"] != nil,
+                  "\(listed)")
+        let refused = manager.phoneRemote(["action": "relays", "verb": "add", "address": "wss://relay.example.org"])
+        log.check("MF7 an address this build does not dial is refused in plain words, nothing changed",
+                  refused["ok"] as? Bool == false && refused["code"] as? String == "address" && manager.phoneLink?.relayList == addresses, "\(refused)")
+        let status = manager.phoneStatus()
+        let findings = PhoneDoctor.findings(enabled: true, status: status, files: PhoneDoctor.filesOnDisk())
+        let texts = findings.map(\.text)
+        log.check("MF8 `doctor` prints each relay with its reachability and last OK, the push endpoint (none in this build), and the fallback's numbers",
+                  texts.contains { $0.hasPrefix("phone app relays") && $0.contains(addresses.first ?? "?") }
+                      && texts.contains { $0.hasPrefix("phone app delivery:") && $0.contains("no push service configured") && $0.contains("1 handed to Telegram") },
+                  texts.joined(separator: " | "))
+    }
+}
