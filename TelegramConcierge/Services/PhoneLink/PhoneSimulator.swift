@@ -531,6 +531,9 @@ actor PhoneSimulator {
     /// name, class, inline data), in order.
     private(set) var filesShown: [(number: Int64, body: LinkEnvelope.Body, name: String?, fileClass: LinkEnvelope.FileClass?)] = []
     func shownFiles() -> [(number: Int64, body: LinkEnvelope.Body, name: String?, fileClass: LinkEnvelope.FileClass?)] { filesShown }
+    /// Stage S10 (a copy of another phone's file, plan §5.2): each shown
+    /// file's role and the short id of the phone it came from, by number.
+    private(set) var fileMarks: [Int64: (role: LinkEnvelope.Role?, origin: String?)] = [:]
 
     /// A request of the app, with the same three outcomes as a text. A
     /// request that is not numbered (an inquiry, a request that carries a
@@ -878,7 +881,9 @@ actor PhoneSimulator {
                 }
                 report(.shown(stored))
                 switch entry.body {
-                case .file, .inlineFile: filesShown.append((entry.number, entry.body, entry.fileName, entry.fileClass))
+                case .file, .inlineFile:
+                    filesShown.append((entry.number, entry.body, entry.fileName, entry.fileClass))
+                    fileMarks[entry.number] = (entry.role, entry.originDevice)
                 default: break
                 }
                 // A failed save here was handled inside the link (it read

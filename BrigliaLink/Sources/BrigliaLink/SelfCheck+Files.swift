@@ -9,6 +9,50 @@ extension BrigliaLinkSelfCheck {
         filesAuthorization(log)
         filesEnvelope(log)
         filesInlineJourney(log)
+        filesCopyAudience(log)
+    }
+
+    /// Stage S10 (plan §5.2): the copy of a phone's file goes to exactly
+    /// the phones the host names (`.devices`), each of them paired now.
+    private static func filesCopyAudience(_ log: CheckLog) {
+        let lab = Lab("files-copy", phones: 3)
+        guard lab.pair(0), lab.pair(1), lab.pair(2) else {
+            log.check("FI32 three phones paired", false)
+            return
+        }
+        var entropy = ScriptedEntropy(seed: "briglia-link/files-copy")
+        guard let sealed = try? BlobCipher.seal(Array("una copia".utf8), entropy: &entropy) else {
+            log.check("FI32 sealed", false)
+            return
+        }
+        let description = BlobCipher.description(of: sealed, url: "https://example.invalid/" + sealed.storedSHA256, mimeType: "text/plain")
+        let counts = lab.phones.map { $0.shown.count }
+        let sender = lab.phones[0].key
+        var posted = false
+        if let effects = try? lab.assistant.machine.post(
+            .file(description), role: .user, typedOn: sender, to: .devices([lab.phones[2].key]), now: lab.now, entropy: &lab.entropy,
+            messageID: "fi32copy", fileName: "copia.txt", fileClass: .file) {
+            lab.assistant.run(effects, lab)
+            lab.settle()
+            posted = true
+        }
+        let after = lab.phones.map { $0.shown.count }
+        let entry = lab.phones[2].shown.last
+        log.check("FI32 an entry for `.devices` reaches exactly the phones named (here the third of three), marked `user` with the sender's short id; the others get nothing",
+                  posted && after[0] == counts[0] && after[1] == counts[1] && after[2] == counts[2] + 1
+                      && entry?.role == .user && sameBytes(entry?.origin, LinkEnvelope.shortID(of: sender)))
+        var stranger = ScriptedEntropy(seed: "briglia-link/files-copy-stranger")
+        let unpaired = LinkSecretKey.generate(entropy: &stranger).publicKey
+        log.refused("FI33 `.devices` naming a phone that is not paired: refused, and nothing is written", LinkFailure.unknownDevice) {
+            _ = try lab.assistant.machine.post(
+                .file(description), role: .user, typedOn: sender, to: .devices([lab.phones[1].key, unpaired]), now: lab.now,
+                entropy: &lab.entropy, messageID: "fi33copy")
+        }
+        let none = try? lab.assistant.machine.post(
+            .file(description), role: .user, typedOn: sender, to: .devices([]), now: lab.now, entropy: &lab.entropy, messageID: "fi34copy")
+        log.check("FI34 after FI33 nothing is owed for it; `.devices` naming no phone writes nothing",
+                  lab.assistant.machine.owes(messageID: "fi33copy") == false && none?.isEmpty == true
+                      && lab.assistant.machine.owes(messageID: "fi34copy") == false && lab.phones.map { $0.shown.count } == after)
     }
 
     private static func filesCipher(_ log: CheckLog) {

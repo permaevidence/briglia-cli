@@ -101,6 +101,7 @@ extension MidturnHarness {
             case "manager-signin-canary": await lab.s9bSignInCanary()
             case "manager-files": await lab.s10FilesOut()
             case "manager-files-in": await lab.s10FilesIn()
+            case "manager-files-copy": await lab.s10FilesCopy()
             case PhoneChannelSelftest.killGroup: await lab.s7Kill()
             case PhoneChannelSelftest.afterKillGroup: await lab.s7AfterKill()
             default: break
