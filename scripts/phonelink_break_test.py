@@ -364,7 +364,7 @@ BREAKS = [
     ("bFR5 a resend is the same wrap again", "FR6", PHONE, "        let tags = item.tags + [[\"ack\", String(document.have)]]\n        guard let rumor", "        let tags = item.tags + [[\"ack\", String(document.have)]]\n        if (attempts[item.number]?.count ?? 0) >= 1 { return nil }\n        guard let rumor", "relay"),
     # ---- restart at every persistence point
     ("bRS1 a counter is saved before its entry (numbers can be skipped for ever)", "RS3", AOUT, "        guard save(.outbox, nextOutbox.encoded()) else { throw LinkFailure.storage(.outbox) }\n        outbox = nextOutbox", "        guard save(.pairings, nextPairings.encoded()), save(.outbox, nextOutbox.encoded()) else { throw LinkFailure.storage(.outbox) }\n        outbox = nextOutbox", "restart"),
-    ("bRS2 the phone keeps its position in memory only", "RS4", PHONE, "        next.have = number\n        guard save(next) else { throw LinkFailure.storage(.app) }\n", "        next.have = number\n        document = next\n", "restart"),
+    ("bRS2 the phone keeps its position in memory only", "RS4", PHONE, "        if let adopted { next.relays = adopted }\n        guard save(next) else { throw LinkFailure.storage(.app) }\n", "        if let adopted { next.relays = adopted }\n        document = next\n", "restart"),  # (S11: the anchor follows the relay adoption)
     ("bRS3 a carrier found at a restart does not settle its receipt", "IC28", ALINK, "            next.devices[ledger].receipts[index].state = .settled(outcome.sanitized)\n        }\n        for ledger in next.devices.indices { next.devices[ledger].advance() }\n        guard save(.receipts, next.encoded()) else {\n            phase = .paused(.receipts)", "            _ = outcome\n            next.devices[ledger].receipts[index].state = .admitted\n        }\n        for ledger in next.devices.indices { next.devices[ledger].advance() }\n        guard save(.receipts, next.encoded()) else {\n            phase = .paused(.receipts)", "incoming"),
     # ---- Stage S3, corrections of the first review: a lost message or a crash that stranded an end or ran something twice
     ('bLS1 the assistant does not answer the hello of its current session again', 'LS2', AOUT, '        } else if number == current?.number, LinkText.same(current?.theirs, theirs), let pending = current?.challenge {', '        } else if number < 0, number == current?.number, LinkText.same(current?.theirs, theirs), let pending = current?.challenge {', 'losses'),
@@ -570,6 +570,10 @@ BREAKS = [
     ("bFL17 `.devices` writes for every paired phone", 'FI32', AOUT,
      'keys = pairings.devices.map { $0.key }.filter { key in chosen.contains { LinkText.same($0.hex, key) } }',
      'keys = pairings.devices.map { $0.key }', 'files'),
+    # ---- Stage S11: a relay set announced by the assistant (plan §4.5)
+    ("bRL1 the announced set is not adopted", "RL1", PHONE, "        if let adopted { next.relays = adopted }\n", "        if let adopted { _ = adopted }\n", "relays"),
+    ("bRL2 the announced set is adopted before its entry is stored", "RL3", PHONE, "                announcedRelays[number] = set\n", "                announcedRelays[number] = set\n                document.relays = set\n", "relays"),
+    ("bRL3 an empty set is adopted (the phone is left with no relay)", "RL4", PHONE, "               !set.isEmpty, set.count <= 8, set.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 512 }) {\n", "               set.count <= 8, set.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 512 }) {\n", "relays"),
 ]
 
 # K3 needs a constructor that skips the curve check; it is appended to the

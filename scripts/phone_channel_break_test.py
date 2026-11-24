@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deliberate breaks for the phone channel inside the assistant (stages S5a, S5b, S6, S7, S8, S9a, S9b and S10).
+"""Deliberate breaks for the phone channel inside the assistant (stages S5a, S5b, S6, S7, S8, S9a, S9b, S10 and S11).
 
 Method (as scripts/inbound_adapter_break_test.py): copy the tree to a
 scratch directory, build the real binary once (positive control: every
@@ -70,6 +70,9 @@ CHANNELTEST = "TelegramConcierge/CLI/PhoneChannelSelftest.swift"
 SIWCCM = S + "ConversationManager+SIWC.swift"
 PLANSTATE = S + "SIWC/SIWCPlanState.swift"
 WRITERSIWC = S + "Settings/SettingsWriter+SIWC.swift"
+DELIVERY = S + "PhoneLink/PhoneDelivery.swift"
+MDELIV = S + "ConversationManager+PhoneDelivery.swift"
+PHONELINKLIB = "BrigliaLink/Sources/BrigliaLink/PhoneLink.swift"
 COMMAND = "__phone-channel-selftest"
 
 ENTRY = "        guard started else { return .refused(.stopped) }\n        guard usable(), var link = machine else { return .refused(.filesNotKnown) }\n"
@@ -106,11 +109,13 @@ BREAKS = [
      "            guard chatId == Self.chatId else { throw PhoneLinkRefusal.address }\n", "", "host-exchange"),
     ("H11 a link with no key says it has receipts to ask about", "CX1", SERVICE,
      "    var hasReceipts: Bool { started && pause != .noKey }\n", "    var hasReceipts: Bool { started }\n", "host-exchange"),
-    ("H12 a request that changes something is answered as done instead of refused as unsupported", "CX8", SERVICE,
-     "            case .mutation?, .secretMutation?:\n", "            case .mutation?, .secretMutation?:\n                if !item.receipts.isEmpty { return link.finishEffect(item, outcome: .result(ok: true, code: \"done\"), now: clock.now(), entropy: &entropy) }\n", "host-exchange"),
+    # H12 retired in stage S11, its number reserved: it answered "done" on the path that settles a
+    # request no stage handles as `unsupported`. Since S11 every typed request has a handler
+    # (`push_register` was the last), so that path is reached by no request a phone can send, and
+    # CX8 now checks `push_register`'s own result.
     # ---- lazy start, what cannot be read
     ("H13 relays are dialled with nothing paired", "CL1", SERVICE,
-     "        guard hasSomethingToHear(link) else { return }\n        let endpoints", "        let endpoints", "host-lazy"),
+     "        guard hasSomethingToHear(link) else { return }\n        // (Stage S11) The list, then", "        // (Stage S11) The list, then", "host-lazy"),  # (S11: the anchor follows the dialled list)
     ("H14 a key that cannot be read is no key", "CL3", SERVICE,
      "        case .unreadable:\n            pause = .keyUnreadable\n", "        case .unreadable:\n            pause = .noKey\n", "host-lazy"),
     ("H15 relay addresses that cannot be read are no relays", "CL5", SERVICE,
@@ -121,7 +126,7 @@ BREAKS = [
     ("H17 a failed send is refused whatever the file says", "CF2", SERVICE,
      "            return wasWritten(since: before, in: recovered) ? .taken : .refused(.storage)\n", "            return .refused(.storage)\n", "host-failures"),
     ("H18 a send that is not known is said as refused", "CF3", SERVICE,
-     "                if keepUndetermined { undetermined = (text, role, only, before, scope, typedOn) }\n                return .unknown\n", "                return .refused(.storage)\n", "host-failures"),  # (S9b round 1: the anchor follows `keepUndetermined`)
+     "                if keepUndetermined { undetermined = (text, role, only, before, scope, typedOn, supervised) }\n                return .unknown\n", "                return .refused(.storage)\n", "host-failures"),  # (S9b round 1: the anchor follows `keepUndetermined`; S11: `supervised`)
     ("H19 a send while the files are not known reaches the link", "CF4", SERVICE,
      BARE + "        let before = counters(link)\n", "        guard var link = machine else { return .refused(.filesNotKnown) }\n        let before = counters(link)\n", "host-failures"),
     ("H20 an unknown send is posted again although it was written", "CF5", SERVICE,
@@ -129,8 +134,8 @@ BREAKS = [
     ("H21 an unknown send that was not written is dropped", "CF7", SERVICE,
      "        if !wasWritten(since: pending.counters, in: link) {\n            held.insert(", "        if lostSends < 0 {\n            held.insert(", "host-failures"),
     ("H36 a send refused while the files are not known is dropped", "CB10", SERVICE,
-     "        case .refused(.filesNotKnown), .refused(.storage):\n            keep(Kept(text: text, role: role, only: only, scope: scope))\n        case .refused(let why):",
-     "        case .refused(.filesNotKnown), .refused(.storage):\n            recoverSoon = true\n        case .refused(let why):", "host-kept"),
+     "        case .refused(.filesNotKnown), .refused(.storage):\n            keep(Kept(text: text, role: role, only: only, scope: scope, supervised: supervised))\n        case .refused(let why):",
+     "        case .refused(.filesNotKnown), .refused(.storage):\n            recoverSoon = true\n        case .refused(let why):", "host-kept"),  # (S11: `supervised`)
     ("H37 what the host kept is never posted", "CF5", SERVICE,
      "        while usable(), !held.isEmpty, let link = machine {\n", "        while usable(), !held.isEmpty, lostSends < 0, let link = machine {\n", "host-failures"),
     ("H22 a failed save in a call does not end the transport", "CF8", SERVICE,
@@ -267,14 +272,14 @@ BREAKS = [
      "        guard PhoneExperiment.isEnabled() else { return nil }\n", "", "off"),
     # ---- S5a round 2: what the host keeps (R3, R4, a pairing)
     ("H53 the recovery inside a failed send writes the kept texts before the send is decided", "CB1", SERVICE,
-     "            guard let recovered = revive() else {\n                if keepUndetermined { undetermined = (text, role, only, before, scope, typedOn) }\n",
-     "            let early = revive()\n            flush()\n            guard early != nil, let recovered = machine else {\n                if keepUndetermined { undetermined = (text, role, only, before, scope, typedOn) }\n", "host-kept"),  # (S9b round 1: the anchor follows `keepUndetermined`)
+     "            guard let recovered = revive() else {\n                if keepUndetermined { undetermined = (text, role, only, before, scope, typedOn, supervised) }\n",
+     "            let early = revive()\n            flush()\n            guard early != nil, let recovered = machine else {\n                if keepUndetermined { undetermined = (text, role, only, before, scope, typedOn, supervised) }\n", "host-kept"),  # (S11: `supervised`)  # (S9b round 1: the anchor follows `keepUndetermined`)
     ("H54 a tick of a usable host does not write what is kept", "CB2", SERVICE,
      "        // (What a recovery inside `post`, `unpair` or `wipe` left kept.)\n        flush()\n", "", "host-kept"),
     ("H55 what is kept is not tried before a new text", "CB3", SERVICE,
      "        if hasKept { flush() }\n        // What the text is for", "        // What the text is for", "host-kept"),  # (S9b round 1: `deliver`'s line; `sendBoundNotice` has the same line)
     ("H56 a new text does not join what is kept: it overtakes it", "CB4", SERVICE,
-     "        if hasKept {\n            keep(Kept(text: text, role: role, only: only, scope: scope))\n            return\n        }\n", "", "host-kept"),
+     "        if hasKept {\n            keep(Kept(text: text, role: role, only: only, scope: scope, supervised: supervised))\n            return\n        }\n", "", "host-kept"),  # (S11: `supervised`)
     ("H57 a text kept before a wipe is written after it", "CB5", SERVICE,
      "            guard scope.wipe == link.wipeGeneration else {\n                outdatedSends += 1\n                continue\n            }\n", "", "host-kept"),
     ("H58 a text kept before a wipe that is not known is written after it", "CB7", SERVICE,
@@ -409,8 +414,8 @@ BREAKS = [
      "        startupRecoveryDone = true\n        \n", "        \n", "manager-startup"),
     # ---- Codex S5a round 2, note 1: what the host keeps, at its limit
     ("R33 the undetermined send displaces a kept text at the limit", "RH10", SERVICE,
-     "            held.insert(Kept(text: pending.text, role: pending.role, only: pending.only, scope: pending.scope, typedOn: pending.typedOn), at: 0)\n",
-     "            held.insert(Kept(text: pending.text, role: pending.role, only: pending.only, scope: pending.scope, typedOn: pending.typedOn), at: 0)\n            if held.count > Self.maximumHeldSends { held.removeLast(); lostSends += 1 }\n", "host-reach"),
+     "                             supervised: pending.supervised), at: 0)\n",
+     "                             supervised: pending.supervised), at: 0)\n            if held.count > Self.maximumHeldSends { held.removeLast(); lostSends += 1 }\n", "host-reach"),  # (S11: the insert carries `supervised` on a second line)
     ("R34 keep takes a 65th text", "RH9", SERVICE,
      "    private func keep(_ item: Kept) {\n        if held.count >= Self.maximumHeldSends {\n", "    private func keep(_ item: Kept) {\n        if held.count > Self.maximumHeldSends {\n", "host-reach"),
     # ---- second session: the answers to a Telegram update go to Telegram while it is handled (O1)
@@ -512,8 +517,8 @@ BREAKS = [
     ("P15 a reset of a stopped host is carried out", "RZ4", SERVICE,
      "    func reset() -> PhoneLinkOutcome {\n        guard started else { return .refused(.stopped) }\n", "    func reset() -> PhoneLinkOutcome {\n", "host-reset"),
     ("P16 a new code names the default relay addresses while a phone is paired", "PG8", SERVICE,
-     "        if pause == nil, filesKnown, let link = machine, !link.devices.isEmpty, let saved = relayAddresses(), !saved.isEmpty {\n            relays = saved\n        }\n",
-     "", "host-pairing"),
+     "        if pause == nil, filesKnown, let link = machine, !link.devices.isEmpty || custom, let saved = relayAddresses(), !saved.isEmpty {\n            relays = saved\n        }\n",
+     "", "host-pairing"),  # (S11: or the user's own list)
     ("P17 cancelling a code leaves it open", "PG2", SERVICE,
      "        link.cancelPairing()\n        machine = link\n        openOffer = 0\n", "        machine = link\n        openOffer = 0\n", "host-pairing"),
     ("P18 a reset that did not finish writes the mark that releases the phones' messages", "MZ5", PAIRING,
@@ -569,7 +574,7 @@ BREAKS = [
      "            } else if !open || Int64(now().timeIntervalSince1970) >= code.expiresAt || (serial != 0 && serial != code.serial) {\n",
      "            } else if !open || Int64(now().timeIntervalSince1970) >= code.expiresAt {\n", "menu-phone"),
     ("P40 the relay connections stay for ever when nothing is left to hear", "PH6", SERVICE,
-     "        upkeepFiles()\n        unplugIfIdle()\n", "        upkeepFiles()\n", "host-pairing2"),
+     "        superviseDelivery()\n        unplugIfIdle()\n", "        superviseDelivery()\n", "host-pairing2"),  # (S11: the anchor follows the supervision)
     ("P41 a notice that cannot be kept for the other phones is dropped without a count", "PH8", SERVICE,
      "            // the notice is not kept for whoever the recovery finds. Said.\n            lostSends += 1\n", "            // the notice is not kept for whoever the recovery finds. Said.\n", "host-pairing2"),
     ("P42 a text kept with no phone link to ask is bound to whoever is paired when it is next looked at", "PH13", SERVICE,
@@ -1485,6 +1490,93 @@ BREAKS = [
      '            // (Codex S10 round 2). The safe side; their bytes stay on disk.\n            restampPhoneMediaAfterAbortedReplacement(from: mediaEpoch)\n',
      'manager-files-replace'),
 
+    # Stage S11: delivery supervision (the fallback to Telegram, pings, push registration, relays).
+    ("N266 the fallback is never handed at its deadline", 'DF3', DELIVERY,
+     '            let due = now.seconds >= record.deadline || early.contains(record.mid)\n',
+     '            let due = now.seconds >= record.deadline + 1_000_000 || early.contains(record.mid)\n', 'host-delivery'),
+    ("N267 a handed record stays in memory and is handed again at the next look", 'DF4', DELIVERY,
+     '            attempt.remove(at: index)\n            list = attempt\n',
+     '            list = attempt\n            index += 1\n', 'host-delivery'),
+    ("N268 a reply to a phone is supervised like a Briglia-initiated message", 'DR1', SERVICE,
+     '            try deliver(text, role: .assistant, only: nil, supervised: !PhoneDelivery.answeringPhone)\n',
+     '            try deliver(text, role: .assistant, only: nil, supervised: true)\n', 'host-delivery'),
+    ("N269 a phone's acknowledgement does not count as picking a message up", 'DR3', DELIVERY,
+     '            return device.acknowledged >= recipient.number\n', '            return false\n', 'host-delivery'),
+    ("N270 a fallback is handed with no Telegram paired", 'DF5', DELIVERY,
+     '            guard telegram else {\n', '            guard telegram || !telegram else {\n', 'host-delivery'),
+    ("N271 the fallback's switch is ignored", 'DF6', DELIVERY,
+     '            if !rules.fallback || now.seconds >= record.deadline + PhoneDelivery.keepUnhandedSeconds {\n',
+     '            if now.seconds >= record.deadline + PhoneDelivery.keepUnhandedSeconds {\n', 'host-delivery'),
+    ("N272 the hand-over comes before its attempt is recorded (at least once instead of at most once)", 'DC1', DELIVERY,
+     '            guard files.save(PhoneDeliveryDocument(records: attempt), PhoneSideFiles.deliveryFileName) else {\n                counts.notHanded += 1\n',
+     '            hand(PhoneDelivery.fallbackText(record.text))\n            guard files.save(PhoneDeliveryDocument(records: attempt), PhoneSideFiles.deliveryFileName) else {\n                counts.notHanded += 1\n',
+     'host-delivery'),
+    ("N273 a record that says “handed” is kept at the start (a crash after the attempt hands it again)", 'DC2', DELIVERY,
+     '            if handed > 0 {\n', '            if handed < 0 {\n', 'host-delivery'),
+    ("N274 the records are not read back at a start (a restart loses every pending fallback)", 'DS1', DELIVERY,
+     '            records = document.records\n', '            records = []\n', 'host-delivery'),
+    ("N275 a record of before a wipe is handed after it when its removal failed", 'DW2', DELIVERY,
+     '            if record.wipe != wipe {\n', '            if record.wipe != wipe && false {\n', 'host-delivery'),
+    ("N276 `/deleteuserdata` leaves the supervised texts on disk", 'DW1', SERVICE,
+     '            delivery.forgetRecords()\n            run(effects)\n', '            run(effects)\n', 'host-delivery'),
+    ("N277 the 2-minute rule never fires", 'DE1', DELIVERY,
+     '        early.insert(mid)\n        counts.early += 1\n', '        _ = mid\n', 'host-delivery'),
+    ("N278 the 2-minute rule ignores what a relay accepted", 'DE2', SERVICE,
+     '                    guard let self, !accepted, self.setsMade == mine, self.set === set else { return }\n',
+     '                    guard let self, self.setsMade == mine, self.set === set else { return }\n                    _ = accepted\n', 'host-delivery'),
+    ("N279 a present phone is pinged at once, before it had 5 seconds to acknowledge", 'PU2', DELIVERY,
+     '                if isPresent(device, heard: heard[key], now: now) {\n', '                if false, isPresent(device, heard: heard[key], now: now) {\n', 'host-push'),
+    ("N280 `presence` is not read (a phone in the background is treated as present)", 'PU3', DELIVERY,
+     '        presenceState[device.hex] = state\n', '        _ = (device, state)\n', 'host-push'),
+    ("N281 a present phone that does not acknowledge in 5 seconds is never pinged", 'PU4', DELIVERY,
+     '                if settled < check.number { due.insert(key) }\n', '                _ = check\n', 'host-push'),
+    ("N282 no coalescing: every entry of a burst is pinged", 'PU5', DELIVERY,
+     '            if let last = lastPing[key], last.adding(seconds: rules.pingSpacingSeconds) > now {\n',
+     '            if let last = lastPing[key], last.adding(seconds: rules.pingSpacingSeconds) > now, false {\n', 'host-push'),
+    ("N283 after a restart what is still owed counts as already seen (nothing is pinged)", 'PU6', DELIVERY,
+     '            let before = seen[key] ?? settled\n', '            let before = seen[key] ?? device.counter\n', 'host-push'),
+    ("N284 `push_register` is answered ok without being saved", 'PU1', SERVICE,
+     '            let ok = delivery.register(device: device, token: token, capability: capability, environment: environment, now: clock.now())\n',
+     '            let ok = true\n            _ = (token, capability, environment)\n', 'host-push'),
+    ("N285 a removed phone keeps its push registration", 'PU9', SERVICE,
+     '        delivery.dropUnpaired(now)\n', '        _ = now\n', 'host-push'),
+    ("N286 a configuration made for a test or a lab has a push endpoint", 'PU0', SERVICE,
+     '        var pushEndpoint: BlobEndpoint? = nil\n', '        var pushEndpoint: BlobEndpoint? = try? BlobEndpoint(url: "https://push.briglia.example/")\n', 'host-push'),
+    ("N287 the shape of the S10 incident for pings: a configuration that does not override the default pings a public push endpoint (the network guard refuses it before any lookup and the group's NG check fails)", 'NG', SERVICE,
+     '        var pushEndpoint: BlobEndpoint? = nil\n', '        var pushEndpoint: BlobEndpoint? = try? BlobEndpoint(url: "https://push.briglia.example/")\n', 'host-delivery'),
+    ("N288 the paired phones are not told a new relay set", 'RY1', SERVICE,
+     '                } else if let message = try? ControlMessage(.relays, [\n', '                } else if false, let message = try? ControlMessage(.relays, [\n', 'host-relays'),
+    ("N289 a removed address is let go at once, while a phone still uses it", 'RY2', SERVICE,
+     '                state.kept.append(PhoneKeptRelay(reason: "announced", address: address, until: now.seconds + AssistantLink.retentionSeconds))\n',
+     '                _ = address\n', 'host-relays'),
+    ("N290 the old address is never let go after the phones acknowledged the new set", 'RY3', SERVICE,
+     '                return Self.settled(device) >= recipient.number\n', '                return Self.settled(device) >= recipient.number && false\n', 'host-relays'),
+    ("N291 the phone does not adopt an announced relay set", 'RY1', PHONELINKLIB,
+     '        if let adopted { next.relays = adopted }\n', '        if let adopted { _ = adopted }\n', 'host-relays'),
+    ("N292 a relay change drops the addresses a removed phone is still owed (Codex S6)", 'RF1', SERVICE,
+     '        if link.hasRemovedToTell(now: now) {\n            for address in dropped where !state.kept.contains(where: { $0.reason == "farewell" && $0.address == address }) {\n',
+     '        if false, link.hasRemovedToTell(now: now) {\n            for address in dropped where !state.kept.contains(where: { $0.reason == "farewell" && $0.address == address }) {\n',
+     'host-relays'),
+    ("N293 a new code that moves the list drops what a removed phone is owed (plan §29 row 22)", 'RO1', SERVICE,
+     '            guard keepForFarewells(dropping: saved.filter { !relays.contains($0) }, in: before) else { return .failure(.storage) }\n',
+     '            _ = before\n', 'host-relays'),
+    ("N294 a new code with no phone paired ignores the user's own list", 'RO2', SERVICE,
+     '        let custom = delivery.relayState?.custom ?? false\n', '        let custom = false\n', 'host-relays'),
+    ("N295 the relay list can be emptied", 'RX2', SERVICE,
+     '            guard !next.isEmpty else { return .failure(.empty) }\n', '', 'host-relays'),
+    ("N296 a failed save of the relay state still changes the list", 'RX4', SERVICE,
+     '        guard delivery.saveRelayState(state) else {\n            relayChanges.refused += 1\n            return .failure(.storage)\n        }\n',
+     '        _ = delivery.saveRelayState(state)\n', 'host-relays'),
+    ("N297 the reply of a turn started by a phone falls back like a notice", 'MF3', MIDTURN,
+     '                        try await PhoneDelivery.$answeringPhone.withValue(turnAnswersPhone(run: runId, trigger: userMessage)) {\n                            try await sendText(finalResponse, to: replyTo)\n',
+     '                        try await PhoneDelivery.$answeringPhone.withValue(false) {\n                            try await sendText(finalResponse, to: replyTo)\n',
+     'manager-fallback'),
+    ("N298 the reply of a turn nobody asked for is taken for a reply (never falls back)", 'MF2', MDELIV,
+     '        if let trigger, Self.isPhoneCarrier(trigger) { return true }\n', '        if trigger != nil || true { return true }\n', 'manager-fallback'),
+    ("N299 the manager hands a fallback while Telegram is not paired", 'MF5', MDELIV,
+     '        telegramAddress != nil && channels[.telegram] != nil\n', '        channels[.telegram] != nil\n', 'manager-fallback'),
+    ("N300 `doctor` says nothing of the relays' health", 'MF8', LIFE,
+     '        out += deliveryFindings(report["delivery"] as? [String: Any], relays: status["relays"] as? [String: Any])\n', '', 'manager-fallback'),
 ]
 
 
