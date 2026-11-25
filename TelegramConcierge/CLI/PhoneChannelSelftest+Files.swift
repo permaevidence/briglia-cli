@@ -627,6 +627,39 @@ extension PhoneManagerLab {
                   still21 && afterwards21 && manager.readPhoneMedia()?.isEmpty == true,
                   "still \(still21) afterwards \(afterwards21) list \(manager.readPhoneMedia()?.count ?? -1) alone \(aloneCount() - aloneBefore)")
 
+        // FN22/FN23: a text whose file waits for it takes the file-aware
+        // path all the way (it never reaches the plain carrier path), so
+        // only this path's own guard keeps it out during a pause.
+        _ = try? await phone.simulator.sendFile(flFile(5_000, seed: 27), mimeType: "image/png", fileClass: .photo, attachedTo: "ffffffffffffff05", hosts: bases, client: flClient)
+        let waiting22 = await transportEventually { manager.readPhoneMedia()?.count == 1 }
+        if let entry = manager.readPhoneMedia()?.first {
+            func notTaken(_ taken: (outcome: CarrierOutcome, first: Bool), _ text: String) -> Bool {
+                taken.outcome == .uncertain && !manager._testMessages.contains { $0.content == text }
+                    && manager.readPhoneMedia()?.count == 1 && !manager._testIsActive
+            }
+            let text22 = "FN22 the text of a waiting photo, during an update pause"
+            manager.admissionPaused = true
+            let taken22 = await manager.savePhoneCarrierReportingFirst(id: UUID().uuidString, text: text22, itemID: entry.of, device: entry.device)
+            manager.admissionPaused = false
+            log.check("FN22 the text of a waiting file during an update pause is not taken (`uncertain`): no message, the file keeps waiting",
+                      waiting22 && notTaken(taken22, text22), "\(taken22.outcome)")
+            let text23 = "FN23 the text of a waiting photo, during a memory replacement"
+            manager.isRestoringMind = true
+            let taken23 = await manager.savePhoneCarrierReportingFirst(id: UUID().uuidString, text: text23, itemID: entry.of, device: entry.device)
+            manager.isRestoringMind = false
+            let refused23 = notTaken(taken23, text23)
+            h.server.script([MidturnHarness.chatText("FN23 answered afterwards")])
+            let text23b = "FN23 the same text afterwards"
+            let after23 = await manager.savePhoneCarrierReportingFirst(id: UUID().uuidString, text: text23b, itemID: entry.of, device: entry.device)
+            _ = await manager._testAwaitIdle()
+            let joined23 = manager._testMessages.first { $0.content == text23b }
+            log.check("FN23 the text of a waiting file during a memory replacement is not taken (`uncertain`); afterwards it is one message with the file, and nothing waits",
+                      refused23 && after23.outcome == .saved(.message) && joined23?.imageFileNames.count == 1
+                        && manager.readPhoneMedia()?.isEmpty == true, "\(taken23.outcome) then \(after23.outcome)")
+        } else {
+            log.check("FN22 a waiting photo", false)
+        }
+
         // FN17: /deleteuserdata takes the waiting files with it.
         _ = try? await phone.simulator.sendFile(flFile(5_000, seed: 25), mimeType: "image/png", fileClass: .photo, attachedTo: "ffffffffffffff03", hosts: bases, client: flClient)
         let waitingBefore = await transportEventually { manager.readPhoneMedia()?.count == 1 }
