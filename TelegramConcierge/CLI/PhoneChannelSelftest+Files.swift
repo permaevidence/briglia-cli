@@ -570,6 +570,63 @@ extension PhoneManagerLab {
                   entry.map { manager.lookupPhoneCarrier(id: $0.carrier) == .unreadable } == true)
         try? FileManager.default.removeItem(at: manager.phoneMediaURL)
 
+        // FN18–FN21 (after chain d7fa7860): the file intake's own guards.
+        // A memory replacement or an update pause: a phone's file is not
+        // taken (nothing written, not even its bytes), and the window's pass
+        // turns nothing into a message; afterwards the pass goes on.
+        func pausedFile(_ seed: UInt8) -> (PhoneInboundFile, String) {
+            let carrier = UUID()
+            let file = PhoneInboundFile(carrierID: carrier.uuidString, itemID: String(format: "fe%014x", Int(seed)), device: "fn18",
+                                        bytes: flFile(3_000, seed: seed), mimeType: "text/plain", name: "FN\(seed).txt",
+                                        fileClass: nil, attachedTo: nil)
+            return (file, ConversationManager.phoneFileName(carrier: carrier, name: file.name, mimeType: file.mimeType))
+        }
+        func untouched(_ taken: PhoneFileOutcome, _ name: String) -> Bool {
+            taken.outcome == .uncertain
+                && !FileManager.default.fileExists(atPath: manager.documentsDirectory.appendingPathComponent(name).path)
+                && !manager._testMessages.contains { $0.documentFileNames.contains(name) }
+        }
+        let (pausedOne, pausedName) = pausedFile(18)
+        manager.admissionPaused = true
+        let taken18 = await manager.savePhoneFile(pausedOne)
+        manager.admissionPaused = false
+        log.check("FN18 a phone's file during an update pause is not taken (`uncertain`): its bytes are not written, no message",
+                  untouched(taken18, pausedName), "\(taken18.outcome)")
+        let (restoringOne, restoringName) = pausedFile(19)
+        manager.isRestoringMind = true
+        let taken19 = await manager.savePhoneFile(restoringOne)
+        manager.isRestoringMind = false
+        log.check("FN19 a phone's file during a memory replacement is not taken (`uncertain`): its bytes are not written, no message",
+                  untouched(taken19, restoringName), "\(taken19.outcome)")
+
+        // The window stays long while the file is handed over, so the link's
+        // own upkeep (which runs the same pass) cannot take it first; it
+        // drops to zero only while a guard is up, and the two guards overlap
+        // when one hands over to the other.
+        func aloneCount() -> Int { manager._testMessages.filter { $0.content.isEmpty && $0.imageFileNames.count == 1 && $0.originChannel?.kind == .phone }.count }
+        let aloneBefore = aloneCount()
+        _ = try? await phone.simulator.sendFile(flFile(5_000, seed: 26), mimeType: "image/png", fileClass: .photo, attachedTo: "ffffffffffffff04", hosts: bases, client: flClient)
+        let waiting20 = await transportEventually { manager.readPhoneMedia()?.count == 1 }
+        manager.admissionPaused = true
+        ConversationManager.phoneMediaWindowSeconds = 0
+        await manager.phoneFilesTick()
+        let still20 = manager.readPhoneMedia()?.count == 1 && aloneCount() == aloneBefore && !manager._testIsActive
+        log.check("FN20 the window's pass during an update pause turns no waiting file into a message (the file keeps waiting)",
+                  waiting20 && still20, "waiting \(waiting20) list \(manager.readPhoneMedia()?.count ?? -1) alone \(aloneCount() - aloneBefore)")
+        manager.isRestoringMind = true
+        manager.admissionPaused = false
+        await manager.phoneFilesTick()
+        let still21 = manager.readPhoneMedia()?.count == 1 && aloneCount() == aloneBefore && !manager._testIsActive
+        h.server.script([MidturnHarness.chatText("FN21 alone afterwards")])
+        manager.isRestoringMind = false
+        await manager.phoneFilesTick()
+        let afterwards21 = await transportEventually { aloneCount() == aloneBefore + 1 }
+        _ = await manager._testAwaitIdle()
+        ConversationManager.phoneMediaWindowSeconds = 120
+        log.check("FN21 the window's pass during a memory replacement turns no waiting file into a message; afterwards the pass makes it one message",
+                  still21 && afterwards21 && manager.readPhoneMedia()?.isEmpty == true,
+                  "still \(still21) afterwards \(afterwards21) list \(manager.readPhoneMedia()?.count ?? -1) alone \(aloneCount() - aloneBefore)")
+
         // FN17: /deleteuserdata takes the waiting files with it.
         _ = try? await phone.simulator.sendFile(flFile(5_000, seed: 25), mimeType: "image/png", fileClass: .photo, attachedTo: "ffffffffffffff03", hosts: bases, client: flClient)
         let waitingBefore = await transportEventually { manager.readPhoneMedia()?.count == 1 }

@@ -378,6 +378,17 @@ extension PhoneManagerLab {
         log.check("RL3 a text that was not taken (its save failed; admission paused) moves nothing",
                   refused == .notSaved && paused == .uncertain && manager.lastUserChannelAddress == telegramAddress, "\(refused) \(paused)")
 
+        // (S10) The plain carrier path keeps its own guard for a memory
+        // replacement: the phone's text normally reaches it after the same
+        // guard in the file-aware path, so only a direct call shows it.
+        let restoringText = "RL7 not taken during a replacement"
+        manager.isRestoringMind = true
+        let restoring = await manager.savePhoneCarrier(id: UUID().uuidString, text: restoringText)
+        manager.isRestoringMind = false
+        log.check("RL7 a text handed to the plain carrier path during a memory replacement is not taken (`uncertain`): nothing stored, the latest channel unchanged",
+                  restoring == .uncertain && manager.lastUserChannelAddress == telegramAddress
+                    && !manager._testMessages.contains { $0.content == restoringText }, "\(restoring)")
+
         manager._testSetActiveRunPlaceholder(true)
         let queued = await manager.savePhoneCarrier(id: UUID().uuidString, text: "RL4 joins a running turn")
         let counted = manager.lastUserChannelAddress == appChat
