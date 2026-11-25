@@ -627,6 +627,9 @@ extension ConversationManager {
         // destructive step (plan B.8): a change prepared before the wipe
         // can never be committed after it.
         let mediaEpoch = try? ReplacementEpoch.read()
+        // A throw after the marker's rename leaves the waiting files of the
+        // earlier epoch: they are not restamped here (the safe side; Codex
+        // S10 round 2, disclosed).
         do { try ReplacementEpoch.advance() } catch {
             await restartEmailPollingAfterAbortedWipe()
             return ["ABORTED: the replacement marker couldn't be saved (\(error)) — nothing was deleted"]
@@ -646,7 +649,10 @@ extension ConversationManager {
             await restartEmailPollingAfterAbortedWipe()
             return ["ABORTED: \(why) — nothing was deleted"]
         case .notKnown(let why):
-            restampPhoneMediaAfterAbortedReplacement(from: mediaEpoch)
+            // No restamp: the phone wipe may have committed (its save failed
+            // and could not be read back), so the waiting files stay of the
+            // earlier epoch and never become messages or join a later text
+            // (Codex S10 round 2). The safe side; their bytes stay on disk.
             await restartEmailPollingAfterAbortedWipe()
             return ["ABORTED: \(why). Nothing else was deleted; run /deleteuserdata again"]
         }

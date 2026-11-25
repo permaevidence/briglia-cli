@@ -82,18 +82,34 @@ extension ConversationManager {
         return list
     }
 
-    /// An import that stopped before it replaced anything advanced the epoch
-    /// all the same: the files that waited in the epoch before it (`from`)
-    /// still wait, so their entries move to the current epoch. Best effort:
-    /// if this cannot be written they are not read again (the safe side).
+    /// A replacement proved to have stopped before it replaced anything (an
+    /// import before its apply step, a `/deleteuserdata` whose phone wipe
+    /// was definitely refused) advanced the epoch all the same: the files
+    /// that waited in the epoch before it (`from`) still wait, so their
+    /// entries move to the current epoch. Never called when the outcome is
+    /// not known (Codex S10 round 2). Best effort: if this cannot be done
+    /// the entries are not read again (the safe side), and a warning is
+    /// logged, since files the phone was told were accepted then never
+    /// become a message.
     func restampPhoneMediaAfterAbortedReplacement(from previous: Int?) {
-        guard let previous, let all = readPhoneMediaAll(), !all.isEmpty, let current = try? ReplacementEpoch.read(), current != previous else { return }
+        guard let previous else { return }
+        guard let all = readPhoneMediaAll() else { warnPhoneMediaNotRestamped("the list could not be read"); return }
+        guard !all.isEmpty else { return }
+        guard let current = try? ReplacementEpoch.read() else {
+            if all.contains(where: { ($0.epoch ?? 0) == previous }) { warnPhoneMediaNotRestamped("the replacement marker could not be read") }
+            return
+        }
+        guard current != previous else { return }
         let kept = all.filter { ($0.epoch ?? 0) == previous }.map { entry -> PhoneMediaEntry in
             var moved = entry
             moved.epoch = current
             return moved
         }
-        _ = writePhoneMedia(kept)
+        if !writePhoneMedia(kept) { warnPhoneMediaNotRestamped("the list could not be written") }
+    }
+
+    private func warnPhoneMediaNotRestamped(_ why: String) {
+        print("[ConversationManager] Phone app: files that waited for their text could not be kept after the stopped replacement (\(why)); they will not become messages. Their bytes are still on disk.")
     }
 
     func writePhoneMedia(_ list: [PhoneMediaEntry]) -> Bool {
