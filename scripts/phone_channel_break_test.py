@@ -691,8 +691,8 @@ BREAKS = [
      '        switch link.wipeForUserData() {\n        case .taken:\n',
      '        switch PhoneLinkOutcome.taken {\n        case .taken:\n', 'manager-wipe'),
     ("N2 the phone link's generation is raised after the conversation was deleted", 'WM2', PERSISTENCE,
-     ('        switch commitPhoneWipe() {\n        case .done(let note):\n            if let note { failures.append(note) }\n        case .refused(let why):\n            restampPhoneMediaAfterAbortedReplacement(from: mediaEpoch)\n            await restartEmailPollingAfterAbortedWipe()\n            return ["ABORTED: \\(why) — nothing was deleted"]\n        case .notKnown(let why):\n            restampPhoneMediaAfterAbortedReplacement(from: mediaEpoch)\n            await restartEmailPollingAfterAbortedWipe()\n            return ["ABORTED: \\(why). Nothing else was deleted; run /deleteuserdata again"]\n        }\n', '        clearConversation()\n        if !saveConversation() { failures.append("conversation file: write failed") }\n'),
-     ('', '        clearConversation()\n        if !saveConversation() { failures.append("conversation file: write failed") }\n        switch commitPhoneWipe() {\n        case .done(let note):\n            if let note { failures.append(note) }\n        case .refused(let why):\n            restampPhoneMediaAfterAbortedReplacement(from: mediaEpoch)\n            await restartEmailPollingAfterAbortedWipe()\n            return ["ABORTED: \\(why) — nothing was deleted"]\n        case .notKnown(let why):\n            restampPhoneMediaAfterAbortedReplacement(from: mediaEpoch)\n            await restartEmailPollingAfterAbortedWipe()\n            return ["ABORTED: \\(why). Nothing else was deleted; run /deleteuserdata again"]\n        }\n'), 'manager-wipe'),
+     ('        switch commitPhoneWipe() {\n        case .done(let note):\n            if let note { failures.append(note) }\n        case .refused(let why):\n            restampPhoneMediaAfterAbortedReplacement(from: mediaEpoch)\n            await restartEmailPollingAfterAbortedWipe()\n            return ["ABORTED: \\(why) — nothing was deleted"]\n        case .notKnown(let why):\n            // No restamp: the phone wipe may have committed (its save failed\n            // and could not be read back), so the waiting files stay of the\n            // earlier epoch and never become messages or join a later text\n            // (Codex S10 round 2). The safe side; their bytes stay on disk.\n            await restartEmailPollingAfterAbortedWipe()\n            return ["ABORTED: \\(why). Nothing else was deleted; run /deleteuserdata again"]\n        }\n', '        clearConversation()\n        if !saveConversation() { failures.append("conversation file: write failed") }\n'),
+     ('', '        clearConversation()\n        if !saveConversation() { failures.append("conversation file: write failed") }\n        switch commitPhoneWipe() {\n        case .done(let note):\n            if let note { failures.append(note) }\n        case .refused(let why):\n            restampPhoneMediaAfterAbortedReplacement(from: mediaEpoch)\n            await restartEmailPollingAfterAbortedWipe()\n            return ["ABORTED: \\(why) — nothing was deleted"]\n        case .notKnown(let why):\n            // No restamp: the phone wipe may have committed (its save failed\n            // and could not be read back), so the waiting files stay of the\n            // earlier epoch and never become messages or join a later text\n            // (Codex S10 round 2). The safe side; their bytes stay on disk.\n            await restartEmailPollingAfterAbortedWipe()\n            return ["ABORTED: \\(why). Nothing else was deleted; run /deleteuserdata again"]\n        }\n'), 'manager-wipe'),
     ("N3 a wipe is still refused while a phone's message is unconfirmed", 'WM4', LIFE,
      '        guard let link = phoneLink else { return nil }\n        return link.canWipeNow ? nil : Self.phoneWipeFilesWords\n',
      '        return phoneReplacementRefusal()\n', 'manager-wipe'),
@@ -1455,7 +1455,7 @@ BREAKS = [
     ("N256 waiting entries of before a replacement are read again", 'MF1', PFILES,
      '        return all.filter { ($0.epoch ?? 0) == current }', '        return all', 'manager-files-replace'),
     ("N257 an import that stops before it replaces anything loses the waiting files", 'MF5', PFILES,
-     '        _ = writePhoneMedia(kept)\n', '', 'manager-files-replace'),
+     '        if !writePhoneMedia(kept) { warnPhoneMediaNotRestamped("the list could not be written") }\n', '', 'manager-files-replace'),
     ("N258 an import whose waiting list could not be deleted reports full success", 'MF6', PERSISTENCE,
      '        mindImportNote = discardPhoneMediaAfterReplacement()', '        _ = discardPhoneMediaAfterReplacement()', 'manager-files-replace'),
     # R3: the copy is made outside the receiving queue.
@@ -1475,6 +1475,15 @@ BREAKS = [
     # Note 9: doctor shows the copies.
     ("N263 doctor leaves out the copies made and not made", 'FB13b', LIFE,
      '        if number("copies") > 0 || number("copies_lost") > 0 {', '        if false {', 'host-blobs'),
+    # (S10, Codex round 2.) An unknown outcome of the phone wipe is not a proven abort: no restamp there.
+    ("N264 a /deleteuserdata whose phone wipe may have committed makes its waiting files wait again (the window)", 'MF7', PERSISTENCE,
+     '            // (Codex S10 round 2). The safe side; their bytes stay on disk.\n',
+     '            // (Codex S10 round 2). The safe side; their bytes stay on disk.\n            restampPhoneMediaAfterAbortedReplacement(from: mediaEpoch)\n',
+     'manager-files-replace'),
+    ("N265 a /deleteuserdata whose phone wipe may have committed makes its waiting files wait again (a later text)", 'MF8', PERSISTENCE,
+     '            // (Codex S10 round 2). The safe side; their bytes stay on disk.\n',
+     '            // (Codex S10 round 2). The safe side; their bytes stay on disk.\n            restampPhoneMediaAfterAbortedReplacement(from: mediaEpoch)\n',
+     'manager-files-replace'),
 
 ]
 
