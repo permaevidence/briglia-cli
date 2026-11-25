@@ -191,7 +191,7 @@ extension PhoneTransportSelftest {
             await set.stop()
             await server.stop()
         } else {
-            log.check("PP39 a fake relay server starts", false)
+            log.check("SETUP-PP39 a fake relay server starts", false)
         }
 
         // A dial whose address is being resolved when the set is ended.
@@ -221,7 +221,7 @@ extension PhoneTransportSelftest {
             await set.stop()
             await server.stop()
         } else {
-            log.check("PP43 a fake relay server starts", false)
+            log.check("SETUP-PP43 a fake relay server starts", false)
         }
 
         // The control for the set's own timers, in the same arrangement:

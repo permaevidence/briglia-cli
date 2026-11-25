@@ -100,7 +100,7 @@ extension PhoneTransportSelftest {
             endpoints.append(endpoint)
         }
         guard servers.count == 2 else {
-            log.check("PP0 two fake relay servers start", false)
+            log.check("SETUP-PP0 two fake relay servers start", false)
             return
         }
         func down() async {
@@ -405,7 +405,7 @@ extension PhoneTransportSelftest {
             endpoints.append(endpoint)
         }
         guard servers.count == 2 else {
-            log.check("PF0 two fake relay servers start", false)
+            log.check("SETUP-PF0 two fake relay servers start", false)
             return
         }
         let a = TransportPeer(endpoints, group.next(), clock)
@@ -515,7 +515,7 @@ extension PhoneTransportSelftest {
               let other = await server(PhoneTransportTLSFixtures.otherNameCertificate, PhoneTransportTLSFixtures.otherNameKey),
               let expired = await server(PhoneTransportTLSFixtures.expiredCertificate, PhoneTransportTLSFixtures.expiredKey),
               let plain = try? FakeRelayServer(loop: group.next(), clock: clock), let plainPort = try? await plain.start() else {
-            log.check("PL0 the TLS servers start", false)
+            log.check("SETUP-PL0 the TLS servers start", false)
             return
         }
         var result = await attempt(try? RelayEndpoint(testing: name, dialPort: good.port, roots: roots))

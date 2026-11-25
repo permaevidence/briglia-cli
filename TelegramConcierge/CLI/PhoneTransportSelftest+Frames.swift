@@ -284,7 +284,7 @@ extension PhoneTransportSelftest {
         let clock = PhoneLinkClock()
         guard let server = try? FakeRelayServer(loop: group.next(), clock: clock), (try? await server.start()) != nil,
               let endpoint = try? RelayEndpoint(loopback: await server.address()) else {
-            log.check("PS26 the fake relay server starts", false)
+            log.check("SETUP-PS26 the fake relay server starts", false)
             return
         }
         // A relay that reads nothing and sends pings. (The line's own ping

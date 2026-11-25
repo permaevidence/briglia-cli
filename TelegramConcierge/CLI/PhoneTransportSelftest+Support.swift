@@ -811,7 +811,11 @@ final class TransportWorld {
     /// Starts `relays` fake relay servers and the assistant.
     func start(relays: Int = 2) async {
         for _ in 0..<relays {
-            guard let server = try? FakeRelayServer(loop: group.next(), clock: clock), (try? await server.start()) != nil else { continue }
+            guard let server = try? FakeRelayServer(loop: group.next(), clock: clock), (try? await server.start()) != nil else {
+                // (R5: an infrastructure failure, never a detection.)
+                log.check("SETUP-RELAY a fake relay server of the world started", false)
+                continue
+            }
             servers.append(server)
             addresses.append(await server.address())
         }

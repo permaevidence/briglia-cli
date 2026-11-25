@@ -17,12 +17,12 @@ extension BrigliaLinkSelfCheck {
     private static func filesCopyAudience(_ log: CheckLog) {
         let lab = Lab("files-copy", phones: 3)
         guard lab.pair(0), lab.pair(1), lab.pair(2) else {
-            log.check("FI32 three phones paired", false)
+            log.check("FI32p three phones paired", false)
             return
         }
         var entropy = ScriptedEntropy(seed: "briglia-link/files-copy")
         guard let sealed = try? BlobCipher.seal(Array("una copia".utf8), entropy: &entropy) else {
-            log.check("FI32 sealed", false)
+            log.check("FI32p sealed", false)
             return
         }
         let description = BlobCipher.description(of: sealed, url: "https://example.invalid/" + sealed.storedSHA256, mimeType: "text/plain")
@@ -59,7 +59,7 @@ extension BrigliaLinkSelfCheck {
         var entropy = ScriptedEntropy(seed: "briglia-link/files")
         let plain = Array("Un file della chat, cifrato. ".utf8) + (0..<2_000).map { UInt8($0 & 0xff) }
         guard let sealed = try? BlobCipher.seal(plain, entropy: &entropy) else {
-            log.check("FI1 a file is sealed", false)
+            log.check("FI1p a file is sealed", false)
             return
         }
         let description = BlobCipher.description(of: sealed, url: "https://example.invalid/x", mimeType: "application/pdf")
@@ -110,7 +110,7 @@ extension BrigliaLinkSelfCheck {
         let sha = String(repeating: "a1", count: 32)
         let now: Int64 = 1_800_000_000
         guard let header = try? BlossomAuth.header(.upload, sha256Hex: sha, now: now, secret: key, entropy: &entropy) else {
-            log.check("FI9 an upload is authorized", false)
+            log.check("FI9p an upload is authorized", false)
             return
         }
         log.check("FI9 an upload's authorization: `Nostr` and a kind 24242 event signed by the upload's key, for this hash, unexpired",
@@ -216,13 +216,13 @@ extension BrigliaLinkSelfCheck {
         let lab = Lab("files")
         let phone = lab.phones[0]
         guard lab.pair() else {
-            log.check("FI24 paired", false)
+            log.check("FI24p paired", false)
             return
         }
         var entropy = ScriptedEntropy(seed: "briglia-link/inline")
         let plain = (0..<150_000).map { UInt8(($0 * 7) & 0xff) }
         guard let sealed = try? BlobCipher.seal(plain, entropy: &entropy) else {
-            log.check("FI24 sealed", false)
+            log.check("FI24p sealed", false)
             return
         }
         let description = BlobCipher.description(of: sealed, url: DirectMessage.inlineURL, mimeType: "audio/mp4")

@@ -28,6 +28,9 @@ final class TransportChild: @unchecked Sendable {
         environment["XDG_CONFIG_HOME"] = roots.appendingPathComponent("config").path
         environment["XDG_DATA_HOME"] = roots.appendingPathComponent("data").path
         if enabled { environment[PhoneExperiment.key] = "1" }
+        // (Codex S10 round 1, note 13.) The network guard is kept: a child
+        // of a selftest is guarded as the selftest is.
+        if BlobHTTP.networkGuard || ProcessInfo.processInfo.environment["BRIGLIA_BLOB_GUARD"] == "1" { environment["BRIGLIA_BLOB_GUARD"] = "1" }
         process.environment = environment
         process.standardInput = input
         process.standardOutput = output
@@ -159,6 +162,9 @@ extension PhoneTransportSelftest {
         let reconciled = await transportEventually { await child.status()?.member("reconciled") == .bool(true) }
         log.check("PM3 `briglia __phone-sim` starts unpaired, takes a pairing code and pairs with the assistant through the relays",
                   started && ready && paired && reconciled, "\(child.lines.map { $0.encoded() }.suffix(4)) \(child.errorText)")
+        let guarded = BlobHTTP.networkGuard && child.has("started") { $0.member("blobGuard") == .bool(true) }
+        log.check("PM3g the simulator process runs with the network guard on, as this selftest does (it says so when it starts)",
+                  guarded, "\(child.lines.first { $0.member("event")?.stringValue == "started" }?.encoded() ?? "-") guard here \(BlobHTTP.networkGuard)")
         child.send("say hello from a process")
         await world.assistant.post("hello, process")
         let chatted = await transportEventually {

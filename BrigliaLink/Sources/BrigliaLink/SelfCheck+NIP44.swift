@@ -7,7 +7,7 @@ extension BrigliaLinkSelfCheck {
     static func checkNIP44(_ log: CheckLog) {
         guard let file = log.pinnedJSON("nip44.vectors.json", code: "N0") else { return }
         guard let valid = file.member("v2")?.member("valid"), let invalid = file.member("v2")?.member("invalid") else {
-            log.check("N0 the vector file has v2.valid and v2.invalid", false)
+            log.check("SETUP-N0 the vector file has v2.valid and v2.invalid", false)
             return
         }
         checkNIP44Keys(log, valid)
@@ -41,7 +41,7 @@ extension BrigliaLinkSelfCheck {
         log.check("N0 24 padded-length vectors", lengths.count == 24, "\(lengths.count)")
         for pair in lengths {
             let values = pair.arrayValue?.compactMap { $0.integerValue } ?? []
-            guard values.count == 2 else { log.check("N3 padded length vector is a pair", false); continue }
+            guard values.count == 2 else { log.check("SETUP-N3 padded length vector is a pair", false); continue }
             log.check("N3 padded length of \(values[0]) is \(values[1])", NIP44.paddedLength(Int(values[0])) == Int(values[1]))
         }
     }

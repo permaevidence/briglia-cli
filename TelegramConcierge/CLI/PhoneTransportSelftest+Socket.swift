@@ -116,7 +116,7 @@ extension PhoneTransportSelftest {
         let clock = PhoneLinkClock()
         guard let server = try? FakeRelayServer(loop: group.next(), clock: clock), (try? await server.start()) != nil,
               let endpoint = try? RelayEndpoint(loopback: await server.address()) else {
-            log.check("PS0 the fake relay server starts", false)
+            log.check("SETUP-PS0 the fake relay server starts", false)
             return
         }
         let timing = TransportWorld.timing
@@ -212,7 +212,7 @@ extension PhoneTransportSelftest {
             await line.stop()
             try? await mute.channel.close()
         } else {
-            log.check("PS11 a silent listener can be started", false)
+            log.check("SETUP-PS11 a silent listener can be started", false)
         }
         if let odd = await TransportOddServer.start(group.next(), greeting: "220 mail.example ESMTP\r\n\r\n"),
            let oddEndpoint = try? RelayEndpoint(loopback: "ws://127.0.0.1:\(odd.port)") {
@@ -223,7 +223,7 @@ extension PhoneTransportSelftest {
             await line.stop()
             try? await odd.channel.close()
         } else {
-            log.check("PS12 an odd listener can be started", false)
+            log.check("SETUP-PS12 an odd listener can be started", false)
         }
 
         // Keep-alive (with pings close together, for this line only).
@@ -325,7 +325,7 @@ extension PhoneTransportSelftest {
             await line.stop()
             try? await eager.channel.close()
         } else {
-            log.check("PS24 an eager listener can be started", false)
+            log.check("SETUP-PS24 an eager listener can be started", false)
         }
         await server.stop()
     }

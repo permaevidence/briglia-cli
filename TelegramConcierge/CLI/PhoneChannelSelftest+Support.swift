@@ -255,7 +255,11 @@ final class ChannelWorld {
 
     func startRelays(_ count: Int = 1) async {
         for _ in 0..<count {
-            guard let server = try? FakeRelayServer(loop: group.next(), clock: clock), (try? await server.start()) != nil else { continue }
+            guard let server = try? FakeRelayServer(loop: group.next(), clock: clock), (try? await server.start()) != nil else {
+                // (R5: an infrastructure failure, never a detection.)
+                log.check("SETUP-RELAY a fake relay server of the world started", false)
+                continue
+            }
             servers.append(server)
             addresses.append(await server.address())
         }

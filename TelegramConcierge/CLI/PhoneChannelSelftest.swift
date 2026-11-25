@@ -80,7 +80,7 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
         // Stage S9b (sign-in and provider lifecycle from the phone).
         "manager-signin", "manager-signin-login", "manager-remove", "manager-siwcnotice", "manager-signin-canary",
         // Stage S10 (files and voice).
-        "manager-files", "manager-files-in", "manager-files-copy",
+        "manager-files", "manager-files-in", "manager-files-copy", "manager-files-held", "manager-files-replace",
         "manager-restart",
     ] + execGroups
 

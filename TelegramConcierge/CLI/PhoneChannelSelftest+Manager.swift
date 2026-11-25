@@ -102,6 +102,8 @@ extension MidturnHarness {
             case "manager-files": await lab.s10FilesOut()
             case "manager-files-in": await lab.s10FilesIn()
             case "manager-files-copy": await lab.s10FilesCopy()
+            case "manager-files-held": await lab.s10FilesHeld()
+            case "manager-files-replace": await lab.s10FilesReplace()
             case PhoneChannelSelftest.killGroup: await lab.s7Kill()
             case PhoneChannelSelftest.afterKillGroup: await lab.s7AfterKill()
             default: break
@@ -139,7 +141,11 @@ final class PhoneManagerLab {
     }
 
     func startRelay() async {
-        guard let server = try? FakeRelayServer(loop: group.next(), clock: clock), (try? await server.start()) != nil else { return }
+        guard let server = try? FakeRelayServer(loop: group.next(), clock: clock), (try? await server.start()) != nil else {
+            // (R5: an infrastructure failure, never a detection.)
+            log.check("SETUP-RELAY the lab's fake relay server started", false)
+            return
+        }
         relay = server
         addresses = [await server.address()]
     }
@@ -737,7 +743,7 @@ extension PhoneChannelSelftest {
         // addresses that name a relay which is listening.
         let clock = PhoneLinkClock()
         guard let relay = try? FakeRelayServer(loop: group.next(), clock: clock), (try? await relay.start()) != nil else {
-            log.check("CO0 the relay started", false)
+            log.check("SETUP-CO0 the relay started", false)
             return
         }
         let address = await relay.address()

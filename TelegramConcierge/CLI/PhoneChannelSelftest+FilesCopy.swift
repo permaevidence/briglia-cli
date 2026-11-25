@@ -57,7 +57,7 @@ extension PhoneManagerLab {
 
     func s10FilesCopy() async {
         let hosts = await flHosts(2)
-        guard hosts.count == 2 else { log.check("FC0 two fake hosts", false); return }
+        guard hosts.count == 2 else { log.check("SETUP-FC0 two fake hosts", false); return }
         defer { for host in hosts { Task { await host.stop() } } }
         flConfigure(hosts)
         defer {
@@ -66,7 +66,7 @@ extension PhoneManagerLab {
         }
         let manager = await fresh()
         guard let first = await pair(manager), let service = manager.phoneLink, let firstKey = await deviceOf(first) else {
-            log.check("FC0 a phone paired", false); return
+            log.check("FC0p a phone paired", false); return
         }
         let bases = hosts.map(\.base)
 
@@ -77,7 +77,7 @@ extension PhoneManagerLab {
         let alone = await transportEventually { first.reports.outcomes.last == "message" }
         _ = await manager._testAwaitIdle()
         let aloneQuiet = service.fileMirrorCountsForTesting == (0, 0) && service.blobs.known?.isEmpty == true
-        guard let second = await pair(manager), let secondKey = await deviceOf(second) else { log.check("FC1 a second phone paired", false); return }
+        guard let second = await pair(manager), let secondKey = await deviceOf(second) else { log.check("FC1p a second phone paired", false); return }
         // The link's own upkeep deletes a copy as soon as it is
         // acknowledged; while the copies are looked at the hosts keep them
         // (their deletes fail), and FC2 lets them go.
@@ -122,8 +122,10 @@ extension PhoneManagerLab {
                     && phoneBlobs.allSatisfy { hosts[0].stored[$0] != nil },
                   "acknowledged \(acknowledged) deletes \(deletes) known \(String(describing: service.blobs.known))")
 
-        // FC3: a photo that names its text: copied once, as it waits; the
-        // text's copy follows it.
+        // FC3: a photo that names its text: copied once, as it waits. (Here
+        // the text is sent once the photo's copy is in, so the text's copy
+        // follows it; since R3 a copy is made outside the receiving queue,
+        // and when its upload is slow the text's copy may come first: FH5.)
         let textID = "fc03000000000001"
         let photo = flFile(6_000, seed: 43)
         _ = try? await first.simulator.sendFile(photo, mimeType: "image/png", fileClass: .photo, attachedTo: textID, hosts: bases, client: flClient)
@@ -209,13 +211,37 @@ extension PhoneManagerLab {
                   "\(String(describing: service.blobs.known))")
 
         // FC7: 72 hours: the copy's uploads are swept although that phone
-        // still owes it; its bytes and record stay.
+        // still owes it; its bytes and record stay. (The phone that owes it
+        // is away from here on, for FC7b.)
+        await thirdPhone.simulator.stop()
+        // (Whatever it had in flight is in before the clock moves: heard
+        // afterwards, it would count as present.)
+        await transportPause(0.5)
         clock.advance(seconds: PhoneBlobs.sweepSeconds + 60)
         await service.upkeepFilesForTesting()
         log.check("FC7 72 hours: the copy's uploads are deleted although the phone it is for still owes it; its local bytes and record stay",
                   owed != nil && hosts[0].stored[owedSHA] == nil && hosts[1].stored[owedSHA] == nil && service.blobs.known?.count == 1
                     && FileManager.default.fileExists(atPath: service.blobs.filesDirectory.appendingPathComponent(owedSHA).path),
                   "\(String(describing: service.blobs.known))")
+
+        // FC7b (Codex round 1, note 7): after the sweep the copy is
+        // uploaded again only while a phone that still owes it is present:
+        // not because the sender is. (Counted from the sweep on: the link's
+        // own upkeep runs meanwhile too.)
+        let reuploadsBefore = service.blobs.reuploads
+        h.server.script([MidturnHarness.chatText("FC7b answered")])
+        _ = try? await first.simulator.say("FC7b the sender is here")
+        let senderHere = await transportEventually { service.isConnected(firstKey) }
+        _ = await manager._testAwaitIdle()
+        await service.upkeepFilesForTesting()
+        let notAgain = hosts[0].stored[owedSHA] == nil && hosts[1].stored[owedSHA] == nil && service.blobs.reuploads == reuploadsBefore
+        await thirdPhone.simulator.start()
+        let thirdHere = await transportEventually { service.isConnected(thirdKey) }
+        await service.upkeepFilesForTesting()
+        let again = hosts[0].stored[owedSHA] != nil && hosts[1].stored[owedSHA] != nil && service.blobs.reuploads > reuploadsBefore
+        log.check("FC7b after the sweep the copy is uploaded again only while the phone that owes it is present: not while only the sender is",
+                  owed != nil && senderHere && notAgain && thirdHere && again,
+                  "sender \(senderHere) notAgain \(notAgain) third \(thirdHere) again \(again) reuploads \(reuploadsBefore)→\(service.blobs.reuploads)")
 
         // FC8: the only phone that owes the copy is removed: nothing owes
         // it, so the upkeep deletes its bytes and record.
@@ -229,7 +255,7 @@ extension PhoneManagerLab {
 
         // FC9: a wipe empties the outgoing log: a copy still owed is
         // deleted on both hosts by the next upkeep.
-        guard let fourth = await pair(manager) else { log.check("FC9 another phone paired", false); return }
+        guard let fourth = await pair(manager) else { log.check("FC9p another phone paired", false); return }
         fourth.store.failStores(1_000)
         h.server.script([MidturnHarness.chatText("FC9 answered")])
         _ = try? await first.simulator.sendFile(flFile(4_500, seed: 47), mimeType: "text/plain", name: "FC9.txt", hosts: bases, client: flClient)

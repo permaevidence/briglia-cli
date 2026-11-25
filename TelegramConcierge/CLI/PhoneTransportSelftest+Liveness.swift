@@ -27,7 +27,7 @@ extension PhoneTransportSelftest {
         let clock = PhoneLinkClock()
         let (servers, endpoints) = await relayServers(2, group, clock)
         guard servers.count == 2 else {
-            log.check("PP19 two fake relay servers start", false)
+            log.check("SETUP-PP19 two fake relay servers start", false)
             return
         }
         var quick = TransportWorld.timing
@@ -177,7 +177,7 @@ extension PhoneTransportSelftest {
         let clock = PhoneLinkClock()
         let (servers, endpoints) = await relayServers(1, group, clock)
         guard let server = servers.first else {
-            log.check("PP25 a fake relay server starts", false)
+            log.check("SETUP-PP25 a fake relay server starts", false)
             return
         }
         // Long times: nothing here ends because a relay took too long.
@@ -401,7 +401,7 @@ extension PhoneTransportSelftest {
         let clock = PhoneLinkClock()
         let (servers, endpoints) = await relayServers(1, group, clock)
         guard let server = servers.first else {
-            log.check("PP30 a fake relay server starts", false)
+            log.check("SETUP-PP30 a fake relay server starts", false)
             return
         }
         let other = TransportPeer(endpoints, group.next(), clock, timing: patient)
