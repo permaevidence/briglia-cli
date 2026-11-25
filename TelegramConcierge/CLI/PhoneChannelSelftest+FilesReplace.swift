@@ -72,11 +72,21 @@ extension PhoneManagerLab {
             ParallelSessionStore.fsyncDirectoryForTesting = nil
         }
         let bases = hosts.map(\.base)
+        // A Mind archive is made and opened with zip and unzip; where they
+        // are not installed (a minimal container) the import rows are not
+        // run, and say so, as the S7 Mind rows do. MF4 needs no archive.
+        func archiveTool(_ name: String) -> Bool {
+            var candidates = ["/usr/bin/\(name)", "/opt/homebrew/bin/\(name)", "/usr/local/bin/\(name)"]
+            if let path = ProcessInfo.processInfo.environment["PATH"] { candidates += path.split(separator: ":").map { "\($0)/\(name)" } }
+            return candidates.contains { FileManager.default.isExecutableFile(atPath: $0) }
+        }
+        let canArchive = archiveTool("zip") && archiveTool("unzip")
+        if !canArchive { print("· MF1, MF2, MF3, MF5 and MF6 not run: zip and unzip are not installed here (a Mind archive cannot be made or opened)") }
 
         // MF1: an import whose deletion of the list fails (the list stays,
         // readable). The old entry is not turned into a message by the
         // window's pass, and the text it waited for comes alone.
-        do {
+        if canArchive {
             let manager = await fresh()
             guard let phone = await pair(manager) else { log.check("SETUP-MF1 a phone paired", false); return }
             manager._testSeedHistory([h.user("MF1 typed in the terminal")])
@@ -105,7 +115,7 @@ extension PhoneManagerLab {
         // MF2: the process ends between the import's replacement and the
         // list's deletion; the assistant that starts afterwards does not
         // turn the old entry into a message.
-        do {
+        if canArchive {
             let manager = await fresh()
             guard let phone = await pair(manager) else { log.check("SETUP-MF2 a phone paired", false); return }
             manager._testSeedHistory([h.user("MF2 typed in the terminal")])
@@ -132,7 +142,7 @@ extension PhoneManagerLab {
 
         // MF3: an import that fails once the folders are replaced (a partly
         // applied import never reaches the list's deletion).
-        do {
+        if canArchive {
             let manager = await fresh()
             guard let phone = await pair(manager) else { log.check("SETUP-MF3 a phone paired", false); return }
             manager._testSeedHistory([h.user("MF3 typed in the terminal")])
@@ -175,7 +185,7 @@ extension PhoneManagerLab {
         // MF5: an import that stops before it replaces anything (here: the
         // free-search session file cannot be discarded) leaves the waiting
         // file waiting; its text joins it.
-        do {
+        if canArchive {
             let manager = await fresh()
             guard let phone = await pair(manager) else { log.check("SETUP-MF5 a phone paired", false); return }
             manager._testSeedHistory([h.user("MF5 typed in the terminal")])
