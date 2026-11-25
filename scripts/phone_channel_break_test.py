@@ -240,10 +240,15 @@ BREAKS = [
     ("M17 a phone message's refused record sets Telegram's flag instead of the link's count", "CG8", INBOUND,
      "            if commit == .refused {\n                phoneLink?.noteMarkerFailure()\n",
      "            if commit == .refused {\n                inboundDurabilityFailure = true\n", "manager-gate"),
-    ("M18 the phone's intake has no guard during a memory replacement", "CG9", PHONE,
-     "        guard !admissionPaused, !isRestoringMind else { return (.uncertain, false) }\n", "", "manager-gate"),
-    ("M23 the phone's intake has no guard during an update pause", "CG9", PHONE,
-     "        guard !admissionPaused, !isRestoringMind else { return (.uncertain, false) }\n", "        guard !isRestoringMind else { return (.uncertain, false) }\n", "manager-gate"),
+    # (S10, after chain d7fa7860) A phone's text reaches the four-argument carrier path in PhoneFiles,
+    # which carries the same guard as the two-argument path it calls when no file waits: for such a
+    # text each guard masks the other, and CG9 sees neither removal. M18/M23 aim at the four-argument
+    # guard and are judged where only it acts: a text whose file waits (FN23, FN22). The two-argument
+    # guard is covered by N246/N247 (RL3, RL7).
+    ("M18 the phone's intake has no guard during a memory replacement", "FN23", PFILES,
+     "        guard !admissionPaused, !isRestoringMind else { return (.uncertain, false) }\n", "", "manager-files-in"),
+    ("M23 the phone's intake has no guard during an update pause", "FN22", PFILES,
+     "        guard !admissionPaused, !isRestoringMind else { return (.uncertain, false) }\n", "        guard !isRestoringMind else { return (.uncertain, false) }\n", "manager-files-in"),
     ("M19 a lookup reads the stores while they are being replaced", "CT7", PHONE,
      "        guard !isRestoringMind else { return .unreadable }\n", "", "manager-stores"),
     ("M21 a send the host refuses for good is thrown to the manager, which parks it", "CE7", SERVICE,
@@ -1411,6 +1416,26 @@ BREAKS = [
      '            await mirrorFile(bytes, mimeType: description.mimeType, from: item, for: audience, epoch: mine)\n',
      '            await mirrorFile(bytes, mimeType: description.mimeType, from: item, for: machine.map { Scope($0) } ?? audience, epoch: mine)\n',
      'manager-files-copy'),
+    # (S10, after chain d7fa7860) The two-argument carrier path's own guard, reached directly by savePhoneCarrier.
+    ("N246 the plain carrier path takes a text during an update pause", 'RL3', PHONE,
+     "        guard !admissionPaused, !isRestoringMind else { return (.uncertain, false) }\n",
+     "        guard !isRestoringMind else { return (.uncertain, false) }\n", 'manager-latest'),
+    ("N247 the plain carrier path takes a text during a memory replacement", 'RL7', PHONE,
+     "        guard !admissionPaused, !isRestoringMind else { return (.uncertain, false) }\n",
+     "        guard !admissionPaused else { return (.uncertain, false) }\n", 'manager-latest'),
+    # The file intake's own guards (savePhoneFile, the window's pass), both halves each.
+    ("N248 a phone's file is taken during an update pause", 'FN18', PFILES,
+     "        guard !admissionPaused, !isRestoringMind else { return PhoneFileOutcome(outcome: .uncertain, notice: nil) }\n",
+     "        guard !isRestoringMind else { return PhoneFileOutcome(outcome: .uncertain, notice: nil) }\n", 'manager-files-in'),
+    ("N249 a phone's file is taken during a memory replacement", 'FN19', PFILES,
+     "        guard !admissionPaused, !isRestoringMind else { return PhoneFileOutcome(outcome: .uncertain, notice: nil) }\n",
+     "        guard !admissionPaused else { return PhoneFileOutcome(outcome: .uncertain, notice: nil) }\n", 'manager-files-in'),
+    ("N250 the window's pass makes messages during an update pause", 'FN20', PFILES,
+     "        guard !admissionPaused, !isRestoringMind, phoneIntakeIsOpen, let list = readPhoneMedia(), !list.isEmpty else { return }\n",
+     "        guard !isRestoringMind, phoneIntakeIsOpen, let list = readPhoneMedia(), !list.isEmpty else { return }\n", 'manager-files-in'),
+    ("N251 the window's pass makes messages during a memory replacement", 'FN21', PFILES,
+     "        guard !admissionPaused, !isRestoringMind, phoneIntakeIsOpen, let list = readPhoneMedia(), !list.isEmpty else { return }\n",
+     "        guard !admissionPaused, phoneIntakeIsOpen, let list = readPhoneMedia(), !list.isEmpty else { return }\n", 'manager-files-in'),
 ]
 
 
