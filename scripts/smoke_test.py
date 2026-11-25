@@ -765,8 +765,13 @@ def main():
     result = run_selftest([os.path.abspath(ADA), "__phone-channel-selftest", "--only", "manager-kill"],
                           capture_output=True, text=True, timeout=300)
     failed = [line for line in result.stdout.splitlines() if line.startswith("✖")]
+    # Two checks since S10: KX1 and the network-guard check NG that ends every group.
+    out_lines = result.stdout.splitlines()
     check("phone-channel-selftest: a process killed at the wipe's commit point", result.returncode == 0 and not failed
-          and "ended by SIGKILL" in result.stdout and "All 1 phone channel checks passed" in result.stdout,
+          and "ended by SIGKILL" in result.stdout
+          and any(line.startswith("✔ KX1 ") for line in out_lines)
+          and any(line.startswith("✔ NG manager-afterkill") for line in out_lines)
+          and "All 2 phone channel checks passed" in result.stdout,
           ("\n".join(failed[:6]) or (result.stdout + result.stderr).strip()[-600:]))
 
     # 3c5-quater-quater. /status never lists unknown-charge incidents; one
