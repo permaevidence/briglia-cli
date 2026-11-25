@@ -21,6 +21,9 @@ import sys
 import tempfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import break_matcher  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 LINUX_JOBS = ["-j", "2"] if sys.platform.startswith("linux") else []
 S = "TelegramConcierge/Services/"
@@ -688,8 +691,8 @@ BREAKS = [
      '        switch link.wipeForUserData() {\n        case .taken:\n',
      '        switch PhoneLinkOutcome.taken {\n        case .taken:\n', 'manager-wipe'),
     ("N2 the phone link's generation is raised after the conversation was deleted", 'WM2', PERSISTENCE,
-     ('        switch commitPhoneWipe() {\n        case .done(let note):\n            if let note { failures.append(note) }\n        case .refused(let why):\n            await restartEmailPollingAfterAbortedWipe()\n            return ["ABORTED: \\(why) — nothing was deleted"]\n        case .notKnown(let why):\n            await restartEmailPollingAfterAbortedWipe()\n            return ["ABORTED: \\(why). Nothing else was deleted; run /deleteuserdata again"]\n        }\n', '        clearConversation()\n        if !saveConversation() { failures.append("conversation file: write failed") }\n'),
-     ('', '        clearConversation()\n        if !saveConversation() { failures.append("conversation file: write failed") }\n        switch commitPhoneWipe() {\n        case .done(let note):\n            if let note { failures.append(note) }\n        case .refused(let why):\n            await restartEmailPollingAfterAbortedWipe()\n            return ["ABORTED: \\(why) — nothing was deleted"]\n        case .notKnown(let why):\n            await restartEmailPollingAfterAbortedWipe()\n            return ["ABORTED: \\(why). Nothing else was deleted; run /deleteuserdata again"]\n        }\n'), 'manager-wipe'),
+     ('        switch commitPhoneWipe() {\n        case .done(let note):\n            if let note { failures.append(note) }\n        case .refused(let why):\n            restampPhoneMediaAfterAbortedReplacement(from: mediaEpoch)\n            await restartEmailPollingAfterAbortedWipe()\n            return ["ABORTED: \\(why) — nothing was deleted"]\n        case .notKnown(let why):\n            restampPhoneMediaAfterAbortedReplacement(from: mediaEpoch)\n            await restartEmailPollingAfterAbortedWipe()\n            return ["ABORTED: \\(why). Nothing else was deleted; run /deleteuserdata again"]\n        }\n', '        clearConversation()\n        if !saveConversation() { failures.append("conversation file: write failed") }\n'),
+     ('', '        clearConversation()\n        if !saveConversation() { failures.append("conversation file: write failed") }\n        switch commitPhoneWipe() {\n        case .done(let note):\n            if let note { failures.append(note) }\n        case .refused(let why):\n            restampPhoneMediaAfterAbortedReplacement(from: mediaEpoch)\n            await restartEmailPollingAfterAbortedWipe()\n            return ["ABORTED: \\(why) — nothing was deleted"]\n        case .notKnown(let why):\n            restampPhoneMediaAfterAbortedReplacement(from: mediaEpoch)\n            await restartEmailPollingAfterAbortedWipe()\n            return ["ABORTED: \\(why). Nothing else was deleted; run /deleteuserdata again"]\n        }\n'), 'manager-wipe'),
     ("N3 a wipe is still refused while a phone's message is unconfirmed", 'WM4', LIFE,
      '        guard let link = phoneLink else { return nil }\n        return link.canWipeNow ? nil : Self.phoneWipeFilesWords\n',
      '        return phoneReplacementRefusal()\n', 'manager-wipe'),
@@ -1031,8 +1034,8 @@ BREAKS = [
     ("N103 removing a phone does not revoke its requests in flight (Codex R2)", 'AU1', SERVICE,
      '        revokeRequests { device, pairing in current[device] != pairing }\n', '', 'manager-authority'),
     ("N104 stopping the link does not revoke its requests in flight", 'AU3', SERVICE,
-     '        started = false\n        epoch += 1\n        revokeRequests { _, _ in true }\n',
-     '        started = false\n        epoch += 1\n', 'manager-authority'),
+     '        started = false\n        epoch += 1\n        endMirrors()\n        revokeRequests { _, _ in true }\n',
+     '        started = false\n        epoch += 1\n        endMirrors()\n', 'manager-authority'),
     # (Re-targeted: the check right after the settings-token wait and the
     # command entry's own check, which a settings command passes again after
     # that wait, cover for each other, so removing either alone changes
@@ -1309,8 +1312,8 @@ BREAKS = [
      '            for upload in record.uploads where !upload.gone && nowMS - upload.at > Self.sweepSeconds * 1_000 {\n',
      '            for upload in record.uploads where !upload.gone && nowMS - upload.at > Self.sweepSeconds * 1_000 * 100 {\n', 'manager-files'),
     ('N210 a swept file is never uploaded again for a phone that still owes it', 'FO5', BLOBS,
-     '            guard anyPhonePresent, !record.inline,',
-     '            guard anyPhonePresent, false, !record.inline,', 'manager-files'),
+     '            guard presentOwer(record.mid), !record.inline,',
+     '            guard presentOwer(record.mid), false, !record.inline,', 'manager-files'),
     ('N211 a file over 256 KB that no host takes goes through the relays anyway', 'FO8', BLOBS,
      '        guard sealed.stored.count <= BlossomClient.maximumInlineBytes else { return .failure(.noHost) }\n',
      '', 'manager-files'),
@@ -1387,9 +1390,9 @@ BREAKS = [
      '        if first, let audience, case .plain(let bytes) = fetched {\n',
      '        if false, first, let audience, case .plain(let bytes) = fetched {\n', 'manager-files-copy'),
     ("N236 the copy of a phone's file also goes back to the phone it came from", 'FC1', SERVICE,
-     ' && !LinkText.same($0.key.hex, sender.hex) }\n', ' }\n', 'manager-files-copy'),
+     ' && !(except.map { LinkText.same($0.hex, device.key.hex) } ?? false)\n', '\n', 'manager-files-copy'),
     ("N237 the copy of a phone's file goes to a phone paired after the file arrived", 'FC4', SERVICE,
-     '.filter { audience.audience[$0.key.hex] == $0.pairingGeneration && ', '.filter { ', 'manager-files-copy'),
+     '                audience[device.key.hex] == device.generation && ', '                true && ', 'manager-files-copy'),
     ("N238 the copy is posted to the phones of the audience as it was, not as they are now (a removed phone refuses the whole post)", 'FC5', SERVICE,
      '        let recipients = meant(current)\n',
      '        let recipients = audience.audience.keys.compactMap { try? LinkPublicKey(hex: $0) }.filter { !LinkText.same($0.hex, sender.hex) }\n',
@@ -1413,8 +1416,8 @@ BREAKS = [
     ("N244 the copy of a phone's file does not say which phone it came from", 'FC1', SERVICE,
      'typedOn: sender, to: .devices(recipients)', 'typedOn: nil, to: .devices(recipients)', 'manager-files-copy'),
     ("N245 who a copy goes to is looked at after the file was taken, not as it was handed over", 'FC4', SERVICE,
-     '            await mirrorFile(bytes, mimeType: description.mimeType, from: item, for: audience, epoch: mine)\n',
-     '            await mirrorFile(bytes, mimeType: description.mimeType, from: item, for: machine.map { Scope($0) } ?? audience, epoch: mine)\n',
+     '            startMirror(bytes, mimeType: description.mimeType, from: item, for: audience, epoch: mine)\n',
+     '            startMirror(bytes, mimeType: description.mimeType, from: item, for: machine.map { Scope($0) } ?? audience, epoch: mine)\n',
      'manager-files-copy'),
     # (S10, after chain d7fa7860) The two-argument carrier path's own guard, reached directly by savePhoneCarrier.
     ("N246 the plain carrier path takes a text during an update pause", 'RL3', PHONE,
@@ -1436,6 +1439,43 @@ BREAKS = [
     ("N251 the window's pass makes messages during a memory replacement", 'FN21', PFILES,
      "        guard !admissionPaused, !isRestoringMind, phoneIntakeIsOpen, let list = readPhoneMedia(), !list.isEmpty else { return }\n",
      "        guard !admissionPaused, phoneIntakeIsOpen, let list = readPhoneMedia(), !list.isEmpty else { return }\n", 'manager-files-in'),
+    # (S10, Codex round 1.) R1: an outgoing file and its caption are for the phones paired as it was handed
+    # over, in that wipe generation.
+    ("N252 a file sent to the app chat goes to every phone paired after its upload", 'FH2', SERVICE,
+     'to: everyone ? .everyDevice : .devices(recipients)', 'to: .everyDevice', 'manager-files-held'),
+    ("N253 what a send was for outlives a wipe", 'FH1', SERVICE,
+     '        guard linkWipe == wipe else { return [] }\n', '', 'manager-files-held'),
+    ("N254 a file's caption goes to every phone paired now", 'FH2', SERVICE,
+     '            if !still.isEmpty, still.count == now.devices.count {', '            if true {', 'manager-files-held'),
+    # R4: a URL is given out only once its accepted state is read back.
+    ("N255 a URL whose accepted state was not saved is given out", 'FO13', BLOBS,
+     '                guard acceptedOnDisk(sha, host: host, key: LinkHex.encode(key.secretBytes())) else { return .failure(.storage) }\n',
+     '', 'manager-files'),
+    # R2: the waiting list across a replacement.
+    ("N256 waiting entries of before a replacement are read again", 'MF1', PFILES,
+     '        return all.filter { ($0.epoch ?? 0) == current }', '        return all', 'manager-files-replace'),
+    ("N257 an import that stops before it replaces anything loses the waiting files", 'MF5', PFILES,
+     '        _ = writePhoneMedia(kept)\n', '', 'manager-files-replace'),
+    ("N258 an import whose waiting list could not be deleted reports full success", 'MF6', PERSISTENCE,
+     '        mindImportNote = discardPhoneMediaAfterReplacement()', '        _ = discardPhoneMediaAfterReplacement()', 'manager-files-replace'),
+    # R3: the copy is made outside the receiving queue.
+    ("N259 the copy of a phone's file is uploaded inside the receiving queue again", 'FH5', SERVICE,
+     '            startMirror(bytes, mimeType: description.mimeType, from: item, for: audience, epoch: mine)\n',
+     '            await mirrorFile(bytes, mimeType: description.mimeType, from: item, for: audience, epoch: mine)\n', 'manager-files-held'),
+    # Note 7: after the sweep, uploaded again only for a present phone that owes it.
+    ("N260 after the sweep a file is uploaded again while any phone is present", 'FC7b', SERVICE,
+     '                    self?.machine?.owers(of: mid)?.contains { owner in present.contains { LinkText.same($0, owner.hex) } } ?? false',
+     '                    !present.isEmpty', 'manager-files-copy'),
+    ("N261 every paired phone is said to owe a file", 'FC7b', "BrigliaLink/Sources/BrigliaLink/AssistantLink.swift",
+     '        return devices.filter { device in owed(to: device.key.hex).contains { OutboxEntry.belongs($0.id, to: messageID) } }.map(\\.key)',
+     '        return devices.map(\\.key)', 'manager-files-copy'),
+    # AGENTS.md: a phone's voice transcript is escaped.
+    ("N262 a phone's voice transcript reaches the model unescaped", 'FN24', PFILES,
+     'content: MarkerNeutralizer.escape(text), timestamp: phoneCarrierStamp(),', 'content: text, timestamp: phoneCarrierStamp(),', 'manager-files-in'),
+    # Note 9: doctor shows the copies.
+    ("N263 doctor leaves out the copies made and not made", 'FB13b', LIFE,
+     '        if number("copies") > 0 || number("copies_lost") > 0 {', '        if false {', 'host-blobs'),
+
 ]
 
 
@@ -1488,7 +1528,10 @@ def main():
     ap.add_argument("--only")
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--check-anchors", action="store_true")
+    ap.add_argument("--matcher-selftest", action="store_true")
     args = ap.parse_args()
+    if args.matcher_selftest:
+        return break_matcher.run_matcher_selftest()
     labels = [b[0].split()[0] for b in BREAKS]
     assert len(labels) == len(set(labels)), "duplicate break labels"
     if args.check_anchors:
@@ -1513,6 +1556,8 @@ def main():
     shutil.copytree(ROOT / "BrigliaLink", tree / "BrigliaLink")
     scratch = Path(args.keep_build) if args.keep_build else work / "build"
     failures = executed = 0
+    kinds = {}
+    preconditions = break_matcher.precondition_lines(ROOT, ["TelegramConcierge/CLI/PhoneChannelSelftest*.swift"])
     try:
         binary = build(tree, scratch)
         for group in sorted({b[5] for b in wanted}):
@@ -1526,21 +1571,31 @@ def main():
             original = mutate(tree, rel, old, new)
             try:
                 binary = build(tree, scratch)
-                try:
-                    r = selftest(binary, work, group, stop_after=check)
-                except subprocess.TimeoutExpired:
+                verdict = None
+                out = ""
+                for attempt in (1, 2):
+                    try:
+                        r = selftest(binary, work, group, stop_after=check)
+                    except subprocess.TimeoutExpired:
+                        verdict = "hung"
+                        break
+                    out = r.stdout + r.stderr
+                    verdict = break_matcher.judge(out, r.returncode, check, preconditions)
+                    if verdict != "inconclusive":
+                        break
+                    print(f"  … {label}: inconclusive (a setup guard failed), attempt {attempt}", flush=True)
+                executed += 1
+                if verdict == "hung":
                     print(f"✖ {label}: the selftest hung (timeout)", flush=True)
                     failures += 1
-                    executed += 1
                     continue
-                out = r.stdout + r.stderr
-                named = any(line.startswith("✖ " + check + " ") for line in out.splitlines())
-                executed += 1
-                if r.returncode != 0 and named:
-                    print(f"✔ caught: {label}  [{check}]", flush=True)
+                kinds[verdict] = kinds.get(verdict, 0) + 1
+                if verdict in ("assertion", "precondition"):
+                    print(f"✔ caught: {label}  [{check}]" + ("  (on a precondition line)" if verdict == "precondition" else ""), flush=True)
                 else:
                     failures += 1
-                    print(f"✖ NOT caught: {label}  [{check}] (exit {r.returncode}, named check failed: {named})", flush=True)
+                    why = "INCONCLUSIVE twice: a setup guard failed" if verdict == "inconclusive" else "NOT caught"
+                    print(f"✖ {why}: {label}  [{check}] (exit {r.returncode})", flush=True)
                     if args.verbose:
                         print(out[-2500:])
             except RuntimeError as e:
@@ -1549,7 +1604,7 @@ def main():
                 print(f"✖ {label}: {str(e)[:1500]}", flush=True)
             finally:
                 (tree / rel).write_text(original, encoding="utf-8")
-        print(f"\n{executed - failures}/{executed} deliberate breaks caught", flush=True)
+        break_matcher.report(executed, failures, kinds)
         return 1 if failures else 0
     finally:
         if not args.keep_build:

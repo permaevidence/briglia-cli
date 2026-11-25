@@ -28,6 +28,9 @@ import sys
 import tempfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import break_matcher  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 HOST = ROOT / "TelegramConcierge" / "CLI" / "PhoneLinkSelftest.swift"   # copied to Host/ in the scratch package
 SRC = "BrigliaLink/Sources/BrigliaLink/"
@@ -646,9 +649,12 @@ def main():
     ap.add_argument("--only")
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--check-anchors", action="store_true")
+    ap.add_argument("--matcher-selftest", action="store_true")
     ap.add_argument("--keep")
     ap.add_argument("--swiftpm-flag", action="append", default=[])
     args = ap.parse_args()
+    if args.matcher_selftest:
+        return break_matcher.run_matcher_selftest()
     SWIFTPM_FLAGS.extend(args.swiftpm_flag)
     labels = [b[0].split()[0] for b in BREAKS]
     assert len(labels) == len(set(labels)), "duplicate break labels"
@@ -690,6 +696,8 @@ def main():
         "crypto_product": ' .product(name: "Crypto", package: "swift-crypto"),' if linux else "",
     })
     failures = executed = 0
+    kinds = {}
+    preconditions = break_matcher.precondition_lines(ROOT, ["BrigliaLink/Sources/BrigliaLink/SelfCheck*.swift", "TelegramConcierge/CLI/PhoneLinkSelftest*.swift"])
     try:
         binary = build(tree)
         groups = sorted({b[5] for b in BREAKS})
@@ -715,21 +723,32 @@ def main():
                 continue
             try:
                 binary = build(tree)
-                try:
-                    r = selftest(binary, tree, group)
-                except subprocess.TimeoutExpired:
+                verdict = None
+                out = ""
+                for attempt in (1, 2):
+                    try:
+                        r = selftest(binary, tree, group)
+                    except subprocess.TimeoutExpired:
+                        verdict = "hung"
+                        break
+                    out = r.stdout + r.stderr
+                    # (R5: `✖ <check> ` with its space; a setup failure is
+                    # inconclusive, never caught.)
+                    verdict = break_matcher.judge(out, r.returncode, check, preconditions)
+                    if verdict != "inconclusive":
+                        break
+                    print(f"  … {label}: inconclusive (a setup guard failed), attempt {attempt}", flush=True)
+                if verdict == "hung":
                     failures += 1
                     print(f"✖ {label}: the selftest hung (timeout)", flush=True)
                     continue
-                out = r.stdout + r.stderr
-                named = [line for line in out.splitlines() if line.startswith("✖ " + check)]
-                if r.returncode != 0 and named:
-                    print(f"✔ caught: {label}  [{check}]", flush=True)
-                    if args.verbose:
-                        print("    " + named[0][:200])
+                kinds[verdict] = kinds.get(verdict, 0) + 1
+                if verdict in ("assertion", "precondition"):
+                    print(f"✔ caught: {label}  [{check}]" + ("  (on a precondition line)" if verdict == "precondition" else ""), flush=True)
                 else:
                     failures += 1
-                    print(f"✖ NOT caught: {label}  [{check}] (exit {r.returncode}, named check failed: {bool(named)})", flush=True)
+                    why = "INCONCLUSIVE twice: a setup guard failed" if verdict == "inconclusive" else "NOT caught"
+                    print(f"✖ {why}: {label}  [{check}] (exit {r.returncode})", flush=True)
                     if args.verbose:
                         print(out[-2500:])
             except RuntimeError as e:
@@ -742,7 +761,7 @@ def main():
                     (tree / rel).unlink()
                 else:
                     (tree / rel).write_text(original, encoding="utf-8")
-        print(f"\n{executed - failures}/{executed} deliberate breaks caught", flush=True)
+        break_matcher.report(executed, failures, kinds)
         return 1 if failures else 0
     finally:
         if not args.keep:
