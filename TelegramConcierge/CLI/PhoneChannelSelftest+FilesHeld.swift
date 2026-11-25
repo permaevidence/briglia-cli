@@ -7,13 +7,13 @@ import Foundation
 // until the check lets it go, so the link can change in between: a wipe, a
 // phone paired, a phone paired again under the same key, a phone removed
 // (R1). Every blob request goes to fake hosts on the loopback interface.
-// FH3 checks the recipient rule itself: a key paired again under the same
-// key cannot be made inside one upload (see there).
+// FH3 checks the recipient rule itself: a same-key re-pairing is not made
+// live here (see there).
 
 extension PhoneManagerLab {
     /// A phone paired the way `pair` does it, without becoming the lab's
     /// first phone.
-    private func fhPhone(_ manager: ConversationManager) async -> TransportPhone? {
+    func fhPhone(_ manager: ConversationManager) async -> TransportPhone? {
         let reports = TransportReports()
         var configuration = PhoneSimulator.Configuration()
         configuration.tickMilliseconds = 40
@@ -36,7 +36,7 @@ extension PhoneManagerLab {
         return await transportEventually { await phone.simulator.snapshot().reconciled }
     }
 
-    private func fhHold(_ hosts: [FakeBlobHost], _ on: Bool) {
+    func fhHold(_ hosts: [FakeBlobHost], _ on: Bool) {
         for host in hosts { host.faults.holdUploads = on }
     }
 
@@ -122,9 +122,10 @@ extension PhoneManagerLab {
 
         // FH3: a phone paired again under the same key is a new pairing,
         // not the one the file was for. (The link refuses a key it retired
-        // until 256 later removals have pushed it off the retired list, so
-        // this cannot be made to happen inside one upload: the rule itself
-        // is checked, on the function both sends use.)
+        // until 256 later removals have pushed it off the retired list, a
+        // protocol bound rather than a proof that it can never happen during
+        // an upload; it is not made live here: the rule itself is checked,
+        // on the function both sends use.)
         do {
             var entropy = SystemEntropy()
             let a = LinkSecretKey.generate(entropy: &entropy).publicKey

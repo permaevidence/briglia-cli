@@ -81,7 +81,7 @@ extension PhoneManagerLab {
             return candidates.contains { FileManager.default.isExecutableFile(atPath: $0) }
         }
         let canArchive = archiveTool("zip") && archiveTool("unzip")
-        if !canArchive { print("· MF1, MF2, MF3, MF5 and MF6 not run: zip and unzip are not installed here (a Mind archive cannot be made or opened)") }
+        if !canArchive { print("· MF1, MF2, MF3, MF5, MF6 and MF10 not run: zip and unzip are not installed here (a Mind archive cannot be made or opened)") }
 
         // MF1: an import whose deletion of the list fails (the list stays,
         // readable). The old entry is not turned into a message by the
@@ -205,5 +205,110 @@ extension PhoneManagerLab {
                       before && waiting && text.arrived && text.joined, "outcome \(outcome) waiting \(waiting) text \(text)")
             await endSection()
         }
+
+        // MF7, MF8 (Codex round 2): /deleteuserdata whose phone wipe may
+        // have committed (WM10's fault: the save of the raised generation
+        // takes effect, reports a failure and cannot be read back). The wipe
+        // aborts with its outcome not known; the photo that waited is not
+        // made to wait again. Once the files can be read the link recovers
+        // at the raised generation. MF7 runs the window, MF8 sends the text
+        // it waited for (apart, so that the window cannot use the entry up
+        // and hide the join).
+        await mfNotKnown("MF7", of: "ab00000000000007", seed: 77, bases: bases, text: false)
+        await mfNotKnown("MF8", of: "ab00000000000008", seed: 78, bases: bases, text: true)
+
+        // MF9 (control): the save of the raised generation fails with the
+        // file as it was: the wipe is definitely refused, nothing changed,
+        // and the photo still waits; its text joins it.
+        do {
+            let manager = await fresh()
+            guard let phone = await pair(manager), let service = manager.phoneLink else { log.check("MF9p a phone paired", false); return }
+            let of = "ab00000000000009"
+            guard await mfBuffer(manager, phone, of: of, seed: 79, hosts: bases) != nil else { log.check("MF9p a photo waits for its text", false); return }
+            service.diskForTesting.failNextSaveForTesting(of: Self.pairingsFile, .before)
+            let first = await manager.deleteAllMemory()
+            let refused = aborted(first) && (first.first ?? "").contains("nothing was deleted") && !(first.first ?? "").contains("could not confirm")
+            let calm = await transportEventually { service.snapshot().pause == nil }
+            let unchanged = service.snapshot().wipeGeneration == 0
+            let waiting = manager.readPhoneMedia()?.contains { $0.of == of } == true
+            let text = await mfText(manager, phone, "MF9 the text the photo waited for", of: of)
+            log.check("MF9 (control) /deleteuserdata whose phone wipe is definitely refused (the generation's save failed with the file as it was): nothing is changed, the photo still waits, and its text comes and joins it",
+                      refused && calm && unchanged && waiting && text.arrived && text.joined,
+                      "first \(first) calm \(calm) unchanged \(unchanged) waiting \(waiting) text \(text)")
+            await endSection()
+        }
+
+        // MF10 (Codex round 2, question 3): a copy of a phone's file for the
+        // other phone, held in its upload across a Mind import. The import
+        // does not end it (it leaves the phone link as it was): once its
+        // upload is let go the copy reaches the phone it was meant for, the
+        // wipe generation is the same, and nothing of it re-enters the
+        // imported conversation.
+        if canArchive {
+            let phoneHosts = await flHosts(1)
+            guard let phoneHost = phoneHosts.first else { log.check("SETUP-MF10 a fake host for the phone", false); return }
+            defer { Task { await phoneHost.stop() } }
+            let manager = await fresh()
+            guard let sender = await pair(manager), let other = await fhPhone(manager), let service = manager.phoneLink else {
+                log.check("MF10p two phones paired", false); return
+            }
+            manager._testSeedHistory([h.user("MF10 typed in the terminal")])
+            let archive = mfScratch("mf10")
+            defer { try? FileManager.default.removeItem(at: archive) }
+            try? await MindExportService.shared.exportMind(to: archive)
+            let held = hosts[0].heldUploads
+            fhHold(hosts, true)
+            defer { fhHold(hosts, false) }
+            h.server.script([MidturnHarness.chatText("MF10 answered")])
+            _ = try? await sender.simulator.sendFile(flFile(4_000, seed: 80), mimeType: "application/pdf", name: "MF10.pdf", hosts: [phoneHost.base], client: flClient)
+            let copying = await transportEventually { hosts[0].heldUploads > held }
+            _ = await manager._testAwaitIdle()
+            let generation = service.snapshot().wipeGeneration
+            let outcome = await manager.performMindImport(from: archive)
+            var imported = false
+            if case .success = outcome { imported = true }
+            let afterImport = manager._testMessages.count
+            let inFlight = service.mirrorsInFlightForTesting
+            fhHold(hosts, false)
+            await service.awaitMirrorsForTesting()
+            let copied = await transportEventually { await other.simulator.shownFiles().filter { $0.name == "MF10.pdf" }.count == 1 }
+            await transportPause(0.5)
+            _ = await manager._testAwaitIdle()
+            let reentered = manager._testMessages.count != afterImport
+                || manager._testMessages.contains { !$0.documentFileNames.isEmpty || !$0.imageFileNames.isEmpty }
+            log.check("MF10 a copy for the other phone held in its upload across a Mind import: the import does not end it; let go, it reaches the phone it was meant for, the wipe generation is unchanged and nothing of it re-enters the imported conversation",
+                      copying && imported && inFlight >= 1 && copied && service.snapshot().wipeGeneration == generation && !reentered,
+                      "copying \(copying) outcome \(outcome) inFlight \(inFlight) copied \(copied) generation \(generation)→\(service.snapshot().wipeGeneration) reentered \(reentered)")
+            await endSection()
+        }
+    }
+
+    /// MF7 and MF8: the wipe's outcome not known, then the files readable.
+    private func mfNotKnown(_ tag: String, of: String, seed: UInt8, bases: [String], text: Bool) async {
+        let manager = await fresh()
+        guard let phone = await pair(manager), let service = manager.phoneLink else { log.check("\(tag)p a phone paired", false); return }
+        guard let entry = await mfBuffer(manager, phone, of: of, seed: seed, hosts: bases) else { log.check("\(tag)p a photo waits for its text", false); return }
+        let disk = service.diskForTesting
+        disk.failNextSaveForTesting(of: Self.pairingsFile, .after, thenUnreadable: true)
+        let first = await manager.deleteAllMemory()
+        let notKnown = aborted(first) && (first.first ?? "").contains("could not confirm")
+        disk.setUnreadableForTesting(Self.pairingsFile, false)
+        let recovered = await transportEventually { service.snapshot().pause == nil && service.snapshot().wipeGeneration == 1 }
+        if !text {
+            await mfExpire(manager)
+            let promoted = mfHolds(manager, entry)
+            let waiting = manager.readPhoneMedia()?.contains { $0.carrier == entry.carrier } ?? true
+            log.check("\(tag) /deleteuserdata whose phone wipe may have committed (saved, a failure reported, not readable back): the photo that waited is not made to wait again; once the link recovers at the raised generation the window's pass never turns it into a message",
+                      notKnown && recovered && !promoted && !waiting,
+                      "first \(first) recovered \(recovered) promoted \(promoted) waiting \(waiting)")
+        } else {
+            let erased = await transportEventually { self.erasures(phone) >= 1 }
+            let said = await mfText(manager, phone, "\(tag) a text of the new generation naming the old photo", of: of)
+            let promoted = mfHolds(manager, entry)
+            log.check("\(tag) /deleteuserdata whose phone wipe may have committed: after the link recovers at the raised generation, a text of the new generation that names the old photo's item comes alone, without the old photo",
+                      notKnown && recovered && erased && said.arrived && !said.joined && !promoted,
+                      "first \(first) recovered \(recovered) erased \(erased) text \(said) promoted \(promoted)")
+        }
+        await endSection()
     }
 }
