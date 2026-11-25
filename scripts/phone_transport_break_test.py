@@ -44,7 +44,11 @@ EVENTS = "BrigliaLink/Sources/BrigliaLink/RelayEvents.swift"
 
 SUPPORT = C + "PhoneTransportSelftest+Support.swift"
 
-TRANSPORT = [ENDPOINT, LINE, SET, SERVER, SIM]
+# S10: PhoneSimulator.swift uses BlossomClient and the transport selftest sets
+# BlobHTTP.networkGuard (BlobTransport.swift), so both are part of the build.
+BLOB = S + "BlobTransport.swift"
+BLOSSOM = S + "BlossomClient.swift"
+TRANSPORT = [ENDPOINT, LINE, SET, SERVER, SIM, BLOB, BLOSSOM]
 HOST = [COMMAND] + [C + name for name in (
     "PhoneTransportSelftest.swift", "PhoneTransportSelftest+Support.swift", "PhoneTransportSelftest+Socket.swift",
     "PhoneTransportSelftest+Publish.swift", "PhoneTransportSelftest+Link.swift", "PhoneTransportSelftest+Sim.swift",
