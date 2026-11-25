@@ -244,6 +244,8 @@ struct PhoneSimCommand: AsyncParsableCommand {
             .init("stored", .integer(snapshot.storedThrough)), .init("unanswered", .integer(Int64(snapshot.unanswered))),
             .init("relays", .integer(Int64(snapshot.relaysUp))), .init("sessions", .integer(Int64(snapshot.sessions))),
             .init("erase", .bool(snapshot.mustErase)), .init("indeterminate", .bool(snapshot.indeterminate)),
+            // Whether this process runs with the blob network guard on.
+            .init("blobGuard", .bool(BlobHTTP.networkGuard)),
         ])
     }
 

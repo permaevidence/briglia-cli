@@ -44,6 +44,13 @@ struct PhoneMediaEntry: Codable, Equatable {
     var at: Double
     var images: [File]
     var documents: [File]
+    /// (Codex S10 round 1, R2.) The replacement epoch (`ReplacementEpoch`)
+    /// it was written in. A Mind import and `/deleteuserdata` advance the
+    /// epoch, durably, before they replace anything: an entry of an earlier
+    /// epoch refers to folders that were replaced, and is never read again,
+    /// whether or not the list could be deleted afterwards (and after a
+    /// restart). Absent: written before this field existed, read as 0.
+    var epoch: Int?
 }
 
 extension ConversationManager {
@@ -56,13 +63,37 @@ extension ConversationManager {
 
     var phoneMediaURL: URL { appFolder.appendingPathComponent(Self.phoneMediaFileName) }
 
-    /// The waiting files; nil when the file cannot be read (never "none").
+    /// The waiting files of this replacement epoch; nil when the file, or
+    /// the epoch, cannot be read (never "none"). Entries of an earlier
+    /// epoch are left out: they are what a replacement left behind.
     func readPhoneMedia() -> [PhoneMediaEntry]? {
+        guard let all = readPhoneMediaAll() else { return nil }
+        guard !all.isEmpty else { return [] }
+        guard let current = try? ReplacementEpoch.read() else { return nil }
+        return all.filter { ($0.epoch ?? 0) == current }
+    }
+
+    /// Every entry of the file, whatever its epoch.
+    private func readPhoneMediaAll() -> [PhoneMediaEntry]? {
         var information = stat()
         if lstat(phoneMediaURL.path, &information) != 0 { return errno == ENOENT ? [] : nil }
         guard let data = try? Data(contentsOf: phoneMediaURL),
               let list = try? JSONDecoder().decode([PhoneMediaEntry].self, from: data) else { return nil }
         return list
+    }
+
+    /// An import that stopped before it replaced anything advanced the epoch
+    /// all the same: the files that waited in the epoch before it (`from`)
+    /// still wait, so their entries move to the current epoch. Best effort:
+    /// if this cannot be written they are not read again (the safe side).
+    func restampPhoneMediaAfterAbortedReplacement(from previous: Int?) {
+        guard let previous, let all = readPhoneMediaAll(), !all.isEmpty, let current = try? ReplacementEpoch.read(), current != previous else { return }
+        let kept = all.filter { ($0.epoch ?? 0) == previous }.map { entry -> PhoneMediaEntry in
+            var moved = entry
+            moved.epoch = current
+            return moved
+        }
+        _ = writePhoneMedia(kept)
     }
 
     func writePhoneMedia(_ list: [PhoneMediaEntry]) -> Bool {
@@ -115,7 +146,10 @@ extension ConversationManager {
             case .failed(let notice):
                 return PhoneFileOutcome(outcome: .saved(.refused(code: "transcription")), notice: notice)
             case .transcribed(let text):
-                let message = Message(id: carrier, role: .user, content: text, timestamp: phoneCarrierStamp(), originChannel: PhoneLinkService.address)
+                // (AGENTS.md: a transcript is untrusted-derived text.)
+                let message = Message(
+                    id: carrier, role: .user, content: MarkerNeutralizer.escape(text), timestamp: phoneCarrierStamp(),
+                    originChannel: PhoneLinkService.address)
                 let accepted = await acceptPhoneMessage(message)
                 return PhoneFileOutcome(outcome: accepted.outcome, notice: nil, first: accepted.first)
             }
@@ -141,9 +175,10 @@ extension ConversationManager {
             if messages.contains(where: { $0.id == carrier }) || pendingMidTurnMessages.contains(where: { $0.id == carrier }) {
                 return PhoneFileOutcome(outcome: .saved(.message), notice: nil)
             }
+            guard let epoch = try? ReplacementEpoch.read() else { return PhoneFileOutcome(outcome: .uncertain, notice: nil) }
             list.append(PhoneMediaEntry(
                 carrier: file.carrierID, device: file.device, of: of, at: Date().timeIntervalSince1970,
-                images: images, documents: documents))
+                images: images, documents: documents, epoch: epoch))
             guard writePhoneMedia(list) else {
                 // Read back: in the file or not. (In it: this call put it
                 // there, since the list did not hold it before.)
@@ -233,9 +268,14 @@ extension ConversationManager {
     /// Nil when done (or nothing was there), else what could not be done.
     func discardPhoneMediaAfterReplacement() -> String? {
         phoneMediaClaimed.removeAll()
+        if Self.phoneMediaDiscardFaultForTesting { return "phone app: the list of files waiting for their text could not be deleted" }
         if unlink(phoneMediaURL.path) != 0, errno != ENOENT { return "phone app: the list of files waiting for their text could not be deleted" }
         return nil
     }
+
+    /// (Selftests only.) The deletion of the waiting list fails and the
+    /// list stays as it was, readable (Codex S10 round 1, R2).
+    nonisolated(unsafe) static var phoneMediaDiscardFaultForTesting = false
 
     /// Whether a file of a phone waits for its text (the carrier lookup of
     /// plan §4.7 item 11): found, absent, or not known.

@@ -458,6 +458,9 @@ class ConversationManager: ObservableObject {
     /// (`phone-media.json`): in memory, so that a text and the window's
     /// pass never take the same file twice in this process.
     var phoneMediaClaimed: Set<String> = []
+    /// (Phone channel S10, R2.) What the last Mind import could not finish
+    /// tidying (said with its success), nil when nothing.
+    var mindImportNote: String?
     /// Until this process has written or recovered the mid-turn queue
     /// file, that file is ahead of memory: it holds what an earlier
     /// process queued. Read by `lookupPhoneCarrier`,

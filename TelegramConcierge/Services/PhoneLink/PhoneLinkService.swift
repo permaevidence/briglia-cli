@@ -402,6 +402,30 @@ final class PhoneLinkService: ChatChannel {
             audience = [:]
             for device in link.devices { audience[device.key.hex] = device.pairingGeneration }
         }
+
+        /// The phones of `link` this scope still names (Codex S10 round 1,
+        /// R1): see `PhoneLinkService.stillScoped`.
+        func still(in link: AssistantLink, except: LinkPublicKey? = nil) -> [LinkPublicKey] {
+            PhoneLinkService.stillScoped(
+                wipe: wipe, audience: audience, linkWipe: link.wipeGeneration,
+                devices: link.devices.map { ($0.key, $0.pairingGeneration) }, except: except)
+        }
+    }
+
+    /// The phones a scope taken earlier still names now: each one paired
+    /// then and still paired under the same pairing generation (a key
+    /// removed and paired again is a new pairing, and is not named), minus
+    /// `except`. None at all once the wipe generation moved: what was for
+    /// the link before a wipe is not written after it.
+    nonisolated static func stillScoped(
+        wipe: Int64, audience: [String: Int64], linkWipe: Int64, devices: [(key: LinkPublicKey, generation: Int64)], except: LinkPublicKey? = nil
+    ) -> [LinkPublicKey] {
+        guard linkWipe == wipe else { return [] }
+        return devices
+            .filter { device in
+                audience[device.key.hex] == device.generation && !(except.map { LinkText.same($0.hex, device.key.hex) } ?? false)
+            }
+            .map(\.key)
     }
 
     /// A text the host keeps to write later. `scope` is nil only while it
@@ -545,6 +569,12 @@ final class PhoneLinkService: ChatChannel {
     /// copies that could not be made (plan §5.2; see `mirrorFile`).
     private var filesMirrored = 0
     private var fileMirrorsLost = 0
+    /// (Codex S10 round 1, R3.) The copies being made for the other phones:
+    /// each its own task, outside the receiving queue, so its upload never
+    /// holds back what the phones send next. Ended by `stop` and by a wipe;
+    /// a copy that ends early leaves its upload record for the tick.
+    private var mirrors: [Int: Task<Void, Never>] = [:]
+    private var mirrorSerial = 0
 
     var blobClient: BlossomClient {
         var client = BlossomClient(endpoint: configuration.blobEndpoint, group: loop)
@@ -590,6 +620,7 @@ final class PhoneLinkService: ChatChannel {
     func stop() async {
         started = false
         epoch += 1
+        endMirrors()
         revokeRequests { _, _ in true }
         pause = .stopped
         ticker?.cancel()
@@ -868,6 +899,26 @@ final class PhoneLinkService: ChatChannel {
         }
         guard data.count <= BlossomClient.maximumFileBytes else { try refuse(.tooLarge) }
         guard usable(), let link = machine, !link.devices.isEmpty, let hosts = blobHosts else { try refuse(.notNow) }
+        // (Codex S10 round 1, R1.) Who the file is for is fixed now, before
+        // the upload: the phones paired now, in this wipe generation. After
+        // the upload the entry, its caption and a notice that names it go
+        // only to those of them still paired under the same pairing, and
+        // to none after a wipe.
+        let scope = Scope(link)
+        func tell(_ text: String, role: LinkEnvelope.Role) {
+            guard usable(), let now = machine else { return }
+            let still = scope.still(in: now)
+            if !still.isEmpty, still.count == now.devices.count {
+                try? deliver(text, role: role, only: nil)
+            } else {
+                for key in still { try? deliver(text, role: role, only: key) }
+            }
+        }
+        func refuseAfterUpload(_ why: FileRefusal) throws -> Never {
+            refusedSends += 1
+            tell("⚠️ I couldn't send \(label) to the app: \(why).", role: .notice)
+            throw why
+        }
         let sealed: BlobCipher.Sealed
         do {
             sealed = try BlobCipher.seal([UInt8](data), entropy: &entropy)
@@ -879,34 +930,42 @@ final class PhoneLinkService: ChatChannel {
         let sent = await blobs.send(sealed, mid: mid, hosts: hosts, client: blobClient, now: { self.clock.now().milliseconds })
         let body: LinkEnvelope.Body
         switch sent {
-        case .failure(.noHost): try refuse(.noHost)
-        case .failure(.storage): try refuse(.notNow)
+        case .failure(.noHost): try refuseAfterUpload(.noHost)
+        case .failure(.storage): try refuseAfterUpload(.notNow)
         case .success(.uploaded(let urls)):
             body = .file(BlobCipher.description(of: sealed, url: urls[0], fallbackURLs: Array(urls.dropFirst()), mimeType: mimeType))
         case .success(.inline):
             body = .inlineFile(BlobCipher.description(of: sealed, url: DirectMessage.inlineURL, mimeType: mimeType), BlobCipher.base64(sealed.stored))
         }
-        // The link may have changed while the file was uploaded.
-        guard started, mine == epoch else { try refuse(.notNow) }
+        // The link may have changed while the file was uploaded. (Whatever
+        // is not posted leaves its record: the tick deletes what reached a
+        // host, since no entry holds it.)
+        guard started, mine == epoch else { try refuseAfterUpload(.notNow) }
         if hasKept { flush() }
-        guard !hasKept, usable(), var current = machine, !current.devices.isEmpty else { try refuse(.notNow) }
+        guard !hasKept, usable(), var current = machine else { try refuseAfterUpload(.notNow) }
+        let recipients = scope.still(in: current)
+        guard !recipients.isEmpty else {
+            outdatedSends += 1
+            try refuseAfterUpload(.notNow)
+        }
+        // Every phone paired now is one it was for: the entry is for every
+        // phone, as before. Otherwise it is for exactly those.
+        let everyone = recipients.count == current.devices.count
         let failuresBefore = disk.failedSaves
         do {
             let effects = try current.post(
-                body, role: .assistant, to: .everyDevice, now: clock.now(), entropy: &entropy, messageID: mid,
-                fileName: name.map(Self.wireFileName), fileClass: fileClass)
+                body, role: .assistant, to: everyone ? .everyDevice : .devices(recipients), now: clock.now(), entropy: &entropy,
+                messageID: mid, fileName: name.map(Self.wireFileName), fileClass: fileClass)
             machine = current
             run(effects)
         } catch {
             machine = current
             if disk.failedSaves != failuresBefore { recoverSoon = true }
-            // (The record stays: the tick deletes what reached a host,
-            // since no entry holds it.)
-            try refuse(.notNow)
+            try refuseAfterUpload(.notNow)
         }
         filesSent += 1
         if case .inlineFile = body { filesInline += 1 }
-        if let caption, !caption.isEmpty { try? deliver(caption, role: .assistant, only: nil) }
+        if let caption, !caption.isEmpty { tell(caption, role: .assistant) }
     }
 
     /// A name the `name` tag may carry: the last path component, control
@@ -1159,6 +1218,8 @@ final class PhoneLinkService: ChatChannel {
         do {
             let effects = try link.wipe(now: clock.now(), entropy: &entropy)
             machine = link
+            // (R3: a copy being made is for the link before the wipe.)
+            endMirrors()
             // (Stage S8: nothing admitted before the wipe acts after it.)
             revokeRequests { _, _ in true }
             run(effects)
@@ -2296,8 +2357,36 @@ final class PhoneLinkService: ChatChannel {
         run(effects)
         if let notice { try? deliver(notice, role: .notice, only: item.device) }
         if first, let audience, case .plain(let bytes) = fetched {
-            await mirrorFile(bytes, mimeType: description.mimeType, from: item, for: audience, epoch: mine)
+            startMirror(bytes, mimeType: description.mimeType, from: item, for: audience, epoch: mine)
         }
+    }
+
+    /// (R3.) The copy is made by a task of its own: the receiving queue goes
+    /// on at once (the text of a photo is taken while the photo's copy is
+    /// still uploading, so the other phones may see the text's copy first).
+    /// Who it is for, and that it is the file's first acceptance, were
+    /// fixed above; the epoch and the wipe generation are looked at again
+    /// after the upload, and a kept text is never overtaken (the copy is
+    /// dropped and counted instead).
+    private func startMirror(_ bytes: [UInt8], mimeType: String, from item: LinkInboundItem, for audience: Scope, epoch mine: Int) {
+        mirrorSerial += 1
+        let serial = mirrorSerial
+        mirrors[serial] = Task { [weak self] in
+            await self?.mirrorFile(bytes, mimeType: mimeType, from: item, for: audience, epoch: mine)
+            self?.mirrors[serial] = nil
+        }
+    }
+
+    /// Ends every copy being made (`stop`, a wipe). A copy cancelled in its
+    /// upload posts nothing; its record stays for the tick.
+    private func endMirrors() {
+        for task in mirrors.values { task.cancel() }
+    }
+
+    /// Selftests: the copies being made, and a wait for them.
+    var mirrorsInFlightForTesting: Int { mirrors.count }
+    func awaitMirrorsForTesting() async {
+        while let next = mirrors.values.first { await next.value }
     }
 
     /// The copy of a file a phone sent, for the assistant's other phones
@@ -2326,11 +2415,7 @@ final class PhoneLinkService: ChatChannel {
         _ bytes: [UInt8], mimeType: String, from item: LinkInboundItem, for audience: Scope, epoch mine: Int
     ) async {
         let sender = item.device
-        func meant(_ link: AssistantLink) -> [LinkPublicKey] {
-            link.devices
-                .filter { audience.audience[$0.key.hex] == $0.pairingGeneration && !LinkText.same($0.key.hex, sender.hex) }
-                .map { $0.key }
-        }
+        func meant(_ link: AssistantLink) -> [LinkPublicKey] { audience.still(in: link, except: sender) }
         guard let before = machine, before.wipeGeneration == audience.wipe, !meant(before).isEmpty else { return }
         guard let hosts = blobHosts, let sealed = try? BlobCipher.seal(bytes, entropy: &entropy) else {
             fileMirrorsLost += 1
@@ -2350,8 +2435,9 @@ final class PhoneLinkService: ChatChannel {
         case .success(.inline):
             body = .inlineFile(BlobCipher.description(of: sealed, url: DirectMessage.inlineURL, mimeType: mimeType), BlobCipher.base64(sealed.stored))
         }
-        // The link may have changed while the copy was uploaded.
-        guard started, mine == epoch else {
+        // The link may have changed while the copy was uploaded (or the
+        // copy was ended).
+        guard started, mine == epoch, !Task.isCancelled else {
             fileMirrorsLost += 1
             return
         }
@@ -2387,12 +2473,18 @@ final class PhoneLinkService: ChatChannel {
     /// that waited too long for their text go on alone. Never two at once.
     private func upkeepFiles() {
         guard blobUpkeep == nil, started, usable(), let link = machine else { return }
-        let present = link.devices.contains { isConnected($0.key) }
+        // The phones present as the pass starts (as before): a file is
+        // uploaded again after the sweep only for one of them that owes it.
+        let present = link.devices.filter { isConnected($0.key) }.map(\.key.hex)
         let client = blobClient
         blobUpkeep = Task { [weak self] in
             guard let self else { return }
-            await self.blobs.tick(owes: { [weak self] mid in self?.machine?.owes(messageID: mid) }, anyPhonePresent: present,
-                                  client: client, now: { self.clock.now().milliseconds })
+            await self.blobs.tick(
+                owes: { [weak self] mid in self?.machine?.owes(messageID: mid) },
+                presentOwer: { [weak self] mid in
+                    self?.machine?.owers(of: mid)?.contains { owner in present.contains { LinkText.same($0, owner.hex) } } ?? false
+                },
+                client: client, now: { self.clock.now().milliseconds })
             await self.carriers?.phoneFilesTick()
             self.blobUpkeep = nil
         }

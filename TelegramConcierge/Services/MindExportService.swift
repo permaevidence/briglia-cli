@@ -239,6 +239,13 @@ actor MindExportService {
     /// Phase 2 — apply a validated staged Mind: the destructive replacement
     /// of current data. Call only once the import is committed (producers
     /// quiescent, pre-import outputs discarded).
+    /// (Selftests only.) `applyStagedMind` throws once the app-support
+    /// files and folders are replaced (Codex S10 round 1, R2).
+    nonisolated(unsafe) static var failAfterFoldersForTesting = false
+    struct MindApplyFault: Error, LocalizedError {
+        var errorDescription: String? { "injected apply failure after the folders were replaced" }
+    }
+
     func applyStagedMind(_ staged: StagedMind) throws {
         let tempDir = staged.tempDir
         let config = staged.config
@@ -274,6 +281,10 @@ actor MindExportService {
         ] {
             try restoreDirectory(named: folderName, from: tempDir, to: appFolder)
         }
+
+        // (Selftests only: an apply that fails once the folders are
+        // replaced, a partly applied import.)
+        if Self.failAfterFoldersForTesting { throw MindApplyFault() }
 
         // 4. Restore home-backed memory stores.
         try restoreDirectory(named: "subagent_sessions", from: tempDir, to: homeFolder)

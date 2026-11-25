@@ -589,6 +589,15 @@ public struct AssistantLink {
         return outbox.entries.contains { OutboxEntry.belongs($0.id, to: messageID) }
     }
 
+    /// The paired phones that still owe an entry of `messageID` (or of a
+    /// part of it); nil when not known. (Stage S10, Codex round 1 note 7:
+    /// a file is uploaded again after the sweep only for a phone that still
+    /// owes it.)
+    public func owers(of messageID: String) -> [LinkPublicKey]? {
+        guard phase == .ready else { return nil }
+        return devices.filter { device in owed(to: device.key.hex).contains { OutboxEntry.belongs($0.id, to: messageID) } }.map(\.key)
+    }
+
     public func removalGate() -> RemovalGate {
         guard phase == .ready else { return .unknown }
         var ids: [String] = []

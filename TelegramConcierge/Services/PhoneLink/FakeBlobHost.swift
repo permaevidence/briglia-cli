@@ -31,6 +31,10 @@ final class FakeBlobHost: @unchecked Sendable {
         /// Answers carry no Content-Length (the encoder sends them chunked):
         /// only the size of what arrives tells how large a body is.
         var omitLength = false
+        /// Uploads are held, unanswered, while this is set (selftests: a
+        /// send caught in the middle of its upload). Each held upload is
+        /// counted when it arrives and answered once the flag is cleared.
+        var holdUploads = false
     }
 
     struct Request: Sendable, Equatable {
@@ -45,6 +49,7 @@ final class FakeBlobHost: @unchecked Sendable {
     private var blobs: [String: [UInt8]] = [:]
     private var log: [Request] = []
     private var faultsValue = Faults()
+    private var heldCount = 0
     private let loop: EventLoop
     private var channel: Channel?
     private(set) var port = 0
@@ -64,6 +69,9 @@ final class FakeBlobHost: @unchecked Sendable {
     }
 
     var requests: [Request] { lock.withLock { log } }
+    /// How many uploads arrived while `holdUploads` was set.
+    var heldUploads: Int { lock.withLock { heldCount } }
+    fileprivate func noteHeld() { lock.withLock { heldCount += 1 } }
     var stored: [String: [UInt8]] { lock.withLock { blobs } }
 
     func put(_ bytes: [UInt8]) {
@@ -172,25 +180,47 @@ private final class FakeBlobHandler: ChannelInboundHandler, @unchecked Sendable 
             if body.count < 64 * 1_000_000, let bytes = buffer.readBytes(length: buffer.readableBytes) { body.append(contentsOf: bytes) }
         case .end:
             guard let head else { return }
-            let answer = host.answer(head, body)
-            var response = HTTPResponseHead(version: .http1_1, status: HTTPResponseStatus(statusCode: answer.status))
-            for (name, value) in answer.headers where name != "X-Claimed-Length" && name != "X-Omit-Length" { response.headers.add(name: name, value: value) }
-            if let claimed = answer.headers.first(where: { $0.0 == "X-Claimed-Length" })?.1 {
-                response.headers.add(name: "Content-Length", value: claimed)
-            } else if answer.headers.contains(where: { $0.0 == "X-Omit-Length" }) {
-                response.headers.add(name: "Transfer-Encoding", value: "chunked")
-            } else {
-                response.headers.add(name: "Content-Length", value: String(answer.body.count))
-            }
-            response.headers.add(name: "Connection", value: "close")
-            context.write(wrapOutboundOut(.head(response)), promise: nil)
-            if !answer.body.isEmpty {
-                var buffer = context.channel.allocator.buffer(capacity: answer.body.count)
-                buffer.writeBytes(answer.body)
-                context.write(wrapOutboundOut(.body(.byteBuffer(buffer))), promise: nil)
-            }
-            context.writeAndFlush(wrapOutboundOut(.end(nil))).whenComplete { _ in context.close(promise: nil) }
+            let body = self.body
             self.head = nil
+            if head.method == .PUT, host.faults.holdUploads {
+                host.noteHeld()
+                hold(context: context, head: head, body: body)
+            } else {
+                respond(context: context, head: head, body: body)
+            }
         }
+    }
+
+    /// A held upload: looked at again every 20 ms until uploads are no
+    /// longer held, then answered as any other.
+    private func hold(context: ChannelHandlerContext, head: HTTPRequestHead, body: [UInt8]) {
+        context.eventLoop.scheduleTask(in: .milliseconds(20)) {
+            if self.host.faults.holdUploads {
+                self.hold(context: context, head: head, body: body)
+            } else {
+                self.respond(context: context, head: head, body: body)
+            }
+        }
+    }
+
+    private func respond(context: ChannelHandlerContext, head: HTTPRequestHead, body: [UInt8]) {
+        let answer = host.answer(head, body)
+        var response = HTTPResponseHead(version: .http1_1, status: HTTPResponseStatus(statusCode: answer.status))
+        for (name, value) in answer.headers where name != "X-Claimed-Length" && name != "X-Omit-Length" { response.headers.add(name: name, value: value) }
+        if let claimed = answer.headers.first(where: { $0.0 == "X-Claimed-Length" })?.1 {
+            response.headers.add(name: "Content-Length", value: claimed)
+        } else if answer.headers.contains(where: { $0.0 == "X-Omit-Length" }) {
+            response.headers.add(name: "Transfer-Encoding", value: "chunked")
+        } else {
+            response.headers.add(name: "Content-Length", value: String(answer.body.count))
+        }
+        response.headers.add(name: "Connection", value: "close")
+        context.write(wrapOutboundOut(.head(response)), promise: nil)
+        if !answer.body.isEmpty {
+            var buffer = context.channel.allocator.buffer(capacity: answer.body.count)
+            buffer.writeBytes(answer.body)
+            context.write(wrapOutboundOut(.body(.byteBuffer(buffer))), promise: nil)
+        }
+        context.writeAndFlush(wrapOutboundOut(.end(nil))).whenComplete { _ in context.close(promise: nil) }
     }
 }

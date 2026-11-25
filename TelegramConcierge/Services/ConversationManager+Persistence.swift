@@ -626,6 +626,7 @@ extension ConversationManager {
         // The replacement epoch advances durably BEFORE the first
         // destructive step (plan B.8): a change prepared before the wipe
         // can never be committed after it.
+        let mediaEpoch = try? ReplacementEpoch.read()
         do { try ReplacementEpoch.advance() } catch {
             await restartEmailPollingAfterAbortedWipe()
             return ["ABORTED: the replacement marker couldn't be saved (\(error)) — nothing was deleted"]
@@ -641,9 +642,11 @@ extension ConversationManager {
         case .done(let note):
             if let note { failures.append(note) }
         case .refused(let why):
+            restampPhoneMediaAfterAbortedReplacement(from: mediaEpoch)
             await restartEmailPollingAfterAbortedWipe()
             return ["ABORTED: \(why) — nothing was deleted"]
         case .notKnown(let why):
+            restampPhoneMediaAfterAbortedReplacement(from: mediaEpoch)
             await restartEmailPollingAfterAbortedWipe()
             return ["ABORTED: \(why). Nothing else was deleted; run /deleteuserdata again"]
         }
@@ -1298,11 +1301,16 @@ extension ConversationManager {
         }
         // The replacement epoch advances durably before anything is replaced
         // (plan B.8); the waiting settings changes are discarded with it.
+        // (Phone channel S10, R2: so do a phone's files that wait for their
+        // text, unless the import stops before it replaces anything.)
+        let mediaEpoch = try? ReplacementEpoch.read()
+        mindImportNote = nil
         do {
             try ReplacementEpoch.advance()
             try SettingsPendingStore.remove()
         } catch {
             await MindExportService.shared.discardStagedMind(staged)
+            restampPhoneMediaAfterAbortedReplacement(from: mediaEpoch)
             return .failedBeforeApply("could not record the memory replacement: \(error)", affinityAdvanced: false)
         }
 
@@ -1315,9 +1323,11 @@ extension ConversationManager {
             try SessionAffinity.replaceMainConversationId()
         } catch let failure as SessionAffinity.WriteFailure {
             await MindExportService.shared.discardStagedMind(staged)
+            restampPhoneMediaAfterAbortedReplacement(from: mediaEpoch)
             return .failedBeforeApply(failure.description, affinityAdvanced: failure.phase == .afterRename)
         } catch {
             await MindExportService.shared.discardStagedMind(staged)
+            restampPhoneMediaAfterAbortedReplacement(from: mediaEpoch)
             return .failedBeforeApply("\(error)", affinityAdvanced: false)
         }
         // The imported conversation is another conversation: its first free
@@ -1326,6 +1336,7 @@ extension ConversationManager {
             try ParallelSessionStore.discard()
         } catch {
             await MindExportService.shared.discardStagedMind(staged)
+            restampPhoneMediaAfterAbortedReplacement(from: mediaEpoch)
             return .failedBeforeApply("could not discard the free-search session file: \(error)", affinityAdvanced: true)
         }
 
@@ -1357,8 +1368,9 @@ extension ConversationManager {
         // conversation that was replaced.)
         discardPhoneRecordAfterReplacement()
         // (Stage S10) The files that waited for their text referred to the
-        // folders the import replaced.
-        _ = discardPhoneMediaAfterReplacement()
+        // folders the import replaced. (They are never read again either
+        // way: their epoch is behind. A list that stays is said, not hidden.)
+        mindImportNote = discardPhoneMediaAfterReplacement()
         // No post-apply watcher mutation: the reloaded reminders.json IS
         // the staged file prepareStagedReminders already rebased and
         // quarantined (with checked persistence) before the barrier ran.

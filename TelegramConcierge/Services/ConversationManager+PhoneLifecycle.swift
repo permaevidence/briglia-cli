@@ -583,6 +583,9 @@ extension ConversationManager {
             "hosts_failed": uploads.filter { !$0.value.ok }.map(\.key).sorted(),
             "taken": counts.taken, "refused": counts.refused, "not_fetched": counts.notFetched, "sent": counts.sent, "inline": counts.inline,
             "failed_deletes": link.blobs.failedDeletes,
+            // (Codex S10 round 1, note 9) the copies of a phone's file for
+            // the other phones: made, and not made (best effort, counted).
+            "copies": link.fileMirrorCountsForTesting.mirrored, "copies_lost": link.fileMirrorCountsForTesting.lost,
         ]
     }
 }
@@ -657,6 +660,9 @@ enum PhoneDoctor {
         line += ok.isEmpty && failed.isEmpty ? "; no upload yet in this run" : "; last upload accepted by \(ok.isEmpty ? "none" : ok.joined(separator: ", "))" + (failed.isEmpty ? "" : ", refused or unreachable: \(failed.joined(separator: ", "))")
         line += "; \(max(number("records"), 0)) sent file\(number("records") == 1 ? "" : "s") still on hosts or waiting for deletion; \(max(number("waiting_text"), 0)) waiting for their text"
         line += "; this run: \(number("sent")) sent (\(number("inline")) through the relays), \(number("taken")) taken, \(number("refused")) refused, \(number("not_fetched")) not fetched yet"
+        if number("copies") > 0 || number("copies_lost") > 0 {
+            line += "; copies for the other phones: \(number("copies")) made, \(number("copies_lost")) not made"
+        }
         if number("failed_deletes") > 0 { line += "; \(number("failed_deletes")) deletions to retry" }
         out.append(Finding(text: line, kind: .note))
         return out

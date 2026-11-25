@@ -26,7 +26,7 @@ import Darwin
 ///   its host even while a phone still owes the entry; the local bytes
 ///   stay while the entry is owed, so the file can be uploaded again to
 ///   the same hosts (the URL is the hash: the description stays right), at
-///   most once a day.
+///   most once a day, while a phone that still owes it is present.
 /// - **Not known is not empty.** A record file that cannot be read stops
 ///   new sends and every deletion until it can; it is never overwritten.
 @MainActor
@@ -105,7 +105,16 @@ final class PhoneBlobs {
         return .known(document.files)
     }
 
+    /// (Selftests only.) A save of a list for which this returns true fails
+    /// before anything is written, as a failed atomic write does: the file
+    /// keeps what it held.
+    nonisolated(unsafe) static var saveFaultForTesting: (([Record]) -> Bool)?
+
     private func save(_ list: [Record]) -> Bool {
+        if let fail = Self.saveFaultForTesting, fail(list) {
+            records = load()
+            return false
+        }
         guard let data = try? JSONEncoder().encode(Document(files: list)),
               (try? PrivateStorage.writeAtomically(data, to: recordsURL, mode: 0o600)) != nil else {
             // What the file holds now is not known: read it again.
@@ -169,8 +178,11 @@ final class PhoneBlobs {
         let sha = sealed.storedSHA256
         sending.insert(sha)
         defer { sending.remove(sha) }
-        // The same bytes again (the same file sent twice): one record per
-        // hash; the earlier entry's deletion waits for this one too.
+        // The same sealed bytes again: only if a caller reused a sealing
+        // (every caller here seals afresh, with a new key, so it does not
+        // happen). One record per hash, naming only the later entry: the
+        // deletion then waits for that entry alone, not for both (Codex S10
+        // round 1, note 6).
         if list.contains(where: { $0.sha == sha }) {
             guard update(sha, { $0.mid = mid; $0.at = now() }) else { return .failure(.storage) }
         } else {
@@ -202,6 +214,12 @@ final class PhoneBlobs {
                 _ = update(sha) { record in
                     if let index = record.uploads.lastIndex(where: { $0.host == host }) { record.uploads[index].accepted = true }
                 }
+                // (Codex S10 round 1, R4.) A URL is given out only once the
+                // file says this host has it: the accepted flag is what an
+                // upload again after the sweep goes by. Read back, whatever
+                // the save reported; anything else is a storage failure,
+                // and the uploads tried so far stay recorded for the tick.
+                guard acceptedOnDisk(sha, host: host, key: LinkHex.encode(key.secretBytes())) else { return .failure(.storage) }
                 urls.append(url)
             case .failure:
                 lastUpload[host] = (false, now())
@@ -213,6 +231,12 @@ final class PhoneBlobs {
         return .success(.inline)
     }
 
+    /// Whether the record file, read now, holds this upload as accepted.
+    private func acceptedOnDisk(_ sha: String, host: String, key: String) -> Bool {
+        guard case .known(let list) = load(), let record = list.first(where: { $0.sha == sha }) else { return false }
+        return record.uploads.contains { $0.host == host && $0.key == key && $0.accepted }
+    }
+
     /// A send that ended without its entry being written: the record is
     /// left for the tick, which deletes what reached a host.
     func abandon(_ sha: String) { sending.remove(sha) }
@@ -222,7 +246,9 @@ final class PhoneBlobs {
     /// Deletes what is no longer owed, sweeps old uploads, uploads again a
     /// file a present phone still owes. `owes`: whether the outgoing log
     /// holds an entry (nil: not known, nothing is done for that file).
-    func tick(owes: (String) -> Bool?, anyPhonePresent: Bool, client: BlossomClient, now: @MainActor () -> Int64) async {
+    /// `presentOwer`: whether a phone that still owes that entry is present
+    /// now (Codex S10 round 1, note 7: not merely any phone).
+    func tick(owes: (String) -> Bool?, presentOwer: (String) -> Bool, client: BlossomClient, now: @MainActor () -> Int64) async {
         guard !deleting, case .known(let list) = records else { return }
         deleting = true
         defer { deleting = false }
@@ -266,7 +292,7 @@ final class PhoneBlobs {
                     failedDeletes += 1
                 }
             }
-            guard anyPhonePresent, !record.inline, let current = known?.first(where: { $0.sha == record.sha }),
+            guard presentOwer(record.mid), !record.inline, let current = known?.first(where: { $0.sha == record.sha }),
                   current.uploads.contains(where: { $0.accepted }),
                   current.uploads.filter({ $0.accepted }).allSatisfy({ $0.gone }),
                   nowMS - (current.reuploadedAt ?? 0) > Self.reuploadSpacingSeconds * 1_000,

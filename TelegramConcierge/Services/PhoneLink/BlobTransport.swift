@@ -169,7 +169,12 @@ struct BlobAddress: Equatable, Sendable {
         if bytes[0] == 0xfe && bytes[1] & 0xc0 == 0xc0 { return true } // fec0::/10 site-local (deprecated)
         if bytes[0] == 0xff { return true }                            // multicast
         if bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xff && bytes[3] == 0x9b {
-            // 64:ff9b::/96 NAT64: the embedded IPv4 address decides.
+            // NAT64 (Codex S10 round 1, note 4): only the first four bytes
+            // are compared, so this is 64:ff9b::/32, which holds the
+            // well-known 64:ff9b::/96 and the local-use 64:ff9b:1::/48. The
+            // last four bytes are read as the IPv4 address, as the /96 form
+            // embeds it; other embeddings are not decoded. Not an exact
+            // /96 classifier.
             return BlobAddress.forbiddenIPv4(Array(bytes[12..<16]))
         }
         if bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x0d && bytes[3] == 0xb8 { return true } // documentation
@@ -249,7 +254,9 @@ struct BlobAddress: Equatable, Sendable {
 }
 
 /// One HTTP/1.1 exchange with a blob host over NIO (stage S10): one request
-/// per connection, a deadline for the whole exchange, a cap on the body
+/// per connection, a deadline that starts once connected (the host name is
+/// resolved before, with no deadline of this one; the connect has its own,
+/// at most 30 s), a cap on the body
 /// enforced while it arrives, and no redirect (a 3xx is just a status).
 /// URLSession is not used: no FoundationNetworking on Linux, and the same
 /// TLS rules as the relays.

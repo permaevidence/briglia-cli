@@ -834,6 +834,9 @@ extension ConversationManager {
             case .success(let pausedWatchers):
                 pendingMindImport = nil
                 var message = "✅ Memory restored from \(pending.path). Briglia now carries that backup's conversation, archives, user context, reminders and watchers, documents, todos, and subagent sessions. The .mind file itself is no longer needed — you can delete it. /restart is recommended for a completely fresh session."
+                if let note = mindImportNote {
+                    message += "\n\n⚠️ Not everything was tidied: \(note). Its old entries are never used again; /deleteuserdata removes the file."
+                }
                 if pausedWatchers > 0 {
                     message += "\n\n⚠️ \(pausedWatchers) scripted watcher(s) from the backup are PAUSED and quarantined for security review — a backup can carry check scripts (shell code that runs automatically when due). Type /resumewatcher to review them, and re-arm only the ones you recognize; Briglia itself cannot resume quarantined watchers."
                 }
