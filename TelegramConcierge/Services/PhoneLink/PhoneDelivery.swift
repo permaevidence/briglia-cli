@@ -271,6 +271,8 @@ final class PhoneDeliverySupervisor {
         var notHanded = 0
         var expired = 0
         var droppedHanded = 0
+        /// The record file read again after its records were not known.
+        var reloads = 0
         var early = 0
         var pings = 0
         var pingFailures = 0
@@ -306,18 +308,7 @@ final class PhoneDeliverySupervisor {
     /// for). A record that says "handed" is dropped and never handed
     /// again.
     func load() {
-        let loaded = files.load(PhoneDeliveryDocument.self, PhoneSideFiles.deliveryFileName, empty: PhoneDeliveryDocument())
-        if var document = loaded, document.v == 1 {
-            let handed = document.records.filter(\.handed).count
-            if handed > 0 {
-                counts.droppedHanded += handed
-                document.records.removeAll(where: \.handed)
-                _ = files.save(document, PhoneSideFiles.deliveryFileName)
-            }
-            records = document.records
-        } else {
-            records = nil
-        }
+        records = readRecords()
         let pushes = files.load(PhonePushDocument.self, PhoneSideFiles.pushFileName, empty: PhonePushDocument())
         push = (pushes?.v == 1) ? pushes?.phones : nil
         let state = files.load(PhoneRelayStateDocument.self, PhoneSideFiles.relayStateFileName, empty: PhoneRelayStateDocument())
@@ -331,6 +322,32 @@ final class PhoneDeliverySupervisor {
     }
 
     // MARK: Records
+
+    /// The record file as the supervisor may use it: a record that says
+    /// "handed" is dropped (and the file saved without it); nil when the
+    /// file cannot be read or is not one this build knows.
+    private func readRecords() -> [PhoneDeliveryRecord]? {
+        guard var document = files.load(PhoneDeliveryDocument.self, PhoneSideFiles.deliveryFileName, empty: PhoneDeliveryDocument()),
+              document.v == 1 else { return nil }
+        let handed = document.records.filter(\.handed).count
+        if handed > 0 {
+            counts.droppedHanded += handed
+            document.records.removeAll(where: \.handed)
+            _ = files.save(document, PhoneSideFiles.deliveryFileName)
+        }
+        return document.records
+    }
+
+    /// Each look, while the records are not known (a save that removed
+    /// them failed, or the file could not be read): the file is read
+    /// again. Records of an earlier wipe generation that are read back
+    /// are dropped by `review`; a file that still cannot be read stays
+    /// unknown and is never overwritten.
+    func reloadRecordsIfUnknown() {
+        guard records == nil, let read = readRecords() else { return }
+        records = read
+        counts.reloads += 1
+    }
 
     /// A Briglia-initiated text was written for these phones (the commit of
     /// its entry is done): its record is saved. A save that fails leaves
@@ -457,9 +474,11 @@ final class PhoneDeliverySupervisor {
     }
 
     /// `/deleteuserdata`: the texts under supervision are the user's data;
-    /// none of them falls back after the wipe. A record that cannot be
-    /// removed stays in memory as nothing (no fallback) and the file is
-    /// tried again by `forgetRecordsAgain`.
+    /// none of them falls back after the wipe. When the file cannot be
+    /// saved empty, the records are not known in memory (nothing is
+    /// handed) until the next look reads the file again
+    /// (`reloadRecordsIfUnknown`): what it still holds is of the earlier
+    /// wipe generation and is dropped by `review`.
     @discardableResult
     func forgetRecords() -> Bool {
         fresh = [:]

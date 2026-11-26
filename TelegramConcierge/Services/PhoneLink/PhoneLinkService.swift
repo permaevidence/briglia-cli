@@ -2304,6 +2304,7 @@ final class PhoneLinkService: ChatChannel {
         let now = clock.now()
         let devices = link.devices
         let possible = carriers?.phoneFallbackIsPossible ?? false
+        delivery.reloadRecordsIfUnknown()
         delivery.review(now: now, devices: devices, wipe: link.wipeGeneration, telegram: possible) { text in
             self.carriers?.handPhoneFallback(text)
         }
