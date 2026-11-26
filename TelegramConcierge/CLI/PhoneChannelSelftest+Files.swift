@@ -218,6 +218,9 @@ extension PhoneChannelSelftest {
         log.check("FB14 `briglia phone blobs add`: http and an address with a path refused; an https host is saved and tried before the default list; `remove` takes it out",
                   !plain && !withPath && added && order?.first == "https://files.example.org" && order?.count == BlossomClient.defaultHosts.count + 1
                       && removed && PhoneBlobs.ownHosts(in: scratch) == [], "\(String(describing: order))")
+
+        // (Stage S11) A failed DELETE backs off (PhoneChannelSelftest+BlobRetry.swift).
+        await hostBlobDeleteBackoff(log, group)
     }
 }
 

@@ -82,6 +82,14 @@ extension PhoneManagerLab {
         }
     }
 
+    /// (Stage S11) Moves the clock past every failed DELETE's retry time
+    /// (PhoneBlobs.deleteRetries), so the next upkeep pass asks again.
+    private func fcPastDeleteRetries(_ service: PhoneLinkService) {
+        let latest = service.blobs.deleteRetries.values.map(\.next).max() ?? 0
+        let wait = latest - clock.now().milliseconds
+        if wait >= 0 { clock.advance(seconds: wait / 1_000 + 1) }
+    }
+
     private func fcAcknowledged(_ service: PhoneLinkService, _ device: LinkPublicKey) -> Bool {
         service.snapshot().devices.first { LinkText.same($0.key.hex, device.hex) }.map { $0.acknowledged >= $0.counter } ?? false
     }
@@ -141,7 +149,19 @@ extension PhoneManagerLab {
         // its own uploads, its bytes and its record; the sender's blob is
         // the sender's.
         let acknowledged = await transportEventually { self.fcAcknowledged(service, secondKey) }
+        // (Stage S11) FC1c: while the hosts refuse the DELETEs, the link's
+        // ticks (40 ms here, 1 s in production) do not ask them again at
+        // every tick: one DELETE per host, then the backoff's minute. (Before
+        // S11: some 86 per host in 4 seconds.)
+        _ = await manager._testAwaitIdle()
+        let copyTries = { hosts.map { $0.requests.filter { $0.method == "DELETE" && $0.path.contains(record?.sha ?? "-") }.count } }
+        await transportPause(4.0)
+        let refusedTries = copyTries()
+        log.check("FC1c the hosts refuse the DELETEs of the acknowledged copy: over 4 seconds of link ticks with the clock not moved, each host was asked once (the backoff), and the record stays",
+                  acknowledged && refusedTries == [1, 1] && service.blobs.known?.contains { $0.sha == record?.sha } == true, "\(refusedTries)")
         for host in hosts { host.faults = FakeBlobHost.Faults() }
+        // (The backoff's first minute passes: the DELETEs are tried again.)
+        clock.advance(seconds: PhoneBlobs.deleteBackoffSeconds[0])
         await service.upkeepFilesForTesting()
         let copySHA = record?.sha ?? "-"
         let deletes = hosts.map { $0.requests.filter { $0.method == "DELETE" && $0.status == 200 && $0.path.contains(copySHA) }.count }
@@ -227,6 +247,9 @@ extension PhoneManagerLab {
         // FC6: a copy the other phone has not acknowledged is not deleted.
         _ = await transportEventually { self.fcAcknowledged(service, thirdKey) }
         for host in hosts { host.faults = FakeBlobHost.Faults() }
+        // (Stage S11) The copies whose DELETEs the hosts refused until now
+        // wait for their retry times: the clock is moved past the latest.
+        fcPastDeleteRetries(service)
         await service.upkeepFilesForTesting()
         thirdPhone.store.failStores(1_000)
         h.server.script([MidturnHarness.chatText("FC6 answered")])
