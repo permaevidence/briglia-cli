@@ -28,16 +28,25 @@ final class FCPhoneBox: @unchecked Sendable {
 extension PhoneManagerLab {
     /// The phone's files as shown, and each one's role and origin.
     /// (S10, after chain 2ad57185) The in-flight sentinel, for a check that
-    /// stops a phone and then moves the clock: positive evidence that the
-    /// link has handled every frame the phone published before it stopped.
-    /// First the fake relay must have seen one more connection end than
-    /// `leftBefore` (a relay reads all of a connection's frames before its
-    /// end); then a wrap that no phone made (a valid shape addressed to the
-    /// assistant, not a gift wrap that opens) is pushed through the same
-    /// relay, on the assistant's subscription, and waited for until the link
-    /// has refused it (`unknownWraps`). The relay forwards in order on the
-    /// link's one connection and the relay set hands events over in order,
-    /// so what the phone published before is handled by then.
+    /// stops a phone and then moves the clock. First the fake relay must
+    /// have seen one more connection end than `leftBefore` (a relay reads
+    /// all of a connection's frames before its end); then a wrap that no
+    /// phone made (a valid shape addressed to the assistant, not a gift wrap
+    /// that opens) is pushed through the same relay, on the assistant's
+    /// subscription, and waited for until the link's count of refused wraps
+    /// (`unknownWraps`) went up. The relay forwards in order on the link's
+    /// one connection and the relay set hands events over in order.
+    ///
+    /// What it observes is narrower than "the stopped phone is drained"
+    /// (Codex S10 round 4): both observations are aggregate counters. Any
+    /// connection ending satisfies the first, and any refused wrap the
+    /// second. It is sound in the fixtures that use it (one fake relay, no
+    /// other connection churn, delivery faults or competing invalid wraps
+    /// at that point), and the callers' own checks (absent in the link's
+    /// view, `heard` unchanged since the stop) fail if a late frame gets
+    /// through. A check with churn, held deliveries or other rejections
+    /// needs connection-specific closure evidence and an identifiable
+    /// processed sentinel instead.
     func fcInFlightSentinel(_ service: PhoneLinkService, leftBefore: Int) async -> Bool {
         guard let relay, let me = service.assistantKeyHexForTesting else { return false }
         guard await transportEventually(30, { await relay.currentStats().left > leftBefore }) else { return false }
