@@ -81,7 +81,7 @@ extension PhoneChannelSelftest {
         await transportPause(0.5)
         let status = await world.service.relayStatus()
         let neverCaughtUp = status.map { !$0.relays.isEmpty && $0.relays.allSatisfy { !$0.caughtUp } } ?? false
-        log.check("LV3 a relay that never sends its end-of-stored marker never makes a phone present (the safe side: the phone counts as away, so it is pinged and its messages can fall back); what it delivers is still taken",
+        log.check("LV3 a relay that never sends its end-of-stored marker never makes a phone present (the safe side: the phone is shown as not connected and pinged as an absent phone); what it delivers, its acknowledgements included, is still taken",
                   taken && neverCaughtUp && !world.service.isConnected(key) && world.service.snapshot().heard[key.hex] == nil,
                   "taken \(taken) neverCaughtUp \(neverCaughtUp) present \(world.service.isConnected(key)) heard \(String(describing: world.service.snapshot().heard[key.hex]))")
         await world.stop()
