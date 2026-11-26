@@ -571,9 +571,9 @@ BREAKS = [
      'keys = pairings.devices.map { $0.key }.filter { key in chosen.contains { LinkText.same($0.hex, key) } }',
      'keys = pairings.devices.map { $0.key }', 'files'),
     # ---- Stage S11: a relay set announced by the assistant (plan §4.5)
-    ("bRL1 the announced set is not adopted", "RL1", PHONE, "        if let adopted { next.relays = adopted }\n", "        if let adopted { _ = adopted }\n", "relays"),
-    ("bRL2 the announced set is adopted before its entry is stored", "RL3", PHONE, "                announcedRelays[number] = set\n", "                announcedRelays[number] = set\n                document.relays = set\n", "relays"),
-    ("bRL3 an empty set is adopted (the phone is left with no relay)", "RL4", PHONE, "               !set.isEmpty, set.count <= 8, set.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 512 }) {\n", "               set.count <= 8, set.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 512 }) {\n", "relays"),
+    ("bRL1 the announced set is not adopted", "LR1", PHONE, "        if let adopted { next.relays = adopted }\n", "        if let adopted { _ = adopted }\n", "relays"),
+    ("bRL2 the announced set is adopted before its entry is stored", "LR3", PHONE, "                announcedRelays[number] = set\n", "                announcedRelays[number] = set\n                document.relays = set\n", "relays"),
+    ("bRL3 an empty set is adopted (the phone is left with no relay)", "LR4", PHONE, "               !set.isEmpty, set.count <= 8, set.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 512 }) {\n", "               set.count <= 8, set.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 512 }) {\n", "relays"),
 ]
 
 # K3 needs a constructor that skips the curve check; it is appended to the

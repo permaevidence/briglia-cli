@@ -136,19 +136,19 @@ extension PhoneChannelSelftest {
     @MainActor static func relaysRefused(_ log: TransportLog, _ group: MultiThreadedEventLoopGroup) async {
         guard let world = await pairedOnFirst(log, group, "RR1") else { return }
         let a = world.addresses[0]
-        log.check("RX1 an address this build does not dial (here: not the loopback seam; in production: not wss://) is refused, and nothing changes",
+        log.check("RJ1 an address this build does not dial (here: not the loopback seam; in production: not wss://) is refused, and nothing changes",
                   world.service.changeRelays(.add("wss://relay.example.org"), defaults: [a]) == .failure(.address)
                       && world.service.changeRelays(.add("not an address"), defaults: [a]) == .failure(.address) && world.service.relayList == [a])
-        log.check("RX2 the list cannot be emptied", world.service.changeRelays(.remove(a), defaults: [a]) == .failure(.empty) && world.service.relayList == [a])
+        log.check("RJ2 the list cannot be emptied", world.service.changeRelays(.remove(a), defaults: [a]) == .failure(.empty) && world.service.relayList == [a])
         var many = [a]
         for port in 1...8 { many.append("ws://127.0.0.1:\(40_000 + port)") }
         var last: Result<[String], PhoneLinkService.RelayRefusal> = .success([])
         for address in many.dropFirst() { last = world.service.changeRelays(.add(address), defaults: [a]) }
-        log.check("RX3 at most 8 relays (what one announcement carries)", last == .failure(.tooMany) && (world.service.relayList?.count ?? 0) == 8,
+        log.check("RJ3 at most 8 relays (what one announcement carries)", last == .failure(.tooMany) && (world.service.relayList?.count ?? 0) == 8,
                   "\(last) \(world.service.relayList ?? [])")
         world.service.delivery.files.failSavesForTesting(of: PhoneSideFiles.relayStateFileName)
         let before = world.service.relayList
-        log.check("RX4 the relay state cannot be saved: refused, and the list is unchanged",
+        log.check("RJ4 the relay state cannot be saved: refused, and the list is unchanged",
                   world.service.changeRelays(.reset, defaults: [a]) == .failure(.storage) && world.service.relayList == before)
         await world.stop()
     }

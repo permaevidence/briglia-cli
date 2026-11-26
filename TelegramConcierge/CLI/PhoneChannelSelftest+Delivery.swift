@@ -91,42 +91,42 @@ extension PhoneChannelSelftest {
     }
 
     @MainActor static func deliveryFallback(_ log: TransportLog, _ group: MultiThreadedEventLoopGroup) async {
-        guard let world = await pairedThenOff(log, group, "DF1") else { return }
-        await sendInitiated(world, "DF1 your reminder")
+        guard let world = await pairedThenOff(log, group, "DH1") else { return }
+        await sendInitiated(world, "DH1 your reminder")
         let saved = records(world) ?? []
-        log.check("DF1 a Briglia-initiated text for the app chat is supervised: one durable record, class `initiated`, deadline 10 minutes after it was written, the phone and its number, not handed",
+        log.check("DH1 a Briglia-initiated text for the app chat is supervised: one durable record, class `initiated`, deadline 10 minutes after it was written, the phone and its number, not handed",
                   saved.count == 1 && saved.first?.kind == "initiated" && saved.first.map { $0.deadline == $0.at / 1000 + 600 } == true
-                      && saved.first?.phones.count == 1 && saved.first?.handed == false && saved.first?.text == "DF1 your reminder",
+                      && saved.first?.phones.count == 1 && saved.first?.handed == false && saved.first?.text == "DH1 your reminder",
                   "\(saved)")
         let published = await world.service.relayStatus()?.counters.published ?? -1
         await lookAfter(world, 590)
-        log.check("DF2 before the deadline nothing is handed to Telegram", world.store.fallbacks.isEmpty,
+        log.check("DH2 before the deadline nothing is handed to Telegram", world.store.fallbacks.isEmpty,
                   "\(world.store.fallbacks) published \(published) \(world.service.delivery.counts)")
         await lookAfter(world, 11)
         let mark = PhoneDelivery.fallbackMark
-        log.check("DF3 at the deadline, no phone having acknowledged it, it is handed to Telegram once, marked “\(mark)”, and its record is gone",
-                  world.store.fallbacks == ["DF1 your reminder\n\n" + mark] && noRecords(world),
+        log.check("DH3 at the deadline, no phone having acknowledged it, it is handed to Telegram once, marked “\(mark)”, and its record is gone",
+                  world.store.fallbacks == ["DH1 your reminder\n\n" + mark] && noRecords(world),
                   "\(world.store.fallbacks) \(records(world) as Any)")
         await lookAfter(world, 900)
-        log.check("DF4 never again: later looks hand nothing more", world.store.fallbacks.count == 1, "\(world.store.fallbacks)")
+        log.check("DH4 never again: later looks hand nothing more", world.store.fallbacks.count == 1, "\(world.store.fallbacks)")
 
         // Telegram not paired at the deadline: kept, handed once it is.
         world.store.telegramPaired = false
-        await sendInitiated(world, "DF5 while Telegram is away")
+        await sendInitiated(world, "DH5 while Telegram is away")
         await lookAfter(world, 601)
         let waited = world.store.fallbacks.count == 1 && (records(world) ?? []).count == 1
         world.store.telegramPaired = true
         await lookAfter(world, 1)
-        log.check("DF5 only with Telegram paired: past the deadline with no Telegram nothing is handed and the record stays; once Telegram is there it is handed once",
-                  waited && world.store.fallbacks.last == "DF5 while Telegram is away\n\n" + mark && world.store.fallbacks.count == 2,
+        log.check("DH5 only with Telegram paired: past the deadline with no Telegram nothing is handed and the record stays; once Telegram is there it is handed once",
+                  waited && world.store.fallbacks.last == "DH5 while Telegram is away\n\n" + mark && world.store.fallbacks.count == 2,
                   "\(world.store.fallbacks)")
         await world.stop()
 
         // Switched off.
-        guard let off = await pairedThenOff(log, group, "DF6", adjust: { $0.delivery.fallback = false }) else { return }
-        await sendInitiated(off, "DF6 the switch is off")
+        guard let off = await pairedThenOff(log, group, "DH6", adjust: { $0.delivery.fallback = false }) else { return }
+        await sendInitiated(off, "DH6 the switch is off")
         await lookAfter(off, 601)
-        log.check("DF6 the switch off: nothing is ever handed, and the record is dropped at its deadline",
+        log.check("DH6 the switch off: nothing is ever handed, and the record is dropped at its deadline",
                   off.store.fallbacks.isEmpty && noRecords(off), "\(off.store.fallbacks)")
         await off.stop()
     }
