@@ -1601,6 +1601,18 @@ BREAKS = [
     ("N309 a record file that cannot be read is taken for empty when it is read again", 'DC4', DELIVERY,
      '        guard records == nil, let read = readRecords() else { return }\n        records = read\n',
      '        guard records == nil else { return }\n        records = readRecords() ?? []\n', 'host-delivery'),
+    # Stage S11: a failed DELETE of an upload backs off (PhoneBlobs.deleteRetries).
+    ("N310 a failed DELETE is tried again at the next tick (no backoff)", 'BD1', BLOBS,
+     '        retry.next = nowMS + Self.deleteBackoffSeconds[min(retry.failures, Self.deleteBackoffSeconds.count) - 1] * 1_000\n',
+     '        retry.next = nowMS\n', 'host-blobs'),
+    ("N311 past the horizon no DELETE goes out before the backoff's time (the final DELETE is missing)", 'BD3', BLOBS,
+     '        return pastHorizon(upload, nowMS) && !retry.finalTried\n', '        return false\n', 'host-blobs'),
+    ("N312 the retry times outlive the PhoneBlobs that kept them (after a restart nothing goes out at once)", 'BD6', BLOBS,
+     '    private(set) var deleteRetries: [String: DeleteRetry] = [:]\n',
+     '    nonisolated(unsafe) static var sharedRetries: [String: DeleteRetry] = [:]\n'
+     '    var deleteRetries: [String: DeleteRetry] { get { Self.sharedRetries } set { Self.sharedRetries = newValue } }\n', 'host-blobs'),
+    ("N313 the sweep's DELETE of a file a phone still owes ignores the backoff", 'BD4', BLOBS,
+     '                guard deleteDue(record.sha, upload, nowMS) else { continue }\n', '', 'host-blobs'),
 ]
 
 
