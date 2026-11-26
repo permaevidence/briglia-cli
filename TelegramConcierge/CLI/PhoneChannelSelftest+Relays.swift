@@ -31,6 +31,10 @@ extension PhoneChannelSelftest {
         return world
     }
 
+    /// How long RY1 and RY5 wait for the phone to adopt an announced set:
+    /// one link resend (`AssistantLink.resendSeconds`) plus 15 seconds.
+    static let relaysAnnouncedWait = Double(AssistantLink.resendSeconds) + 15
+
     @MainActor static func adopted(_ phone: TransportPhone) -> [[String]] {
         phone.reports.reports.compactMap { if case .relays(let set) = $0 { return set } else { return nil } }
     }
@@ -47,7 +51,13 @@ extension PhoneChannelSelftest {
         let cb = (try? RelayEndpoint(loopback: b).text) ?? b
         let phone = world.phones[0]
         let added = world.service.changeRelays(.add(b), defaults: [a])
-        let told = await transportEventually(10) { adopted(phone).last == [a, cb] }
+        // (The set's connections are made again by the change: a stored
+        // publish counts as published once ONE relay accepted it, so when
+        // the relay the phone does not listen to comes up first the phone
+        // gets the announcement from the link's resend, `resendSeconds`
+        // later. The wait covers one resend; a set never announced still
+        // fails here.)
+        let told = await transportEventually(Self.relaysAnnouncedWait) { adopted(phone).last == [a, cb] }
         let settled = await transportEventually(10) { world.service.delivery.relayState?.announcement == nil }
         log.check("RY1 `relays add`: the list is saved, the paired phone is told the new set on the old one (a numbered `relays`), adopts it once stored, and the announcement ends when it is acknowledged",
                   added == .success([a, cb]) && told && settled && world.service.relayList == [a, cb] && relayState(world)?.custom == true
@@ -82,7 +92,9 @@ extension PhoneChannelSelftest {
         log.check("RY6 the phone, started again from its own file, reaches the host over the adopted set (it was saved, not only reported): a text written then arrives",
                   afterStart, "\(world.shown()) \(world.service.snapshot().relayCount)")
         let reset = world.service.changeRelays(.reset, defaults: [a])
-        let back = await transportEventually(15) { adopted(phone).last == [a] }
+        // (As RY1: the phone's relay may come up after the other relay
+        // accepted the announcement; then the resend tells it.)
+        let back = await transportEventually(Self.relaysAnnouncedWait) { adopted(phone).last == [a] }
         log.check("RY5 `relays reset`: back to the default set, announced the same way, and the list is no longer the user's own",
                   reset == .success([a]) && back && relayState(world)?.custom == false, "\(reset) \(adopted(phone))")
         await world.stop()
