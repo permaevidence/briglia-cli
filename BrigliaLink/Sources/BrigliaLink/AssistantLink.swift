@@ -310,6 +310,10 @@ public struct AssistantLink {
     }
 
     public var currentPhase: Phase { phase }
+    /// (Stage S11) When a paired phone was last heard in this run from a
+    /// live delivery (nil: not since the start, or only its relays' backlog
+    /// was served). Read by checks and diagnostics.
+    public func lastHeard(_ device: LinkPublicKey) -> LinkTime? { sessions[device.hex]?.lastHeard }
     public var wipeGeneration: Int64 { pairings.wipe }
     /// The storage, for a host that keeps it by value.
     public var currentStorage: any LinkStorage { storage }

@@ -1,28 +1,33 @@
 /// What arrives from phones (plan §4.7 items 7 to 14).
 extension AssistantLink {
     /// An opened gift wrap. The sender is `opened.signer` and nothing else:
-    /// `dev` and `role` tags are never consulted.
+    /// `dev` and `role` tags are never consulted. `live` (stage S11): the
+    /// relay delivered it after its "everything stored" marker, so it was
+    /// published while the host listened. A backlog wrap (served again
+    /// from the relay's store) is handled the same way, but it does not
+    /// make its phone heard: `lastHeard` is not moved, and a nudge treats
+    /// the phone as quiet.
     public mutating func receive(
-        _ opened: LinkIntake.Opened, now: LinkTime, entropy: inout some LinkEntropySource
+        _ opened: LinkIntake.Opened, now: LinkTime, live: Bool = true, entropy: inout some LinkEntropySource
     ) -> [AssistantEffect] {
         guard phase == .ready else { return [.counted(.notReady)] }
         let device = opened.signer.hex
         guard let index = pairings.index(of: device) else {
             if let record = removal(of: device, now: now) { return removedHeard(record, now: now) }
-            return pairingAttempt(opened, now: now)
+            return pairingAttempt(opened, now: now, live: live)
         }
-        sessions[device, default: Session()].lastHeard = now
+        if live { sessions[device, default: Session()].lastHeard = now }
         var effects: [AssistantEffect] = []
         if let upto = opened.envelope.acknowledges { effects += acknowledge(at: index, upto: upto) }
         if let number = opened.envelope.number {
             effects += numbered(opened, at: index, number: number, now: now)
         } else {
-            effects += unnumberedItem(opened, now: now, entropy: &entropy)
+            effects += unnumberedItem(opened, now: now, live: live, entropy: &entropy)
         }
         // A phone that is heard and has no session is asked to open one
         // (a phone still waiting for its `pair_ok` opens one by itself).
         if case .control(let message) = opened.envelope.body, message.type == .pairRequest { return effects }
-        return effects + nudgeIfAdrift(device, now: now, entropy: &entropy)
+        return effects + nudgeIfAdrift(device, heard: live, now: now, entropy: &entropy)
     }
 
     // MARK: Numbered items
@@ -379,7 +384,7 @@ extension AssistantLink {
     // MARK: Unnumbered traffic
 
     private mutating func unnumberedItem(
-        _ opened: LinkIntake.Opened, now: LinkTime, entropy: inout some LinkEntropySource
+        _ opened: LinkIntake.Opened, now: LinkTime, live: Bool, entropy: inout some LinkEntropySource
     ) -> [AssistantEffect] {
         let device = opened.signer.hex
         // Texts and files are always numbered; a control message travels
@@ -391,7 +396,7 @@ extension AssistantLink {
         guard (opened.envelope.generation != nil) == (message.requestClass == .secretMutation) else { return [.counted(.refusedShape)] }
         switch message.type {
         case .hello:
-            return hello(message, from: device, now: now, entropy: &entropy)
+            return hello(message, from: device, now: now, live: live, entropy: &entropy)
         case .reconcile:
             return reconcile(message, from: device, now: now)
         case .ack:

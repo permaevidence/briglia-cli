@@ -5,8 +5,15 @@ import NIOCore
 /// What a relay set hands its owner, in order. One consumer.
 enum RelaySetEvent: Sendable {
     /// A gift wrap a relay delivered on our subscription. Not verified, not
-    /// deduplicated: `LinkIntake` does both.
-    case wrap(NostrEvent, relay: Int)
+    /// deduplicated: `LinkIntake` does both. `live` (stage S11): the relay
+    /// had already said "that was everything stored" (`EOSE`) on this
+    /// connection when it delivered the wrap, so the wrap was published
+    /// while we listened. Before that marker a wrap is backlog: what the
+    /// relay kept from earlier (after a restart or a reconnection it serves
+    /// everything stored again), whenever it was sent. Only a live wrap
+    /// says that its phone is there now. A relay that never sends the
+    /// marker never makes a phone present.
+    case wrap(NostrEvent, relay: Int, live: Bool = true)
     /// The number of connected relays changed.
     case connectivity(up: Int)
 }
@@ -723,7 +730,7 @@ final class RelaySet: @unchecked Sendable {
                 if !lines[index].transmit(frame) { lines[index].drop(.stalled) }
             case .event(let event):
                 delivered[index] += 1
-                if inbox.push(.wrap(event, relay: index)) >= RelaySet.inboxHighWater { pauseReading() }
+                if inbox.push(.wrap(event, relay: index, live: caughtUp[index])) >= RelaySet.inboxHighWater { pauseReading() }
             case .published(let eventID, let accepted, let reason):
                 settle(eventID, accepted: accepted, reason: reason, relay: index)
             case .caughtUp:

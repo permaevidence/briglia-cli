@@ -30,7 +30,7 @@ extension AssistantLink {
 
     /// A wrap from a key that is not paired. It is read for one thing
     /// only: a `pair_request` with the open secret.
-    mutating func pairingAttempt(_ opened: LinkIntake.Opened, now: LinkTime) -> [AssistantEffect] {
+    mutating func pairingAttempt(_ opened: LinkIntake.Opened, now: LinkTime, live: Bool = true) -> [AssistantEffect] {
         guard let pending = pairings.pending, pending.isOpen(now: now) else { return [.counted(.unknownSender)] }
         let envelope = opened.envelope
         guard opened.stored, case .control(let message) = envelope.body, message.type == .pairRequest,
@@ -52,7 +52,7 @@ extension AssistantLink {
             guard save(.pairings, next.encoded()) else { return [] }
             pairings = next
             settleFiles()
-            sessions[opened.signer.hex] = Session(challenge: nil, reconciled: false, lastHeard: now, number: 0)
+            sessions[opened.signer.hex] = Session(challenge: nil, reconciled: false, lastHeard: live ? now : nil, number: 0)
             var effects: [AssistantEffect] = devices.filter { LinkText.same($0.key.hex, opened.signer.hex) }.map { .paired($0) }
             effects += pairedAgain(opened.signer.hex, now: now)
             return effects
@@ -145,7 +145,7 @@ extension AssistantLink {
     /// fresh challenge of our own that only this session's `sync` may
     /// echo. An earlier session of the device ends here.
     mutating func hello(
-        _ message: ControlMessage, from device: String, now: LinkTime, entropy: inout some LinkEntropySource
+        _ message: ControlMessage, from device: String, now: LinkTime, live: Bool = true, entropy: inout some LinkEntropySource
     ) -> [AssistantEffect] {
         guard let theirs = message.text("n"), let number = message.number("s"), let index = pairings.index(of: device) else {
             return [.counted(.refusedShape)]
@@ -159,7 +159,9 @@ extension AssistantLink {
         let mine: String
         if number > (current?.number ?? 0) {
             mine = LinkHex.encode(entropy.nextBytes(16))
-            sessions[device] = Session(challenge: mine, reconciled: false, lastHeard: now, number: number, theirs: theirs)
+            // (Stage S11.) A hello served from a relay's store starts the
+            // session without making the phone heard.
+            sessions[device] = Session(challenge: mine, reconciled: false, lastHeard: live ? now : current?.lastHeard, number: number, theirs: theirs)
             sessions[device]?.answeredAt = now
         } else if number == current?.number, LinkText.same(current?.theirs, theirs), let pending = current?.challenge {
             mine = pending

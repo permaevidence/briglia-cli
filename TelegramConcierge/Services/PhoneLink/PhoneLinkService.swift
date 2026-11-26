@@ -1740,7 +1740,7 @@ final class PhoneLinkService: ChatChannel {
         switch event {
         case .connectivity(let up):
             relaysUp = up
-        case .wrap(let wrap, _):
+        case .wrap(let wrap, _, let live):
             let now = clock.now()
             let gate = link
             // (Stage S6.) While the assistant is not taking pairings (its
@@ -1754,10 +1754,14 @@ final class PhoneLinkService: ChatChannel {
                 gate.admitsSigner($0, now: now) && (pairings || gate.knows($0, now: now))
             }) {
             case .opened(let opened):
-                let effects = link.receive(opened, now: now, entropy: &entropy)
+                let effects = link.receive(opened, now: now, live: live, entropy: &entropy)
                 machine = link
                 // (Stage S7.) A phone that is paired was heard just now.
-                if link.devices.contains(where: { LinkText.same($0.key.hex, opened.signer.hex) }) { heard[opened.signer.hex] = now }
+                // (Stage S11.) Only from a live wrap: a backlog wrap (the
+                // relays' stored events served again after a restart or a
+                // reconnection) was sent whenever, and does not say the
+                // phone is there now.
+                if live, link.devices.contains(where: { LinkText.same($0.key.hex, opened.signer.hex) }) { heard[opened.signer.hex] = now }
                 run(effects)
                 // (When a save failed while the wrap was worked on, `run`
                 // has ended the set, and this request goes with it.)

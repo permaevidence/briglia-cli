@@ -710,7 +710,7 @@ actor PhoneSimulator {
             // over as their result, and a loss of every connection is
             // always part of it: `RelayInbox`.)
             if up == 0, before > 0 { machine.linkDown() }
-        case .wrap(let wrap, _):
+        case .wrap(let wrap, _, _):
             let now = clock.now()
             let gate = machine
             switch intake.take(wrap, recipient: key, now: now, admits: { gate.admitsSigner($0) }) {

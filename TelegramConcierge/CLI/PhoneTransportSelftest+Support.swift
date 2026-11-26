@@ -606,7 +606,7 @@ actor TransportAssistant {
         switch event {
         case .connectivity(let up):
             relaysUp = up
-        case .wrap(let wrap, _):
+        case .wrap(let wrap, _, _):
             let now = clock.now()
             let gate = machine
             switch intake.take(wrap, recipient: stores.secret, now: now, admits: { gate.admitsSigner($0, now: now) }) {

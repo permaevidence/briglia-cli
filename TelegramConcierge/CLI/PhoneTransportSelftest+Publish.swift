@@ -54,7 +54,7 @@ final class TransportPeer: @unchecked Sendable {
                     self.lock.lock()
                     self.levels.append(up)
                     self.lock.unlock()
-                case .wrap(let wrap, let relay):
+                case .wrap(let wrap, let relay, _):
                     guard let parcel = try? GiftWrap.unwrap(wrap, recipient: self.secret, now: self.clock.now().seconds, acceptSigner: { _ in true })
                     else { continue }
                     self.lock.lock()
