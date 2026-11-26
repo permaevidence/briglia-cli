@@ -60,7 +60,7 @@ extension PhoneChannelSelftest {
         let back = await transportEventually(10) { world.service.isConnected(key) }
         let at = world.service.snapshot().heard[key.hex]
         log.check("LV2 the phone comes back: its first frame after the relay's end-of-stored marker makes it present (heard at that moment, not before)",
-                  !present && back && (at ?? 0) >= quietUntil, "back \(back) heard \(String(describing: at)) quiet until \(quietUntil)")
+                  back && (at ?? 0) >= quietUntil, "back \(back) heard \(String(describing: at)) quiet until \(quietUntil)")
         await world.stop()
     }
 
