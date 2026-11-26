@@ -1512,9 +1512,9 @@ BREAKS = [
      '            hand(PhoneDelivery.fallbackText(record.text))\n            guard files.save(PhoneDeliveryDocument(records: attempt), PhoneSideFiles.deliveryFileName) else {\n                counts.notHanded += 1\n',
      'host-delivery'),
     ("N273 a record that says “handed” is kept at the start (a crash after the attempt hands it again)", 'DC2', DELIVERY,
-     '            if handed > 0 {\n', '            if handed < 0 {\n', 'host-delivery'),
+     '        if handed > 0 {\n', '        if handed < 0 {\n', 'host-delivery'),
     ("N274 the records are not read back at a start (a restart loses every pending fallback)", 'DS1', DELIVERY,
-     '            records = document.records\n', '            records = []\n', 'host-delivery'),
+     '        records = readRecords()\n', '        records = []\n', 'host-delivery'),
     ("N275 a record of before a wipe is handed after it when its removal failed", 'DW2', DELIVERY,
      '            if record.wipe != wipe {\n', '            if record.wipe != wipe && false {\n', 'host-delivery'),
     ("N276 `/deleteuserdata` leaves the supervised texts on disk", 'DW1', SERVICE,
@@ -1595,6 +1595,12 @@ BREAKS = [
     ("N307 S10's sweep uploads a gone phone's file again because its backlog was served", 'LP2', SERVICE,
      '                if live, link.devices.contains(where: { LinkText.same($0.key.hex, opened.signer.hex) }) { heard[opened.signer.hex] = now }\n',
      '                if link.devices.contains(where: { LinkText.same($0.key.hex, opened.signer.hex) }) { heard[opened.signer.hex] = now }\n', 'manager-presence'),
+    # Stage S11: the record file read again after a failed removal.
+    ("N308 after a failed removal of the record file the supervisor never reads it again (nothing is supervised until a restart)", 'DW4', SERVICE,
+     '        delivery.reloadRecordsIfUnknown()\n', '', 'host-delivery'),
+    ("N309 a record file that cannot be read is taken for empty when it is read again", 'DC4', DELIVERY,
+     '        guard records == nil, let read = readRecords() else { return }\n        records = read\n',
+     '        guard records == nil else { return }\n        records = readRecords() ?? []\n', 'host-delivery'),
 ]
 
 
