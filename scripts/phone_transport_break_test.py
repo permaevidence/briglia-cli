@@ -268,8 +268,8 @@ BREAKS = [
     ("P13 an unserved subscription is not noticed", "PP16b", SET,
      "        watchSubscription(index, connections[index], seen: 0)\n", "", "publish"),
     ("P14 reading does not stop for a slow consumer", "PF1", SET,
-     "                if inbox.push(.wrap(event, relay: index)) >= RelaySet.inboxHighWater { pauseReading() }\n",
-     "                inbox.push(.wrap(event, relay: index))\n", "flow"),
+     "                if inbox.push(.wrap(event, relay: index, live: caughtUp[index])) >= RelaySet.inboxHighWater { pauseReading() }\n",
+     "                inbox.push(.wrap(event, relay: index, live: caughtUp[index]))\n", "flow"),  # (S11: the anchor follows `live`; same mutation)
     ("P15 reading never starts again", "PF2", SET,
      "            guard left <= RelaySet.inboxLowWater, let self else { return }\n", "            guard left < 0, let self else { return }\n", "flow"),
     ("P16 deletion requests are not transmitted", "PP17", SET,

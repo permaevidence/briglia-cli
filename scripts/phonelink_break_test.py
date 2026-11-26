@@ -374,7 +374,7 @@ BREAKS = [
     ('bLS5 the assistant does not confirm a sync', 'LS5', AOUT, '        return confirmation(to: device, now: now) + owed(to: device).map { entry in', '        return owed(to: device).map { entry in', 'losses'),
     ("bLS6 any sync of the assistant confirms the phone's", 'LS7', PHONE, '        guard let echo = message.text("echo"), LinkText.same(echo, answered), message.number("wipe") == document.generation,', '        guard let echo = message.text("echo"), !echo.isEmpty, message.number("wipe") == document.generation,', 'losses'),
     ('bLS7 a sync that arrives again is not confirmed again', 'LS8', AOUT, '                return [.counted(.staleReconcile)] + confirmation(to: device, now: now)\n', '                return [.counted(.staleReconcile)]\n', 'losses'),
-    ('bLS8 a phone that is heard without a session is not asked for one', 'LS10', AIN, '        return effects + nudgeIfAdrift(device, now: now, entropy: &entropy)\n', '        return effects\n', 'losses'),
+    ('bLS8 a phone that is heard without a session is not asked for one', 'LS10', AIN, '        return effects + nudgeIfAdrift(device, heard: live, now: now, entropy: &entropy)\n', '        return effects\n', 'losses'),  # (S11: the anchor follows `heard: live`)
     ('bLS9 the request for a session is not repeated as time passes', 'LS11b', AOUT, '            effects += nudgeIfAdrift(device.key, heard: false, now: now, entropy: &entropy)\n', '', 'losses'),
     ('bLS10 a phone that is off is asked for a session for ever', 'LS10b', AOUT, '            guard session.nudges < AssistantLink.maximumNudges else { return [] }\n', '', 'losses'),
     ('bLS11 a hello answered long ago still counts as a session being opened', 'LS10', AOUT, '        if session.challenge != nil, let answered = session.answeredAt, answered.adding(seconds: grace) > now { return [] }', '        if session.challenge != nil, grace > 0 { return [] }', 'losses'),
@@ -574,6 +574,13 @@ BREAKS = [
     ("bRL1 the announced set is not adopted", "LR1", PHONE, "        if let adopted { next.relays = adopted }\n", "        if let adopted { _ = adopted }\n", "relays"),
     ("bRL2 the announced set is adopted before its entry is stored", "LR3", PHONE, "                announcedRelays[number] = set\n", "                announcedRelays[number] = set\n                document.relays = set\n", "relays"),
     ("bRL3 an empty set is adopted (the phone is left with no relay)", "LR4", PHONE, "               !set.isEmpty, set.count <= 8, set.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 512 }) {\n", "               set.count <= 8, set.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 512 }) {\n", "relays"),
+    # Stage S11: the library's lastHeard moves only on a live delivery.
+    ("bLH1 any delivery makes the phone heard (receive)", "LH2", SRC + "AssistantLink+Incoming.swift",
+     "        if live { sessions[device, default: Session()].lastHeard = now }\n", "        sessions[device, default: Session()].lastHeard = now\n", "presence"),
+    ("bLH2 a hello served as backlog makes the phone heard", "LH1", SRC + "AssistantLink+Outgoing.swift",
+     "lastHeard: live ? now : current?.lastHeard, number: number, theirs: theirs)", "lastHeard: now, number: number, theirs: theirs)", "presence"),
+    ("bLH3 a pairing served as backlog makes the new phone heard", "LH4", SRC + "AssistantLink+Outgoing.swift",
+     "Session(challenge: nil, reconciled: false, lastHeard: live ? now : nil, number: 0)", "Session(challenge: nil, reconciled: false, lastHeard: now, number: 0)", "presence"),
 ]
 
 # K3 needs a constructor that skips the curve check; it is appended to the

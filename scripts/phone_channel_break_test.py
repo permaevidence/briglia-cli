@@ -1577,6 +1577,24 @@ BREAKS = [
      '        telegramAddress != nil && channels[.telegram] != nil\n', '        channels[.telegram] != nil\n', 'manager-fallback'),
     ("N300 `doctor` says nothing of the relays' health", 'TF8', LIFE,
      '        out += deliveryFindings(report["delivery"] as? [String: Any], relays: status["relays"] as? [String: Any])\n', '', 'manager-fallback'),
+    # Stage S11: presence only from live deliveries (the relay's end-of-stored marker), S10's catch-up finding.
+    ("N301 every delivered wrap counts as live again (backlog makes a gone phone present)", 'LV1', "TelegramConcierge/Services/PhoneLink/RelaySet.swift",
+     'inbox.push(.wrap(event, relay: index, live: caughtUp[index]))', 'inbox.push(.wrap(event, relay: index, live: true))', 'host-presence'),
+    ("N302 the link marks a phone heard from a backlog wrap", 'LV1', SERVICE,
+     '                if live, link.devices.contains(where: { LinkText.same($0.key.hex, opened.signer.hex) }) { heard[opened.signer.hex] = now }\n',
+     '                if link.devices.contains(where: { LinkText.same($0.key.hex, opened.signer.hex) }) { heard[opened.signer.hex] = now }\n', 'host-presence'),
+    ("N303 the marker read backwards: live wraps are taken for backlog (a phone that is there never becomes present)", 'LV2', "TelegramConcierge/Services/PhoneLink/RelaySet.swift",
+     'inbox.push(.wrap(event, relay: index, live: caughtUp[index]))', 'inbox.push(.wrap(event, relay: index, live: !caughtUp[index]))', 'host-presence'),
+    ("N304 a relay that never sends its marker makes the phone present (backlog counted after a while)", 'LV3', "TelegramConcierge/Services/PhoneLink/RelaySet.swift",
+     'inbox.push(.wrap(event, relay: index, live: caughtUp[index]))', 'inbox.push(.wrap(event, relay: index, live: caughtUp[index] || delivered[index] > 2))', 'host-presence'),
+    ("N305 after a restart a gone phone waits the present phone's 5 seconds before its wake ping", 'LV4', SERVICE,
+     '                if live, link.devices.contains(where: { LinkText.same($0.key.hex, opened.signer.hex) }) { heard[opened.signer.hex] = now }\n',
+     '                if link.devices.contains(where: { LinkText.same($0.key.hex, opened.signer.hex) }) { heard[opened.signer.hex] = now }\n', 'host-presence'),
+    ("N306 `/status` and `doctor` call a phone connected from its backlog", 'LP1', "TelegramConcierge/Services/PhoneLink/RelaySet.swift",
+     'inbox.push(.wrap(event, relay: index, live: caughtUp[index]))', 'inbox.push(.wrap(event, relay: index, live: true))', 'manager-presence'),
+    ("N307 S10's sweep uploads a gone phone's file again because its backlog was served", 'LP2', SERVICE,
+     '                if live, link.devices.contains(where: { LinkText.same($0.key.hex, opened.signer.hex) }) { heard[opened.signer.hex] = now }\n',
+     '                if link.devices.contains(where: { LinkText.same($0.key.hex, opened.signer.hex) }) { heard[opened.signer.hex] = now }\n', 'manager-presence'),
 ]
 
 
