@@ -297,6 +297,10 @@ final class LabPhone {
     var lost: [Int64] = []
     /// (Stage S11) The relay sets the phone adopted, in order.
     var adoptedRelays: [[String]] = []
+    /// (Stage S11) While set, an entry is shown and not stored (the app has
+    /// not saved it yet); its number waits in `unstored`.
+    var holdStores = false
+    var unstored: [Int64] = []
     var pairedCount = 0
     var unpairedCount = 0
     var counted: [LinkCounter] = []
@@ -366,6 +370,7 @@ final class LabPhone {
                 let text = LabPhone.text(of: entry.body)
                 shown.append((entry.number, text, entry.role, entry.originDevice))
                 guard disk.hostSave({ self.chat[entry.number] = text }) else { return }
+                if holdStores { unstored.append(entry.number); continue }
                 queue += (try? machine.stored(through: entry.number, now: lab.now)) ?? []
             case .outcome(let itemID, let state, _, _, _):
                 outcomes.append((itemID, state))

@@ -60,8 +60,10 @@ extension PhoneManagerLab {
         clock.advance(seconds: 601)
         manager.phoneLink?.tickForTesting()
         await transportPause(0.4)
-        log.check("TF5 with Telegram not paired a fallback is not handed (the record waits for it)",
-                  !telegram.delivered.contains { $0.hasPrefix("TF5 ") } && manager.phoneFallbacksHanded == 1, "\(telegram.delivered)")
+        let waits = manager.phoneLink?.delivery.records?.contains { $0.text.hasPrefix("TF5 ") && !$0.handed } == true
+        log.check("TF5 with Telegram not paired a fallback is not handed (the record waits for it, not marked handed)",
+                  !telegram.delivered.contains { $0.hasPrefix("TF5 ") } && manager.phoneFallbacksHanded == 1 && waits,
+                  "\(telegram.delivered) waits \(waits) \(String(describing: manager.phoneLink?.delivery.records))")
         await s11Surfaces(manager)
     }
 

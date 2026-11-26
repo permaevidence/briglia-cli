@@ -74,6 +74,13 @@ extension PhoneChannelSelftest {
         await sendInitiated(world, "RY4 over the new relay")
         let arrived = await transportEventually(15) { world.shown().contains("RY4 over the new relay") }
         log.check("RY4 a text written after the change reaches the phone over the new relay alone", arrived, "\(world.shown())")
+        // The phone starts again: it dials what its own file says.
+        await phone.simulator.stop()
+        await phone.simulator.start()
+        await sendInitiated(world, "RY6 after the phone started again")
+        let afterStart = await transportEventually(15) { world.shown().contains("RY6 after the phone started again") }
+        log.check("RY6 the phone, started again from its own file, reaches the host over the adopted set (it was saved, not only reported): a text written then arrives",
+                  afterStart, "\(world.shown()) \(world.service.snapshot().relayCount)")
         let reset = world.service.changeRelays(.reset, defaults: [a])
         let back = await transportEventually(15) { adopted(phone).last == [a] }
         log.check("RY5 `relays reset`: back to the default set, announced the same way, and the list is no longer the user's own",

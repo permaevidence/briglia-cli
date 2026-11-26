@@ -248,9 +248,15 @@ extension PhoneChannelSelftest {
         await sendInitiated(world, "DW2 stays in the file")
         world.service.delivery.files.failSavesForTesting(of: deliveryRecordFile)
         let again = world.service.wipe() == .taken
+        // (Read back: the next process loads the record file the failed
+        // removal left, so the generation is what keeps it from falling back.)
+        let stayed = records(world)?.contains { $0.text.hasPrefix("DW2 ") } == true
+        await world.restart()
+        let loaded = world.service.delivery.records?.contains { $0.text.hasPrefix("DW2 ") } == true
         await lookAfter(world, 601)
-        log.check("DW2 a record of before a wipe that stayed in the file (its removal failed) is dropped by its generation, never handed",
-                  again && world.store.fallbacks.isEmpty, "\(world.store.fallbacks)")
+        log.check("DW2 a record of before a wipe that stayed in the file (its removal failed) is read back by the next process and dropped by its generation, never handed",
+                  again && stayed && loaded && world.store.fallbacks.isEmpty && world.service.delivery.records?.contains { $0.text.hasPrefix("DW2 ") } == false,
+                  "stayed \(stayed) loaded \(loaded) \(world.store.fallbacks)")
         let reset = world.service.reset() == .taken
         log.check("DW3 a reset of the phone link removes the supervisor's files (records, push registrations, relay state)",
                   reset && PhoneSideFiles.all.allSatisfy { world.fileBytes($0) == nil }, "\(world.filesInDirectory())")

@@ -47,6 +47,8 @@ extension PhoneChannelSelftest {
         }
         let phone = world.phones[0]
         let liveBefore = await transportEventually { world.service.isConnected(key) }
+        log.check("LV5 a phone that pairs and speaks while the link listens (its frames come after the relay's end-of-stored marker) is present and heard",
+                  liveBefore && world.service.snapshot().heard[key.hex] != nil, "present \(liveBefore) heard \(String(describing: world.service.snapshot().heard[key.hex]))")
         let gone = await goneThenRestart(world, "LV1 sent while the computer was off")
         let present = world.service.isConnected(key)
         let heard = world.service.snapshot().heard[key.hex]

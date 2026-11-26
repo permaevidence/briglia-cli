@@ -40,5 +40,18 @@ extension BrigliaLinkSelfCheck {
         log.check("LR4 an empty set is never adopted: the phone keeps a set it can use (here the one announced before it, adopted once its entry was stored)",
                   !empty || (!lab.phones[0].machine.relays.isEmpty && lab.phones[0].adoptedRelays.allSatisfy { !$0.isEmpty }),
                   "\(lab.phones[0].machine.relays) \(lab.phones[0].adoptedRelays)")
+        // Shown and not stored yet: not adopted before the store.
+        let previous = lab.phones[0].machine.relays
+        lab.phones[0].holdStores = true
+        let five = ["wss://relay.five.example"]
+        let posted5 = announce(five, version: 5)
+        let waiting = lab.phones[0].unstored.last
+        let beforeStore = lab.phones[0].machine.relays
+        lab.phones[0].holdStores = false
+        if let waiting { lab.phones[0].run((try? lab.phones[0].machine.stored(through: waiting, now: lab.now)) ?? [], lab) }
+        lab.settle()
+        log.check("LR5 an announced set is not adopted while its entry is shown and not yet stored; it is adopted in the save that stores it",
+                  posted5 && waiting != nil && beforeStore == previous && lab.phones[0].machine.relays == five,
+                  "before \(beforeStore) after \(lab.phones[0].machine.relays) waiting \(String(describing: waiting))")
     }
 }

@@ -25,8 +25,34 @@ extension PhoneChannelSelftest {
             return
         }
         await pushDecisions(log, group, endpoint, seam)
+        await pushPresentWaits(log, group, endpoint, seam)
         await pushWithoutEndpoint(log, group)
         await endpoint.stop()
+    }
+
+    /// A present phone that has not acknowledged an entry yet (its store
+    /// fails) gets its 5 seconds: no ping at 1 second, one at 5.
+    @MainActor static func pushPresentWaits(_ log: TransportLog, _ group: MultiThreadedEventLoopGroup, _ endpoint: FakeBlobHost, _ seam: BlobEndpoint) async {
+        let world = ChannelWorld(log, group, tick: 1_000, adjust: { $0.pushEndpoint = seam })
+        guard await world.startPaired(), let register = pushRegister(token: "33ee44ff"), let key = await world.device() else {
+            log.check("PU11p a phone paired", false); await world.stop(); return
+        }
+        let phone = world.phones[0]
+        try? await phone.simulator.request(register)
+        let registered = await transportEventually(10) { world.service.delivery.counts.registrations == 1 }
+        let present = await transportEventually { world.service.isConnected(key) }
+        phone.store.failStores(1_000)
+        let before = endpoint.pings.count
+        await sendInitiated(world, "PU11 not acknowledged yet")
+        await lookAfter(world, 1)
+        await transportPause(0.4)
+        let notYet = endpoint.pings.count == before
+        await lookAfter(world, 5)
+        let then = await transportEventually(3) { endpoint.pings.count == before + 1 }
+        log.check("PU11 a present phone with an entry it has not acknowledged (its store fails) is not pinged before its 5 seconds, and is pinged once they passed",
+                  registered && present && notYet && then, "registered \(registered) present \(present) pings \(before)→\(endpoint.pings.count)")
+        phone.store.failStores(0)
+        await world.stop()
     }
 
     /// Which configuration may reach a push service at all, and the guard.
