@@ -78,6 +78,24 @@ final class PhoneBlobs {
     private var deleting = false
     private(set) var deletes = 0
     private(set) var failedDeletes = 0
+    /// (Stage S11) Failed DELETEs back off, per upload and host: they are
+    /// tried again 1 minute, 5 minutes, 30 minutes, 2 hours and 12 hours
+    /// after the 1st to 5th failure, then every 12 hours; once past the
+    /// upload's expiry horizon (`deleteHorizon`, when a record no phone
+    /// owes is let go) one DELETE goes out whatever the backoff says, then
+    /// the spacing goes on. Memory only: after a restart at most one DELETE
+    /// per upload and host goes out at once, then the backoff starts again.
+    /// Which uploads are deleted, and from when, is not changed by it.
+    struct DeleteRetry: Equatable {
+        var failures: Int
+        var next: Int64
+        var finalTried: Bool
+    }
+    nonisolated static let deleteBackoffSeconds: [Int64] = [60, 300, 1_800, 7_200, 43_200]
+    /// After how long an upload's record no phone owes is let go even if
+    /// its host never deleted it (the age past which the tick drops it).
+    nonisolated static let deleteHorizonSeconds: Int64 = sweepSeconds * 2
+    private(set) var deleteRetries: [String: DeleteRetry] = [:]
     private(set) var reuploads = 0
     /// Each host's last upload outcome in this run (doctor).
     private(set) var lastUpload: [String: (ok: Bool, at: Int64)] = [:]
@@ -243,6 +261,33 @@ final class PhoneBlobs {
 
     // MARK: Upkeep
 
+    private func retryKey(_ sha: String, _ upload: Upload) -> String { sha + "/" + upload.host + "/" + upload.key }
+
+    private func pastHorizon(_ upload: Upload, _ nowMS: Int64) -> Bool { nowMS - upload.at > Self.deleteHorizonSeconds * 1_000 }
+
+    /// Whether a DELETE of this upload goes out now: none failed yet, its
+    /// retry time came, or it is past its horizon and the one DELETE that
+    /// ignores the backoff has not gone out.
+    private func deleteDue(_ sha: String, _ upload: Upload, _ nowMS: Int64) -> Bool {
+        guard let retry = deleteRetries[retryKey(sha, upload)] else { return true }
+        if nowMS >= retry.next { return true }
+        return pastHorizon(upload, nowMS) && !retry.finalTried
+    }
+
+    private func noteDelete(_ sha: String, _ upload: Upload, ok: Bool, _ nowMS: Int64) {
+        let key = retryKey(sha, upload)
+        guard !ok else { deleteRetries[key] = nil; return }
+        var retry = deleteRetries[key] ?? DeleteRetry(failures: 0, next: 0, finalTried: false)
+        if pastHorizon(upload, nowMS) { retry.finalTried = true }
+        retry.failures += 1
+        retry.next = nowMS + Self.deleteBackoffSeconds[min(retry.failures, Self.deleteBackoffSeconds.count) - 1] * 1_000
+        deleteRetries[key] = retry
+    }
+
+    private func forgetRetries(_ sha: String) {
+        deleteRetries = deleteRetries.filter { !$0.key.hasPrefix(sha + "/") }
+    }
+
     /// Deletes what is no longer owed, sweeps old uploads, uploads again a
     /// file a present phone still owes. `owes`: whether the outgoing log
     /// holds an entry (nil: not known, nothing is done for that file).
@@ -260,7 +305,11 @@ final class PhoneBlobs {
                 var all = true
                 for upload in record.uploads where !upload.gone {
                     guard let key = try? LinkSecretKey(hex: upload.key) else { continue }
-                    if await client.delete(sha256Hex: record.sha, at: upload.host, secret: key, now: nowMS / 1_000) {
+                    // (Stage S11) A host that failed waits for its retry time.
+                    guard deleteDue(record.sha, upload, nowMS) else { all = false; continue }
+                    let ok = await client.delete(sha256Hex: record.sha, at: upload.host, secret: key, now: nowMS / 1_000)
+                    noteDelete(record.sha, upload, ok: ok, nowMS)
+                    if ok {
                         deletes += 1
                         _ = update(record.sha) { item in
                             if let index = item.uploads.firstIndex(where: { $0.host == upload.host && $0.key == upload.key }) { item.uploads[index].gone = true }
@@ -277,13 +326,16 @@ final class PhoneBlobs {
                 if unlink(filesDirectory.appendingPathComponent(record.sha).path) != 0, errno != ENOENT { continue }
                 guard case .known(var current) = records else { return }
                 current.removeAll { $0.sha == record.sha }
-                _ = save(current)
+                if save(current) { forgetRetries(record.sha) }
                 continue
             }
             // Still owed: the sweep, then perhaps an upload again.
             for upload in record.uploads where !upload.gone && nowMS - upload.at > Self.sweepSeconds * 1_000 {
                 guard let key = try? LinkSecretKey(hex: upload.key) else { continue }
-                if await client.delete(sha256Hex: record.sha, at: upload.host, secret: key, now: nowMS / 1_000) {
+                guard deleteDue(record.sha, upload, nowMS) else { continue }
+                let ok = await client.delete(sha256Hex: record.sha, at: upload.host, secret: key, now: nowMS / 1_000)
+                noteDelete(record.sha, upload, ok: ok, nowMS)
+                if ok {
                     deletes += 1
                     _ = update(record.sha) { item in
                         if let index = item.uploads.firstIndex(where: { $0.host == upload.host && $0.key == upload.key }) { item.uploads[index].gone = true }
@@ -320,6 +372,7 @@ final class PhoneBlobs {
         let removedFiles = (try? FileManager.default.removeItem(at: filesDirectory)) != nil || !FileManager.default.fileExists(atPath: filesDirectory.path)
         if unlink(recordsURL.path) != 0, errno != ENOENT { records = load(); return false }
         records = .known([])
+        deleteRetries = [:]
         return removedFiles
     }
 }
