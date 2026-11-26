@@ -74,7 +74,35 @@ extension PhoneChannelSelftest {
         await deliveryRestart(log, group)
         await deliveryCrash(log, group)
         await deliveryWipe(log, group)
+        await deliveryWipeReload(log, group)
         await deliveryEarly(log, group)
+    }
+
+    /// `/deleteuserdata` whose removal of the record file fails: the
+    /// records are not known in memory. The supervisor reads its file
+    /// again at its next look: the pre-wipe record is dropped by its
+    /// generation, and a text written after the wipe is supervised again
+    /// (without waiting for a restart).
+    @MainActor static func deliveryWipeReload(_ log: TransportLog, _ group: MultiThreadedEventLoopGroup) async {
+        guard let world = await pairedThenOff(log, group, "DW4") else { return }
+        await sendInitiated(world, "DW4 written before the wipe")
+        world.service.delivery.files.failSavesForTesting(of: deliveryRecordFile)
+        let wiped = world.service.wipe() == .taken
+        let unknown = world.service.delivery.records == nil
+        let stayed = records(world)?.contains { $0.text.hasPrefix("DW4 written before") } == true
+        await lookAfter(world, 1)
+        await sendInitiated(world, "DW4 written after the wipe")
+        let known = world.service.delivery.records
+        let supervised = known?.contains { $0.text.hasPrefix("DW4 written after") } == true
+        let oldGone = known != nil && known?.contains { $0.text.hasPrefix("DW4 written before") } == false
+        log.check("DW4 a `/deleteuserdata` whose removal of the record file failed: at the next look the supervisor reads its file again; the record of before the wipe is dropped by its generation, and a text written after the wipe is supervised again (no restart needed)",
+                  wiped && unknown && stayed && supervised && oldGone,
+                  "wiped \(wiped) unknown \(unknown) stayed \(stayed) supervised \(supervised) oldGone \(oldGone) \(world.service.delivery.counts)")
+        await lookAfter(world, 601)
+        let handed = world.store.fallbacks
+        log.check("DW5 at its deadline only the text written after the wipe falls back; the one of before never",
+                  handed.count == 1 && handed.first?.hasPrefix("DW4 written after") == true, "\(handed)")
+        await world.stop()
     }
 
     /// A phone that is off: nothing it is sent is acknowledged.
