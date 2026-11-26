@@ -87,10 +87,13 @@ extension ConversationManager {
     /// was definitely refused) advanced the epoch all the same: the files
     /// that waited in the epoch before it (`from`) still wait, so their
     /// entries move to the current epoch. Never called when the outcome is
-    /// not known (Codex S10 round 2). Best effort: if this cannot be done
-    /// the entries are not read again (the safe side), and a warning is
-    /// logged, since files the phone was told were accepted then never
-    /// become a message.
+    /// not known (Codex S10 round 2). Best effort: if this cannot be done,
+    /// or cannot be confirmed (a write can fail after the new list was
+    /// already moved into place, at the directory sync; the list may then
+    /// be readable and the files still delivered), a warning is logged,
+    /// since files the phone was told were accepted may then never become
+    /// a message. Entries that were not moved are not read again (the safe
+    /// side).
     func restampPhoneMediaAfterAbortedReplacement(from previous: Int?) {
         guard let previous else { return }
         guard let all = readPhoneMediaAll() else { warnPhoneMediaNotRestamped("the list could not be read"); return }
@@ -109,7 +112,7 @@ extension ConversationManager {
     }
 
     private func warnPhoneMediaNotRestamped(_ why: String) {
-        print("[ConversationManager] Phone app: files that waited for their text could not be kept after the stopped replacement (\(why)); they will not become messages. Their bytes are still on disk.")
+        print("[ConversationManager] Phone app: after the stopped replacement, could not confirm that waiting files were kept (\(why)); their pending delivery may be lost. Their bytes are still on disk.")
     }
 
     func writePhoneMedia(_ list: [PhoneMediaEntry]) -> Bool {
