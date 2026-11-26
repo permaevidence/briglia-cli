@@ -47,6 +47,10 @@ final class FakeRelayServer: @unchecked Sendable {
         /// NIP-42 answers (`AUTH`) are kept back and reach the relay only
         /// at `releaseAuth()`: a relay that takes its time to authenticate.
         var holdAuth = false
+        /// (Stage S11) `EOSE`, "that was everything stored", is never
+        /// sent: a relay that does not follow NIP-01 there. Everything it
+        /// delivers stays backlog for the host.
+        var withholdEndOfStored = false
     }
 
     struct Stats: Sendable {
@@ -419,7 +423,9 @@ final class FakeRelayServer: @unchecked Sendable {
                 faults.silentAfter = left - 1
             }
         }
-        deliver(relay.received(bytes, from: entry.client, now: clock.now()).map { [$0.client: $0.frame] })
+        var out = relay.received(bytes, from: entry.client, now: clock.now()).map { [$0.client: $0.frame] }
+        if faults.withholdEndOfStored { out = out.filter { !($0.values.first?.hasPrefix("[\"EOSE\"") ?? false) } }
+        deliver(out)
     }
 
     private func deliver(_ deliveries: [[Int: String]]) {

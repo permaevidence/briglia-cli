@@ -59,7 +59,7 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
         // Stage S10 (files and voice).
         "host-blobs",
         // Stage S11 (delivery supervision).
-        "host-delivery", "host-push", "host-relays",
+        "host-delivery", "host-push", "host-relays", "host-presence",
     ]
     static let managerGroups = [
         "manager-inbound", "manager-exchange", "manager-hostile", "manager-stores", "manager-gate", "manager-switch", "manager-custody",
@@ -84,7 +84,7 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
         // Stage S10 (files and voice).
         "manager-files", "manager-files-in", "manager-files-copy", "manager-files-held", "manager-files-replace",
         // Stage S11 (delivery supervision).
-        "manager-fallback",
+        "manager-fallback", "manager-presence",
         "manager-restart",
     ] + execGroups
 
@@ -172,6 +172,7 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
             case "host-delivery": await Self.hostDelivery(log, group)
             case "host-push": await Self.hostPush(log, group)
             case "host-relays": await Self.hostRelays(log, group)
+            case "host-presence": await Self.hostPresence(log, group)
             case "menu-phone": await Self.menuPhone(log)
             case "off": await Self.switchOff(log, group)
             default: break

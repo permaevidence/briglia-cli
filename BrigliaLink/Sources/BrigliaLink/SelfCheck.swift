@@ -23,8 +23,9 @@ public enum BrigliaLinkSelfCheck {
         "removal",
         // Stage S10: files.
         "files",
-        // Stage S11: a relay set announced by the assistant.
-        "relays",
+        // Stage S11: a relay set announced by the assistant; presence only
+        // from live deliveries.
+        "relays", "presence",
     ]
 
     /// The vector files the host must supply, by file name.
@@ -67,6 +68,7 @@ public enum BrigliaLinkSelfCheck {
         case "removal": checkRemoval(log)
         case "files": checkFiles(log)
         case "relays": checkRelays(log)
+        case "presence": checkPresence(log)
         default: log.check("?? unknown group \(group)", false)
         }
         return log.checks

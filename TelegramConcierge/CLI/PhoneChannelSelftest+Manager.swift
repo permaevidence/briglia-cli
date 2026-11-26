@@ -105,6 +105,7 @@ extension MidturnHarness {
             case "manager-files-held": await lab.s10FilesHeld()
             case "manager-files-replace": await lab.s10FilesReplace()
             case "manager-fallback": await lab.s11Fallback()
+            case "manager-presence": await lab.s11Presence()
             case PhoneChannelSelftest.killGroup: await lab.s7Kill()
             case PhoneChannelSelftest.afterKillGroup: await lab.s7AfterKill()
             default: break

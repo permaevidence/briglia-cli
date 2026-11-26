@@ -126,6 +126,9 @@ final class LabAssistant {
     var unpaired: [String] = []
     var lookups = 0
     var transmitted: [Transmission] = []
+    /// (Stage S11) While set, what the assistant receives is handed over as
+    /// backlog (`live: false`): a relay's stored events served again.
+    var backlog = false
     /// Called when an item is handed over, before the host touches it.
     var watch: (InboundItem) -> Void = { _ in }
 
@@ -158,13 +161,13 @@ final class LabAssistant {
         let now = lab.now
         let machine = self.machine
         guard case .opened(let opened) = intake.take(wrap, recipient: secret, now: now, admits: { machine.admitsSigner($0, now: now) }) else { return }
-        run(self.machine.receive(opened, now: lab.now, entropy: &lab.entropy), lab)
+        run(self.machine.receive(opened, now: lab.now, live: !backlog, entropy: &lab.entropy), lab)
     }
 
     /// Without the wrap: what the door would have handed over.
     func incoming(opened: LinkIntake.Opened, _ lab: Lab) {
         guard machine.admitsSigner(opened.signer, now: lab.now) else { return }
-        run(machine.receive(opened, now: lab.now, entropy: &lab.entropy), lab)
+        run(machine.receive(opened, now: lab.now, live: !backlog, entropy: &lab.entropy), lab)
     }
 
     func run(_ effects: [AssistantEffect], _ lab: Lab) {
