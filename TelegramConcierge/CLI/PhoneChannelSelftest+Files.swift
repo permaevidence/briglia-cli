@@ -314,11 +314,30 @@ extension PhoneManagerLab {
                   pending != nil && early == [1, 1] && hosts[0].stored[pending?.sha ?? ""] != nil, "\(early)")
 
         // FO5: the 72-hour sweep, then an upload again while the phone still owes it.
-        clock.advance(seconds: PhoneBlobs.sweepSeconds + 60)
+        // (S10, after chain 2ad57185, as FC7.) The phone is stopped for the
+        // sweep and started again for the upload again: a running phone
+        // answers the clock's jump with its own resends, so it is heard
+        // (present) right after the jump and an upkeep pass could upload
+        // the file again at once. Positive evidence instead of timing: the
+        // in-flight sentinel, then the clock in two steps (past the presence
+        // window only, the passes started before it waited for, the link's
+        // own view absent; then past the 72 hours), the phone unheard since
+        // its stop.
+        let fo5Device = service.snapshot().devices.first?.key
+        let fo5LeftBefore = await relay?.currentStats().left ?? 0
+        await phone.simulator.stop()
+        let fo5Drained = await fcInFlightSentinel(service, leftBefore: fo5LeftBefore)
+        let fo5HeardAtStop = fo5Device.flatMap { service.snapshot().heard[$0.hex] }
+        clock.advance(seconds: AssistantLink.presenceSeconds + 1)
         await service.upkeepFilesForTesting()
-        let swept = hosts[0].stored[pending?.sha ?? ""] == nil && hosts[1].stored[pending?.sha ?? ""] == nil
+        let fo5Away = fo5Device.map { !service.isConnected($0) } ?? false
+        clock.advance(seconds: PhoneBlobs.sweepSeconds + 60 - AssistantLink.presenceSeconds - 1)
+        await service.upkeepFilesForTesting()
+        let fo5Silent = fo5Device.flatMap { service.snapshot().heard[$0.hex] } == fo5HeardAtStop
+        let swept = fo5Drained && fo5Away && fo5Silent && hosts[0].stored[pending?.sha ?? ""] == nil && hosts[1].stored[pending?.sha ?? ""] == nil
         let kept = FileManager.default.fileExists(atPath: service.blobs.filesDirectory.appendingPathComponent(pending?.sha ?? "-").path)
-        // The phone is heard again (a text), so it is present.
+        // The phone is back and heard again (a text), so it is present.
+        await phone.simulator.start()
         h.server.script([MidturnHarness.chatText("FO5 answered")])
         _ = try? await phone.simulator.say("FO5 still here")
         let device = service.snapshot().devices.first?.key
@@ -327,7 +346,7 @@ extension PhoneManagerLab {
         await service.upkeepFilesForTesting()
         let again = hosts[0].stored[pending?.sha ?? ""] != nil && hosts[1].stored[pending?.sha ?? ""] != nil && service.blobs.reuploads == 2
         log.check("FO5 72 hours: the uploads are deleted although the phone still owes the file, the local bytes stay, and while the phone is present it is uploaded again to the same hosts (the same URLs)",
-                  swept && kept && again, "swept \(swept) kept \(kept) again \(again) reuploads \(service.blobs.reuploads)")
+                  swept && kept && again, "swept \(swept) (drained \(fo5Drained) away \(fo5Away) silent \(fo5Silent)) kept \(kept) again \(again) reuploads \(service.blobs.reuploads)")
         phone.store.failStores(0)
         _ = await transportEventually { service.snapshot().devices.first.map { $0.acknowledged >= $0.counter } ?? false }
         await service.upkeepFilesForTesting()

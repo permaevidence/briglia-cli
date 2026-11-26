@@ -27,6 +27,28 @@ final class FCPhoneBox: @unchecked Sendable {
 
 extension PhoneManagerLab {
     /// The phone's files as shown, and each one's role and origin.
+    /// (S10, after chain 2ad57185) The in-flight sentinel, for a check that
+    /// stops a phone and then moves the clock: positive evidence that the
+    /// link has handled every frame the phone published before it stopped.
+    /// First the fake relay must have seen one more connection end than
+    /// `leftBefore` (a relay reads all of a connection's frames before its
+    /// end); then a wrap that no phone made (a valid shape addressed to the
+    /// assistant, not a gift wrap that opens) is pushed through the same
+    /// relay, on the assistant's subscription, and waited for until the link
+    /// has refused it (`unknownWraps`). The relay forwards in order on the
+    /// link's one connection and the relay set hands events over in order,
+    /// so what the phone published before is handled by then.
+    func fcInFlightSentinel(_ service: PhoneLinkService, leftBefore: Int) async -> Bool {
+        guard let relay, let me = service.assistantKeyHexForTesting else { return false }
+        guard await transportEventually(30, { await relay.currentStats().left > leftBefore }) else { return false }
+        let before = service.snapshot().unknownWraps
+        func hex(_ count: Int) -> String { String((0..<count).map { _ in "0123456789abcdef".randomElement()! }) }
+        let event = "{\"id\":\"\(hex(64))\",\"pubkey\":\"\(hex(64))\",\"created_at\":\(Int(Date().timeIntervalSince1970)),"
+            + "\"kind\":\(GiftWrap.durableKind),\"tags\":[[\"p\",\"\(me)\"]],\"content\":\"sentinel\",\"sig\":\"\(hex(128))\"}"
+        await relay.inject(.text("[\"EVENT\",\"\(RelaySet.subscription)\",\(event)]"))
+        return await transportEventually { service.snapshot().unknownWraps > before }
+    }
+
     private func fcFiles(_ phone: TransportPhone) async -> [(number: Int64, body: LinkEnvelope.Body, name: String?, fileClass: LinkEnvelope.FileClass?)] {
         await phone.simulator.shownFiles()
     }
@@ -213,16 +235,35 @@ extension PhoneManagerLab {
         // FC7: 72 hours: the copy's uploads are swept although that phone
         // still owes it; its bytes and record stay. (The phone that owes it
         // is away from here on, for FC7b.)
+        let leftBefore = await relay?.currentStats().left ?? 0
         await thirdPhone.simulator.stop()
-        // (Whatever it had in flight is in before the clock moves: heard
-        // afterwards, it would count as present.)
-        await transportPause(0.5)
-        clock.advance(seconds: PhoneBlobs.sweepSeconds + 60)
+        // (S10, after chain 2ad57185.) Positive evidence instead of a fixed
+        // pause, then the clock in two steps.
+        // - No frame of the stopped phone is still in flight: the in-flight
+        //   sentinel (`fcInFlightSentinel`) is handled by the link only
+        //   after everything the phone published before its connection
+        //   ended. A frame handled after a jump would make it present.
+        // - An upkeep pass takes its list of present phones when it is
+        //   started and reads the clock when its task runs: a pass the link
+        //   started just before one 72-hour jump swept after it with the
+        //   phone still in its list and uploaded the copy again at once
+        //   (the stress FAIL of that chain). So: first past the presence
+        //   window only (nothing is old enough to sweep), then every pass
+        //   started before that is waited for and one more runs, and the
+        //   link's own view must say absent; only then past the 72 hours.
+        // - `heardAtStop`: the phone stays unheard from its stop on.
+        let drained = await fcInFlightSentinel(service, leftBefore: leftBefore)
+        let heardAtStop = service.snapshot().heard[thirdKey.hex]
+        clock.advance(seconds: AssistantLink.presenceSeconds + 1)
         await service.upkeepFilesForTesting()
+        let thirdAway = !service.isConnected(thirdKey)
+        clock.advance(seconds: PhoneBlobs.sweepSeconds + 60 - AssistantLink.presenceSeconds - 1)
+        await service.upkeepFilesForTesting()
+        let thirdSilent = service.snapshot().heard[thirdKey.hex] == heardAtStop
         log.check("FC7 72 hours: the copy's uploads are deleted although the phone it is for still owes it; its local bytes and record stay",
-                  owed != nil && hosts[0].stored[owedSHA] == nil && hosts[1].stored[owedSHA] == nil && service.blobs.known?.count == 1
+                  drained && thirdAway && thirdSilent && owed != nil && hosts[0].stored[owedSHA] == nil && hosts[1].stored[owedSHA] == nil && service.blobs.known?.count == 1
                     && FileManager.default.fileExists(atPath: service.blobs.filesDirectory.appendingPathComponent(owedSHA).path),
-                  "\(String(describing: service.blobs.known))")
+                  "drained \(drained) away \(thirdAway) silent \(thirdSilent) \(String(describing: service.blobs.known))")
 
         // FC7b (Codex round 1, note 7): after the sweep the copy is
         // uploaded again only while a phone that still owes it is present:
@@ -235,6 +276,7 @@ extension PhoneManagerLab {
         _ = await manager._testAwaitIdle()
         await service.upkeepFilesForTesting()
         let notAgain = hosts[0].stored[owedSHA] == nil && hosts[1].stored[owedSHA] == nil && service.blobs.reuploads == reuploadsBefore
+            && service.snapshot().heard[thirdKey.hex] == heardAtStop  // (the owing phone still not heard since its stop)
         await thirdPhone.simulator.start()
         let thirdHere = await transportEventually { service.isConnected(thirdKey) }
         await service.upkeepFilesForTesting()
