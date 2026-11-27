@@ -1613,6 +1613,10 @@ BREAKS = [
      '    var deleteRetries: [String: DeleteRetry] { get { Self.sharedRetries } set { Self.sharedRetries = newValue } }\n', 'host-blobs'),
     ("N313 the sweep's DELETE of a file a phone still owes ignores the backoff", 'BD4', BLOBS,
      '                guard deleteDue(record.sha, upload, nowMS) else { continue }\n', '', 'host-blobs'),
+    # (After chain 13dccf96) N208's mutation, witnessed on the normal path (FO3b: no DELETE refused).
+    ('N314 a file no phone owes any more is not deleted from its hosts (the normal path, no refusal before)', 'FO3b', BLOBS,
+     '            if !owed {\n                // Every upload is deleted, then the bytes and the record.\n                var all = true\n',
+     '            if !owed {\n                // Every upload is deleted, then the bytes and the record.\n                var all = true\n                if true { continue }\n', 'manager-files'),
 ]
 
 
