@@ -271,6 +271,16 @@ extension PhoneManagerLab {
         guard let phone = await pair(manager), let service = manager.phoneLink else { log.check("FO0p a phone paired", false); return }
 
         // FO1: a document to the app chat.
+        // (S11, after chain 13dccf96, where FO1 failed once on Linux.) The
+        // phone acknowledges as soon as it stored the entry, and the link's
+        // own upkeep then deletes both uploads at its next tick: a test
+        // thread slower than that downloaded nothing (a race of the test
+        // since S10). So the hosts refuse DELETEs until FO1 has read the
+        // file; FO1 checks that every DELETE in that window was for its own
+        // file, and FO3b checks the normal path with no refusal.
+        var refusing = FakeBlobHost.Faults()
+        refusing.failDeletes = true
+        for host in hosts { host.faults = refusing }
         let pdf = flFile(40_000)
         var threw = false
         do { try await manager.sendDocument(Data(pdf), filename: "../relazione finale.pdf", caption: "FO1 the report", mimeType: "application/pdf", to: PhoneLinkService.address) } catch { threw = true }
@@ -278,16 +288,27 @@ extension PhoneManagerLab {
         let files = await phone.simulator.shownFiles()
         var opened: [UInt8]?
         var urls: [String] = []
+        var fo1SHA = "-"
+        var download = "not tried"
         if case .file(let description)? = files.first?.body {
             urls = [description.url] + description.fallbackURLs
-            if case .bytes(let stored) = await flClient.download(description.url, maximumBytes: 100_000) {
+            fo1SHA = description.encryptedSHA256
+            switch await flClient.download(description.url, maximumBytes: 100_000) {
+            case .bytes(let stored):
                 opened = try? BlobCipher.decrypt(stored, description: description)
+                download = opened == nil ? "downloaded, decrypt failed" : "downloaded and decrypted"
+            case let other:
+                download = "download \(other)"
             }
         }
-        log.check("FO1 a document for the app chat: uploaded to the first two hosts (URL and fallback, named by the hash), posted as kind 15 with its name and class, the caption after it; the phone opens it",
+        let refusedWindow = hosts.flatMap { host in host.requests.filter { $0.method == "DELETE" } }
+        let refusedOnlyFO1 = refusedWindow.allSatisfy { $0.path.contains(fo1SHA) && $0.status == 500 }
+        for host in hosts { host.faults = FakeBlobHost.Faults() }
+        log.check("FO1 a document for the app chat: uploaded to the first two hosts (URL and fallback, named by the hash), posted as kind 15 with its name and class, the caption after it; the phone opens it (every DELETE refused meanwhile was for this file)",
                   !threw && arrived && urls.count == 2 && urls[0].hasPrefix(hosts[0].base) && urls[1].hasPrefix(hosts[1].base)
-                      && hosts[2].requests.isEmpty && opened == pdf && files.first?.name == "relazione finale.pdf" && files.first?.fileClass == .file,
-                  "threw \(threw) arrived \(arrived) urls \(urls) opened \(opened?.count ?? -1) \(String(describing: files.first?.name))")
+                      && hosts[2].requests.isEmpty && opened == pdf && files.first?.name == "relazione finale.pdf" && files.first?.fileClass == .file
+                      && refusedOnlyFO1,
+                  "threw \(threw) arrived \(arrived) urls \(urls) opened \(opened?.count ?? -1) (\(download)) \(String(describing: files.first?.name)) refused DELETEs \(refusedWindow.map { "\($0.status) \($0.path.suffix(8))" })")
         let record = service.blobs.known?.first
         let signers = hosts.prefix(2).compactMap { $0.requests.first(where: { $0.method == "PUT" })?.signer }
         log.check("FO2 each upload is signed by a key of its own, written down before the upload; neither is the assistant's or the phone's key",
@@ -297,14 +318,34 @@ extension PhoneManagerLab {
 
         // FO3: deleted on both hosts once the phone acknowledged.
         let acknowledged = await transportEventually { service.snapshot().devices.first.map { $0.acknowledged >= $0.counter } ?? false }
+        // (S11) A DELETE the hosts refused during FO1 is tried again after
+        // the backoff's first minute: the clock is moved past it.
+        clock.advance(seconds: PhoneBlobs.deleteBackoffSeconds[0])
         await service.upkeepFilesForTesting()
         let sha = record?.sha ?? ""
         let local = service.blobs.filesDirectory.appendingPathComponent(sha).path
         let deletes = hosts.prefix(2).map { $0.requests.filter { $0.method == "DELETE" && $0.status == 200 }.count }
-        log.check("FO3 the phone acknowledged it: deleted on both hosts with each upload's own key, then the local bytes and the record",
-                  acknowledged && deletes == [1, 1] && hosts[0].stored[sha] == nil && hosts[1].stored[sha] == nil
+        let onlyThisFile = hosts.allSatisfy { $0.requests.filter { $0.method == "DELETE" }.allSatisfy { $0.path.contains(sha) } }
+        log.check("FO3 the phone acknowledged it: deleted on both hosts with each upload's own key (once each; refused during FO1, then after the retry time), then the local bytes and the record; no DELETE of anything else",
+                  acknowledged && deletes == [1, 1] && onlyThisFile && hosts[0].stored[sha] == nil && hosts[1].stored[sha] == nil
                       && !FileManager.default.fileExists(atPath: local) && service.blobs.known?.isEmpty == true,
-                  "acknowledged \(acknowledged) deletes \(deletes) local \(FileManager.default.fileExists(atPath: local)) \(String(describing: service.blobs.known))")
+                  "acknowledged \(acknowledged) deletes \(deletes) only this file \(onlyThisFile) local \(FileManager.default.fileExists(atPath: local)) \(String(describing: service.blobs.known))")
+
+        // FO3b (S11): the normal path, no DELETE refused: a second document,
+        // acknowledged, is deleted on both hosts by the link's own upkeep
+        // (no pass called by the test), once each, then its record goes.
+        try? await manager.sendDocument(Data(flFile(5_000, seed: 3)), filename: "FO3b.txt", caption: nil, mimeType: "text/plain", to: PhoneLinkService.address)
+        let normalShown = await transportEventually { await phone.simulator.shownFiles().count == 2 }
+        var normalSHA = "-"
+        if case .file(let description)? = await phone.simulator.shownFiles().last?.body { normalSHA = description.encryptedSHA256 }
+        let normalAcknowledged = await transportEventually { service.snapshot().devices.first.map { $0.acknowledged >= $0.counter } ?? false }
+        let normalGone = await transportEventually {
+            hosts.prefix(2).allSatisfy { $0.stored[normalSHA] == nil } && service.blobs.known?.contains { $0.sha == normalSHA } == false
+        }
+        let normalDeletes = hosts.map { host in host.requests.filter { $0.method == "DELETE" && $0.path.contains(normalSHA) }.map(\.status) }
+        log.check("FO3b the normal path: a document the phone acknowledged is deleted on both hosts by the link's own upkeep, at once and once each (no refusal, no retry), then its record goes",
+                  normalShown && normalAcknowledged && normalGone && normalDeletes == [[200], [200], []],
+                  "shown \(normalShown) acknowledged \(normalAcknowledged) gone \(normalGone) deletes \(normalDeletes)")
 
         // FO4: not before the acknowledgement.
         phone.store.failStores(1_000)
@@ -312,9 +353,11 @@ extension PhoneManagerLab {
         let pending = service.blobs.known?.last
         await transportPause(0.6)
         await service.upkeepFilesForTesting()
-        let early = hosts.prefix(2).map { $0.requests.filter { $0.method == "DELETE" }.count }
+        // (S11) Only this file's DELETEs are counted: the hosts also saw
+        // FO1's refused ones and FO3b's.
+        let early = hosts.prefix(2).map { host in host.requests.filter { $0.method == "DELETE" && $0.path.contains(pending?.sha ?? "-") }.count }
         log.check("FO4 a file the phone has not acknowledged is not deleted (its store fails, so it does not acknowledge)",
-                  pending != nil && early == [1, 1] && hosts[0].stored[pending?.sha ?? ""] != nil, "\(early)")
+                  pending != nil && early == [0, 0] && hosts[0].stored[pending?.sha ?? ""] != nil, "\(early)")
 
         // FO5: the 72-hour sweep, then an upload again while the phone still owes it.
         // (S10, after chain 2ad57185, as FC7.) The phone is stopped for the
