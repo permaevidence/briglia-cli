@@ -291,7 +291,14 @@ final class PhoneDeliverySupervisor {
     private var asked: Set<String> = []
     private var early: Set<String> = []
     private var seen: [String: Int64] = [:]
-    private var checkAt: [String: (at: LinkTime, number: Int64)] = [:]
+    /// (Codex S11 round 1, R4) Per present phone, the 5-second deadlines
+    /// of the entries it has not acknowledged, oldest first: each covers
+    /// the entries up to `number`. A later entry never moves an earlier
+    /// deadline. Bounded: when full, a later entry joins the newest slot
+    /// (whose deadline is earlier than its own), so an overflow pings
+    /// earlier, never later.
+    private var checkAt: [String: [(at: LinkTime, number: Int64)]] = [:]
+    nonisolated static let maximumDeadlines = 16
     private var due: Set<String> = []
     private var lastPing: [String: LinkTime] = [:]
     private var presenceState: [String: String] = [:]
@@ -556,14 +563,15 @@ final class PhoneDeliverySupervisor {
             if device.counter > before {
                 seen[key] = device.counter
                 if isPresent(device, heard: heard[key], now: now) {
-                    checkAt[key] = (now.adding(seconds: rules.acknowledgeSeconds), device.counter)
+                    checkAt[key] = Self.addDeadline(checkAt[key] ?? [], number: device.counter, at: now.adding(seconds: rules.acknowledgeSeconds))
                 } else {
                     due.insert(key)
                 }
             }
-            if let check = checkAt[key], now >= check.at {
-                checkAt[key] = nil
-                if settled < check.number { due.insert(key) }
+            if let deadlines = checkAt[key] {
+                let looked = Self.lookDeadlines(deadlines, settled: settled, now: now)
+                checkAt[key] = looked.left.isEmpty ? nil : looked.left
+                if looked.due { due.insert(key) }
             }
             guard due.contains(key) else { continue }
             if let last = lastPing[key], last.adding(seconds: rules.pingSpacingSeconds) > now {
@@ -584,6 +592,30 @@ final class PhoneDeliverySupervisor {
             out.append(registration)
         }
         return out
+    }
+
+    /// (Codex S11 round 1, R4) A new entry's deadline joins the queue; it
+    /// never moves an earlier one. Full: the entry joins the newest slot,
+    /// whose deadline is earlier than its own (an overflow pings earlier).
+    nonisolated static func addDeadline(_ deadlines: [(at: LinkTime, number: Int64)], number: Int64, at: LinkTime,
+                                        capacity: Int = maximumDeadlines) -> [(at: LinkTime, number: Int64)] {
+        var out = deadlines
+        if out.count < capacity {
+            out.append((at, number))
+        } else if !out.isEmpty {
+            out[out.count - 1].number = max(out[out.count - 1].number, number)
+        }
+        return out
+    }
+
+    /// (R4) One look: what the phone acknowledged needs no deadline any
+    /// more; the oldest deadline that passed makes the phone due.
+    nonisolated static func lookDeadlines(_ deadlines: [(at: LinkTime, number: Int64)], settled: Int64, now: LinkTime)
+        -> (left: [(at: LinkTime, number: Int64)], due: Bool) {
+        var left = deadlines.filter { $0.number > settled }
+        guard let first = left.first, now >= first.at else { return (left, false) }
+        left.removeFirst()
+        return (left, true)
     }
 
     func notePing(ok: Bool) {
