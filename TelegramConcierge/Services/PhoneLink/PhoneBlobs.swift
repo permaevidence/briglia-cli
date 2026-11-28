@@ -308,7 +308,8 @@ final class PhoneBlobs {
                     // (Stage S11) A host that failed waits for its retry time.
                     guard deleteDue(record.sha, upload, nowMS) else { all = false; continue }
                     let ok = await client.delete(sha256Hex: record.sha, at: upload.host, secret: key, now: nowMS / 1_000)
-                    noteDelete(record.sha, upload, ok: ok, nowMS)
+                    // (Codex S11 round 1 note) The retry time counts from when the outcome came back.
+                    noteDelete(record.sha, upload, ok: ok, now())
                     if ok {
                         deletes += 1
                         _ = update(record.sha) { item in
@@ -334,7 +335,7 @@ final class PhoneBlobs {
                 guard let key = try? LinkSecretKey(hex: upload.key) else { continue }
                 guard deleteDue(record.sha, upload, nowMS) else { continue }
                 let ok = await client.delete(sha256Hex: record.sha, at: upload.host, secret: key, now: nowMS / 1_000)
-                noteDelete(record.sha, upload, ok: ok, nowMS)
+                noteDelete(record.sha, upload, ok: ok, now())
                 if ok {
                     deletes += 1
                     _ = update(record.sha) { item in
