@@ -457,12 +457,16 @@ final class PhoneLinkService: ChatChannel {
         var typedOn: LinkPublicKey?
         /// Stage S11: Briglia-initiated, supervised once it is written.
         var supervised = false
+        /// (Codex S11 round 1, R3) A text for every phone that was kept
+        /// while other phones were paired since: for those phones alone,
+        /// written as ONE entry (one id, one supervision record).
+        var devices: [LinkPublicKey]? = nil
     }
 
     /// A send whose own save reported a failure while the files could not
     /// be read back: decided by the next recovery that ends usable, from
     /// the link as recovered, before anything else is written.
-    private var undetermined: (text: String, role: LinkEnvelope.Role, only: LinkPublicKey?, counters: [String: Int64], scope: Scope, typedOn: LinkPublicKey?, supervised: Bool)?
+    private var undetermined: (text: String, role: LinkEnvelope.Role, only: LinkPublicKey?, counters: [String: Int64], scope: Scope, typedOn: LinkPublicKey?, supervised: Bool, devices: [LinkPublicKey]?)?
     /// Sends that were refused only because the files were not known, or
     /// because a save failed and nothing was written (see `deliver`).
     private var held: [Kept] = []
@@ -769,7 +773,7 @@ final class PhoneLinkService: ChatChannel {
         undetermined = nil
         if !wasWritten(since: pending.counters, in: link) {
             held.insert(Kept(text: pending.text, role: pending.role, only: pending.only, scope: pending.scope, typedOn: pending.typedOn,
-                             supervised: pending.supervised), at: 0)
+                             supervised: pending.supervised, devices: pending.devices), at: 0)
         } else if pending.supervised {
             // (Stage S11) Written: supervised from the link as recovered
             // (the recovery writes nothing, so the counters that moved are
@@ -1056,7 +1060,7 @@ final class PhoneLinkService: ChatChannel {
     /// and is the caller's.
     func post(
         _ text: String, role: LinkEnvelope.Role = .assistant, only: LinkPublicKey? = nil, typedOn: LinkPublicKey? = nil,
-        keepUndetermined: Bool = true, supervised: Bool = false
+        keepUndetermined: Bool = true, supervised: Bool = false, devices: [LinkPublicKey]? = nil
     ) -> PhoneLinkOutcome {
         guard started else { return .refused(.stopped) }
         guard usable(), var link = machine else { return .refused(.filesNotKnown) }
@@ -1067,12 +1071,13 @@ final class PhoneLinkService: ChatChannel {
         // not taken. The link writes no entry for nobody; nothing is kept
         // for a phone that may be paired later.
         if only == nil, link.devices.isEmpty { return .refused(.noPhone) }
+        if let devices, devices.isEmpty { return .refused(.noPhone) }
         // (Stage S11) A supervised text's entry gets an id of the host's,
         // the id of its record.
         let chosen = supervised ? LinkHex.encode(entropy.nextBytes(8)) : nil
         do {
             let effects = try link.post(
-                .chat(text), role: role, typedOn: typedOn, to: only.map { .only($0) } ?? .everyDevice, now: clock.now(),
+                .chat(text), role: role, typedOn: typedOn, to: only.map { .only($0) } ?? devices.map { .devices($0) } ?? .everyDevice, now: clock.now(),
                 entropy: &entropy, messageID: chosen)
             machine = link
             if supervised {
@@ -1100,7 +1105,7 @@ final class PhoneLinkService: ChatChannel {
             // none of the kept sends, whose entries would move the same
             // counters.
             guard let recovered = revive() else {
-                if keepUndetermined { undetermined = (text, role, only, before, scope, typedOn, supervised) }
+                if keepUndetermined { undetermined = (text, role, only, before, scope, typedOn, supervised, devices) }
                 return .unknown
             }
             return wasWritten(since: before, in: recovered) ? .taken : .refused(.storage)
@@ -1136,16 +1141,33 @@ final class PhoneLinkService: ChatChannel {
                     outdatedSends += 1
                     continue
                 }
+            } else if let devices = next.devices {
+                // (R3) Already narrowed: those of its phones still meant.
+                let still = devices.filter { key in meant.contains { LinkText.same($0.key.hex, key.hex) } }
+                guard !still.isEmpty else {
+                    outdatedSends += 1
+                    continue
+                }
+                if still.count != devices.count {
+                    var narrowed = next
+                    narrowed.devices = still
+                    held.insert(narrowed, at: 0)
+                    continue
+                }
             } else if meant.count != paired.count {
-                // One kept text for each phone it was for; none for the
-                // phones paired since.
-                if meant.isEmpty { outdatedSends += 1 }
-                held.insert(contentsOf: meant.map {
-                    Kept(text: next.text, role: next.role, only: $0.key, scope: scope, typedOn: next.typedOn, supervised: next.supervised)
-                }, at: 0)
+                // (Codex S11 round 1, R3) The phones it was for, not the
+                // phones paired since: ONE text for those phones (one
+                // entry, one id; supervised as one message).
+                guard !meant.isEmpty else {
+                    outdatedSends += 1
+                    continue
+                }
+                var narrowed = next
+                narrowed.devices = meant.map(\.key)
+                held.insert(narrowed, at: 0)
                 continue
             }
-            switch post(next.text, role: next.role, only: next.only, typedOn: next.typedOn, supervised: next.supervised) {
+            switch post(next.text, role: next.role, only: next.only, typedOn: next.typedOn, supervised: next.supervised, devices: next.devices) {
             case .taken, .unknown:
                 continue
             case .refused(.filesNotKnown), .refused(.storage):
