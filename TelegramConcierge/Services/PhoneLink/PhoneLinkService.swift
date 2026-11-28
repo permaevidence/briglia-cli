@@ -2560,8 +2560,32 @@ final class PhoneLinkService: ChatChannel {
         let now = clock.now()
         var changed = false
         if var announcement = state.announcement {
-            if announcement.set != list || link.devices.isEmpty {
-                // Stale (the list is another one) or nobody to tell.
+            if announcement.set.map(canonicalRelay) != list.map(canonicalRelay) {
+                // (Codex S11 round 2, R2-1) Stale: an uncertain change that
+                // did not take effect (the saved list is another one). What
+                // an earlier migration kept stays kept: only the addresses
+                // of the saved list leave, and an earlier announcement no
+                // phone acknowledged yet (its addresses still `announced`)
+                // is made again for the list as saved, with a higher
+                // version. A stale announcement that already went out keeps
+                // its own addresses too (a phone may have adopted it).
+                let saved = Set(list.map(canonicalRelay))
+                if announcement.phones != nil {
+                    for address in announcement.set where !saved.contains(canonicalRelay(address))
+                        && !state.kept.contains(where: { $0.reason == "announced" && canonicalRelay($0.address) == canonicalRelay(address) }) {
+                        state.kept.append(PhoneKeptRelay(reason: "announced", address: address, until: now.seconds + AssistantLink.retentionSeconds))
+                    }
+                }
+                state.kept.removeAll { $0.reason == "announced" && saved.contains(canonicalRelay($0.address)) }
+                if !link.devices.isEmpty, state.kept.contains(where: { $0.reason == "announced" }) {
+                    state.version += 1
+                    state.announcement = PhoneRelayAnnouncement(mid: LinkHex.encode(entropy.nextBytes(8)), version: state.version, set: list, phones: nil)
+                } else {
+                    state.announcement = nil
+                }
+                changed = true
+            } else if link.devices.isEmpty {
+                // Nobody to tell.
                 state.announcement = nil
                 changed = true
             } else if announcement.phones == nil {
