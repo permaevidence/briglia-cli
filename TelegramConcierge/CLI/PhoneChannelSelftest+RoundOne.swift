@@ -222,6 +222,110 @@ extension PhoneChannelSelftest {
         await late.stop()
     }
 
+    /// The backstops of R1 and R2, each observable on its own (the
+    /// planted-bug run of 0fed6be9 showed them masked by the main paths):
+    /// - RU5: the list becomes unreadable with no failed save (the host is
+    ///   not paused): the upkeep settles nothing while it cannot be read
+    ///   (the announcement and the kept old relay stay), and once it can be
+    ///   read the phone adopts the new set.
+    /// - RK6: two phones on the old relay; one (X) is removed, then the
+    ///   list changes (the old relay is kept as a farewell address for X,
+    ///   for 30 days from the change, and announced to the other, P); P is
+    ///   removed 29 days after the change: two days later the old relay is
+    ///   still kept, for 30 days from P's removal (the removal itself
+    ///   extends the farewell address; nothing else does).
+    /// - RK7: the removal's own save of the relay state fails: the next
+    ///   upkeep still keeps the old relay for the removed phone (the
+    ///   announced address that ends becomes a farewell address).
+    @MainActor static func relaysBackstops(_ log: TransportLog, _ group: MultiThreadedEventLoopGroup) async {
+        // RU5
+        if let world = await pairedOnFirst(log, group, "RU5") {
+            let (a, b) = (world.addresses[0], world.addresses[1])
+            let phone = world.phones[0]
+            await phone.simulator.stop()
+            let changed = world.service.changeRelays(.reset, defaults: [b])
+            world.disk.setUnreadableForTesting(PhoneLinkDisk.relaysFileName, true)
+            for _ in 0..<5 { world.service.tickForTesting(); await transportPause(0.1) }
+            let paused = world.service.snapshot().pause != nil
+            let state = relayState(world)
+            let held = roundOneHas(state?.kept.map(\.address), a) && state?.announcement.map { roundOneHas($0.set, b) } == true
+            world.disk.setUnreadableForTesting(PhoneLinkDisk.relaysFileName, false)
+            await phone.simulator.start()
+            let told = await transportEventually(Double(AssistantLink.resendSeconds) + 15) {
+                world.service.tickForTesting()
+                return adopted(phone).last.map { $0.map(roundOneCanonical) } == [roundOneCanonical(b)]
+            }
+            log.check("RU5 the relay list unreadable with no failed save (the host not paused): while it cannot be read the waiting announcement and the kept old relay stay; once it reads again the phone adopts the new set",
+                      changed == .success([b]) && !paused && held && told,
+                      "changed \(changed) paused \(paused) held \(held) told \(told) state \(String(describing: state))")
+            await world.stop()
+        }
+        // RK6
+        if let world = await pairedOnFirst(log, group, "RK6") {
+            let (a, b) = (world.addresses[0], world.addresses[1])
+            let first = world.phones[0]
+            let firstKey = world.service.snapshot().devices.first?.key
+            let second = world.makePhone()
+            world.phones.append(second)
+            await second.simulator.start()
+            guard case .success(let code) = world.service.pairingOffer(relays: [a], name: "Bree"),
+                  (try? await second.simulator.pair(payload: code)) != nil,
+                  await transportEventually(10, { await second.simulator.snapshot().reconciled }) else {
+                log.check("RK6p a second phone paired on the first relay", false)
+                await world.stop()
+                return
+            }
+            await first.simulator.stop()
+            await second.simulator.stop()
+            guard let firstKey, world.service.unpair(firstKey, erase: false) == .taken else {
+                log.check("RK6p the first phone removed", false)
+                await world.stop()
+                return
+            }
+            let changed = world.service.changeRelays(.reset, defaults: [b])
+            let before = relayState(world)
+            let farewellBefore = roundOneHas(before?.kept.filter { $0.reason == "farewell" }.map(\.address), a)
+            world.clock.advance(seconds: 29 * 86_400)
+            world.service.tickForTesting()
+            guard let secondKey = world.service.snapshot().devices.first?.key, world.service.unpair(secondKey, erase: true) == .taken else {
+                log.check("RK6p the second phone removed", false)
+                await world.stop()
+                return
+            }
+            world.clock.advance(seconds: 2 * 86_400)
+            for _ in 0..<3 { world.service.tickForTesting(); await transportPause(0.1) }
+            let state = relayState(world)
+            let kept = roundOneHas(state?.kept.filter { $0.reason == "farewell" }.map(\.address), a)
+            log.check("RK6 two phones on the old relay, X removed, then the change (the old relay a farewell address for X, announced to P); P removed 29 days after the change: two days later the old relay is still kept, for 30 days from P's removal",
+                      changed == .success([b]) && farewellBefore && kept,
+                      "changed \(changed) farewellBefore \(farewellBefore) kept \(kept) state \(String(describing: state))")
+            await world.stop()
+        }
+        // RK7
+        if let world = await pairedOnFirst(log, group, "RK7") {
+            let (a, b) = (world.addresses[0], world.addresses[1])
+            await world.phones[0].simulator.stop()
+            let changed = world.service.changeRelays(.reset, defaults: [b])
+            guard let key = world.service.snapshot().devices.first?.key else {
+                log.check("RK7p a paired phone", false)
+                await world.stop()
+                return
+            }
+            world.service.delivery.files.failSavesForTesting(of: PhoneSideFiles.relayStateFileName)
+            let removed = world.service.unpair(key, erase: true)
+            // The failed save left the state as it was: the announced old relay.
+            let afterRemoval = relayState(world)
+            let notYet = !roundOneHas(afterRemoval?.kept.filter { $0.reason == "farewell" }.map(\.address), a)
+            for _ in 0..<5 { world.service.tickForTesting(); await transportPause(0.1) }
+            let state = relayState(world)
+            let kept = roundOneHas(state?.kept.filter { $0.reason == "farewell" }.map(\.address), a)
+            log.check("RK7 the removal's own save of the relay state fails: the next upkeep still keeps the old relay for the removed phone (the announced address that ends becomes a farewell address)",
+                      changed == .success([b]) && removed == .taken && notYet && kept,
+                      "changed \(changed) removed \(removed) notYet \(notYet) kept \(kept) state \(String(describing: state))")
+            await world.stop()
+        }
+    }
+
     // MARK: R3, host-delivery
 
     enum KeptSplit { case nobody, oneAcknowledges, restart }
@@ -362,8 +466,12 @@ extension PhoneChannelSelftest {
         let first = PhoneDeliverySupervisor.lookDeadlines(open, settled: 0, now: t(5))
         let second = PhoneDeliverySupervisor.lookDeadlines(first.left, settled: 1, now: t(8))
         let third = PhoneDeliverySupervisor.lookDeadlines(second.left, settled: 1, now: t(9))
-        log.check("PW3 the deadline queue: a later entry never moves an earlier deadline (t=5 then t=9, each due at its own time); full (4 slots), later entries join the newest slot with its earlier deadline: acknowledged through the slots before, the covered entries are due at t=5, not later",
-                  bounded && atFive.due && !beforeFive.due && first.due && first.left.count == 1 && !second.due && third.due && third.left.isEmpty,
-                  "bounded \(bounded) atFive \(atFive.due) beforeFive \(beforeFive.due) first \(first.due) second \(second.due) third \(third.due)")
+        // N+1 acknowledged while N+2 is still owed: N+1's deadline (passed)
+        // does not make the phone due; N+2's stays.
+        let acknowledged = PhoneDeliverySupervisor.lookDeadlines(open, settled: 1, now: t(5))
+        let ackOK = !acknowledged.due && acknowledged.left.count == 1 && acknowledged.left.first?.number == 2
+        log.check("PW3 the deadline queue: a later entry never moves an earlier deadline (t=5 then t=9, each due at its own time); full (4 slots), later entries join the newest slot with its earlier deadline: acknowledged through the slots before, the covered entries are due at t=5, not later; an acknowledged entry\u{2019}s passed deadline does not make the phone due while a later one is owed",
+                  bounded && atFive.due && !beforeFive.due && first.due && first.left.count == 1 && !second.due && third.due && third.left.isEmpty && ackOK,
+                  "bounded \(bounded) atFive \(atFive.due) beforeFive \(beforeFive.due) first \(first.due) second \(second.due) third \(third.due) acknowledged \(ackOK)")
     }
 }

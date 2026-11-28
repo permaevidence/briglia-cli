@@ -18,6 +18,7 @@ extension PhoneChannelSelftest {
         await relaysUncertainWrite(log, group, .beforeUnreadable)
         await relaysChangeThenRemove(log, group)
         await relaysRemoveOthersAndBoundary(log, group)
+        await relaysBackstops(log, group)
     }
 
     /// Two relays; the phone paired on the first one only.
