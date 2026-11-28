@@ -65,6 +65,13 @@ SIGNIN = "TelegramConcierge/CLI/Menu/PhoneSignIn.swift"
 BLOBT = "TelegramConcierge/Services/PhoneLink/BlobTransport.swift"
 BLOSSOM = "TelegramConcierge/Services/PhoneLink/BlossomClient.swift"
 BLOBS = "TelegramConcierge/Services/PhoneLink/PhoneBlobs.swift"
+# (S11 round 1, R2) The lines `unpair` runs between the link's unpair and `run(effects)`.
+KEEPFORREMOVAL = ("            // (Codex S11 round 1, R2) The removed phone may still use any\n"
+                  "            // address kept now (told it by an earlier announcement it has\n"
+                  "            // not acknowledged): those are kept for its removal notice, as\n"
+                  "            // long as a removed phone is still told (`keepForRemoval`; a\n"
+                  "            // failed save is made good by `upkeepRelays`).\n"
+                  "            keepForRemoval()\n")
 PFILES = "TelegramConcierge/Services/ConversationManager+PhoneFiles.swift"
 CHANNELTEST = "TelegramConcierge/CLI/PhoneChannelSelftest.swift"
 SIWCCM = S + "ConversationManager+SIWC.swift"
@@ -126,7 +133,7 @@ BREAKS = [
     ("H17 a failed send is refused whatever the file says", "CF2", SERVICE,
      "            return wasWritten(since: before, in: recovered) ? .taken : .refused(.storage)\n", "            return .refused(.storage)\n", "host-failures"),
     ("H18 a send that is not known is said as refused", "CF3", SERVICE,
-     "                if keepUndetermined { undetermined = (text, role, only, before, scope, typedOn, supervised) }\n                return .unknown\n", "                return .refused(.storage)\n", "host-failures"),  # (S9b round 1: the anchor follows `keepUndetermined`; S11: `supervised`)
+     "                if keepUndetermined { undetermined = (text, role, only, before, scope, typedOn, supervised, devices) }\n                return .unknown\n", "                return .refused(.storage)\n", "host-failures"),  # (S9b round 1: the anchor follows `keepUndetermined`; S11: `supervised`; S11 round 1: `devices`)
     ("H19 a send while the files are not known reaches the link", "CF4", SERVICE,
      BARE + "        let before = counters(link)\n", "        guard var link = machine else { return .refused(.filesNotKnown) }\n        let before = counters(link)\n", "host-failures"),
     ("H20 an unknown send is posted again although it was written", "CF5", SERVICE,
@@ -144,8 +151,8 @@ BREAKS = [
      "            return recovered.devices.contains { LinkText.same($0.key.hex, device.hex) } ? .refused(.storage) : .taken\n",
      "            return .refused(.storage)\n", "host-failures"),
     ("H24 the link's own refusal of an unpairing is taken for a failed save", "CF12", SERVICE,
-     "            let effects = try link.unpair(device, erase: erase, now: clock.now())\n            machine = link\n            run(effects)\n            return .taken\n        } catch {\n            machine = link\n            guard disk.failedSaves != failuresSeen else { return .refused(.link(error as? LinkFailure ?? .notReady)) }\n",
-     "            let effects = try link.unpair(device, erase: erase, now: clock.now())\n            machine = link\n            run(effects)\n            return .taken\n        } catch {\n            machine = link\n", "host-failures"),
+     "            let effects = try link.unpair(device, erase: erase, now: clock.now())\n            machine = link\n" + KEEPFORREMOVAL + "            run(effects)\n            return .taken\n        } catch {\n            machine = link\n            guard disk.failedSaves != failuresSeen else { return .refused(.link(error as? LinkFailure ?? .notReady)) }\n",
+     "            let effects = try link.unpair(device, erase: erase, now: clock.now())\n            machine = link\n" + KEEPFORREMOVAL + "            run(effects)\n            return .taken\n        } catch {\n            machine = link\n", "host-failures"),  # (S11 round 1: `keepForRemoval` before `run`)
     ("H25 a failed wipe is taken whatever the file says", "CF15", SERVICE,
      "            return recovered.wipeGeneration > before ? .taken : .refused(.storage)\n", "            return .taken\n", "host-failures"),
     ("H26 what waited for a removed phone is still published", "CF16", SERVICE,
@@ -272,8 +279,8 @@ BREAKS = [
      "        guard PhoneExperiment.isEnabled() else { return nil }\n", "", "off"),
     # ---- S5a round 2: what the host keeps (R3, R4, a pairing)
     ("H53 the recovery inside a failed send writes the kept texts before the send is decided", "CB1", SERVICE,
-     "            guard let recovered = revive() else {\n                if keepUndetermined { undetermined = (text, role, only, before, scope, typedOn, supervised) }\n",
-     "            let early = revive()\n            flush()\n            guard early != nil, let recovered = machine else {\n                if keepUndetermined { undetermined = (text, role, only, before, scope, typedOn, supervised) }\n", "host-kept"),  # (S11: `supervised`)  # (S9b round 1: the anchor follows `keepUndetermined`)
+     "            guard let recovered = revive() else {\n                if keepUndetermined { undetermined = (text, role, only, before, scope, typedOn, supervised, devices) }\n",
+     "            let early = revive()\n            flush()\n            guard early != nil, let recovered = machine else {\n                if keepUndetermined { undetermined = (text, role, only, before, scope, typedOn, supervised, devices) }\n", "host-kept"),  # (S11: `supervised`)  # (S9b round 1: the anchor follows `keepUndetermined`)
     ("H54 a tick of a usable host does not write what is kept", "CB2", SERVICE,
      "        // (What a recovery inside `post`, `unpair` or `wipe` left kept.)\n        flush()\n", "", "host-kept"),
     ("H55 what is kept is not tried before a new text", "CB3", SERVICE,
@@ -414,8 +421,8 @@ BREAKS = [
      "        startupRecoveryDone = true\n        \n", "        \n", "manager-startup"),
     # ---- Codex S5a round 2, note 1: what the host keeps, at its limit
     ("R33 the undetermined send displaces a kept text at the limit", "RH10", SERVICE,
-     "                             supervised: pending.supervised), at: 0)\n",
-     "                             supervised: pending.supervised), at: 0)\n            if held.count > Self.maximumHeldSends { held.removeLast(); lostSends += 1 }\n", "host-reach"),  # (S11: the insert carries `supervised` on a second line)
+     "                             supervised: pending.supervised, devices: pending.devices), at: 0)\n",
+     "                             supervised: pending.supervised, devices: pending.devices), at: 0)\n            if held.count > Self.maximumHeldSends { held.removeLast(); lostSends += 1 }\n", "host-reach"),  # (S11: the insert carries `supervised` on a second line)
     ("R34 keep takes a 65th text", "RH9", SERVICE,
      "    private func keep(_ item: Kept) {\n        if held.count >= Self.maximumHeldSends {\n", "    private func keep(_ item: Kept) {\n        if held.count > Self.maximumHeldSends {\n", "host-reach"),
     # ---- second session: the answers to a Telegram update go to Telegram while it is handled (O1)
@@ -1529,7 +1536,7 @@ BREAKS = [
     ("N280 `presence` is not read (a phone in the background is treated as present)", 'PU3', DELIVERY,
      '        presenceState[device.hex] = state\n', '        _ = (device, state)\n', 'host-push'),
     ("N281 a present phone that does not acknowledge in 5 seconds is never pinged", 'PU4', DELIVERY,
-     '                if settled < check.number { due.insert(key) }\n', '                _ = check\n', 'host-push'),
+     '                if looked.due { due.insert(key) }\n', '                _ = looked\n', 'host-push'),  # (S11 round 1: the deadline queue)
     ("N282 no coalescing: every entry of a burst is pinged", 'PU5', DELIVERY,
      '            if let last = lastPing[key], last.adding(seconds: rules.pingSpacingSeconds) > now {\n',
      '            if let last = lastPing[key], last.adding(seconds: rules.pingSpacingSeconds) > now, false {\n', 'host-push'),
@@ -1617,6 +1624,46 @@ BREAKS = [
     ('N314 a file no phone owes any more is not deleted from its hosts (the normal path, no refusal before)', 'FO3b', BLOBS,
      '            if !owed {\n                // Every upload is deleted, then the bytes and the record.\n                var all = true\n',
      '            if !owed {\n                // Every upload is deleted, then the bytes and the record.\n                var all = true\n                if true { continue }\n', 'manager-files'),
+    # Codex S11 round 1 (review b35725ed): R1 an uncertain relay-list write.
+    ("N315 a failed list save whose file reads back the new list is taken for a refusal (the state rolled back)", 'RU1', SERVICE,
+     '                relayChanges.taken += 1\n                outcome = .success(next)\n',
+     '                _ = delivery.saveRelayState(previous)\n                outcome = .failure(.storage)\n', 'host-relays'),
+    ("N316 a failed list save whose file cannot be read back rolls the state back (the old relay no longer kept, no announcement)", 'RU2', SERVICE,
+     '            default:\n                outcome = .failure(.notKnown)\n',
+     '            default:\n                _ = delivery.saveRelayState(previous)\n                outcome = .failure(.notKnown)\n', 'host-relays'),
+    ("N317 while the list cannot be read the upkeep takes it for empty (the waiting announcement and what it keeps end)", 'RU2', SERVICE,
+     '        guard let list = relayAddresses() else { return }\n', '        let list = relayAddresses() ?? []\n', 'host-relays'),
+    ("N318 an announcement that names another list than the one saved never ends (an uncertain change is never settled back)", 'RU3', SERVICE,
+     '            if announcement.set != list || link.devices.isEmpty {\n', '            if link.devices.isEmpty {\n', 'host-relays'),
+    # R2 the farewell retention.
+    ("N319 a removal keeps nothing for the removed phone (no farewell address at removal time)", 'RK1', SERVICE,
+     '            keepForRemoval()\n            run(effects)\n', '            run(effects)\n', 'host-relays'),
+    ("N320 an announced address that ends while a removed phone is still told is let go (not made a farewell address)", 'RK4', SERVICE,
+     '        if tell, !announced {\n            let until = now.seconds + AssistantLink.retentionSeconds\n',
+     '        if false {\n            let until = now.seconds + AssistantLink.retentionSeconds\n', 'host-relays'),
+    ("N321 the farewell retention counts from the relay change, not the removal (it ends before the removal obligation)", 'RK5', SERVICE,
+     '        let until = clock.now().seconds + AssistantLink.retentionSeconds\n        var changed = false\n        for address in Set(state.kept.map(\\.address)) {\n',
+     '        let until = state.kept.map(\\.until).max() ?? clock.now().seconds\n        var changed = false\n        for address in Set(state.kept.map(\\.address)) {\n', 'host-relays'),
+    # R3 a kept text for the phones it was for: one entry.
+    ("N322 a kept text split among its phones is written once per phone again (two records, two fallbacks)", 'SF1', SERVICE,
+     '                var narrowed = next\n                narrowed.devices = meant.map(\\.key)\n                held.insert(narrowed, at: 0)\n                continue\n',
+     '                held.insert(contentsOf: meant.map {\n                    Kept(text: next.text, role: next.role, only: $0.key, scope: scope, typedOn: next.typedOn, supervised: next.supervised)\n                }, at: 0)\n                continue\n', 'host-delivery'),
+    ("N323 the narrowed text is posted to every phone (the phone paired since gets it)", 'SF5', SERVICE,
+     'to: only.map { .only($0) } ?? devices.map { .devices($0) } ?? .everyDevice,', 'to: only.map { .only($0) } ?? .everyDevice,', 'host-delivery'),
+    # R4 the wake deadlines.
+    ("N324 a later entry moves the present phone's deadline (the older entry waits for the newer one's 5 seconds)", 'PW1', DELIVERY,
+     '                    checkAt[key] = Self.addDeadline(checkAt[key] ?? [], number: device.counter, at: now.adding(seconds: rules.acknowledgeSeconds))\n',
+     '                    checkAt[key] = [(now.adding(seconds: rules.acknowledgeSeconds), device.counter)]\n', 'host-push'),
+    ("N325 the full deadline queue moves its newest slot to the later deadline (an overflow pings later)", 'PW3', DELIVERY,
+     '            out[out.count - 1].number = max(out[out.count - 1].number, number)\n',
+     '            out[out.count - 1] = (at, max(out[out.count - 1].number, number))\n', 'host-push'),
+    ("N326 the full deadline queue drops a later entry (nothing watches it)", 'PW3', DELIVERY,
+     '            out[out.count - 1].number = max(out[out.count - 1].number, number)\n', '            _ = number\n', 'host-push'),
+    ("N327 an acknowledged entry's deadline still makes the phone due", 'PW2', DELIVERY,
+     '        var left = deadlines.filter { $0.number > settled }\n', '        var left = deadlines\n', 'host-push'),
+    # Codex S11 round 1 note: the DELETE retry time counts from the outcome.
+    ("N328 the DELETE retry time counts from the pass's start (a slow refusal is asked again too early)", 'BD7', BLOBS,
+     '                    noteDelete(record.sha, upload, ok: ok, now())\n', '                    noteDelete(record.sha, upload, ok: ok, nowMS)\n', 'host-blobs'),
 ]
 
 
