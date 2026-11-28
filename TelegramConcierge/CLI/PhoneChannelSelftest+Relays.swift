@@ -11,6 +11,13 @@ extension PhoneChannelSelftest {
         await relaysFarewell(log, group)
         await relaysOffer(log, group)
         await relaysRefused(log, group)
+        // (Codex S11 round 1, R1 and R2)
+        await relaysUncertainWrite(log, group, .afterReadable)
+        await relaysUncertainWrite(log, group, .afterUnreadable)
+        await relaysUncertainWrite(log, group, .afterUnreadableRestart)
+        await relaysUncertainWrite(log, group, .beforeUnreadable)
+        await relaysChangeThenRemove(log, group)
+        await relaysRemoveOthersAndBoundary(log, group)
     }
 
     /// Two relays; the phone paired on the first one only.

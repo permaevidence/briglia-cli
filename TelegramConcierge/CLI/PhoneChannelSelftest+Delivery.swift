@@ -76,6 +76,10 @@ extension PhoneChannelSelftest {
         await deliveryWipe(log, group)
         await deliveryWipeReload(log, group)
         await deliveryEarly(log, group)
+        // (Codex S11 round 1, R3)
+        await deliveryKeptSplit(log, group, .nobody)
+        await deliveryKeptSplit(log, group, .oneAcknowledges)
+        await deliveryKeptSplit(log, group, .restart)
     }
 
     /// `/deleteuserdata` whose removal of the record file fails: the

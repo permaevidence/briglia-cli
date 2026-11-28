@@ -15,6 +15,10 @@ extension PhoneChannelSelftest {
         private var seconds = Int64(Date().timeIntervalSince1970)
         var now: Int64 { lock.withLock { seconds } }
         func advance(_ by: Int64) { lock.withLock { seconds += by } }
+        func set(_ to: Int64) { lock.withLock { seconds = to } }
+        /// (BD7) The time now, and 30 seconds pass (a host that takes 30
+        /// seconds to answer).
+        func slowNow() -> Int64 { lock.withLock { defer { seconds += 30 }; return seconds * 1_000 } }
     }
 
     @MainActor static func hostBlobDeleteBackoff(_ log: TransportLog, _ group: MultiThreadedEventLoopGroup) async {
@@ -152,6 +156,34 @@ extension PhoneChannelSelftest {
         log.check("BD6 after a restart one DELETE per upload and host goes out at once (the retry times were memory), then the backoff starts again at 1 minute",
                   beforeRestart == 1 && atRestart == 2 && early == 2 && tries(third) == 3,
                   "\(beforeRestart) → restart \(atRestart) → 59 s \(early) → 60 s \(tries(third))")
+        // BD7 (Codex S11 round 1 note): the retry time counts from when the
+        // failed DELETE came back, not from when its pass began: a host
+        // that takes 30 seconds to refuse is asked again a minute after
+        // its refusal (at 90 s), not at 60 s.
+        host.faults = FakeBlobHost.Faults()
+        let slowDirectory = scratch.appendingPathComponent("bd7")
+        try? PrivateStorage.ensureDirectory(slowDirectory)
+        let slowStore = PhoneBlobs(directory: slowDirectory)
+        var entropy7 = SystemEntropy()
+        let plain7 = (0..<3_000).map { UInt8((($0 * 17) + 7) & 0xff) }
+        guard let sealed7 = try? BlobCipher.seal(plain7, entropy: &entropy7),
+              case .success(.uploaded) = await slowStore.send(sealed7, mid: "bd7", hosts: [host.base], client: client, now: nowMS) else {
+            log.check("SETUP-BD7 a file uploaded", false)
+            return
+        }
+        let slowSHA = sealed7.storedSHA256
+        host.faults = failing
+        let start = time.now
+        await slowStore.tick(owes: { _ in false }, presentOwer: { _ in false }, client: client, now: { time.slowNow() })
+        let firstTry = tries(slowSHA)
+        time.set(start + 75)
+        await slowStore.tick(owes: { _ in false }, presentOwer: { _ in false }, client: client, now: nowMS)
+        let at75 = tries(slowSHA)
+        time.set(start + 91)
+        await slowStore.tick(owes: { _ in false }, presentOwer: { _ in false }, client: client, now: nowMS)
+        let at91 = tries(slowSHA)
+        log.check("BD7 a host that takes 30 seconds to refuse a DELETE is asked again a minute after its refusal: not at 75 seconds from the pass's start, then at 91",
+                  firstTry == 1 && at75 == 1 && at91 == 2, "first \(firstTry) at75 \(at75) at91 \(at91)")
         host.faults = FakeBlobHost.Faults()
     }
 }

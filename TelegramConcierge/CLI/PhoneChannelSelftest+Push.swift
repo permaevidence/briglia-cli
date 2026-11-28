@@ -26,6 +26,10 @@ extension PhoneChannelSelftest {
         }
         await pushDecisions(log, group, endpoint, seam)
         await pushPresentWaits(log, group, endpoint, seam)
+        // (Codex S11 round 1, R4)
+        await pushDeadlineKept(log, group, endpoint, seam, partial: false)
+        await pushDeadlineKept(log, group, endpoint, seam, partial: true)
+        pushDeadlineQueue(log)
         await pushWithoutEndpoint(log, group)
         await endpoint.stop()
     }
