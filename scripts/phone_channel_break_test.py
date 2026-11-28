@@ -66,12 +66,10 @@ BLOBT = "TelegramConcierge/Services/PhoneLink/BlobTransport.swift"
 BLOSSOM = "TelegramConcierge/Services/PhoneLink/BlossomClient.swift"
 BLOBS = "TelegramConcierge/Services/PhoneLink/PhoneBlobs.swift"
 # (S11 round 1, R2) The lines `unpair` runs between the link's unpair and `run(effects)`.
-KEEPFORREMOVAL = ("            // (Codex S11 round 1, R2) The removed phone may still use any\n"
-                  "            // address kept now (told it by an earlier announcement it has\n"
-                  "            // not acknowledged): those are kept for its removal notice, as\n"
-                  "            // long as a removed phone is still told (`keepForRemoval`; a\n"
-                  "            // failed save is made good by `upkeepRelays`).\n"
-                  "            keepForRemoval()\n")
+KEEPFORREMOVAL = ("            // (Codex S11 rounds 1 and 2, R2) The removed phone may still use\n"
+                  "            // any address kept now: `upkeepRelays` keeps every kept address\n"
+                  "            // as a farewell address for as long as a removed phone is still\n"
+                  "            // told (from the link's removal records, at every pass).\n")  # (S11 round 2: the call is gone)
 PFILES = "TelegramConcierge/Services/ConversationManager+PhoneFiles.swift"
 CHANNELTEST = "TelegramConcierge/CLI/PhoneChannelSelftest.swift"
 SIWCCM = S + "ConversationManager+SIWC.swift"
@@ -131,7 +129,7 @@ BREAKS = [
      "        guard usable(), let link = machine else { return .unknown }\n", "        guard usable(), let link = machine else { return .clear }\n", "host-lazy"),
     # ---- three outcomes
     ("H17 a failed send is refused whatever the file says", "CF2", SERVICE,
-     "            return wasWritten(since: before, in: recovered) ? .taken : .refused(.storage)\n", "            return .refused(.storage)\n", "host-failures"),
+     "            guard wasWritten(since: before, in: recovered) else { return .refused(.storage) }\n", "            return .refused(.storage)\n", "host-failures"),  # (S11 round 2: the read-back is a guard now)
     ("H18 a send that is not known is said as refused", "CF3", SERVICE,
      "                if keepUndetermined { undetermined = (text, role, only, before, scope, typedOn, supervised, devices) }\n                return .unknown\n", "                return .refused(.storage)\n", "host-failures"),  # (S9b round 1: the anchor follows `keepUndetermined`; S11: `supervised`; S11 round 1: `devices`)
     ("H19 a send while the files are not known reaches the link", "CF4", SERVICE,
@@ -1554,8 +1552,8 @@ BREAKS = [
     ("N288 the paired phones are not told a new relay set", 'RY1', SERVICE,
      '                } else if let message = try? ControlMessage(.relays, [\n', '                } else if false, let message = try? ControlMessage(.relays, [\n', 'host-relays'),
     ("N289 a removed address is let go at once, while a phone still uses it", 'RY2', SERVICE,
-     '                state.kept.append(PhoneKeptRelay(reason: "announced", address: address, until: now.seconds + AssistantLink.retentionSeconds))\n',
-     '                _ = address\n', 'host-relays'),
+     '            for address in dropped where !state.kept.contains(where: { $0.reason == "announced" && $0.address == address }) {\n                state.kept.append(PhoneKeptRelay(reason: "announced", address: address, until: now.seconds + AssistantLink.retentionSeconds))\n',
+     '            for address in dropped where !state.kept.contains(where: { $0.reason == "announced" && $0.address == address }) {\n                _ = address\n', 'host-relays'),  # (S11 round 2: the anchor names its loop; the stale branch has the same append)
     ("N290 the old address is never let go after the phones acknowledged the new set", 'RY3', SERVICE,
      '                return Self.settled(device) >= recipient.number\n', '                return Self.settled(device) >= recipient.number && false\n', 'host-relays'),
     ("N291 the phone does not adopt an announced relay set", 'RY6', PHONELINKLIB,
@@ -1634,16 +1632,18 @@ BREAKS = [
     ("N317 while the list cannot be read the upkeep takes it for empty (the waiting announcement and what it keeps end)", 'RU5', SERVICE,
      '        guard let list = relayAddresses() else { return }\n', '        let list = relayAddresses() ?? []\n', 'host-relays'),
     ("N318 an announcement that names another list than the one saved never ends (an uncertain change is never settled back)", 'RU3', SERVICE,
-     '            if announcement.set != list || link.devices.isEmpty {\n', '            if link.devices.isEmpty {\n', 'host-relays'),
+     '            if announcement.set.map(canonicalRelay) != list.map(canonicalRelay) {\n', '            if false {\n', 'host-relays'),  # (S11 round 2: the stale branch of its own)
     # R2 the farewell retention.
-    ("N319 a removal keeps nothing for the removed phone (no farewell address at removal time)", 'RK6', SERVICE,
-     '            keepForRemoval()\n            run(effects)\n', '            run(effects)\n', 'host-relays'),
-    ("N320 an announced address that ends while a removed phone is still told is let go (not made a farewell address)", 'RK7', SERVICE,
-     '        if tell, !announced {\n            let until = now.seconds + AssistantLink.retentionSeconds\n',
-     '        if false {\n            let until = now.seconds + AssistantLink.retentionSeconds\n', 'host-relays'),
-    ("N321 the farewell retention counts from the relay change, not the removal (it ends before the removal obligation)", 'RK5', SERVICE,
-     '        let until = clock.now().seconds + AssistantLink.retentionSeconds\n        var changed = false\n        for address in Set(state.kept.map(\\.address)) {\n',
-     '        let until = state.kept.map(\\.until).max() ?? clock.now().seconds\n        var changed = false\n        for address in Set(state.kept.map(\\.address)) {\n', 'host-relays'),
+    # N319 RETIRED in S11 Codex round 2 (its number is not reused). It removed `keepForRemoval()` in `unpair`;
+    # that helper is gone: one per-pass rule in `upkeepRelays` (farewell addresses from the link's removal
+    # records, every pass) replaced it and the conversion (coordinator's decision). N320, N332, N333, N335
+    # cover the rule; RK6 still witnesses the extension past the change's 30 days.
+    ("N320 a kept address is not made a farewell address while a removed phone is still told (the per-pass rule)", 'RK7', SERVICE,
+     '        if tell {\n            let until = now.seconds + AssistantLink.retentionSeconds\n',
+     '        if false {\n            let until = now.seconds + AssistantLink.retentionSeconds\n', 'host-relays'),  # (S11 r2: re-aimed at the per-pass rule)
+    # N321 RETIRED in S11 Codex round 2 (its number is not reused). It made `keepForRemoval`'s farewell count
+    # from the relay change; that helper is gone, and a farewell address now has no date while a removed phone
+    # is still told: N332 (RK8) is that rule's planted bug, RK5 still witnesses the 29-day case.
     # R3 a kept text for the phones it was for: one entry.
     ("N322 a kept text split among its phones is written once per phone again (two records, two fallbacks)", 'SF1', SERVICE,
      '                var narrowed = next\n                narrowed.devices = meant.map(\\.key)\n                held.insert(narrowed, at: 0)\n                continue\n',
@@ -1664,6 +1664,31 @@ BREAKS = [
     # Codex S11 round 1 note: the DELETE retry time counts from the outcome.
     ("N328 the DELETE retry time counts from the pass's start (a slow refusal is asked again too early)", 'BD7', BLOBS,
      '                    noteDelete(record.sha, upload, ok: ok, now())\n', '                    noteDelete(record.sha, upload, ok: ok, nowMS)\n', 'host-blobs'),
+    # Codex S11 round 2 (review 5f3ff05d): R2-1 an uncertain later change keeps an earlier migration.
+    ("N329 settling a stale announcement drops every announced address (the earlier migration's too)", 'RU6', SERVICE,
+     '                state.kept.removeAll { $0.reason == "announced" && saved.contains(canonicalRelay($0.address)) }\n',
+     '                state.kept.removeAll { $0.reason == "announced" }\n', 'host-relays'),
+    ("N330 a stale announcement is never made again for the saved list (what an earlier migration kept ends with it)", 'RU6', SERVICE,
+     '                if !link.devices.isEmpty, state.kept.contains(where: { $0.reason == "announced" }) {\n',
+     '                if false {\n', 'host-relays'),
+    ("N331 the announcement made again names the stale list instead of the saved one", 'RU7', SERVICE,
+     'version: state.version, set: list, phones: nil)', 'version: state.version, set: announcement.set, phones: nil)', 'host-relays'),
+    ("N336 the announcement made again keeps the stale version (not higher)", 'RU6b', SERVICE,
+     '                    state.version += 1\n                    state.announcement = PhoneRelayAnnouncement(mid: LinkHex.encode(entropy.nextBytes(8)), version: state.version, set: list,',
+     '                    state.announcement = PhoneRelayAnnouncement(mid: LinkHex.encode(entropy.nextBytes(8)), version: state.version, set: list,', 'host-relays'),
+    # R2-2 the farewell retention, one per-pass rule from the link's removal records.
+    ("N332 a farewell address ends by its date while a removed phone is still told", 'RK8', SERVICE,
+     '            kept.reason == "farewell" ? !tell : (kept.until <= now.seconds || (kept.reason == "announced" && !announced))\n',
+     '            kept.until <= now.seconds || (kept.reason == "farewell" && !tell) || (kept.reason == "announced" && !announced)\n', 'host-relays'),
+    ("N333 the per-pass rule waits for the announcement to end (an address expires while it is pending)", 'RK9', SERVICE,
+     '        if tell {\n            let until = now.seconds + AssistantLink.retentionSeconds\n',
+     '        if tell, state.announcement == nil {\n            let until = now.seconds + AssistantLink.retentionSeconds\n', 'host-relays'),
+    ("N335 a farewell address is dialled only by its date (kept but not listened on)", 'RK8', SERVICE,
+     'where (kept.until > now.seconds || (kept.reason == "farewell" && tell)) && !out.contains(kept.address) {',
+     'where kept.until > now.seconds && !out.contains(kept.address) {', 'host-relays'),
+    # R2-3 a text read back as written after an outbox-save error is supervised.
+    ("N334 a supervised text read back as written gets no record (no fallback)", 'SF6', SERVICE,
+     '            if supervised { superviseWritten(text, mid: chosen, before: before, in: recovered, rumors: []) }\n', '', 'host-delivery'),
 ]
 
 
