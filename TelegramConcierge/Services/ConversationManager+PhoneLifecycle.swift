@@ -675,10 +675,18 @@ enum PhoneDoctor {
         }
         guard let delivery else { return out }
         func number(_ key: String) -> Int { (delivery[key] as? NSNumber)?.intValue ?? 0 }
-        let readable = number("records") >= 0 && number("registrations") >= 0 && (delivery["relay_state"] as? String) != "unreadable"
+        let recordsUnreadable = number("records") < 0
+        let pushUnreadable = number("registrations") < 0
+        let relayStateUnreadable = (delivery["relay_state"] as? String) == "unreadable"
+        let readable = !recordsUnreadable && !pushUnreadable && !relayStateUnreadable
+        // (Codex S11 round 1 note) Each file stops only its own part.
+        var effects: [String] = []
+        if recordsUnreadable { effects.append("\(PhoneSideFiles.deliveryFileName) cannot be read: no message falls back to Telegram until it can") }
+        if pushUnreadable { effects.append("\(PhoneSideFiles.pushFileName) cannot be read: no phone is woken until it can") }
+        if relayStateUnreadable { effects.append("\(PhoneSideFiles.relayStateFileName) cannot be read: Briglia dials the relay list alone until it can") }
         out.append(Finding(
             text: "phone app delivery files readable", kind: readable ? .passed : .failed,
-            hint: readable ? nil : "\(PhoneSideFiles.deliveryFileName), \(PhoneSideFiles.pushFileName) or \(PhoneSideFiles.relayStateFileName) cannot be read: nothing falls back to Telegram and no phone is woken until it can. Move the file aside and restart Briglia"))
+            hint: readable ? nil : effects.joined(separator: "; ") + ". Move the file aside and restart Briglia"))
         let endpoint = delivery["push_endpoint"] as? String ?? "none"
         var line = "phone app delivery: fallback to Telegram \(delivery["fallback"] as? String ?? "?"); \(max(number("records"), 0)) message(s) waiting to be picked up"
         line += "; this run: \(number("supervised")) supervised, \(number("picked_up")) picked up, \(number("handed")) handed to Telegram"
