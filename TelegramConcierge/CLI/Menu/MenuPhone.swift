@@ -179,8 +179,8 @@ extension MenuWorkflow {
                     return (false, L("At most 8 relays. Remove one first.", "Al massimo 8 relay. Rimuovine prima uno."))
                 case "relays_not_known":
                     // (Codex S11 round 1, R1) The outcome is not known: never "nothing was changed".
-                    return (false, L("The relay list could not be saved or read back, so it is not known yet whether the change took effect. Both lists stay in use and paired phones are still told the new one. Check the list again in a moment.",
-                                     "Non \u{00e8} stato possibile salvare o rileggere l\u{2019}elenco dei relay, quindi non si sa ancora se la modifica ha avuto effetto. Restano in uso entrambi gli elenchi e ai telefoni abbinati viene comunque comunicato quello nuovo. Ricontrolla l\u{2019}elenco tra un momento."))
+                    return (false, L("The relay list could not be saved or read back, so it is not known yet whether the change took effect. What the paired phones need to find this computer is kept, and delivery resumes once the list can be read again. Check the list again in a moment.",
+                                     "Non \u{00e8} stato possibile salvare o rileggere l\u{2019}elenco dei relay, quindi non si sa ancora se la modifica ha avuto effetto. Ci\u{00f2} che serve ai telefoni abbinati per trovare questo computer viene conservato, e la consegna riprende appena l\u{2019}elenco torna leggibile. Ricontrolla l\u{2019}elenco tra un momento."))
                 default:
                     return (false, phoneRefusalText(reply))
                 }

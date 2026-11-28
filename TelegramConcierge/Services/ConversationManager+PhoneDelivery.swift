@@ -74,7 +74,7 @@ extension ConversationManager {
             case .empty: (code, text) = ("empty", "The list cannot be empty. Use reset for the default relays.")
             case .storage: (code, text) = ("storage", "Could not save to disk. Nothing was changed. Try again.")
             case .notKnown:
-                (code, text) = ("relays_not_known", "The relay list could not be saved or read back, so it is not known yet whether the change took effect. Both lists stay in use and paired phones are still told the new one. Check with briglia phone relays list in a moment.")
+                (code, text) = ("relays_not_known", "The relay list could not be saved or read back, so it is not known yet whether the change took effect. What the paired phones need to find this computer is kept, and delivery resumes once the list can be read again. Check with briglia phone relays list in a moment.")
             }
             return ["ok": false, "code": code, "message": text, "relays": phoneRelaysReport()]
         }
