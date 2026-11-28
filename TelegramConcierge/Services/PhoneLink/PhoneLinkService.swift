@@ -878,8 +878,8 @@ final class PhoneLinkService: ChatChannel {
     /// at most 64 texts enter through `keep` (the oldest gives way and is
     /// counted); the one send whose outcome was not known joins in front
     /// of them without displacing any (`bindKept`), and a text for every
-    /// phone becomes one per phone it was kept for when the phones changed
-    /// meanwhile (`flush`). If the process ends first the phone does not
+    /// phone is narrowed to the phones it was kept for when the phones
+    /// changed meanwhile, one entry for all of them (`flush`). If the process ends first the phone does not
     /// get the text; whether the assistant's history has it is the
     /// caller's matter (a reply and a mid-turn answer are appended there
     /// before they are sent; a notice is not).
