@@ -80,6 +80,11 @@ extension PhoneChannelSelftest {
         await deliveryKeptSplit(log, group, .nobody)
         await deliveryKeptSplit(log, group, .oneAcknowledges)
         await deliveryKeptSplit(log, group, .restart)
+        // (Codex S11 round 2, R2-3)
+        await deliveryReadBackSupervised(log, group, .direct)
+        await deliveryReadBackSupervised(log, group, .narrowed)
+        await deliveryReadBackSupervised(log, group, .unreadable)
+        await deliveryReadBackSupervised(log, group, .restart)
     }
 
     /// `/deleteuserdata` whose removal of the record file fails: the

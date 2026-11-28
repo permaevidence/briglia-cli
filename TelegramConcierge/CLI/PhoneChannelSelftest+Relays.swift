@@ -19,6 +19,14 @@ extension PhoneChannelSelftest {
         await relaysChangeThenRemove(log, group)
         await relaysRemoveOthersAndBoundary(log, group)
         await relaysBackstops(log, group)
+        // (Codex S11 round 2, R2-1 and R2-2)
+        await relaysSecondUncertainChange(log, group, .unreadable)
+        await relaysSecondUncertainChange(log, group, .unreadableRestart)
+        await relaysSecondUncertainChange(log, group, .failedRollback)
+        await relaysSecondUncertainChangeTwoPhones(log, group)
+        await relaysFailedExtension(log, group)
+        await relaysPendingAtExpiry(log, group)
+        await relaysRemovalUnreadable(log, group)
     }
 
     /// Two relays; the phone paired on the first one only.

@@ -33,7 +33,7 @@ extension PhoneChannelSelftest {
     /// - RU1: the save replaced the file (it reads back B): the change took
     ///   effect, it is said so, and the phone is told B on A and adopts it.
     /// - RU2: the save replaced the file and it cannot be read back: the
-    ///   outcome is not known; A stays kept and dialled and B stays
+    ///   outcome is not known; A stays kept and B stays
     ///   announced (the union) until the file can be read; it then says B,
     ///   and the phone adopts B.
     /// - RU4: as RU2 with a restart while the file cannot be read.
@@ -82,7 +82,7 @@ extension PhoneChannelSelftest {
             _ = await transportEventually(10) { await phone.simulator.snapshot().reconciled }
             await sendInitiated(world, "RU3 still on the old relay")
             let reached = await transportEventually(15) { world.shown().contains("RU3 still on the old relay") }
-            log.check("RU3 a relay change whose list save failed before the file changed, the file then unreadable: not known, both lists kept (A kept and dialled, B announced) while it cannot be read; once it reads A again the change is settled back (A alone, nothing announced or kept) and the phone is still reached on A",
+            log.check("RU3 a relay change whose list save failed before the file changed, the file then unreadable: not known, both lists kept in the saved relay state (A kept, B announced) while it cannot be read; once it reads A again the change is settled back (A alone, nothing announced or kept) and the phone is still reached on A",
                       union && recovered && back && reached,
                       "changed \(changed) union \(union) recovered \(recovered) back \(back) reached \(reached) state \(String(describing: state))")
             await world.stop()
@@ -90,7 +90,7 @@ extension PhoneChannelSelftest {
         case .afterReadable:
             label = "RU1 a relay change whose list save failed after the file was replaced, the file reading back the new list: the change took effect and is said so; the phone, on the old relay alone, is told the new set there and adopts it"
         case .afterUnreadable:
-            label = "RU2 a relay change whose list save failed after the file was replaced, the file then unreadable: not known (never \u{201c}nothing was changed\u{201d}), the old relay kept and dialled and the new set announced while it cannot be read; once it reads the new list the phone is told it on the old relay and adopts it"
+            label = "RU2 a relay change whose list save failed after the file was replaced, the file then unreadable: not known (never \u{201c}nothing was changed\u{201d}), the old relay kept and the new set announced in the saved relay state while it cannot be read (Codex S11 round 2: the state, not connections); once it reads the new list the phone is told it on the old relay and adopts it"
         case .afterUnreadableRestart:
             label = "RU4 as RU2, with a restart while the file cannot be read: the kept relay and the waiting announcement are on disk; the phone adopts the new set"
         }
