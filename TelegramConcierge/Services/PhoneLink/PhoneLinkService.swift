@@ -1263,6 +1263,12 @@ final class PhoneLinkService: ChatChannel {
         do {
             let effects = try link.unpair(device, erase: erase, now: clock.now())
             machine = link
+            // (Codex S11 round 1, R2) The removed phone may still use any
+            // address kept now (told it by an earlier announcement it has
+            // not acknowledged): those are kept for its removal notice, as
+            // long as a removed phone is still told (`keepForRemoval`; a
+            // failed save is made good by `upkeepRelays`).
+            keepForRemoval()
             run(effects)
             return .taken
         } catch {
@@ -2506,6 +2512,25 @@ final class PhoneLinkService: ChatChannel {
     /// each phone acknowledged it; kept addresses end with it, with the
     /// last removed phone still told, or at their time. The connections
     /// follow.
+    /// (Codex S11 round 1, R2) Every kept address becomes (also) a
+    /// `farewell` address for the whole removal obligation (30 days from
+    /// now, at least as long as the removal record lasts); a farewell ends
+    /// anyway once no removed phone is still told (`upkeepRelays`).
+    private func keepForRemoval() {
+        guard var state = delivery.relayState, !state.kept.isEmpty else { return }
+        let until = clock.now().seconds + AssistantLink.retentionSeconds
+        var changed = false
+        for address in Set(state.kept.map(\.address)) {
+            if let index = state.kept.firstIndex(where: { $0.reason == "farewell" && $0.address == address }) {
+                if state.kept[index].until < until { state.kept[index].until = until; changed = true }
+            } else {
+                state.kept.append(PhoneKeptRelay(reason: "farewell", address: address, until: until))
+                changed = true
+            }
+        }
+        if changed { _ = delivery.saveRelayState(state) }
+    }
+
     private func upkeepRelays(again: Bool) {
         guard pause == nil, filesKnown, var link = machine, var state = delivery.relayState else { return }
         // (Nothing kept and nothing announced, the usual case: no file is
@@ -2560,6 +2585,18 @@ final class PhoneLinkService: ChatChannel {
         }
         let tell = link.hasRemovedToTell(now: now)
         let announced = state.announcement != nil
+        // (Codex S11 round 1, R2) An announced address that ends while a
+        // removed phone is still told becomes a farewell address (for the
+        // whole obligation) instead of being let go: that phone may know
+        // only it. (Also what makes good a failed save in `unpair`.)
+        if tell, !announced {
+            let until = now.seconds + AssistantLink.retentionSeconds
+            for kept in state.kept where kept.reason == "announced"
+                && !state.kept.contains(where: { $0.reason == "farewell" && $0.address == kept.address }) {
+                state.kept.append(PhoneKeptRelay(reason: "farewell", address: kept.address, until: until))
+                changed = true
+            }
+        }
         let count = state.kept.count
         state.kept.removeAll { kept in
             kept.until <= now.seconds || (kept.reason == "farewell" && !tell) || (kept.reason == "announced" && !announced)
