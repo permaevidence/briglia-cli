@@ -2399,6 +2399,11 @@ final class PhoneLinkService: ChatChannel {
         /// The list would be empty.
         case empty
         case storage
+        /// (Codex S11 round 1, R1) The save of the list failed and the
+        /// file could not be read back: the change may or may not have
+        /// taken effect. Both lists stay dialled (and the phones are told
+        /// the new one) until the file says which.
+        case notKnown
     }
 
     /// `briglia phone relays add|remove|reset` (plan §4.5, §12): the list
@@ -2462,13 +2467,29 @@ final class PhoneLinkService: ChatChannel {
             return .failure(.storage)
         }
         guard (try? disk.saveRelays(next)) != nil else {
-            // The list is as it was (or the files are read again): the
-            // state goes back too, so no announcement names a list that is
-            // not saved (`upkeepRelays` also drops one that does).
-            _ = delivery.saveRelayState(previous)
+            // (Codex S11 round 1, R1) A failed save may have replaced the
+            // file: what it holds now decides. The old list: the state goes
+            // back (no announcement names a list that is not saved). The
+            // new list: the change took effect, and the new state stays.
+            // Not readable (or neither): nothing is undone; the addresses
+            // the phones know stay kept and dialled and the announcement
+            // waits, until a later look at the file settles it
+            // (`upkeepRelays`: an announcement that names another list than
+            // the one saved ends, and so do the addresses kept for it).
+            let outcome: Result<[String], RelayRefusal>
+            switch disk.loadRelays() {
+            case .value(let found) where found.map(canonical) == saved.map(canonical):
+                _ = delivery.saveRelayState(previous)
+                outcome = .failure(.storage)
+            case .value(let found) where found.map(canonical) == next.map(canonical):
+                relayChanges.taken += 1
+                outcome = .success(next)
+            default:
+                outcome = .failure(.notKnown)
+            }
             suspendIfUnknown()
-            relayChanges.refused += 1
-            return .failure(.storage)
+            if case .failure = outcome { relayChanges.refused += 1 }
+            return outcome
         }
         relayChanges.taken += 1
         // The connections follow the list and what it keeps, before the
@@ -2490,10 +2511,13 @@ final class PhoneLinkService: ChatChannel {
         // (Nothing kept and nothing announced, the usual case: no file is
         // read.)
         guard state.announcement != nil || !state.kept.isEmpty else { return }
+        // (Codex S11 round 1, R1) While the list cannot be read, nothing is
+        // settled: what is kept stays kept and an announcement waits.
+        guard let list = relayAddresses() else { return }
         let now = clock.now()
         var changed = false
         if var announcement = state.announcement {
-            if announcement.set != (relayAddresses() ?? []) || link.devices.isEmpty {
+            if announcement.set != list || link.devices.isEmpty {
                 // Stale (the list is another one) or nobody to tell.
                 state.announcement = nil
                 changed = true
