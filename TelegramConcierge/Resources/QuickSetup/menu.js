@@ -451,8 +451,8 @@
         onclick: function () { act('phone_relay_reset', {}, 'phone'); } }, [T('Use the default relays', 'Usa i relay predefiniti')]));
     }
     kids.push(h('details', { class: 'more', id: 'phone-relay-own' }, [h('summary', { text: T('Use my own relay (advanced)', 'Usa un mio relay (avanzato)') }),
-      h('p', { class: 'small', text: T('Your phones and Briglia meet on public relays, which see encrypted messages but not what they say. A relay of your own (or a paid inbox relay) means no third party sees even how many there are. Paired phones are told the new list first; the old relays stay until each phone has it.',
-        'I tuoi telefoni e Briglia si incontrano su relay pubblici, che vedono i messaggi cifrati ma non il loro contenuto. Con un relay tuo (o un relay a pagamento) nessun terzo vede nemmeno quanti sono. Ai telefoni abbinati viene comunicato prima il nuovo elenco; i relay precedenti restano finché ogni telefono non l’ha ricevuto.') }),
+      h('p', { class: 'small', text: T('Your phones and Briglia meet on public relays, which see encrypted messages but not what they say. A relay of your own (or a paid inbox relay) keeps that traffic off the public relays you remove: its operator can still see when encrypted messages pass. Adding a relay keeps the public ones in the list; remove them to stop using them. Paired phones are told the new list first; the old relays stay until each phone has it.',
+        'I tuoi telefoni e Briglia si incontrano su relay pubblici, che vedono i messaggi cifrati ma non il loro contenuto. Con un relay tuo (o un relay a pagamento) quel traffico non passa dai relay pubblici che rimuovi: chi gestisce il relay può comunque vedere quando passano messaggi cifrati. Aggiungere un relay lascia nell’elenco quelli pubblici; rimuovili per non usarli più. Ai telefoni abbinati viene comunicato prima il nuovo elenco; i relay precedenti restano finché ogni telefono non l’ha ricevuto.') }),
       (R.list || []).length ? h('div', { class: 'small', id: 'phone-relay-list', text: (R.list || []).join(' · ') }) : null,
       relayAddress, h('div', { class: 'acts' }, relayActs)]));
     var actions = [];
