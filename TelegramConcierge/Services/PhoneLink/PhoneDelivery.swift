@@ -105,6 +105,7 @@ final class PhoneSideFiles: @unchecked Sendable {
     private let lock = NSLock()
     private var failed = 0
     private var faults: [String: Int] = [:]
+    private var skips: [String: Int] = [:]
     private var unreadable: Set<String> = []
 
     init(directory: URL) { self.directory = directory }
@@ -123,6 +124,10 @@ final class PhoneSideFiles: @unchecked Sendable {
 
     func write(_ name: String, _ bytes: [UInt8]) throws {
         let injected: Bool = lock.withLock {
+            if let skip = skips[name] {
+                if skip <= 1 { skips[name] = nil } else { skips[name] = skip - 1 }
+                return false
+            }
             guard let left = faults[name] else { return false }
             if left <= 1 { faults[name] = nil } else { faults[name] = left - 1 }
             return true
@@ -142,8 +147,14 @@ final class PhoneSideFiles: @unchecked Sendable {
     }
 
     /// Selftests only: the next `count` saves of `name` fail (the file is
-    /// unchanged).
-    func failSavesForTesting(of name: String, count: Int = 1) { lock.withLock { faults[name] = count } }
+    /// unchanged), after `skip` saves that succeed (Codex S11 round 2: the
+    /// second save of a relay change, its rollback).
+    func failSavesForTesting(of name: String, count: Int = 1, skip: Int = 0) {
+        lock.withLock {
+            faults[name] = count
+            skips[name] = skip > 0 ? skip : nil
+        }
+    }
     func setUnreadableForTesting(_ name: String, _ on: Bool) {
         lock.withLock { if on { unreadable.insert(name) } else { unreadable.remove(name) } }
     }
