@@ -1108,7 +1108,14 @@ final class PhoneLinkService: ChatChannel {
                 if keepUndetermined { undetermined = (text, role, only, before, scope, typedOn, supervised, devices) }
                 return .unknown
             }
-            return wasWritten(since: before, in: recovered) ? .taken : .refused(.storage)
+            guard wasWritten(since: before, in: recovered) else { return .refused(.storage) }
+            // (Codex S11 round 2, R2-3) Written (read back): a supervised
+            // text gets its one record now, from the link as recovered (the
+            // recovery writes nothing, so the counters that moved are this
+            // text's; no relay rumor is known here, so only the 10-minute
+            // rule applies, as for an undetermined send found written).
+            if supervised { superviseWritten(text, mid: chosen, before: before, in: recovered, rumors: []) }
+            return .taken
         }
     }
 
