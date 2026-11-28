@@ -1285,12 +1285,10 @@ final class PhoneLinkService: ChatChannel {
         do {
             let effects = try link.unpair(device, erase: erase, now: clock.now())
             machine = link
-            // (Codex S11 round 1, R2) The removed phone may still use any
-            // address kept now (told it by an earlier announcement it has
-            // not acknowledged): those are kept for its removal notice, as
-            // long as a removed phone is still told (`keepForRemoval`; a
-            // failed save is made good by `upkeepRelays`).
-            keepForRemoval()
+            // (Codex S11 rounds 1 and 2, R2) The removed phone may still use
+            // any address kept now: `upkeepRelays` keeps every kept address
+            // as a farewell address for as long as a removed phone is still
+            // told (from the link's removal records, at every pass).
             run(effects)
             return .taken
         } catch {
@@ -2385,10 +2383,20 @@ final class PhoneLinkService: ChatChannel {
     /// kept for phones that were told them.
     private func dialledAddresses() -> [String] {
         var out = relayAddresses() ?? []
-        let now = clock.now().seconds
-        for kept in delivery.relayState?.kept ?? [] where kept.until > now && !out.contains(kept.address) { out.append(kept.address) }
+        let now = clock.now()
+        // (Codex S11 round 2, R2-2) A farewell address is dialled while a
+        // removed phone is still told, whatever its date (as `upkeepRelays`
+        // keeps it); not known (no link): dialled.
+        let tell = machine?.hasRemovedToTell(now: now) ?? true
+        for kept in delivery.relayState?.kept ?? []
+        where (kept.until > now.seconds || (kept.reason == "farewell" && tell)) && !out.contains(kept.address) {
+            out.append(kept.address)
+        }
         return out
     }
+
+    /// A relay address in its canonical form (as `changeRelays` compares).
+    private func canonicalRelay(_ text: String) -> String { configuration.endpoint(text)?.text ?? text }
 
     /// The relay list as saved; nil while the file cannot be read.
     var relayList: [String]? { relayAddresses() }
@@ -2534,25 +2542,6 @@ final class PhoneLinkService: ChatChannel {
     /// each phone acknowledged it; kept addresses end with it, with the
     /// last removed phone still told, or at their time. The connections
     /// follow.
-    /// (Codex S11 round 1, R2) Every kept address becomes (also) a
-    /// `farewell` address for the whole removal obligation (30 days from
-    /// now, at least as long as the removal record lasts); a farewell ends
-    /// anyway once no removed phone is still told (`upkeepRelays`).
-    private func keepForRemoval() {
-        guard var state = delivery.relayState, !state.kept.isEmpty else { return }
-        let until = clock.now().seconds + AssistantLink.retentionSeconds
-        var changed = false
-        for address in Set(state.kept.map(\.address)) {
-            if let index = state.kept.firstIndex(where: { $0.reason == "farewell" && $0.address == address }) {
-                if state.kept[index].until < until { state.kept[index].until = until; changed = true }
-            } else {
-                state.kept.append(PhoneKeptRelay(reason: "farewell", address: address, until: until))
-                changed = true
-            }
-        }
-        if changed { _ = delivery.saveRelayState(state) }
-    }
-
     private func upkeepRelays(again: Bool) {
         guard pause == nil, filesKnown, var link = machine, var state = delivery.relayState else { return }
         // (Nothing kept and nothing announced, the usual case: no file is
@@ -2605,13 +2594,17 @@ final class PhoneLinkService: ChatChannel {
                 changed = true
             }
         }
+        // (Codex S11 rounds 1 and 2, R2) While a removed phone is still
+        // told (the link's removal records, the same that keep its notice
+        // and erase going), every kept address is also a farewell address
+        // (that phone may know only it), and a farewell address does not
+        // end by its date: it ends at the first pass with no removed phone
+        // left to tell. Recomputed at every pass, so a failed save is made
+        // good by the next one. (Unreadable link files: no pass runs, so
+        // nothing ends.)
         let tell = link.hasRemovedToTell(now: now)
         let announced = state.announcement != nil
-        // (Codex S11 round 1, R2) An announced address that ends while a
-        // removed phone is still told becomes a farewell address (for the
-        // whole obligation) instead of being let go: that phone may know
-        // only it. (Also what makes good a failed save in `unpair`.)
-        if tell, !announced {
+        if tell {
             let until = now.seconds + AssistantLink.retentionSeconds
             for kept in state.kept where kept.reason == "announced"
                 && !state.kept.contains(where: { $0.reason == "farewell" && $0.address == kept.address }) {
@@ -2621,7 +2614,7 @@ final class PhoneLinkService: ChatChannel {
         }
         let count = state.kept.count
         state.kept.removeAll { kept in
-            kept.until <= now.seconds || (kept.reason == "farewell" && !tell) || (kept.reason == "announced" && !announced)
+            kept.reason == "farewell" ? !tell : (kept.until <= now.seconds || (kept.reason == "announced" && !announced))
         }
         if state.kept.count != count { changed = true }
         if changed { _ = delivery.saveRelayState(state) }
