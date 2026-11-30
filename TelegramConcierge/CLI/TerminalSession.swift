@@ -244,8 +244,13 @@ final class TerminalSession {
             // Logged on changes of state only: the poll loop rewrites the
             // status with the time of every check ("Listening... (Last
             // check: …)"), which used to print a line per second.
+            // (Development builds only: `BRIGLIA_TEST_DAEMON_EVERY_STATUS=1`
+            // logs every status with its check time again, the heartbeat
+            // the multi-assistant battery watches for a running poll loop.)
+            let everyStatus = adaCLIVersion.hasSuffix("-dev")
+                && ProcessInfo.processInfo.environment["BRIGLIA_TEST_DAEMON_EVERY_STATUS"] == "1"
             manager.$statusMessage
-                .map(Self.daemonStatusLine)
+                .map { everyStatus ? $0 : Self.daemonStatusLine($0) }
                 .removeDuplicates()
                 .receive(on: mainScheduler)
                 .sink { print("· \($0)") }

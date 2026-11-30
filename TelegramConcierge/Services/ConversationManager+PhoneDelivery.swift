@@ -37,9 +37,14 @@ extension ConversationManager {
     /// The default relay set a new list starts from (and `reset` goes back
     /// to): the laboratory's, or the tested set of the release.
     var phoneDefaultRelays: [String] {
-        if let forced = Self.phonePairingRelaysForTesting { return forced }
-        let lab = Self.phoneLabRelays()
-        return lab.isEmpty ? Self.phoneReleaseDefaultRelays : lab
+        Self.phoneDefaultRelays(forced: Self.phonePairingRelaysForTesting, lab: Self.phoneLabRelays())
+    }
+
+    /// The decision behind `phoneDefaultRelays`, kept apart so a check can
+    /// run it with no laboratory and no selftest override.
+    nonisolated static func phoneDefaultRelays(forced: [String]?, lab: [String]) -> [String] {
+        if let forced { return forced }
+        return lab.isEmpty ? phoneReleaseDefaultRelays : lab
     }
 
     /// The release's default relay set, by index into BrigliaLink's
