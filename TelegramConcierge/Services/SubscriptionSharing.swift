@@ -202,7 +202,28 @@ enum SubscriptionSharing {
 
     // MARK: Wipe (§25.6, §25.11, §25.14 R2-1)
 
-    struct WipeResult { var failures: [String] = []; var notes: [String] = [] }
+    struct WipeResult { var failures: [String] = []; var notes: [String] = []; var outcome = WipeOutcome() }
+
+    /// What the ChatGPT step actually did (phone polish §1.4): set by the
+    /// branches that act, never inferred from an empty failure list. A
+    /// branch that finds no login, or a clear that removes nothing, sets
+    /// nothing. `failed` is any reported failure of the step.
+    struct WipeOutcome: Equatable {
+        /// A legacy login with a credential was signed out.
+        var legacySignedOut = false
+        /// This assistant's active legacy runtime binding (its slot) was removed.
+        var legacySelectionCleared = false
+        /// A Sign in with ChatGPT store holding records was signed out.
+        var siwcSignedOut = false
+        /// This assistant's active Sign in with ChatGPT runtime endpoint was removed.
+        var siwcSelectionCleared = false
+        var failed = false
+
+        /// The facts of the route this assistant selected before the wipe.
+        func forRoute(siwc: Bool) -> (signedOut: Bool, selectionCleared: Bool) {
+            siwc ? (siwcSignedOut, siwcSelectionCleared) : (legacySignedOut, legacySelectionCleared)
+        }
+    }
 
     /// `/deleteuserdata`'s ChatGPT step.
     static func wipe(store: SubscriptionAuthStore = SubscriptionAuthStore(),
@@ -214,6 +235,9 @@ enum SubscriptionSharing {
         var result = await wipeCore(store: store, shareLock: shareLock, siwc: siwc, siwcResult: &siwcResult)
         result.failures += siwcResult.failures
         result.notes += siwcResult.notes
+        result.outcome.siwcSignedOut = siwcResult.signedOut
+        result.outcome.siwcSelectionCleared = siwcResult.selectionCleared
+        result.outcome.failed = !result.failures.isEmpty
         return result
     }
 
@@ -222,7 +246,7 @@ enum SubscriptionSharing {
         var result = WipeResult()
         guard CoordinationMode.multi else {
             // Never-multi: unchanged.
-            do { if try store.read() != nil { try await store.logout() } }
+            do { if let state = try store.read() { try await store.logout(); if state.credential != nil { result.outcome.legacySignedOut = true } } }
             catch { result.failures.append("ChatGPT local sign-out: \(error.localizedDescription)") }
             await SIWCWipe.run(siwc, shareLocked: false, into: &siwcResult)
             return result
@@ -246,7 +270,7 @@ enum SubscriptionSharing {
             if scope() == .own {
                 // own → shared: own store out first; on failure the scope stays.
                 do {
-                    if try store.read() != nil { try await store.logout() }
+                    if let state = try store.read() { try await store.logout(); if state.credential != nil { result.outcome.legacySignedOut = true } }
                 } catch {
                     result.failures.append("ChatGPT (own login) sign-out: \(error.localizedDescription); this assistant keeps its own login setting")
                     return result
@@ -263,7 +287,7 @@ enum SubscriptionSharing {
         // Default: sign the machine store out only when no extra shares it.
         let others = sharers().filter { $0 != AssistantProfile.defaultName }
         if others.isEmpty {
-            do { if try store.read() != nil { try await store.logout() } }
+            do { if let state = try store.read() { try await store.logout(); if state.credential != nil { result.outcome.legacySignedOut = true } } }
             catch { result.failures.append("ChatGPT local sign-out: \(error.localizedDescription)") }
         } else {
             clearBinding(&result, removeScope: false)
@@ -279,16 +303,21 @@ enum SubscriptionSharing {
     /// `removeScope` only under the sharing lock and after an own store was
     /// signed out (the own → shared transition, §25.14 R2-1).
     private static func clearBinding(_ result: inout WipeResult, removeScope: Bool) {
+        var slotRemoved = false
         do {
             try KeychainHelper.conditionalTransaction { s in
+                slotRemoved = false
                 let bound = s[ProviderProfiles.subscriptionGenerationKey]
                 s.removeValue(forKey: ProviderProfiles.subscriptionGenerationKey)
                 s.removeValue(forKey: accountFingerprintKey)
                 if removeScope { s.removeValue(forKey: scopeKey) }
                 if s[ProviderProfiles.activeProfileKey] == "chatgpt", let bound, s[KeychainHelper.openAICompatibleApiKeyKey] == bound {
                     s.removeValue(forKey: KeychainHelper.openAICompatibleApiKeyKey)
+                    slotRemoved = true
                 }
             }
+            // (Phone polish §1.4: the active runtime binding was removed.)
+            if slotRemoved { result.outcome.legacySelectionCleared = true }
         } catch {
             result.failures.append("ChatGPT binding: \(error.localizedDescription)")
         }

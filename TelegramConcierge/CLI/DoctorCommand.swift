@@ -106,10 +106,12 @@ struct Doctor: AsyncParsableCommand {
             model = KeychainHelper.load(key: KeychainHelper.openAICompatibleModelKey) ?? ""
             mainKey = KeychainHelper.load(key: KeychainHelper.openAICompatibleApiKeyKey)
         }
+        // Phone polish §1.6: the startup readiness rule (it decides setup
+        // mode), on one snapshot; the hint follows the running Briglia's mode.
+        let readinessProblem = Self.mainEndpointProblem(stored: KeychainHelper.loadSnapshot())
         check("main agent endpoint configured (\(model.isEmpty ? "—" : model))",
-              ok: Self.mainEndpointConfigured(provider: provider, baseURL: baseURL, model: model, mainKey: mainKey,
-                                              stored: KeychainHelper.loadSnapshot()),
-              hint: "run `briglia setup`, section 1")
+              ok: readinessProblem == nil,
+              hint: readinessProblem.map { Self.readinessHint($0, running: RunModeFile.readLive()) } ?? "")
         if let advisory = Self.legacyOpenCodeAliasAdvisory(model: model, baseURL: baseURL,
                                                             activeProfile: ProviderProfiles.activeProfile()) {
             note(advisory)
@@ -566,12 +568,24 @@ extension Doctor {
         return "\(entry.label) is stored as text-only from the pre-0.2.31 catalog; since 0.2.31 it sees images natively over the Responses API — re-select it with /model \(entry.id) (or `briglia setup`) to turn OCR preprocessing off"
     }
 
-    /// The doctor's "main agent endpoint configured" rule. Sign in with
-    /// ChatGPT has no runtime key by design (SIWC plan §3.8, D25).
-    static func mainEndpointConfigured(provider: LLMProvider, baseURL: String, model: String, mainKey: String?,
-                                       stored: [String: String]) -> Bool {
-        !baseURL.isEmpty && !model.isEmpty
-            && (provider == .lmStudio || !(mainKey ?? "").isEmpty || ChatGPTRoute.isSIWCSelected(stored: stored))
+    /// The doctor's "main agent endpoint configured" rule (phone polish
+    /// §1.6): the startup readiness rule itself, nil = configured. Sign in
+    /// with ChatGPT has no runtime key by design (SIWC plan §3.8, D25).
+    static func mainEndpointProblem(stored: [String: String]) -> String? {
+        ProviderReadiness.problem(stored: stored)
+    }
+
+    /// The hint of a failing readiness check, by the running Briglia's mode
+    /// (nil = none runs).
+    static func readinessHint(_ problem: String, running: RunMode?) -> String {
+        switch running {
+        case .full?:
+            return "\(problem). \(SetupModeText.notReadyNowEN) / \(SetupModeText.notReadyNowIT)"
+        case .setup?, .starting?:
+            return "\(problem). Briglia is running in setup mode: run `briglia menu` to add a provider"
+        case nil:
+            return "\(problem). Run `briglia menu` to add a provider (without one Briglia starts in setup mode)"
+        }
     }
 
     static func legacyOpenCodeAliasAdvisory(model: String, baseURL: String,

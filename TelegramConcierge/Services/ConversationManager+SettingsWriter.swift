@@ -36,6 +36,9 @@ extension ConversationManager: SettingsOwnerHost, SettingsApplyKicking {
 
     func admissionRefusal() -> String? {
         if admissionPaused { return Self.updatingRefusal }
+        // Phone polish §1.3: settings wait while `enterFullMode` runs, as
+        // they do for a running startup.
+        if runMode == .starting { return Self.startingRefusal }
         if isRestoringMind && !browserSettingsMutation { return MemoryReplacementLock.busyMessage }
         return settingsWriter.gate.admissionClosedReason
     }
@@ -102,6 +105,10 @@ extension ConversationManager: SettingsOwnerHost, SettingsApplyKicking {
     /// ingress end, subscription login end, managed-bot work end, assistants
     /// menu end, upgrade resume, startup, the token's release).
     func kickSettingsApply() {
+        // Phone polish §1.3: a settings commit (or any released writer) may
+        // have set a provider: the switch to full mode is scheduled as its
+        // own task (never under the token; it re-checks everything).
+        if runMode == .setup { scheduleFullModeEntry() }
         guard settingsWriterStorage != nil else { return }
         if settingsApplyTask != nil { settingsApplyAgain = true; return }
         guard settingsChangesStaged() else { return }

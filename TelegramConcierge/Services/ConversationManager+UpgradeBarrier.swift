@@ -51,6 +51,10 @@ extension ConversationManager {
         let ownHandler = MemberEntry.isCoordinator && (upgradeCoordinatorTask == nil ? initiating : upgradeHandlerAwaiting)
         if browserSettingsCommandIngress > (ownHandler ? 1 : 0) { return "a command" }
         if !parkedOutbound.isEmpty || parkedOutbound.isFlushing { return "a message waiting to be sent" }
+        // Phone polish §1.3: read after every await above, so nothing parks
+        // or execs while `enterFullMode` runs (the monitor parks right after
+        // this returns nil, with no await in between).
+        if runMode == .starting { return "startup setup" }
         if stalledConfirmUpdateId != nil { return "storage problems" }
         if !initiating && (browserSettingsPollIngress > 0 || browserSettingsAppIngress > 0) { return "receiving a message" }
         // (Experimental phone channel, stage S7: a phone's text does not

@@ -581,6 +581,28 @@ final class SettingsWriter {
         return try await store.locked { lockOrderForTesting?("siwc:" + first); return try await withSIWCLocks(Array(stores.dropFirst()), body) }
     }
 
+    /// Phone polish §1.4: the removal rule on the store as it is and as this
+    /// change would leave it, with the login facts as explicit inputs (the
+    /// change's own login transition when it carries one for this
+    /// assistant's store or its SIWC selection).
+    nonisolated static func removalRefusal(current: [String: String], projected: [String: String], change: PreparedChange,
+                                           oldAuth: SubscriptionAuthState?, newAuth: SubscriptionAuthState?,
+                                           siwcPlan: SIWCActivationPlan?) -> String? {
+        guard ProviderReadiness.enforcesRemoval, ProviderReadiness.isReady(current) else { return nil }
+        var before = ProviderReadiness.currentLoginFacts(stored: current)
+        var after = ProviderReadiness.currentLoginFacts(stored: projected)
+        func usable(_ state: SubscriptionAuthState?) -> Bool { state?.credential != nil && state?.requiresLogin != true }
+        if let op = change.subscription,
+           URL(fileURLWithPath: op.store).standardizedFileURL.path == SubscriptionSharing.storeDirectory().standardizedFileURL.path {
+            before.legacyLogin = usable(oldAuth)
+            after.legacyLogin = usable(newAuth)
+        }
+        if let siwcPlan {
+            after.siwcLogin = ChatGPTRoute.isSIWCSelected(stored: projected) && siwcPlan.factsNew.present && siwcPlan.factsNew.usable
+        }
+        return ProviderReadiness.removalRefusal(before: current, after: projected, auth: (before, after))
+    }
+
     /// Selftest seam: the order in which auth locks were taken (lock-order pin).
     nonisolated(unsafe) static var lockOrderForTesting: ((String) -> Void)?
 
@@ -714,6 +736,14 @@ final class SettingsWriter {
             if let siwcPlan { factsOld = .siwcOnly(siwcPlan.factsOld); factsNew = .siwcOnly(siwcPlan.factsNew) }
             let routeChanged = RouteSnapshot.of(stored: current, subscription: factsOld, switches: switches)
                 != RouteSnapshot.of(stored: projected, subscription: factsNew, switches: switches)
+            // Phone polish §1.4, enforcement point 1: a running Briglia never
+            // lets the last usable provider go (menu, setup-api, phone
+            // requests, legacy /subscription logout). Write-free, before any
+            // durable effect.
+            if let why = removalRefusal(current: current, projected: projected, change: change,
+                                        oldAuth: oldAuth, newAuth: newAuth, siwcPlan: siwcPlan) {
+                return .refused(why, code: "last_provider")
+            }
             if routeChanged && !holdsBarrier && !immediate { return .needsBarrier }
 
             // 8. Durable effects, in order. After 8.1 nothing restarts.

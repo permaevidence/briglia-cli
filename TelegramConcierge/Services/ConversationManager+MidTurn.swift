@@ -540,7 +540,9 @@ extension ConversationManager {
             print("[ConversationManager] FAILED to mirror pending attachment buffers to disk: injected test fault")
             return false
         }
-        let state = PendingInboundBuffers(
+        // (Phone polish §1.2: a setup-mode start's kept buffers are written
+        // back unchanged with the ordinary ones.)
+        let state = inboundBuffersForDisk(PendingInboundBuffers(
             images: pendingImages.map { PendingFileRecord(fileName: $0.fileName, fileSize: $0.fileSize) },
             documents: pendingDocuments.map { PendingFileRecord(fileName: $0.fileName, fileSize: $0.fileSize) },
             referencedImages: pendingReferencedImages.map { PendingFileRecord(fileName: $0.fileName, fileSize: $0.fileSize) },
@@ -548,7 +550,7 @@ extension ConversationManager {
             forwardContext: pendingForwardContext,
             replyContext: pendingReplyContext,
             attachmentNotes: pendingAttachmentNotes
-        )
+        ))
         if state.isEmpty {
             try? FileManager.default.removeItem(at: pendingAttachmentsFileURL)
             return true
@@ -1265,6 +1267,10 @@ extension ConversationManager {
             return "💳 The AI provider says there are no credits left on the account. Details: /status"
         }
         if let pause = error as? PatientRetrySpendPause { return pause.message }
+        // Phone polish §1.5: the backstop refused the request (no usable
+        // provider after a hand edit or a wipe). Failed authentication keeps
+        // its own outcome below.
+        if error is ProviderNotReady { return SetupModeText.turnFailure }
         return "❌ Something went wrong: \(error.localizedDescription). Send another message to retry."
     }
 

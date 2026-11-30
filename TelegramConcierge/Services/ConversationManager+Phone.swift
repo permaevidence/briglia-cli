@@ -186,13 +186,14 @@ extension ConversationManager: PhoneLinkCarriers {
         // (The phone's transport callbacks do nothing, so no other
         // channel's work runs between the acceptance and this line.)
         switch acceptance {
-        case .startedTurn(saved: true), .queuedForRunningTurn(saved: true), .heldUntilHistoryLoads:
+        case .startedTurn(saved: true), .queuedForRunningTurn(saved: true), .heldUntilHistoryLoads,
+             .answeredInSetupMode(saved: true):
             noteUserActivity(on: PhoneLinkService.address)
         default:
             break
         }
         switch acceptance {
-        case .startedTurn(saved: true):
+        case .startedTurn(saved: true), .answeredInSetupMode(saved: true):
             return (.saved(.message), true)
         case .queuedForRunningTurn(saved: true):
             return (.saved(.queued), true)
@@ -209,7 +210,7 @@ extension ConversationManager: PhoneLinkCarriers {
             return (.notSaved, false)
         case .saveUncertain:
             return (.uncertain, false)
-        case .startedTurn(saved: false), .queuedForRunningTurn(saved: false):
+        case .startedTurn(saved: false), .queuedForRunningTurn(saved: false), .answeredInSetupMode(saved: false):
             // Not reachable under the carrier rule; never reported as saved.
             return (.uncertain, false)
         }

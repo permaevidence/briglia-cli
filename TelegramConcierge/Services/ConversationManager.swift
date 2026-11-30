@@ -476,6 +476,32 @@ class ConversationManager: ObservableObject {
     /// This process's startup recovery has run (`startPolling`, after the
     /// last of its passes). Read by `phoneIntakeIsOpen` only.
     var startupRecoveryDone = false
+    /// Phone polish §1.2 (Part B): `.setup` while no usable main AI provider
+    /// is set up (decided in `init` before job reconciliation, and again by
+    /// startup's `configure()`); `.starting` while `enterFullMode` runs;
+    /// `.full` otherwise. Never `.full` → `.setup`.
+    var runMode: RunMode = .full {
+        didSet {
+            guard runMode != oldValue else { return }
+            Self.runModeChangeForTesting?(runMode)
+            if runModeFileEnabled { RunModeFile.write(runMode) }
+            ProviderReadiness.armAlerts(runMode == .full && runModeDecidedAtStartup)
+        }
+    }
+    /// The first startup `configure()` decided the mode (later ones keep it).
+    var runModeDecidedAtStartup = false
+    /// The daemon publishes its mode for `briglia doctor` (set by startPolling).
+    var runModeFileEnabled = false
+    /// The attachment buffers a setup-mode start restored (§1.2): kept apart
+    /// from the ordinary buffers (never attached to a setup exchange),
+    /// written back unchanged with them, merged back by `enterFullMode`.
+    var setupDeferredInbound: PendingInboundBuffers?
+    /// The mid-turn queue entries a setup-mode start loaded (kept in the
+    /// queue and its file; recovered by `enterFullMode`).
+    var setupLoadedMidTurnIds: Set<UUID> = []
+    /// Consecutive poll-loop looks that found the settings ready (§1.3).
+    var setupReadyLooks = 0
+    var fullModeEntryTask: Task<Void, Never>?
     /// The messages of a queue file that the startup pass kept because its
     /// history save failed: until they are committed in history that file
     /// is their only durable copy. Read by `queueFileIsInCustody` only.
@@ -923,6 +949,13 @@ class ConversationManager: ObservableObject {
     var staleChannelEpisodeSwept = false
 
     init() {
+        // Phone polish §1.2: the mode is decided first, from the same
+        // readiness rule startup uses, so that job reconciliation below
+        // keeps every record of a setup-mode start (§1.2 "job reconciliation").
+        if let problem = ProviderReadiness.problem(stored: KeychainHelper.loadSnapshot()) {
+            runMode = .setup
+            print("[ConversationManager] No usable main AI provider (\(problem)): starting in setup mode")
+        }
         isPrivacyModeEnabled = Prefs.store.bool(forKey: privacyModeDefaultsKey)
         loadConversation()
         // Mid-turn early wake (§3.9.3, §3.10.4): the stop intent is loaded
@@ -949,8 +982,10 @@ class ConversationManager: ObservableObject {
             print("[MidturnWake] ⚠️ \(ForceDetach.environmentKey) is set: every long bash wait and eligible subagent call (not Browse) moves to the background \(Int(TurnWakeCenter.defaultGraceSeconds)) s after it starts (test setting)")
         }
         // The job pass ends canonical recovery, against the history it just
-        // saved (deferred while recovery is unresolved).
-        reconcileJobRecords()
+        // saved (deferred while recovery is unresolved). Setup mode (phone
+        // polish §1.2): not run; every record stays as it is, owed, until
+        // `enterFullMode` runs the pass.
+        if runMode == .full { reconcileJobRecords() }
         loadContextUsageSnapshot()
         loadLastUserChannelAddress()
         loadPendingContinuation()

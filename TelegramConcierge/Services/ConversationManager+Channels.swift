@@ -527,6 +527,18 @@ extension ConversationManager {
         // the update re-delivers), the app socket has no redelivery — so a
         // failed write must ROLL BACK and refuse, putting the retry in the
         // user's hands instead of pretending acceptance.
+        // Phone polish §1.2: no usable AI provider — saved once, as any
+        // message, then the fixed reply (history is this channel's UI).
+        if runMode != .full {
+            messages.append(userMessage)
+            guard saveConversation() else {
+                messages.removeAll { $0.id == userMessage.id }
+                discardCopies()
+                return .refused("could not persist your message (disk problem?) — it was NOT accepted, try again")
+            }
+            answerSetupExchange(to: userMessage)
+            return .accepted
+        }
         if activeRunId != nil || activeProcessingTask != nil {
             pendingMidTurnMessages.append(userMessage)
             guard persistPendingMidTurnQueue() else {

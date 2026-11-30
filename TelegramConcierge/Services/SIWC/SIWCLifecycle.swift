@@ -136,6 +136,11 @@ enum SIWCWipe {
         var notes: [String] = []
         /// The own SIWC store could not be retired: the scope must stay own.
         var ownRetirementFailed = false
+        /// Phone polish §1.4: a store holding records was signed out.
+        var signedOut = false
+        /// Phone polish §1.4: this assistant's active SIWC runtime endpoint
+        /// was removed by the selection clear.
+        var selectionCleared = false
     }
 
     static func hasState(_ store: SIWCStore) -> Bool {
@@ -153,6 +158,7 @@ enum SIWCWipe {
             result.failures.append("\(label) sign-out: \((error as? SIWCError)?.message ?? error.localizedDescription)")
             return false
         }
+        if !tombstones.isEmpty { result.signedOut = true }
         var confirmed = true
         for tombstone in tombstones { confirmed = await ctx.revoke(tombstone) && confirmed }
         if !confirmed { result.notes.append(SIWCLogoutOutcome.unconfirmedMessage) }
@@ -162,7 +168,17 @@ enum SIWCWipe {
     }
 
     private static func clear(_ ctx: Context, into result: inout Result) {
-        do { try ctx.clearSelection() } catch {
+        // (Phone polish §1.4: whether the clear removed this assistant's
+        // ACTIVE SIWC runtime endpoint, read before and after it.)
+        func activeSIWCRuntime(_ s: [String: String]) -> Bool {
+            s[ProviderProfiles.activeProfileKey] == ProviderProfiles.Profile.chatgpt.rawValue
+                && s[ChatGPTRoute.routeKey] == "siwc" && s[KeychainHelper.openAICompatibleBaseURLKey] == SIWCEndpoint.apiBase
+        }
+        let wasActive = activeSIWCRuntime(KeychainHelper.loadSnapshot())
+        do {
+            try ctx.clearSelection()
+            if wasActive, !activeSIWCRuntime(KeychainHelper.loadSnapshot()) { result.selectionCleared = true }
+        } catch {
             result.failures.append("Sign in with ChatGPT selection: \(error.localizedDescription)")
         }
     }

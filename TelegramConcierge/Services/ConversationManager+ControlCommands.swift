@@ -563,6 +563,11 @@ extension ConversationManager {
                 try? await sendText("⏳ Memory maintenance is in flight — try again in a minute.")
                 return
             }
+            // Phone polish §1.3: never while `enterFullMode` runs.
+            guard runMode != .starting else {
+                try? await sendText(Self.startingRefusal)
+                return
+            }
             guard stalledConfirmUpdateId == nil else {
                 try? await sendText("✖ Briglia can't persist state to disk right now (writes failing — check disk space); /deleteuserdata is deferred until storage recovers.")
                 return
@@ -1475,6 +1480,11 @@ extension ConversationManager {
             try? await sendText("⏳ A turn is running — send /restart again when Briglia is idle (or /stop first).")
             return
         }
+        // Phone polish §1.3: never while `enterFullMode` runs.
+        guard runMode != .starting else {
+            try? await sendText(Self.startingRefusal)
+            return
+        }
         guard stalledConfirmUpdateId == nil else {
             try? await sendText("✖ Briglia can't persist state to disk right now (writes failing — check disk space); /restart is deferred until storage recovers.")
             return
@@ -1544,6 +1554,11 @@ extension ConversationManager {
         }
         guard activeRunId == nil, activeProcessingTask == nil else {
             try? await sendText("⏳ A turn is running — send /upgrade again when Briglia is idle (or /stop first).")
+            return
+        }
+        // Phone polish §1.3: never while `enterFullMode` runs.
+        guard runMode != .starting else {
+            try? await sendText(Self.startingRefusal)
             return
         }
         // Stage S8 (Codex round 2, C2): a phone's `/upgrade` installs only

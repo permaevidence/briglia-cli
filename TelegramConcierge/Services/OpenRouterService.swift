@@ -1452,6 +1452,10 @@ actor OpenRouterService {
         editingRun: EditingRun? = nil,
         patientRetry: PatientRetry? = nil
     ) async throws -> LLMResponse {
+        // Phone polish §1.5: the backstop first, so that a turn after a
+        // hand edit gets ProviderNotReady (and its text), not this
+        // function's own "not configured" errors below.
+        try ProviderReadiness.backstop(lane: lane)
         guard execution != nil || isCustomEndpoint || !apiKey.isEmpty else {
             throw OpenRouterError.notConfigured
         }

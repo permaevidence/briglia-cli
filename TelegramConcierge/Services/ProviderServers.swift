@@ -452,7 +452,19 @@ enum ProviderServers {
     }
 
     @discardableResult static func save(_ input: Input) throws -> Server { try transact { try save(input, in: &$0) } }
-    @discardableResult static func use(_ id: String) throws -> Server { try transact { try use(id, in: &$0) } }
+    @discardableResult static func use(_ id: String) throws -> Server {
+        try transact { store in
+            let before = store
+            let server = try use(id, in: &store)
+            // Phone polish §1.4, enforcement point 3 (named-server
+            // activation): on the store about to be written, before writing.
+            if let why = ProviderReadiness.removalRefusal(before: before, after: store,
+                    auth: (ProviderReadiness.currentLoginFacts(stored: before), ProviderReadiness.currentLoginFacts(stored: store))) {
+                throw Failure.invalid(why)
+            }
+            return server
+        }
+    }
     static func remove(_ id: String) throws { try transact { try remove(id, in: &$0) } }
 
     /// The current list (carriers folded in, nothing written); nil when the

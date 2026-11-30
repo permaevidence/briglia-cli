@@ -1,0 +1,273 @@
+import Foundation
+#if canImport(Glibc)
+import Glibc
+#endif
+
+// Phone polish plan v9, Part B (§1): starting with no AI provider.
+//
+// One readiness rule for the main AI provider, read from one settings
+// snapshot. It decides the startup mode (setup or full), the backstop in
+// front of every model request (`SessionAffinity.headers` / `decorate`),
+// the `/status` and doctor lines, and — with explicit login facts — the
+// policy that a running Briglia never lets the last usable provider be
+// removed through Briglia (§1.4).
+
+/// The run mode of a ConversationManager (§1.2, §1.3). `.setup` can become
+/// `.full` once, through `.starting`; never the reverse.
+enum RunMode: String {
+    case setup
+    case starting
+    case full
+}
+
+/// A model request refused before it was built further: no usable main AI
+/// provider is set up (§1.5). Thrown by the backstop only.
+struct ProviderNotReady: LocalizedError, Equatable {
+    /// The readiness rule that failed (one of today's configure() texts).
+    let reason: String
+    var errorDescription: String? { "No AI provider is set up now (\(reason))" }
+}
+
+enum ProviderReadiness {
+    // MARK: The rule (§1.1)
+
+    /// Today's three startup rules of `configure()` and their texts, on one
+    /// settings snapshot (the Sign in with ChatGPT route needs no runtime
+    /// key, SIWC plan §3.8, D25). nil = ready.
+    static func problem(stored: [String: String]) -> String? {
+        func value(_ key: String) -> String { (stored[key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
+        switch LLMProvider.fromStoredValue(stored[KeychainHelper.llmProviderKey]) {
+        case .openRouter:
+            return value(KeychainHelper.openRouterApiKeyKey).isEmpty ? "Please configure your OpenRouter API key" : nil
+        case .lmStudio:
+            return value(KeychainHelper.lmStudioModelKey).isEmpty ? "Please configure your local model name" : nil
+        case .openAICompatible:
+            if value(KeychainHelper.openAICompatibleBaseURLKey).isEmpty { return "Please configure your OpenAI-compatible endpoint URL" }
+            if value(KeychainHelper.openAICompatibleModelKey).isEmpty { return "Please configure your OpenAI-compatible model name" }
+            if value(KeychainHelper.openAICompatibleApiKeyKey).isEmpty && !ChatGPTRoute.isSIWCSelected(stored: stored) {
+                return "Please configure your OpenAI-compatible API key"
+            }
+            return nil
+        }
+    }
+
+    static func isReady(_ stored: [String: String]) -> Bool { problem(stored: stored) == nil }
+
+    // MARK: Removal policy (§1.4)
+
+    /// The login facts the removal rule takes as explicit inputs.
+    struct LoginFacts: Equatable {
+        /// A legacy ChatGPT login (credential, not "sign in again") is in
+        /// this assistant's auth store.
+        var legacyLogin: Bool
+        /// A Sign in with ChatGPT login is present and enabled (usable) for
+        /// this assistant's selection.
+        var siwcLogin: Bool
+
+        static let none = LoginFacts(legacyLogin: false, siwcLogin: false)
+    }
+
+    static let removalRefusalText = "This is the AI provider Briglia is using, and no other is set up. Add or choose another one first."
+
+    /// Ready for the removal rule only: the §1.1 rules, and — for this rule
+    /// only — a ChatGPT route needs a usable login on the route it selects.
+    static func readyForRemoval(stored: [String: String], login: LoginFacts) -> Bool {
+        guard isReady(stored) else { return false }
+        guard stored[ProviderProfiles.activeProfileKey] == ProviderProfiles.Profile.chatgpt.rawValue else { return true }
+        return ChatGPTRoute.isSIWCSelected(stored: stored) ? login.siwcLogin : login.legacyLogin
+    }
+
+    /// A change that would make a ready provider unready in a running
+    /// Briglia is refused (the text), writing nothing. nil = allowed.
+    static func removalRefusal(before: [String: String], after: [String: String],
+                               auth: (before: LoginFacts, after: LoginFacts)) -> String? {
+        guard enforcesRemoval else { return nil }
+        guard readyForRemoval(stored: before, login: auth.before),
+              !readyForRemoval(stored: after, login: auth.after) else { return nil }
+        return removalRefusalText
+    }
+
+    /// The rule for a direct write of `changes` (nil = delete) to the store
+    /// as it is now, the login facts read from the auth files (unchanged by
+    /// such a write).
+    static func removalRefusal(applying changes: [String: String?], to before: [String: String] = KeychainHelper.loadSnapshot()) -> String? {
+        guard enforcesRemoval else { return nil }
+        var after = before
+        for (key, value) in changes { if let value { after[key] = value } else { after.removeValue(forKey: key) } }
+        return removalRefusal(before: before, after: after,
+                              auth: (currentLoginFacts(stored: before), currentLoginFacts(stored: after)))
+    }
+
+    /// Only a running Briglia (the settings owner) enforces the rule; the
+    /// offline menu and setup-api may remove the last provider (the next
+    /// start is setup mode).
+    nonisolated(unsafe) static var enforcesRemovalForTesting: Bool?
+    static var enforcesRemoval: Bool { enforcesRemovalForTesting ?? ProcessKind.isDaemon }
+
+    /// The login facts of this assistant as the store and the auth files
+    /// are now (reads only).
+    static func currentLoginFacts(stored: [String: String]) -> LoginFacts {
+        let legacy: Bool
+        if let state = try? SubscriptionAuthStore(directory: SubscriptionSharing.storeDirectory()).read(),
+           state.credential != nil, state.requiresLogin != true {
+            legacy = true
+        } else {
+            legacy = false
+        }
+        // The SIWC login of THIS selection, usable now: the same capture the
+        // request path makes at operation start, without its rebind (reads only).
+        let siwc: Bool
+        if case .siwc(let selection) = ChatGPTRoute.resolve(stored: stored),
+           (try? ChatGPTRoute.capture(selection, store: SIWCStore.resolved(), rebind: false)) != nil {
+            siwc = true
+        } else {
+            siwc = false
+        }
+        return LoginFacts(legacyLogin: legacy, siwcLogin: siwc)
+    }
+
+    // MARK: The backstop (§1.5)
+
+    /// Every lane but `.probe` (a setup check of a key or server the user is
+    /// adding) is refused when readiness fails, before anything of the
+    /// request or the affinity state is touched. One log line per refusal.
+    static func backstop(lane: AffinityLane) throws {
+        if case .probe = lane { return }
+        let stored = KeychainHelper.loadSnapshot()
+        guard let problem = problem(stored: stored) else {
+            noteReady()
+            return
+        }
+        print("[ProviderReadiness] refused a model request (\(laneKind(lane))): no AI provider is set up — \(problem)")
+        refusalsForTesting += 1
+        noteRefusal()
+        throw ProviderNotReady(reason: problem)
+    }
+
+    static func laneKind(_ lane: AffinityLane) -> String {
+        switch lane {
+        case .main: return "main"
+        case .archive: return "archive"
+        case .subagent: return "subagent"
+        case .ephemeral: return "ephemeral"
+        case .probe: return "probe"
+        }
+    }
+
+    nonisolated(unsafe) static var refusalsForTesting = 0
+
+    // MARK: The full-mode alert (§1.5): one state change each way
+
+    private static let alertLock = NSLock()
+    nonisolated(unsafe) private static var alertsArmed = false
+    nonisolated(unsafe) private static var alertOpen = false
+    /// Selftests: what the alert center was told (`failure` / `success`).
+    nonisolated(unsafe) static var alertEventForTesting: ((String) -> Void)?
+
+    static let alertText = "No AI provider is set up now: restart Briglia"
+
+    /// Set when the manager reaches full mode: from then on a refusal is
+    /// reported once (setup mode expects refusals and says so itself).
+    static func armAlerts(_ armed: Bool) {
+        alertLock.lock(); alertsArmed = armed; if !armed { alertOpen = false }; alertLock.unlock()
+    }
+
+    private static func noteRefusal() {
+        alertLock.lock()
+        let fire = alertsArmed && !alertOpen
+        if fire { alertOpen = true }
+        alertLock.unlock()
+        guard fire else { return }
+        alertEventForTesting?("failure")
+        Task { _ = await MaintenanceAlertCenter.shared.reportFailure(.providerReadiness, error: alertText, deterministic: true) }
+    }
+
+    private static func noteReady() {
+        alertLock.lock()
+        let clear = alertOpen
+        alertOpen = false
+        alertLock.unlock()
+        guard clear else { return }
+        alertEventForTesting?("success")
+        Task { _ = await MaintenanceAlertCenter.shared.reportSuccess(.providerReadiness) }
+    }
+
+    /// Readiness came back while no request was made (the poll loop's look):
+    /// the open alert is cleared the same way.
+    static func noteReadinessReturned() { noteReady() }
+}
+
+/// The fixed texts of setup mode (§1.2, §1.4, §1.5, §1.6).
+enum SetupModeText {
+    /// The reply to a message while no provider is set up: one message, EN
+    /// then IT, with the app sentence only when the phone switch is on.
+    static func reply(phoneOn: Bool = PhoneExperiment.isEnabled()) -> String {
+        let en = "I can't answer yet: no AI provider is set up. On the computer, run `briglia menu` and add one (OpenRouter is the quickest)."
+            + (phoneOn ? " You can also add one in the Briglia app: Settings → Provider." : "")
+        let it = "Non posso ancora rispondere: nessun fornitore AI è configurato. Sul computer esegui `briglia menu` e aggiungine uno (OpenRouter è il più rapido)."
+            + (phoneOn ? " Puoi aggiungerlo anche nell'app Briglia: Impostazioni → Fornitore." : "")
+        return en + "\n\n" + it
+    }
+
+    static let startupLine = "⚠ No AI provider is set up yet: Briglia runs in setup mode. Messages get a short reply saying how to add one (`briglia menu`)."
+
+    static let pruneRefusal = "No AI provider is set up yet, so there is nothing to summarize."
+
+    /// `/status` first line in setup mode.
+    static func statusSetupLine(phoneOn: Bool = PhoneExperiment.isEnabled()) -> String {
+        "⚠️ No AI provider set up yet — Briglia is in setup mode. Run `briglia menu` on the computer" + (phoneOn ? " or Settings → Provider in the app" : "")
+    }
+
+    /// `/status` and doctor after a kind-(a) change in full mode.
+    static let notReadyNowEN = "No AI provider set up now: restart Briglia (it will start in setup mode)"
+    static let notReadyNowIT = "Nessun fornitore AI configurato ora: riavvia Briglia (si avvierà in modalità di configurazione)"
+
+    /// The turn's failure text for `ProviderNotReady` (§1.5).
+    static let turnFailure = "No AI provider is set up now. Restart Briglia to set one up (it starts in setup mode: run `briglia menu`).\n\n"
+        + "Ora non c'è nessun fornitore AI configurato. Riavvia Briglia per configurarne uno (si avvia in modalità di configurazione: esegui `briglia menu`)."
+
+    /// The wipe's added lines (§1.4).
+    static let wipeSignedOutStillReady = "ChatGPT was signed out. To keep using Briglia, sign in again or choose another provider with `briglia menu`.\n\n"
+        + "ChatGPT è stato disconnesso. Per continuare a usare Briglia, accedi di nuovo o scegli un altro fornitore con `briglia menu`."
+    static let wipeSelectionCleared = "This assistant no longer uses the shared ChatGPT login, so no AI provider is set up now. Restart Briglia to set one up (it starts in setup mode: run `briglia menu`).\n\n"
+        + "Questo assistente non usa più l'accesso ChatGPT condiviso, quindi ora non c'è nessun fornitore AI configurato. Riavvia Briglia per configurarne uno (si avvia in modalità di configurazione: esegui `briglia menu`)."
+    static let wipeSignedOutAndCleared = "ChatGPT was signed out and this assistant no longer uses it, so no AI provider is set up now. Restart Briglia to set one up (it starts in setup mode: run `briglia menu`).\n\n"
+        + "ChatGPT è stato disconnesso e questo assistente non lo usa più, quindi ora non c'è nessun fornitore AI configurato. Riavvia Briglia per configurarne uno (si avvia in modalità di configurazione: esegui `briglia menu`)."
+
+    /// The wipe's added line, if any (§1.4): only when ChatGPT was the
+    /// active provider and its step reported no failure; the kind is
+    /// decided by the resulting readiness, the wording by what the step did.
+    static func wipeLine(chatgptWasActive: Bool, onSIWC: Bool, outcome: SubscriptionSharing.WipeOutcome,
+                         after: [String: String]) -> String? {
+        guard chatgptWasActive, !outcome.failed else { return nil }
+        let facts = outcome.forRoute(siwc: onSIWC)
+        if ProviderReadiness.isReady(after) {
+            return facts.signedOut ? wipeSignedOutStillReady : nil
+        }
+        switch (facts.signedOut, facts.selectionCleared) {
+        case (true, true): return wipeSignedOutAndCleared
+        case (false, true): return wipeSelectionCleared
+        default: return nil
+        }
+    }
+}
+
+/// What the running daemon's mode is, for `briglia doctor` (another
+/// process): a small file in the data root, the pid and the mode.
+enum RunModeFile {
+    static var url: URL { StoragePaths.dataRoot.appendingPathComponent("run-mode") }
+
+    static func write(_ mode: RunMode) {
+        let text = "\(getpid()) \(mode.rawValue)\n"
+        _ = try? PrivateStorage.writeAtomically(Data(text.utf8), to: url)
+    }
+
+    /// The mode of a live daemon, nil when none runs (or the file is stale).
+    static func readLive() -> RunMode? {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        let parts = text.split(whereSeparator: { $0 == " " || $0 == "\n" })
+        guard parts.count >= 2, let pid = Int32(parts[0]), let mode = RunMode(rawValue: String(parts[1])) else { return nil }
+        guard pid > 0, kill(pid, 0) == 0 || errno == EPERM else { return nil }
+        return mode
+    }
+}

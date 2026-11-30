@@ -178,6 +178,10 @@ enum SessionAffinity {
     /// throws); the OpenRouter session + attribution headers (best effort —
     /// a failed load omits the session header with one warning).
     static func headers(url: URL, apiKey: String, lane: AffinityLane) throws -> [String: String] {
+        // Phone polish §1.5, the backstop: no usable main AI provider → every
+        // lane but `.probe` is refused here, before the request or the
+        // affinity state is touched (scan rule: model_request_scan.py).
+        try ProviderReadiness.backstop(lane: lane)
         var headers = ["User-Agent": userAgent]
         if isOpenCodeURL(url) {
             let state = try loadState()
@@ -201,6 +205,9 @@ enum SessionAffinity {
     }
 
     static func decorate(_ request: inout URLRequest, apiKey: String, lane: AffinityLane) throws {
+        // Phone polish §1.5 (as in `headers`, which this delegates to: a
+        // refusal is logged once, here or there).
+        try ProviderReadiness.backstop(lane: lane)
         guard let url = request.url else { return }
         for (name, value) in try headers(url: url, apiKey: apiKey, lane: lane) {
             request.setValue(value, forHTTPHeaderField: name)

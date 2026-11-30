@@ -24,46 +24,14 @@ extension ConversationManager {
         // Per-model OpenRouter hosts (v0.2.56): non-blocking; a busy store
         // just defers it (every pin/model mutation migrates first anyway).
         OpenRouterPinMap.ensureMigrated()
-        let currentLLMProvider = LLMProvider.fromStoredValue(KeychainHelper.load(key: KeychainHelper.llmProviderKey))
-        // No messaging channel is required: the app's own chat window is
-        // always a valid transport. Telegram remains the optional remote
-        // for using the agent away from this machine.
-        let apiKey = (KeychainHelper.load(key: KeychainHelper.openRouterApiKeyKey) ?? "")
+        // Phone polish §1.1/§1.2 (Part B): today's three provider rules, on
+        // one settings snapshot. A readiness problem no longer stops the
+        // start: it selects setup mode below (every other startup failure
+        // still sets `error` as before).
+        let providerSnapshot = KeychainHelper.loadSnapshot()
+        let readinessProblem = ProviderReadiness.problem(stored: providerSnapshot)
+        let apiKey = (providerSnapshot[KeychainHelper.openRouterApiKeyKey] ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        switch currentLLMProvider {
-        case .openRouter:
-            guard !apiKey.isEmpty else {
-                error = "Please configure your OpenRouter API key"
-                return
-            }
-        case .lmStudio:
-            let model = (KeychainHelper.load(key: KeychainHelper.lmStudioModelKey) ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !model.isEmpty else {
-                error = "Please configure your local model name"
-                return
-            }
-        case .openAICompatible:
-            let baseURL = (KeychainHelper.load(key: KeychainHelper.openAICompatibleBaseURLKey) ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let model = (KeychainHelper.load(key: KeychainHelper.openAICompatibleModelKey) ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let compatibleKey = (KeychainHelper.load(key: KeychainHelper.openAICompatibleApiKeyKey) ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !baseURL.isEmpty else {
-                error = "Please configure your OpenAI-compatible endpoint URL"
-                return
-            }
-            guard !model.isEmpty else {
-                error = "Please configure your OpenAI-compatible model name"
-                return
-            }
-            // Sign in with ChatGPT keeps no runtime key (SIWC plan §3.8, D25).
-            guard !compatibleKey.isEmpty || ChatGPTRoute.isSIWCSelected(stored: KeychainHelper.loadSnapshot()) else {
-                error = "Please configure your OpenAI-compatible API key"
-                return
-            }
-        }
         // Get optional web search keys
         let serperKey = KeychainHelper.load(key: KeychainHelper.serperApiKeyKey) ?? ""
         let jinaKey = KeychainHelper.load(key: KeychainHelper.jinaApiKeyKey) ?? ""
@@ -111,18 +79,20 @@ extension ConversationManager {
         // Configure archive service. Pending recovery can call the model and must
         // not block startup; otherwise a stale archive failure prevents listening.
         await archiveService.configure(apiKey: apiKey)
-        let recoveryChunkSummaries = await archiveService.getPromptSummaryItems(recentConsolidatedCount: 5)
-        let recoveryContext = buildSummarizationContext(
-            chunkSummaries: recoveryChunkSummaries,
-            currentMessages: messages
-        )
-        scheduleArchiveRecovery(defaultContext: recoveryContext)
+        // The non-model part of the start ends here: the mode is decided
+        // (phone polish §1.2), and in setup mode nothing below that can call
+        // a model starts (the archive block, the email provider).
+        decideRunModeAtStartup(problem: readinessProblem)
+        if runMode == .full {
+            await runArchiveStartBlock()
+        }
         
         // Ambient inbox + calendar awareness, routed by the email/calendar
         // provider setting: gws (user's Gmail via the CLI), agentmail
         // (dedicated agent inbox via REST), or none (no polling, no context).
         // Both services retry + fail gracefully when unconfigured, so startup
-        // never blocks on them.
+        // never blocks on them. (Setup mode: recorded, not started.)
+        if runMode == .full { startPoint("email") }
         await startEmailProvider()
         
         // Configure Gemini image service if API key is available
@@ -149,6 +119,8 @@ extension ConversationManager {
 
     func scheduleArchiveRecovery(defaultContext: ConversationArchiveService.SummarizationContext) {
         guard archiveRecoveryTask == nil else { return }
+        // Phone polish §1.2: archive recovery can call a model.
+        guard runMode != .setup else { return }
         // The intake stop (owner decision 2026-10-29): no producer starts
         // while a wipe / Mind import holds the restore gate. The context
         // built now may describe the history about to be replaced, so it is
@@ -229,8 +201,12 @@ extension ConversationManager {
         shouldResumePollingOnLaunch = true
         statusMessage = "Polling for messages..."
         // D10: the one-time preset host for the model in use at upgrade
-        // (detached; never blocks startup or a turn).
-        startUpgradePresetPass()
+        // (detached; never blocks startup or a turn). Setup mode: started by
+        // `enterFullMode` (phone polish §1.2).
+        if runMode == .full {
+            startPoint("upgradePreset")
+            startUpgradePresetPass()
+        }
         // Update-available notice (security plan v8 §5): detached, one
         // signed-manifest check every 6 h, never installs anything.
         startUpdateNoticeService()
@@ -253,24 +229,29 @@ extension ConversationManager {
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
         if let hook = Self.startupBeforeRecoveryForTesting { await hook() }
-        restorePendingInboundBuffers()
+        // Phone polish §1.2: in setup mode the recovery data is LOADED (so
+        // that no setup-mode writer can replace it) and its execution waits
+        // for `enterFullMode`, which runs the same passes in the same order.
+        if runMode == .full {
+            startPoint("attachments")
+            restorePendingInboundBuffers()
+        } else {
+            restoreDeferredInboundBuffersForSetup()
+        }
         // Startup stop pass (§3.9.3) BEFORE queue recovery and turn resume:
         // messages held by an earlier /stop reach history without being
         // answered, and a stopped turn is never resumed.
         applyPersistedStopMarker()
-        recoverPersistedMidTurnMessages()
-        midTurnQueueFileLeadsMemory = false
-        recoverPersistedAmbientTriggers()
-        // Recovered crash-record notices that wake (§3.10.4) start their turn
-        // here; a resume below then finds the run active and only clears
-        // its marker (the unanswered trigger is in this turn's context).
-        reconcileJobRecords()
-        if let trigger = recoveredWakeTrigger, activeRunId == nil, activeProcessingTask == nil, !stopIntent.isUnknown {
-            recoveredWakeTrigger = nil
-            statusMessage = "Processing background task completion..."
-            startActiveProcessing(for: trigger)
+        if runMode == .full {
+            startPoint("midTurnQueue")
+            recoverPersistedMidTurnMessages()
+        } else {
+            loadMidTurnQueueForSetup()
         }
-        resumeInterruptedActiveTurnIfNeeded()
+        midTurnQueueFileLeadsMemory = false
+        if runMode == .full {
+            runStartupRecoveryExecutions()
+        }
         // Experimental phone channel: from here the phone's texts are
         // taken (they waited in the phone link's host until this line).
         startupRecoveryDone = true
@@ -302,12 +283,18 @@ extension ConversationManager {
                     browserSettingsPollIngress += 1
                     defer { browserSettingsPollIngress -= 1 }
 
+                    // Phone polish §1.3: in setup mode, a look for settings
+                    // made ready outside a writer (debounced); the producers
+                    // below are skipped until full mode (their queues kept).
+                    let producersRun = runMode == .full
+                    if runMode == .setup { setupModeLook() }
+
                     // Start deferred ambient turns (email arrivals that landed
                     // while a run was active) as soon as the agent is idle.
-                    drainPendingAmbientTriggers()
+                    if producersRun { drainPendingAmbientTriggers() }
 
                     // Check for due reminders first
-                    await checkDueReminders()
+                    if producersRun { await checkDueReminders() }
 
                     // Surface harness-authored notices about newly created
                     // check-script reminders (the agent cannot suppress these).
@@ -331,10 +318,10 @@ extension ConversationManager {
                     }
 
                     // Nag the agent to clean the scratch dir if it's over threshold
-                    await checkScratchDiskPressure()
+                    if producersRun { await checkScratchDiskPressure() }
 
                     // Check for completed background bash processes
-                    await checkBackgroundBashCompletions()
+                    if producersRun { await checkBackgroundBashCompletions() }
 
                     // Retry pending tool charges and register the unknown
                     // spend of jobs lost in a restart (§3.6.3), before the
@@ -350,10 +337,10 @@ extension ConversationManager {
                     }
 
                     // Check for completed background subagents
-                    await checkBackgroundSubagentCompletions()
+                    if producersRun { await checkBackgroundSubagentCompletions() }
 
                     // Check for pending bash_manage watch matches (mid-stream output triggers)
-                    await checkBashWatchMatches()
+                    if producersRun { await checkBashWatchMatches() }
 
                     if DebugTelemetry.shared.verbose {
                         DebugTelemetry.log(.pollTick, summary: "poll tick")
@@ -590,6 +577,13 @@ extension ConversationManager {
             await transport.refusedHeldQueueUnreadable()
             return .refused(.heldQueueUnreadable)
         }
+        // Phone polish §1.2: no usable AI provider (setup mode, and while
+        // `enterFullMode` runs). Decided before any turn record or queue is
+        // touched: the message is saved once, like any message, and gets
+        // the fixed reply; nothing starts.
+        if runMode != .full {
+            return await acceptInboundInSetupMode(item, via: transport)
+        }
         if activeRunId != nil || activeProcessingTask != nil {
             // Experimental phone channel (the carrier rule's only user):
             // the queue file is not written from memory while it holds a
@@ -672,7 +666,7 @@ extension ConversationManager {
     /// After a failed save with the carrier rule on: `.notSaved` only when
     /// the store's file was read back (or does not exist) and does not hold
     /// the item; a file that holds it, or cannot be read, is `.saveUncertain`.
-    private func outcomeAfterFailedSave(storedIds: Set<UUID>?, of message: Message) -> InboundAcceptance {
+    func outcomeAfterFailedSave(storedIds: Set<UUID>?, of message: Message) -> InboundAcceptance {
         guard let storedIds else { return .saveUncertain }
         return storedIds.contains(message.id) ? .saveUncertain : .notSaved
     }

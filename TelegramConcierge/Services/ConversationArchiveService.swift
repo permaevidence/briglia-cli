@@ -48,6 +48,9 @@ actor MaintenanceAlertCenter {
         /// an archived batch). Its own episode: job success and startup
         /// recovery report `.conversationSummary` and can never clear it.
         case archiveCommit
+        /// Phone polish §1.5: the backstop refused a model request in full
+        /// mode (the settings were left with no usable AI provider).
+        case providerReadiness
 
         var displayName: String {
             switch self {
@@ -67,6 +70,7 @@ actor MaintenanceAlertCenter {
             case .conversationHistory: return "conversation history loading"
             case .heldMessageQueue: return "held-message file loading"
             case .archiveCommit: return "removing archived messages from the live conversation"
+            case .providerReadiness: return "AI provider setup"
             }
         }
 
@@ -98,6 +102,8 @@ actor MaintenanceAlertCenter {
                     : "Voice messages and the transcription tool will keep failing until this is fixed — check the OpenAI key/credits in Settings > Voice Transcription."
             case .conversationHistory:
                 return "The file is kept exactly as it is and nothing will overwrite it, so new messages are not saved and background results stay pending. Repair conversation.json (or move it aside), then /restart; /deleteuserdata resets it instead."
+            case .providerReadiness:
+                return SetupModeText.notReadyNowEN + ". / " + SetupModeText.notReadyNowIT + "."
             case .heldMessageQueue:
                 return "It holds messages you sent that I haven't answered yet. It is kept exactly as it is and nothing will overwrite it, so no new work starts and new messages are not accepted. Repair pending_midturn.json (or move it aside), then /restart; /deleteuserdata discards it instead."
             }

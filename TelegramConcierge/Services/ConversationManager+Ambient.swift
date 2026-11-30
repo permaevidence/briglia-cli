@@ -1387,6 +1387,12 @@ extension ConversationManager {
             print("[ConversationManager] Holding \(emails.count) email notice(s): \(workHeldReason)")
             return false
         }
+        // Phone polish §1.3: not delivered until full mode (the poller keeps
+        // its checkpoint and redelivers).
+        guard runMode == .full else {
+            print("[ConversationManager] Holding \(emails.count) email notice(s): Briglia's AI work has not started yet")
+            return false
+        }
         switch Self.emailDeliveryRoute(
             isRestoringMind: isRestoringMind || admissionPaused,
             providerActive: EmailCalendarProvider.current != .none,

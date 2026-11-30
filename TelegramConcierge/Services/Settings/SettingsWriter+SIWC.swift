@@ -268,6 +268,22 @@ extension SettingsWriter {
 
     /// Selftest seams.
     nonisolated(unsafe) static var siwcAfterFenceForTesting: (() async -> Void)?
+
+    /// Phone polish §1.4: signing out the Sign in with ChatGPT login this
+    /// assistant's selection uses, while it is the only usable provider of
+    /// a running Briglia, is refused. The settings stay as they are; only
+    /// the login fact changes.
+    nonisolated static func siwcLogoutRemovalRefusal(store: SIWCStore, clientId: String) -> String? {
+        guard ProviderReadiness.enforcesRemoval else { return nil }
+        let stored = KeychainHelper.loadSnapshot()
+        let before = ProviderReadiness.currentLoginFacts(stored: stored)
+        var after = before
+        if store.directory.standardizedFileURL.path == SIWCStore.resolved().directory.standardizedFileURL.path,
+           stored[ChatGPTRoute.siwcRegistrationKey] == SIWCEndpoint.registrationFingerprint(clientId: clientId) {
+            after.siwcLogin = false
+        }
+        return ProviderReadiness.removalRefusal(before: stored, after: stored, auth: (before, after))
+    }
     nonisolated(unsafe) static var siwcBeforeTombstoneForTesting: (() throws -> Void)?
 
     private func siwcJournal(_ attempt: String, label: String, kind: String, effects: [SIWCJournalEffect]) throws {
@@ -443,6 +459,9 @@ extension SettingsWriter {
         if let stillValid {
             do { try stillValid() } catch { return .refused(Self.revokedLogoutMessage) }
         }
+        // Phone polish §1.4, enforcement point 2: before any fencing or
+        // cancellation, so a refused sign-out stops nothing.
+        if let why = Self.siwcLogoutRemovalRefusal(store: store, clientId: target.clientId) { return .refused(why) }
         // 2. Fence this process's sends, in the same step as the gate phase.
         let key = SIWCFence.key(store: store.directory, clientId: target.clientId)
         gate.enterInterruptingPhase(token)

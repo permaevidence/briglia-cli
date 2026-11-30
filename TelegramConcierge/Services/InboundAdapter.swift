@@ -120,6 +120,10 @@ enum InboundAcceptance: Equatable {
     /// before, or a restart loaded a copy whose save had been uncertain).
     /// Nothing was added or started; the stored copy is the item.
     case alreadyStored
+    /// Phone polish §1.2: no usable AI provider is set up (setup mode). The
+    /// item was saved like any message (`saved` as above) and answered
+    /// with the fixed setup reply; nothing was started.
+    case answeredInSetupMode(saved: Bool)
     /// Refused; nothing was started or kept.
     case refused(InboundRefusal)
 }

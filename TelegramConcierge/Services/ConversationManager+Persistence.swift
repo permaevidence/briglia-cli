@@ -458,6 +458,8 @@ extension ConversationManager {
     /// quiescence steps stopped it, and "nothing was deleted" must also mean
     /// "nothing stays silently broken until the next app restart".
     private func restartEmailPollingAfterAbortedWipe() async {
+        // Phone polish §1.2: the email provider starts only in full mode.
+        guard runMode != .setup else { return }
         switch EmailCalendarProvider.current {
         case .agentmail:
             await AgentMailService.shared.startBackgroundPoll()
@@ -688,6 +690,10 @@ extension ConversationManager {
         pendingForwardContext = nil
         pendingReplyContext = nil
         pendingAttachmentNotes.removeAll()
+        // (Phone polish §1.2: the buffers a setup-mode start kept, and the
+        // queue entries it loaded, go with the rest.)
+        setupDeferredInbound = nil
+        setupLoadedMidTurnIds = []
         persistPendingInboundBuffers()
         // (Phone channel stage S10) the files of a phone that waited for
         // their text: their files are deleted with the rest.
@@ -759,10 +765,22 @@ extension ConversationManager {
 
         // Shared ChatGPT login (§25.6): never-multi unchanged; with several
         // assistants only the last sharer signs the machine store out.
+        // (Phone polish §1.4: the route ChatGPT was active on, read first.)
+        let storedBeforeChatGPTStep = KeychainHelper.loadSnapshot()
+        let chatgptWasActive = storedBeforeChatGPTStep[ProviderProfiles.activeProfileKey] == ProviderProfiles.Profile.chatgpt.rawValue
+        let chatgptOnSIWC = ChatGPTRoute.isSIWCSelected(stored: storedBeforeChatGPTStep)
         let chatgptWipe = await SubscriptionSharing.wipe()
         failures.append(contentsOf: chatgptWipe.failures)
         for note in chatgptWipe.notes { print("[deleteuserdata] \(note)") }
         lastWipeNotes = chatgptWipe.notes
+        // Phone polish §1.4: one added line when ChatGPT was the active
+        // provider and its step reported no failure; the kind follows the
+        // settings the wipe leaves, the words what the step actually did.
+        if let line = Self.chatGPTWipeLine(chatgptWasActive: chatgptWasActive, onSIWC: chatgptOnSIWC,
+                                           outcome: chatgptWipe.outcome, after: KeychainHelper.loadSnapshot()) {
+            print("[deleteuserdata] \(line)")
+            lastWipeNotes.append(line)
+        }
 
         if let failure = UserDataWipe.remove(PruneArchiveStore.root.path, label: "conversation snapshots") { failures.append(failure) }
 
@@ -1485,6 +1503,10 @@ extension ConversationManager {
     func startEmailProvider() async {
         let state = AppliedEmailState.current
         appliedEmailState = state
+        // Phone polish §1.2: the one mode-aware start of the email provider.
+        // In setup mode the selection is recorded and nothing is started
+        // (`enterFullMode` starts it).
+        guard runMode != .setup else { return }
         // Ambient inbox + calendar awareness, routed by the email/calendar
         // provider setting: agentmail (dedicated agent inbox via REST) or
         // none (no polling, no context). The service retries + fails
@@ -1537,7 +1559,8 @@ extension ConversationManager {
     }
 
     func beginMindRestore() -> Bool {
-        guard !admissionPaused, !isRestoringMind,
+        // (Phone polish §1.3: never while `enterFullMode` runs.)
+        guard !admissionPaused, !isRestoringMind, runMode != .starting,
               !isTurnActive,
               maintenanceActivities.isEmpty,
               archiveRecoveryTask == nil else { return false }
@@ -1553,7 +1576,7 @@ extension ConversationManager {
         // Intake restarts (owner decision 2026-10-29): archive recovery that a
         // startup's configure() deferred under the gate runs now, against the
         // state that exists after the wipe / import (context rebuilt here).
-        if archiveRecoveryDeferredByRestoreGate {
+        if archiveRecoveryDeferredByRestoreGate, runMode != .setup {
             archiveRecoveryDeferredByRestoreGate = false
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -1625,7 +1648,8 @@ extension ConversationManager {
         // restored state instead of serving stale inbox/agenda snippets.
         frozenEmailContext = nil
         frozenCalendarContext = nil
-        if EmailCalendarProvider.current == .agentmail {
+        // (Phone polish §1.2: the email provider starts only outside setup mode.)
+        if EmailCalendarProvider.current == .agentmail, runMode != .setup {
             await AgentMailService.shared.setNewEmailHandler { [weak self] newEmails in
                 // nil self = manager gone (shutdown race) → NOT durable:
                 // fail-safe false holds the checkpoint so the mail redelivers

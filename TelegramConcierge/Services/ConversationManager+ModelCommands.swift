@@ -167,6 +167,12 @@ extension ConversationManager {
                     ?? " Reasoning effort \"\(effort)\" isn't available on \(stored); cleared (endpoint default)."
             }
         }
+        // Phone polish §1.4, enforcement point 3 (non-OpenRouter /model): on
+        // the store about to be written, before writing.
+        if let why = ProviderReadiness.removalRefusal(applying: changes) {
+            try? await sendText("✖ " + why)
+            return
+        }
         try? KeychainHelper.saveBatch(changes)
         modelRoutingGeneration += 1
         // Remember the switch in the active provider profile so /provider
@@ -1223,7 +1229,9 @@ extension ConversationManager {
             contextLine += "\n" + backgroundPruneStatusLine()
         }
         // }BGPRUNE
-        let testWarning = ForceDetach.active ? "⚠️ test setting: force-detach is ON\n" : ""
+        var testWarning = ForceDetach.active ? "⚠️ test setting: force-detach is ON\n" : ""
+        // Phone polish §1.6: the run mode's line comes first.
+        if let modeLines = runModeStatusLines() { testWarning = modeLines.joined(separator: "\n") + "\n" + testWarning }
 
         if log.isEmpty {
             let msg = activeRunId != nil
@@ -1419,6 +1427,13 @@ extension ConversationManager {
         guard !admissionPaused else {
             print("[ConversationManager] /prune refused: parked for an update")
             try? await sendText(Self.updatingRefusal, to: address)
+            return
+        }
+        // Phone polish §1.2/§1.3: the shared entry of /prune, /pulisci and
+        // the app's button needs full mode (pruning summarizes with a model).
+        guard runMode == .full else {
+            print("[ConversationManager] /prune refused: no AI provider set up (\(runMode.rawValue) mode)")
+            try? await sendText(SetupModeText.pruneRefusal, to: address)
             return
         }
         guard activeRunId == nil, activeProcessingTask == nil, !isRestoringMind,

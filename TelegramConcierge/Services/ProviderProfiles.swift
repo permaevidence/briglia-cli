@@ -436,11 +436,17 @@ enum ProviderProfiles {
         changes[runtimeProtocolKey] = wireProtocol(profile) == .responses ? "responses" : String?.none
         changes[runtimeNativeMediaKey] = profile == .chatgpt ? "false" : profile == .custom && wireProtocol(profile) == .responses ? value(customNativeMediaKey) : String?.none
         changes[activeProfileKey] = profile.rawValue
+        // Phone polish §1.4, enforcement point 3 (/provider): on the store
+        // about to be written, before writing.
+        if let why = ProviderReadiness.removalRefusal(applying: changes) { throw ActivationError.lastProvider(why) }
         try KeychainHelper.saveBatch(changes)
     }
 
     enum ActivationError: Error, LocalizedError {
         case notConfigured(Profile)
+        /// Phone polish §1.4: the change would leave a running Briglia with
+        /// no usable provider.
+        case lastProvider(String)
         /// Explicit message: corelibs Foundation on Linux does not reliably
         /// route errorDescription through localizedDescription, so callers
         /// use this instead of error.localizedDescription.
@@ -448,6 +454,8 @@ enum ProviderProfiles {
             switch self {
             case .notConfigured(let profile):
                 return "\(profile.displayName) is not configured yet — run `briglia setup` (step 1) to add it."
+            case .lastProvider(let why):
+                return why
             }
         }
         var errorDescription: String? { message }
