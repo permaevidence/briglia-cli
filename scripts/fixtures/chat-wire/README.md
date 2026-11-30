@@ -158,3 +158,24 @@ the swap on the 16 candidate captures that carry it (the pinned SOURCE's
 byte for byte and refused otherwise; a second application is refused. The OpenAI
 and OpenRouter schema variants gain or swap the same sentence but appear in no
 frozen capture (the OpenAI one is pinned by `image_schema_contract_test.py`).
+
+## Stored OpenRouter key, one reviewed refusal (phone polish Part B, 2026-11-30)
+
+Every model request now passes a readiness backstop that reads the stored
+settings, and an OpenRouter setup needs a stored key (as the startup rules
+always required). The driver used to give its OpenRouter fixtures a key in
+memory only. Since Part B, `anthropic_claude-sonnet-4-0` … `-11` store the
+same synthetic key; their bodies, targets and headers stay byte for byte
+those of the pinned reference and of the frozen `ci-*-r2.json` files.
+`anthropic_claude-sonnet-4-12` (text only) stores none, as before: with a
+stored key its image would first go to an OpenRouter vision-preprocessing
+request, changing the capture. Its state (OpenRouter selected, no key
+stored) is one the startup rules refused, and a build with the backstop
+refuses its request before anything is sent. The driver records that in
+`refused.json`; `chat_wire_baseline.py` accepts exactly that refusal, from
+the candidate only, with zero requests sent, and compares the candidate on
+the other 90. The pinned reference refuses nothing and the frozen
+comparison keeps all 91. Re-recording -12 with a stored key was rejected:
+it would replace a frozen capture of an unchanged request with a different
+request flow, and the old state is no longer one a running Briglia sends.
+`__setup-mode-selftest` SX33 checks the refusal directly.
