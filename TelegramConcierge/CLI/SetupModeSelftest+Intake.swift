@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 import BrigliaLink
 
 /// A flag a test hold polls (setup-mode battery).
