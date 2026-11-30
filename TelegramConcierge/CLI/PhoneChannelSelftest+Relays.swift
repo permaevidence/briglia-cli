@@ -7,6 +7,7 @@ import NIOPosix
 
 extension PhoneChannelSelftest {
     static func hostRelays(_ log: TransportLog, _ group: MultiThreadedEventLoopGroup) async {
+        await relayDefaultPolish(log)
         await relaysAnnounced(log, group)
         await relaysFarewell(log, group)
         await relaysOffer(log, group)

@@ -6,10 +6,16 @@ import NIOPosix
 // Stage S11: `host-push` (see PhoneChannelSelftest+Delivery.swift).
 
 extension PhoneChannelSelftest {
+    /// (Phone polish §2) A registration in the Worker's own shape, since the
+    /// assistant pings only those: the 8-character `token` repeated to 64 hex
+    /// characters, and a canonical `v1.<day>.<43 base64url>` capability.
+    static func pushToken(_ token: String) -> String { String(repeating: token, count: 64 / max(token.count, 1)) }
+    static func pushCapability(_ token: String) -> String { "v1.20422." + String(repeating: token, count: 5) + "BBA" }
+
     static func pushRegister(token: String) -> ControlMessage? {
         try? ControlMessage(.pushRegister, [
-            .init("id", .string("push-" + String(token.prefix(8)))), .init("token", .string(token)),
-            .init("capability", .string("cap-" + token)), .init("environment", .string("sandbox")),
+            .init("id", .string("push-" + String(token.prefix(8)))), .init("token", .string(pushToken(token))),
+            .init("capability", .string(pushCapability(token))), .init("environment", .string("sandbox")),
         ])
     }
 
@@ -31,6 +37,7 @@ extension PhoneChannelSelftest {
         await pushDeadlineKept(log, group, endpoint, seam, partial: true)
         pushDeadlineQueue(log)
         await pushWithoutEndpoint(log, group)
+        await pushMalformed(log, group, endpoint, seam)
         await endpoint.stop()
     }
 
@@ -63,9 +70,13 @@ extension PhoneChannelSelftest {
     @MainActor static func pushGuard(_ log: TransportLog) {
         let testing = PhoneLinkService.Configuration()
         let production = ConversationManager.phoneLinkProductionConfiguration()
-        log.check("PU0 a configuration made for a test or a lab has no push endpoint; production takes the release's (none in this build: no Worker exists)",
-                  testing.pushEndpoint == nil && production.pushEndpoint == nil && PhoneDelivery.productionPushEndpoint == nil
-                      && ChannelWorld.configuration().pushEndpoint == nil)
+        // (Phone polish §2) The release now has the Worker.
+        log.check("PU0 a configuration made for a test or a lab has no push endpoint; production takes the release's Worker (no override in this scratch home)",
+                  testing.pushEndpoint == nil && ChannelWorld.configuration().pushEndpoint == nil
+                      && PhoneDelivery.productionPushEndpoint == workerAddress
+                      && production.pushEndpoint?.base == workerAddress && production.pushSource == "default",
+                  "\(String(describing: production.pushEndpoint?.base)) \(String(describing: production.pushSource))")
+        pushPolish(log)
         let publicPush = try? BlobEndpoint(url: "https://push.briglia.example/")
         log.check("PU0b the network guard covers the ping: a public push endpoint's ping address is refused before it is even looked up; the loopback seam is not",
                   BlobHTTP.networkGuard && publicPush.map { BlobHTTP.guardRefusesLookup(PhonePush.pingEndpoint($0)) } == true
@@ -85,7 +96,7 @@ extension PhoneChannelSelftest {
         let answered = await transportEventually(10) { phone.reports.outcomes.contains("result") }
         let saved = world.fileBytes(PhoneSideFiles.pushFileName).flatMap { try? JSONDecoder().decode(PhonePushDocument.self, from: $0) }
         log.check("PU1 `push_register` (numbered) is saved for the phone's current pairing and answered with a result ok",
-                  answered && saved?.phones.count == 1 && saved?.phones.first?.token == "00aa11bb" && saved?.phones.first?.environment == "sandbox"
+                  answered && saved?.phones.count == 1 && saved?.phones.first?.token == pushToken("00aa11bb") && saved?.phones.first?.environment == "sandbox"
                       && world.service.delivery.counts.registrations == 1, "\(phone.reports.outcomes) \(String(describing: saved))")
 
         // Present and acknowledging: no ping.
@@ -123,7 +134,7 @@ extension PhoneChannelSelftest {
         let pinged = await transportEventually(3) { endpoint.pings.count == 2 }
         let body = pings(endpoint).last ?? ""
         log.check("PU3 a phone that said it went to the background is pinged at once: one POST /ping with its token, capability and environment, and nothing of the message",
-                  pinged && body.contains("\"token\":\"00aa11bb\"") && body.contains("\"capability\":\"cap-00aa11bb\"") && body.contains("sandbox")
+                  pinged && body.contains("\"token\":\"\(pushToken("00aa11bb"))\"") && body.contains("\"capability\":\"\(pushCapability("00aa11bb"))\"") && body.contains("sandbox")
                       && !body.contains("PU3") && !body.contains("Bree"), "\(body) \(world.service.delivery.counts)")
 
         // A burst: one ping, at most one every 3 seconds.

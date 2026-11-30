@@ -101,6 +101,25 @@ extension PhoneManagerLab {
                     && acked,
                   "outcomes \(kpOutcomes(phone, "ka1")) last4 \(first?.state?.contains("\"key_last4\":\"\(good.suffix(4))\"") == true) stored \(kpOpenRouter() == good) local \(rsLocalModel()) :: \(String(describing: first)) seen \(seen) active \(ProviderProfiles.activeProfile()?.rawValue ?? "none") requests \(requests0)→\(requests) outcomes \(kpOutcomes(phone, "ka1"))")
 
+        // (Phone polish §3d) A FIRST OpenRouter key with no model takes the
+        // setup preset; replacing the key of an install that had a key but
+        // never stored a model keeps the runtime fallback, written down.
+        let presetModel = KeychainHelper.load(key: KeychainHelper.openRouterModelKey)
+        log.check("KA1b a first OpenRouter key sent with no model is saved with the setup preset model (as Quick Setup and the menu), not the runtime fallback",
+                  presetModel == ProviderProfiles.openRouterSetupDefaultModel, presetModel ?? "nil")
+        try? KeychainHelper.delete(key: KeychainHelper.openRouterModelKey)
+        let legacyState = await kpProviderState(phone, "ka1s", "openrouter")
+        if case .string(let revision)? = legacyState["revision"] {
+            await kpSend(phone, kpKeyReplace("ka1r", "openrouter", kpKey("good"), revision: revision))
+            let replaced = await kpAwait(phone, "ka1r")
+            let kept = KeychainHelper.load(key: KeychainHelper.openRouterModelKey)
+            log.check("KA1c replacing the key of a key-only install (no stored model) keeps the model it ran, the runtime fallback, now stored; the setup preset is not applied",
+                      replaced?.code == "applied" && kept == OpenRouterPinMap.implicitDefaultModel,
+                      "\(String(describing: replaced)) model \(kept ?? "nil")")
+        } else {
+            log.check("KA1c the provider's revision", false, "\(legacyState)")
+        }
+
         let bad = kpKey("bad")
         let store = auStore()
         await kpSend(phone, kpKeyAdd("ka2", "opencode", bad, model: OpenCodeGo.defaultModel))
@@ -110,12 +129,14 @@ extension PhoneManagerLab {
                     && auStore() == store && kpOpenCode() == nil,
                   "\(String(describing: refused))")
 
+        // (Phone polish: KA1c replaced the key; KA3 compares with the one stored now.)
+        let currentKey = kpOpenRouter()
         let other = kpKey("good")
         let checks = fake?.requests.count ?? -1
         await kpSend(phone, kpKeyAdd("ka3", "openrouter", other))
         let exists = await kpAwait(phone, "ka3")
         log.check("KA3 (create-only) a `key_add` for a provider that already has a key is refused `exists` before any check: the stored key is kept and the new one was never sent anywhere",
-                  exists?.ok == false && exists?.code == "exists" && kpOpenRouter() == good && fake?.requests.count == checks
+                  exists?.ok == false && exists?.code == "exists" && kpOpenRouter() == currentKey && currentKey != nil && fake?.requests.count == checks
                     && kpSeen(other).header == 0,
                   "\(String(describing: exists)) checks \(checks)→\(fake?.requests.count ?? -1)")
     }

@@ -268,6 +268,13 @@ struct ChatRetrySelftest: AsyncParsableCommand {
               "\(opencodeServer.completeRequests.count) \(opencodeServer.remainingResponses)")
         OpenRouterService.chatRetryTestHooks.sleepScale = 0.01
 
+        // Phone polish §4–§5: the patient attempt and the typed failures.
+        await Self.patientChecks(service: service, conversation: conversation, server: openrouterServer, context: openrouterContext,
+                                 record: { decisions.record($0, $1, $2) }, take: { decisions.take() }, check: { check($0, $1, $2) })
+        let responsesServer = try CaptureServer()
+        defer { responsesServer.stop() }
+        await Self.patientResponsesChecks(server: responsesServer, check: { check($0, $1, $2) })
+
         print("\n\(failures == 0 ? "✔" : "✖") chat retry selftest: \(total - failures)/\(total) checks passed")
         if failures > 0 { throw ExitCode(1) }
     }
