@@ -463,10 +463,10 @@ def main():
                                 text=True, timeout=300, env=link_env)
         created = sorted(os.path.relpath(os.path.join(dp, n), roots)
                          for dp, dns, fns in os.walk(roots) for n in dns + fns)
-        failed = [line for line in result.stdout.splitlines() if line.startswith("✖")]
-        check("phonelink-selftest", result.returncode == 0 and not failed
+        bad_lines = [line for line in result.stdout.splitlines() if line.startswith("✖")]
+        check("phonelink-selftest", result.returncode == 0 and not bad_lines
               and "phone link checks passed" in result.stdout,
-              ("\n".join(failed[:6]) or (result.stdout + result.stderr).strip()[-400:]))
+              ("\n".join(bad_lines[:6]) or (result.stdout + result.stderr).strip()[-400:]))
         check("phonelink-selftest creates nothing with coordination active", not created,
               f"created: {created[:8]}")
 
@@ -485,10 +485,10 @@ def main():
                                 timeout=900, env=transport_env)
         created = sorted(os.path.relpath(os.path.join(dp, n), roots)
                          for dp, dns, fns in os.walk(roots) for n in dns + fns)
-        failed = [line for line in result.stdout.splitlines() if line.startswith("✖")]
-        check("phone-transport-selftest", result.returncode == 0 and not failed
+        bad_lines = [line for line in result.stdout.splitlines() if line.startswith("✖")]
+        check("phone-transport-selftest", result.returncode == 0 and not bad_lines
               and "phone transport checks passed" in result.stdout,
-              ("\n".join(failed[:6]) or (result.stdout + result.stderr).strip()[-400:]))
+              ("\n".join(bad_lines[:6]) or (result.stdout + result.stderr).strip()[-400:]))
         check("phone-transport-selftest creates nothing with coordination active", not created,
               f"created: {created[:8]}")
         # The two tools that open sockets exist only behind the switch.
@@ -748,13 +748,13 @@ def main():
     # domain; it sets and unsets BRIGLIA_EXPERIMENTAL_PHONE for its children.
     result = run_selftest([os.path.abspath(ADA), "__phone-channel-selftest"], capture_output=True,
                           text=True, timeout=900)
-    failed = [line for line in result.stdout.splitlines() if line.startswith("✖")]
+    bad_lines = [line for line in result.stdout.splitlines() if line.startswith("✖")]
     # One summary per child: the switch-on groups, the three exec-path
     # groups of stage S8 (each ends its own process at the intercepted
     # exec), and the switch-off group.
-    check("phone-channel-selftest", result.returncode == 0 and not failed
+    check("phone-channel-selftest", result.returncode == 0 and not bad_lines
           and result.stdout.count("phone channel checks passed") == 5,
-          ("\n".join(failed[:6]) or (result.stdout + result.stderr).strip()[-600:]))
+          ("\n".join(bad_lines[:6]) or (result.stdout + result.stderr).strip()[-600:]))
 
     # 3c5-quater-ter-quater. /deleteuserdata with a paired phone, its process
     # really killed (SIGKILL) at the commit point of the phone link's wipe
@@ -764,15 +764,15 @@ def main():
     # child does not end with a summary.
     result = run_selftest([os.path.abspath(ADA), "__phone-channel-selftest", "--only", "manager-kill"],
                           capture_output=True, text=True, timeout=300)
-    failed = [line for line in result.stdout.splitlines() if line.startswith("✖")]
+    bad_lines = [line for line in result.stdout.splitlines() if line.startswith("✖")]
     # Two checks since S10: KX1 and the network-guard check NG that ends every group.
     out_lines = result.stdout.splitlines()
-    check("phone-channel-selftest: a process killed at the wipe's commit point", result.returncode == 0 and not failed
+    check("phone-channel-selftest: a process killed at the wipe's commit point", result.returncode == 0 and not bad_lines
           and "ended by SIGKILL" in result.stdout
           and any(line.startswith("✔ KX1 ") for line in out_lines)
           and any(line.startswith("✔ NG manager-afterkill") for line in out_lines)
           and "All 2 phone channel checks passed" in result.stdout,
-          ("\n".join(failed[:6]) or (result.stdout + result.stderr).strip()[-600:]))
+          ("\n".join(bad_lines[:6]) or (result.stdout + result.stderr).strip()[-600:]))
 
     # 3c5-quater-quater. /status never lists unknown-charge incidents; one
     # "Paid work paused" line only with a spending limit while paid work is
