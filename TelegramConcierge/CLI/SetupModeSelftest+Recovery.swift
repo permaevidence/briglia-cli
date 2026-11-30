@@ -34,7 +34,8 @@ extension MidturnHarness {
         first.persistPendingInboundBuffers()
         let exchanged = first._testMessages.first { $0.content == "a text in setup mode" }
         check("SM24 a real Telegram setup exchange: the kept attachment is not attached; its file is written back unchanged",
-              exchanged?.imageFileNames.isEmpty == true && smFileBytes(first.pendingAttachmentsFileURL) == fileBefore)
+              exchanged?.imageFileNames.isEmpty == true && smFileBytes(first.pendingAttachmentsFileURL) == fileBefore,
+              "exchanged \(exchanged.map { "\($0.imageFileNames)" } ?? "nil") file \(String(decoding: smFileBytes(first.pendingAttachmentsFileURL) ?? Data(), as: UTF8.self)) before \(String(decoding: fileBefore ?? Data(), as: UTF8.self)) messages \(first._testMessages.map(\.content).suffix(3))")
         first.stopPolling()
         let second = await smRestart(provider: false, api: api)
         check("SM25 another setup-mode restart keeps it",
