@@ -22,7 +22,11 @@ extension ProfileHarness {
         }
         // Only these assistants autostart in this scenario.
         mutateRegistry { d in for i in d.records.indices { d.records[i].autostart = ["default", "sup", "crashy", "solo"].contains(d.records[i].name) } }
-        let seams = ["BRIGLIA_TEST_SUPERVISOR_BACKOFF": "0.2,0.2,0.2,0.2", "BRIGLIA_TEST_NO_BROWSER_BOOTSTRAP": "1"]
+        // (Phone polish: the daemon logs its status on changes only; the
+        // children keep the old per-check line as the heartbeat the
+        // "keep logging" check below watches.)
+        let seams = ["BRIGLIA_TEST_SUPERVISOR_BACKOFF": "0.2,0.2,0.2,0.2", "BRIGLIA_TEST_NO_BROWSER_BOOTSTRAP": "1",
+                     "BRIGLIA_TEST_DAEMON_EVERY_STATUS": "1"]
         guard let solo = startChild(["--profile", "solo", "__member-probe", "--assistant", "--hold", "90"], extraEnv: seams),
               solo.waitFor(10, { $0.contains("\"uuid\"") }) else { check("supervisor: solo runs elsewhere", false); return }
         defer { solo.kill() }

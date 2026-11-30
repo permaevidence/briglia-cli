@@ -113,7 +113,11 @@ extension ProfileHarness {
         check("trust: candidate > floor is not required (equality case, retry after failed download)",
               UpgradeCoordinator.trustRefusal(candidate: 103, floor: 103, installed: nil) == nil)
 
-        guard let d0 = startFrom(fx, ["daemon"]), let d1 = startFrom(fx, ["--profile", "up", "daemon"]) else {
+        // (Phone polish: d0 logs every status with its check time, the
+        // heartbeat of the poll-loop check below; d1 logs on changes only,
+        // as a release daemon does.)
+        guard let d0 = startFrom(fx, ["daemon"], extra: ["BRIGLIA_TEST_DAEMON_EVERY_STATUS": "1"]),
+              let d1 = startFrom(fx, ["--profile", "up", "daemon"]) else {
             check("upgrade: daemons start", false); return
         }
         defer { d0.kill(SIGTERM); d1.kill(SIGTERM) }
@@ -138,9 +142,15 @@ extension ProfileHarness {
         // …and keep polling: a cancelled barrier resumed admission, it did
         // not stop the poll loop (never stopPolling, §6.4).
         let ticksBefore = d0.output.components(separatedBy: "Listening...").count
+        let quietBefore = d1.output.components(separatedBy: "Listening...").count
         Thread.sleep(forTimeInterval: 3.5)
         check("barrier: after a cancel the daemon's poll loop still runs (admission resumed, not stopped)",
               d0.output.components(separatedBy: "Listening...").count > ticksBefore && !d0.output.contains("· Stopped"))
+        // PL6 (phone polish): a release daemon whose state did not change
+        // writes no line per check (it used to write one a second).
+        check("PL6 a running daemon with no change of state logs no new status line in 3.5 s",
+              d1.running && quietBefore >= 2 && d1.output.components(separatedBy: "Listening...").count == quietBefore,
+              "\(quietBefore - 1) line(s) before, \(d1.output.components(separatedBy: "Listening...").count - 1) after")
         // A session that does not close itself (not long-lived) is waited
         // for: the barrier never publishes past it (§6.1, §6.3 step 5).
         if let sess = startChild(["__member-probe", "--hold", "60"]), sess.waitFor(10, { $0.contains("\"uuid\"") }) {

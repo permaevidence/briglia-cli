@@ -101,6 +101,12 @@ extension PhoneChannelSelftest {
                   set == ["wss://relay.primal.net", "wss://relay.snort.social", "wss://relay.ditto.pub", "wss://relay.coinos.io"]
                       && LinkRelays.known.count == 8 && LinkRelays.known[2] == "wss://nostr.oxtr.dev" && !set.contains("wss://nostr.oxtr.dev"),
                   "\(set)")
+        let lab = ["ws://127.0.0.1:41000"]
+        log.check("PR1b with no laboratory and no selftest override the default set is the release set; a laboratory's set or the override wins",
+                  ConversationManager.phoneDefaultRelays(forced: nil, lab: []) == set
+                      && ConversationManager.phoneDefaultRelays(forced: nil, lab: lab) == lab
+                      && ConversationManager.phoneDefaultRelays(forced: ["ws://127.0.0.1:41001"], lab: lab) == ["ws://127.0.0.1:41001"],
+                  "\(ConversationManager.phoneDefaultRelays(forced: nil, lab: []))")
         var entropy = SystemEntropy()
         let offer = try? PairingOffer(assistant: LinkSecretKey.generate(entropy: &entropy).publicKey, relays: set,
                                       secret: Array(repeating: 9, count: PairingOffer.secretBytes), name: "Bree", expiresAt: 1_800_000_600)
