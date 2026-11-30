@@ -148,25 +148,28 @@ extension SIWCSelftest {
                 && { if case .siwc = ChatGPTRoute.resolve(stored: stored) { return true }; return false }())
         let manager = ConversationManager()
         await manager.configure()
-        c.check("live2: startup configure() accepts an SIWC-only login", manager.error == nil, manager.error ?? "")
+        c.check("live2: startup configure() accepts an SIWC-only login", manager.error == nil && manager.runMode == .full, manager.error ?? manager.runMode.rawValue)
         c.check("live2: the polling gate accepts an SIWC-only login", manager.hasRequiredPollingConfiguration())
         let provider = LLMProvider.fromStoredValue(stored[KeychainHelper.llmProviderKey])
+        _ = provider
         c.check("live2: doctor counts the SIWC route as a configured main endpoint",
-                Doctor.mainEndpointConfigured(provider: provider, baseURL: stored[KeychainHelper.openAICompatibleBaseURLKey] ?? "",
-                                                     model: stored[KeychainHelper.openAICompatibleModelKey] ?? "", mainKey: nil, stored: stored))
+                Doctor.mainEndpointProblem(stored: stored) == nil)
         c.check("live2: the request route still resolves to SIWC after startup",
                 { if case .siwc = ChatGPTRoute.resolve(stored: KeychainHelper.loadSnapshot()) { return true }; return false }())
         // Negative control: the exemption is the SIWC route only. Today's
-        // ChatGPT route (and every key-based provider) without a key still
-        // refuses to start.
+        // ChatGPT route (and every key-based provider) without a key is not
+        // ready. Phone polish §1.2 (Part B): such a start no longer refuses
+        // (`error` stays nil); it starts in setup mode with today's text as
+        // the readiness problem.
         try KeychainHelper.saveBatch([ChatGPTRoute.routeKey: String?.none])
         let legacy = ConversationManager()
         await legacy.configure()
-        c.check("live2: the legacy ChatGPT route without a key still refuses to start",
-                legacy.error == "Please configure your OpenAI-compatible API key")
+        c.check("live2: the legacy ChatGPT route without a key is not ready: setup mode, today's text",
+                legacy.error == nil && legacy.runMode == .setup
+                && ProviderReadiness.problem(stored: KeychainHelper.loadSnapshot()) == "Please configure your OpenAI-compatible API key",
+                "\(legacy.error ?? "nil") \(legacy.runMode.rawValue)")
         c.check("live2: doctor still flags a key-less non-SIWC endpoint",
-                !Doctor.mainEndpointConfigured(provider: .openAICompatible, baseURL: "https://example.invalid/v1", model: "m",
-                                                       mainKey: nil, stored: KeychainHelper.loadSnapshot()))
+                Doctor.mainEndpointProblem(stored: KeychainHelper.loadSnapshot()) == "Please configure your OpenAI-compatible API key")
         print("startup child: \(c.total - c.failed)/\(c.total)")
         if c.failed > 0 { throw SIWCError(.local, "startup child failed") }
     }

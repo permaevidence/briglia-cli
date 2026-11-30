@@ -49,7 +49,20 @@ struct SharedLoginProbeCommand: AsyncParsableCommand {
         case "cancel-owned":
             do { out["outcome"] = "\(try await store.cancelOwnedPending())" } catch { out["error"] = "\(error)" }
         case "wipe":
+            // (Phone polish §1.4) the outcome facts and the added line, as
+            // `/deleteuserdata` computes them.
+            let before = KeychainHelper.loadSnapshot()
             let r = await SubscriptionSharing.wipe()
+            let after = KeychainHelper.loadSnapshot()
+            out["legacySignedOut"] = r.outcome.legacySignedOut
+            out["legacySelectionCleared"] = r.outcome.legacySelectionCleared
+            out["siwcSignedOut"] = r.outcome.siwcSignedOut
+            out["siwcSelectionCleared"] = r.outcome.siwcSelectionCleared
+            out["outcomeFailed"] = r.outcome.failed
+            out["line"] = ConversationManager.chatGPTWipeLine(
+                chatgptWasActive: before[ProviderProfiles.activeProfileKey] == ProviderProfiles.Profile.chatgpt.rawValue,
+                onSIWC: ChatGPTRoute.isSIWCSelected(stored: before), outcome: r.outcome, after: after) ?? ""
+            out["readyAfter"] = ProviderReadiness.isReady(after)
             out["failures"] = r.failures
             out["notes"] = r.notes
             out["storeSignedIn"] = ((try? SubscriptionAuthStore(directory: SubscriptionSharing.machineStoreDirectory).read())??.credential) != nil

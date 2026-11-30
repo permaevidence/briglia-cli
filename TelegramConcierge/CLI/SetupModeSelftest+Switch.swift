@@ -1,0 +1,181 @@
+import Foundation
+
+extension MidturnHarness {
+    // MARK: equivalence with a full start (§1.3)
+
+    func smEquivalenceSection() async throws {
+        let points = SMLog()
+        ConversationManager.startPointForTesting = { points.add($0) }
+        let full = await smManager(provider: true)
+        ConversationManager.startPointForTesting = { points.add($0) }
+        await full.startPolling()
+        full.stopPolling()
+        let fullStart = points.items
+        let setup = await smManager(provider: false)
+        points.clear()
+        ConversationManager.startPointForTesting = { points.add($0) }
+        await setup.startPolling()
+        let setupStart = points.items
+        try configureProvider()
+        points.clear()
+        let entered = await setup.enterFullMode()
+        let switchPoints = points.items
+        let expected = ["archiveBlock", "email", "upgradePreset", "attachments", "midTurnQueue",
+                        "ambientTriggers", "jobReconcile", "wake", "resume"]
+        check("SX10 a full start reaches every start point setup mode skips, in boot order",
+              fullStart == expected, "\(fullStart)")
+        check("SX11 a setup start reaches none of them", setupStart.isEmpty, "\(setupStart)")
+        check("SX12 setup start + enterFullMode() reaches the same set, in the same order, as a full start",
+              entered && switchPoints == fullStart && setup.runMode == .full, "\(switchPoints)")
+        points.clear()
+        let second = await setup.enterFullMode()
+        check("SX13 enterFullMode() a second time does nothing", !second && points.items.isEmpty && setup.runMode == .full)
+        check("SX14 the credentials were refreshed for the new settings before resumed work",
+              setup.serviceConfigStamp == ConversationManager.serviceCredentialDigest(KeychainHelper.loadSnapshot()))
+        setup.stopPolling()
+        ConversationManager.startPointForTesting = nil
+    }
+
+    // MARK: the triggers (§1.3)
+
+    func smTriggersSection() async throws {
+        let api = TGFakeBotAPI()
+        let manager = await smManager(provider: false, api: api)
+        await manager.startPolling()
+        let (change, _) = await SettingsCapture.prepare(origin: "selftest", label: "AI provider") {
+            for (key, value) in self.smProviderSettings() { try? KeychainHelper.save(key: key, value: value) }
+            return ["ok": true]
+        }
+        let result: SettingsCommitResult? = await { () async -> SettingsCommitResult? in
+            guard let change else { return nil }
+            return await manager.settingsWriter.commit(change)
+        }()
+        // At once (the writer's release schedules it), not at a later look
+        // of the poll loop (two looks are about a second apart).
+        let switched = await waitUntil(timeout: 0.8) { manager.runMode == .full }
+        check("SX15 a settings commit (the writer, like menu, setup-api and the phone) switches to full mode in process, at once",
+              result?.state == .applied && switched, "\(String(describing: result?.state)) \(manager.runMode)")
+        api.clear(); server.clear()
+        server.script([Self.chatText("the first real answer")])
+        await smTelegramText(manager, 6501, "the first real question")
+        _ = await manager._testAwaitIdle(timeout: 20)
+        _ = await waitUntil(timeout: 5) { api.sent.contains("the first real answer") }
+        check("SX16 the next message reaches the provider and is answered",
+              server.completeRequests.count == 1 && api.sent.contains("the first real answer"), "\(api.sent)")
+        manager.stopPolling()
+
+        // A hand edit (no writer): two looks of the poll loop.
+        let edited = await smManager(provider: false)
+        await edited.startPolling()
+        try configureProvider()
+        let early = edited.runMode
+        let later = await waitUntil(timeout: 8) { edited.runMode == .full }
+        check("SX17 a hand edit is picked up by the poll loop's looks (not at once), then full mode",
+              early == .setup && later)
+        edited.stopPolling()
+    }
+
+    func smProviderSettings() -> [String: String] {
+        [KeychainHelper.llmProviderKey: LLMProvider.openAICompatible.rawValue,
+         KeychainHelper.openAICompatibleBaseURLKey: "http://127.0.0.1:\(server.port)/v1",
+         KeychainHelper.openAICompatibleApiKeyKey: apiKey,
+         KeychainHelper.openAICompatibleModelKey: "glm-5.3"]
+    }
+
+    // MARK: admission (§1.3): never under the token, a restore gate, a stall, an exit, an update
+
+    func smAdmissionSection() async throws {
+        // Each blocker on its own: the switch is refused (and every look
+        // with it) while it holds; once it goes the next look switches.
+        let blockers: [(String, (ConversationManager) async -> (() async -> Void))] = [
+            ("SX18 an admitted /restart or /upgrade (exit pending)", { m in
+                m.archiveExitPending = true
+                return { m.archiveExitPending = false } }),
+            ("SX19 paused admission (an update)", { m in
+                m.admissionPaused = true
+                return { m.admissionPaused = false } }),
+            ("SX20 the settings token held", { m in
+                let token = await m.settingsWriter.gate.acquire()
+                return { if let token { m.settingsWriter.gate.release(token) } } }),
+            ("SX21 a Mind restore / wipe holding the restore gate", { m in
+                m.isRestoringMind = true
+                return { m.isRestoringMind = false } }),
+            ("SX22 a storage stall", { m in
+                m._svSetStalledConfirm(1)
+                return { m._svSetStalledConfirm(nil) } }),
+            ("SX23 an update barrier the upgrade monitor serves", { _ in
+                let paths = UpgradeBarrier.Paths.live
+                try? FileManager.default.createDirectory(at: paths.root, withIntermediateDirectories: true)
+                let record = UpgradeBarrier.Record(id: "sm-barrier", state: .open, targetVersion: "9.9.9", targetSequence: 999, openedAt: Date(),
+                                                   coordinator: .init(lease: "none", pid: 1, processStartTime: "x"),
+                                                   participants: [], committedBinarySHA256: nil, reason: nil)
+                try? UpgradeBarrier.writeBarrier(record, paths)
+                return { try? FileManager.default.removeItem(at: paths.barrier) } }),
+        ]
+        for (label, block) in blockers {
+            let manager = await smManager(provider: false)
+            await manager.startPolling()
+            let release = await block(manager)
+            try configureProvider()
+            let direct = await manager.enterFullMode()
+            try? await Task.sleep(nanoseconds: 2_600_000_000)
+            let held = !direct && manager.runMode == .setup
+            await release()
+            manager.kickSettingsApply()
+            let after = await waitUntil(timeout: 8) { manager.runMode == .full }
+            check("\(label): refused while it holds, then full mode", held && after, "direct \(direct) mode \(manager.runMode)")
+            manager.stopPolling()
+        }
+    }
+
+    // MARK: .starting (§1.3): a held switch with concurrent intake and lifecycle attempts
+
+    func smStartingSection() async throws {
+        let api = TGFakeBotAPI()
+        let manager = await smManager(provider: false, api: api)
+        await manager.startPolling()
+        manager._testSeedHistory(manager._testMessages + [user("kept through the attempts")])
+        let hold = SMFlag(true)
+        ConversationManager.fullModeHoldForTesting = { step in
+            guard step == "archive" else { return }
+            while hold.on { try? await Task.sleep(nanoseconds: 20_000_000) }
+        }
+        defer { ConversationManager.fullModeHoldForTesting = nil; hold.on = false }
+        try configureProvider()
+        manager.scheduleFullModeEntry()
+        let starting = await waitUntil(timeout: 5) { manager.runMode == .starting }
+        check("SX24 the switch claims .starting and holds inside its archive step", starting)
+        api.clear(); server.clear()
+        let reply = SetupModeText.reply()
+        let sentReply = Self.smTelegramText(reply)
+        await smTelegramText(manager, 6601, "a message while starting")
+        _ = await waitUntil(timeout: 5) { api.sent.contains(sentReply) }
+        let app = await manager.sendFromApp(text: "an app message while starting", attachments: [])
+        let phone = await manager.savePhoneCarrier(id: UUID().uuidString, text: "a phone message while starting")
+        let appOK: Bool = { if case .accepted = app { return true }; return false }()
+        check("SX25 Telegram, app and phone messages keep setup behaviour while .starting (fixed reply, no request)",
+              api.sent.contains(sentReply) && appOK && phone == .saved(.message)
+              && manager._testMessages.filter { $0.content == reply }.count == 3 && server.completeRequests.isEmpty)
+        let restore = manager.beginMindRestore()
+        if restore { manager.endMindRestore() }
+        check("SX26 a Mind restore is refused while .starting", !restore)
+        check("SX27 settings commits wait while .starting (admission refusal)", manager.admissionRefusal() == ConversationManager.startingRefusal)
+        let monitor = await manager.upgradeBusyReason(initiating: false)
+        check("SX28 the upgrade monitor finds Briglia busy while .starting", monitor == "startup setup", monitor ?? "nil")
+        let prune = (await manager.handleTerminalCommand("/prune") ?? []).joined(separator: "\n")
+        check("SX29 /prune is refused while .starting", prune.contains(SetupModeText.pruneRefusal), prune)
+        let restart = (await manager.handleTerminalCommand("/restart") ?? []).joined(separator: "\n")
+        check("SX30 /restart is refused while .starting", restart.contains(ConversationManager.startingRefusal), restart)
+        let instructions = (await manager.handleTerminalCommand("/deleteuserdata") ?? []).joined(separator: "\n")
+        let token = instructions.components(separatedBy: "/deleteuserdata ").last?
+            .trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: .whitespacesAndNewlines).first ?? ""
+        let wipe = (await manager.handleTerminalCommand("/deleteuserdata \(token)") ?? []).joined(separator: "\n")
+        check("SX31 /deleteuserdata is refused while .starting (nothing wiped)",
+              wipe.contains(ConversationManager.startingRefusal)
+              && manager._testMessages.contains { $0.content == "kept through the attempts" }, wipe)
+        hold.on = false
+        let full = await waitUntil(timeout: 10) { manager.runMode == .full }
+        check("SX32 released, the switch ends in full mode", full)
+        manager.stopPolling()
+    }
+}

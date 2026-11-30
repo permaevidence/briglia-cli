@@ -42,6 +42,45 @@ extension SIWCSelftest {
                     && !FileManager.default.fileExists(atPath: f.machine.registrationsFile.path) && !FileManager.default.fileExists(atPath: f.machine.keyFile.path))
             c.check("wipe never-multi: the host file is removed (no registration left)", !FileManager.default.fileExists(atPath: f.paths.hostFile.path))
             c.check("wipe never-multi: the selection is cleared, no failure", probe.cleared == 1 && result.failures.isEmpty)
+            // Phone polish §1.4 (Part B): the outcome facts describe what the
+            // step did. Registrations were signed out; this probe's clear
+            // changed no runtime keys, so no active selection was removed.
+            c.check("WF1 wipe facts: registrations signed out → signedOut; a clear that removes no active endpoint → not selectionCleared",
+                    result.signedOut && !result.selectionCleared)
+        }
+        // Phone polish §1.4 (Part B, round-9 note): a step that finds nothing
+        // reports nothing, and a clear counts only when it removed this
+        // assistant's ACTIVE SIWC runtime endpoint.
+        do {
+            let f = fixture("wipe-facts-empty")
+            let probe = WipeProbe()
+            var result = SIWCWipe.Result()
+            await SIWCWipe.run(wipeContext(root, multi: false, isExtra: false, scopeOwn: false, own: f.machine, machine: f.machine,
+                                           others: [], probe: probe, paths: f.paths), shareLocked: false, into: &result)
+            c.check("WF2 wipe facts: no SIWC login found → not signedOut (a successful no-op is not a sign-out), no failure",
+                    !result.signedOut && result.failures.isEmpty && probe.revoked.isEmpty)
+        }
+        do {
+            let f = fixture("wipe-facts-active")
+            _ = try await signIn(f.machine, f.paths, clientId: "oaiappWipeF", new: true, tokens: tokens("wf"))
+            let runtimeKeys = [ProviderProfiles.activeProfileKey, ChatGPTRoute.routeKey, KeychainHelper.openAICompatibleBaseURLKey]
+            let saved = KeychainHelper.loadSnapshot()
+            defer {
+                var restore: [String: String?] = [:]
+                for key in runtimeKeys { restore[key] = saved[key] }
+                try? KeychainHelper.saveBatch(restore)
+            }
+            try KeychainHelper.saveBatch([ProviderProfiles.activeProfileKey: ProviderProfiles.Profile.chatgpt.rawValue,
+                                          ChatGPTRoute.routeKey: "siwc", KeychainHelper.openAICompatibleBaseURLKey: SIWCEndpoint.apiBase])
+            let probe = WipeProbe()
+            var ctx = wipeContext(root, multi: false, isExtra: false, scopeOwn: false, own: f.machine, machine: f.machine,
+                                  others: [], probe: probe, paths: f.paths)
+            // The clear removes the runtime endpoint, as SIWCSelection.clearDelta does.
+            ctx.clearSelection = { probe.cleared += 1; try KeychainHelper.saveBatch([KeychainHelper.openAICompatibleBaseURLKey: String?.none]) }
+            var result = SIWCWipe.Result()
+            await SIWCWipe.run(ctx, shareLocked: false, into: &result)
+            c.check("WF3 wipe facts: the active SIWC endpoint removed by the clear → selectionCleared (and signedOut)",
+                    result.selectionCleared && result.signedOut && probe.cleared == 1)
         }
         // 2. Revoke not confirmed: still cleared locally, the note says so.
         do {
@@ -68,6 +107,7 @@ extension SIWCSelftest {
                     probe.cleared == 1 && result.notes.contains { $0.contains("Bree, Health") })
             c.check("wipe shared extra: the host file is kept, and says so", FileManager.default.fileExists(atPath: f.paths.hostFile.path)
                     && result.notes.contains(SIWCHost.keptMessage))
+            c.check("WF4 wipe facts: a shared extra keeps the shared login → not signedOut", !result.signedOut)
         }
         // 4. An own extra: its own store is retired and removed before the scope moves; the machine store stays.
         do {

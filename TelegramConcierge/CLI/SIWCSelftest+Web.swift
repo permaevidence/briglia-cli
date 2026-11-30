@@ -176,6 +176,21 @@ extension SIWCSelftest {
     /// The legacy route and API-key contexts are untouched (frozen fixtures
     /// cover the bytes; these pin the branch points).
     static func legacyUnchangedTests(_ root: URL, _ c: Checks) async throws {
+        // Phone polish Part B: these rows build requests directly, and every
+        // model request now passes the readiness backstop, which reads the
+        // store's ACTIVE provider. The scratch store has none, so a ready one
+        // (synthetic OpenRouter key) is set for these rows and restored after.
+        let readyKeys = [KeychainHelper.llmProviderKey, KeychainHelper.openRouterApiKeyKey]
+        let savedReady = KeychainHelper.loadSnapshot()
+        try KeychainHelper.saveBatch([KeychainHelper.llmProviderKey: LLMProvider.openRouter.rawValue,
+                                      KeychainHelper.openRouterApiKeyKey: "sk-or-v1-synthetic-legacy-rows"])
+        defer {
+            var restore: [String: String?] = [:]
+            for key in readyKeys { restore[key] = savedReady[key] }
+            try? KeychainHelper.saveBatch(restore)
+        }
+        c.check("legacy: (fixture) the scratch store has a ready provider for the request-building rows",
+                ProviderReadiness.isReady(KeychainHelper.loadSnapshot()))
         var legacy = ProviderExecutionContext.responsesAPI(baseURL: SubscriptionEndpoint.inference, key: "gen", model: "gpt-6.1-sol", lane: .main)
         legacy.subscriptionGeneration = UUID().uuidString
         legacy.profileIdentity = "chatgpt"

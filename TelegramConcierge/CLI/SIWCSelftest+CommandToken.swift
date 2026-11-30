@@ -304,8 +304,21 @@ extension SIWCSelftest {
         c.check("telegram: /subscription use official answers (activation under the command's token, no hang)",
                 use.replied && use.released && use.text.contains("Briglia now uses"), use.text)
 
-        // 4. /subscription logout official: the sign-out runs under the command's token.
-        let logout = await command(204, "/subscription logout official", seconds: 15) { $0.hasPrefix("Signed out") || $0.contains("Nothing changed") || $0.contains("not saved") }
+        // 4a. Phone polish Part B (§1.4): Sign in with ChatGPT is now this
+        // running Briglia's only usable provider, so signing it out is
+        // refused before any fencing, under the command's token, and nothing
+        // changes. (Before Part B this row expected "Signed out".)
+        let refused = await command(204, "/subscription logout official", seconds: 15) { $0.contains(ProviderReadiness.removalRefusalText) || $0.hasPrefix("Signed out") }
+        c.check("telegram: /subscription logout official of the only provider is refused (no hang), token free, still signed in",
+                refused.replied && refused.released && refused.text.contains(ProviderReadiness.removalRefusalText)
+                && KeychainHelper.loadSnapshot()[ChatGPTRoute.routeKey] == "siwc"
+                && ProviderReadiness.currentLoginFacts(stored: KeychainHelper.loadSnapshot()).siwcLogin, refused.text)
+
+        // 4b. Another usable provider becomes active (synthetic OpenRouter
+        // key): the sign-out itself now runs under the command's token.
+        try KeychainHelper.save(key: KeychainHelper.openRouterApiKeyKey, value: "sk-or-v1-synthetic-cmdtoken")
+        try ProviderProfiles.activate(.openrouter)
+        let logout = await command(214, "/subscription logout official", seconds: 15) { $0.hasPrefix("Signed out") || $0.contains("Nothing changed") || $0.contains("not saved") || $0.contains(ProviderReadiness.removalRefusalText) }
         c.check("telegram: /subscription logout official signs out (no hang), the token is free afterwards",
                 logout.replied && logout.released && logout.text.hasPrefix("Signed out"), logout.text)
 

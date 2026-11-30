@@ -40,6 +40,7 @@ struct MultiAssistantSelftest: ParsableCommand {
         if h.section("stage3e2e") { h.stage3ProcessSection() }
         if h.section("restartargv") { h.restartArgvSection() }
         if h.section("siwc") { h.siwcSection() }
+        if h.section("setupwipe") { h.setupWipeSection() }
         print("\n\(h.total - h.failures)/\(h.total) multi-assistant checks passed")
         if h.failures > 0 { throw ExitCode(1) }
     }

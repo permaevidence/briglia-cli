@@ -16,6 +16,8 @@ Usage:
                                    site or any entry still marked "unreviewed"
   model_request_scan.py --regen    append every unlisted site as "unreviewed"
   model_request_scan.py --prune    drop entries whose site no longer exists
+  model_request_scan.py --backstop-selftest
+                                   the backstop rule's deliberate breaks
 """
 import os
 import re
@@ -120,8 +122,99 @@ def write_allowlist(entries):
         f.write("\n".join(header + body) + "\n")
 
 
+# Phone polish §1.5 (Part B): the backstop. Both entry points of the
+# decorator start with the readiness guard, and the guard exempts `.probe`
+# and nothing else. A text check of where the guard stands, not a proof of
+# control flow.
+AFFINITY = os.path.join(SRC, "Services", "SessionAffinity.swift")
+READINESS = os.path.join(SRC, "Services", "ProviderReadiness.swift")
+GUARD = "try ProviderReadiness.backstop(lane: lane)"
+BACKSTOP_ENTRIES = (
+    "static func headers(url: URL, apiKey: String, lane: AffinityLane) throws",
+    "static func decorate(_ request: inout URLRequest, apiKey: String, lane: AffinityLane) throws",
+)
+
+
+def first_statement(lines, start):
+    """The first line after `start` that is neither blank nor a comment."""
+    for line in lines[start + 1:]:
+        t = line.strip()
+        if not t or t.startswith("//"):
+            continue
+        return t
+    return ""
+
+
+def function_body(lines, start):
+    """The lines of the function whose signature is at `start` (by indentation)."""
+    base = indent(lines[start])
+    out = []
+    for line in lines[start + 1:]:
+        if line.strip() and indent(line) <= base and line.strip().startswith("}"):
+            break
+        out.append(line)
+    return out
+
+
+def backstop_problems(affinity_text, readiness_text):
+    problems = []
+    lines = affinity_text.split("\n")
+    for entry in BACKSTOP_ENTRIES:
+        starts = [i for i, l in enumerate(lines) if entry in l]
+        if len(starts) != 1:
+            problems.append(f"BACKSTOP    SessionAffinity.swift: `{entry.split('(')[0]}` found {len(starts)} times")
+            continue
+        if first_statement(lines, starts[0]) != GUARD:
+            problems.append(f"BACKSTOP    SessionAffinity.swift: `{entry.split('(')[0]}` does not start with `{GUARD}`")
+    rlines = readiness_text.split("\n")
+    starts = [i for i, l in enumerate(rlines) if "static func backstop(lane: AffinityLane) throws" in l]
+    if len(starts) != 1:
+        problems.append("BACKSTOP    ProviderReadiness.swift: `backstop(lane:)` not found exactly once")
+        return problems
+    body = [l.strip() for l in function_body(rlines, starts[0]) if l.strip() and not l.strip().startswith("//")]
+    if not body or body[0] != "if case .probe = lane { return }":
+        problems.append("BACKSTOP    ProviderReadiness.swift: `backstop` must start with the `.probe` exemption")
+    exemptions = [l for l in body if re.search(r"case \.(main|archive|subagent|ephemeral|probe)\b", l)]
+    if len(exemptions) != 1:
+        problems.append(f"BACKSTOP    ProviderReadiness.swift: `backstop` names {len(exemptions)} lanes (only `.probe` may be exempt)")
+    if not any("problem(stored:" in l for l in body) or not any(l.startswith("throw ProviderNotReady") for l in body):
+        problems.append("BACKSTOP    ProviderReadiness.swift: `backstop` must read readiness and throw ProviderNotReady")
+    return problems
+
+
+def backstop_selftest(affinity_text, readiness_text):
+    """Deliberate breaks: each must be reported; the real text must not."""
+    failures = 0
+    if backstop_problems(affinity_text, readiness_text):
+        print("backstop selftest: the real sources are reported (unexpected)")
+        failures += 1
+    breaks = {
+        "headers without the guard": (affinity_text.replace("        try ProviderReadiness.backstop(lane: lane)\n        var headers", "        var headers", 1), readiness_text),
+        "decorate guard after the url": (affinity_text.replace("        try ProviderReadiness.backstop(lane: lane)\n        guard let url = request.url else { return }",
+                                                                "        guard let url = request.url else { return }\n        try ProviderReadiness.backstop(lane: lane)", 1), readiness_text),
+        "a second exempt lane": (affinity_text, readiness_text.replace("if case .probe = lane { return }", "if case .probe = lane { return }\n        if case .archive = lane { return }", 1)),
+        "no probe exemption first": (affinity_text, readiness_text.replace("if case .probe = lane { return }\n", "", 1)),
+        "never throws": (affinity_text, readiness_text.replace("throw ProviderNotReady(reason: problem)", "return", 1)),
+    }
+    for name, (a, r) in breaks.items():
+        if (a, r) == (affinity_text, readiness_text):
+            print(f"backstop selftest: break '{name}' did not apply")
+            failures += 1
+        elif not backstop_problems(a, r):
+            print(f"backstop selftest: break '{name}' was NOT reported")
+            failures += 1
+    print(f"backstop selftest: {len(breaks) + 1 - failures}/{len(breaks) + 1}")
+    return failures
+
+
 def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else "check"
+    with open(AFFINITY, encoding="utf-8") as f:
+        affinity_text = f.read()
+    with open(READINESS, encoding="utf-8") as f:
+        readiness_text = f.read()
+    if mode == "--backstop-selftest":
+        return 1 if backstop_selftest(affinity_text, readiness_text) else 0
     sites = undecorated_sites()
     entries, _ = load_allowlist()
     if mode == "--regen":
@@ -154,6 +247,9 @@ def main():
         print(f"STALE       {k[0]}: {k[1]} (allowlisted but no longer an undecorated site)")
     problems += len(stale)
     problems += briglia_link_boundary.report()
+    for line in backstop_problems(affinity_text, readiness_text):
+        print(line)
+        problems += 1
     decorated_total = 0
     for rel, path in source_files():
         with open(path, encoding="utf-8") as f:

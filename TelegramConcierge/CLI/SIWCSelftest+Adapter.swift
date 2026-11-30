@@ -190,10 +190,17 @@ extension SIWCSelftest {
         wire.replies = [.success(completed())]
         c.check("signout: a new operation start captures the new epoch", (try? await ResponsesAdapter(context: fresh).send(input: [user("x")], tools: nil, receipt: receipt())) != nil)
         // /provider switch mid-turn: the captured route still finishes.
-        try KeychainHelper.save(key: ChatGPTRoute.routeKey, value: "legacy")
+        // (Phone polish Part B: the switch lands on a READY selection — the
+        // legacy route with its runtime binding, synthetic here. A route flip
+        // that leaves no usable provider is a hand edit the backstop refuses,
+        // by design; that case is covered by __setup-mode-selftest.)
+        let syntheticBinding = UUID().uuidString
+        try KeychainHelper.saveBatch([ChatGPTRoute.routeKey: "legacy", KeychainHelper.openAICompatibleApiKeyKey: syntheticBinding])
+        let sentBefore = wire.count
         wire.replies = [.success(completed())]
-        c.check("route: a /provider switch mid-operation keeps the captured SIWC route", (try? await ResponsesAdapter(context: fresh).send(input: [user("x")], tools: nil, receipt: receipt())) != nil)
-        try KeychainHelper.save(key: ChatGPTRoute.routeKey, value: "siwc")
+        c.check("route: a /provider switch mid-operation keeps the captured SIWC route",
+                (try? await ResponsesAdapter(context: fresh).send(input: [user("x")], tools: nil, receipt: receipt())) != nil && wire.count == sentBefore + 1)
+        try KeychainHelper.saveBatch([ChatGPTRoute.routeKey: "siwc", KeychainHelper.openAICompatibleApiKeyKey: String?.none])
         // Another registration is unaffected by A's fence.
         let (sourceB, _) = try await liveSelection(clientId: "oaiappStopB", sub: "user-sub-B")
         SIWCFence.shared.fenceAndBump(source.fenceKey)

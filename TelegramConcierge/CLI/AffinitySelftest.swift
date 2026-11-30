@@ -53,6 +53,12 @@ struct AffinitySelftest: AsyncParsableCommand {
         defer { try? FileManager.default.removeItem(at: tempRoot) }
         setenv("XDG_DATA_HOME", tempRoot.appendingPathComponent("data").path, 1)
         setenv("XDG_CONFIG_HOME", tempRoot.appendingPathComponent("config").path, 1)
+        // Phone polish §1.5: the decorator refuses every lane but `.probe`
+        // with no usable provider (the backstop has its own battery,
+        // `__setup-mode-selftest`); this battery is about the affinity
+        // values, so its scratch store has a provider.
+        try KeychainHelper.saveBatch([KeychainHelper.llmProviderKey: LLMProvider.lmStudio.rawValue,
+                                      KeychainHelper.lmStudioModelKey: "affinity-selftest-model"])
 
         var failures = 0
         var total = 0
