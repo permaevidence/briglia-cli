@@ -163,6 +163,7 @@ struct ChatWireSelftest: AsyncParsableCommand {
             output = destination
         }
         var manifest: [[String: String]] = []
+        var refused: [[String: String]] = []
         let service = OpenRouterService()
         for model in models {
             let router = model.hasPrefix("anthropic/")
@@ -186,6 +187,23 @@ struct ChatWireSelftest: AsyncParsableCommand {
                 try KeychainHelper.save(key: local ? KeychainHelper.lmStudioBaseURLKey : KeychainHelper.openAICompatibleBaseURLKey, value: enteredURL)
                 let populated = (6...10).contains(index)
                 try KeychainHelper.save(key: KeychainHelper.textOnlyModelEnabledKey, value: index == 12 ? "true" : "false")
+                // Test setup (phone polish Part B, option A, 2026-11-30): the
+                // readiness backstop in front of every model request reads the
+                // STORED settings, and OpenRouter needs a stored key, as at a
+                // real start. OpenRouter fixtures 0–11 store the same synthetic
+                // key the service already holds in memory. Fixture 12 (text
+                // only) stores none, as before: with a stored key its image
+                // would go to an OpenRouter vision-preprocessing request first,
+                // so a stored key would change that capture. Its old state —
+                // OpenRouter selected, no key stored — is one the startup
+                // rules always refused; a build with the backstop refuses its
+                // request before anything is sent (recorded in refused.json,
+                // a reviewed exception of chat_wire_baseline.py).
+                if router && index != 12 {
+                    try KeychainHelper.save(key: KeychainHelper.openRouterApiKeyKey, value: "synthetic-wire-key")
+                } else {
+                    try? KeychainHelper.delete(key: KeychainHelper.openRouterApiKeyKey)
+                }
                 AvailableTools.subagentsStoredFlagOverrideForTesting = { index == 7 ? false : nil }
                 try KeychainHelper.save(key: KeychainHelper.structuredUserContextKey,
                     value: populated ? "Fixture User studies astronomy." : "")
@@ -208,8 +226,10 @@ struct ChatWireSelftest: AsyncParsableCommand {
                 if index == 2 { history.append(midturn) }
                 let fixtureName = "\(model.replacingOccurrences(of: "/", with: "_"))-\(index)"
                 var captures: [CapturedHTTPRequest] = []
+                var refusedText: String?
                 for _ in 0..<2 {
                     server.clear()
+                    do {
                     _ = try await service.generateResponse(
                         messages: index == 9 ? [plain, midturn, secondMidturn] : (index == 0 || index == 4 || index == 5 || index == 12 || (populated && index != 10) ? [plain] : history),
                         imagesDirectory: images, documentsDirectory: documents,
@@ -226,11 +246,26 @@ struct ChatWireSelftest: AsyncParsableCommand {
                         textOnlyOverride: index == 12,
                         deferredMCPSummaries: index == 8 ? [(name: "fixture-server", description: "Fixture deferred tools. \(hostile)", toolCount: 2)] : nil,
                         lane: .main)
+                    } catch {
+                        // Only the reviewed exception (see the key setup above):
+                        // the text-only OpenRouter fixture with no stored key.
+                        let text = (error as? LocalizedError)?.errorDescription ?? "\(error)"
+                        guard router, index == 12, text.hasPrefix("No AI provider is set up now") else { throw error }
+                        refusedText = text
+                        break
+                    }
                     guard server.errors.isEmpty, server.completeRequests.count == 1,
                           let captured = server.completeRequests.first else {
                         throw ValidationError("Incomplete capture for \(fixtureName): \(server.errors)")
                     }
                     captures.append(captured)
+                }
+                if let refusedText {
+                    let sent = server.completeRequests.count
+                    check("\(fixtureName): OpenRouter selected with no stored key is refused before any request is sent",
+                          sent == 0 && server.errors.isEmpty && captures.isEmpty)
+                    refused.append(["fixture": fixtureName, "requests": String(sent), "error": refusedText])
+                    continue
                 }
                 check("\(fixtureName): byte-identical repeated body", captures[0].body == captures[1].body)
                 check("\(fixtureName): normalized destination preserved", captures.allSatisfy { $0.target == (router ? "/api/v1/chat/completions" : (index == 11 ? "/v1/responses/v1/chat/completions" : "/v1/chat/completions")) })
@@ -299,6 +334,11 @@ struct ChatWireSelftest: AsyncParsableCommand {
         if let output {
             let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys, .prettyPrinted]
             try encoder.encode(manifest).write(to: output.appendingPathComponent("manifest.json"), options: .withoutOverwriting)
+            try encoder.encode(refused).write(to: output.appendingPathComponent("refused.json"), options: .withoutOverwriting)
+        }
+        // (The last model's setup, with its stored key when it is OpenRouter.)
+        if routerInstrumented {
+            try KeychainHelper.save(key: KeychainHelper.openRouterApiKeyKey, value: "synthetic-wire-key")
         }
         server.clear()
         let largeText = "BEGIN-LARGE " + String(repeating: "caffè ☕️ 漢字 ", count: 12_000) + " END-LARGE"

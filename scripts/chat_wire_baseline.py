@@ -42,6 +42,34 @@ def validate_scratch_path(actual, expected):
     return actual
 
 
+# Reviewed exception (phone polish Part B, option A, 2026-11-30). The text-only
+# OpenRouter fixture runs with no stored OpenRouter key (its old state): with a
+# stored key its image would go to an OpenRouter vision-preprocessing request
+# first, changing the capture, and "OpenRouter selected, no key stored" is a
+# state the startup rules always refused. A build with the readiness backstop
+# refuses its request before anything is sent; the driver records that in
+# refused.json. Only this fixture may be refused, only by the candidate, only
+# with zero requests sent; the reference never refuses (the frozen comparison
+# keeps all 91), and the candidate is compared on the other 90.
+REFUSAL_EXCEPTION = frozenset({"anthropic_claude-sonnet-4-12"})
+LAST_REFUSED = {}
+
+
+def validate_refusals(refused, allow):
+    """Names refused by a driver run, after checking the reviewed exception."""
+    names = {item.get("fixture") for item in refused}
+    if len(names) != len(refused):
+        raise RuntimeError("Duplicate refusal records")
+    if not allow and names:
+        raise RuntimeError("The pinned reference refused fixtures: %s" % sorted(names))
+    if names - REFUSAL_EXCEPTION:
+        raise RuntimeError("Refusals outside the reviewed exception: %s" % sorted(names - REFUSAL_EXCEPTION))
+    for item in refused:
+        if item.get("requests") != "0" or not str(item.get("error", "")).startswith("No AI provider is set up now"):
+            raise RuntimeError("A refusal must name the readiness backstop and send nothing: %r" % item)
+    return names
+
+
 def run_driver(binary, destination):
     run = subprocess.run([str(binary), "__chat-wire-selftest", "--capture-directory", str(destination)],
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180)
@@ -51,10 +79,15 @@ def run_driver(binary, destination):
     names = [item["fixture"] for item in manifest]
     if len(names) != len(set(names)) or not names:
         raise RuntimeError("Empty/duplicate capture manifest")
+    refused_path = destination / "refused.json"
+    refused = validate_refusals(json.loads(refused_path.read_text()) if refused_path.exists() else [], allow=True)
+    LAST_REFUSED[str(destination)] = refused
+    if refused & set(names):
+        raise RuntimeError("A fixture is both captured and refused")
     required = {f"{model}-{index}" for model in (
         "glm-5.3", "kimi-k3", "kimi-k2.7-code", "qwen3.8-max",
         "custom-model", "local-model", "anthropic_claude-sonnet-4") for index in range(13)}
-    if set(names) != required:
+    if set(names) | refused != required:
         raise RuntimeError("Reviewed 91-case inventory changed; review fixture additions/removals explicitly")
     captured = {}
     for item in manifest:
@@ -134,6 +167,9 @@ def build_and_capture(tree, scratch, captures):
     binary = pathlib.Path(binary_dir) / "briglia"
     first, summary = run_driver(binary, captures / "first")
     second, _ = run_driver(binary, captures / "second")
+    if LAST_REFUSED[str(captures / "first")] != LAST_REFUSED[str(captures / "second")]:
+        raise RuntimeError("The two driver runs refused different fixtures")
+    LAST_REFUSED[str(captures)] = LAST_REFUSED[str(captures / "first")]
     compare(first, second)
     print(summary, flush=True)
     return first, hashlib.sha256(binary.read_bytes()).hexdigest()
@@ -162,6 +198,8 @@ def main():
             trees.append(reference)
             evidence = instrument(reference)
             fixtures, binary_hash = build_and_capture(reference, scratch / "reference", root / "reference-captures")
+            validate_refusals([{"fixture": name, "requests": "0", "error": "No AI provider is set up now"}
+                               for name in sorted(LAST_REFUSED[str(root / "reference-captures")])], allow=False)
             document = {"version": 2, "source_sha": SOURCE,
                         "platform": platform.system().lower() + "-" + platform.machine().lower(),
                         "toolchain": subprocess.check_output(["swift", "--version"], text=True).strip(),
@@ -203,6 +241,9 @@ def main():
             if instrument(candidate) != evidence:
                 raise RuntimeError("Instrumentation changed during capture")
             actual, _ = build_and_capture(candidate, scratch / "candidate", root / "candidate-captures")
+            refused = LAST_REFUSED[str(root / "candidate-captures")]
+            if refused and refused != REFUSAL_EXCEPTION:
+                raise RuntimeError("The candidate refused an unexpected set: %s" % sorted(refused))
             from read_file_description_migration import migrate_wire_fixtures
             from reasoning_history_removal_migration import migrate_wire_fixtures as migrate_reasoning_history_removal
             from chronology_wire_migration import migrate_wire_fixtures as migrate_chronology
@@ -211,8 +252,11 @@ def main():
             from agents_md_migration import migrate_wire_fixtures as migrate_agents_md
             from image_explicit_send_migration import migrate_wire_fixtures as migrate_image_explicit_send
             from drop_gws_whatsapp_migration import migrate_wire_fixtures as migrate_drop_gws_whatsapp
-            compare(migrate_drop_gws_whatsapp(migrate_image_explicit_send(migrate_agents_md(migrate_harness_identity(migrate_web_subagent_r2(migrate_chronology(migrate_reasoning_history_removal(migrate_wire_fixtures(fixtures)))))))), actual)
-            print(f"Matched {len(fixtures)} pinned-release bodies with the reviewed read_file description addition, reasoning_history removal, chronology reply-time notes, the Web subagent R2 default-on/reply-policy change, runtime identity, the AGENTS.md bullet, the explicit image-send sentence and the gws/WhatsApp removal (r12), targets and full header maps", flush=True)
+            expected = migrate_drop_gws_whatsapp(migrate_image_explicit_send(migrate_agents_md(migrate_harness_identity(migrate_web_subagent_r2(migrate_chronology(migrate_reasoning_history_removal(migrate_wire_fixtures(fixtures))))))))
+            compare({name: item for name, item in expected.items() if name not in refused}, actual)
+            if refused:
+                print(f"Reviewed exception: {', '.join(sorted(refused))} refused by the readiness backstop before any request (OpenRouter selected, no key stored); compared on the other {len(actual)}", flush=True)
+            print(f"Matched {len(actual)} pinned-release bodies with the reviewed read_file description addition, reasoning_history removal, chronology reply-time notes, the Web subagent R2 default-on/reply-policy change, runtime identity, the AGENTS.md bullet, the explicit image-send sentence and the gws/WhatsApp removal (r12), targets and full header maps", flush=True)
         finally:
             for tree in reversed(trees):
                 command(["git", "worktree", "remove", "--force", str(tree)])

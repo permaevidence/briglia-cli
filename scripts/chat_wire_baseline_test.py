@@ -5,7 +5,7 @@ import copy
 import pathlib
 import tempfile
 import unittest
-from chat_wire_baseline import compare, instrument, URL_FILE, URL_LITERAL, validate_scratch_path
+from chat_wire_baseline import compare, instrument, URL_FILE, URL_LITERAL, validate_refusals, validate_scratch_path
 
 
 class ComparatorTests(unittest.TestCase):
@@ -53,6 +53,28 @@ class ComparatorTests(unittest.TestCase):
             (root / URL_FILE).write_text(URL_LITERAL.replace("openrouter.ai", "example.com"))
             with self.assertRaisesRegex(RuntimeError, "URL anchor changed"):
                 instrument(root)
+
+
+class RefusalExceptionTests(unittest.TestCase):
+    """Phone polish Part B, option A: only the reviewed fixture, only with nothing sent."""
+    ok = {"fixture": "anthropic_claude-sonnet-4-12", "requests": "0",
+          "error": "No AI provider is set up now (Please configure your OpenRouter API key)"}
+
+    def test_the_reviewed_refusal_passes(self):
+        self.assertEqual(validate_refusals([dict(self.ok)], allow=True), {"anthropic_claude-sonnet-4-12"})
+        self.assertEqual(validate_refusals([], allow=False), set())
+
+    def test_rejects_everything_else(self):
+        cases = {
+            "reference refuses": ([dict(self.ok)], False),
+            "other fixture": ([dict(self.ok, fixture="anthropic_claude-sonnet-4-11")], True),
+            "a request was sent": ([dict(self.ok, requests="1")], True),
+            "another error": ([dict(self.ok, error="Incomplete capture")], True),
+            "duplicate": ([dict(self.ok), dict(self.ok)], True),
+        }
+        for label, (refused, allow) in cases.items():
+            with self.subTest(label), self.assertRaises(RuntimeError):
+                validate_refusals(refused, allow=allow)
 
 
 if __name__ == "__main__":
