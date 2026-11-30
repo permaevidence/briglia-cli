@@ -25,7 +25,14 @@ extension MidturnHarness {
             documents: [], referencedImages: [], referencedDocuments: [],
             forwardContext: nil, replyContext: nil, attachmentNotes: [])
         try JSONEncoder().encode(buffers).write(to: first.pendingAttachmentsFileURL)
-        let fileBefore = smFileBytes(first.pendingAttachmentsFileURL)
+        // The file is re-encoded when written back: compared by content
+        // (canonical JSON), since JSONEncoder's key order is not stable
+        // across processes (seen on Linux).
+        func canonical(_ data: Data?) -> Data? {
+            guard let data, let object = try? JSONSerialization.jsonObject(with: data) else { return nil }
+            return try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        }
+        let fileBefore = canonical(smFileBytes(first.pendingAttachmentsFileURL))
         await first.startPolling()
         check("SM23 setup start: the restored attachment is kept apart, not in the ordinary buffers",
               first.runMode == .setup && first.setupDeferredInbound?.images.map(\.fileName) == ["kept-photo.png"]
@@ -33,14 +40,14 @@ extension MidturnHarness {
         await smTelegramText(first, 6301, "a text in setup mode")
         first.persistPendingInboundBuffers()
         let exchanged = first._testMessages.first { $0.content == "a text in setup mode" }
-        check("SM24 a real Telegram setup exchange: the kept attachment is not attached; its file is written back unchanged",
-              exchanged?.imageFileNames.isEmpty == true && smFileBytes(first.pendingAttachmentsFileURL) == fileBefore,
+        check("SM24 a real Telegram setup exchange: the kept attachment is not attached; its file is written back with the same content",
+              exchanged?.imageFileNames.isEmpty == true && fileBefore != nil && canonical(smFileBytes(first.pendingAttachmentsFileURL)) == fileBefore,
               "exchanged \(exchanged.map { "\($0.imageFileNames)" } ?? "nil") file \(String(decoding: smFileBytes(first.pendingAttachmentsFileURL) ?? Data(), as: UTF8.self)) before \(String(decoding: fileBefore ?? Data(), as: UTF8.self)) messages \(first._testMessages.map(\.content).suffix(3))")
         first.stopPolling()
         let second = await smRestart(provider: false, api: api)
         check("SM25 another setup-mode restart keeps it",
               second.runMode == .setup && second.setupDeferredInbound?.images.map(\.fileName) == ["kept-photo.png"]
-              && smFileBytes(second.pendingAttachmentsFileURL) == fileBefore)
+              && fileBefore != nil && canonical(smFileBytes(second.pendingAttachmentsFileURL)) == fileBefore)
         try configureProvider()
         server.clear()
         server.script([Self.chatText("I see the photo.")])
