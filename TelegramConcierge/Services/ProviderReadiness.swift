@@ -133,7 +133,7 @@ enum ProviderReadiness {
     /// request or the affinity state is touched. One log line per refusal.
     static func backstop(lane: AffinityLane) throws {
         if case .probe = lane { return }
-        let stored = KeychainHelper.loadSnapshot()
+        let stored = backstopSettingsForTesting ?? KeychainHelper.loadSnapshot()
         guard let problem = problem(stored: stored) else {
             noteReady()
             return
@@ -155,6 +155,11 @@ enum ProviderReadiness {
     }
 
     nonisolated(unsafe) static var refusalsForTesting = 0
+    /// Selftests that build requests from explicit contexts, with no settings
+    /// store of their own: the settings the backstop judges instead of the
+    /// stored ones (so no test writes a provider into a store). Only the
+    /// backstop reads it; never set outside selftests.
+    nonisolated(unsafe) static var backstopSettingsForTesting: [String: String]?
 
     // MARK: The full-mode alert (§1.5): one state change each way
 
