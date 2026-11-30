@@ -58,6 +58,8 @@ SIWCFLOW = S + "SIWC/SIWCFlow.swift"
 MENUWORKFLOWSIWC = "TelegramConcierge/CLI/Menu/MenuWorkflow+SIWC.swift"
 SETTINGSWRITER = S + "Settings/SettingsWriter.swift"
 MULTI = S + "ConversationManager+MultiAssistant.swift"
+DELIVERYFILE = S + "PhoneLink/PhoneDelivery.swift"
+DELIVERYCM = S + "ConversationManager+PhoneDelivery.swift"
 KEYS = "TelegramConcierge/CLI/Menu/PhoneKeys.swift"
 MENUENV = "TelegramConcierge/CLI/Menu/MenuEnvironment.swift"
 SIGNIN = "TelegramConcierge/CLI/Menu/PhoneSignIn.swift"
@@ -1689,6 +1691,29 @@ BREAKS = [
     # R2-3 a text read back as written after an outbox-save error is supervised.
     ("N334 a supervised text read back as written gets no record (no fallback)", 'SF6', SERVICE,
      '            if supervised { superviseWritten(text, mid: chosen, before: before, in: recovered, rumors: []) }\n', '', 'host-delivery'),
+    # Phone polish Part A: the push endpoint (§2) and the relay default (§3a).
+    ("N337 the release has no push endpoint again", 'PU0', DELIVERYFILE,
+     'static let productionPushEndpoint: String? = "https://briglia-push.permaevidence.workers.dev"',
+     'static let productionPushEndpoint: String? = nil', 'host-push'),
+    ("N338 the push address may be an IP literal", 'PP1', DELIVERYFILE,
+     '              BlobAddress(literal: endpoint.host) == nil, endpoint.host.contains(".") else { return nil }',
+     '              endpoint.host.contains(".") else { return nil }', 'host-push'),
+    ("N339 the push address may carry a path", 'PP1', DELIVERYFILE,
+     'guard let endpoint = try? BlobEndpoint(url: text), endpoint.usesTLS, endpoint.port == 443, endpoint.path == "/",',
+     'guard let endpoint = try? BlobEndpoint(url: text), endpoint.usesTLS, endpoint.port == 443,', 'host-push'),
+    ("N340 a damaged override reads as no override (not said)", 'PP2', DELIVERYFILE,
+     '            return .unusable("\\(pushOverrideFileName) is damaged")', '            return .none', 'host-push'),
+    ("N341 a capability day with a leading zero is pinged", 'PP3', DELIVERYFILE,
+     ', day.count == 1 || day[0] != 0x30 else { return false }', ' else { return false }', 'host-push'),
+    ("N342 a capability MAC with its unused bits set is pinged", 'PP3', DELIVERYFILE,
+     '        return lastValue & 0b11 == 0\n', '        return lastValue >= 0\n', 'host-push'),
+    ("N343 registrations not in the Worker's shape are pinged", 'PP4', DELIVERYFILE,
+     '            guard PhoneDelivery.pingable(registration) else {', '            guard PhoneDelivery.pingable(registration) || true else {', 'host-push'),
+    ("N344 a registration not in the Worker's shape is counted at every look", 'PP4', DELIVERYFILE,
+     '                if unpingable.insert(identity).inserted { counts.registrationsUnpingable += 1 }',
+     '                unpingable.insert(identity); counts.registrationsUnpingable += 1', 'host-push'),
+    ("N345 the default relay set names the dead relay again", 'PR1', DELIVERYCM,
+     '        return lab.isEmpty ? Self.phoneReleaseDefaultRelays : lab', '        return lab.isEmpty ? LinkRelays.defaults : lab', 'host-relays'),
 ]
 
 
