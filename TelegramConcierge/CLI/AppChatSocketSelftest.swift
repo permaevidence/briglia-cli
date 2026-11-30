@@ -363,9 +363,15 @@ struct AppChatSocketSelftest: AsyncParsableCommand {
         // instead of the old blind ack + error event, and nothing may be
         // half-appended to history (Codex round 1, #4). (Phone polish Part B:
         // "no provider" is no longer a startup failure, it is setup mode,
-        // covered by __setup-mode-selftest SM14; this row sets another
-        // startup failure, as the rest of this battery always ran with one.)
-        await MainActor.run { manager.error = "Synthetic startup failure (not a provider problem)" }
+        // covered by __setup-mode-selftest SM14, and the earlier sends of
+        // this battery now start polling in setup mode). So polling stops and
+        // every later start fails through the startup hook, as the rest of
+        // this battery always ran with a failing start.)
+        await MainActor.run { manager.stopPolling() }
+        ConversationManager.startupAfterConfigureForTesting = {
+            await MainActor.run { manager.error = "Synthetic startup failure (not a provider problem)" }
+        }
+        defer { ConversationManager.startupAfterConfigureForTesting = nil }
         let historyCountBefore = await MainActor.run { manager.messages.count }
         client.sendLine(["type": "send", "ref": "s3", "text": "hello ada"])
         let s3nack = client.readEvent(ofType: "nack", timeoutSeconds: 20)
