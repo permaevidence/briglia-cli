@@ -199,10 +199,20 @@ struct ChatWireSelftest: AsyncParsableCommand {
                 // rules always refused; a build with the backstop refuses its
                 // request before anything is sent (recorded in refused.json,
                 // a reviewed exception of chat_wire_baseline.py).
+                // (A2) With an OpenRouter key stored, today's media routing
+                // moves generate_image and transcribe_media to their OpenRouter
+                // variants (features newer than the pinned reference). The same
+                // fixtures therefore also store a synthetic OpenAI voice key and
+                // a Gemini image key, which keep both tools on the routes the
+                // frozen captures review (MediaRouting: an OpenAI voice key, or
+                // a Gemini key with the Gemini provider, takes precedence).
+                let mediaKeys = [KeychainHelper.openAITranscriptionApiKeyKey, KeychainHelper.geminiApiKeyKey]
                 if router && index != 12 {
                     try KeychainHelper.save(key: KeychainHelper.openRouterApiKeyKey, value: "synthetic-wire-key")
+                    for key in mediaKeys { try KeychainHelper.save(key: key, value: "synthetic-wire-media-key") }
                 } else {
                     try? KeychainHelper.delete(key: KeychainHelper.openRouterApiKeyKey)
+                    for key in mediaKeys { try? KeychainHelper.delete(key: key) }
                 }
                 AvailableTools.subagentsStoredFlagOverrideForTesting = { index == 7 ? false : nil }
                 try KeychainHelper.save(key: KeychainHelper.structuredUserContextKey,
