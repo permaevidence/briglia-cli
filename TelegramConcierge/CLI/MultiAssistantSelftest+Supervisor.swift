@@ -20,6 +20,19 @@ extension ProfileHarness {
             let r = run(args)
             if r.status != 0 { check("supervisor: add \(id)", false, r.out); return }
         }
+        // Crashy must fail at every start. It used to by having no AI
+        // provider; since phone polish Part B that start is setup mode (it
+        // keeps running), so Crashy fails at its storage root instead: a
+        // regular file where its data directory belongs (the root gate exits
+        // non-zero). Restored afterwards so later sections can remove it.
+        let crashyRoot = dataBase + "/briglia-profiles/crashy"
+        try? FileManager.default.removeItem(atPath: crashyRoot)
+        let crashyBlocked = FileManager.default.createFile(atPath: crashyRoot, contents: Data("not a directory\n".utf8))
+        defer {
+            try? FileManager.default.removeItem(atPath: crashyRoot)
+            try? FileManager.default.createDirectory(atPath: crashyRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        }
+        if !crashyBlocked { check("supervisor: Crashy's storage root made unusable (setup)", false); return }
         // Only these assistants autostart in this scenario.
         mutateRegistry { d in for i in d.records.indices { d.records[i].autostart = ["default", "sup", "crashy", "solo"].contains(d.records[i].name) } }
         // (Phone polish: the daemon logs its status on changes only; the

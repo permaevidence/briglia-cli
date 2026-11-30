@@ -23,6 +23,12 @@ extension ProfileHarness {
     }
 
     func setupWipeSection() {
+        // Stay under the 8-assistant cap (D7) when earlier sections ran: this
+        // section runs last and needs two extras of its own.
+        for name in (registryDoc()?.records.map(\.name) ?? []) where !["default", "wa", "wb"].contains(name) {
+            guard (registryDoc()?.records.count ?? 0) > 6 else { break }
+            _ = run(["profiles", "remove", name, "--yes", "--no-export"])
+        }
         guard ensureExtra("wa", display: "Wa"), ensureExtra("wb", display: "Wb") else { check("WL: extras", false); return }
         func flag(_ o: [String: Any], _ key: String) -> Bool? { (o[key] as? NSNumber)?.boolValue ?? o[key] as? Bool }
         let shareLock = URL(fileURLWithPath: machineDir + "/chatgpt-share.lock")

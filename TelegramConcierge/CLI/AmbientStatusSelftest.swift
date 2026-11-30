@@ -195,8 +195,20 @@ enum ASFixtures {
     final class Box: @unchecked Sendable { var value: (String, Data)? }
 
     /// The final serialized body of one request, aborted before any transport.
+    /// Phone polish Part B (test setup): every model request passes the
+    /// readiness backstop, which reads the STORED settings, not the explicit
+    /// context these captures build. A scratch store with no usable provider
+    /// gets a keyless local server (ready without any key), so no key is
+    /// stored and the captured requests stay those of their own contexts.
+    static func ensureReadyStore() {
+        guard ProviderReadiness.problem(stored: KeychainHelper.loadSnapshot()) != nil else { return }
+        try? KeychainHelper.saveBatch([KeychainHelper.llmProviderKey: LLMProvider.lmStudio.rawValue,
+                                       KeychainHelper.lmStudioModelKey: "synthetic-ready-local-model"])
+    }
+
     static func capture(_ service: OpenRouterService, _ conversation: PreparedConversation,
                         _ context: ProviderExecutionContext) async -> Data? {
+        ensureReadyStore()
         let box = Box()
         WireInterceptForTesting.handler = { proto, body in box.value = (proto, body) }
         defer { WireInterceptForTesting.handler = nil }

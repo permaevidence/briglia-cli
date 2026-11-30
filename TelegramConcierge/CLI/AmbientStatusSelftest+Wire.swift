@@ -82,6 +82,7 @@ extension ASHarness {
     func consumptionSection(_ service: OpenRouterService) async {
         guard let server = try? CaptureServer() else { check("C0 loopback server", false); return }
         defer { server.stop() }
+        ASFixtures.ensureReadyStore()   // (phone polish Part B: the backstop reads the stored settings)
         AmbientStatus.roleOverrideForTesting = "system"
         defer { AmbientStatus.roleOverrideForTesting = nil }
         ASFixtures.install(bash: [ASFixtures.bash("bash_1", "sleep 100")], subagents: [])
