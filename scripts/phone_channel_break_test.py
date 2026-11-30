@@ -1712,8 +1712,8 @@ BREAKS = [
     ("N344 a registration not in the Worker's shape is counted at every look", 'PP4', DELIVERYFILE,
      '                if unpingable.insert(identity).inserted { counts.registrationsUnpingable += 1 }',
      '                unpingable.insert(identity); counts.registrationsUnpingable += 1', 'host-push'),
-    ("N345 the default relay set names the dead relay again", 'PR1', DELIVERYCM,
-     '        return lab.isEmpty ? Self.phoneReleaseDefaultRelays : lab', '        return lab.isEmpty ? LinkRelays.defaults : lab', 'host-relays'),
+    ("N345 the default relay set names the dead relay again", 'PR1b', DELIVERYCM,
+     '        return lab.isEmpty ? phoneReleaseDefaultRelays : lab', '        return lab.isEmpty ? LinkRelays.defaults : lab', 'host-relays'),
 ]
 
 

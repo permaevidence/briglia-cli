@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Deliberate breaks for the phone polish Part A items outside the phone channel
 selftest: the patient 429 attempt and the typed failures (`__chat-retry-selftest`),
-the daemon log line and doctor's single-assistant line (`__polish-selftest`).
+the daemon log line and doctor's single-assistant line (`__polish-selftest`), and a real
+daemon's quiet log (PL6, `__multi-assistant-selftest`).
 
 Method (as scripts/phone_channel_break_test.py): copy the tree to a scratch
 directory, build once and require every selftest used to pass unmodified (positive
@@ -36,6 +37,7 @@ SESSION = "TelegramConcierge/CLI/TerminalSession.swift"
 DOCTOR = "TelegramConcierge/CLI/DoctorCommand.swift"
 RETRY = "__chat-retry-selftest"
 POLISH = "__polish-selftest"
+MULTI = "__multi-assistant-selftest"
 
 # (label, check code, file, old, new, selftest)
 BREAKS = [
@@ -78,6 +80,8 @@ BREAKS = [
      '', POLISH),
     ("PA15 doctor treats an unreadable registry like an absent one", 'PL4', DOCTOR,
      'case .unleased where registry == .absent:', 'case .unleased where registry != .present:', POLISH),
+    ("PA16 a real daemon logs every check again", 'PL6', SESSION,
+     '                .map { everyStatus ? $0 : Self.daemonStatusLine($0) }', '                .map { $0 }', MULTI),
 ]
 
 
@@ -98,7 +102,7 @@ def selftest(binary, workdir, command):
     env = {k: v for k, v in os.environ.items() if not k.startswith("BRIGLIA_")}
     env["XDG_CONFIG_HOME"] = str(Path(workdir) / "outer-config")
     env["XDG_DATA_HOME"] = str(Path(workdir) / "outer-data")
-    return run([str(binary), command], workdir, timeout=900, env=env)
+    return run([str(binary), command], workdir, timeout=1800, env=env)
 
 
 def mutate(tree, rel, old, new):
@@ -146,7 +150,8 @@ def main():
     scratch = Path(args.keep_build) if args.keep_build else work / "build"
     failures = executed = 0
     kinds = {}
-    preconditions = break_matcher.precondition_lines(ROOT, ["TelegramConcierge/CLI/ChatRetrySelftest*.swift", "TelegramConcierge/CLI/PolishSelftest.swift"])
+    preconditions = break_matcher.precondition_lines(ROOT, ["TelegramConcierge/CLI/ChatRetrySelftest*.swift", "TelegramConcierge/CLI/PolishSelftest.swift",
+                                                         "TelegramConcierge/CLI/MultiAssistantSelftest*.swift"])
     try:
         binary = build(tree, scratch)
         for command in sorted({b[5] for b in wanted}):
