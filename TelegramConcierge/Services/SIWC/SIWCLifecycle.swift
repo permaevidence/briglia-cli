@@ -153,12 +153,16 @@ enum SIWCWipe {
     /// SIWC files (checked). Registrations metadata is removed with them.
     static func signOutAndRemove(_ store: SIWCStore, _ ctx: Context, label: String, into result: inout Result) async -> Bool {
         guard hasState(store) else { return true }
+        // (Phone polish §1.4: "signed out" only when a record held a live
+        // login; `retireAll` also returns a tombstone for a record that was
+        // already signed out.)
+        let hadLogin = ((try? store.readTokens()) ?? nil)?.records.contains { $0.tokens != nil } ?? false
         let tombstones: [SIWCStore.Tombstone]
         do { tombstones = try await store.retireAll() } catch {
             result.failures.append("\(label) sign-out: \((error as? SIWCError)?.message ?? error.localizedDescription)")
             return false
         }
-        if !tombstones.isEmpty { result.signedOut = true }
+        if hadLogin, !tombstones.isEmpty { result.signedOut = true }
         var confirmed = true
         for tombstone in tombstones { confirmed = await ctx.revoke(tombstone) && confirmed }
         if !confirmed { result.notes.append(SIWCLogoutOutcome.unconfirmedMessage) }
