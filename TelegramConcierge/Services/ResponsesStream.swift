@@ -246,6 +246,13 @@ final class ResponsesHTTPTransport: NSObject, URLSessionDataDelegate, RoutedData
     var receivedRoutingState: Bool {
         lock.lock(); defer { lock.unlock() }; return receivedState
     }
+    /// Phone polish §4: a failed attempt's bounded error body (4 KB) and its
+    /// Retry-After without a cap, for the patient attempt's quota and delay
+    /// decisions. Nil after a success.
+    var failureDetail: (body: Data, rawRetryAfter: TimeInterval?)? {
+        lock.lock(); defer { lock.unlock() }; return detail
+    }
+    private var detail: (body: Data, rawRetryAfter: TimeInterval?)?
     private var receivedState = false
     private var continuation: CheckedContinuation<Data, Error>?
     private var session: URLSession?
@@ -437,6 +444,7 @@ final class ResponsesHTTPTransport: NSObject, URLSessionDataDelegate, RoutedData
                 if assembler.subscription, let failure = SubscriptionEndpoint.providerError(status: response.statusCode, body: data) {
                     throw failure
                 }
+                detail = (Data(data.prefix(4_096)), PatientRetry.rawRetryAfter(response.value(forHTTPHeaderField: "Retry-After")))
                 let seconds = response.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init)
                 let failure = ResponsesFailure.http(response.statusCode, seconds.map { $0.isFinite ? min(30, max(0, $0)) : 1 })
                 // A recognised invalid-image 400 (bounded body, image-carrying

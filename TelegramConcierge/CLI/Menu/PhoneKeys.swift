@@ -298,7 +298,12 @@ struct PhoneKeys {
             }
             model = wanted
         default:
-            let wanted = requested ?? storedModel ?? ProviderProfiles.openRouterSetupDefaultModel
+            // Phone polish §3d: a FIRST key with no model takes the setup
+            // preset (and its preset host, below); replacing the key of an
+            // install that had a key but never stored a model keeps the
+            // model it ran, the runtime fallback, now written explicitly.
+            let wanted = requested ?? storedModel
+                ?? (replace ? OpenRouterPinMap.implicitDefaultModel : ProviderProfiles.openRouterSetupDefaultModel)
             guard OpenRouterPinMap.isValidModelID(wanted) else { return .refused("bad_request") }
             model = wanted
         }
@@ -343,7 +348,10 @@ struct PhoneKeys {
         } else {
             section["effort"] = storedEffort ?? "high"
         }
-        if replace, model == storedModel {
+        // The model it ran before: the stored one, or for OpenRouter the
+        // runtime fallback of a key-only install (phone polish §3d).
+        let effectiveOldModel = storedModel ?? (profile == .openrouter && replace ? OpenRouterPinMap.implicitDefaultModel : nil)
+        if replace, model == effectiveOldModel {
             let textOnlyKey: String
             switch profile {
             case .openrouter: textOnlyKey = ProviderProfiles.openrouterTextOnlyKey

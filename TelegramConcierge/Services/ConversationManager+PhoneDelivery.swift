@@ -39,7 +39,18 @@ extension ConversationManager {
     var phoneDefaultRelays: [String] {
         if let forced = Self.phonePairingRelaysForTesting { return forced }
         let lab = Self.phoneLabRelays()
-        return lab.isEmpty ? LinkRelays.defaults : lab
+        return lab.isEmpty ? Self.phoneReleaseDefaultRelays : lab
+    }
+
+    /// The release's default relay set, by index into BrigliaLink's
+    /// append-only table (`LinkRelays.known`, shared with the app): primal,
+    /// snort, ditto, coinos. `LinkRelays.defaults` (the first four) still
+    /// names nostr.oxtr.dev, which stopped answering (502, 2026-11-29); the
+    /// table itself is not changed, so a pairing code reads `r=0,1,3,4`
+    /// and the app decodes it with the table it has.
+    nonisolated static let phoneReleaseDefaultRelayIndices = [0, 1, 3, 4]
+    nonisolated static var phoneReleaseDefaultRelays: [String] {
+        phoneReleaseDefaultRelayIndices.map { LinkRelays.known[$0] }
     }
 
     /// `relays` of the owner socket's `phone` request (`briglia phone
@@ -116,7 +127,7 @@ extension ConversationManager {
             "supervised": counts.supervised, "picked_up": counts.pickedUp, "handed": counts.handed, "not_handed": counts.notHanded,
             "unsupervised": counts.unsupervised, "expired": counts.expired, "early": counts.early,
             "pings": counts.pings, "ping_failures": counts.pingFailures, "pings_no_token": counts.pingsNoToken,
-            "pings_no_endpoint": counts.pingsNoEndpoint,
+            "pings_no_endpoint": counts.pingsNoEndpoint, "registrations_unpingable": counts.registrationsUnpingable,
         ]
         if let ok = link.delivery.lastPingOK { out["last_ping_ok"] = ok }
         return out

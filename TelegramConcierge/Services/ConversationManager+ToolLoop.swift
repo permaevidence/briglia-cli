@@ -584,7 +584,8 @@ extension ConversationManager {
                                 turnStartDate: systemPromptDate,
                                 deferredMCPSummaries: deferredSummaries.isEmpty ? nil : deferredSummaries,
                                 execution: responsesExecution, lane: .main, imageLog: log,
-                                persona: turnPersona, editingRun: editingRun
+                                persona: turnPersona, editingRun: editingRun,
+                                patientRetry: mainPatientRetry
                             )
                         },
                         newestUnit: { transmitted in
@@ -685,7 +686,8 @@ extension ConversationManager {
                             turnStartDate: systemPromptDate,
                             deferredMCPSummaries: deferredSummaries.isEmpty ? nil : deferredSummaries,
                             execution: responsesExecution, lane: .main, imageLog: log,
-                            persona: turnPersona, editingRun: editingRun
+                            persona: turnPersona, editingRun: editingRun,
+                            patientRetry: mainPatientRetry
                         )
                     },
                     newestUnit: { transmitted in
@@ -1326,7 +1328,8 @@ extension ConversationManager {
                                 tailSystemMessage: tail,
                                 deferredMCPSummaries: lastDeferredSummaries.isEmpty ? nil : lastDeferredSummaries,
                                 execution: responsesExecution, lane: .main, imageLog: log,
-                                persona: turnPersona, editingRun: editingRun
+                                persona: turnPersona, editingRun: editingRun,
+                                patientRetry: mainPatientRetry
                             )
                         },
                         newestUnit: { transmitted in
@@ -1424,7 +1427,8 @@ extension ConversationManager {
                             tailSystemMessage: tail,
                             deferredMCPSummaries: lastDeferredSummaries.isEmpty ? nil : lastDeferredSummaries,
                             execution: responsesExecution, lane: .main, imageLog: log,
-                            persona: turnPersona, editingRun: editingRun
+                            persona: turnPersona, editingRun: editingRun,
+                            patientRetry: mainPatientRetry
                         )
                     },
                     newestUnit: { transmitted in
@@ -1613,6 +1617,13 @@ extension ConversationManager {
     /// snapshot, not turn-start locals (a detached job may have recorded a
     /// charge meanwhile). A reached cap, or a configured cap that cannot be
     /// verified (incomplete accounting), pauses paid work.
+    /// Phone polish §4: the main conversational rounds' one patient attempt
+    /// after a rate limit. Its admission reads the spend gate fresh, just
+    /// before that send.
+    var mainPatientRetry: PatientRetry {
+        PatientRetry(admission: { [weak self] in await self?.freshSpendPauseMessage() })
+    }
+
     private func freshSpendPauseMessage() -> String? {
         let fresh = currentSpendLimitStatus(referenceDate: Date())
         if let exceeded = spendLimitExceededMessage(todaySpentUSD: fresh.todaySpentUSD, monthSpentUSD: fresh.monthSpentUSD,

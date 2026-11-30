@@ -13,6 +13,10 @@ struct ResponsesAdapter {
     /// The typed main prompt (SIWC only, §4.2 single owner): becomes
     /// `instructions` byte-for-byte. Ignored by every other route.
     var typedPrompt: String?
+    /// Phone polish §4: the main conversational request's one patient
+    /// attempt (set by `generateResponses` for that request only; never on
+    /// the subscription or Sign in with ChatGPT). nil everywhere else.
+    var patientRetry: PatientRetry?
 
     init(context: ProviderExecutionContext) { self.context = context }
 
@@ -216,7 +220,9 @@ struct ResponsesAdapter {
         if let captured = subscriptionGeneration {
             subscriptionGeneration = try await SubscriptionSharing.resolveGeneration(captured, store: authStore)
         }
-        while attempt < 4 {
+        var patientUsed = false
+        var lastTransport: ResponsesHTTPTransport?
+        while attempt < 4 || (patientUsed && attempt == 4) {
             try Task.checkCancellation()
             do {
                 if let generation = subscriptionGeneration {
@@ -237,6 +243,7 @@ struct ResponsesAdapter {
                 try context.sendBudget?.consume()
                 dispatch += 1
                 let transport = ResponsesHTTPTransport(routingContext: context)
+                lastTransport = transport
                 let usage = ResponsesUsageStore()
                 let started = ProcessInfo.processInfo.systemUptime
                 let ticket: ResponsesUsageStore.Ticket?
@@ -307,9 +314,31 @@ struct ResponsesAdapter {
                         throw ModelSilenceTimeout.exhausted(error, attempts: silenceTimeouts, timeout: Self.hostedIdleTimeout(request) ?? request.timeoutInterval)
                     }
                 }
-                guard retry, attempt < 3, context.adapterRetries == .standard else { throw error }
-                try await Task.sleep(nanoseconds: UInt64(min(30, max(0, delay)) * 1_000_000_000))
-                attempt += 1
+                if retry, attempt < 3, context.adapterRetries == .standard {
+                    try await Task.sleep(nanoseconds: UInt64(min(30, max(0, delay)) * 1_000_000_000))
+                    attempt += 1
+                    continue
+                }
+                // Phone polish §4/§5: the main conversational request only
+                // (never the subscription or Sign in with ChatGPT).
+                if let patient = patientRetry, subscriptionGeneration == nil, context.adapterRetries == .standard,
+                   case ResponsesFailure.http(let code, _) = error, code == 429 || code == 402 {
+                    let detail = lastTransport?.failureDetail
+                    let quota = PatientRetry.isQuota(body: detail?.body)
+                    if code == 429, !quota, !patientUsed {
+                        patientUsed = true
+                        let wait = PatientRetry.delay(rawRetryAfter: detail?.rawRetryAfter)
+                        print("[ResponsesAdapter] \(context.providerLabel) request still rate limited for \(context.model) after \(dispatch) attempts; one more in \(Int(wait))s")
+                        try await PatientRetry.sleep(wait)
+                        if let pause = await patient.admission() { throw PatientRetrySpendPause(message: pause) }
+                        try Task.checkCancellation()
+                        attempt += 1
+                        continue
+                    }
+                    if code == 429, !quota { throw ProviderRateLimited(status: 429, attempts: dispatch, technical: error.localizedDescription) }
+                    if code == 402 { throw ProviderPaymentRequired(technical: error.localizedDescription) }
+                }
+                throw error
             }
         }
         throw ResponsesFailure.disconnected

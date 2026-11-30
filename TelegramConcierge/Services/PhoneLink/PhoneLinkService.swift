@@ -286,9 +286,11 @@ final class PhoneLinkService: ChatChannel {
         var production = false
         /// Stage S11: where pings go. By default nowhere (a test or a lab
         /// can never reach a push service on the network); production
-        /// takes `PhoneDelivery.productionPushEndpoint`, which is none
-        /// until the Worker exists.
+        /// takes `PhoneDelivery.pushChoice` (the release's Worker, or the
+        /// owner's setting on this computer).
         var pushEndpoint: BlobEndpoint? = nil
+        /// Where `pushEndpoint` came from, for status and doctor.
+        var pushSource: String? = nil
         /// Stage S11: the fallback's switch and delays, the ping rules.
         var delivery = PhoneDeliveryRules()
     }
@@ -2409,7 +2411,9 @@ final class PhoneLinkService: ChatChannel {
     var relayList: [String]? { relayAddresses() }
 
     /// Where pings go (scheme, host and port), if anywhere.
-    var pushEndpointText: String? { configuration.pushEndpoint?.base }
+    var pushEndpointText: String? {
+        configuration.pushEndpoint.map { $0.base + (configuration.pushSource.map { " (" + $0 + ")" } ?? "") }
+    }
 
     static func settled(_ device: LinkDevice) -> Int64 { max(device.acknowledged, device.floor, device.cutoff) }
 

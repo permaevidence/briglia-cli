@@ -59,9 +59,98 @@ enum PhoneDelivery {
     static let maximumTextBytes = 32_000
     static let fallbackMark = "(your phone app has not picked this up)"
     /// The production push endpoint (plan §7.2, owned by Perma Evidence
-    /// SA). None yet: the Worker does not exist. A test or a lab never has
-    /// one either (`PhoneLinkService.Configuration.pushEndpoint`).
-    static let productionPushEndpoint: String? = nil
+    /// SA): the wake-ping Worker (deployed 2026-11-29). A test or a lab
+    /// never has one (`PhoneLinkService.Configuration.pushEndpoint`). The
+    /// owner may replace it on this computer (`briglia phone push set`,
+    /// `pushOverrideFileName`); a phone never can: `push_register` names no
+    /// destination (phone polish plan v3 §2).
+    static let productionPushEndpoint: String? = "https://briglia-push.permaevidence.workers.dev"
+
+    /// The local override of the push endpoint, in the profile's data
+    /// folder: a JSON string, written only by `briglia phone push set`.
+    nonisolated static let pushOverrideFileName = "phone-push-endpoint.json"
+
+    /// An address the push endpoint may be: `https://`, a DNS host name
+    /// (no IP literal), port 443, no path but `/`, no query, fragment or
+    /// user information. BlobHTTP's address checks still apply when it is
+    /// dialled.
+    nonisolated static func pushEndpoint(_ text: String) -> BlobEndpoint? {
+        guard let endpoint = try? BlobEndpoint(url: text), endpoint.usesTLS, endpoint.port == 443, endpoint.path == "/",
+              BlobAddress(literal: endpoint.host) == nil, endpoint.host.contains(".") else { return nil }
+        return endpoint
+    }
+
+    /// Where pings go in production, and why: the default, the owner's
+    /// override, or the default because the override cannot be used (said,
+    /// never shown as if chosen). Read (and the override revalidated) each
+    /// time a production phone link is configured.
+    struct PushChoice: Equatable {
+        enum Source: Equatable { case standard, own, unusableOverride(String) }
+        var endpoint: BlobEndpoint?
+        var source: Source
+        var label: String {
+            switch source {
+            case .standard: return "default"
+            case .own: return "set by you"
+            case .unusableOverride(let why): return "default; your push setting cannot be used: \(why)"
+            }
+        }
+    }
+
+    nonisolated static func pushChoice(in directory: URL) -> PushChoice {
+        let standard = productionPushEndpoint.flatMap(pushEndpoint)
+        switch pushOverride(in: directory) {
+        case .none: return PushChoice(endpoint: standard, source: .standard)
+        case .unusable(let why): return PushChoice(endpoint: standard, source: .unusableOverride(why))
+        case .value(let text):
+            guard let own = pushEndpoint(text) else {
+                return PushChoice(endpoint: standard, source: .unusableOverride("\(text) is not an https address of a host name"))
+            }
+            return PushChoice(endpoint: own, source: .own)
+        }
+    }
+
+    enum PushOverride: Equatable { case none, value(String), unusable(String) }
+
+    nonisolated static func pushOverride(in directory: URL) -> PushOverride {
+        let url = directory.appendingPathComponent(pushOverrideFileName)
+        var information = stat()
+        if lstat(url.path, &information) != 0 { return errno == ENOENT ? .none : .unusable("\(pushOverrideFileName) cannot be read") }
+        guard (information.st_mode & S_IFMT) == S_IFREG, let data = try? Data(contentsOf: url),
+              let text = try? JSONDecoder().decode(String.self, from: data) else {
+            return .unusable("\(pushOverrideFileName) is damaged")
+        }
+        return .value(text)
+    }
+
+    nonisolated static func savePushOverride(_ text: String?, in directory: URL) throws {
+        let url = directory.appendingPathComponent(pushOverrideFileName)
+        guard let text else {
+            if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
+            return
+        }
+        try PrivateStorage.writeAtomically(try JSONEncoder().encode(text), to: url, mode: 0o600)
+    }
+
+    /// The shape of a registration worth a ping (the Worker's own spelling,
+    /// docs/CONTRACT.md): a lower-case hex token of 64 to 200 characters, a
+    /// capability `v1.<day>.<mac>` with a day without leading zeros and a
+    /// 43-character base64url MAC whose two unused low bits are zero, and
+    /// one of the two environments. A shape filter: whether it is genuine
+    /// is the Worker's to say.
+    nonisolated static func pingable(_ registration: PhonePushRegistration) -> Bool {
+        let token = Array(registration.token.utf8)
+        guard (64...200).contains(token.count), token.allSatisfy({ (0x30...0x39).contains($0) || (0x61...0x66).contains($0) }) else { return false }
+        guard registration.environment == "production" || registration.environment == "sandbox" else { return false }
+        let parts = registration.capability.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3, parts[0] == "v1" else { return false }
+        let day = Array(parts[1].utf8), mac = Array(parts[2].utf8)
+        guard (1...9).contains(day.count), day.allSatisfy({ (0x30...0x39).contains($0) }), day.count == 1 || day[0] != 0x30 else { return false }
+        let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".utf8)
+        guard mac.count == 43, let last = mac.last, let lastValue = alphabet.firstIndex(of: last),
+              mac.allSatisfy({ alphabet.contains($0) }) else { return false }
+        return lastValue & 0b11 == 0
+    }
 
     /// Task-local: the text being handed to the app chat answers a
     /// phone's message (a reply, which never falls back). Set by the
@@ -292,8 +381,13 @@ final class PhoneDeliverySupervisor {
         var pingsNoEndpoint = 0
         var registrations = 0
         var registrationsRefused = 0
+        /// Registrations saved (answered `ok`) whose shape no ping is sent
+        /// for (`PhoneDelivery.pingable`): each counted once, not per look.
+        var registrationsUnpingable = 0
     }
     private(set) var counts = Counts()
+    /// The registrations already counted as not pingable (memory only).
+    private var unpingable: Set<String> = []
 
     // Memory only.
     /// For the 2-minute rule: the rumors a record's entry was published
@@ -592,6 +686,11 @@ final class PhoneDeliverySupervisor {
             due.remove(key)
             guard let registration = registration(for: device) else {
                 counts.pingsNoToken += 1
+                continue
+            }
+            guard PhoneDelivery.pingable(registration) else {
+                let identity = registration.key + "|" + String(registration.pairing) + "|" + registration.token + "|" + registration.capability
+                if unpingable.insert(identity).inserted { counts.registrationsUnpingable += 1 }
                 continue
             }
             guard endpoint else {

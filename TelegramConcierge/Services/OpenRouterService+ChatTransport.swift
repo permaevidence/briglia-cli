@@ -41,6 +41,9 @@ extension OpenRouterService {
         let statusCode: Int
         let message: String
         let retryAfter: TimeInterval?
+        /// Retry-After without the 30 s cap (phone polish §4).
+        let rawRetryAfter: TimeInterval?
+        let body: Data
     }
 
     /// `silenceRetryLimit` (Web researcher rounds only, WEB_OFFLINE_HANG):
@@ -50,11 +53,13 @@ extension OpenRouterService {
         _ request: URLRequest,
         providerLabel: String,
         model: String,
-        silenceRetryLimit: Int? = nil
+        silenceRetryLimit: Int? = nil,
+        patient: PatientRetry? = nil
     ) async throws -> (Data, HTTPURLResponse) {
         var attempt = 1
         var lastError: Error?
         var silenceTimeouts = 0
+        var patientUsed = false
         let bodyBytes = request.httpBody?.count ?? 0
 
         // The bound is the larger of the two schedules; each status class
@@ -86,6 +91,20 @@ extension OpenRouterService {
                         attempt += 1
                         continue
                     }
+                    // Phone polish §4: the main conversational request's one
+                    // patient attempt, after the ordinary schedule, for a 429
+                    // that is not a quota or billing refusal.
+                    if failure.statusCode == 429, let patient, !patientUsed, !PatientRetry.isQuota(body: failure.body) {
+                        patientUsed = true
+                        let wait = PatientRetry.delay(rawRetryAfter: failure.rawRetryAfter)
+                        Self.chatRetryTestHooks.retrySink?(failure.statusCode, attempt, wait)
+                        print("[OpenRouterService] \(providerLabel) chat request still rate limited for \(model) after \(attempt) attempts; one more in \(Int(wait))s")
+                        try await PatientRetry.sleep(wait)
+                        if let pause = await patient.admission() { throw PatientRetrySpendPause(message: pause) }
+                        try Task.checkCancellation()
+                        attempt += 1
+                        continue
+                    }
                     if oversizedOnOpenCode {
                         let line = "\(providerLabel) chat request refused with HTTP 413 for \(model) on every attempt (\(attempt)/\(Self.oversizedBodyMaxAttempts), body \(Self.formatBytes(bodyBytes)))"
                         print("[OpenRouterService] \(line). Raw response: \(failure.message)")
@@ -94,6 +113,16 @@ extension OpenRouterService {
                             bodyBytes: bodyBytes, attempts: attempt, upstream: failure.message))
                     }
                     print("[OpenRouterService] HTTP \(failure.statusCode) error. Raw response: \(failure.message)")
+                    // Typed for the main conversational request only (the
+                    // text is the one it always was): the turn says it in
+                    // plain words (phone polish §5).
+                    if patient != nil, failure.statusCode == 429, !PatientRetry.isQuota(body: failure.body) {
+                        throw ProviderRateLimited(status: 429, attempts: attempt,
+                                                  technical: OpenRouterError.apiError("HTTP 429: \(failure.message)").localizedDescription)
+                    }
+                    if patient != nil, failure.statusCode == 402 {
+                        throw ProviderPaymentRequired(technical: OpenRouterError.apiError("HTTP 402: \(failure.message)").localizedDescription)
+                    }
                     // Only a recognised invalid-image 400 on an image-carrying
                     // request changes type (same description); everything
                     // else is thrown exactly as before.
@@ -119,6 +148,12 @@ extension OpenRouterService {
             } catch let error as OpenRouterError {
                 throw error
             } catch let error as ProviderImageRejection.Rejected {
+                throw error
+            } catch let error as PatientRetrySpendPause {
+                throw error
+            } catch let error as ProviderRateLimited {
+                throw error
+            } catch let error as ProviderPaymentRequired {
                 throw error
             } catch {
                 lastError = error
@@ -162,7 +197,9 @@ extension OpenRouterService {
         return ChatHTTPFailure(
             statusCode: response.statusCode,
             message: message,
-            retryAfter: retryAfterDelay(from: response)
+            retryAfter: retryAfterDelay(from: response),
+            rawRetryAfter: PatientRetry.rawRetryAfter(response.value(forHTTPHeaderField: "Retry-After")),
+            body: Data(data.prefix(4_096))
         )
     }
 

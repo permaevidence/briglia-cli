@@ -45,13 +45,21 @@ struct Doctor: AsyncParsableCommand {
         }
         let findings = UnleasedInstances.findings(registryPaths: registryPaths, defaultData: paths.root.deletingLastPathComponent().deletingLastPathComponent(),
                                                   defaultLeases: paths.root.deletingLastPathComponent().appendingPathComponent("members"))
-        for f in findings {
-            switch f.kind {
-            case .unleased: lines.append("  ✖ running without coordination: \(f.profile) — " + UnleasedInstances.message)
-            case .uncheckable(let why): lines.append("  ✖ instance lock of \(f.profile) cannot be checked: \(why) — make it readable and writable by you (chmod 600)")
-            }
-        }
+        let presence = AssistantRegistry.presence(registryPaths)
+        for f in findings { lines.append(unleasedLine(f, registry: presence)) }
         return lines
+    }
+
+    /// One finding's line (phone polish §3c). With no assistants registry
+    /// there is no coordination to join: a Briglia running without an
+    /// assistant lease is the ordinary single assistant, not a problem. An
+    /// unreadable registry or a lock that cannot be checked still is.
+    static func unleasedLine(_ f: UnleasedInstances.Finding, registry: AssistantRegistry.Presence) -> String {
+        switch f.kind {
+        case .unleased where registry == .absent: return "  · running (one assistant): \(f.profile)"
+        case .unleased: return "  ✖ running without coordination: \(f.profile) — " + UnleasedInstances.message
+        case .uncheckable(let why): return "  ✖ instance lock of \(f.profile) cannot be checked: \(why) — make it readable and writable by you (chmod 600)"
+        }
     }
 
     func run() async throws {

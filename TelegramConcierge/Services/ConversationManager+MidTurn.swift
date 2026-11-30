@@ -961,6 +961,8 @@ extension ConversationManager {
                 turnStartDate: turnStartDate,
                 salvageRunId: runId
             )
+            // Phone polish §5: a real model result clears the diagnostic.
+            lastModelError = nil
             try Task.checkCancellation()
             
             guard activeRunId == runId else {
@@ -1190,7 +1192,11 @@ extension ConversationManager {
             // a retry is needed. The text includes enough detail to diagnose
             // common cases (rate limit, network, provider outage) without
             // leaking internal stack details.
-            var errText = "❌ Something went wrong: \(error.localizedDescription). Send another message to retry."
+            // Phone polish §5: typed failures in plain words (the technical
+            // text stays in the log, `error` and `/status`); every other
+            // failure keeps today's text.
+            var errText = Self.turnFailureText(error)
+            lastModelError = (Date(), String(error.localizedDescription.prefix(300)))
             let nativePartial = partialInteractions.contains { $0.assistantMessage.responsesReplay != nil }
             if !partialInteractions.isEmpty && !nativePartial {
                 errText += " The work done so far (\(partialInteractions.count) operation\(partialInteractions.count == 1 ? "" : "s")) has been saved."
@@ -1233,6 +1239,21 @@ extension ConversationManager {
         }
     }
     
+    /// The reply of a failed turn (phone polish §5). Only typed outcomes are
+    /// worded differently: the main request still rate limited after the
+    /// patient attempt, an HTTP 402, and a spend pause found just before the
+    /// patient attempt. Everything else is today's text.
+    nonisolated static func turnFailureText(_ error: Error) -> String {
+        if let limited = error as? ProviderRateLimited {
+            return "⏳ The AI provider is busy right now and didn't answer after \(limited.attempts) tries. Send your message again in a minute. Details: /status"
+        }
+        if error is ProviderPaymentRequired {
+            return "💳 The AI provider says there are no credits left on the account. Details: /status"
+        }
+        if let pause = error as? PatientRetrySpendPause { return pause.message }
+        return "❌ Something went wrong: \(error.localizedDescription). Send another message to retry."
+    }
+
     /// True for any error representing user/Task cancellation (/stop). URLSession
     /// surfaces cancellation of an in-flight request as `URLError.cancelled`
     /// rather than `CancellationError`, so both must route to the salvage path —

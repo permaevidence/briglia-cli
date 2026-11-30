@@ -209,6 +209,13 @@ final class TerminalSession {
         }
     }
 
+    /// The daemon's log form of a status: without a trailing
+    /// "(Last check: …)", so a new check time alone is not a new line.
+    nonisolated static func daemonStatusLine(_ status: String) -> String {
+        guard status.hasSuffix(")"), let open = status.range(of: " (Last check: ", options: .backwards) else { return status }
+        return String(status[..<open.lowerBound])
+    }
+
     private func printWelcome() {
         let name = KeychainHelper.load(key: KeychainHelper.userNameKey)
         let greeting = name.flatMap { $0.isEmpty ? nil : "Hi \($0)! " } ?? ""
@@ -234,7 +241,11 @@ final class TerminalSession {
 
         guard !headless else {
             // Daemon: status only; message traffic is on Telegram.
+            // Logged on changes of state only: the poll loop rewrites the
+            // status with the time of every check ("Listening... (Last
+            // check: …)"), which used to print a line per second.
             manager.$statusMessage
+                .map(Self.daemonStatusLine)
                 .removeDuplicates()
                 .receive(on: mainScheduler)
                 .sink { print("· \($0)") }

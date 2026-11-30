@@ -376,7 +376,8 @@ extension OpenRouterService {
         print("[OpenRouterService] Sending request to \(context.providerLabel) (\(context.model)) with \(apiMessages.count) messages")
         let (data, _) = try await sendChatRequestWithRetry(
             request, providerLabel: context.providerLabel, model: context.model,
-            silenceRetryLimit: context.silenceTimeoutRetryLimit
+            silenceRetryLimit: context.silenceTimeoutRetryLimit,
+            patient: context.subscriptionGeneration == nil && context.siwc == nil ? conversation.patientRetry : nil
         )
         return try adapter.decodeResponse(data)
     }

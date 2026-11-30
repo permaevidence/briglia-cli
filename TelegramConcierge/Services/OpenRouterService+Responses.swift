@@ -241,6 +241,8 @@ extension OpenRouterService {
         adapter.diagnosticsTailCount = (conversation.tailSystemMessage?.isEmpty == false ? 1 : 0)
             + (conversation.tailUserMessage?.isEmpty == false ? 1 : 0) + (ambient == nil ? 0 : 1)
         adapter.diagnosticsAmbientRole = ambient == nil ? nil : AmbientStatus.role(for: context)
+        // Phone polish §4: never on the subscription or Sign in with ChatGPT.
+        if context.subscriptionGeneration == nil, context.siwc == nil { adapter.patientRetry = conversation.patientRetry }
         return try await adapter.send(input: input, tools: conversation.tools, receipt: receipt)
     }
 

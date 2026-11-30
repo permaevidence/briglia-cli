@@ -21,6 +21,10 @@ struct PreparedConversation {
     /// Filled by the request builders with the images this request actually
     /// transmitted (ImageRejectionRecovery). nil = not recorded.
     var imageLog: TransmittedImageLog? = nil
+    /// Phone polish §4: set only on the main agent's conversational rounds
+    /// (`generateResponseWithTools`); never on a context, so no copy of a
+    /// context carries it elsewhere. nil everywhere else.
+    var patientRetry: PatientRetry? = nil
 }
 
 /// Immutable configuration for one existing generateResponse invocation and all

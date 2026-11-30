@@ -1199,6 +1199,10 @@ extension ConversationManager {
         // obligations; the hidden test setting announces itself first.
         if let background = await backgroundStatusSection() { contextLine += "\n" + background }
         if let paused = statusSpendPauseLine() { contextLine += "\n" + paused }
+        if let failed = lastModelError {
+            let formatter = DateFormatter(); formatter.dateFormat = "HH:mm"
+            contextLine += "\nLast model error: \(formatter.string(from: failed.at)) \(failed.text)"
+        }
         contextLine += "\n" + (await archiveModeStatusLine())
         // Security (auto-update plan, Phase 0): read-only; the host check
         // runs in the background at most every 6 h, /status never waits.

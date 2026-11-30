@@ -1449,7 +1449,8 @@ actor OpenRouterService {
         lane: AffinityLane,
         imageLog: TransmittedImageLog? = nil,
         persona: PromptPersona? = nil,
-        editingRun: EditingRun? = nil
+        editingRun: EditingRun? = nil,
+        patientRetry: PatientRetry? = nil
     ) async throws -> LLMResponse {
         guard execution != nil || isCustomEndpoint || !apiKey.isEmpty else {
             throw OpenRouterError.notConfigured
@@ -1485,6 +1486,7 @@ actor OpenRouterService {
             persona: persona, editing: context.editing
         )
         conversation.imageLog = imageLog
+        conversation.patientRetry = patientRetry
         let response: LLMResponse
         do {
             response = context.wireProtocol == .responses

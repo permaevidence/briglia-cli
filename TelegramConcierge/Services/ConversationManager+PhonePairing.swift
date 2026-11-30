@@ -89,7 +89,11 @@ extension ConversationManager {
             configuration.blobHosts = nil
             // (Stage S11) The push endpoint: production only (none until
             // the Worker exists).
-            configuration.pushEndpoint = PhoneDelivery.productionPushEndpoint.flatMap { try? BlobEndpoint(url: $0) }
+            // (Phone polish §2) The release's Worker, or the owner's own
+            // setting on this computer, revalidated here.
+            let push = PhoneDelivery.pushChoice(in: StoragePaths.dataRoot)
+            configuration.pushEndpoint = push.endpoint
+            configuration.pushSource = push.label
             return configuration
         }
         let canonical = Set(lab.compactMap { try? RelayEndpoint(loopback: $0).text })
@@ -103,11 +107,7 @@ extension ConversationManager {
 
     /// The relay addresses a new pairing code names when no phone is
     /// paired yet (with one paired, the saved addresses: the host decides).
-    private var phonePairingDefaultRelays: [String] {
-        if let forced = Self.phonePairingRelaysForTesting { return forced }
-        let lab = Self.phoneLabRelays()
-        return lab.isEmpty ? LinkRelays.defaults : lab
-    }
+    private var phonePairingDefaultRelays: [String] { phoneDefaultRelays }
 
     // MARK: Names
 

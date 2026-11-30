@@ -700,6 +700,7 @@ enum PhoneDoctor {
         line += "; push: " + (endpoint == "none" ? "no push service configured in this build" : endpoint)
         line += ", \(max(number("registrations"), 0)) phone(s) registered, \(number("pings")) ping(s) sent"
         if number("ping_failures") > 0 { line += ", \(number("ping_failures")) failed" }
+        if number("registrations_unpingable") > 0 { line += ", \(number("registrations_unpingable")) registration(s) not in the Worker's format (no ping sent for them)" }
         if let ok = delivery["last_ping_ok"] as? Bool { line += ok ? ", the last one accepted" : ", the last one refused or unreachable" }
         out.append(Finding(text: line, kind: .note))
         return out

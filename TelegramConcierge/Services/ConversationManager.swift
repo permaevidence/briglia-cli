@@ -274,6 +274,9 @@ class ConversationManager: ObservableObject {
     /// `label` is the display form (`toolLogLabel`): the tool name, or for
     /// Agent calls the subagent's role and description (plan §16.2).
     var currentTurnToolLog: [(id: String, name: String, label: String, startedAt: Date, failed: Bool)] = []
+    /// Phone polish §5: the technical text of the last failed turn, for
+    /// `/status` (bounded); cleared by the next successful model result.
+    var lastModelError: (at: Date, text: String)?
     /// Whether the current log belongs to an actively-running turn or the
     /// most recently completed one. /status uses this to label its output.
     var currentTurnLogIsActive: Bool = false

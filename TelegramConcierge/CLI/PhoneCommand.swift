@@ -15,7 +15,7 @@ struct PhoneCommand: AsyncParsableCommand {
         shouldDisplay: false
     )
 
-    @Argument(help: "pair | list | status | unpair <name or id> | reset | relays [list | add <wss URL> | remove <wss URL> | reset] | blobs [list | add <https URL> | remove <https URL> | reset]")
+    @Argument(help: "pair | list | status | unpair <name or id> | reset | relays [list | add <wss URL> | remove <wss URL> | reset] | blobs [list | add <https URL> | remove <https URL> | reset] | push [show | set <https URL> | reset]")
     var action: String = "list"
 
     @Argument(help: "For unpair: the phone's name or id. For blobs: list, add, remove or reset, and the host's address")
@@ -115,8 +115,10 @@ struct PhoneCommand: AsyncParsableCommand {
             try Self.blobs(phone, directory: StoragePaths.dataRoot)
         case "relays":
             try Self.relays(phone)
+        case "push":
+            try Self.push(phone, directory: StoragePaths.dataRoot)
         default:
-            print("Usage: briglia phone pair | list | unpair <name or id> [--erase] | reset | relays [list | add <url> | remove <url> | reset] | blobs [list | add <url> | remove <url> | reset]")
+            print("Usage: briglia phone pair | list | unpair <name or id> [--erase] | reset | relays [list | add <url> | remove <url> | reset] | blobs [list | add <url> | remove <url> | reset] | push [show | set <url> | reset]")
             throw ExitCode(2)
         }
     }
@@ -193,6 +195,50 @@ struct PhoneCommand: AsyncParsableCommand {
             throw ExitCode(1)
         }
         print(own.isEmpty ? "Your file hosts: none (the default list is used)." : "Your file hosts: \(own.joined(separator: ", "))")
+    }
+
+    /// `briglia phone push …` (phone polish §2): where this computer sends
+    /// the content-free wake-up pings. The release's Worker by default; the
+    /// owner may name another one here (local configuration only: no phone
+    /// request and no chat command sets it). A running Briglia reads it the
+    /// next time its phone link starts.
+    static func push(_ words: [String], directory: URL) throws {
+        let verb = words.first ?? "show"
+        func show() {
+            let choice = PhoneDelivery.pushChoice(in: directory)
+            print("Wake-up pings go to: \(choice.endpoint?.base ?? "nowhere") (\(choice.label))")
+        }
+        switch verb {
+        case "show":
+            guard words.count <= 1 else { break }
+            show()
+            return
+        case "set":
+            guard words.count == 2, let endpoint = PhoneDelivery.pushEndpoint(words[1]) else {
+                print("Give the push service's address: https, a host name, no path, no port but 443. For example: briglia phone push set https://push.example.org")
+                throw ExitCode(2)
+            }
+            do { try PhoneDelivery.savePushOverride(endpoint.base, in: directory) } catch {
+                print("The setting could not be saved: \(error.localizedDescription)")
+                throw ExitCode(1)
+            }
+            show()
+            print("A running Briglia uses it from the next start of its phone link (restart Briglia to apply it now).")
+            return
+        case "reset":
+            guard words.count == 1 else { break }
+            do { try PhoneDelivery.savePushOverride(nil, in: directory) } catch {
+                print("The setting could not be removed: \(error.localizedDescription)")
+                throw ExitCode(1)
+            }
+            show()
+            print("A running Briglia uses it from the next start of its phone link (restart Briglia to apply it now).")
+            return
+        default:
+            break
+        }
+        print("Usage: briglia phone push [show | set <https URL> | reset]")
+        throw ExitCode(2)
     }
 
     /// What the wait makes of the assistant's status.
