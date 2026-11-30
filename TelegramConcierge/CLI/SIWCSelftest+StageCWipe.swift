@@ -59,6 +59,19 @@ extension SIWCSelftest {
                                            others: [], probe: probe, paths: f.paths), shareLocked: false, into: &result)
             c.check("WF2 wipe facts: no SIWC login found → not signedOut (a successful no-op is not a sign-out), no failure",
                     !result.signedOut && result.failures.isEmpty && probe.revoked.isEmpty)
+            // A store that still holds a record, already signed out (its
+            // tombstone): the step retires and removes it, and still
+            // signed nobody out.
+            let g = fixture("wipe-facts-retired")
+            _ = try await signIn(g.machine, g.paths, clientId: "oaiappWipeR", new: true, tokens: tokens("wr"))
+            _ = try await g.machine.tombstone("oaiappWipeR")
+            let retiredProbe = WipeProbe()
+            var retired = SIWCWipe.Result()
+            await SIWCWipe.run(wipeContext(root, multi: false, isExtra: false, scopeOwn: false, own: g.machine, machine: g.machine,
+                                           others: [], probe: retiredProbe, paths: g.paths), shareLocked: false, into: &retired)
+            c.check("WF2b wipe facts: a store holding only an already signed-out record → not signedOut; its files removed",
+                    !retired.signedOut && retired.failures.isEmpty && !FileManager.default.fileExists(atPath: g.machine.tokenFile.path),
+                    "signedOut \(retired.signedOut) failures \(retired.failures)")
         }
         do {
             let f = fixture("wipe-facts-active")
