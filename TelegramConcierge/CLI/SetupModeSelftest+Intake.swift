@@ -71,6 +71,28 @@ extension MidturnHarness {
               events.items == ["failure", "success"], "\(events.items)")
         ProviderReadiness.armAlerts(false)
         ProviderReadiness.alertEventForTesting = nil
+
+        // The wire harness's reviewed exception (option A): OpenRouter
+        // selected, no key stored, a key held only in the service's memory.
+        // Refused before anything is sent. (The intercept stops any request
+        // that would get further, so a regression never reaches the network.)
+        smRemoveProvider()
+        try KeychainHelper.save(key: KeychainHelper.llmProviderKey, value: LLMProvider.openRouter.rawValue)
+        let service = OpenRouterService()
+        await service.configure(apiKey: "synthetic-in-memory-key")
+        let intercepted = SMFlag(false)
+        WireInterceptForTesting.handler = { _, _ in intercepted.on = true }
+        defer { WireInterceptForTesting.handler = nil }
+        let scratch = FileManager.default.temporaryDirectory
+        var notReady = false
+        do {
+            _ = try await service.generateResponse(messages: [user("a question")], imagesDirectory: scratch, documentsDirectory: scratch,
+                                                   turnStartDate: Date(), textOnlyOverride: false, lane: .main)
+        } catch is ProviderNotReady { notReady = true } catch {}
+        check("SX33 OpenRouter selected with no key stored (a key only in memory): refused before any request is sent",
+              notReady && !intercepted.on, "notReady \(notReady) intercepted \(intercepted.on)")
+        WireInterceptForTesting.handler = nil
+        try configureProvider()
     }
 
     /// A Briglia in full mode whose settings were hand edited to no provider:
