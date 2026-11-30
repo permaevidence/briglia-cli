@@ -144,8 +144,8 @@ BREAKS = [
     # ---- the wipe's outcome facts and its line, end to end (round-9 notes)
     ("PB41 the default-scope legacy sign-out counts a store with no login as signed out", "WL13", SHARING,
      "        if others.isEmpty {\n            do { if let state = try store.read() { try await store.logout(); if state.credential != nil { result.outcome.legacySignedOut = true } } }", "        if others.isEmpty {\n            do { if let state = try store.read() { try await store.logout(); _ = state; result.outcome.legacySignedOut = true } }", "multi:setupwipe"),
-    ("PB42 the SIWC step reports signed out when no login was found", "WF2", SIWCLIFE,
-     "        if !tombstones.isEmpty { result.signedOut = true }\n", "        result.signedOut = true\n", "siwc:c-wipe"),
+    ("PB42 the SIWC step reports signed out when the store held no live login", "WF2b", SIWCLIFE,
+     "        if hadLogin, !tombstones.isEmpty { result.signedOut = true }\n", "        _ = hadLogin; if !tombstones.isEmpty { result.signedOut = true }\n", "siwc:c-wipe"),
     ("PB43 the SIWC step reports the selection cleared whenever the clear returns", "WF1", SIWCLIFE,
      "            if wasActive, !activeSIWCRuntime(KeychainHelper.loadSnapshot()) { result.selectionCleared = true }\n",
      "            _ = wasActive; result.selectionCleared = true\n", "siwc:c-wipe"),
