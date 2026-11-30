@@ -39,6 +39,7 @@ struct GPTProfileSelftest: AsyncParsableCommand {
             "ada.applyPatchEnabled": false, "ada.shortcutsEnabled": false,
             KeychainHelper.serviceKeysMetadataDefaultsKey: Data("[]".utf8)
         ], forName: UserDefaults.argumentDomain)
+        ASFixtures.ensureReadyStore()   // (phone polish Part B: the backstop reads the stored settings)
         let t = CPTest(fixtures: fixtureDir, only: only.map { Set($0.split(separator: ",").map(String.init)) })
         await Self.battery(t)
         print("GPT profile selftest: \(t.total - t.failures)/\(t.total) passed")

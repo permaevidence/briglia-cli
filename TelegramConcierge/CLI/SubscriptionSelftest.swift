@@ -33,6 +33,7 @@ struct SubscriptionSelftest: AsyncParsableCommand {
     func run() async throws {
         AdaCLI.prepareIO()
         guard adaCLIVersion.hasSuffix("-dev") else { throw ValidationError("Development build required") }
+        ASFixtures.ensureReadyStore()   // (phone polish Part B: the backstop judges stored settings; this battery has none)
         if let worker {
             let store = SubscriptionAuthStore(directory: URL(fileURLWithPath: worker))
             let generation = try store.read()!.generation

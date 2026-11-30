@@ -17,6 +17,7 @@ struct SummaryBoundsSelftest: AsyncParsableCommand {
 
     func run() async throws {
         guard adaCLIVersion.hasSuffix("-dev") else { throw ValidationError("Needs a development build") }
+        ASFixtures.ensureReadyStore()   // (phone polish Part B: the backstop judges stored settings; this battery has none)
         var total = 0, failures = 0
         func check(_ name: String, _ value: Bool, _ detail: String = "") {
             total += 1

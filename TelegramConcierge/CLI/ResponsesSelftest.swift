@@ -56,6 +56,7 @@ struct ResponsesSelftest: AsyncParsableCommand {
         for (key, dir) in [("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "data"), ("XDG_CACHE_HOME", "cache")] {
             setenv(key, root.appendingPathComponent(dir).path, 1)
         }
+        ASFixtures.ensureReadyStore()   // (phone polish Part B: the backstop judges stored settings; this scratch store has none)
         UserDefaults.standard.setVolatileDomain([
             "ada.applyPatchEnabled": false, "ada.shortcutsEnabled": false,
             KeychainHelper.serviceKeysMetadataDefaultsKey: Data("[]".utf8)

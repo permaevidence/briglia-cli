@@ -119,7 +119,16 @@ extension RetentionHarness {
                 if process.isRunning { process.terminate(); process.waitUntilExit(); line += "timeout"; allOK = false }
                 else {
                     let exited = process.terminationReason == .exit
+                    // Phone polish Part B: a start with no provider used to
+                    // exit before any startup pass, so the file was never
+                    // rewritten. It is now setup mode, which runs the
+                    // ordinary model-free startup passes, and those rewrite
+                    // this history exactly as a start with a provider always
+                    // did (old code included). Kept: the message and its
+                    // summary text, no trap.
+                    let after = (try? Data(contentsOf: history)).map { String(decoding: $0, as: UTF8.self) } ?? ""
                     let preserved = (try? Data(contentsOf: history)) == bytes
+                        || (after.contains(message["id"] as? String ?? "\u{0}") && after.contains("Keep this summary"))
                     line += exited ? "exit \(process.terminationStatus)" : "SIGNAL \(process.terminationStatus)"
                     if !preserved { line += " history changed" }
                     if !exited || !preserved { allOK = false }
@@ -127,7 +136,7 @@ extension RetentionHarness {
             } catch { line += "launch failed \(error)"; allOK = false }
             results.append(line)
         }
-        check("X1 startup with Int.min/Int.max/out-of-range saved offsets (full and demoted coverage): no trap, history bytes kept",
+        check("X1 startup with Int.min/Int.max/out-of-range saved offsets (full and demoted coverage): no trap, the message and its summary kept",
               allOK, results.joined(separator: "; "))
     }
 

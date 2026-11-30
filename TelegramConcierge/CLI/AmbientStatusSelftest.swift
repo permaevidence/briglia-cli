@@ -196,14 +196,16 @@ enum ASFixtures {
 
     /// The final serialized body of one request, aborted before any transport.
     /// Phone polish Part B (test setup): every model request passes the
-    /// readiness backstop, which reads the STORED settings, not the explicit
-    /// context these captures build. A scratch store with no usable provider
-    /// gets a keyless local server (ready without any key), so no key is
-    /// stored and the captured requests stay those of their own contexts.
+    /// readiness backstop, which judges the STORED settings, not the explicit
+    /// context these captures build. When the store has no usable provider,
+    /// the backstop is shown a keyless local server instead (ready without
+    /// any key) through its test seam; no store is written, and the captured
+    /// requests stay those of their own contexts.
     static func ensureReadyStore() {
-        guard ProviderReadiness.problem(stored: KeychainHelper.loadSnapshot()) != nil else { return }
-        try? KeychainHelper.saveBatch([KeychainHelper.llmProviderKey: LLMProvider.lmStudio.rawValue,
-                                       KeychainHelper.lmStudioModelKey: "synthetic-ready-local-model"])
+        guard ProviderReadiness.backstopSettingsForTesting == nil,
+              ProviderReadiness.problem(stored: KeychainHelper.loadSnapshot()) != nil else { return }
+        ProviderReadiness.backstopSettingsForTesting = [KeychainHelper.llmProviderKey: LLMProvider.lmStudio.rawValue,
+                                                        KeychainHelper.lmStudioModelKey: "synthetic-ready-local-model"]
     }
 
     static func capture(_ service: OpenRouterService, _ conversation: PreparedConversation,
