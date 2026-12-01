@@ -36,11 +36,17 @@ while the switch can run passes `beginSwitchSensitive()` (commands from every
 channel, recognised on the trimmed first word as dispatch does; Telegram taps,
 including a managed-bot confirmation and its follow-up; the app and terminal
 stop; the menu's Assistants actions; a managed-bot creation for its whole run;
-the poll loop's bot switch, token rotation and charge settlement). It refuses
-while the switch runs and is otherwise counted; the switch does not start
-while the count is non-zero. The settings writer and the restore gate hold
-against the switch in both orders as before. Message intake keeps the
-setup-mode behaviour by design. The credentials are refreshed first, then
+the poll loop's bot switch, token rotation and charge settlement, and the
+detached cost lookup it starts, for that lookup's whole run; `/status`'s spend
+line; a phone link reset). It refuses while the switch runs and is otherwise
+counted; the switch does not start while the count is non-zero. `/status`
+still answers during the switch, without its spend line (reading the charge
+ledger repairs records). The settings writer refuses during the switch under
+its token before any durable preparation (invalidation flush, staging,
+identity reservation), and the switch does not start while the token is
+held; the restore gate holds against the switch in both orders as before.
+Message intake keeps the setup-mode behaviour by design; a command from a new
+channel still records that channel as the latest one. The credentials are refreshed first, then
 the skipped steps run in normal boot order and the kept recovery data is
 executed.
 
