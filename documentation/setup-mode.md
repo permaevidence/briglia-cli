@@ -26,8 +26,10 @@ is nothing to summarize. `/status` and `briglia doctor` say setup mode.
 settings commit, or after two poll-loop looks about a second apart for a
 hand edit. While it runs (`.starting`) messages keep the setup behaviour
 and `/restart`, `/upgrade`, `/deleteuserdata`, Mind restore, `/prune` and
-settings commits wait or refuse; so do the settings commands (`/model`,
-`/provider`, `/effort` and the like, from Telegram, the app or the terminal). The credentials are refreshed first, then
+settings commits wait or refuse; so does every other command (from
+Telegram, its buttons, the app, the phone or the terminal) except `/status`,
+`/commands` and `/prune`, which answers with the setup-mode text. The switch
+itself waits for a command already running to finish. The credentials are refreshed first, then
 the skipped steps run in normal boot order and the kept recovery data is
 executed.
 
@@ -51,8 +53,9 @@ assistant's ChatGPT selection leave a running Briglia unable to answer
 (`/status` and doctor say to restart it); a ChatGPT sign-out that leaves
 the settings ready keeps today's sign-in errors. `/deleteuserdata` adds one
 line saying which happened: "signed out" only when a live login was signed
-out, "no longer uses the shared login" only when a usable shared login stays
-for the other assistants, and nothing when no login was found. In full mode
+out, "no longer uses the shared login" only when this assistant used the
+shared login and it stays usable for the other assistants, and nothing when
+no login was found. In full mode
 the alert a refused request opens clears at the poll loop's look once the
 settings are ready again.
 
