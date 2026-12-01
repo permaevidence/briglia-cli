@@ -47,6 +47,7 @@ WRITERSIWC = S + "Settings/SettingsWriter+SIWC.swift"
 SHARING = S + "SubscriptionSharing.swift"
 SIWCLIFE = S + "SIWC/SIWCLifecycle.swift"
 ORSERVICE = S + "OpenRouterService.swift"
+MANAGEDBOTS = S + "ConversationManager+ManagedBots.swift"
 COMMAND = "__setup-mode-selftest"
 
 # (label, the check that must fail, file, old, new, section or "scan")
@@ -192,11 +193,11 @@ BREAKS = [
      "        if let paid = error as? ProviderPaymentRequired {\n            return \"💳 \" + paid.technical\n", "mw:polish"),
     # Codex Part B round 2 corrections.
     ("PB59 commands outside the settings-token list run while .starting (R2-1)", "SX38", CONTROL,
-     "        if runMode == .starting, text.hasPrefix(\"/\"), !Self.commandsDuringStarting.contains(token) {\n",
-     "        if runMode == .starting, text.hasPrefix(\"/\"), !Self.commandsDuringStarting.contains(token), false {\n", "switch"),
+     "        if isCommand, !Self.commandsDuringStarting.contains(token) {\n",
+     "        if isCommand, !Self.commandsDuringStarting.contains(token), false {\n", "switch"),
     ("PB60 the switch starts while a command is in progress (R2-1)", "SX41", SETUP,
-     "        if browserSettingsCommandIngress > 0 { return \"a command is in progress\" }\n",
-     "        _ = browserSettingsCommandIngress\n", "switch"),
+     "        if switchSensitiveWork > 0 { return \"a command or another change is in progress\" }\n",
+     "        _ = switchSensitiveWork\n", "switch"),
     ("PB61 the SIWC kept fact counts token presence, not usability (R2-2)", "WF7", SIWCLIFE,
      "              store.usability(record, registration: registration, key: try? store.integrityKey(create: false)) == .usable else { return }\n        result.loginKept = true\n",
      "              record.tokens != nil else { return }\n        _ = registration\n        result.loginKept = true\n", "siwc:c-wipe"),
@@ -206,6 +207,25 @@ BREAKS = [
     ("PB63 the legacy kept fact ignores an own-scope selection (R2-2)", "WL18", SHARING,
      "        let selectionWasShared = !(AssistantProfile.isExtra && scope() == .own)\n",
      "        let selectionWasShared = true\n", "multi:setupwipe"),
+    # Codex Part B round 3 corrections (the switch's one admission).
+    ("PB64 the switch's one admission never refuses (the choke point)", "SX42", SETUP,
+     "        guard runMode != .starting else { return false }\n        switchSensitiveWork += 1\n",
+     "        switchSensitiveWork += 1\n", "switch"),
+    ("PB65 the app stop button is admitted but not counted (the switch may start under it)", "SX44", CHANNELS,
+     "        guard beginSwitchSensitive() else { return Self.startingRefusal }\n        defer { endSwitchSensitive() }\n",
+     "        if runMode == .starting { return Self.startingRefusal }\n", "switch"),
+    ("PB66 commands are recognised on the raw text (leading whitespace slips past)", "SX42", CONTROL,
+     "        let isCommand = token.hasPrefix(\"/\")\n",
+     "        let isCommand = text.hasPrefix(\"/\")\n", "switch"),
+    ("PB67 the app stop button bypasses the switch's admission", "SX42", CHANNELS,
+     "        guard beginSwitchSensitive() else { return Self.startingRefusal }\n        defer { endSwitchSensitive() }\n",
+     "", "switch"),
+    ("PB68 a managed-bot creation is not admitted (starts while the switch runs)", "W1", MANAGEDBOTS,
+     "        guard beginSwitchSensitive() else { return false }\n        let manager = ownBotToken\n",
+     "        let manager = ownBotToken\n", "s4:switch"),
+    ("PB69 a Telegram tap is not admitted", "SX42", CONTROL,
+     "        guard beginSwitchSensitive() else {\n            try? await telegramService.answerCallbackQuery(id: query.id, text: Self.startingRefusal, showAlert: true)\n            return\n        }\n        defer { endSwitchSensitive() }\n",
+     "", "switch"),
 ]
 
 
@@ -232,6 +252,8 @@ def selftest(binary, workdir, section):
         cmd = [str(binary), "__multi-assistant-selftest", "--only", section.split(":", 1)[1]]
     elif section.startswith("siwc:"):
         cmd = [str(binary), "__siwc-selftest", "--only", section.split(":", 1)[1]]
+    elif section.startswith("s4:"):
+        cmd = [str(binary), "__stage4-selftest", "--only", section.split(":", 1)[1]]
     elif section.startswith("mw:"):
         cmd = [str(binary), "__midturn-wake-selftest", "--only", section.split(":", 1)[1]]
     else:
