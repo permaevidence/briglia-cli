@@ -109,10 +109,14 @@ final class S4FakeBotAPI: @unchecked Sendable {
 
     static func token(_ botId: Int64, _ n: Int = 1) -> String { "\(botId):AAsyntheticManagedBotToken\(n)_xxxxxxxxxxxx" }
 
+    /// Selftests: called with each method as it arrives (any thread).
+    var onMethod: ((String) -> Void)?
+
     func handle(_ request: URLRequest) -> (Data, URLResponse) {
         let url = request.url!
         let parts = url.path.split(separator: "/").map(String.init)
         let method = parts.last ?? ""
+        onMethod?(method)
         let tokenPart = parts.count >= 2 ? String(parts[parts.count - 2].dropFirst(3)) : ""
         var body = request.httpBody.flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] } ?? [:]
         if body.isEmpty, let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems {
@@ -202,6 +206,7 @@ final class Stage4Harness {
         if section("create") { await createSection() }
         if section("managed") { await managedSection() }
         if section("gates") { await gatesSection() }
+        if section("switch") { await switchSection() }
         if section("rotation") { await rotationSection() }
         if section("menu") { await menuSection() }
         if section("invariance") { await invarianceSection() }
@@ -593,6 +598,66 @@ final class Stage4Harness {
         check("B17 cancel with nothing pending says so", api.texts().contains { $0.contains("Nothing to cancel") })
         await m._testProcessUpdate(Self.update(17, ["text": "/newassistant retry now"]))
         check("B18 an option word plus text is treated as a name and validated", ManagedBots.loadPending()?.name == "retry now" || ManagedBots.loadPending() == nil)
+        _ = try? ManagedBots.savePending(nil)
+    }
+
+    // MARK: - The setup → full switch (phone polish Part B, Codex R3)
+
+    func switchSection() async {
+        removeExtras(keeping: ["health"])
+        let m = await freshManager()
+        // W1/W2: a claimed bot while the switch runs is kept, nothing is
+        // created; once the switch is over the creation runs.
+        await m._testProcessUpdate(Self.update(40, ["text": "/newassistant Switchy"]))
+        let p = ManagedBots.loadPending()
+        api.tokens[9201] = S4FakeBotAPI.token(9201)
+        m.runMode = .starting
+        await m._testProcessUpdate(Self.created(41, bot: 9201, username: p?.suggestedUsername ?? ""))
+        let started = m.startManagedBotCreationIfPossible()
+        check("W1 while the setup → full switch runs a claimed bot is kept and nothing is created",
+              !started && ManagedBots.loadPending()?.phase == .claimed && m.managedBotCreationTask == nil
+                && registry()?.record(p?.profileId ?? "") == nil && m.switchSensitiveWork == 0)
+        m.runMode = .full
+        m.startManagedBotCreationIfPossible()
+        await waitCreation(m)
+        check("W2 once the switch is over the creation runs", registry()?.record(p?.profileId ?? "")?.state == "active" && m.switchSensitiveWork == 0)
+        removeExtras(keeping: ["health"])
+        // W3: a creation already running holds the switch (counted) until it ends.
+        await m._testProcessUpdate(Self.update(42, ["text": "/newassistant Holder"]))
+        let p2 = ManagedBots.loadPending()
+        api.tokens[9202] = S4FakeBotAPI.token(9202)
+        let gate = AsyncGate()
+        ConversationManager.managedBotCreationHookForTesting = { await gate.wait() }
+        await m._testProcessUpdate(Self.created(43, bot: 9202, username: p2?.suggestedUsername ?? ""))
+        let whileRunning = m.switchSensitiveWork
+        gate.open()
+        await waitCreation(m)
+        ConversationManager.managedBotCreationHookForTesting = nil
+        check("W3 a running creation is counted by the switch's admission for its whole run",
+              whileRunning == 1 && m.switchSensitiveWork == 0 && registry()?.record(p2?.profileId ?? "")?.state == "active",
+              "while \(whileRunning) after \(m.switchSensitiveWork)")
+        removeExtras(keeping: ["health"])
+        // W4: an admitted confirmation is counted through its suspensions
+        // (the reply to the button) and its follow-up.
+        await m._testProcessUpdate(Self.update(44, ["text": "/newassistant Confirmy"]))
+        let p3 = ManagedBots.loadPending()
+        api.tokens[9203] = S4FakeBotAPI.token(9203)
+        await m._testProcessUpdate(Self.created(45, bot: 9203, username: "confirmy_own_bot"))
+        let seen = S4Counter()
+        api.onMethod = { method in if method == "answerCallbackQuery" { seen.set(ConversationManager.switchSensitiveWorkForTesting) } }
+        await m._testProcessUpdate(Self.callback(46, data: ManagedBots.confirmData(yes: true, requestId: p3?.requestId ?? 0, botId: 9203)))
+        api.onMethod = nil
+        await waitCreation(m)
+        check("W4 a confirmation tap is counted while it answers Telegram; its creation follows, then nothing is held",
+              (seen.value ?? 0) >= 1 && registry()?.record(p3?.profileId ?? "")?.state == "active" && m.switchSensitiveWork == 0,
+              "at the answer \(String(describing: seen.value)) after \(m.switchSensitiveWork)")
+        m.runMode = .starting
+        api.clear()
+        await m._testProcessUpdate(Self.callback(47, data: ManagedBots.confirmData(yes: true, requestId: 1, botId: 1)))
+        m.runMode = .full
+        check("W5 a tap while the switch runs is answered with the refusal and does nothing",
+              api.sent.contains { $0.method == "answerCallbackQuery" && ($0.body["text"] as? String ?? "") == ConversationManager.startingRefusal })
+        removeExtras(keeping: ["health"])
         _ = try? ManagedBots.savePending(nil)
     }
 
@@ -1072,4 +1137,12 @@ func ManagedBotAPI_sync<T>(_ body: @escaping () async throws -> T) throws -> T {
     Task.detached { do { result = .success(try await body()) } catch { result = .failure(error) }; sem.signal() }
     sem.wait()
     return try result.get()
+}
+
+/// A value set from a transport closure (any thread).
+final class S4Counter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _value: Int?
+    var value: Int? { lock.lock(); defer { lock.unlock() }; return _value }
+    func set(_ v: Int) { lock.lock(); _value = max(_value ?? 0, v); lock.unlock() }
 }

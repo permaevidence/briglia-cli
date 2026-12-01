@@ -135,6 +135,8 @@ extension MidturnHarness {
         if section("switch") { try await smAdmissionSection() }
         if section("switch") { try await smStartingSection() }
         if section("switch") { try await smCommandInProgressSection() }
+        if section("switch") { try await smSwitchTableSection() }
+        if section("switch") { try await smSwitchReverseSection() }
         if section("removal") { try await smRemovalSection() }
     }
 

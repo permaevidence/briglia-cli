@@ -90,9 +90,12 @@ final class TGFakeBotAPI: @unchecked Sendable {
     var files: [String: Data] = [:]
     var failingFiles: Set<String> = []
 
+    private var _answers: [String] = []
     var requests: [String] { lock.lock(); defer { lock.unlock() }; return _requests }
     var sent: [String] { lock.lock(); defer { lock.unlock() }; return _sent }
-    func clear() { lock.lock(); _requests = []; _sent = []; lock.unlock() }
+    /// The texts of answerCallbackQuery calls (kept apart from `sent`).
+    var answers: [String] { lock.lock(); defer { lock.unlock() }; return _answers }
+    func clear() { lock.lock(); _requests = []; _sent = []; _answers = []; lock.unlock() }
 
     func handle(_ request: URLRequest) -> (Data, URLResponse) {
         let url = request.url!
@@ -118,6 +121,10 @@ final class TGFakeBotAPI: @unchecked Sendable {
             let body = request.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
             lock.lock(); _requests.append("sendMessage"); _sent.append(body["text"] as? String ?? ""); lock.unlock()
             return reply(["ok": true, "result": ["message_id": 1, "date": 0, "chat": ["id": 424242, "type": "private"]]])
+        }
+        if method == "answerCallbackQuery" {
+            let body = request.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+            lock.lock(); _answers.append(body["text"] as? String ?? ""); lock.unlock()
         }
         lock.lock(); _requests.append(method); lock.unlock()
         return reply(["ok": true, "result": true])

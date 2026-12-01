@@ -218,14 +218,141 @@ extension MidturnHarness {
         let manager = await smManager(provider: false)
         await manager.startPolling()
         try configureProvider()
-        manager.browserSettingsCommandIngress += 1
+        manager.setupReadyLooks = Int.min / 2
+        let admitted = manager.beginSwitchSensitive()
         let refusedWhileBusy = manager.fullModeAdmissionRefusal(stored: KeychainHelper.loadSnapshot())
         let entered = await manager.enterFullMode()
-        manager.browserSettingsCommandIngress -= 1
+        if admitted { manager.endSwitchSensitive() }
         let afterwards = manager.fullModeAdmissionRefusal(stored: KeychainHelper.loadSnapshot())
-        check("SX41 the switch does not start while a command is in progress, and may once it finished",
-              refusedWhileBusy == "a command is in progress" && !entered && manager.runMode == .setup && afterwards == nil,
+        check("SX41 the switch does not start while admitted work is in progress, and may once it finished",
+              admitted && refusedWhileBusy != nil && !entered && manager.runMode == .setup && afterwards == nil,
               "\(refusedWhileBusy ?? "nil") entered \(entered) mode \(manager.runMode.rawValue) after \(afterwards ?? "nil")")
+        manager.stopPolling()
+        smRemoveProvider()
+    }
+
+    // MARK: Codex R3: the inventory walked during a held switch
+
+    /// Every durable thing a refused entry could touch: each file under this
+    /// selftest's data and config roots (logs left out), the settings store
+    /// and the preferences. Same process: `hashValue` is enough.
+    func smDurableDigest() -> [String: String] {
+        var out: [String: String] = [:]
+        for root in [StoragePaths.dataRoot, StoragePaths.configRoot] {
+            guard let walker = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey]) else { continue }
+            for case let url as URL in walker {
+                let path = url.path
+                if path.contains("/logs/") || path.hasSuffix(".log") { continue }
+                guard (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true else { continue }
+                let data = (try? Data(contentsOf: url)) ?? Data()
+                out["file:" + path] = "\(data.count):\(data.hashValue)"
+            }
+        }
+        for (key, value) in KeychainHelper.loadSnapshot() { out["setting:" + key] = "\(value.hashValue)" }
+        for (key, value) in Prefs.store.dictionaryRepresentation() { out["pref:" + key] = String(describing: value) }
+        return out
+    }
+
+    func smDigestChanges(_ before: [String: String], _ after: [String: String]) -> Set<String> {
+        Set(before.keys).union(after.keys).filter { before[$0] != after[$0] }
+    }
+
+    /// Every entry of the inventory that can run in this harness, during a
+    /// held switch: each is refused and writes nothing durable.
+    func smSwitchTableSection() async throws {
+        let api = TGFakeBotAPI()
+        let manager = await smManager(provider: false, api: api)
+        await manager.startPolling()
+        manager.pendingUserNameProposal = "Table Name"
+        let hold = SMFlag(true)
+        ConversationManager.fullModeHoldForTesting = { step in
+            guard step == "archive" else { return }
+            while hold.on { try? await Task.sleep(nanoseconds: 20_000_000) }
+        }
+        defer { ConversationManager.fullModeHoldForTesting = nil; hold.on = false }
+        try configureProvider()
+        manager.scheduleFullModeEntry()
+        _ = await waitUntil(timeout: 5) { manager.runMode == .starting }
+        // What changes on its own while nothing is done (the poll loop):
+        // reported, and never one of the files a row is about.
+        let quiet0 = smDurableDigest()
+        await smSettle(1.0)
+        let noise = smDigestChanges(quiet0, smDurableDigest())
+        let refusal = ConversationManager.startingRefusal
+        let effort = TelegramCommandMenu.encode(.effort(context: "table", level: "high")) ?? "x"
+        let rows: [(String, () async -> Bool)] = [
+            ("Telegram /spend", { await self.smTelegramText(manager, 7101, "/spend daily 3"); return api.sent.contains { $0.contains(refusal) } }),
+            ("Telegram leading space", { api.clear(); await self.smTelegramText(manager, 7102, " /spend daily 4"); return api.sent.contains { $0.contains(refusal) } }),
+            ("Telegram leading newline", { api.clear(); await self.smTelegramText(manager, 7103, "\n/keepsummaries 9"); return api.sent.contains { $0.contains(refusal) } }),
+            ("terminal leading tab", { (await manager.handleTerminalCommand("\t/setname confirm") ?? []).joined().contains(refusal) }),
+            ("terminal settings command, leading space", { (await manager.handleTerminalCommand(" /effort low") ?? []).joined().contains(refusal) }),
+            ("terminal /stop", { (await manager.handleTerminalCommand("/stop") ?? []).joined().contains(refusal) }),
+            ("app stop button", { await manager.stopFromApp() == refusal }),
+            ("Telegram button", {
+                api.clear()
+                let q: [String: Any] = ["id": "cb7104", "from": ["id": Self.tgChatId, "is_bot": false, "first_name": "Owner"], "data": effort,
+                                        "message": ["message_id": 7104, "date": 1_790_000_000, "chat": ["id": Self.tgChatId, "type": "private"]]]
+                let update = try! JSONDecoder().decode(TelegramUpdate.self, from: JSONSerialization.data(withJSONObject: ["update_id": 7104, "callback_query": q]))
+                await manager._testProcessPolledUpdate(update)
+                return api.answers.contains(refusal)
+            }),
+            ("menu assistant action", { !manager.admitAssistantsMenuOperation() }),
+            ("browser settings", { !(await manager.beginBrowserSettingsMutation()) }),
+            ("settings writer commit", { manager.admissionRefusal() == refusal }),
+            ("Mind restore", { !manager.beginMindRestore() }),
+            ("managed-bot creation start", { !manager.startManagedBotCreationIfPossible() && manager.managedBotCreationTask == nil }),
+        ]
+        var failed: [String] = []
+        for (name, row) in rows {
+            let before = smDurableDigest()
+            let refused = await row()
+            await smSettle(0.2)
+            let changed = smDigestChanges(before, smDurableDigest()).subtracting(noise)
+            if !refused || !changed.isEmpty { failed.append("\(name): refused \(refused) changed \(changed.sorted().prefix(4))") }
+        }
+        check("SX42 held switch: every inventory entry is refused and writes nothing durable (\(rows.count) rows; noise \(noise.count))",
+              failed.isEmpty && manager.pendingUserNameProposal == "Table Name", failed.joined(separator: " | "))
+        manager.pendingUserNameProposal = nil
+        hold.on = false
+        let full = await waitUntil(timeout: 10) { manager.runMode == .full }
+        check("SX43 after the table the switch ends in full mode", full)
+        manager.stopPolling()
+    }
+
+    /// The other order with real suspended work (not a raised counter): a
+    /// stop admitted in setup mode and suspended before its marker keeps the
+    /// switch from starting until it finished.
+    func smSwitchReverseSection() async throws {
+        let manager = await smManager(provider: false)
+        await manager.startPolling()
+        // Only this test starts the switch: the poll loop's own look never
+        // reaches its two ready looks here.
+        manager.setupReadyLooks = Int.min / 2
+        try configureProvider()
+        for (label, start) in [("SX44 app stop button", { @MainActor in _ = await manager.stopFromApp() }),
+                               ("SX45 terminal /stop", { @MainActor in _ = await manager.handleTerminalCommand("/stop") })] as [(String, @MainActor () async -> Void)] {
+            let hold = SMFlag(true), reached = SMFlag(false)
+            ConversationManager.stopCutoffInterleaveForTesting = {
+                reached.on = true
+                while hold.on { try? await Task.sleep(nanoseconds: 20_000_000) }
+            }
+            let setupBefore = manager.runMode == .setup
+            let stop = Task { @MainActor in await start() }
+            _ = await waitUntil(timeout: 5) { reached.on }
+            let refusedWhile = manager.fullModeAdmissionRefusal(stored: KeychainHelper.loadSnapshot())
+            let enteredWhile = await manager.enterFullMode()
+            hold.on = false
+            _ = await stop.value
+            ConversationManager.stopCutoffInterleaveForTesting = nil
+            // (Once the stop finished, the command's settings kick may start
+            // the switch by itself: correct, so the mode after is not asserted.)
+            check("\(label): admitted and suspended before its marker, the switch does not start; afterwards nothing holds it",
+                  setupBefore && reached.on && refusedWhile != nil && !enteredWhile && manager.switchSensitiveWork == 0,
+                  "setup before \(setupBefore) reached \(reached.on) refusal \(refusedWhile ?? "nil") entered \(enteredWhile) count \(manager.switchSensitiveWork)")
+        }
+        if manager.runMode == .setup { _ = await manager.enterFullMode() }
+        let full = await waitUntil(timeout: 10) { manager.runMode == .full }
+        check("SX46 with no work admitted the switch ends in full mode", full, manager.runMode.rawValue)
         manager.stopPolling()
         smRemoveProvider()
     }
