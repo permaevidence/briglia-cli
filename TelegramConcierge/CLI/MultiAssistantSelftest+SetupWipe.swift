@@ -87,6 +87,18 @@ extension ProfileHarness {
               && wbOwn["line"] as? String == SetupModeText.wipeSignedOutAndCleared && flag(wbOwn, "readyAfter") == false
               && wbOwn["ownSignedIn"] as? Bool == false, "\(wbOwn)")
 
+        // Codex R2-2, provenance: an own-scope extra whose own login is
+        // already gone, while the machine store still holds a usable login
+        // for others. Its cleared selection referred to its OWN login: no
+        // "shared login" fact, no added line.
+        _ = run(["--profile", "wb", "subscription", "scope", "own"])
+        setupWipeBind("wb", generation: g2, account: "acct-wl-own")
+        let ownGone = sharedProbe("wb", "wipe")
+        check("WL18 own-scope extra, own login absent, a usable machine login for others: cleared, not kept, no added line",
+              flag(ownGone, "legacySelectionCleared") == true && flag(ownGone, "legacySignedOut") == false
+              && flag(ownGone, "legacyLoginKept") == false && ownGone["line"] as? String == ""
+              && ownGone["storeSignedIn"] as? Bool == true, "\(ownGone)")
+
         // Default, no other sharer (every extra own): the machine store is
         // signed out and the binding kept (kind b, line 1).
         for name in (registryDoc()?.records.map(\.name) ?? []) where name != "default" {

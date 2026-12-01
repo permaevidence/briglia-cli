@@ -172,6 +172,26 @@ extension MidturnHarness {
         let refusedOnTelegram = await waitUntil(timeout: 5) { api.sent.contains { $0.contains(ConversationManager.startingRefusal) } }
         check("SX36 a Telegram /model while .starting is refused and writes nothing",
               refusedOnTelegram && KeychainHelper.load(key: KeychainHelper.openAICompatibleModelKey) == modelBefore, "\(api.sent)")
+        // Codex R2-1: commands outside the settings-token list, which write
+        // directly, refuse too and change nothing.
+        let dailyBefore = KeychainHelper.load(key: KeychainHelper.openRouterToolSpendLimitDailyUSDKey)
+        let spend = (await manager.handleTerminalCommand("/spend daily 1") ?? []).joined(separator: "\n")
+        check("SX38 /spend while .starting is refused and the limit is unchanged",
+              spend.contains(ConversationManager.startingRefusal)
+              && KeychainHelper.load(key: KeychainHelper.openRouterToolSpendLimitDailyUSDKey) == dailyBefore, spend)
+        manager.pendingUserNameProposal = "Starting Name"
+        let nameBefore = KeychainHelper.load(key: KeychainHelper.userNameKey)
+        let setName = (await manager.handleTerminalCommand("/setname confirm") ?? []).joined(separator: "\n")
+        check("SX39 /setname confirm while .starting is refused: the proposal stays pending, the name unchanged",
+              setName.contains(ConversationManager.startingRefusal) && manager.pendingUserNameProposal == "Starting Name"
+              && KeychainHelper.load(key: KeychainHelper.userNameKey) == nameBefore, setName)
+        manager.pendingUserNameProposal = nil
+        let keepBefore = KeepSummariesSetting.current()
+        let keep = (await manager.handleTerminalCommand("/keepsummaries 7") ?? []).joined(separator: "\n")
+        let status = (await manager.handleTerminalCommand("/status") ?? []).joined(separator: "\n")
+        check("SX40 /keepsummaries while .starting is refused (setting unchanged); read-only /status still answers",
+              keep.contains(ConversationManager.startingRefusal) && KeepSummariesSetting.current() == keepBefore
+              && !status.contains(ConversationManager.startingRefusal) && !status.isEmpty, keep)
         let monitor = await manager.upgradeBusyReason(initiating: false)
         check("SX28 the upgrade monitor finds Briglia busy while .starting", monitor == "startup setup", monitor ?? "nil")
         let prune = (await manager.handleTerminalCommand("/prune") ?? []).joined(separator: "\n")
@@ -189,5 +209,24 @@ extension MidturnHarness {
         let full = await waitUntil(timeout: 10) { manager.runMode == .full }
         check("SX32 released, the switch ends in full mode", full)
         manager.stopPolling()
+    }
+
+    /// Codex R2-1, the other order: a command already past the entry check
+    /// (counted in `browserSettingsCommandIngress`) keeps the switch from
+    /// starting until it finished.
+    func smCommandInProgressSection() async throws {
+        let manager = await smManager(provider: false)
+        await manager.startPolling()
+        try configureProvider()
+        manager.browserSettingsCommandIngress += 1
+        let refusedWhileBusy = manager.fullModeAdmissionRefusal(stored: KeychainHelper.loadSnapshot())
+        let entered = await manager.enterFullMode()
+        manager.browserSettingsCommandIngress -= 1
+        let afterwards = manager.fullModeAdmissionRefusal(stored: KeychainHelper.loadSnapshot())
+        check("SX41 the switch does not start while a command is in progress, and may once it finished",
+              refusedWhileBusy == "a command is in progress" && !entered && manager.runMode == .setup && afterwards == nil,
+              "\(refusedWhileBusy ?? "nil") entered \(entered) mode \(manager.runMode.rawValue) after \(afterwards ?? "nil")")
+        manager.stopPolling()
+        smRemoveProvider()
     }
 }

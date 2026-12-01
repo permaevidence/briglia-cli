@@ -170,11 +170,14 @@ extension MidturnHarness {
         server.clear()
         await manager.startPolling()
         _ = await waitUntil(timeout: 10) { manager._testRecoveredWakeTrigger == nil }
-        _ = await manager._testAwaitIdle(timeout: 20)
-        check("SM39 readiness passes in init and fails by configure(): the start stays full, the taken wake runs (nothing left only in memory), no request leaves",
-              tookWake && manager.runMode == .full && manager._testRecoveredWakeTrigger == nil
+        // (Codex R2 note) a direct witness that the wake ran as a turn: its
+        // typed not-ready failure, and the turn finished.
+        let ran = await waitUntil(timeout: 10) { manager._testMessages.contains { $0.role == .assistant && $0.content == SetupModeText.turnFailure } }
+        let idle = await manager._testAwaitIdle(timeout: 20)
+        check("SM39 readiness passes in init and fails by configure(): the start stays full, the taken wake runs as a turn (typed not-ready failure), no request leaves",
+              tookWake && manager.runMode == .full && manager._testRecoveredWakeTrigger == nil && ran && idle
               && manager._testMessages.contains { $0.id == record.completionMessageId } && server.completeRequests.isEmpty,
-              "tookWake \(tookWake) mode \(manager.runMode.rawValue) pending \(manager._testRecoveredWakeTrigger != nil) requests \(server.completeRequests.count)")
+              "tookWake \(tookWake) mode \(manager.runMode.rawValue) pending \(manager._testRecoveredWakeTrigger != nil) ran \(ran) idle \(idle) requests \(server.completeRequests.count)")
         manager.stopPolling()
         smRemoveProvider()
     }

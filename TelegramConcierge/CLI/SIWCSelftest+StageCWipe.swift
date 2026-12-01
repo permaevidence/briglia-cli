@@ -149,7 +149,52 @@ extension SIWCSelftest {
             c.check("wipe shared extra: the host file is kept, and says so", FileManager.default.fileExists(atPath: f.paths.hostFile.path)
                     && result.notes.contains(SIWCHost.keptMessage))
             c.check("WF4 wipe facts: a shared extra keeps the shared login → not signedOut", !result.signedOut)
-            c.check("WF6 wipe facts: a shared extra whose shared login is live → loginKept", result.loginKept)
+        }
+        // (Codex Part B R1-3, R2-2) loginKept means the shared login stays
+        // USABLE (the active registration's record classifies .usable), and
+        // only for a shared selection.
+        func keptFixture(_ name: String, _ clientId: String) async throws -> (f: (machine: SIWCStore, own: SIWCStore, extra: SIWCStore, paths: SIWCHost.Paths), generation: String) {
+            let f = fixture(name)
+            let outcome = try await signIn(f.machine, f.paths, clientId: clientId, new: true, tokens: tokens(clientId))
+            guard case .saved(_, let generation) = outcome else { throw SIWCError(.local, "fixture") }
+            let active = try await f.machine.activate(.init(clientId: clientId, generation: generation, replacementId: nil))
+            return (f, active)
+        }
+        func wipeKept(_ f: (machine: SIWCStore, own: SIWCStore, extra: SIWCStore, paths: SIWCHost.Paths), scopeOwn: Bool = false) async -> SIWCWipe.Result {
+            var result = SIWCWipe.Result()
+            await SIWCWipe.run(wipeContext(root, multi: true, isExtra: true, scopeOwn: scopeOwn, own: f.own, machine: f.machine,
+                                           others: ["Bree"], probe: WipeProbe(), paths: f.paths), shareLocked: true, into: &result)
+            return result
+        }
+        do {
+            let k = try await keptFixture("wipe-kept-live", "oaiappKeptL")
+            let result = await wipeKept(k.f)
+            c.check("WF6 wipe facts: a shared extra whose shared login is usable → loginKept", result.loginKept && !result.signedOut)
+        }
+        do {
+            let k = try await keptFixture("wipe-kept-invalid", "oaiappKeptI")
+            try await k.f.machine.requireLogin("oaiappKeptI", generation: k.generation, invalidClient: true)
+            let stillTokens = ((try? k.f.machine.readTokens()) ?? nil)?.record("oaiappKeptI")?.tokens != nil
+            let result = await wipeKept(k.f)
+            c.check("WF7 wipe facts: an invalidated client that still holds tokens → not loginKept", stillTokens && !result.loginKept)
+        }
+        do {
+            let k = try await keptFixture("wipe-kept-relogin", "oaiappKeptR")
+            if var file = try k.f.machine.readTokens(), var record = file.record("oaiappKeptR"), let key = try k.f.machine.integrityKey(create: false) {
+                record.requiresLogin = true
+                try SIWCStore.bind(&record, key: key)
+                file.update("oaiappKeptR") { $0 = record }
+                try k.f.machine.writeTokens(file)
+            }
+            let stillTokens = ((try? k.f.machine.readTokens()) ?? nil)?.record("oaiappKeptR")?.tokens != nil
+            let result = await wipeKept(k.f)
+            c.check("WF8 wipe facts: a record that needs sign-in but kept its tokens → not loginKept", stillTokens && !result.loginKept)
+        }
+        do {
+            let k = try await keptFixture("wipe-kept-ownscope", "oaiappKeptO")
+            let result = await wipeKept(k.f, scopeOwn: true)
+            c.check("WF9 wipe facts: an own-scope extra (its own login absent) with a usable machine login → not loginKept",
+                    !result.loginKept && !result.signedOut)
         }
         // (Codex Part B R1-3) The same shared extra when the shared login was
         // already signed out (only its tombstone left): nothing is kept.
