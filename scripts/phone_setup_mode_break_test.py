@@ -128,9 +128,9 @@ BREAKS = [
      "        if runMode == .starting { return Self.startingRefusal }\n", "", "switch"),
     ("PB32 the upgrade monitor parks while .starting", "SX28", BARRIER,
      "        if runMode == .starting { return \"startup setup\" }\n", "", "switch"),
-    ("PB33 /restart execs while .starting", "SX0", CONTROL,
-     ("    private func handleRestartCommand() async {\n        guard activeRunId == nil, activeProcessingTask == nil else {\n            try? await sendText(\"⏳ A turn is running — send /restart again when Briglia is idle (or /stop first).\")\n            return\n        }\n        // Phone polish §1.3: never while `enterFullMode` runs.\n        guard runMode != .starting else {\n",),
-     ("    private func handleRestartCommand() async {\n        guard activeRunId == nil, activeProcessingTask == nil else {\n            try? await sendText(\"⏳ A turn is running — send /restart again when Briglia is idle (or /stop first).\")\n            return\n        }\n        // Phone polish §1.3: never while `enterFullMode` runs.\n        guard runMode != .setup else {\n",), "switch"),
+    # PB33 retired in round 6: the command admission (round 4) refuses
+    # /restart during .starting before its handler, so SX0 can no longer
+    # see the handler's own check (kept as defence in depth).
     ("PB34 /deleteuserdata runs while .starting", "SX31", CONTROL,
      "            // Phone polish §1.3: never while `enterFullMode` runs.\n            guard runMode != .starting else {\n                try? await sendText(Self.startingRefusal)\n                return\n            }\n            guard stalledConfirmUpdateId == nil else {\n                try? await sendText(\"✖ Briglia can't persist state to disk right now (writes failing — check disk space); /deleteuserdata",
      "            guard stalledConfirmUpdateId == nil else {\n                try? await sendText(\"✖ Briglia can't persist state to disk right now (writes failing — check disk space); /deleteuserdata", "switch"),
