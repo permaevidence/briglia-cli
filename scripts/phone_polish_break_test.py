@@ -38,6 +38,9 @@ DOCTOR = "TelegramConcierge/CLI/DoctorCommand.swift"
 RETRY = "__chat-retry-selftest"
 POLISH = "__polish-selftest"
 MULTI = "__multi-assistant-selftest"
+MW_POLISH = "__midturn-wake-selftest --only polish"
+AFFINITY = "TelegramConcierge/CLI/AffinitySelftest.swift"
+STREAM = S + "ResponsesStream.swift"
 
 # (label, check code, file, old, new, selftest)
 BREAKS = [
@@ -82,6 +85,32 @@ BREAKS = [
      'case .unleased where registry == .absent:', 'case .unleased where registry != .present:', POLISH),
     ("PA16 a real daemon logs every check again", 'PL6', SESSION,
      '                .map { everyStatus ? $0 : Self.daemonStatusLine($0) }', '                .map { $0 }', MULTI),
+    # (Codex Part A round 1, findings 1 and 3)
+    ("PA9 structured quota codes are ignored (only the text fallback is left)", '6.15', PATIENT,
+     'if let text = (error[key] as? String)?.lowercased(), quotaCodes.contains(text) { return true }',
+     'if let text = (error[key] as? String)?.lowercased(), quotaCodes.contains(text), false { return true }', RETRY),
+    ("PA17 Chat reads the spend gate before the patient wait", '6.13', TRANSPORT,
+     '                        try await PatientRetry.sleep(wait)\n                        if let pause = await patient.admission() { throw PatientRetrySpendPause(message: pause) }\n',
+     '                        if let pause = await patient.admission() { throw PatientRetrySpendPause(message: pause) }\n                        try await PatientRetry.sleep(wait)\n', RETRY),
+    ("PA18 Responses never reads the spend gate before the patient send", '8.7', RESPONSES,
+     '                        if let pause = await patient.admission() { throw PatientRetrySpendPause(message: pause) }\n', '', RETRY),
+    ("PA19 Responses' patient wait ignores /stop", '8.8', RESPONSES,
+     '                        try await PatientRetry.sleep(wait)\n', '                        _ = await Task { try? await PatientRetry.sleep(wait) }.value\n', RETRY),
+    ("PA20 Chat drops the provider's raw Retry-After", '6.14', TRANSPORT,
+     'rawRetryAfter: PatientRetry.rawRetryAfter(response.value(forHTTPHeaderField: "Retry-After")),', 'rawRetryAfter: nil,', RETRY),
+    ("PA21 Responses drops the provider's raw Retry-After", '8.6', STREAM,
+     'detail = (Data(data.prefix(4_096)), PatientRetry.rawRetryAfter(response.value(forHTTPHeaderField: "Retry-After")))',
+     'detail = (Data(data.prefix(4_096)), nil)', RETRY),
+    ("PA22 any return of the turn clears the model error (a spend pause too)", 'LE2', MIDTURN,
+     '            if mainModelAnsweredRun == runId { lastModelError = nil }', '            lastModelError = nil', MW_POLISH),
+    ("PA23 a real model result is never recorded (the error is never cleared)", 'LE3', MIDTURN,
+     '        if let runId { mainModelAnsweredRun = runId }', '        _ = runId', MW_POLISH),
+    ("PA24 the /status error text keeps its line breaks", '7.6', MIDTURN,
+     'String(text.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ").prefix(300))',
+     'String(text.prefix(300))', RETRY),
+    ("PA25 Responses does not type a 402", '8.5', RESPONSES,
+     '                    if code == 402 { throw ProviderPaymentRequired(technical: error.localizedDescription) }',
+     '                    if code == 402, false { throw ProviderPaymentRequired(technical: error.localizedDescription) }', RETRY),
 ]
 
 
@@ -98,11 +127,68 @@ def build(tree, scratch):
     return Path(out) / "briglia"
 
 
+# On macOS the default profile's preferences follow the EXECUTABLE NAME, not
+# the XDG roots: a binary named `briglia` would read and write the live
+# assistant's domain. Every selftest therefore runs through a hard link (copy as
+# fallback) with this private name, refreshed after each build, and the domain
+# is deleted at the end (Codex Part A round 1, finding 2).
+PRIVATE_NAME = f"briglia-polish-breaks-{os.getpid()}"
+
+
+def private_binary(binary, workdir):
+    """The freshly built binary under the private name, inside the scratch directory."""
+    linked = Path(workdir) / PRIVATE_NAME
+    if linked.exists() or linked.is_symlink():
+        linked.unlink()
+    try:
+        os.link(binary, linked)
+    except OSError:
+        shutil.copy2(binary, linked)
+    return linked
+
+
+def forget_private_domain():
+    if sys.platform == "darwin":
+        subprocess.run(["defaults", "delete", PRIVATE_NAME], capture_output=True)
+        plist = Path.home() / "Library" / "Preferences" / f"{PRIVATE_NAME}.plist"
+        if plist.exists():
+            plist.unlink()
+
+
 def selftest(binary, workdir, command):
+    name = Path(binary).name
+    if name != PRIVATE_NAME or name == "briglia":
+        raise RuntimeError(f"refusing to launch {name!r}: selftests run only under the private name {PRIVATE_NAME}")
     env = {k: v for k, v in os.environ.items() if not k.startswith("BRIGLIA_")}
     env["XDG_CONFIG_HOME"] = str(Path(workdir) / "outer-config")
     env["XDG_DATA_HOME"] = str(Path(workdir) / "outer-data")
-    return run([str(binary), command], workdir, timeout=1800, env=env)
+    return run([str(binary)] + command.split(), workdir, timeout=1800, env=env)
+
+
+def isolation_selftest():
+    """Offline: the runner never launches a binary named `briglia` (stubbed launcher)."""
+    global run
+    seen = []
+    real = run
+    run = lambda cmd, cwd, timeout=None, env=None: seen.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", "")
+    work = Path(tempfile.mkdtemp(prefix="briglia-polish-iso-"))
+    try:
+        fake = work / "briglia"
+        fake.write_text("#!/bin/sh\nexit 0\n")
+        refused = False
+        try:
+            selftest(fake, work, POLISH)
+        except RuntimeError:
+            refused = True
+        linked = private_binary(fake, work)
+        selftest(linked, work, MW_POLISH)
+        ok = refused and len(seen) == 1 and Path(seen[0][0]).name == PRIVATE_NAME and seen[0][1:] == MW_POLISH.split()
+        print(("✔" if ok else "✖") + " ISO1 the runner refuses a binary named briglia and launches only the private name"
+              + ("" if ok else f" (refused {refused}, launched {seen})"))
+        return 0 if ok else 1
+    finally:
+        run = real
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def mutate(tree, rel, old, new):
@@ -120,7 +206,10 @@ def main():
     ap.add_argument("--only")
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--check-anchors", action="store_true")
+    ap.add_argument("--isolation-selftest", action="store_true")
     args = ap.parse_args()
+    if args.isolation_selftest:
+        return isolation_selftest()
     labels = [b[0].split()[0] for b in BREAKS]
     assert len(labels) == len(set(labels)), "duplicate break labels"
     if args.check_anchors:
@@ -151,9 +240,10 @@ def main():
     failures = executed = 0
     kinds = {}
     preconditions = break_matcher.precondition_lines(ROOT, ["TelegramConcierge/CLI/ChatRetrySelftest*.swift", "TelegramConcierge/CLI/PolishSelftest.swift",
-                                                         "TelegramConcierge/CLI/MultiAssistantSelftest*.swift"])
+                                                         "TelegramConcierge/CLI/MultiAssistantSelftest*.swift",
+                                                         "TelegramConcierge/CLI/MidturnWakeSelftest+Polish.swift"])
     try:
-        binary = build(tree, scratch)
+        binary = private_binary(build(tree, scratch), work)
         for command in sorted({b[5] for b in wanted}):
             r = selftest(binary, work, command)
             ok = r.returncode == 0
@@ -164,7 +254,7 @@ def main():
         for label, check, rel, old, new, command in wanted:
             original = mutate(tree, rel, old, new)
             try:
-                binary = build(tree, scratch)
+                binary = private_binary(build(tree, scratch), work)
                 try:
                     r = selftest(binary, work, command)
                 except subprocess.TimeoutExpired:
@@ -192,6 +282,7 @@ def main():
         break_matcher.report(executed, failures, kinds)
         return 1 if failures else 0
     finally:
+        forget_private_domain()
         if not args.keep_build:
             shutil.rmtree(work, ignore_errors=True)
         else:
