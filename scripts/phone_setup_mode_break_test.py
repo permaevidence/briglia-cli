@@ -48,6 +48,9 @@ SHARING = S + "SubscriptionSharing.swift"
 SIWCLIFE = S + "SIWC/SIWCLifecycle.swift"
 ORSERVICE = S + "OpenRouterService.swift"
 MANAGEDBOTS = S + "ConversationManager+ManagedBots.swift"
+COSTLOOKUP = S + "CutRequestCostLookup.swift"
+SETTINGSWRITER = S + "Settings/SettingsWriter.swift"
+PAIRING = S + "ConversationManager+PhonePairing.swift"
 COMMAND = "__setup-mode-selftest"
 
 # (label, the check that must fail, file, old, new, section or "scan")
@@ -226,6 +229,28 @@ BREAKS = [
     ("PB69 a Telegram tap is not admitted", "SX42", CONTROL,
      "        guard beginSwitchSensitive() else {\n            try? await telegramService.answerCallbackQuery(id: query.id, text: Self.startingRefusal, showAlert: true)\n            return\n        }\n        defer { endSwitchSensitive() }\n",
      "", "switch"),
+    # Codex Part B round 4 corrections.
+    ("PB70 /status reads (and repairs) the charge ledger during the switch", "SX47", MODEL,
+     "        if spendAdmitted, let paused = statusSpendPauseLine() { contextLine += \"\\n\" + paused }\n",
+     "        if let paused = statusSpendPauseLine() { contextLine += \"\\n\" + paused }\n", "switch"),
+    ("PB71 /status is not counted (the switch may start under it)", "SX48", MODEL,
+     "        let spendAdmitted = beginSwitchSensitive()\n",
+     "        let spendAdmitted = runMode != .starting\n", "switch"),
+    ("PB72 the cut-request lookup ignores a refused admission", "SX49", COSTLOOKUP,
+     "            guard await admit() else { running = false; return }\n",
+     "            _ = await admit()\n", "switch"),
+    ("PB73 the cut-request lookup ends its admission before its writes", "SX50", COSTLOOKUP,
+     "            await ToolChargeLedger.reconcileCutRequestRecords(lookupRecord: CutRequestCostLookup.lookupRecord)\n            running = false\n            await end()\n",
+     "            await end()\n            await ToolChargeLedger.reconcileCutRequestRecords(lookupRecord: CutRequestCostLookup.lookupRecord)\n            running = false\n", "switch"),
+    ("PB74 a settings commit flushes before the switch's refusal", "SX42", SETTINGSWRITER,
+     "        if let why = host?.switchRefusal() {\n            var r = SettingsCommitResult.refused(why); r.code = \"admission\"; r.preDecision = true\n            return r\n        }\n",
+     "", "switch"),
+    ("PB75 a staged apply flushes before the switch's refusal", "SX42", SETTINGSWRITER,
+     "        if host.switchRefusal() != nil { return nil }\n",
+     "", "switch"),
+    ("PB76 a phone link reset is not admitted", "MZ0", PAIRING,
+     "        guard beginSwitchSensitive() else { return PhoneAnswer(ok: false, code: \"starting\", message: Self.startingRefusal) }\n        defer { endSwitchSensitive() }\n",
+     "", "pc:manager-reset"),
 ]
 
 
@@ -252,6 +277,8 @@ def selftest(binary, workdir, section):
         cmd = [str(binary), "__multi-assistant-selftest", "--only", section.split(":", 1)[1]]
     elif section.startswith("siwc:"):
         cmd = [str(binary), "__siwc-selftest", "--only", section.split(":", 1)[1]]
+    elif section.startswith("pc:"):
+        cmd = [str(binary), "__phone-channel-selftest", "--only", section.split(":", 1)[1]]
     elif section.startswith("s4:"):
         cmd = [str(binary), "__stage4-selftest", "--only", section.split(":", 1)[1]]
     elif section.startswith("mw:"):
