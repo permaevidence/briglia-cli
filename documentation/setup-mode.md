@@ -46,7 +46,17 @@ its token before any durable preparation (invalidation flush, staging,
 identity reservation), and the switch does not start while the token is
 held; the restore gate holds against the switch in both orders as before.
 Message intake keeps the setup-mode behaviour by design; a command from a new
-channel still records that channel as the latest one. The credentials are refreshed first, then
+channel still records that channel as the latest one, and saving an intake
+message may certify detached-job deliveries already proved by the saved
+history (monotonic: it marks, never executes, owed work). Background work a
+command starts and that outlives it (the `/switchbot` discovery, the legacy
+ChatGPT login, the `/upgrade` coordinator) holds the admission for its whole
+run; the bot-identity refresh waits for a running switch before it writes; the
+summary-retention idle pass is blocked during the switch and scheduled again
+when it ends. One deliberate exception: the app's "cancel the waiting change"
+button cancels a staged settings change directly (no token, no admission); it
+only removes staged work, refuses an active change, and staged work cannot
+start during the switch. The credentials are refreshed first, then
 the skipped steps run in normal boot order and the kept recovery data is
 executed.
 
