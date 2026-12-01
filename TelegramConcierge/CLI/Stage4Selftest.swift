@@ -659,6 +659,72 @@ final class Stage4Harness {
               api.sent.contains { $0.method == "answerCallbackQuery" && ($0.body["text"] as? String ?? "") == ConversationManager.startingRefusal })
         removeExtras(keeping: ["health"])
         _ = try? ManagedBots.savePending(nil)
+        await switchbotDiscoverySection(m)
+    }
+
+    /// (Codex Part B R5-1) `/switchbot` discovery with a real reservation in
+    /// the registry: held inside its long poll, it is counted by the switch's
+    /// admission for its whole run, and its failure clears the reservation
+    /// only before that count ends. The other order: while the switch runs,
+    /// `/switchbot` is refused and reserves nothing.
+    func switchbotDiscoverySection(_ m: ConversationManager) async {
+        let token = S4FakeBotAPI.token(9301)
+        api.tokens[9301] = token
+        let hold = S4Flag(), reached = S4Flag()
+        hold.set(true)
+        ConversationManager.botSwitchHTTPForTesting = { method, _, _ in
+            switch method {
+            case "getWebhookInfo": return (200, Data(#"{"ok":true,"result":{"url":"","pending_update_count":0}}"#.utf8))
+            case "getUpdates":
+                reached.set(true)
+                while hold.value { try? await Task.sleep(nanoseconds: 20_000_000) }
+                return (401, Data(#"{"ok":false,"error_code":401,"description":"Unauthorized"}"#.utf8))
+            default: return (200, Data(#"{"ok":true,"result":true}"#.utf8))
+            }
+        }
+        defer { ConversationManager.botSwitchHTTPForTesting = nil }
+        let reservation = { () -> Bool in
+            self.registry()?.records.contains { $0.bot.pending?.value == AssistantRegistry.digest(.bot, token) } == true
+        }
+        await m._testProcessUpdate(Self.update(50, ["text": "/switchbot \(token)"]))
+        let deadline = Date().addingTimeInterval(10)
+        while !reached.value && Date() < deadline { try? await Task.sleep(nanoseconds: 20_000_000) }
+        let reservedWhile = reservation()
+        let countedWhile = m.switchSensitiveWork
+        hold.set(false)
+        let end = Date().addingTimeInterval(10)
+        while (m.botSwitchDiscoveryTask != nil || m.pendingBotSwitch != nil) && Date() < end { try? await Task.sleep(nanoseconds: 20_000_000) }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        check("W6 /switchbot discovery with a real reservation is counted by the switch's admission until it ends; its failure then clears the reservation",
+              reached.value && reservedWhile && countedWhile >= 1 && m.pendingBotSwitch == nil && !reservation() && m.switchSensitiveWork == 0,
+              "reached \(reached.value) reserved \(reservedWhile) counted \(countedWhile) after: pending \(m.pendingBotSwitch != nil) reserved \(reservation()) count \(m.switchSensitiveWork)")
+        // W8 (R6 sweep): the bot-identity refresh writes the handle after a
+        // network call; started while the switch runs it waits, then writes.
+        try? KeychainHelper.delete(key: KeychainHelper.telegramBotUsernameKey)
+        m.runMode = .starting
+        m.refreshTelegramIdentityCache()
+        try? await Task.sleep(nanoseconds: 600_000_000)
+        let wroteDuring = KeychainHelper.load(key: KeychainHelper.telegramBotUsernameKey) != nil
+        let countedDuring = m.switchSensitiveWork
+        m.runMode = .full
+        let wroteAfter = await { () async -> Bool in
+            let until = Date().addingTimeInterval(5)
+            while KeychainHelper.load(key: KeychainHelper.telegramBotUsernameKey) == nil && Date() < until { try? await Task.sleep(nanoseconds: 50_000_000) }
+            return KeychainHelper.load(key: KeychainHelper.telegramBotUsernameKey) != nil
+        }()
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        check("W8 a bot-identity refresh started during the switch writes nothing until the switch ends, then writes (admitted)",
+              !wroteDuring && countedDuring == 0 && wroteAfter && m.switchSensitiveWork == 0,
+              "during \(wroteDuring) counted \(countedDuring) after \(wroteAfter) count \(m.switchSensitiveWork)")
+        // The other order.
+        reached.set(false)
+        m.runMode = .starting
+        api.clear()
+        await m._testProcessUpdate(Self.update(51, ["text": "/switchbot \(token)"]))
+        let refused = api.texts().contains { $0.contains(ConversationManager.startingRefusal) }
+        m.runMode = .full
+        check("W7 while the switch runs /switchbot is refused: no discovery, no reservation",
+              refused && !reached.value && m.pendingBotSwitch == nil && !reservation(), "\(api.texts().suffix(2))")
     }
 
     // MARK: - Gates (§28.6 S4-P3/P7)
@@ -1103,6 +1169,15 @@ final class Stage4Harness {
         let refusedDuringWipe = await live.handle(["action": "assistant_start", "profile": "work"])
         mgr.isRestoringMind = false
         check("P11 an Assistants action is refused while the running assistant replaces its memory", refusedDuringWipe?["ok"] as? Bool == false && mgr.assistantsMenuOperations == 0)
+        // (Phone polish Part B, R6 sweep) the default's own rename is admitted
+        // like the others: refused while the setup → full switch runs.
+        let nameBefore = KeychainHelper.load(key: KeychainHelper.assistantNameKey)
+        mgr.runMode = .starting
+        let renamedDuringSwitch = await live.handle(["action": "assistant_rename", "profile": AssistantProfile.defaultName, "name": "Switchname"])
+        mgr.runMode = .full
+        check("P12 the default assistant's own rename is refused while the switch to full mode runs (its name unchanged)",
+              renamedDuringSwitch?["ok"] as? Bool == false && KeychainHelper.load(key: KeychainHelper.assistantNameKey) == nameBefore
+                && mgr.assistantsMenuOperations == 0 && mgr.switchSensitiveWork == 0, "\(String(describing: renamedDuringSwitch))")
         await live.shutdown()
         await menu.shutdown()
     }
@@ -1145,4 +1220,12 @@ final class S4Counter: @unchecked Sendable {
     private var _value: Int?
     var value: Int? { lock.lock(); defer { lock.unlock() }; return _value }
     func set(_ v: Int) { lock.lock(); _value = max(_value ?? 0, v); lock.unlock() }
+}
+
+/// A flag set from any thread.
+final class S4Flag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _value = false
+    var value: Bool { lock.lock(); defer { lock.unlock() }; return _value }
+    func set(_ v: Bool) { lock.lock(); _value = v; lock.unlock() }
 }

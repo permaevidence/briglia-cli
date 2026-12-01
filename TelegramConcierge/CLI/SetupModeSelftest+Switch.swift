@@ -363,6 +363,10 @@ extension MidturnHarness {
         check("SX53 a refused command from a new channel changes only the last-channel preference (permitted intake bookkeeping)",
               api.sent.contains { $0.contains(refusal) } && channelChanged == ["pref:" + manager.lastUserChannelDefaultsKey],
               "\(channelChanged.sorted())")
+        // (R6 sweep) the summary-retention idle pass is blocked while the
+        // switch runs (the switch schedules it again when it ends).
+        check("SX54 the summary-retention idle pass is blocked during the switch",
+              manager.summaryRetentionIdleBlocker == "switching to full mode", manager.summaryRetentionIdleBlocker ?? "nil")
         try? FileManager.default.removeItem(at: SettingsSupersede.tombstoneURL)
         _ = try? SettingsPendingStore.update { doc in doc.slots["ai"] = nil }
         manager.pendingUserNameProposal = nil
