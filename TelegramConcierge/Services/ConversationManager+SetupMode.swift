@@ -233,6 +233,9 @@ extension ConversationManager {
             if writer.gate.admissionClosedReason != nil { return "settings admission is closed" }
             if writer.gate.isHeld { return "a settings change is in progress" }
         }
+        // (Codex R2-1) a command past the `.starting` check at the command
+        // entry finishes first; the poll loop's next look retries.
+        if browserSettingsCommandIngress > 0 { return "a command is in progress" }
         if isRestoringMind { return "a memory replacement holds the restore gate" }
         if stalledConfirmUpdateId != nil { return "storage problems" }
         return nil

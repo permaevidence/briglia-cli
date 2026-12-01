@@ -147,9 +147,17 @@ enum SIWCWipe {
         var loginKept = false
     }
 
-    /// (Codex Part B R1-3) A live record (tokens) stays in `store`.
+    /// (Codex Part B R1-3, R2-2) The shared login stays usable in `store`:
+    /// its active registration's record classifies `.usable` (the same test
+    /// as the request path's; a record that keeps tokens but needs sign-in,
+    /// or whose client was invalidated, does not count). Reads only. Called
+    /// only when this assistant's cleared selection was the shared one.
     static func noteLoginKept(_ store: SIWCStore, into result: inout Result) {
-        if ((try? store.readTokens()) ?? nil)?.records.contains(where: { $0.tokens != nil }) == true { result.loginKept = true }
+        guard let registrations = try? store.readRegistrations(), let active = registrations.active,
+              let registration = registrations.registration(active),
+              let file = try? store.readTokens(), let record = file.record(active),
+              store.usability(record, registration: registration, key: try? store.integrityKey(create: false)) == .usable else { return }
+        result.loginKept = true
     }
 
     static func hasState(_ store: SIWCStore) -> Bool {
@@ -215,11 +223,18 @@ enum SIWCWipe {
             removeHost(ctx, shareLocked: false, into: &result)
             return
         }
-        guard shareLocked else { clear(ctx, into: &result); noteLoginKept(ctx.machineStore, into: &result); return }
+        // (Codex R2-2) An extra's own-scope selection referred to its own
+        // login, never the shared one: no kept fact from the machine store.
+        let selectionWasShared = !(ctx.isExtra && ctx.scopeOwn)
+        guard shareLocked else {
+            clear(ctx, into: &result)
+            if selectionWasShared { noteLoginKept(ctx.machineStore, into: &result) }
+            return
+        }
         if ctx.isExtra {
             // `own` was retired by `retireOwn` before the scope moved.
             clear(ctx, into: &result)
-            noteLoginKept(ctx.machineStore, into: &result)
+            if selectionWasShared { noteLoginKept(ctx.machineStore, into: &result) }
             if hasState(ctx.machineStore) {
                 let others = ctx.otherSharers()
                 if !others.isEmpty {

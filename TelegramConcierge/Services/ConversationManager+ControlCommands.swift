@@ -59,6 +59,12 @@ extension ConversationManager {
         if let address = telegramAddress {
             noteUserActivity(on: address)
         }
+        // Phone polish §1.3 (Codex R2-1): no tap applies while the switch to
+        // full mode runs (the keyboard stays usable).
+        if runMode == .starting {
+            try? await telegramService.answerCallbackQuery(id: query.id, text: Self.startingRefusal, showAlert: true)
+            return
+        }
         // Stage 4 (§28.6 S4-P2): the "use this bot?" confirmation.
         if managedBotsActiveHere, ManagedBots.parseConfirm(query.data ?? "") != nil {
             await handleManagedBotConfirmCallback(query, menuMessage: menuMessage)
@@ -163,6 +169,10 @@ extension ConversationManager {
     }
 
     static let commandsDuringMemoryReplacement: Set<String> = ["/status", "/commands", "/comandi"]
+    /// While the switch to full mode runs (Codex R2-1): the read-only
+    /// commands, and /prune, whose own handler already answers with the
+    /// setup-mode text (§1.2).
+    static let commandsDuringStarting: Set<String> = commandsDuringMemoryReplacement.union(["/prune", "/pulisci"])
     static let memoryReplacementRefusal = "⏳ A memory operation (/deleteuserdata, /importmind or /exportmind) is in progress; send this again when it finishes. / ⏳ È in corso un'operazione sulla memoria (/deleteuserdata, /importmind o /exportmind); invialo di nuovo quando è finita."
 
     func handleControlCommandIfNeeded(_ text: String) async -> Bool {
@@ -177,6 +187,18 @@ extension ConversationManager {
         // reach this without the poll loop; only read-only /status runs.
         if admissionPaused, text.hasPrefix("/"), token != "/status", !(token == "/upgrade" && upgradeCoordinatorTask != nil) {
             try? await sendText(Self.updatingRefusal)
+            return true
+        }
+        // Phone polish §1.3 (Part B, Codex R2-1): while `enterFullMode`
+        // runs, only the read-only commands run; every other command (they
+        // write settings, memory or files directly, many without the
+        // settings token) is refused at this one entry. A command already
+        // past it is counted in `browserSettingsCommandIngress`, which the
+        // switch's admission waits out; there is no suspension point between
+        // this check and that count, so a command and the switch never
+        // overlap. Buttons and the settings writer re-enter here.
+        if runMode == .starting, text.hasPrefix("/"), !Self.commandsDuringStarting.contains(token) {
+            try? await sendText(Self.startingRefusal)
             return true
         }
         // Settings commands (KEYLESS_WEB_AND_LIVE_MENU plan B.4b): never
