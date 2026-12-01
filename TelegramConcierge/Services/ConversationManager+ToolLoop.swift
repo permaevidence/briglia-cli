@@ -603,6 +603,7 @@ extension ConversationManager {
                             return true
                         }
                     )
+                    noteMainModelAnswered(salvageRunId)  // phone polish §5: provenance of a real model result
                     if !recovered.excluded.isEmpty {
                         try? await sendText(ImageRejectionRecovery.notice(recovered.excluded))
                     }
@@ -706,6 +707,7 @@ extension ConversationManager {
                     }
                 )
                 response = recovered.response
+                noteMainModelAnswered(salvageRunId)  // phone polish §5: provenance of a real model result
                 if !recovered.excluded.isEmpty {
                     try? await sendText(ImageRejectionRecovery.notice(recovered.excluded))
                 }
@@ -1346,6 +1348,7 @@ extension ConversationManager {
                             return true
                         }
                     )
+                    noteMainModelAnswered(salvageRunId)  // phone polish §5: provenance of a real model result
                     if !recovered.excluded.isEmpty {
                         try? await sendText(ImageRejectionRecovery.notice(recovered.excluded))
                     }
@@ -1446,6 +1449,7 @@ extension ConversationManager {
                     }
                 )
                 response = recovered.response
+                noteMainModelAnswered(salvageRunId)  // phone polish §5: provenance of a real model result
                 if !recovered.excluded.isEmpty {
                     try? await sendText(ImageRejectionRecovery.notice(recovered.excluded))
                 }

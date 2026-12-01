@@ -31,7 +31,11 @@ struct PatientRetry: Sendable {
     /// Development builds: scales the real wait (selftests).
     nonisolated(unsafe) static var sleepScaleForTesting: Double = 1
 
+    /// Development builds: told the unscaled patient wait (selftests).
+    nonisolated(unsafe) static var waitObserverForTesting: (@Sendable (TimeInterval) -> Void)?
+
     static func sleep(_ seconds: TimeInterval) async throws {
+        if adaCLIVersion.hasSuffix("-dev") { waitObserverForTesting?(seconds) }
         var effective = seconds
         if adaCLIVersion.hasSuffix("-dev") { effective *= sleepScaleForTesting }
         guard effective > 0 else { try Task.checkCancellation(); return }

@@ -961,8 +961,6 @@ extension ConversationManager {
                 turnStartDate: turnStartDate,
                 salvageRunId: runId
             )
-            // Phone polish §5: a real model result clears the diagnostic.
-            lastModelError = nil
             try Task.checkCancellation()
             
             guard activeRunId == runId else {
@@ -970,6 +968,10 @@ extension ConversationManager {
                 clearTurnSalvageFile(ifStillOwnedBy: runId)
                 return
             }
+            // Phone polish §5: only a decoded result of this run's main
+            // conversational request clears the diagnostic (a model `[SKIP]`
+            // counts; a synthetic reply such as a spend pause does not).
+            if mainModelAnsweredRun == runId { lastModelError = nil }
             
             var didMutateHistory = false
 
@@ -1196,7 +1198,7 @@ extension ConversationManager {
             // text stays in the log, `error` and `/status`); every other
             // failure keeps today's text.
             var errText = Self.turnFailureText(error)
-            lastModelError = (Date(), String(error.localizedDescription.prefix(300)))
+            lastModelError = (Date(), Self.modelErrorStatusText(error.localizedDescription))
             let nativePartial = partialInteractions.contains { $0.assistantMessage.responsesReplay != nil }
             if !partialInteractions.isEmpty && !nativePartial {
                 errText += " The work done so far (\(partialInteractions.count) operation\(partialInteractions.count == 1 ? "" : "s")) has been saved."
@@ -1243,6 +1245,18 @@ extension ConversationManager {
     /// worded differently: the main request still rate limited after the
     /// patient attempt, an HTTP 402, and a spend pause found just before the
     /// patient attempt. Everything else is today's text.
+    /// The `/status` "Last model error" text: one line (line breaks and
+    /// runs of whitespace become one space), at most 300 characters.
+    nonisolated static func modelErrorStatusText(_ text: String) -> String {
+        String(text.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ").prefix(300))
+    }
+
+    /// Phone polish §5: the run's main conversational request returned a
+    /// decoded model result (see `mainModelAnsweredRun`).
+    func noteMainModelAnswered(_ runId: UUID?) {
+        if let runId { mainModelAnsweredRun = runId }
+    }
+
     nonisolated static func turnFailureText(_ error: Error) -> String {
         if let limited = error as? ProviderRateLimited {
             return "⏳ The AI provider is busy right now and didn't answer after \(limited.attempts) tries. Send your message again in a minute. Details: /status"

@@ -277,6 +277,9 @@ class ConversationManager: ObservableObject {
     /// Phone polish §5: the technical text of the last failed turn, for
     /// `/status` (bounded); cleared by the next successful model result.
     var lastModelError: (at: Date, text: String)?
+    /// The run whose main conversational request last returned a decoded
+    /// model result (phone polish §5: only that clears `lastModelError`).
+    var mainModelAnsweredRun: UUID?
     /// Whether the current log belongs to an actively-running turn or the
     /// most recently completed one. /status uses this to label its output.
     var currentTurnLogIsActive: Bool = false
