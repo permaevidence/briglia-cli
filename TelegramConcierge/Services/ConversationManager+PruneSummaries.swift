@@ -33,6 +33,9 @@ extension ConversationManager {
     /// history, its measurement or the snapshot directory may be running.
     var summaryRetentionIdleBlocker: String? {
         if activeRunId != nil || activeProcessingTask != nil { return "turn" }
+        // (Phone polish Part B, R6 sweep) not while the setup → full switch
+        // runs; the switch schedules the pass again when it ends.
+        if runMode == .starting { return "switching to full mode" }
         if backgroundPruneJob != nil { return "background prune" }
         if archiveJob != nil { return "archive job" }
         if archiveRecoveryTask != nil { return "archive recovery" }

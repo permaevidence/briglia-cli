@@ -69,6 +69,8 @@ final class MenuHost {
         env.assistants.restoreGateUp = { [weak manager] in manager?.isRestoringMind ?? false }
         env.assistants.admit = { [weak manager] in await manager?.admitAssistantsMenuOperation() ?? false }
         env.assistants.release = { [weak manager] in await manager?.endAssistantsMenuOperation() }
+        env.switchAdmit = { [weak manager] in await manager?.beginSwitchSensitive() ?? false }
+        env.switchRelease = { [weak manager] in await manager?.endSwitchSensitive() }
         // Phone app card (experimental, stage S6): the running assistant
         // owns the phone link; the page asks it directly.
         env.phone.remote = { [weak manager] request in

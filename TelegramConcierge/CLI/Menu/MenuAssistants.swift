@@ -146,17 +146,16 @@ extension MenuWorkflow {
         guard action.hasPrefix("assistant_") else { return nil }
         guard assistantsEnabled else { return (false, L("Several assistants aren't available here.", "Più assistenti non sono disponibili qui.")) }
         guard !env.assistants.restoreGateUp() else { return (false, assistantGateMessage) }
-        // Default's own rename runs inside the settings barrier instead.
-        let ownRename = action == "assistant_rename" && ((body["profile"] as? String) ?? "") == AssistantProfile.defaultName
-        if !ownRename {
-            guard await env.assistants.admit() else { return (false, assistantGateMessage) }
-        }
+        // (Phone polish Part B, R6 sweep) the default's own rename is admitted
+        // like the others: it writes this assistant's name directly, and the
+        // live hub's settings barrier excludes nothing.
+        guard await env.assistants.admit() else { return (false, assistantGateMessage) }
         do {
             let result = try await assistantActionBody(action, body, checkpoint: checkpoint)
-            if !ownRename { await env.assistants.release() }
+            await env.assistants.release()
             return result
         } catch {
-            if !ownRename { await env.assistants.release() }
+            await env.assistants.release()
             throw error
         }
     }

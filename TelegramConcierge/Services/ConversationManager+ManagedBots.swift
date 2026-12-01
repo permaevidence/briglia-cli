@@ -728,6 +728,15 @@ extension ConversationManager {
         let token = ownBotToken
         Task { @MainActor [weak self] in
             guard let self else { return }
+            // (Phone polish Part B, R6 sweep) it writes the bot's handle and
+            // the greeting flag after a network call: it holds the switch's
+            // admission throughout; started while the switch runs, it waits
+            // for it to finish (the work stays owed, never dropped).
+            while !self.beginSwitchSensitive() {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                if Task.isCancelled { return }
+            }
+            defer { self.endSwitchSensitive() }
             if let me = try? await ManagedBotAPI.getMe(token: token), !self.isRestoringMind {
                 if AssistantProfile.isDefault { self.managedBotCapability = me.canManageBots }
                 if let username = me.username, KeychainHelper.load(key: KeychainHelper.telegramBotUsernameKey) != username {

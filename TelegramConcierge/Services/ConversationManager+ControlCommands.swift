@@ -1197,7 +1197,14 @@ extension ConversationManager {
     /// cutover starts the main poller at a fresh offset.
     private func startBotSwitchDiscovery(token: String, code: String, botDisplay: String,
                                          identityLock: ProfileFileLock?) {
+        // (Phone polish Part B, Codex R5-1) the discovery outlives the command
+        // and writes the registry (its refusal check cleans dead writers; its
+        // failure clears the reservation): it holds the switch's admission for
+        // its whole run. Started by the admitted /switchbot command, so this
+        // cannot be refused; the switch waits for it (up to its deadline).
+        let admitted = beginSwitchSensitive()
         botSwitchDiscoveryTask = Task { [weak self] in
+            defer { if admitted { self?.endSwitchSensitive() } }
             let deadline = Date().addingTimeInterval(BotSwitchFlow.discoveryTimeoutSeconds)
             // Re-checked before every request, the acknowledgment included
             // (BotSwitchDiscovery.run); the identity lock is also kept alive
@@ -1748,8 +1755,13 @@ extension ConversationManager {
         upgradeCancelFlag.reset()
         upgradeWaitingFor = []
         try? await sendText("🔎 Checking for an update… (/status shows progress; /upgrade cancel stops it before anything is installed)")
+        // (Phone polish Part B, R6 sweep) the coordinator outlives the command
+        // and writes before its barrier rises: it holds the switch's admission
+        // for its whole run (the command holds one now).
+        let admitted = beginSwitchSensitive()
         let task = Task { @MainActor [weak self] in
             guard let self else { lock.release(); return }
+            defer { if admitted { self.endSwitchSensitive() } }
             await self.runCoordinatedUpgrade(holding: lock, address: address, phoneValidity: phoneValidity)
             lock.release()
             self.upgradeCoordinatorTask = nil

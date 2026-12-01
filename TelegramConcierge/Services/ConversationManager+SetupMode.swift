@@ -315,8 +315,10 @@ extension ConversationManager {
         setupReadyLooks = 0
         print("[ConversationManager] Full mode: Briglia's AI work has started")
         statusMessage = "Listening..."
-        // Waiting settings and a present phone read their state again.
+        // Waiting settings and a present phone read their state again; the
+        // summary-retention pass refused during the switch runs now.
         kickSettingsApply()
+        scheduleSummaryRetentionIdlePass()
         sendPhoneStateChanged()
         return true
     }

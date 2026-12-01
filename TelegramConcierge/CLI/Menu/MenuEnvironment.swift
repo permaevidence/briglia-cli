@@ -167,6 +167,11 @@ struct MenuLive {
 struct MenuEnvironment {
     /// Set when the page is served by the running Briglia.
     var live: MenuLive?
+    /// (Phone polish Part B, R6 sweep) The running Briglia's switch admission
+    /// for menu work that writes what the setup → full switch reads (the
+    /// email tool install). Offline there is no switch: always admitted.
+    var switchAdmit: () async -> Bool = { true }
+    var switchRelease: () async -> Void = {}
     var isLinux: Bool = {
         #if os(Linux)
         return true

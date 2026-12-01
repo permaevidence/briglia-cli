@@ -1411,9 +1411,19 @@ final class MenuWorkflow {
         jobLines = []
         let t = Task { @MainActor [weak self] in
             guard let self else { return }
+            // (Phone polish Part B, R6 sweep) the install writes the email
+            // tool's runtime selection, which the setup → full switch reads
+            // when it starts email: admitted for the whole install, never
+            // started while the switch runs.
+            guard await self.env.switchAdmit() else {
+                self.busy = nil
+                self.toolsError = ConversationManager.startingRefusal
+                return
+            }
             let failure = await self.env.quick.installAgentMail({ line in
                 Task { @MainActor [weak self] in self?.appendJobLine(line) }
             }, { try checkpoint(); try Task.checkCancellation() }, self.runner)
+            await self.env.switchRelease()
             await self.reload()
             self.busy = nil
             if let failure { self.toolsError = self.L("The email tool didn\u{2019}t install: \(failure)", "Lo strumento email non si è installato: \(failure)") }
