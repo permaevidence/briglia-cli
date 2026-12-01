@@ -179,6 +179,7 @@ def build(tree, scratch):
 
 
 def selftest(binary, workdir, section):
+    refuse_live_name(binary)
     env = {k: v for k, v in os.environ.items() if not k.startswith("BRIGLIA_")}
     env["BRIGLIA_BLOB_GUARD"] = "1"
     env["XDG_CONFIG_HOME"] = str(Path(workdir) / "outer-config")
@@ -196,6 +197,67 @@ def scan(tree):
     # (No -I: the isolation harness gives every Python child its process-name
     # guard through PYTHONPATH, and refuses `python -I`; the script is our copy.)
     return run([sys.executable, str(tree / "scripts" / "model_request_scan.py")], tree, timeout=120)
+
+
+# On macOS the default profile's preferences follow the EXECUTABLE NAME, not
+# the XDG roots: a binary named `briglia` would read and write the live
+# assistant's domain. Every selftest therefore runs through a hard link (copy
+# as fallback) with a private name, refreshed after each build, and the domain
+# is deleted at the end (as phone_polish_break_test.py; Codex Part A round 2,
+# note d).
+PRIVATE_NAME = f"briglia-setupmode-breaks-{os.getpid()}"
+
+
+def private_binary(binary, workdir):
+    """The freshly built binary under the private name, inside the scratch directory."""
+    linked = Path(workdir) / PRIVATE_NAME
+    if linked.exists() or linked.is_symlink():
+        linked.unlink()
+    try:
+        os.link(binary, linked)
+    except OSError:
+        shutil.copy2(binary, linked)
+    return linked
+
+
+def forget_private_domain():
+    if sys.platform == "darwin":
+        subprocess.run(["defaults", "delete", PRIVATE_NAME], capture_output=True)
+        plist = Path.home() / "Library" / "Preferences" / f"{PRIVATE_NAME}.plist"
+        if plist.exists():
+            plist.unlink()
+
+
+def refuse_live_name(binary):
+    name = Path(binary).name
+    if name != PRIVATE_NAME or name == "briglia":
+        raise RuntimeError(f"refusing to launch {name!r}: selftests run only under the private name {PRIVATE_NAME}")
+
+
+def isolation_selftest(selftest_call):
+    """Offline: the runner never launches a binary named `briglia` (stubbed launcher)."""
+    global run
+    seen = []
+    real = run
+    run = lambda cmd, cwd, timeout=None, env=None: seen.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", "")
+    work = Path(tempfile.mkdtemp(prefix="briglia-iso-"))
+    try:
+        fake = work / "briglia"
+        fake.write_text("#!/bin/sh\nexit 0\n")
+        refused = False
+        try:
+            selftest_call(fake, work)
+        except RuntimeError:
+            refused = True
+        linked = private_binary(fake, work)
+        selftest_call(linked, work)
+        ok = refused and len(seen) == 1 and Path(seen[0][0]).name == PRIVATE_NAME
+        print(("✔" if ok else "✖") + " ISO3 the runner refuses a binary named briglia and launches only the private name"
+              + ("" if ok else f" (refused {refused}, launched {seen})"))
+        return 0 if ok else 1
+    finally:
+        run = real
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def pairs(old, new):
@@ -223,7 +285,10 @@ def main():
     ap.add_argument("--only")
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--check-anchors", action="store_true")
+    ap.add_argument("--isolation-selftest", action="store_true")
     args = ap.parse_args()
+    if args.isolation_selftest:
+        return isolation_selftest(lambda binary, work: selftest(binary, work, "readiness"))
     labels = [b[0].split()[0] for b in BREAKS]
     assert len(labels) == len(set(labels)), "duplicate break labels"
     if args.check_anchors:
@@ -253,7 +318,7 @@ def main():
                                                             "TelegramConcierge/CLI/MultiAssistantSelftest+SetupWipe.swift",
                                                             "TelegramConcierge/CLI/SIWCSelftest+StageCWipe.swift"])
     try:
-        binary = build(tree, scratch)
+        binary = private_binary(build(tree, scratch), work)
         sections = sorted({b[5] for b in wanted})
         for section in sections:
             r = scan(tree) if section == "scan" else selftest(binary, work, section)
@@ -278,7 +343,7 @@ def main():
                         failures += 1
                         print(f"✖ NOT caught: {label}  [{check}]", flush=True)
                     continue
-                binary = build(tree, scratch)
+                binary = private_binary(build(tree, scratch), work)
                 verdict = None
                 out = ""
                 for attempt in (1, 2):
@@ -313,6 +378,7 @@ def main():
         break_matcher.report(executed, failures, kinds)
         return 1 if failures else 0
     finally:
+        forget_private_domain()
         if not args.keep_build:
             shutil.rmtree(work, ignore_errors=True)
         else:
