@@ -166,12 +166,9 @@ BREAKS = [
     ("PB49 a ready-at-init start falls back to setup mode in configure (R1-2)", "SM39", SETUP,
      "        if let problem, runMode == .full {\n",
      "        if let problem, runMode == .full {\n            runMode = .setup\n", "recovery"),
-    ("PB50 the Telegram settings-command path ignores .starting (R1-1)", "SX36", SETTINGS,
-     "        if runMode == .starting {\n            writer.gate.release(token)\n",
-     "        if runMode == .starting, false {\n            writer.gate.release(token)\n", "switch"),
-    ("PB51 the terminal settings-command path ignores .starting (R1-1)", "SX35", CONTROL,
-     "                if runMode == .starting {\n                    settingsWriter.gate.release(settingsToken)\n",
-     "                if runMode == .starting, false {\n                    settingsWriter.gate.release(settingsToken)\n", "switch"),
+    # PB50 and PB51 retired in round 3: the R2-1 entry check refuses /model
+    # before either settings-token path, so SX35/SX36 can no longer see the
+    # post-acquire guards (kept as defence in depth, without a witness).
     ("PB52 the wipe line ignores whether a login was kept (R1-3)", "WL16", READINESS,
      "        case (false, true): return facts.loginKept ? wipeSelectionCleared : nil\n",
      "        case (false, true): return wipeSelectionCleared\n", "readiness"),
@@ -179,10 +176,10 @@ BREAKS = [
      "    private static func noteMachineLoginKept(_ result: inout WipeResult) {\n",
      "    private static func noteMachineLoginKept(_ result: inout WipeResult) {\n        if !result.outcome.legacyLoginKept { result.outcome.legacyLoginKept = true; return }\n", "multi:setupwipe"),
     ("PB54 the SIWC wipe always reports the shared login kept (R1-3)", "WF6b", SIWCLIFE,
-     "        if ((try? store.readTokens()) ?? nil)?.records.contains(where: { $0.tokens != nil }) == true { result.loginKept = true }\n",
-     "        _ = store; result.loginKept = true\n", "siwc:c-wipe"),
+     "    static func noteLoginKept(_ store: SIWCStore, into result: inout Result) {\n",
+     "    static func noteLoginKept(_ store: SIWCStore, into result: inout Result) {\n        if !result.loginKept { result.loginKept = true; return }\n", "siwc:c-wipe"),
     ("PB55 a shared SIWC extra never reports the shared login kept (R1-3)", "WF6", SIWCLIFE,
-     "            clear(ctx, into: &result)\n            noteLoginKept(ctx.machineStore, into: &result)\n            if hasState(ctx.machineStore) {\n",
+     "            clear(ctx, into: &result)\n            if selectionWasShared { noteLoginKept(ctx.machineStore, into: &result) }\n            if hasState(ctx.machineStore) {\n",
      "            clear(ctx, into: &result)\n            if hasState(ctx.machineStore) {\n", "siwc:c-wipe"),
     ("PB56 the full-mode poll look never clears the alert (R1 note)", "SX37", SETUP,
      "              ProviderReadiness.isReady(KeychainHelper.loadSnapshot()) else { return }\n        ProviderReadiness.noteReadinessReturned()\n",
@@ -193,6 +190,22 @@ BREAKS = [
     ("PB58 the no-credits sentence carries the provider's own text (Part A note c, LE6 positive control)", "LE6", MIDTURN,
      "        if error is ProviderPaymentRequired {\n            return \"💳 The AI provider says there are no credits left on the account. Details: /status\"\n",
      "        if let paid = error as? ProviderPaymentRequired {\n            return \"💳 \" + paid.technical\n", "mw:polish"),
+    # Codex Part B round 2 corrections.
+    ("PB59 commands outside the settings-token list run while .starting (R2-1)", "SX38", CONTROL,
+     "        if runMode == .starting, text.hasPrefix(\"/\"), !Self.commandsDuringStarting.contains(token) {\n",
+     "        if runMode == .starting, text.hasPrefix(\"/\"), !Self.commandsDuringStarting.contains(token), false {\n", "switch"),
+    ("PB60 the switch starts while a command is in progress (R2-1)", "SX41", SETUP,
+     "        if browserSettingsCommandIngress > 0 { return \"a command is in progress\" }\n",
+     "        _ = browserSettingsCommandIngress\n", "switch"),
+    ("PB61 the SIWC kept fact counts token presence, not usability (R2-2)", "WF7", SIWCLIFE,
+     "              store.usability(record, registration: registration, key: try? store.integrityKey(create: false)) == .usable else { return }\n        result.loginKept = true\n",
+     "              record.tokens != nil else { return }\n        _ = registration\n        result.loginKept = true\n", "siwc:c-wipe"),
+    ("PB62 the SIWC kept fact ignores an own-scope selection (R2-2)", "WF9", SIWCLIFE,
+     "        let selectionWasShared = !(ctx.isExtra && ctx.scopeOwn)\n",
+     "        let selectionWasShared = true\n", "siwc:c-wipe"),
+    ("PB63 the legacy kept fact ignores an own-scope selection (R2-2)", "WL18", SHARING,
+     "        let selectionWasShared = !(AssistantProfile.isExtra && scope() == .own)\n",
+     "        let selectionWasShared = true\n", "multi:setupwipe"),
 ]
 
 
