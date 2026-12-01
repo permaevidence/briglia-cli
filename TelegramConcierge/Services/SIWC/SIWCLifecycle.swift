@@ -141,6 +141,15 @@ enum SIWCWipe {
         /// Phone polish §1.4: this assistant's active SIWC runtime endpoint
         /// was removed by the selection clear.
         var selectionCleared = false
+        /// Phone polish §1.4 (Codex Part B R1-3): a live login stays in the
+        /// machine store for the other assistants (this assistant's selection
+        /// cleared without signing it out).
+        var loginKept = false
+    }
+
+    /// (Codex Part B R1-3) A live record (tokens) stays in `store`.
+    static func noteLoginKept(_ store: SIWCStore, into result: inout Result) {
+        if ((try? store.readTokens()) ?? nil)?.records.contains(where: { $0.tokens != nil }) == true { result.loginKept = true }
     }
 
     static func hasState(_ store: SIWCStore) -> Bool {
@@ -206,10 +215,11 @@ enum SIWCWipe {
             removeHost(ctx, shareLocked: false, into: &result)
             return
         }
-        guard shareLocked else { clear(ctx, into: &result); return }
+        guard shareLocked else { clear(ctx, into: &result); noteLoginKept(ctx.machineStore, into: &result); return }
         if ctx.isExtra {
             // `own` was retired by `retireOwn` before the scope moved.
             clear(ctx, into: &result)
+            noteLoginKept(ctx.machineStore, into: &result)
             if hasState(ctx.machineStore) {
                 let others = ctx.otherSharers()
                 if !others.isEmpty {
@@ -224,6 +234,7 @@ enum SIWCWipe {
                 result.notes.append("Sign in with ChatGPT stays signed in for \(others.joined(separator: ", ")); sign out from the menu to remove it for everyone.")
             }
             clear(ctx, into: &result)
+            if !others.isEmpty { noteLoginKept(ctx.machineStore, into: &result) }
         }
         removeHost(ctx, shareLocked: true, into: &result)
     }

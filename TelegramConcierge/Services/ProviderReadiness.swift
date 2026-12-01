@@ -200,6 +200,9 @@ enum ProviderReadiness {
     /// Readiness came back while no request was made (the poll loop's look):
     /// the open alert is cleared the same way.
     static func noteReadinessReturned() { noteReady() }
+
+    /// Whether the full-mode alert is open now (the poll loop looks only then).
+    static var alertIsOpen: Bool { alertLock.lock(); defer { alertLock.unlock() }; return alertOpen }
 }
 
 /// The fixed texts of setup mode (§1.2, §1.4, §1.5, §1.6).
@@ -251,7 +254,9 @@ enum SetupModeText {
         }
         switch (facts.signedOut, facts.selectionCleared) {
         case (true, true): return wipeSignedOutAndCleared
-        case (false, true): return wipeSelectionCleared
+        // (Codex Part B R1-3) "no longer uses the shared login" only when a
+        // usable login really stays for the others; no login found adds nothing.
+        case (false, true): return facts.loginKept ? wipeSelectionCleared : nil
         default: return nil
         }
     }

@@ -23,18 +23,23 @@ extension ConversationManager {
 
     // MARK: The decision (§1.2)
 
-    /// Startup's `configure()` decides the mode once, after its non-model
-    /// part, from the readiness it read on one snapshot. Later `configure()`
-    /// calls (polling restarted in this process) keep the mode: there is no
-    /// full → setup transition (§1.4).
+    /// Startup's `configure()` confirms the mode once, after its non-model
+    /// part, from the readiness it read on one snapshot: a setup-mode `init`
+    /// becomes full if a provider appeared; a full `init` stays full even if
+    /// readiness was lost since (no full → setup transition, §1.4). Later
+    /// `configure()` calls (polling restarted in this process) keep the mode.
     func decideRunModeAtStartup(problem: String?) {
         guard !runModeDecidedAtStartup else { return }
         runModeDecidedAtStartup = true
-        if let problem {
-            // (`init` found the settings ready and they changed in the
-            // moment since: setup mode all the same; a wake that init's job
-            // pass already took waits in memory for `enterFullMode`.)
-            if runMode != .setup { runMode = .setup }
+        if let problem, runMode == .full {
+            // `init` found the settings ready and ran its job pass (which may
+            // hold a taken wake in memory); they stopped being ready in the
+            // moment since. No full → setup transition (§1.4, Codex Part B
+            // R1-2): this is the disclosed hand-edit case. The start stays
+            // full, recovery runs, the backstop refuses new model requests,
+            // and /status and doctor say to restart Briglia.
+            print("[ConversationManager] ⚠ The AI provider settings stopped being usable during startup (\(problem)); continuing in full mode. Restart Briglia to set one up (it starts in setup mode).")
+        } else if let problem {
             print(SetupModeText.startupLine)
             print("[ConversationManager] Setup mode: \(problem)")
         } else if runMode == .setup {
@@ -191,6 +196,15 @@ extension ConversationManager {
             setupReadyLooks = 0
         }
         if setupReadyLooks >= 2 { scheduleFullModeEntry() }
+    }
+
+    /// Full mode, the alert open (readiness was lost after start): the poll
+    /// loop's look clears it as soon as the settings are ready again, without
+    /// waiting for the next model request (Codex Part B R1 note).
+    func fullModeReadinessLook() {
+        guard runMode == .full, ProviderReadiness.alertIsOpen,
+              ProviderReadiness.isReady(KeychainHelper.loadSnapshot()) else { return }
+        ProviderReadiness.noteReadinessReturned()
     }
 
     /// After a settings commit returned (the writer's `afterRelease`, never

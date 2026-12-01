@@ -168,6 +168,13 @@ extension ConversationManager: SettingsOwnerHost, SettingsApplyKicking {
             try? await self.sendText(writer.gate.admissionClosedReason ?? MemoryReplacementLock.busyMessage)
             return
         }
+        // Phone polish §1.3 (Part B, Codex R1-1): never while `enterFullMode`
+        // runs; the switch, in turn, does not start while this token is held.
+        if runMode == .starting {
+            writer.gate.release(token)
+            try? await self.sendText(Self.startingRefusal)
+            return
+        }
         // A started command body is never cancelled by a lifecycle
         // operation (Codex live-menu R1-5): it may already have written,
         // and its handler writes directly. The lifecycle waits for it

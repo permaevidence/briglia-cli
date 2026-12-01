@@ -287,7 +287,7 @@ extension ConversationManager {
                     // made ready outside a writer (debounced); the producers
                     // below are skipped until full mode (their queues kept).
                     let producersRun = runMode == .full
-                    if runMode == .setup { setupModeLook() }
+                    if runMode == .setup { setupModeLook() } else { fullModeReadinessLook() }
 
                     // Start deferred ambient turns (email arrivals that landed
                     // while a run was active) as soon as the agent is idle.

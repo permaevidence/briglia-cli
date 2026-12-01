@@ -217,11 +217,18 @@ enum SubscriptionSharing {
         var siwcSignedOut = false
         /// This assistant's active Sign in with ChatGPT runtime endpoint was removed.
         var siwcSelectionCleared = false
+        /// (Codex Part B R1-3) A usable legacy login stays in the machine
+        /// store for the other assistants after this assistant's selection
+        /// was cleared without signing it out.
+        var legacyLoginKept = false
+        /// The same for Sign in with ChatGPT: a live record stays in the
+        /// machine store.
+        var siwcLoginKept = false
         var failed = false
 
         /// The facts of the route this assistant selected before the wipe.
-        func forRoute(siwc: Bool) -> (signedOut: Bool, selectionCleared: Bool) {
-            siwc ? (siwcSignedOut, siwcSelectionCleared) : (legacySignedOut, legacySelectionCleared)
+        func forRoute(siwc: Bool) -> (signedOut: Bool, selectionCleared: Bool, loginKept: Bool) {
+            siwc ? (siwcSignedOut, siwcSelectionCleared, siwcLoginKept) : (legacySignedOut, legacySelectionCleared, legacyLoginKept)
         }
     }
 
@@ -237,6 +244,7 @@ enum SubscriptionSharing {
         result.notes += siwcResult.notes
         result.outcome.siwcSignedOut = siwcResult.signedOut
         result.outcome.siwcSelectionCleared = siwcResult.selectionCleared
+        result.outcome.siwcLoginKept = siwcResult.loginKept
         result.outcome.failed = !result.failures.isEmpty
         return result
     }
@@ -257,6 +265,7 @@ enum SubscriptionSharing {
             // stage-2 R6): the selection binding is cleared, the scope (and
             // an own store) stay as they are, and the reset is reported.
             clearBinding(&result, removeScope: false)
+            noteMachineLoginKept(&result)
             await SIWCWipe.run(siwc, shareLocked: false, into: &siwcResult)
             if AssistantProfile.isExtra, scope() == .own {
                 result.failures.append("ChatGPT (own login) was not reset because another assistant is changing its ChatGPT setting; this assistant keeps its own login — run /deleteuserdata again in a moment")
@@ -279,6 +288,7 @@ enum SubscriptionSharing {
                 if siwcResult.ownRetirementFailed { return result }
             }
             clearBinding(&result, removeScope: true)
+            noteMachineLoginKept(&result)
             await SIWCWipe.run(siwc, shareLocked: true, into: &siwcResult)
             let others = displayNames(sharers().filter { $0 != AssistantProfile.selectedName })
             result.notes.append("ChatGPT stays signed in for \(others.joined(separator: ", ")); sign out from the menu to remove it for everyone. / ChatGPT resta connesso per \(others.joined(separator: ", ")); disconnettilo dal menu per rimuoverlo per tutti.")
@@ -291,6 +301,7 @@ enum SubscriptionSharing {
             catch { result.failures.append("ChatGPT local sign-out: \(error.localizedDescription)") }
         } else {
             clearBinding(&result, removeScope: false)
+            noteMachineLoginKept(&result)
             let names = displayNames(others).joined(separator: ", ")
             result.notes.append("ChatGPT stays signed in for \(names); sign out from the menu to remove it for everyone. / ChatGPT resta connesso per \(names); disconnettilo dal menu per rimuoverlo per tutti.")
         }
@@ -300,6 +311,15 @@ enum SubscriptionSharing {
 
     /// This assistant's own binding: generation, fingerprint, scope key, and
     /// the runtime slot only when it is the active ChatGPT binding.
+    /// (Codex Part B R1-3) Whether a usable legacy login stays in the
+    /// machine store after this assistant's selection was cleared (reads only).
+    private static func noteMachineLoginKept(_ result: inout WipeResult) {
+        if let state = try? SubscriptionAuthStore(directory: machineStoreDirectory).read(),
+           state.credential != nil, state.requiresLogin != true {
+            result.outcome.legacyLoginKept = true
+        }
+    }
+
     /// `removeScope` only under the sharing lock and after an own store was
     /// signed out (the own → shared transition, §25.14 R2-1).
     private static func clearBinding(_ result: inout WipeResult, removeScope: Bool) {

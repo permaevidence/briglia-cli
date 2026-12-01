@@ -191,6 +191,13 @@ extension ConversationManager {
                     try? await sendText(settingsWriter.gate.admissionClosedReason ?? MemoryReplacementLock.busyMessage)
                     return true
                 }
+                // Phone polish §1.3 (Part B, Codex R1-1): never while
+                // `enterFullMode` runs.
+                if runMode == .starting {
+                    settingsWriter.gate.release(settingsToken)
+                    try? await sendText(Self.startingRefusal)
+                    return true
+                }
                 // Stage S8 (R2): after the wait, before anything is written.
                 if let validity = Self.commandCapture?.validity, !validity.isValid {
                     settingsWriter.gate.release(settingsToken)
