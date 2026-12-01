@@ -160,6 +160,18 @@ extension MidturnHarness {
         if restore { manager.endMindRestore() }
         check("SX26 a Mind restore is refused while .starting", !restore)
         check("SX27 settings commits wait while .starting (admission refusal)", manager.admissionRefusal() == ConversationManager.startingRefusal)
+        // Codex R1-1: the direct settings commands (terminal/app/phone and
+        // Telegram) refuse too, writing nothing.
+        let modelBefore = KeychainHelper.load(key: KeychainHelper.openAICompatibleModelKey)
+        let terminalModel = (await manager.handleTerminalCommand("/model starting-terminal-model") ?? []).joined(separator: "\n")
+        check("SX35 a terminal /model while .starting is refused and writes nothing",
+              terminalModel.contains(ConversationManager.startingRefusal)
+              && KeychainHelper.load(key: KeychainHelper.openAICompatibleModelKey) == modelBefore, terminalModel)
+        api.clear()
+        await smTelegramText(manager, 6602, "/model starting-telegram-model")
+        let refusedOnTelegram = await waitUntil(timeout: 5) { api.sent.contains { $0.contains(ConversationManager.startingRefusal) } }
+        check("SX36 a Telegram /model while .starting is refused and writes nothing",
+              refusedOnTelegram && KeychainHelper.load(key: KeychainHelper.openAICompatibleModelKey) == modelBefore, "\(api.sent)")
         let monitor = await manager.upgradeBusyReason(initiating: false)
         check("SX28 the upgrade monitor finds Briglia busy while .starting", monitor == "startup setup", monitor ?? "nil")
         let prune = (await manager.handleTerminalCommand("/prune") ?? []).joined(separator: "\n")

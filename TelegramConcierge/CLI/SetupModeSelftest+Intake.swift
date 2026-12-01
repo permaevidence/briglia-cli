@@ -116,6 +116,20 @@ extension MidturnHarness {
         let status = (await manager.handleTerminalCommand("/status") ?? []).joined(separator: "\n")
         check("SX9 /status after the hand edit: restart Briglia (EN and IT)",
               status.hasPrefix("⚠️ " + SetupModeText.notReadyNowEN) && status.contains(SetupModeText.notReadyNowIT), String(status.prefix(200)))
+        // The alert the refusal opened clears at the poll loop's look once
+        // the settings are ready again, with no model request (Codex R1 note).
+        let events = SMLog()
+        ProviderReadiness.alertEventForTesting = { events.add($0) }
+        defer { ProviderReadiness.alertEventForTesting = nil }
+        ProviderReadiness.armAlerts(true)
+        _ = try? SessionAffinity.headers(url: URL(string: "http://127.0.0.1:9/v1/chat/completions")!, apiKey: "k", lane: .main)
+        manager.fullModeReadinessLook()
+        let stillOpen = ProviderReadiness.alertIsOpen
+        try configureProvider()
+        manager.fullModeReadinessLook()
+        check("SX37 full mode: the poll loop's look keeps the alert while not ready and clears it once ready, with no request",
+              stillOpen && !ProviderReadiness.alertIsOpen && events.items.last == "success", "\(events.items)")
+        ProviderReadiness.armAlerts(false)
     }
 
     // MARK: intake

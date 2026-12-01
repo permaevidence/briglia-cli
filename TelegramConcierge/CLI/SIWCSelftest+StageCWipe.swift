@@ -95,6 +95,34 @@ extension SIWCSelftest {
             c.check("WF3 wipe facts: the active SIWC endpoint removed by the clear → selectionCleared (and signedOut)",
                     result.selectionCleared && result.signedOut && probe.cleared == 1)
         }
+        // Codex R1-3: the login was signed out elsewhere (only its tombstone
+        // is left) while this assistant's SIWC selection is still active.
+        do {
+            let f = fixture("wipe-facts-nologin-active")
+            _ = try await signIn(f.machine, f.paths, clientId: "oaiappWipeN", new: true, tokens: tokens("wn"))
+            _ = try await f.machine.tombstone("oaiappWipeN")
+            let runtimeKeys = [ProviderProfiles.activeProfileKey, ChatGPTRoute.routeKey, KeychainHelper.openAICompatibleBaseURLKey]
+            let saved = KeychainHelper.loadSnapshot()
+            defer {
+                var restore: [String: String?] = [:]
+                for key in runtimeKeys { restore[key] = saved[key] }
+                try? KeychainHelper.saveBatch(restore)
+            }
+            try KeychainHelper.saveBatch([ProviderProfiles.activeProfileKey: ProviderProfiles.Profile.chatgpt.rawValue,
+                                          ChatGPTRoute.routeKey: "siwc", KeychainHelper.openAICompatibleBaseURLKey: SIWCEndpoint.apiBase])
+            let probe = WipeProbe()
+            var ctx = wipeContext(root, multi: false, isExtra: false, scopeOwn: false, own: f.machine, machine: f.machine,
+                                  others: [], probe: probe, paths: f.paths)
+            ctx.clearSelection = { probe.cleared += 1; try KeychainHelper.saveBatch([KeychainHelper.openAICompatibleBaseURLKey: String?.none]) }
+            var result = SIWCWipe.Result()
+            await SIWCWipe.run(ctx, shareLocked: false, into: &result)
+            var outcome = SubscriptionSharing.WipeOutcome()
+            outcome.siwcSignedOut = result.signedOut
+            outcome.siwcSelectionCleared = result.selectionCleared
+            let line = ConversationManager.chatGPTWipeLine(chatgptWasActive: true, onSIWC: true, outcome: outcome, after: KeychainHelper.loadSnapshot())
+            c.check("WF5 wipe facts: no live login, the active selection cleared → selectionCleared, not signedOut, and no added line",
+                    result.selectionCleared && !result.signedOut && line == nil, "line \(line ?? "nil")")
+        }
         // 2. Revoke not confirmed: still cleared locally, the note says so.
         do {
             let f = fixture("wipe-unconfirmed")
@@ -121,6 +149,20 @@ extension SIWCSelftest {
             c.check("wipe shared extra: the host file is kept, and says so", FileManager.default.fileExists(atPath: f.paths.hostFile.path)
                     && result.notes.contains(SIWCHost.keptMessage))
             c.check("WF4 wipe facts: a shared extra keeps the shared login → not signedOut", !result.signedOut)
+            c.check("WF6 wipe facts: a shared extra whose shared login is live → loginKept", result.loginKept)
+        }
+        // (Codex Part B R1-3) The same shared extra when the shared login was
+        // already signed out (only its tombstone left): nothing is kept.
+        do {
+            let f = fixture("wipe-shared-extra-gone")
+            _ = try await signIn(f.machine, f.paths, clientId: "oaiappWipeG", new: true, tokens: tokens("wg"))
+            _ = try await f.machine.tombstone("oaiappWipeG")
+            let probe = WipeProbe()
+            var result = SIWCWipe.Result()
+            await SIWCWipe.run(wipeContext(root, multi: true, isExtra: true, scopeOwn: false, own: f.own, machine: f.machine,
+                                           others: ["Bree"], probe: probe, paths: f.paths), shareLocked: true, into: &result)
+            c.check("WF6b wipe facts: a shared extra whose shared login was already signed out → not loginKept",
+                    !result.loginKept && !result.signedOut && probe.cleared == 1)
         }
         // 4. An own extra: its own store is retired and removed before the scope moves; the machine store stays.
         do {

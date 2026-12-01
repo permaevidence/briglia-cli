@@ -113,5 +113,16 @@ extension ProfileHarness {
         for name in (registryDoc()?.records.map(\.name) ?? []) where name != "default" {
             _ = run(["--profile", name, "subscription", "scope", "shared"])
         }
+
+        // Codex R1-3, legacy: a shared extra bound to a machine login that
+        // was signed out elsewhere (no credential left): its selection is
+        // cleared, but no login is kept for anyone → no added line.
+        let g4 = UUID().uuidString
+        writeMachineStore(SubscriptionAuthState(generation: g4))
+        setupWipeBind("wa", generation: g4, account: "acct-wl-gone")
+        let gone = sharedProbe("wa", "wipe")
+        check("WL17 shared extra, no login left in the machine store: selection cleared, no added line",
+              flag(gone, "legacySelectionCleared") == true && flag(gone, "legacySignedOut") == false
+              && gone["line"] as? String == "", "\(gone)")
     }
 }

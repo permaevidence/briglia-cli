@@ -154,6 +154,31 @@ extension MidturnHarness {
         manager.stopPolling()
     }
 
+    /// Codex R1-2: readiness that passes in init (whose job pass takes an
+    /// owed wake into memory) and fails by configure(). No full → setup
+    /// transition: the start stays full, the wake runs (the backstop then
+    /// refuses its request, the disclosed hand-edit outcome), so no
+    /// obligation is left only in memory for a later restart to lose.
+    func smInitReadyRaceSection() async throws {
+        await smReset()
+        let api = TGFakeBotAPI()
+        let record = Self.record(body: "[BACKGROUND BASH COMPLETE]\n\nhandle: bash_10\nreadiness race wake fixture")
+        _ = try DetachedJobStore.mutate("setup-mode-race") { $0.append(record) }
+        let manager = await smManager(provider: true, api: api, reset: false)
+        let tookWake = manager._testRecoveredWakeTrigger != nil
+        smRemoveProvider()
+        server.clear()
+        await manager.startPolling()
+        _ = await waitUntil(timeout: 10) { manager._testRecoveredWakeTrigger == nil }
+        _ = await manager._testAwaitIdle(timeout: 20)
+        check("SM39 readiness passes in init and fails by configure(): the start stays full, the taken wake runs (nothing left only in memory), no request leaves",
+              tookWake && manager.runMode == .full && manager._testRecoveredWakeTrigger == nil
+              && manager._testMessages.contains { $0.id == record.completionMessageId } && server.completeRequests.isEmpty,
+              "tookWake \(tookWake) mode \(manager.runMode.rawValue) pending \(manager._testRecoveredWakeTrigger != nil) requests \(server.completeRequests.count)")
+        manager.stopPolling()
+        smRemoveProvider()
+    }
+
     // MARK: poll-loop producers paused (§1.2)
 
     func smProducersSection() async throws {

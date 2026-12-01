@@ -128,6 +128,7 @@ extension MidturnHarness {
         if section("recovery") { try await smAttachmentsSection() }
         if section("recovery") { try await smQueueAndMarkerSection() }
         if section("recovery") { try await smWakeSection() }
+        if section("recovery") { try await smInitReadyRaceSection() }
         if section("recovery") { try await smProducersSection() }
         if section("switch") { try await smEquivalenceSection() }
         if section("switch") { try await smTriggersSection() }
@@ -356,7 +357,8 @@ extension MidturnHarness {
               line(O(legacySignedOut: true), after: ready) == SetupModeText.wipeSignedOutStillReady
               && SetupModeText.wipeSignedOutStillReady.hasPrefix("ChatGPT was signed out. To keep using Briglia, sign in again or choose another provider with `briglia menu`."))
         check("WL2 shared login kept, selection cleared → line 2 (kind a)",
-              line(O(legacySelectionCleared: true), after: notReady) == SetupModeText.wipeSelectionCleared
+              line(O(legacySelectionCleared: true, legacyLoginKept: true), after: notReady) == SetupModeText.wipeSelectionCleared
+              && line(O(siwcSelectionCleared: true, siwcLoginKept: true), after: notReady, siwc: true) == SetupModeText.wipeSelectionCleared
               && SetupModeText.wipeSelectionCleared.contains("Questo assistente non usa più l'accesso ChatGPT condiviso"))
         check("WL3 signed out and selection cleared (SIWC sole provider, own login) → line 3 (kind a)",
               line(O(siwcSignedOut: true, siwcSelectionCleared: true), after: notReady, siwc: true) == SetupModeText.wipeSignedOutAndCleared
@@ -370,5 +372,8 @@ extension MidturnHarness {
               line(O(legacySignedOut: true, legacySelectionCleared: true), after: notReady, active: false) == nil)
         check("WL7 the facts of the route that was selected: a legacy sign-out on the SIWC route adds nothing",
               line(O(legacySignedOut: true), after: ready, siwc: true) == nil)
+        check("WL16 a selection cleared with no login found (none signed out, none kept for others): no added line, on either route",
+              line(O(siwcSelectionCleared: true), after: notReady, siwc: true) == nil
+              && line(O(legacySelectionCleared: true), after: notReady) == nil)
     }
 }

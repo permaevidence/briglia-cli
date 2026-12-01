@@ -58,6 +58,8 @@ struct SharedLoginProbeCommand: AsyncParsableCommand {
             out["legacySelectionCleared"] = r.outcome.legacySelectionCleared
             out["siwcSignedOut"] = r.outcome.siwcSignedOut
             out["siwcSelectionCleared"] = r.outcome.siwcSelectionCleared
+            out["legacyLoginKept"] = r.outcome.legacyLoginKept
+            out["siwcLoginKept"] = r.outcome.siwcLoginKept
             out["outcomeFailed"] = r.outcome.failed
             out["line"] = ConversationManager.chatGPTWipeLine(
                 chatgptWasActive: before[ProviderProfiles.activeProfileKey] == ProviderProfiles.Profile.chatgpt.rawValue,
