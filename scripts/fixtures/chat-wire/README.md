@@ -165,8 +165,14 @@ Every model request now passes a readiness backstop that reads the stored
 settings, and an OpenRouter setup needs a stored key (as the startup rules
 always required). The driver used to give its OpenRouter fixtures a key in
 memory only. Since Part B, `anthropic_claude-sonnet-4-0` … `-11` store the
-same synthetic key; their bodies, targets and headers stay byte for byte
-those of the pinned reference and of the frozen `ci-*-r2.json` files.
+same synthetic key, plus a synthetic OpenAI voice key and a Gemini image
+key: with an OpenRouter key alone, today's media routing moves
+`generate_image` (GPT Image 2.5 through OpenRouter) and `transcribe_media`
+(OpenRouter) to their OpenRouter variants on the tool-bearing fixtures
+6-10, features newer than the pinned reference; the voice and Gemini keys
+keep both tools on the reviewed routes. The pinned reference built with
+this driver still equals all 91 frozen fixtures, and the candidate's other
+90 bodies, targets and headers match it byte for byte.
 `anthropic_claude-sonnet-4-12` (text only) stores none, as before: with a
 stored key its image would first go to an OpenRouter vision-preprocessing
 request, changing the capture. Its state (OpenRouter selected, no key
