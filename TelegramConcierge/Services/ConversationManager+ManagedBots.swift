@@ -371,11 +371,16 @@ extension ConversationManager {
         guard !isRestoringMind, !admissionPaused, !browserSettingsMutation else { return false }
         guard let pending = ManagedBots.loadPending(), pending.phase == .claimed, let botId = pending.botId,
               pending.failed != true else { return false }
+        // (Codex Part B R3) The switch's one admission, held for the whole
+        // creation: refused while the switch runs (the poll loop starts it
+        // later), and the switch waits for a creation already running.
+        guard beginSwitchSensitive() else { return false }
         let manager = ownBotToken
         let owner = pending.ownerId
         managedBotCreationBotId = botId
         managedBotCreationTask = Task { @MainActor [weak self] in
             await self?.runManagedBotCreation(requestId: pending.requestId, manager: manager, owner: owner)
+            self?.endSwitchSensitive()
             self?.managedBotCreationTask = nil
             self?.kickSettingsApply()
             self?.managedBotCreationBotId = nil
@@ -487,12 +492,14 @@ extension ConversationManager {
     /// refused while a wipe/import, a settings change or an update pause is
     /// on; while it runs, those wait (they count it as busy).
     func admitAssistantsMenuOperation() -> Bool {
-        guard !isRestoringMind, !browserSettingsMutation, !admissionPaused else { return false }
+        // (Codex Part B R3) also the switch's one admission (last: it counts).
+        guard !isRestoringMind, !browserSettingsMutation, !admissionPaused, beginSwitchSensitive() else { return false }
         assistantsMenuOperations += 1
         return true
     }
 
     func endAssistantsMenuOperation() {
+        if assistantsMenuOperations > 0 { endSwitchSensitive() }
         assistantsMenuOperations = max(0, assistantsMenuOperations - 1)
         kickSettingsApply()
     }
@@ -522,6 +529,9 @@ extension ConversationManager {
     /// Clean poll boundary: no getUpdates batch in flight.
     func performPendingManagedRotationIfReady() async {
         guard pendingManagedRotation, !managedRotationInProgress else { return }
+        // (Codex Part B R3) the switch's one admission (a later tick retries).
+        guard beginSwitchSensitive() else { return }
+        defer { endSwitchSensitive() }
         guard activeRunId == nil, activeProcessingTask == nil, !isRestoringMind, !admissionPaused else { return }
         pendingManagedRotation = false
         managedRotationInProgress = true
@@ -535,6 +545,9 @@ extension ConversationManager {
     /// changes (locally, and through the bot when one can reach them).
     func retryManagedRotationHoldIfDue(now: Date = Date()) async {
         guard managedRotationHold, !managedRotationInProgress, !isRestoringMind, !admissionPaused else { return }
+        // (Codex Part B R3) the switch's one admission (a later tick retries).
+        guard beginSwitchSensitive() else { return }
+        defer { endSwitchSensitive() }
         if let last = managedRotationLastRetry, now.timeIntervalSince(last) < 30 { return }
         managedRotationLastRetry = now
         managedRotationInProgress = true

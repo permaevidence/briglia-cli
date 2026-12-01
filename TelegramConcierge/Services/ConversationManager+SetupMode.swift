@@ -233,13 +233,41 @@ extension ConversationManager {
             if writer.gate.admissionClosedReason != nil { return "settings admission is closed" }
             if writer.gate.isHeld { return "a settings change is in progress" }
         }
-        // (Codex R2-1) a command past the `.starting` check at the command
-        // entry finishes first; the poll loop's next look retries.
-        if browserSettingsCommandIngress > 0 { return "a command is in progress" }
+        // (Codex R2-1, R3) work admitted by the choke point finishes first;
+        // the poll loop's next look retries.
+        if switchSensitiveWork > 0 { return "a command or another change is in progress" }
         if isRestoringMind { return "a memory replacement holds the restore gate" }
         if stalledConfirmUpdateId != nil { return "storage problems" }
         return nil
     }
+
+    // MARK: The switch's one admission (Codex Part B R2-1, R3)
+
+    /// The single choke point between the setup → full switch and every
+    /// entry that can write durable state (settings, job and charge records,
+    /// stop markers, bots and the assistant registry, recovery state) and is
+    /// not already held against the switch by the settings token or the
+    /// restore gate. Called synchronously, before the entry's first write and
+    /// before its first suspension: refused while `.starting`; otherwise the
+    /// work is counted until `endSwitchSensitive()`. `enterFullMode` does not
+    /// start while the count is non-zero, and it checks its admission and
+    /// claims `.starting` with no suspension point in between, so admitted
+    /// work and the switch never overlap, in either order (the inventory is in
+    /// docs/review/PHONE_POLISH_PARTB_IMPL_CODEX_REQUEST_ROUND4_2026-12-01.md).
+    func beginSwitchSensitive() -> Bool {
+        guard runMode != .starting else { return false }
+        switchSensitiveWork += 1
+        Self.switchSensitiveWorkForTesting = switchSensitiveWork
+        return true
+    }
+
+    func endSwitchSensitive() {
+        switchSensitiveWork = max(0, switchSensitiveWork - 1)
+        Self.switchSensitiveWorkForTesting = switchSensitiveWork
+    }
+
+    /// Selftests: the count, readable from a fake transport (any thread).
+    nonisolated(unsafe) static var switchSensitiveWorkForTesting = 0
 
     /// Runs once: claims `.starting`, refreshes the service credentials,
     /// then runs the steps setup mode skipped in the order of a normal boot,

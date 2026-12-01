@@ -490,6 +490,9 @@ class ConversationManager: ObservableObject {
     }
     /// The first startup `configure()` decided the mode (later ones keep it).
     var runModeDecidedAtStartup = false
+    /// Work admitted by `beginSwitchSensitive()` and not yet ended (the
+    /// setup → full switch does not start while it is non-zero).
+    var switchSensitiveWork = 0
     /// The daemon publishes its mode for `briglia doctor` (set by startPolling).
     var runModeFileEnabled = false
     /// The attachment buffers a setup-mode start restored (§1.2): kept apart

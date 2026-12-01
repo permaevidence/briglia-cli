@@ -658,6 +658,10 @@ extension ConversationManager {
         if isRestoringMind && Self.multiAssistantGateApplies {
             return Self.memoryReplacementRefusal
         }
+        // (Codex Part B R3) The switch's one admission, before anything stops
+        // or is marked: refused while it runs, counted otherwise.
+        guard beginSwitchSensitive() else { return Self.startingRefusal }
+        defer { endSwitchSensitive() }
         browserSettingsCommandIngress += 1
         defer { browserSettingsCommandIngress -= 1 }
         await stopActiveExecution(notify: Self.appChannelAddress)

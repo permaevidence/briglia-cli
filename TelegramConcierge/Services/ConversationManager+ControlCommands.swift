@@ -59,12 +59,14 @@ extension ConversationManager {
         if let address = telegramAddress {
             noteUserActivity(on: address)
         }
-        // Phone polish §1.3 (Codex R2-1): no tap applies while the switch to
-        // full mode runs (the keyboard stays usable).
-        if runMode == .starting {
+        // Phone polish §1.3 (Codex R2-1, R3): a tap passes the switch's one
+        // admission for its whole handling, the managed-bot confirmation's
+        // continuation included (the keyboard stays usable when refused).
+        guard beginSwitchSensitive() else {
             try? await telegramService.answerCallbackQuery(id: query.id, text: Self.startingRefusal, showAlert: true)
             return
         }
+        defer { endSwitchSensitive() }
         // Stage 4 (§28.6 S4-P2): the "use this bot?" confirmation.
         if managedBotsActiveHere, ManagedBots.parseConfirm(query.data ?? "") != nil {
             await handleManagedBotConfirmCallback(query, menuMessage: menuMessage)
@@ -183,24 +185,30 @@ extension ConversationManager {
         // the settings token. Nothing without a phone's capture.
         if let capture = Self.commandCapture, capture.isOpen, let validity = capture.validity, !validity.isValid { return true }
         let token = commandToken(from: text)
+        // (Codex Part B R3) A command is recognised as dispatch recognises
+        // it: on the trimmed first word, so leading whitespace or newlines
+        // never slip a command past the gates below.
+        let isCommand = token.hasPrefix("/")
         // Parked for an update (§6.4, Codex stage-2 R2): terminal/app commands
         // reach this without the poll loop; only read-only /status runs.
-        if admissionPaused, text.hasPrefix("/"), token != "/status", !(token == "/upgrade" && upgradeCoordinatorTask != nil) {
+        if admissionPaused, isCommand, token != "/status", !(token == "/upgrade" && upgradeCoordinatorTask != nil) {
             try? await sendText(Self.updatingRefusal)
             return true
         }
-        // Phone polish §1.3 (Part B, Codex R2-1): while `enterFullMode`
-        // runs, only the read-only commands run; every other command (they
-        // write settings, memory or files directly, many without the
-        // settings token) is refused at this one entry. A command already
-        // past it is counted in `browserSettingsCommandIngress`, which the
-        // switch's admission waits out; there is no suspension point between
-        // this check and that count, so a command and the switch never
-        // overlap. Buttons and the settings writer re-enter here.
-        if runMode == .starting, text.hasPrefix("/"), !Self.commandsDuringStarting.contains(token) {
-            try? await sendText(Self.startingRefusal)
-            return true
+        // Phone polish §1.3 (Part B, Codex R2-1, R3): every command but the
+        // read-only ones passes the switch's one admission here, for its whole
+        // run: refused while `enterFullMode` runs, otherwise counted so the
+        // switch waits for it. Terminal, app, phone and Telegram commands,
+        // buttons and the settings writer's re-entry all come through here.
+        var switchAdmitted = false
+        if isCommand, !Self.commandsDuringStarting.contains(token) {
+            guard beginSwitchSensitive() else {
+                try? await sendText(Self.startingRefusal)
+                return true
+            }
+            switchAdmitted = true
         }
+        defer { if switchAdmitted { endSwitchSensitive() } }
         // Settings commands (KEYLESS_WEB_AND_LIVE_MENU plan B.4b): never
         // commit inside counted ingress. A Telegram command (or a button)
         // hands its body to a writer task that takes the commit token and
@@ -249,7 +257,7 @@ extension ConversationManager {
             return true
         }
 
-        if browserSettingsMutation, text.hasPrefix("/") {
+        if browserSettingsMutation, isCommand {
             try? await sendText("Browser settings are being applied. Please retry this command in a moment.")
             return true
         }
@@ -263,7 +271,7 @@ extension ConversationManager {
         // be running (the operation refused them) and the operation itself is
         // not cancellable. A command already past this point is counted in
         // browserSettingsCommandIngress below, which the wipe/import drain.
-        if isRestoringMind, text.hasPrefix("/"), !Self.commandsDuringMemoryReplacement.contains(token),
+        if isRestoringMind, isCommand, !Self.commandsDuringMemoryReplacement.contains(token),
            Self.multiAssistantGateApplies {
             try? await sendText(Self.memoryReplacementRefusal)
             return true
@@ -1388,6 +1396,11 @@ extension ConversationManager {
     /// offset state (which would silently drop the new bot's messages).
     func performPendingBotSwitchIfReady() async {
         guard !botSwitchCutoverInProgress else { return }
+        // (Codex Part B R3) nothing to expire or cut over without a pending
+        // switch; with one, the switch's one admission (a later tick retries).
+        guard pendingBotSwitch != nil else { return }
+        guard beginSwitchSensitive() else { return }
+        defer { endSwitchSensitive() }
         await expireUnconfirmedBotSwitchIfDue()
         guard let pending = pendingBotSwitch, pending.readyForCutover,
               let discovered = pending.discovered else { return }

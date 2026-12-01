@@ -326,7 +326,9 @@ extension ConversationManager {
                     // Retry pending tool charges and register the unknown
                     // spend of jobs lost in a restart (§3.6.3), before the
                     // completions they belong to are delivered.
-                    settleToolCharges()
+                    // (Codex Part B R3) the charge ledger is not touched while
+                    // the switch runs (its job pass settles charges too).
+                    if beginSwitchSensitive() { settleToolCharges(); endSwitchSensitive() }
 
                     // Sign in with ChatGPT plan notices still queued (a failed
                     // send is retried; SIWC plan §5.1 item 6), once a minute.
