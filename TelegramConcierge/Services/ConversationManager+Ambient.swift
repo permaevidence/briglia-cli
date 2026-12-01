@@ -1223,7 +1223,10 @@ extension ConversationManager {
         ToolChargeLedger.registerUnknownSpendForPreviousProcesses()
         // Web extraction requests cut at their deadline: look their cost up
         // later (rate-limited, off this actor).
-        CutRequestCostLookup.kickIfDue()
+        // (Phone polish Part B, Codex R4-2) the lookup's writes outlive this
+        // call: it takes the switch's admission itself, for its whole run.
+        CutRequestCostLookup.kickIfDue(admit: { [weak self] in await self?.beginSwitchSensitive() ?? false },
+                                       end: { [weak self] in await self?.endSwitchSensitive() })
         if let failure = ToolChargeLedger.lastFailure {
             ToolChargeLedger.lastFailure = nil
             showMaintenanceNotice("Spend accounting: \(failure). The charge is kept and retried; totals still count it.")

@@ -17,10 +17,18 @@ protocol SettingsOwnerHost: AnyObject {
     func endRouteBarrier()
     /// Restore / shutdown / upgrade admission, checked at the decision point.
     func admissionRefusal() -> String?
+    /// (Phone polish Part B, Codex R4-3) The setup → full switch's refusal,
+    /// checked under the commit token before any durable preparation
+    /// (invalidation flush, identity reservation, staging, claims).
+    func switchRefusal() -> String?
     /// Runtime reconciliation after a durable commit (reload of keys, email
     /// poller transition, identity finish after poller quiescence).
     func reconcile(after change: PreparedChange, routeChanged: Bool) async
     var toolSwitches: SettingsToolSwitches { get }
+}
+
+extension SettingsOwnerHost {
+    func switchRefusal() -> String? { nil }
 }
 
 /// The single settings writer (plan B.3–B.5). `commit` runs the admitted
@@ -161,6 +169,10 @@ final class SettingsWriter {
         guard (change.subscription == nil && change.siwc == nil) || change.identity == nil else {
             return .refused("one settings change cannot combine an inbox change with a ChatGPT login change")
         }
+        if let why = host?.switchRefusal() {
+            var r = SettingsCommitResult.refused(why); r.code = "admission"; r.preDecision = true
+            return r
+        }
         do { try SettingsSupersede.flushUnflushedInvalidations() } catch {
             return .refused(SettingsSupersede.unflushedMessage)
         }
@@ -285,6 +297,8 @@ final class SettingsWriter {
         guard let token = await gate.acquire() else { return nil }
         defer { gate.release(token) }
         guard let host else { return nil }
+        // (Codex R4-3) not while the setup → full switch runs; it stays staged.
+        if host.switchRefusal() != nil { return nil }
         // A failed invalidation is retried first; never apply on top of it
         // (nor a change whose invalidation is only recorded as a tombstone).
         do { try SettingsSupersede.flushUnflushedInvalidations() } catch { return nil }
@@ -415,6 +429,10 @@ final class SettingsWriter {
         await beforeDecisionPointForTesting?()
         // Step 5: identity reservation.
         var ticket: IdentityChange.Ticket?
+        if let why = host?.switchRefusal() {
+            var r = SettingsCommitResult.refused(why); r.code = "admission"; r.preDecision = true
+            return .finished(r, routeChanged: false, wrote: false)
+        }
         if let identity = change.identity {
             guard let kind = AssistantRegistry.Kind(rawValue: identity.kind) else {
                 return .finished(.refused("unknown identity change"), routeChanged: false, wrote: false)

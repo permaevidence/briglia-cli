@@ -355,6 +355,10 @@ extension ConversationManager {
     /// resend could find its message archived and be taken twice).
     func resetPhoneLink() -> PhoneAnswer {
         if let refusal = phoneOperationRefusal { return PhoneAnswer(ok: false, code: refusal.code, message: refusal.text) }
+        // (Phone polish Part B, Codex R4) the reset moves the released-carrier
+        // mark in the preferences: not while the setup → full switch runs.
+        guard beginSwitchSensitive() else { return PhoneAnswer(ok: false, code: "starting", message: Self.startingRefusal) }
+        defer { endSwitchSensitive() }
         guard let link = ensurePhoneLink() else {
             return PhoneAnswer(ok: false, code: "unavailable", message: "The phone app is not available in this version yet.")
         }

@@ -1172,6 +1172,13 @@ extension ConversationManager {
     /// progress-ping model — user pulls the info on demand rather than
     /// being bombarded with one message per tool call.
     func sendTurnStatus() async {
+        // (Phone polish Part B, Codex R4-1) /status stays available while
+        // the switch to full mode runs, but its spend line reads the charge
+        // ledger, which repairs records as it reads: that part runs only
+        // under the switch's admission, taken here before any suspension and
+        // held to the end. Refused (the switch runs), the line is left out.
+        let spendAdmitted = beginSwitchSensitive()
+        defer { if spendAdmitted { endSwitchSensitive() } }
         guard replyAddress != nil else { return }
         let log = currentTurnToolLog
 
@@ -1204,7 +1211,8 @@ extension ConversationManager {
         // Mid-turn early wake (§3.11): background work and retained
         // obligations; the hidden test setting announces itself first.
         if let background = await backgroundStatusSection() { contextLine += "\n" + background }
-        if let paused = statusSpendPauseLine() { contextLine += "\n" + paused }
+        if let hook = Self.statusBeforeSpendHookForTesting { await hook() }
+        if spendAdmitted, let paused = statusSpendPauseLine() { contextLine += "\n" + paused }
         if let failed = lastModelError {
             let formatter = DateFormatter(); formatter.dateFormat = "HH:mm"
             contextLine += "\nLast model error: \(formatter.string(from: failed.at)) \(failed.text)"

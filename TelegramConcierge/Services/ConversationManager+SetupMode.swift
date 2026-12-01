@@ -266,6 +266,9 @@ extension ConversationManager {
         Self.switchSensitiveWorkForTesting = switchSensitiveWork
     }
 
+    /// Selftests: holds `/status` just before its spend line.
+    nonisolated(unsafe) static var statusBeforeSpendHookForTesting: (@MainActor () async -> Void)?
+
     /// Selftests: the count, readable from a fake transport (any thread).
     nonisolated(unsafe) static var switchSensitiveWorkForTesting = 0
 

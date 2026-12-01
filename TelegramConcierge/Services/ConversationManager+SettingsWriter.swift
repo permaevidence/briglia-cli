@@ -34,6 +34,11 @@ extension ConversationManager: SettingsOwnerHost, SettingsApplyKicking {
 
     func endRouteBarrier() { endBrowserSettingsMutation() }
 
+    /// (Codex R4-3) The switch's refusal, for the writer to check under its
+    /// token before any durable preparation; the switch, in turn, does not
+    /// start while the token is held.
+    func switchRefusal() -> String? { runMode == .starting ? Self.startingRefusal : nil }
+
     func admissionRefusal() -> String? {
         if admissionPaused { return Self.updatingRefusal }
         // Phone polish §1.3: settings wait while `enterFullMode` runs, as

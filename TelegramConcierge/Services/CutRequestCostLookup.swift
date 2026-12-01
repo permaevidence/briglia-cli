@@ -35,20 +35,28 @@ enum CutRequestCostLookup {
     private actor Gate {
         var running = false
         var lastStart: TimeInterval = -.infinity
-        func runIfDue() async {
+        func runIfDue(admit: @Sendable () async -> Bool, end: @Sendable () async -> Void) async {
             let now = ProcessInfo.processInfo.systemUptime
             guard !running, now - lastStart >= CutRequestCostLookup.minInterval,
                   !ToolChargeLedger.pendingCutRequests().isEmpty else { return }
-            running = true; lastStart = now
+            // (Phone polish Part B, Codex R4-2) the caller's admission, held
+            // from before the first write to after the last: a refused run is
+            // not started and stays owed (the next idle tick asks again).
+            running = true
+            guard await admit() else { running = false; return }
+            lastStart = now
             await ToolChargeLedger.reconcileCutRequestRecords(lookupRecord: CutRequestCostLookup.lookupRecord)
             running = false
+            await end()
         }
     }
     private static let gate = Gate()
 
-    /// Idle hook (non-blocking).
-    static func kickIfDue() {
-        Task.detached { await gate.runIfDue() }
+    /// Idle hook (non-blocking). `admit`/`end` bracket the whole run (the
+    /// daemon passes the setup → full switch's admission).
+    static func kickIfDue(admit: @escaping @Sendable () async -> Bool = { true },
+                          end: @escaping @Sendable () async -> Void = {}) {
+        Task.detached { await gate.runIfDue(admit: admit, end: end) }
     }
 
     /// The generation's reported cost, or nil when unavailable (no key,
