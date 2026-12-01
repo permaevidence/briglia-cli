@@ -1480,7 +1480,12 @@ extension ConversationManager {
         print("[ConversationManager] /switchbot cutover complete → \(pending.botDisplay), chat \(discovered.chatId)")
     }
 
+    /// Selftests: replace the `/switchbot` discovery's direct Telegram calls
+    /// (getUpdates, getWebhookInfo, the acknowledgment) with a fake.
+    nonisolated(unsafe) static var botSwitchHTTPForTesting: ((_ method: String, _ token: String, _ offset: Int) async throws -> (status: Int, data: Data))?
+
     private nonisolated static func botSwitchGetUpdates(token: String, offset: Int, timeoutSeconds: Int) async throws -> (status: Int, data: Data) {
+        if let fake = botSwitchHTTPForTesting { return try await fake("getUpdates", token, offset) }
         var components = URLComponents(string: "\(telegramAPIBase)\(token)/getUpdates")!
         components.queryItems = [
             URLQueryItem(name: "offset", value: String(offset)),
@@ -1494,6 +1499,7 @@ extension ConversationManager {
     }
 
     private nonisolated static func botSwitchGetWebhookInfo(token: String) async throws -> Data {
+        if let fake = botSwitchHTTPForTesting { return try await fake("getWebhookInfo", token, 0).data }
         var request = URLRequest(url: URL(string: "\(telegramAPIBase)\(token)/getWebhookInfo")!)
         request.timeoutInterval = 15
         let (data, _) = try await URLSession.shared.data(for: request)
@@ -1501,6 +1507,7 @@ extension ConversationManager {
     }
 
     private nonisolated static func botSwitchSendMessage(token: String, chatId: Int, text: String) async throws {
+        if let fake = botSwitchHTTPForTesting { _ = try await fake("sendMessage", token, chatId); return }
         let url = URL(string: "\(telegramAPIBase)\(token)/sendMessage")!
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
