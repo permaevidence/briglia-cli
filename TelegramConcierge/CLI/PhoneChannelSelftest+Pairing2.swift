@@ -178,6 +178,14 @@ extension PhoneManagerLab {
         guard let old = manager._testMessages.first(where: { $0.content == "MZ1 typed before the reset" }) else {
             log.check("MZ1 the phone's message is in history", false); return
         }
+        // (Phone polish Part B, Codex R4) not while the setup → full switch
+        // runs: refused, still paired, no release mark written.
+        manager.runMode = .starting
+        let refusedReset = manager.resetPhoneLink()
+        manager.runMode = .full
+        log.check("MZ0 reset phone link while the switch to full mode runs: refused, the phone still paired, no release mark",
+                  !refusedReset.ok && refusedReset.code == "starting" && manager.pairedPhoneEntries() != []
+                    && Prefs.store.object(forKey: ConversationManager.phoneCarriersReleasedKey) == nil, "\(refusedReset)")
         let telegram = addTelegram(manager)
         let latestBefore = manager.ambientAddress
         let answer = manager.resetPhoneLink()

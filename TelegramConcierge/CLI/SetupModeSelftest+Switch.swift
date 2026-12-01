@@ -264,6 +264,14 @@ extension MidturnHarness {
         let manager = await smManager(provider: false, api: api)
         await manager.startPolling()
         manager.pendingUserNameProposal = "Table Name"
+        try? Data("not json".utf8).write(to: ToolChargeLedger.ledgerURL)
+        _ = ToolChargeLedger.snapshot()
+        try? FileManager.default.removeItem(at: ToolChargeLedger.ledgerURL)
+        let incidentOpen = { () -> Bool in
+            guard case .readable(let list) = ToolChargeLedger.loadIncidents() else { return false }
+            return list.contains { $0.kind == .ledgerUnreadable && $0.state == .open }
+        }
+        let openBefore = incidentOpen()
         let hold = SMFlag(true)
         ConversationManager.fullModeHoldForTesting = { step in
             guard step == "archive" else { return }
@@ -278,6 +286,18 @@ extension MidturnHarness {
         let quiet0 = smDurableDigest()
         await smSettle(1.0)
         let noise = smDigestChanges(quiet0, smDurableDigest())
+        // (Codex R4-3) a staged-change tombstone, written now (nothing can
+        // flush it before the switch holds), and (R4-1) an accounting repair
+        // owed: an unreadable-ledger incident opened in setup mode whose
+        // ledger now reads (absent, no journal) — a spend snapshot closes it.
+        try? Data(#"["table-stale-change"]"#.utf8).write(to: SettingsSupersede.tombstoneURL)
+        // A staged "ai" change, so the staged apply reaches its flush (it
+        // returns at once with nothing staged).
+        _ = try? SettingsPendingStore.update { doc in
+            doc.slots["ai"] = SettingsPendingStore.Slot(staged: SettingsPendingStore.Staged(
+                ticket: "table-ticket", change: PreparedChange(origin: "table", label: "table", epoch: 0), stagedAt: Date()), active: nil)
+        }
+        let stagedSeeded = (try? SettingsPendingStore.read())?.slots["ai"]?.staged != nil
         let refusal = ConversationManager.startingRefusal
         let effort = TelegramCommandMenu.encode(.effort(context: "table", level: "high")) ?? "x"
         let rows: [(String, () async -> Bool)] = [
@@ -298,7 +318,18 @@ extension MidturnHarness {
             }),
             ("menu assistant action", { !manager.admitAssistantsMenuOperation() }),
             ("browser settings", { !(await manager.beginBrowserSettingsMutation()) }),
-            ("settings writer commit", { manager.admissionRefusal() == refusal }),
+            // (Codex R4-3) real writer calls, with an invalidation tombstone
+            // on disk that a flush before the refusal would delete.
+            ("settings writer commit", {
+                let r = await manager.settingsWriter.commit(PreparedChange(origin: "table", label: "table", epoch: 0))
+                return r.state != .applied && (r.message ?? "").contains(refusal)
+                    && FileManager.default.fileExists(atPath: SettingsSupersede.tombstoneURL.path)
+            }),
+            ("settings writer staged apply", {
+                _ = await manager.settingsWriter.applyStaged(category: "ai")
+                return stagedSeeded && FileManager.default.fileExists(atPath: SettingsSupersede.tombstoneURL.path)
+                    && (try? SettingsPendingStore.read())?.slots["ai"]?.staged != nil
+            }),
             ("Mind restore", { !manager.beginMindRestore() }),
             ("managed-bot creation start", { !manager.startManagedBotCreationIfPossible() && manager.managedBotCreationTask == nil }),
         ]
@@ -312,6 +343,28 @@ extension MidturnHarness {
         }
         check("SX42 held switch: every inventory entry is refused and writes nothing durable (\(rows.count) rows; noise \(noise.count))",
               failed.isEmpty && manager.pendingUserNameProposal == "Table Name", failed.joined(separator: " | "))
+        // (Codex R4-1) /status still answers during the switch, without its
+        // spend line: the owed accounting repair is not done now.
+        let statusBefore = smDurableDigest()
+        let status = (await manager.handleTerminalCommand("/status") ?? []).joined(separator: "\n")
+        await smSettle(0.2)
+        let statusChanged = smDigestChanges(statusBefore, smDurableDigest()).subtracting(noise)
+        check("SX47 /status during the switch answers and repairs no accounting record (the unreadable-ledger incident stays open)",
+              openBefore && !status.isEmpty && !status.contains(refusal) && statusChanged.isEmpty && incidentOpen(),
+              "open before \(openBefore) after \(incidentOpen()) changed \(statusChanged.sorted().prefix(4))")
+        // (Codex R4) intake bookkeeping: a command from another channel than
+        // the last one moves only the last-channel preference, even refused.
+        manager.noteUserActivity(on: ConversationManager.appChannelAddress)
+        api.clear()
+        let channelBefore = smDurableDigest()
+        await smTelegramText(manager, 7301, "/spend daily 6")
+        await smSettle(0.2)
+        let channelChanged = smDigestChanges(channelBefore, smDurableDigest()).subtracting(noise)
+        check("SX53 a refused command from a new channel changes only the last-channel preference (permitted intake bookkeeping)",
+              api.sent.contains { $0.contains(refusal) } && channelChanged == ["pref:" + manager.lastUserChannelDefaultsKey],
+              "\(channelChanged.sorted())")
+        try? FileManager.default.removeItem(at: SettingsSupersede.tombstoneURL)
+        _ = try? SettingsPendingStore.update { doc in doc.slots["ai"] = nil }
         manager.pendingUserNameProposal = nil
         hold.on = false
         let full = await waitUntil(timeout: 10) { manager.runMode == .full }
@@ -355,5 +408,93 @@ extension MidturnHarness {
         check("SX46 with no work admitted the switch ends in full mode", full, manager.runMode.rawValue)
         manager.stopPolling()
         smRemoveProvider()
+    }
+
+    // MARK: Codex R4: /status and the charge lookup, the other order
+
+    /// /status admitted before its first suspension: held just before its
+    /// spend line, the switch does not start under it.
+    func smStatusFirstSection() async throws {
+        let manager = await smManager(provider: false)
+        await manager.startPolling()
+        manager.setupReadyLooks = Int.min / 2
+        try configureProvider()
+        let hold = SMFlag(true), reached = SMFlag(false)
+        ConversationManager.statusBeforeSpendHookForTesting = {
+            reached.on = true
+            while hold.on { try? await Task.sleep(nanoseconds: 20_000_000) }
+        }
+        defer { ConversationManager.statusBeforeSpendHookForTesting = nil }
+        let status = Task { @MainActor in await manager.handleTerminalCommand("/status") }
+        _ = await waitUntil(timeout: 5) { reached.on }
+        let refusedWhile = manager.fullModeAdmissionRefusal(stored: KeychainHelper.loadSnapshot())
+        let enteredWhile = await manager.enterFullMode()
+        hold.on = false
+        let answer = (await status.value ?? []).joined(separator: "\n")
+        check("SX48 /status admitted and held before its spend line: the switch does not start under it; afterwards nothing holds it",
+              reached.on && refusedWhile != nil && !enteredWhile && !answer.isEmpty && manager.switchSensitiveWork == 0,
+              "reached \(reached.on) refusal \(refusedWhile ?? "nil") entered \(enteredWhile) count \(manager.switchSensitiveWork)")
+        manager.stopPolling()
+        smRemoveProvider()
+    }
+
+    /// The detached cost lookup of cut requests holds the admission for its
+    /// whole run: refused while the switch runs (the incident stays owed),
+    /// counted while it waits for the lookup and writes.
+    func smChargeLookupSection() async throws {
+        let calls = SMFlag(false), hold = SMFlag(true), reached = SMFlag(false)
+        CutRequestCostLookup.recordOverride = { _ in
+            calls.on = true; reached.on = true
+            while hold.on { try? await Task.sleep(nanoseconds: 20_000_000) }
+            return OpenRouterGenerationRecord(totalCost: 0.25)
+        }
+        defer { CutRequestCostLookup.recordOverride = nil }
+        let charge = UUID()
+        // (Incident ids carry the lowercased id.)
+        let pending = { ToolChargeLedger.pendingCutRequests().contains { $0.id == "unknown-amount:" + charge.uuidString.lowercased() } }
+        // Activation first.
+        do {
+            let manager = await smManager(provider: false)
+            await manager.startPolling()
+            let held = SMFlag(true)
+            ConversationManager.fullModeHoldForTesting = { step in
+                guard step == "archive" else { return }
+                while held.on { try? await Task.sleep(nanoseconds: 20_000_000) }
+            }
+            try configureProvider()
+            manager.scheduleFullModeEntry()
+            _ = await waitUntil(timeout: 5) { manager.runMode == .starting }
+            try? ToolChargeLedger.openCutRequestUnknown(chargeId: charge, generationId: "gen-sx49", provider: "p", stage: "extract")
+            manager.settleToolCharges()
+            await smSettle(0.5)
+            check("SX49 during the switch the cut-request lookup is not started; the incident stays owed",
+                  !calls.on && pending() && manager.switchSensitiveWork == 0)
+            // (Its poll loop stops first: in full mode it would start the
+            // lookup itself and hold the shared gate before SX50.)
+            manager.stopPolling()
+            held.on = false
+            ConversationManager.fullModeHoldForTesting = nil
+            _ = await waitUntil(timeout: 10) { manager.runMode == .full }
+        }
+        // Work first: admitted in setup mode, held inside the lookup.
+        do {
+            let manager = await smManager(provider: false, reset: false)
+            await manager.startPolling()
+            manager.setupReadyLooks = Int.min / 2
+            try configureProvider()
+            manager.settleToolCharges()
+            _ = await waitUntil(timeout: 5) { reached.on }
+            let counted = manager.switchSensitiveWork
+            let pendingWhile = pending()
+            let refusedWhile = manager.fullModeAdmissionRefusal(stored: KeychainHelper.loadSnapshot())
+            let enteredWhile = await manager.enterFullMode()
+            hold.on = false
+            let settled = await waitUntil(timeout: 10) { !pending() && manager.switchSensitiveWork == 0 }
+            check("SX50 a cut-request lookup admitted in setup mode is counted until its writes end: the switch does not start under it",
+                  reached.on && counted >= 1 && pendingWhile && refusedWhile != nil && !enteredWhile && settled,
+                  "reached \(reached.on) counted \(counted) pending while held \(pendingWhile) refusal \(refusedWhile ?? "nil") entered \(enteredWhile) settled \(settled)")
+            manager.stopPolling()
+            smRemoveProvider()
+        }
     }
 }
