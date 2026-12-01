@@ -162,6 +162,37 @@ BREAKS = [
     ("PB47 a local (keyless) server needs a key to count as ready", "SM38", READINESS,
      "            return value(KeychainHelper.lmStudioModelKey).isEmpty ? \"Please configure your local model name\" : nil\n",
      "            return value(KeychainHelper.lmStudioModelKey).isEmpty || value(KeychainHelper.openAICompatibleApiKeyKey).isEmpty ? \"Please configure your local model name\" : nil\n", "readiness"),
+    # Codex Part B round 1 corrections.
+    ("PB49 a ready-at-init start falls back to setup mode in configure (R1-2)", "SM39", SETUP,
+     "        if let problem, runMode == .full {\n",
+     "        if let problem, runMode == .full {\n            runMode = .setup\n", "recovery"),
+    ("PB50 the Telegram settings-command path ignores .starting (R1-1)", "SX36", SETTINGS,
+     "        if runMode == .starting {\n            writer.gate.release(token)\n",
+     "        if runMode == .starting, false {\n            writer.gate.release(token)\n", "switch"),
+    ("PB51 the terminal settings-command path ignores .starting (R1-1)", "SX35", CONTROL,
+     "                if runMode == .starting {\n                    settingsWriter.gate.release(settingsToken)\n",
+     "                if runMode == .starting, false {\n                    settingsWriter.gate.release(settingsToken)\n", "switch"),
+    ("PB52 the wipe line ignores whether a login was kept (R1-3)", "WL16", READINESS,
+     "        case (false, true): return facts.loginKept ? wipeSelectionCleared : nil\n",
+     "        case (false, true): return wipeSelectionCleared\n", "readiness"),
+    ("PB53 the legacy wipe always reports the shared login kept (R1-3)", "WL17", SHARING,
+     "    private static func noteMachineLoginKept(_ result: inout WipeResult) {\n",
+     "    private static func noteMachineLoginKept(_ result: inout WipeResult) {\n        result.outcome.legacyLoginKept = true; return\n", "multi:setupwipe"),
+    ("PB54 the SIWC wipe always reports the shared login kept (R1-3)", "WF6b", SIWCLIFE,
+     "        if ((try? store.readTokens()) ?? nil)?.records.contains(where: { $0.tokens != nil }) == true { result.loginKept = true }\n",
+     "        _ = store; result.loginKept = true\n", "siwc:c-wipe"),
+    ("PB55 a shared SIWC extra never reports the shared login kept (R1-3)", "WF6", SIWCLIFE,
+     "            clear(ctx, into: &result)\n            noteLoginKept(ctx.machineStore, into: &result)\n            if hasState(ctx.machineStore) {\n",
+     "            clear(ctx, into: &result)\n            if hasState(ctx.machineStore) {\n", "siwc:c-wipe"),
+    ("PB56 the full-mode poll look never clears the alert (R1 note)", "SX37", SETUP,
+     "              ProviderReadiness.isReady(KeychainHelper.loadSnapshot()) else { return }\n        ProviderReadiness.noteReadinessReturned()\n",
+     "              ProviderReadiness.isReady(KeychainHelper.loadSnapshot()) else { return }\n", "intake"),
+    ("PB57 a stopped run's late success records an answered result (Part A note a)", "LE5", MIDTURN,
+     "        if let runId, activeRunId == runId { mainModelAnsweredRun = runId }\n",
+     "        if let runId { mainModelAnsweredRun = runId }\n", "mw:polish"),
+    ("PB58 the no-credits sentence carries the provider's own text (Part A note c, LE6 positive control)", "LE6", MIDTURN,
+     "        if error is ProviderPaymentRequired {\n            return \"💳 The AI provider says there are no credits left on the account. Details: /status\"\n",
+     "        if let paid = error as? ProviderPaymentRequired {\n            return \"💳 \" + paid.technical\n", "mw:polish"),
 ]
 
 
@@ -188,6 +219,8 @@ def selftest(binary, workdir, section):
         cmd = [str(binary), "__multi-assistant-selftest", "--only", section.split(":", 1)[1]]
     elif section.startswith("siwc:"):
         cmd = [str(binary), "__siwc-selftest", "--only", section.split(":", 1)[1]]
+    elif section.startswith("mw:"):
+        cmd = [str(binary), "__midturn-wake-selftest", "--only", section.split(":", 1)[1]]
     else:
         cmd = [str(binary), COMMAND, "--only", section]
     return run(cmd, workdir, timeout=900, env=env)
