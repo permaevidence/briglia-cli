@@ -29,7 +29,18 @@ and `/restart`, `/upgrade`, `/deleteuserdata`, Mind restore, `/prune` and
 settings commits wait or refuse; so does every other command (from
 Telegram, its buttons, the app, the phone or the terminal) except `/status`,
 `/commands` and `/prune`, which answers with the setup-mode text. The switch
-itself waits for a command already running to finish. The credentials are refreshed first, then
+itself waits for a command already running to finish.
+
+**One admission for the switch.** Every entry that can write durable state
+while the switch can run passes `beginSwitchSensitive()` (commands from every
+channel, recognised on the trimmed first word as dispatch does; Telegram taps,
+including a managed-bot confirmation and its follow-up; the app and terminal
+stop; the menu's Assistants actions; a managed-bot creation for its whole run;
+the poll loop's bot switch, token rotation and charge settlement). It refuses
+while the switch runs and is otherwise counted; the switch does not start
+while the count is non-zero. The settings writer and the restore gate hold
+against the switch in both orders as before. Message intake keeps the
+setup-mode behaviour by design. The credentials are refreshed first, then
 the skipped steps run in normal boot order and the kept recovery data is
 executed.
 
