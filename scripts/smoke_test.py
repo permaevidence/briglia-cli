@@ -1013,8 +1013,15 @@ def main():
     # OpenRouter and custom hosts, generic four-attempt cap unchanged, the
     # mid-turn nonce on every attempt, cancellation during the wait.
     result = run_selftest([os.path.abspath(ADA), "__chat-retry-selftest"], capture_output=True,
+                            text=True, timeout=240)
+    check("chat-retry-selftest (OpenCode-only 413 retry, other hosts fatal, the patient 429 attempt)", result.returncode == 0,
+          (result.stdout + result.stderr)[-1500:])
+
+    # Phone polish Part A: the daemon's status line on changes only, doctor's
+    # single-assistant line, the release relay decision.
+    result = run_selftest([os.path.abspath(ADA), "__polish-selftest"], capture_output=True,
                             text=True, timeout=120)
-    check("chat-retry-selftest (OpenCode-only 413 retry, other hosts fatal)", result.returncode == 0,
+    check("polish-selftest (daemon status line, doctor single-assistant line)", result.returncode == 0,
           (result.stdout + result.stderr)[-1500:])
 
     result = run_selftest([os.path.abspath(ADA), "__responses-selftest"], capture_output=True,

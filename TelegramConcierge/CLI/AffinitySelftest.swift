@@ -751,9 +751,13 @@ final class CaptureServer: @unchecked Sendable {
     // wire/affinity fixtures. Access is serialized with capture recording.
     private var responseQueue: [String] = []
     private var statusQueue: [Int] = []
-    func script(_ bodies: [String], statuses: [Int] = []) {
+    // (Phone polish) One extra header line per scripted response ("" none),
+    // e.g. "Retry-After: 45"; empty array = none for every response.
+    private var headerQueue: [String] = []
+    func script(_ bodies: [String], statuses: [Int] = [], headers: [String] = []) {
         precondition(statuses.isEmpty || statuses.count == bodies.count)
-        lock.lock(); responseQueue = bodies; statusQueue = statuses; lock.unlock()
+        precondition(headers.isEmpty || headers.count == bodies.count)
+        lock.lock(); responseQueue = bodies; statusQueue = statuses; headerQueue = headers; lock.unlock()
     }
     // Observe a complete request before replying, for durable-checkpoint assertions.
     private var _requestObserver: (@Sendable (CapturedHTTPRequest) -> Void)?
@@ -879,6 +883,7 @@ final class CaptureServer: @unchecked Sendable {
         lock.lock()
         let scripted = routed?.body ?? (responseQueue.isEmpty ? nil : responseQueue.removeFirst())
         let status = routed != nil ? (routedStatusCode ?? 200) : (statusQueue.isEmpty ? fallbackStatus : statusQueue.removeFirst())
+        let extraHeader = routed != nil || headerQueue.isEmpty ? "" : headerQueue.removeFirst()
         lock.unlock()
         // OpenCode Go's page stages use Responses since v0.2.44 (GPT-6 Luna).
         let responsesOK = "{\"id\":\"resp_cap\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"id\":\"msg_cap\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\(encodedContent),\"annotations\":[]}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
@@ -888,7 +893,7 @@ final class CaptureServer: @unchecked Sendable {
         let reason = status == 200 ? "OK" : "Service Unavailable"
         let contentType = contentTypeOverride ?? (body.hasPrefix("data:") ? "text/event-stream" : "application/json")
         let typeHeader = contentType.isEmpty ? "" : "Content-Type: \(contentType)\r\n"
-        let response = "HTTP/1.1 \(status) \(reason)\r\n\(typeHeader)Content-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+        let response = "HTTP/1.1 \(status) \(reason)\r\n\(typeHeader)\(extraHeader.isEmpty ? "" : extraHeader + "\r\n")Content-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
         let bytes = Data(response.utf8)
         bytes.withUnsafeBytes { raw in
             var offset = 0

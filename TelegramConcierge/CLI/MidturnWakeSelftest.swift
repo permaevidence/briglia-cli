@@ -172,6 +172,8 @@ final class MidturnHarness {
         if section("siwc") { try await siwcTurnSection() }
         // GPT apply_patch S2 (Codex round 1 R2): /stop during a GPT patch commit.
         if section("gptpatch") { try await gptPatchOwnerSection() }
+        // Phone polish Part A (Codex round 1, finding 1): "Last model error" provenance.
+        if section("polish") { try await polishModelErrorSection() }
     }
 
     // MARK: Provider and scripting
