@@ -51,6 +51,8 @@ MANAGEDBOTS = S + "ConversationManager+ManagedBots.swift"
 COSTLOOKUP = S + "CutRequestCostLookup.swift"
 SETTINGSWRITER = S + "Settings/SettingsWriter.swift"
 PAIRING = S + "ConversationManager+PhonePairing.swift"
+PRUNESUMMARIES = S + "ConversationManager+PruneSummaries.swift"
+MENUASSISTANTS = "TelegramConcierge/CLI/Menu/MenuAssistants.swift"
 COMMAND = "__setup-mode-selftest"
 
 # (label, the check that must fail, file, old, new, section or "scan")
@@ -251,6 +253,19 @@ BREAKS = [
     ("PB76 a phone link reset is not admitted", "MZ0", PAIRING,
      "        guard beginSwitchSensitive() else { return PhoneAnswer(ok: false, code: \"starting\", message: Self.startingRefusal) }\n        defer { endSwitchSensitive() }\n",
      "", "pc:manager-reset"),
+    # Codex Part B round 5 (R5-1) and the round-6 sweep.
+    ("PB77 /switchbot discovery is not counted by the switch's admission", "W6", CONTROL,
+     "        let admitted = beginSwitchSensitive()\n        botSwitchDiscoveryTask = Task { [weak self] in\n",
+     "        let admitted = false\n        botSwitchDiscoveryTask = Task { [weak self] in\n", "s4:switch"),
+    ("PB78 the summary-retention idle pass runs during the switch", "SX54", PRUNESUMMARIES,
+     "        if runMode == .starting { return \"switching to full mode\" }\n",
+     "", "switch"),
+    ("PB79 the bot-identity refresh writes during the switch", "W8", MANAGEDBOTS,
+     "            while !self.beginSwitchSensitive() {\n                try? await Task.sleep(nanoseconds: 200_000_000)\n                if Task.isCancelled { return }\n            }\n            defer { self.endSwitchSensitive() }\n",
+     "", "s4:switch"),
+    ("PB80 the default assistant's own rename bypasses the menu admission", "P12", MENUASSISTANTS,
+     "        guard await env.assistants.admit() else { return (false, assistantGateMessage) }\n        do {\n            let result = try await assistantActionBody(action, body, checkpoint: checkpoint)\n",
+     "        let ownRename = action == \"assistant_rename\" && ((body[\"profile\"] as? String) ?? \"\") == AssistantProfile.defaultName\n        if !ownRename { guard await env.assistants.admit() else { return (false, assistantGateMessage) } }\n        do {\n            let result = try await assistantActionBody(action, body, checkpoint: checkpoint)\n", "s4:menu"),
 ]
 
 
