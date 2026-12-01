@@ -1487,6 +1487,12 @@ extension ConversationManager {
         print("[ConversationManager] /switchbot cutover complete → \(pending.botDisplay), chat \(discovered.chatId)")
     }
 
+    /// Selftests: start the real discovery task for a switch the test set up
+    /// (pending switch, reservation ticket), as `/switchbot <token>` does.
+    func _testStartBotSwitchDiscovery(token: String, code: String, botDisplay: String) {
+        startBotSwitchDiscovery(token: token, code: code, botDisplay: botDisplay, identityLock: nil)
+    }
+
     /// Selftests: replace the `/switchbot` discovery's direct Telegram calls
     /// (getUpdates, getWebhookInfo, the acknowledgment) with a fake.
     nonisolated(unsafe) static var botSwitchHTTPForTesting: ((_ method: String, _ token: String, _ offset: Int) async throws -> (status: Int, data: Data))?
