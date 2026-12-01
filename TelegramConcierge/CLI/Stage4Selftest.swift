@@ -668,8 +668,9 @@ final class Stage4Harness {
     /// only before that count ends. The other order: while the switch runs,
     /// `/switchbot` is refused and reserves nothing.
     func switchbotDiscoverySection(_ m: ConversationManager) async {
-        let token = S4FakeBotAPI.token(9301)
-        api.tokens[9301] = token
+        // (A real-shaped bot id: /switchbot accepts 5–15 digits.)
+        let token = S4FakeBotAPI.token(930_100_001)
+        api.tokens[930_100_001] = token
         let hold = S4Flag(), reached = S4Flag()
         hold.set(true)
         ConversationManager.botSwitchHTTPForTesting = { method, _, _ in
@@ -697,7 +698,7 @@ final class Stage4Harness {
         try? await Task.sleep(nanoseconds: 100_000_000)
         check("W6 /switchbot discovery with a real reservation is counted by the switch's admission until it ends; its failure then clears the reservation",
               reached.value && reservedWhile && countedWhile >= 1 && m.pendingBotSwitch == nil && !reservation() && m.switchSensitiveWork == 0,
-              "reached \(reached.value) reserved \(reservedWhile) counted \(countedWhile) after: pending \(m.pendingBotSwitch != nil) reserved \(reservation()) count \(m.switchSensitiveWork)")
+              "reached \(reached.value) reserved \(reservedWhile) counted \(countedWhile) after: pending \(m.pendingBotSwitch != nil) reserved \(reservation()) count \(m.switchSensitiveWork) replies \(api.texts().suffix(2))")
         // W8 (R6 sweep): the bot-identity refresh writes the handle after a
         // network call; started while the switch runs it waits, then writes.
         try? KeychainHelper.delete(key: KeychainHelper.telegramBotUsernameKey)
