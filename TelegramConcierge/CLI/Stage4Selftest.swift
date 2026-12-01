@@ -687,7 +687,18 @@ final class Stage4Harness {
         let reservation = { () -> Bool in
             self.registry()?.records.contains { $0.bot.pending?.value == AssistantRegistry.digest(.bot, token) } == true
         }
-        await m._testProcessUpdate(Self.update(50, ["text": "/switchbot \(token)"]))
+        // The reservation as the command makes it (IdentityChange.begin, the
+        // pending switch and its ticket), then the real discovery task. (In a
+        // multi-assistant install `/switchbot <token>` itself is refused at
+        // BotSwitchDiscovery.admit before it reserves: a pre-existing order
+        // outside this change; the reservation-wired state is set up here
+        // as MultiAssistantSelftest+Readiness does.)
+        guard let ticket = try? IdentityChange.begin(kind: .bot, rawValue: token, mode: .assistant) else {
+            check("W6 reserve the new bot", false); return
+        }
+        m.pendingBotSwitch = ConversationManager.PendingBotSwitch(newToken: token, botDisplay: "@new", code: "123456")
+        m.botSwitchTicket = ticket
+        m._testStartBotSwitchDiscovery(token: token, code: "123456", botDisplay: "@new")
         let deadline = Date().addingTimeInterval(10)
         while !reached.value && Date() < deadline { try? await Task.sleep(nanoseconds: 20_000_000) }
         let reservedWhile = reservation()
