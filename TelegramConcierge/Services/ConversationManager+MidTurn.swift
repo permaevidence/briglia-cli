@@ -1256,7 +1256,9 @@ extension ConversationManager {
     /// Phone polish §5: the run's main conversational request returned a
     /// decoded model result (see `mainModelAnsweredRun`).
     func noteMainModelAnswered(_ runId: UUID?) {
-        if let runId { mainModelAnsweredRun = runId }
+        // (Part A note a, Codex 5bcb9015) only the current run records: a
+        // stopped run's late success never overwrites a newer run's record.
+        if let runId, activeRunId == runId { mainModelAnsweredRun = runId }
     }
 
     nonisolated static func turnFailureText(_ error: Error) -> String {
