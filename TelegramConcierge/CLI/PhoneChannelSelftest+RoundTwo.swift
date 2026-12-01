@@ -67,15 +67,14 @@ extension PhoneChannelSelftest {
         case .unreadable, .unreadableRestart: expected = second == .failure(.notKnown)
         case .failedRollback: expected = second == .failure(.storage)
         }
+        let atAdoption = keptAtAdoption(phone, of: b, kept: a, world)
         try? await world.servers[0].resumeListening()
         await phone.simulator.start()
-        var keptWhenAdopted = false
         let told = await transportEventually(Double(AssistantLink.resendSeconds) + 15) {
             world.service.tickForTesting()
-            guard adopted(phone).last.map({ $0.map(roundOneCanonical) }) == [roundOneCanonical(b)] else { return false }
-            keptWhenAdopted = roundOneHas(relayState(world)?.kept.map(\.address), a)
-            return true
+            return adopted(phone).last.map({ $0.map(roundOneCanonical) }) == [roundOneCanonical(b)]
         }
+        let keptWhenAdopted = atAdoption.kept == true
         let dropped = await transportEventually(Double(AssistantLink.resendSeconds) + 15) {
             world.service.tickForTesting()
             return !roundOneHas(relayState(world)?.kept.map(\.address), a)
@@ -132,15 +131,14 @@ extension PhoneChannelSelftest {
         let recovered = await roundOneRecover(world)
         for _ in 0..<5 { world.service.tickForTesting(); await transportPause(0.1) }
         let keptA = roundOneHas(relayState(world)?.kept.map(\.address), a)
+        let atAdoption = keptAtAdoption(phone, of: b, kept: a, world)
         try? await world.servers[0].resumeListening()
         await phone.simulator.start()
-        var keptWhenAdopted = false
         let told = await transportEventually(Double(AssistantLink.resendSeconds) + 15) {
             world.service.tickForTesting()
-            guard adopted(phone).last.map({ $0.map(roundOneCanonical) }) == [roundOneCanonical(b)] else { return false }
-            keptWhenAdopted = roundOneHas(relayState(world)?.kept.map(\.address), a)
-            return true
+            return adopted(phone).last.map({ $0.map(roundOneCanonical) }) == [roundOneCanonical(b)]
         }
+        let keptWhenAdopted = atAdoption.kept == true
         let dropped = await transportEventually(Double(AssistantLink.resendSeconds) + 15) {
             world.service.tickForTesting()
             return !roundOneHas(relayState(world)?.kept.map(\.address), a)
@@ -150,6 +148,35 @@ extension PhoneChannelSelftest {
                   first == .success([b]) && qAdopted && pending && second == .failure(.notKnown) && recovered && keptA && told && keptWhenAdopted && dropped && qOnlyB,
                   "first \(first) qAdopted \(qAdopted) pending \(pending) second \(second) recovered \(recovered) keptA \(keptA) told \(told) keptWhenAdopted \(keptWhenAdopted) dropped \(dropped) q \(adopted(q)) state \(String(describing: relayState(world)))")
         await world.stop()
+    }
+
+    /// RU6–RU8, "P adopts B while A is kept": the host's kept addresses read
+    /// from its relay-state file at the moment the phone reports adopting B
+    /// (its first such report). Taken there because the host drops A at the
+    /// first pass after P's acknowledgement, and that pass can be the test's
+    /// own tick or the host's ticker (every 40 ms): a sample after a later
+    /// tick could see A already gone (release builds, trace in the request).
+    /// The phone queues its acknowledgement just before it reports the
+    /// adoption; the host can drop A only after that acknowledgement crossed
+    /// the relay and a pass ran.
+    final class AdoptionSample: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: Bool?
+        var kept: Bool? { lock.lock(); defer { lock.unlock() }; return value }
+        func once(_ kept: Bool) { lock.lock(); if value == nil { value = kept }; lock.unlock() }
+    }
+
+    @MainActor static func keptAtAdoption(_ phone: TransportPhone, of b: String, kept a: String, _ world: ChannelWorld) -> AdoptionSample {
+        let sample = AdoptionSample()
+        let file = world.directory.appendingPathComponent(PhoneSideFiles.relayStateFileName)
+        let canonical: @Sendable (String) -> String = { (try? RelayEndpoint(loopback: $0).text) ?? $0 }
+        let (wanted, held) = ([canonical(b)], canonical(a))
+        phone.reports.observe { report in
+            guard case .relays(let set) = report, set.map(canonical) == wanted else { return }
+            let state = (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode(PhoneRelayStateDocument.self, from: $0) }
+            sample.once(state?.kept.contains { canonical($0.address) == held } == true)
+        }
+        return sample
     }
 
     // MARK: R2-2, host-relays
