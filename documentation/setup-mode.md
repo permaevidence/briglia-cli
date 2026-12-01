@@ -49,9 +49,12 @@ Message intake keeps the setup-mode behaviour by design; a command from a new
 channel still records that channel as the latest one, and saving an intake
 message may certify detached-job deliveries already proved by the saved
 history (monotonic: it marks, never executes, owed work). Background work a
-command starts and that outlives it (the `/switchbot` discovery, the legacy
-ChatGPT login, the `/upgrade` coordinator) holds the admission for its whole
-run; the bot-identity refresh waits for a running switch before it writes; the
+command starts and that outlives it and writes what the switch reads (the
+`/switchbot` discovery, the `/upgrade` coordinator) holds the admission for
+its whole run. A ChatGPT sign-in in progress does not: it writes only a
+pending marker (and, for Sign in with ChatGPT, a host reservation), which
+activates nothing; the login itself is published only through the settings
+writer, which refuses during the switch; the bot-identity refresh waits for a running switch before it writes; the
 summary-retention idle pass is blocked during the switch and scheduled again
 when it ends. One deliberate exception: the app's "cancel the waiting change"
 button cancels a staged settings change directly (no token, no admission); it
