@@ -26,7 +26,8 @@ is nothing to summarize. `/status` and `briglia doctor` say setup mode.
 settings commit, or after two poll-loop looks about a second apart for a
 hand edit. While it runs (`.starting`) messages keep the setup behaviour
 and `/restart`, `/upgrade`, `/deleteuserdata`, Mind restore, `/prune` and
-settings commits wait or refuse. The credentials are refreshed first, then
+settings commits wait or refuse; so do the settings commands (`/model`,
+`/provider`, `/effort` and the like, from Telegram, the app or the terminal). The credentials are refreshed first, then
 the skipped steps run in normal boot order and the kept recovery data is
 executed.
 
@@ -43,11 +44,17 @@ using, and no other is set up. Add or choose another one first.") at the
 settings writer, Sign in with ChatGPT sign-out (before it stops anything),
 `/provider`, named-server activation and `/model`. Offline (no running
 Briglia) it is allowed; the next start is setup mode. Disclosed exceptions:
-a hand edit of `secrets.json` and a `/deleteuserdata` that clears this
+a hand edit of `secrets.json` (including one in the moment between the
+start's first readiness look and `configure()`: a start that found a
+provider stays in full mode) and a `/deleteuserdata` that clears this
 assistant's ChatGPT selection leave a running Briglia unable to answer
 (`/status` and doctor say to restart it); a ChatGPT sign-out that leaves
 the settings ready keeps today's sign-in errors. `/deleteuserdata` adds one
-line saying which happened.
+line saying which happened: "signed out" only when a live login was signed
+out, "no longer uses the shared login" only when a usable shared login stays
+for the other assistants, and nothing when no login was found. In full mode
+the alert a refused request opens clears at the poll loop's look once the
+settings are ready again.
 
 **Tests:** `briglia __setup-mode-selftest` (isolated child),
 `__multi-assistant-selftest --only setupwipe`, `__siwc-selftest --only
