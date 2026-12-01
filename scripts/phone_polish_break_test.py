@@ -104,7 +104,7 @@ BREAKS = [
     ("PA22 any return of the turn clears the model error (a spend pause too)", 'LE2', MIDTURN,
      '            if mainModelAnsweredRun == runId { lastModelError = nil }', '            lastModelError = nil', MW_POLISH),
     ("PA23 a real model result is never recorded (the error is never cleared)", 'LE3', MIDTURN,
-     '        if let runId { mainModelAnsweredRun = runId }', '        _ = runId', MW_POLISH),
+     '        if let runId, activeRunId == runId { mainModelAnsweredRun = runId }', '        _ = runId', MW_POLISH),
     ("PA24 the /status error text keeps its line breaks", '7.6', MIDTURN,
      'String(text.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ").prefix(300))',
      'String(text.prefix(300))', RETRY),
