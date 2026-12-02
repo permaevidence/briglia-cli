@@ -161,15 +161,25 @@ extension PhoneTransportSelftest {
             if let waiting = health.waitingMilliseconds { delays[health.failuresInARow] = waiting }
             return delays.count >= 7
         }
-        let ordered = delays.keys.sorted().compactMap { delays[$0] }
         let cap = timing.backoffCap.nanoseconds / 1_000_000
         let base = timing.backoffBase.nanoseconds / 1_000_000
+        // Judged by failure count (the key), never by position: the poll can
+        // miss a short wait on a slow runner (0.2.73, macOS CI image
+        // 20261130: failure 2 was not sampled, and a positional comparison
+        // then set failure 5's capped wait against failure 4's).
+        // Steps of 40, 80, 160, 320 ms, each between half and the whole, so
+        // below the cap a later failure's wait is never shorter.
+        func step(_ failures: Int) -> Int64 { min(cap, base << Int64(min(max(failures, 1) - 1, 20))) }
+        let keys = delays.keys.sorted()
+        let precap = keys.filter { $0 <= 4 }
+        let growing = zip(precap, precap.dropFirst()).allSatisfy { delays[$0]! <= delays[$1]! }
+        let banded = keys.allSatisfy { k in delays[k]! >= step(k) / 2 && delays[k]! <= step(k) }
+        let bounded = delays.values.allSatisfy { $0 <= cap && $0 >= base / 2 }
+            && (delays[1].map { $0 <= base } ?? true)
+            && keys.filter { $0 >= 4 }.allSatisfy { delays[$0]! >= cap / 2 }
         log.check("PS5 with nobody listening the line keeps trying, each wait at least the last, none above the cap",
-                  // Steps of 40, 80, 160, 320 ms, each between half and the
-                  // whole: below the cap a wait is never shorter than the last.
-                  delays.count >= 7 && zip(ordered.prefix(4), ordered.prefix(4).dropFirst()).allSatisfy { $0 <= $1 }
-                    && ordered.allSatisfy { $0 <= cap && $0 >= base / 2 } && (ordered.first ?? cap) <= base
-                    && ordered.dropFirst(3).allSatisfy { $0 >= cap / 2 }, "\(delays.sorted { $0.key < $1.key })")
+                  keys.count >= 7 && precap.count >= 2 && growing && banded && bounded,
+                  "\(delays.sorted { $0.key < $1.key }) keys \(keys.count) precap \(precap.count) growing \(growing) banded \(banded) bounded \(bounded)")
         health = await probe.health()
         let downNow = !(await probe.isUp())
         let unwritten = !(await probe.transmit(request))

@@ -598,6 +598,15 @@ BREAKS = [
     ("F4 the chat is not kept across a restart", "PM6", COMMAND,
      "        guard !entries.contains(where: { $0.number == entry.number }) else { return }\n        entries.append(entry)\n",
      "        guard !entries.contains(where: { $0.number == entry.number }) else { return }\n        if entries.isEmpty { return }\n        entries.append(entry)\n", "sim"),
+    # 0.2.73: PS5 judges the live line's waits by failure count. A line whose
+    # backoff never grows, or is never capped, must still fail PS5 itself
+    # (E12 covers the cap through the unit check PE9).
+    ("S31 the line's backoff never grows (every wait one base step)", "PS5", LINE,
+     "        let doublings = min(max(failures, 1) - 1, 40)\n",
+     "        let doublings = 0\n", "socket"),
+    ("S32 the line's backoff has no cap (PS5 on the live line)", "PS5", LINE,
+     "        let raw = overflow ? backoffCap.nanoseconds : min(backoffCap.nanoseconds, product)\n",
+     "        let raw = overflow ? backoffCap.nanoseconds : product\n", "socket"),
 ]
 
 # Text appended to a file for one break (a declaration its new text needs).
