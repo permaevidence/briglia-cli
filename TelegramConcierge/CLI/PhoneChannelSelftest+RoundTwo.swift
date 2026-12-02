@@ -79,7 +79,7 @@ extension PhoneChannelSelftest {
         case .unreadableRestart: what = "as RU6 with a restart while unreadable"
         case .failedRollback: what = "its list save failed before the file changed, the file read B back, and the rollback of the relay state failed too"
         }
-        if forcedOrder { what += "; forced order: no tick from P's adoption of B until its acknowledgement has had a second to reach the host" }
+        if forcedOrder { what += "; forced order: no tick from P's adoption of B until the host has taken P's acknowledgement" }
         log.check("\(id) A → B done (P, off, knows only A; A down during the publishes), then B → C: \(what). Once the list reads B: A still kept, the announcement names exactly the saved list with a higher version (on disk); A back: P adopts B while A is kept, never C, and only then A leaves the kept addresses",
                   first == .success([b]) && expected && recovered && keptA && names && higher && told && keptWhenAdopted && dropped && never,
                   "first \(first) second \(second) recovered \(recovered) keptA \(keptA) names \(names) higher \(higher) (\(attempted)→\(settled?.version ?? -1)) told \(told) keptWhenAdopted \(keptWhenAdopted) dropped \(dropped) never \(never) adopted \(adopted(phone)) state \(String(describing: settled))")
@@ -99,7 +99,10 @@ extension PhoneChannelSelftest {
         await q.simulator.start()
         guard case .success(let code) = world.service.pairingOffer(relays: [a], name: "Bree"),
               (try? await q.simulator.pair(payload: code)) != nil,
-              await transportEventually(10, { await q.simulator.snapshot().reconciled }) else {
+              await transportEventually(10, {
+                  world.service.tickForTesting()
+                  return await q.simulator.snapshot().reconciled
+              }) else {
             log.check("RU8p a second phone paired on the first relay", false)
             await world.stop()
             return
@@ -151,8 +154,9 @@ extension PhoneChannelSelftest {
     ///
     /// `forcedOrder` (RU6f): the interleaving that made the earlier checks
     /// fail falsely, forced: ticks only until P's saved link names B (read
-    /// before each tick), then no tick for a second, so P's acknowledgement
-    /// reaches the host before the next pass.
+    /// before each tick), then no tick until the host has taken P's
+    /// acknowledgement of the announcement, so the next pass is the first
+    /// one after it.
     @MainActor static func adoptedThenDropped(_ world: ChannelWorld, _ phone: TransportPhone, a: String, b: String,
                                               forcedOrder: Bool = false) async -> (told: Bool, droppedAfterAdoption: Bool, dropped: Bool) {
         let wait = 2 * (Double(AssistantLink.resendSeconds) + 15)
@@ -163,18 +167,38 @@ extension PhoneChannelSelftest {
                 world.service.tickForTesting()
                 return false
             }) else { return (false, false, false) }
-            await transportPause(1.0)
+            // No tick until the host has taken the acknowledgement of every
+            // phone the announcement went to (its counter for that phone at
+            // or past the announcement's number): the next pass is then the
+            // first one after the acknowledgement.
+            guard await transportEventually(10, { acknowledgedByAll(world) }) else { return (false, false, false) }
         }
         var atDrop: Bool?
         let done = await transportEventually(wait) {
+            // Both read before the tick, in this one synchronous main-actor
+            // section (Codex RU round 2): a phone save after the tick cannot
+            // make an early drop look like a drop after adoption.
             let before = keptA()
+            let hadB = phoneHas(phone, b)
             world.service.tickForTesting()
             let after = keptA()
-            if atDrop == nil, !after { atDrop = before && phoneHas(phone, b) }
+            if atDrop == nil, !after { atDrop = before && hadB }
             return !after && adopted(phone).last.map({ $0.map(roundOneCanonical) }) == [roundOneCanonical(b)]
         }
         let told = adopted(phone).contains { $0.map(roundOneCanonical) == [roundOneCanonical(b)] }
         return (told, atDrop == true, done)
+    }
+
+    /// Every phone the waiting announcement went to has acknowledged it at
+    /// the host (the host's own rule: `PhoneLinkService.settled`).
+    @MainActor static func acknowledgedByAll(_ world: ChannelWorld) -> Bool {
+        guard let phones = relayState(world)?.announcement?.phones, !phones.isEmpty else { return false }
+        let devices = world.service.snapshot().devices
+        return phones.allSatisfy { recipient in
+            guard let device = devices.first(where: { LinkText.same($0.key.hex, recipient.key) && $0.pairingGeneration == recipient.pairing })
+            else { return false }
+            return PhoneLinkService.settled(device) >= recipient.number
+        }
     }
 
     /// The relay set P's saved link names now (`app-link.json`), read from
