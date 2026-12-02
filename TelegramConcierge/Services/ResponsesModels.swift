@@ -129,12 +129,23 @@ enum ResponsesRoundDecoder {
         }
         if status == "incomplete" {
             let reason = object["incomplete_details"]?.responsesObject?["reason"]?.responsesString ?? "unknown reason"
-            let partial = (object["output"]?.responsesArray ?? []).compactMap { $0.responsesObject }
-                .filter { $0["type"]?.responsesString == "message" && $0["role"]?.responsesString == "assistant" }
-                .flatMap { $0["content"]?.responsesArray ?? [] }
-                .compactMap { $0.responsesObject }
-                .filter { $0["type"]?.responsesString == "output_text" }
-                .compactMap { $0["text"]?.responsesString }.joined()
+            // Typed steps: the single chained expression timed out the type
+            // checker on the macOS 15 CI image of 2026-11-23. Same result.
+            let outputItems: [JSONValue] = object["output"]?.responsesArray ?? []
+            let assistantMessages: [[String: JSONValue]] = outputItems
+                .compactMap { (item: JSONValue) -> [String: JSONValue]? in item.responsesObject }
+                .filter { (item: [String: JSONValue]) -> Bool in
+                    let type: String? = item["type"]?.responsesString
+                    let role: String? = item["role"]?.responsesString
+                    return type == "message" && role == "assistant"
+                }
+            let contentParts: [JSONValue] = assistantMessages
+                .flatMap { (message: [String: JSONValue]) -> [JSONValue] in message["content"]?.responsesArray ?? [] }
+            let textParts: [String] = contentParts
+                .compactMap { (part: JSONValue) -> [String: JSONValue]? in part.responsesObject }
+                .filter { (part: [String: JSONValue]) -> Bool in part["type"]?.responsesString == "output_text" }
+                .compactMap { (part: [String: JSONValue]) -> String? in part["text"]?.responsesString }
+            let partial: String = textParts.joined()
             let suffix = partial.isEmpty ? "" : " — partial, uncompleted answer: " + MarkerNeutralizer.escape(String(partial.prefix(2000)))
             throw ResponsesFailure.incomplete(reason + suffix)
         }
