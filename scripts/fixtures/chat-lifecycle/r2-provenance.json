@@ -66,6 +66,16 @@
       "sha256": "673760cb20095224f2732485063680cd65db1f66c2852b81afdb4153d27835b9",
       "toolchain": "Apple Swift version 6.1.2 (swiftlang-6.1.2.1.2 clang-1700.0.13.5)\nTarget: arm64-apple-macosx15.0",
       "diff_vs_ci-darwin-arm64-r2-image20261112": "scripts/chat_lifecycle_fixture_diff.py (exit 0): all captures and all observations byte-identical (0 captures differ, ICC profiles included). Instrumentation record: runner_sha256 and AffinitySelftest.swift differ (the lifecycle script copies the current AffinitySelftest.swift into the pinned tree; it changed in the phone-polish checks), hence binary_sha256 differs; source, platform and toolchain (Swift 6.1.2, Xcode 16.4 16F6) identical."
+    },
+    "ci-darwin-arm64-r2-image20261130.json": {
+      "binary_sha256": "f426ed89f218098b3de05b2152fa048ca2b665379b743594b48bb61f41ea9477",
+      "ci_run": 46967253905,
+      "platform": "darwin-arm64",
+      "recorded_from": "pinned SOURCE (unchanged, as recorded in the fixture's source field) on briglia-cli-private wip/release-132-lcrec (temporary macOS-only recording run that skips on any other image and uploads the reference; never promoted, deleted after recording)",
+      "runner_image": "macos-15-arm64 20261130.0572.1",
+      "sha256": "689498038d2fc9e651240d1bae9fb8a8a2961f8722c4101e169ec06945d374ad",
+      "toolchain": "Apple Swift version 6.1.2 (swiftlang-6.1.2.1.2 clang-1700.0.13.5)\nTarget: arm64-apple-macosx15.0",
+      "diff_vs_ci-darwin-arm64-r2-image20261123": "scripts/chat_lifecycle_fixture_diff.py (exit 0): all captures and all observations byte-identical (0 captures differ, ICC profiles included). The instrumentation record is identical; only binary_sha256 differs (the pinned binary built on this image is not byte-identical with the same source, instrumentation and toolchain: Swift 6.1.2, Xcode 16.4 16F6). The gate compares fixtures only."
     }
   },
   "note": "All references built from pinned SOURCE. Original 77 wire cases / 26 lifecycle observations and 39 requests matched their previous same-compiler references; only reviewed additions. Local Apple Swift 6.3, CI Apple Swift 6.1.2 and Linux Swift 6.1.3. Never regenerate from the candidate.",
