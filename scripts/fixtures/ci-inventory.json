@@ -205,6 +205,19 @@
         "name": "Chat Completions lifecycle r3 and shipped-client differential gate",
         "run": "echo \"runner image: $ImageOS $ImageVersion\"\ncase \"$ImageVersion\" in\n  20260829.*) fixture=scripts/fixtures/chat-lifecycle/ci-darwin-arm64-r2.json ;;\n  20260907.*) fixture=scripts/fixtures/chat-lifecycle/ci-darwin-arm64-r2-image20260907.json ;;\n  20261028.*) fixture=scripts/fixtures/chat-lifecycle/ci-darwin-arm64-r2-image20261028.json ;;\n  20261104.*) fixture=scripts/fixtures/chat-lifecycle/ci-darwin-arm64-r2-image20261104.json ;;\n  20261112.*) fixture=scripts/fixtures/chat-lifecycle/ci-darwin-arm64-r2-image20261112.json ;;\n  *) echo \"no frozen lifecycle fixture recorded for runner image '$ImageVersion'\"; exit 1 ;;\nesac\npython3 scripts/chat_lifecycle_baseline.py --save-reference chat-lifecycle-reference.json --baseline \"$fixture\"\n"
       }
+    },
+    {
+      "op": "replace",
+      "platform": "macos",
+      "reason": "0.2.73 private CI run 46899109038: GitHub rolled macos-15-arm64 to image 20261123.0558.1, for which no frozen lifecycle fixture existed, so the step would fail closed. Add the per-image fixture recorded from the unchanged pinned SOURCE by the macOS-only recording run 46916701316 (temporary branch, never promoted, deleted).",
+      "step": {
+        "name": "Chat Completions lifecycle r3 and shipped-client differential gate",
+        "run": "echo \"runner image: $ImageOS $ImageVersion\"\ncase \"$ImageVersion\" in\n  20260829.*) fixture=scripts/fixtures/chat-lifecycle/ci-darwin-arm64-r2.json ;;\n  20260907.*) fixture=scripts/fixtures/chat-lifecycle/ci-darwin-arm64-r2-image20260907.json ;;\n  20261028.*) fixture=scripts/fixtures/chat-lifecycle/ci-darwin-arm64-r2-image20261028.json ;;\n  20261104.*) fixture=scripts/fixtures/chat-lifecycle/ci-darwin-arm64-r2-image20261104.json ;;\n  20261112.*) fixture=scripts/fixtures/chat-lifecycle/ci-darwin-arm64-r2-image20261112.json ;;\n  *) echo \"no frozen lifecycle fixture recorded for runner image '$ImageVersion'\"; exit 1 ;;\nesac\npython3 scripts/chat_lifecycle_baseline.py --save-reference chat-lifecycle-reference.json --baseline \"$fixture\"\n"
+      },
+      "with": {
+        "name": "Chat Completions lifecycle r3 and shipped-client differential gate",
+        "run": "echo \"runner image: $ImageOS $ImageVersion\"\ncase \"$ImageVersion\" in\n  20260829.*) fixture=scripts/fixtures/chat-lifecycle/ci-darwin-arm64-r2.json ;;\n  20260907.*) fixture=scripts/fixtures/chat-lifecycle/ci-darwin-arm64-r2-image20260907.json ;;\n  20261028.*) fixture=scripts/fixtures/chat-lifecycle/ci-darwin-arm64-r2-image20261028.json ;;\n  20261104.*) fixture=scripts/fixtures/chat-lifecycle/ci-darwin-arm64-r2-image20261104.json ;;\n  20261112.*) fixture=scripts/fixtures/chat-lifecycle/ci-darwin-arm64-r2-image20261112.json ;;\n  20261123.*) fixture=scripts/fixtures/chat-lifecycle/ci-darwin-arm64-r2-image20261123.json ;;\n  *) echo \"no frozen lifecycle fixture recorded for runner image '$ImageVersion'\"; exit 1 ;;\nesac\npython3 scripts/chat_lifecycle_baseline.py --save-reference chat-lifecycle-reference.json --baseline \"$fixture\"\n"
+      }
     }
   ],
   "comment": "Frozen inventory of the pre-split CI workflow. Re-derived from source.commit by scripts/ci_inventory_test.py on every run. Later CI changes go in `amendments` ({op: add|remove|replace|job-setup, platform, step, reason}).",
