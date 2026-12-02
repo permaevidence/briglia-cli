@@ -150,6 +150,12 @@ struct ActiveCompactionOwnerSelftest: AsyncParsableCommand {
             KeychainHelper.archiveChunkSizeKey: "1000000", KeychainHelper.emailCalendarProviderKey: "none"].mapValues { Optional($0) })
         let file = root.appendingPathComponent("source.txt")
         try Data(((0..<100).map { _ in String(repeating: "EXACT_EVIDENCE ", count: 55) }.joined(separator: "\n")).utf8).write(to: file)
+        // A configured install: the provider exists before the manager starts,
+        // as in every other fixture driver. From 0.2.73 a manager that starts
+        // with no provider runs in setup mode, where /prune is refused.
+        try ProviderProfiles.saveProfile(.custom, apiKey: "fixture-key", baseURL: "http://127.0.0.1:\(server.port)/v1",
+            model: "fixture-model", effort: nil, textOnly: false, wireProtocol: .chatCompletions)
+        try ProviderProfiles.activate(.custom)
         let manager = ConversationManager()
         for wire in [ProviderWireProtocol.chatCompletions, .responses] {
             server.clear()
