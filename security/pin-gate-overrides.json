@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "overrides": [
+    {
+      "component": "vendored:boringssl:swift-nio-ssl",
+      "blocker": "GHSA-9556-94c5-c3j8",
+      "reason": "2019 swift-nio-ssl Executable Stack advisory, fixed in 2.4.1; we ship 2.37.6. Upstream range text '2.0.0<=2.4.0' is malformed, so the gate cannot evaluate it. Owner approval: Telegram msg 8955, 2026-12-02 17:57 EST.",
+      "approvedBy": "Matteo",
+      "approvedOn": "2026-12-02",
+      "expires": "2026-12-31"
+    }
+  ]
+}
