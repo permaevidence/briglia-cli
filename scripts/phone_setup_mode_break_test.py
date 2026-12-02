@@ -131,9 +131,17 @@ BREAKS = [
     # PB33 retired in round 6: the command admission (round 4) refuses
     # /restart during .starting before its handler, so SX0 can no longer
     # see the handler's own check (kept as defence in depth).
-    ("PB34 /deleteuserdata runs while .starting", "SX31", CONTROL,
-     "            // Phone polish §1.3: never while `enterFullMode` runs.\n            guard runMode != .starting else {\n                try? await sendText(Self.startingRefusal)\n                return\n            }\n            guard stalledConfirmUpdateId == nil else {\n                try? await sendText(\"✖ Briglia can't persist state to disk right now (writes failing — check disk space); /deleteuserdata",
-     "            guard stalledConfirmUpdateId == nil else {\n                try? await sendText(\"✖ Briglia can't persist state to disk right now (writes failing — check disk space); /deleteuserdata", "switch"),
+    # PB34 retired after Part B (release gate on 07774934, 2026-12-02; caught
+    # at dc80d11c, before the round-4 command admission existed): the command
+    # admission (round 4) refuses /deleteuserdata during .starting before its
+    # handler, so SX31 can no longer see the handler's own check (kept as
+    # defence in depth). PB81 lifts both layers at once, so SX31 still proves
+    # /deleteuserdata is refused while .starting.
+    ("PB81 /deleteuserdata passes both the command admission and its own check while .starting", "SX31", CONTROL,
+     ('    static let commandsDuringStarting: Set<String> = commandsDuringMemoryReplacement.union(["/prune", "/pulisci"])\n',
+      '            // Phone polish §1.3: never while `enterFullMode` runs.\n            guard runMode != .starting else {\n                try? await sendText(Self.startingRefusal)\n                return\n            }\n            guard stalledConfirmUpdateId == nil else {\n                try? await sendText("✖ Briglia can\'t persist state to disk right now (writes failing — check disk space); /deleteuserdata'),
+     ('    static let commandsDuringStarting: Set<String> = commandsDuringMemoryReplacement.union(["/prune", "/pulisci", "/deleteuserdata"])\n',
+      '            guard stalledConfirmUpdateId == nil else {\n                try? await sendText("✖ Briglia can\'t persist state to disk right now (writes failing — check disk space); /deleteuserdata'), "switch"),
     # ---- removal policy (§1.4) and the wipe line
     ("PB35 the writer's prepared commit lets the last provider go", "RP7", WRITER,
      "                return .refused(why, code: \"last_provider\")\n", "                _ = why\n", "removal"),
