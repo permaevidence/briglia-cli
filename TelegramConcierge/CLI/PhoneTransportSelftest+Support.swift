@@ -737,23 +737,10 @@ actor TransportAssistant {
 final class TransportReports: @unchecked Sendable {
     private let lock = NSLock()
     private var all: [PhoneSimulator.Report] = []
-    private var observer: ((PhoneSimulator.Report) -> Void)?
 
     func add(_ report: PhoneSimulator.Report) {
         lock.lock()
         all.append(report)
-        let observer = observer
-        lock.unlock()
-        observer?(report)
-    }
-
-    /// Selftests: `body` runs for every report from now on, on the
-    /// simulator's own path, at the moment the report is made (RU6–RU8 take
-    /// "the host still keeps A" there, when the phone adopts B, instead of
-    /// after a later tick that may already have dropped A).
-    func observe(_ body: @escaping (PhoneSimulator.Report) -> Void) {
-        lock.lock()
-        observer = body
         lock.unlock()
     }
 

@@ -26,14 +26,16 @@ extension PhoneChannelSelftest {
     /// names exactly the saved list (B) with a version higher than any
     /// before (also on disk). Then A comes back: P adopts B while A is still
     /// kept, and only after that does A leave the kept addresses.
-    @MainActor static func relaysSecondUncertainChange(_ log: TransportLog, _ group: MultiThreadedEventLoopGroup, _ mode: SecondChange) async {
-        let id: String
+    @MainActor static func relaysSecondUncertainChange(_ log: TransportLog, _ group: MultiThreadedEventLoopGroup, _ mode: SecondChange,
+                                                       forcedOrder: Bool = false) async {
+        var id: String
         switch mode {
         case .unreadable: id = "RU6"
         case .unreadableRestart: id = "RU6b"
         case .failedRollback: id = "RU7"
         }
-        guard let world = await pairedOnFirst(log, group, id) else { return }
+        if forcedOrder { id += "f" }
+        guard let world = await pairedOnFirst(log, group, id, manualTicks: true) else { return }
         let (a, b) = (world.addresses[0], world.addresses[1])
         let phone = world.phones[0]
         await phone.simulator.stop()
@@ -67,25 +69,17 @@ extension PhoneChannelSelftest {
         case .unreadable, .unreadableRestart: expected = second == .failure(.notKnown)
         case .failedRollback: expected = second == .failure(.storage)
         }
-        let atAdoption = keptAtAdoption(phone, of: b, kept: a, world)
         try? await world.servers[0].resumeListening()
         await phone.simulator.start()
-        let told = await transportEventually(Double(AssistantLink.resendSeconds) + 15) {
-            world.service.tickForTesting()
-            return adopted(phone).last.map({ $0.map(roundOneCanonical) }) == [roundOneCanonical(b)]
-        }
-        let keptWhenAdopted = atAdoption.kept == true
-        let dropped = await transportEventually(Double(AssistantLink.resendSeconds) + 15) {
-            world.service.tickForTesting()
-            return !roundOneHas(relayState(world)?.kept.map(\.address), a)
-        }
+        let (told, keptWhenAdopted, dropped) = await adoptedThenDropped(world, phone, a: a, b: b, forcedOrder: forcedOrder)
         let never = !adopted(phone).contains { $0.map(roundOneCanonical) == [roundOneCanonical(c)] }
-        let what: String
+        var what: String
         switch mode {
         case .unreadable: what = "its list save failed before the file changed, the file unreadable (not known)"
         case .unreadableRestart: what = "as RU6 with a restart while unreadable"
         case .failedRollback: what = "its list save failed before the file changed, the file read B back, and the rollback of the relay state failed too"
         }
+        if forcedOrder { what += "; forced order: no tick from P's adoption of B until its acknowledgement has had a second to reach the host" }
         log.check("\(id) A → B done (P, off, knows only A; A down during the publishes), then B → C: \(what). Once the list reads B: A still kept, the announcement names exactly the saved list with a higher version (on disk); A back: P adopts B while A is kept, never C, and only then A leaves the kept addresses",
                   first == .success([b]) && expected && recovered && keptA && names && higher && told && keptWhenAdopted && dropped && never,
                   "first \(first) second \(second) recovered \(recovered) keptA \(keptA) names \(names) higher \(higher) (\(attempted)→\(settled?.version ?? -1)) told \(told) keptWhenAdopted \(keptWhenAdopted) dropped \(dropped) never \(never) adopted \(adopted(phone)) state \(String(describing: settled))")
@@ -97,7 +91,7 @@ extension PhoneChannelSelftest {
     /// until P adopted B; Q only ever adopts B (the announcement made again
     /// names B, never C).
     @MainActor static func relaysSecondUncertainChangeTwoPhones(_ log: TransportLog, _ group: MultiThreadedEventLoopGroup) async {
-        guard let world = await pairedOnFirst(log, group, "RU8") else { return }
+        guard let world = await pairedOnFirst(log, group, "RU8", manualTicks: true) else { return }
         let (a, b) = (world.addresses[0], world.addresses[1])
         let phone = world.phones[0]
         let q = world.makePhone()
@@ -131,18 +125,9 @@ extension PhoneChannelSelftest {
         let recovered = await roundOneRecover(world)
         for _ in 0..<5 { world.service.tickForTesting(); await transportPause(0.1) }
         let keptA = roundOneHas(relayState(world)?.kept.map(\.address), a)
-        let atAdoption = keptAtAdoption(phone, of: b, kept: a, world)
         try? await world.servers[0].resumeListening()
         await phone.simulator.start()
-        let told = await transportEventually(Double(AssistantLink.resendSeconds) + 15) {
-            world.service.tickForTesting()
-            return adopted(phone).last.map({ $0.map(roundOneCanonical) }) == [roundOneCanonical(b)]
-        }
-        let keptWhenAdopted = atAdoption.kept == true
-        let dropped = await transportEventually(Double(AssistantLink.resendSeconds) + 15) {
-            world.service.tickForTesting()
-            return !roundOneHas(relayState(world)?.kept.map(\.address), a)
-        }
+        let (told, keptWhenAdopted, dropped) = await adoptedThenDropped(world, phone, a: a, b: b)
         let qOnlyB = adopted(q).allSatisfy { $0.map(roundOneCanonical) == [roundOneCanonical(b)] }
         log.check("RU8 as RU6 with Q (on A, online for A → B) having acknowledged it and P not, A down afterwards: A stays kept until P adopted B, then leaves; Q only ever adopts B",
                   first == .success([b]) && qAdopted && pending && second == .failure(.notKnown) && recovered && keptA && told && keptWhenAdopted && dropped && qOnlyB,
@@ -150,33 +135,55 @@ extension PhoneChannelSelftest {
         await world.stop()
     }
 
-    /// RU6–RU8, "P adopts B while A is kept": the host's kept addresses read
-    /// from its relay-state file at the moment the phone reports adopting B
-    /// (its first such report). Taken there because the host drops A at the
-    /// first pass after P's acknowledgement, and that pass can be the test's
-    /// own tick or the host's ticker (every 40 ms): a sample after a later
-    /// tick could see A already gone (release builds, trace in the request).
-    /// The phone queues its acknowledgement just before it reports the
-    /// adoption; the host can drop A only after that acknowledgement crossed
-    /// the relay and a pass ran.
-    final class AdoptionSample: @unchecked Sendable {
-        private let lock = NSLock()
-        private var value: Bool?
-        var kept: Bool? { lock.lock(); defer { lock.unlock() }; return value }
-        func once(_ kept: Bool) { lock.lock(); if value == nil { value = kept }; lock.unlock() }
+    /// RU6–RU8, "P adopts B while A is kept, and only then A leaves" (Codex
+    /// RU review, 2026-12-01). These worlds are made with `manualTicks`: the
+    /// host's ticker is set to an hour, so its relay upkeep (the only place
+    /// an announced address is dropped besides `changeRelays`) runs only in
+    /// the test's `tickForTesting()`, on the main actor, where the host also
+    /// takes the phones' acknowledgements. Each pass reads A's state just
+    /// before and just after the tick; at the tick where A leaves, it notes
+    /// whether A was kept just before and whether P's saved link (its
+    /// `app-link.json`) already names B. P saves B before it queues the
+    /// acknowledgement that lets A go (`PhoneLink.swift` ~778), so a correct
+    /// host passes whatever the timing; a host that drops A before P has B
+    /// is seen at that very tick. Ends when P reported adopting B and A is
+    /// gone.
+    ///
+    /// `forcedOrder` (RU6f): the interleaving that made the earlier checks
+    /// fail falsely, forced: ticks only until P's saved link names B (read
+    /// before each tick), then no tick for a second, so P's acknowledgement
+    /// reaches the host before the next pass.
+    @MainActor static func adoptedThenDropped(_ world: ChannelWorld, _ phone: TransportPhone, a: String, b: String,
+                                              forcedOrder: Bool = false) async -> (told: Bool, droppedAfterAdoption: Bool, dropped: Bool) {
+        let wait = 2 * (Double(AssistantLink.resendSeconds) + 15)
+        func keptA() -> Bool { roundOneHas(relayState(world)?.kept.map(\.address), a) }
+        if forcedOrder {
+            guard await transportEventually(wait, {
+                if phoneHas(phone, b) { return true }
+                world.service.tickForTesting()
+                return false
+            }) else { return (false, false, false) }
+            await transportPause(1.0)
+        }
+        var atDrop: Bool?
+        let done = await transportEventually(wait) {
+            let before = keptA()
+            world.service.tickForTesting()
+            let after = keptA()
+            if atDrop == nil, !after { atDrop = before && phoneHas(phone, b) }
+            return !after && adopted(phone).last.map({ $0.map(roundOneCanonical) }) == [roundOneCanonical(b)]
+        }
+        let told = adopted(phone).contains { $0.map(roundOneCanonical) == [roundOneCanonical(b)] }
+        return (told, atDrop == true, done)
     }
 
-    @MainActor static func keptAtAdoption(_ phone: TransportPhone, of b: String, kept a: String, _ world: ChannelWorld) -> AdoptionSample {
-        let sample = AdoptionSample()
-        let file = world.directory.appendingPathComponent(PhoneSideFiles.relayStateFileName)
-        let canonical: @Sendable (String) -> String = { (try? RelayEndpoint(loopback: $0).text) ?? $0 }
-        let (wanted, held) = ([canonical(b)], canonical(a))
-        phone.reports.observe { report in
-            guard case .relays(let set) = report, set.map(canonical) == wanted else { return }
-            let state = (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode(PhoneRelayStateDocument.self, from: $0) }
-            sample.once(state?.kept.contains { canonical($0.address) == held } == true)
-        }
-        return sample
+    /// The relay set P's saved link names now (`app-link.json`), read from
+    /// its store as written.
+    static func phoneHas(_ phone: TransportPhone, _ address: String) -> Bool {
+        guard case .bytes(let bytes) = phone.store.disk.load(.app),
+              let object = try? JSONSerialization.jsonObject(with: Data(bytes)) as? [String: Any],
+              let relays = object["relays"] as? [String] else { return false }
+        return relays.map(roundOneCanonical) == [roundOneCanonical(address)]
     }
 
     // MARK: R2-2, host-relays

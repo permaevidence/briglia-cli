@@ -22,6 +22,7 @@ extension PhoneChannelSelftest {
         await relaysBackstops(log, group)
         // (Codex S11 round 2, R2-1 and R2-2)
         await relaysSecondUncertainChange(log, group, .unreadable)
+        await relaysSecondUncertainChange(log, group, .unreadable, forcedOrder: true)
         await relaysSecondUncertainChange(log, group, .unreadableRestart)
         await relaysSecondUncertainChange(log, group, .failedRollback)
         await relaysSecondUncertainChangeTwoPhones(log, group)
@@ -31,8 +32,12 @@ extension PhoneChannelSelftest {
     }
 
     /// Two relays; the phone paired on the first one only.
-    @MainActor static func pairedOnFirst(_ log: TransportLog, _ group: MultiThreadedEventLoopGroup, _ label: String) async -> ChannelWorld? {
-        let world = ChannelWorld(log, group, tick: 100, adjust: { _ in })
+    /// `manualTicks`: the host's own ticker is set to an hour, so the
+    /// host's relay upkeep runs only in the test's `tickForTesting()`
+    /// (RU6–RU8: see `adoptedThenDropped`).
+    @MainActor static func pairedOnFirst(_ log: TransportLog, _ group: MultiThreadedEventLoopGroup, _ label: String,
+                                         manualTicks: Bool = false) async -> ChannelWorld? {
+        let world = ChannelWorld(log, group, tick: manualTicks ? 3_600_000 : 100, adjust: { _ in })
         await world.startRelays(2)
         world.service.start()
         let phone = world.makePhone()
@@ -40,7 +45,10 @@ extension PhoneChannelSelftest {
         await phone.simulator.start()
         guard world.addresses.count == 2, case .success(let code) = world.service.pairingOffer(relays: [world.addresses[0]], name: "Bree"),
               (try? await phone.simulator.pair(payload: code)) != nil,
-              await transportEventually(10, { await phone.simulator.snapshot().reconciled }) else {
+              await transportEventually(10, {
+                  if manualTicks { world.service.tickForTesting() }
+                  return await phone.simulator.snapshot().reconciled
+              }) else {
             log.check("\(label) a phone paired on the first relay", false)
             await world.stop()
             return nil
