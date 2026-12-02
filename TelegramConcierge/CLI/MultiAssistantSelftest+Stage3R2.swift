@@ -366,9 +366,51 @@ extension ProfileHarness {
 
     // MARK: S3-R4-1 — the root exits on SIGTERM, a same-group child writes late
 
+    /// One S3-R4-1 attempt's observations (asserted by the caller).
+    private struct RootExitsFirstRun {
+        var samples = 0, killMs = 0, firstSettledMs = -1
+        var sawSettledDuringKill = false, droppedDuringKill = false, lateReached = false, released = false
+        var late = "", notices = 0
+        var summary: String {
+            "samples \(samples) kill \(killMs) ms settledEarly \(sawSettledDuringKill) firstSettled \(firstSettledMs) ms dropped \(droppedDuringKill)"
+        }
+    }
+
     private func stage3RootExitsFirst(redirected: Bool) {
         let variant = redirected ? "redirected child" : "child on the inherited pipe"
-        guard let fx = makeS3("r4-root-" + (redirected ? "redir" : "pipe")) else { check("S3-R4-1 fixture", false); return }
+        // 0.2.73 (macOS CI image 20261123): a slow runner can miss the
+        // root-exits-first ordering, a setup precondition of the redirected
+        // variant (the root's exit must settle the lifecycle inside the
+        // 300 ms termination grace). Up to 5 attempts with fresh fixtures, as
+        // S3-R5-1 does. Unlike S3-R5-1, every behaviour row is asserted on
+        // EVERY attempt (one row each, all attempts must pass), and the
+        // ordering row still FAILS when no attempt reached the ordering.
+        let maxAttempts = redirected ? 5 : 1
+        var runs: [RootExitsFirstRun] = []
+        for attempt in 1...maxAttempts {
+            guard let run = rootExitsFirstAttempt(redirected: redirected, variant: variant, attempt: attempt) else { return }
+            runs.append(run)
+            print("  (S3-R4-1 \(variant): attempt \(attempt) of \(maxAttempts): \(run.summary))")
+            if !redirected || run.sawSettledDuringKill { break }
+        }
+        let detail = runs.enumerated().map { "#\($0.offset + 1) \($0.element.summary)" }.joined(separator: "; ")
+        check("S3-R4-1 (\(variant)): throughout the process-tree termination the job counts as alive; the claim, pending scope and watch stay",
+              runs.allSatisfy { $0.samples > 0 && !$0.droppedDuringKill }, detail)
+        if redirected {
+            check("S3-R4-1: the fixture exercises the root-exits-first ordering (lifecycle settled while the termination was still running)",
+                  runs.contains { $0.sawSettledDuringKill }, "attempts \(runs.count) of \(maxAttempts): " + detail)
+        }
+        check("S3-R4-1 (\(variant)): the child's late write reaches the tripwire (Work is told) before the watch is torn down",
+              runs.allSatisfy(\.lateReached), runs.map { "file \($0.late.debugDescription) notices \($0.notices)" }.joined(separator: "; "))
+        check("S3-R4-1 (\(variant)): after the termination finished, the claim and the watch are released",
+              runs.allSatisfy(\.released))
+    }
+
+    /// One attempt with fresh fixtures. nil: a setup step failed (its row
+    /// already failed); otherwise the observations, asserted by the caller.
+    private func rootExitsFirstAttempt(redirected: Bool, variant: String, attempt: Int) -> RootExitsFirstRun? {
+        let base = "r4-root-" + (redirected ? "redir" : "pipe")
+        guard let fx = makeS3(attempt == 1 ? base : base + "-\(attempt)") else { check("S3-R4-1 fixture", false); return nil }
         defer { fx.release(); resetStage3Seams() }
         let a = fx.ctx("default"), b = fx.ctx("work")
         MultiAssistant.contextOverrideForTesting = a
@@ -385,7 +427,7 @@ extension ProfileHarness {
         try? FileClaims.reserve(a, paths: [file], opId: "rf1")
         try? FileClaims.settle(a, opId: "rf1", changed: true, scopes: [scope])
         guard let snap = wait({ await Tripwire.snapshot(a) }), snap.files.contains(where: { $0.owned.path == watched }) else {
-            check("S3-R4-1 (\(variant)): tripwire snapshot of Work's claim", false); return
+            check("S3-R4-1 (\(variant)): tripwire snapshot of Work's claim", false); return nil
         }
         // Root: default TERM disposition (exits at once). Child: same process
         // group, traps TERM and appends to the watched file 120 ms later.
@@ -394,7 +436,7 @@ extension ProfileHarness {
         let child = "perl -MTime::HiRes=time,sleep -e '\(body)' \"\(watched)\" \"\(ready)\"" + (redirected ? " </dev/null >/dev/null 2>&1" : "")
         guard let job = wait({ try? await BackgroundProcessRegistry.shared.start(command: child + " & while :; do sleep 0.02; done",
                                                                                   workdir: fx.root.path, description: "s3r41") }) else {
-            check("S3-R4-1 (\(variant)): start the job", false); return
+            check("S3-R4-1 (\(variant)): start the job", false); return nil
         }
         let jobKey = "bash:" + job.id
         _ = wait { await Tripwire.shared.afterCommand(a, snap) }
@@ -403,38 +445,37 @@ extension ProfileHarness {
               until(10, { FileManager.default.fileExists(atPath: ready) }) else {
             check("S3-R4-1 (\(variant)): T pending on the job, watch registered, child running", false)
             _ = wait { await BackgroundProcessRegistry.shared.kill(handleId: job.id) }
-            return
+            return nil
         }
         final class Flag: @unchecked Sendable { var done = false }
         let killFlag = Flag()
         let killDone = DispatchSemaphore(value: 0)
+        let killStart = Date()
         Task.detached { _ = await BackgroundProcessRegistry.shared.kill(handleId: job.id); killFlag.done = true; killDone.signal() }
-        var sawSettledDuringKill = false, droppedDuringKill = false, samples = 0
+        var run = RootExitsFirstRun()
         while !killFlag.done {
             let live = wait { await ClaimScopes.liveJobs() }
             let settled = wait { await BackgroundProcessRegistry.shared.lifecycleSettledForTesting(handleId: job.id) }
             _ = wait { await ClaimScopes.shared.tick() }
             if killFlag.done { break }
-            samples += 1
-            if settled { sawSettledDuringKill = true }
-            if !live.contains(jobKey) || FileClaims.claims(ofSelf: a).isEmpty || !Tripwire.shared.hasWatches { droppedDuringKill = true }
+            run.samples += 1
+            if settled {
+                if !run.sawSettledDuringKill { run.firstSettledMs = Int(Date().timeIntervalSince(killStart) * 1000) }
+                run.sawSettledDuringKill = true
+            }
+            if !live.contains(jobKey) || FileClaims.claims(ofSelf: a).isEmpty || !Tripwire.shared.hasWatches { run.droppedDuringKill = true }
             Thread.sleep(forTimeInterval: 0.01)
         }
         _ = killDone.wait(timeout: .now() + 10)
-        check("S3-R4-1 (\(variant)): throughout the process-tree termination the job counts as alive; the claim, pending scope and watch stay",
-              samples > 0 && !droppedDuringKill, "samples \(samples) settledEarly \(sawSettledDuringKill)")
-        if redirected {
-            check("S3-R4-1: the fixture exercises the root-exits-first ordering (lifecycle settled while the termination was still running)",
-                  sawSettledDuringKill, "samples \(samples)")
-        }
+        run.killMs = Int(Date().timeIntervalSince(killStart) * 1000)
         _ = until(10) { !wait({ await ClaimScopes.liveJobs() }).contains(jobKey) }
         _ = wait { await ClaimScopes.shared.tick() }
-        let late = (try? String(contentsOfFile: watched, encoding: .utf8)) ?? ""
+        run.late = (try? String(contentsOfFile: watched, encoding: .utf8)) ?? ""
         let notices = BoardNotices.pending(b, now: MultiAssistant.now)
-        check("S3-R4-1 (\(variant)): the child's late write reaches the tripwire (Work is told) before the watch is torn down",
-              late.contains("LATE") && notices.contains { $0.path == watched }, "file \(late.debugDescription) notices \(notices.count)")
-        check("S3-R4-1 (\(variant)): after the termination finished, the claim and the watch are released",
-              FileClaims.claims(ofSelf: a).isEmpty && !Tripwire.shared.hasWatches && ClaimScopes.shared.pendingScopesForTesting[scope] == nil)
+        run.notices = notices.count
+        run.lateReached = run.late.contains("LATE") && notices.contains { $0.path == watched }
+        run.released = FileClaims.claims(ofSelf: a).isEmpty && !Tripwire.shared.hasWatches && ClaimScopes.shared.pendingScopesForTesting[scope] == nil
+        return run
     }
 
     // MARK: S3-R3-1 — a job being terminated is still alive

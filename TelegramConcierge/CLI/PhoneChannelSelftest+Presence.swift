@@ -22,7 +22,11 @@ extension PhoneChannelSelftest {
     /// the phone goes; ten minutes later the link starts again over the
     /// same files. Every relay has served its backlog (its marker came).
     @MainActor
-    private static func goneThenRestart(_ world: ChannelWorld, _ text: String) async -> (published: Bool, taken: Bool, caughtUp: Bool) {
+    /// The two waits after the restart use the suite's default deadline
+    /// (30 s): on a loaded runner (macOS CI image 20261123, 0.2.73) the
+    /// backlog save took longer than the former 10 s. `detail` says what
+    /// happened (published, saves, time from the restart).
+    private static func goneThenRestart(_ world: ChannelWorld, _ text: String) async -> (published: Bool, taken: Bool, caughtUp: Bool, detail: String) {
         let phone = world.phones[0]
         await world.service.stop()
         let before = await world.published()
@@ -31,12 +35,16 @@ extension PhoneChannelSelftest {
         await phone.simulator.stop()
         world.clock.advance(seconds: 600)
         await world.restart()
-        let taken = await transportEventually(10) { world.store.saveCalls[text] == 1 }
-        let caughtUp = await transportEventually(10) {
+        let restarted = Date()
+        let taken = await transportEventually { world.store.saveCalls[text] == 1 }
+        let takenMs = Int(Date().timeIntervalSince(restarted) * 1000)
+        let caughtUp = await transportEventually {
             guard let status = await world.service.relayStatus(), !status.relays.isEmpty else { return false }
             return status.relays.allSatisfy { $0.up && $0.caughtUp }
         }
-        return (published, taken, caughtUp)
+        let caughtUpMs = Int(Date().timeIntervalSince(restarted) * 1000)
+        return (published, taken, caughtUp,
+                "published \(published) saves \(world.store.saveCalls[text] ?? 0) taken after \(takenMs) ms caughtUp after \(caughtUpMs) ms")
     }
 
     @MainActor
@@ -54,7 +62,7 @@ extension PhoneChannelSelftest {
         let heard = world.service.snapshot().heard[key.hex]
         log.check("LV1 after a restart the relays serve the phone's stored wraps again (a text it sent while the computer was off is taken), but the phone, gone for ten minutes, is not present: what a relay served before its end-of-stored marker is backlog and does not count as heard",
                   liveBefore && gone.published && gone.taken && gone.caughtUp && !present && heard == nil,
-                  "live \(liveBefore) published \(gone.published) taken \(gone.taken) caughtUp \(gone.caughtUp) present \(present) heard \(String(describing: heard))")
+                  "live \(liveBefore) published \(gone.published) taken \(gone.taken) caughtUp \(gone.caughtUp) present \(present) heard \(String(describing: heard)) (\(gone.detail))")
 
         // The phone comes back: its frames now arrive after the marker.
         let quietUntil = world.clock.now().seconds
@@ -112,7 +120,7 @@ extension PhoneChannelSelftest {
         let pinged = await transportEventually(3) { endpoint.pings.count == before + 1 }
         log.check("LV4 after a restart, a phone that is gone (only its backlog was served) is pinged at the first look for a new entry: it is not taken for present, so it does not wait the 5 seconds a present phone gets",
                   registered && gone.taken && gone.caughtUp && pinged,
-                  "registered \(registered) taken \(gone.taken) caughtUp \(gone.caughtUp) pings \(before)→\(endpoint.pings.count) \(world.service.delivery.counts)")
+                  "registered \(registered) taken \(gone.taken) caughtUp \(gone.caughtUp) pings \(before)→\(endpoint.pings.count) \(world.service.delivery.counts) (\(gone.detail))")
         await world.stop()
         await endpoint.stop()
     }
