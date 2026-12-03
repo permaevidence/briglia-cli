@@ -186,6 +186,9 @@ final class MenuWorkflow {
         private let basis: @Sendable ([String: String]) -> String?
         private var failed: String?
         private var staged = false
+        /// (Host picker plan §8.6) A named host's own refusal, as a closed
+        /// word the phone shows its own words for.
+        private var refusal: String?
         private(set) var basisChecks = 0
         init(authority: @escaping @Sendable () -> String?, basis: @escaping @Sendable ([String: String]) -> String?) {
             self.authority = authority; self.basis = basis
@@ -212,6 +215,8 @@ final class MenuWorkflow {
         var failure: String? { lock.lock(); defer { lock.unlock() }; return failed }
         func markPending() { lock.lock(); staged = true; lock.unlock() }
         var pending: Bool { lock.lock(); defer { lock.unlock() }; return staged }
+        func refuse(_ code: String) { lock.lock(); refusal = code; lock.unlock() }
+        var refusalCode: String? { lock.lock(); defer { lock.unlock() }; return refusal }
     }
     @TaskLocal static var requestScope: RequestScope?
     /// Selftests only: runs after an action's step returned, before its
@@ -258,6 +263,11 @@ final class MenuWorkflow {
     /// (typed on the page or the saved one); it stays here, never on the page.
     struct LocalListing { var base: String; var state: String; var models: [String] = []; var message: String?; var apiKey: String? = nil; var serverId: String? = nil }
     private(set) var localListing: LocalListing?
+    /// (Host picker plan §10.3) The companies serving the OpenRouter model
+    /// in use, as the page's "Choose another company" list shows them:
+    /// the phone's rows, from a fresh listing.
+    struct HostCompanies { var model: String; var state: String; var rows: [OpenRouterHostRows.Row] = []; var total = 0 }
+    private(set) var hostCompanies: HostCompanies?
 
     // Telegram pairing in progress (the token never leaves the server).
     struct TelegramPending { var token: String; var bot: String; var state: String; var name: String?; var chatId: String?; var since: Date; var lastScan: Date; var rejected: Set<String> = [] }
@@ -841,6 +851,10 @@ final class MenuWorkflow {
             "recommended_lane": MenuLane.openrouter.rawValue,
         ]
         if activeLane == nil, let other = snapshot.otherProvider { out["other"] = other }
+        if let c = hostCompanies, c.model == OpenRouterPinMap.effectiveORModel(snapshot.orStore) {
+            out["openrouter_companies"] = ["model": c.model, "state": c.state, "rows": c.rows.map(OpenRouterHostRows.plain), "total": c.total,
+                                           "pinned": OpenRouterProviderPin.pinnedSlugs(for: c.model, store: snapshot.orStore)] as [String: Any]
+        }
         if let l = localListing {
             var d: [String: Any] = ["base": l.base, "state": l.state, "models": l.models, "server_id": l.serverId ?? NSNull(), "keyed": l.apiKey != nil]
             if let m = l.message { d["message"] = m }
@@ -1140,6 +1154,9 @@ final class MenuWorkflow {
 
         case "provider_use":
             return try await useLane(str(body, "profile"), basis: basis, checkpoint: checkpoint)
+
+        case "provider_hosts":
+            return await listHostCompanies(model: str(body, "model"), generation: g)
 
         case "local_models":
             return await listLocalModels(str(body, "base_url"), typedKey: str(body, "api_key"), serverId: str(body, "server_id"), generation: g)
@@ -1809,6 +1826,7 @@ final class MenuWorkflow {
         guard let current = OpenRouterPinMap.effectiveORModel(snapshot.orStore), current == model else {
             return (false, staleMessage)
         }
+        if choice == "pin" { return try await pinNamedHost(model: model, host: str(body, "host"), basis: basis, checkpoint: checkpoint) }
         guard choice == "default" || choice == "automatic" else { return (false, L("Unknown choice.", "Scelta sconosciuta.")) }
         let preset = OpenRouterPresets.preset(forModel: model)
         if choice == "default", preset?.autoHost == nil { return (false, L("Unknown choice.", "Scelta sconosciuta.")) }
@@ -1843,6 +1861,97 @@ final class MenuWorkflow {
             return (true, L("\(host) couldn\u{2019}t be pinned right now (OpenRouter didn\u{2019}t confirm it), so OpenRouter chooses the host. Try again later.",
                             "Non è stato possibile fissare \(host) adesso (OpenRouter non l\u{2019}ha confermato), quindi l\u{2019}host lo sceglie OpenRouter. Riprova più tardi."))
         }
+    }
+
+    /// (Host picker plan §10.3) The page's company list for the OpenRouter
+    /// model in use: read-only, from a fresh listing; a pick is the named
+    /// host branch below (checked again against a fresh listing).
+    private func listHostCompanies(model: String, generation g: Int) async -> (Bool, String?) {
+        guard let current = OpenRouterPinMap.effectiveORModel(snapshot.orStore), current == model else { return (false, staleMessage) }
+        guard let key = env.providerKey(.openrouter) else { return (false, L("Paste your OpenRouter key first.", "Incolla prima la chiave OpenRouter.")) }
+        let ticket = validity.ticket(generation: g, slot: "ai", claim: false)
+        hostCompanies = HostCompanies(model: model, state: "checking")
+        let result = await env.openRouterHostsUncached(model, key)
+        guard validity.isValid(ticket), hostCompanies?.model == model else { return (true, nil) }
+        switch result {
+        case .success(let endpoints):
+            let pinned = OpenRouterProviderPin.pinnedSlugs(for: model, store: snapshot.orStore)
+            let made = OpenRouterHostRows.rows(endpoints, pinned: pinned, presetSlug: OpenRouterPresets.preset(forModel: model)?.autoHost)
+            hostCompanies = HostCompanies(model: model, state: "ok", rows: made.rows, total: made.total)
+            return (true, nil)
+        case .failure:
+            hostCompanies = HostCompanies(model: model, state: "error")
+            return (false, L("Couldn\u{2019}t get the list from OpenRouter. Try again.", "Non è stato possibile avere l\u{2019}elenco da OpenRouter. Riprova."))
+        }
+    }
+
+    /// (Host picker plan §2.2, §8.6) One named company for the OpenRouter
+    /// model in use, from the phone's listing or the page's company list:
+    /// checked against a FRESH listing (never a cached one) and saved only
+    /// when OpenRouter shows that company serving the model (no "save
+    /// anyway", unlike `/orprovider <slug>`), through the same guarded
+    /// `openrouter_pin` write as the other host choices. Each refusal
+    /// carries its code for the phone; every line is a fixed sentence.
+    private func pinNamedHost(model: String, host: String, basis: MenuAIState, checkpoint: @escaping @Sendable () throws -> Void) async throws -> (Bool, String?) {
+        let scope = Self.requestScope
+        guard OpenRouterHostRows.isOfferable(host) else { return (false, L("Unknown choice.", "Scelta sconosciuta.")) }
+        guard let key = env.providerKey(.openrouter) else { return (false, L("Paste your OpenRouter key first.", "Incolla prima la chiave OpenRouter.")) }
+        let fetched = await env.openRouterHostsUncached(model, key)
+        if Task.isCancelled { throw CancellationError() }
+        try checkpoint()
+        let endpoints: [OpenRouterProviderPin.Endpoint]
+        switch fetched {
+        case .success(let list): endpoints = list
+        case .failure(let error):
+            if OpenRouterProviderPin.isCancellation(error) { throw CancellationError() }
+            scope?.refuse("listing_failed")
+            return (false, L("Couldn\u{2019}t check with OpenRouter, so nothing was changed. Try again.",
+                             "Non è stato possibile verificare con OpenRouter, quindi non è cambiato nulla. Riprova."))
+        }
+        let served: OpenRouterProviderPin.Endpoint
+        switch OpenRouterProviderPin.validate(pin: host, endpoints: endpoints) {
+        case .served(let hits): served = hits[0]
+        case .uncertain:
+            scope?.refuse("host_unverified")
+            return (false, L("OpenRouter can\u{2019}t confirm that company for this model, so nothing was changed.",
+                             "OpenRouter non conferma quell\u{2019}azienda per questo modello, quindi non è cambiato nulla."))
+        case .notServed:
+            scope?.refuse("host_not_served")
+            return (false, L("That company doesn\u{2019}t run this model any more, so nothing was changed.",
+                             "Quell\u{2019}azienda non fa più girare questo modello, quindi non è cambiato nulla."))
+        }
+        let section: [String: Any] = ["model": model, "choice": "pin", "hosts": [host],
+                                      "expected_basis": SetupAPICore.basisJSON(snapshot.openRouterBasis)]
+        let apply = env.apply
+        guard let result = try await guardedAIWrite(basis, { await apply(["openrouter_pin": section], checkpoint) }) else { return (false, staleMessage) }
+        try checkpoint()
+        await reload()
+        guard result["ok"] as? Bool == true else {
+            let error = result["error"] as? [String: Any]
+            if error?["code"] as? String == "stale" { return (false, staleMessage) }
+            if error?["detail"] as? String == "hosts_full" {
+                scope?.refuse("hosts_full")
+                return (false, L("Your computer remembers a choice for too many models. Forget one on the computer (/orprovider forget), then try again.",
+                                 "Il computer ricorda una scelta per troppi modelli. Fanne dimenticare una sul computer (/orprovider forget), poi riprova."))
+            }
+            return (false, applyError(result))
+        }
+        // Render the COMMITTED outcome, never the request.
+        let label = OpenRouterPresets.preset(forModel: model)?.label ?? model
+        let name = OpenRouterHostRows.bounded(served.providerName.isEmpty ? host : served.providerName)
+        let status = OpenRouterPresets.hostStatus(model: model, store: snapshot.orStore)
+        var line: String
+        if status.state == .userHost, status.hosts == [host] {
+            line = L("\(label) now runs on \(name) (your choice).", "\(label) ora gira su \(name) (scelto da te).")
+        } else {
+            // Saved as waiting (the pending note replaces this line), or
+            // something else changed it right after.
+            line = L("\(name) was chosen for \(label).", "\(name) è stato scelto per \(label).")
+        }
+        if result["openrouter_pin_recovered"] as? Bool == true {
+            line += L(" Saved hosts were unreadable; they were backed up and replaced.", " Gli host salvati non erano leggibili: ne è stata fatta una copia e sono stati sostituiti.")
+        }
+        return (true, line)
     }
 
     /// A different model (OpenCode Go catalog, an OpenRouter id, or a local

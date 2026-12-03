@@ -14,9 +14,11 @@ import Foundation
 // menu's own guard compares again at its barrier.
 //
 // One change per request (provider, server, model, effort, or the
-// OpenRouter host as Briglia's or OpenRouter's choice). A named host, a
-// server's model and the OpenAI API profile's settings are not offered here
-// (the page does not edit them either, or they need a key: stage S9a).
+// OpenRouter host: Briglia's choice, OpenRouter's, or, since the host
+// picker, one named company the phone's listing offered, checked against a
+// fresh listing before it is saved). Full-tag variants, several hosts at
+// once, a server's model and the OpenAI API profile's settings are not
+// offered here (stage S9a, Telegram/terminal `/orprovider`).
 
 /// The route Briglia runs on, as the app shows it and names it back in
 /// `expect`. Read from the secret store only (nothing is written, no
@@ -181,6 +183,10 @@ final class PhoneRoutes {
         // against are no longer the stored ones (the writer found the route
         // changed after the basis was checked): `stale`, as before the step.
         if Self.checkExpect(request, current: PhoneRoute.current(), change: change) != nil { return Self.refused("stale", Self.staleLine) }
+        // (Host picker plan §8.6, §9.2) A named host's own refusals carry
+        // their code; checked after every branch above, right before the
+        // generic one. The line is the page's fixed sentence.
+        if let code = scope.refusalCode { return Self.refused(code, message ?? "Nothing was saved.") }
         return Self.refused("refused", message ?? "Nothing was saved.")
     }
 
@@ -234,8 +240,13 @@ final class PhoneRoutes {
         case "effort":
             return ["action": "effort", "effort": value]
         case "host":
-            guard current.provider == "openrouter", let model = current.model, value == "default" || value == "automatic" else { return nil }
-            return ["action": "provider_host", "model": model, "choice": value]
+            guard current.provider == "openrouter", let model = current.model else { return nil }
+            if value == "default" || value == "automatic" { return ["action": "provider_host", "model": model, "choice": value] }
+            // (Host picker) One company by its base slug: the page's step
+            // refuses anything not in its normalized form, a full tag and a
+            // reserved word (`Unknown choice.`, `refused`), and pins only a
+            // company a fresh listing shows serving the model in use.
+            return ["action": "provider_host", "model": model, "choice": "pin", "host": value]
         case "model":
             switch current.provider {
             case "chatgpt":

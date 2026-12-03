@@ -278,6 +278,13 @@ struct MenuEnvironment {
     var openRouterHosts: (_ model: String, _ apiKey: String) async -> Result<[OpenRouterProviderPin.Endpoint], Error> = {
         await OpenRouterProviderPin.listing(model: $0, apiKey: $1)
     }
+    /// The same listing asked afresh, never answered from a cache (host
+    /// picker plan §8.4): the company list and the check before a named
+    /// company is pinned.
+    var openRouterHostsUncached: (_ model: String, _ apiKey: String) async -> Result<[OpenRouterProviderPin.Endpoint], Error> = { model, key in
+        do { return .success(try await OpenRouterProviderPin.fetchEndpoints(model: model, apiKey: key, cachePolicy: .reloadIgnoringLocalCacheData)) }
+        catch { return .failure(error) }
+    }
     var telegramScan: (_ token: String, _ since: Date) async -> MenuTelegramScan = { await MenuEnvironment.scanTelegram(token: $0, since: $1) }
     var telegramChatProbe: (_ token: String, _ chatId: String) async -> SetupAPICore.TelegramChatProbe = {
         await SetupAPICore.telegramChatProbe(token: $0, chatId: $1)

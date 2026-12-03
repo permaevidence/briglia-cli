@@ -26,7 +26,9 @@ enum PhoneStateSnapshot {
     static let version: Int64 = 1
     /// What the sections may take together (a wrap holds about 60 kB, and
     /// its text is escaped twice on the way).
-    static let maximumBytes = 24_000
+    static var maximumBytes: Int { maximumBytesForTesting ?? 24_000 }
+    /// Selftests only (host picker CH3: the size budget's fallback).
+    nonisolated(unsafe) static var maximumBytesForTesting: Int?
 
     @MainActor
     static func build(_ manager: ConversationManager, request: ControlMessage, context: PhoneRequestContext) async -> ControlMessage? {
@@ -34,9 +36,15 @@ enum PhoneStateSnapshot {
         let names = asked.compactMap(\.stringValue)
         var sections: [LinkJSON.Member] = []
         var total = 0
+        let listing = isListingForm(request)
         for name in names where !sections.contains(where: { $0.name == name }) {
             let value: LinkJSON
             switch name {
+            case "hosts" where listing:
+                // (Host picker) The priced listing: nil when the request
+                // lost its authority or was cancelled meanwhile.
+                guard let made = await hostsListing(context: context) else { return nil }
+                value = made
             case "status": value = await status(manager)
             case "settings": value = settings(manager)
             case "providers": value = providers()
@@ -174,10 +182,11 @@ enum PhoneStateSnapshot {
     }
 
     /// The OpenRouter host of the model in use (Settings › Model › Advanced
-    /// › Hosted by): Briglia's choice or OpenRouter's; a named host stays on
-    /// the computer.
-    static func hosts() -> LinkJSON {
-        let store = KeychainHelper.loadSnapshot()
+    /// › Hosted by): Briglia's choice or OpenRouter's, and the names of the
+    /// pinned or preset hosts. No network.
+    static func hosts() -> LinkJSON { hosts(store: KeychainHelper.loadSnapshot()) }
+
+    static func hosts(store: [String: String]) -> LinkJSON {
         let route = PhoneRoute.current(store)
         guard route.provider == "openrouter", let model = route.model else { return .object([.init("applies", .bool(false))]) }
         let status = OpenRouterPresets.hostStatus(model: model, store: MenuSnapshot.orStore(from: store))
@@ -191,6 +200,117 @@ enum PhoneStateSnapshot {
         if let name = preset?.autoHostName { members.append(.init("preset_host", .string(name))) }
         if let basis = route.basis { members.append(.init("basis", .string(basis))) }
         return .object(members)
+    }
+
+    // MARK: The host picker's listing (host picker plan §1.1, §1.3, §2.3, §8.2–§8.5)
+
+    /// The listing form (rule L1): `sections` exactly `["hosts"]`,
+    /// `provider` exactly `openrouter`, no `server`. A shape no shipped app
+    /// sends; anything else builds the ordinary section.
+    static func isListingForm(_ request: ControlMessage) -> Bool {
+        guard let asked = request.value("sections")?.arrayValue, asked.count == 1, asked.first?.stringValue == "hosts" else { return false }
+        return request.text("provider") == "openrouter" && request.value("server") == nil
+    }
+
+    /// The listing's overall budget (plan §2.3, T1): the phone waits 45 s.
+    nonisolated(unsafe) static var listingDeadlineSeconds: Double = 30
+    /// Selftests only: listing sections built after a lookup (a request
+    /// whose authority ended during its lookup builds none).
+    nonisolated(unsafe) static var listingsBuiltForTesting = 0
+
+    enum ListingFetch {
+        case ok([OpenRouterProviderPin.Endpoint])
+        case failed(String)
+        case timeout
+    }
+
+    /// One fresh lookup (never a cached answer), raced against the
+    /// deadline. nil = cancelled. The reason is a closed word, never the
+    /// error's text (plan §8.2).
+    static func fetchListing(model: String, apiKey: String) async -> ListingFetch? {
+        let deadline = listingDeadlineSeconds
+        let outcome: ListingFetch? = await withTaskGroup(of: ListingFetch?.self) { group in
+            group.addTask {
+                do {
+                    return .ok(try await OpenRouterProviderPin.fetchEndpoints(model: model, apiKey: apiKey, cachePolicy: .reloadIgnoringLocalCacheData))
+                } catch {
+                    if OpenRouterProviderPin.isCancellation(error) || Task.isCancelled { return nil }
+                    return .failed(reason(error))
+                }
+            }
+            group.addTask {
+                do { try await Task.sleep(nanoseconds: UInt64(deadline * 1_000_000_000)) } catch { return nil }
+                return .timeout
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
+        return Task.isCancelled ? nil : outcome
+    }
+
+    static func reason(_ error: Error) -> String {
+        guard let fetch = error as? OpenRouterProviderPin.FetchError else { return "network" }
+        switch fetch.kind {
+        case .unclassified: return "bad_response"
+        default: return fetch.kind.rawValue
+        }
+    }
+
+    /// The `hosts` section in the listing form: the ordinary members, plus
+    /// the live ones, all from ONE store snapshot taken after the lookup
+    /// returned. nil when the request's authority ended meanwhile (no
+    /// answer). Read-only: nothing is written, no turn starts.
+    @MainActor
+    static func hostsListing(context: PhoneRequestContext) async -> LinkJSON? {
+        let asked = KeychainHelper.loadSnapshot()
+        let route = PhoneRoute.current(asked)
+        guard route.provider == "openrouter", let model = route.model,
+              let key = asked[KeychainHelper.openRouterApiKeyKey]?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty else {
+            return hosts(store: asked)
+        }
+        guard let fetched = await fetchListing(model: model, apiKey: key) else { return nil }
+        guard !Task.isCancelled, context.validity.isValid else { return nil }
+        // The final snapshot: the model the rows were fetched for must still
+        // be the one in use, or no row is shown.
+        let store = KeychainHelper.loadSnapshot()
+        let final = PhoneRoute.current(store)
+        guard final.provider == "openrouter", let current = final.model, case .object(var members) = hosts(store: store) else {
+            return hosts(store: store)
+        }
+        let orStore = MenuSnapshot.orStore(from: store)
+        let status = OpenRouterPresets.hostStatus(model: current, store: orStore)
+        let effective = status.state == .pendingLegacy ? status.hosts : OpenRouterProviderPin.pinnedSlugs(for: current, store: orStore)
+        let pinned = OpenRouterHostRows.pinnedList(effective)
+        var rows: [OpenRouterHostRows.Row] = []
+        var total = 0
+        var live: [LinkJSON.Member] = []
+        switch fetched {
+        case _ where current != model:
+            live += [.init("listing", .string("failed")), .init("reason", .string("model_changed"))]
+        case .ok(let endpoints):
+            (rows, total) = OpenRouterHostRows.rows(endpoints, pinned: effective, presetSlug: OpenRouterPresets.preset(forModel: current)?.autoHost)
+            live.append(.init("listing", .string("ok")))
+        case .failed(let why):
+            live += [.init("listing", .string("failed")), .init("reason", .string(why))]
+        case .timeout:
+            live += [.init("listing", .string("timeout")), .init("reason", .string("timeout"))]
+        }
+        live += [
+            .init("rows", .array(rows.map(OpenRouterHostRows.json))),
+            .init("rows_total", .integer(Int64(total))),
+            .init("pinned", strings(pinned.list)),
+        ]
+        if pinned.truncated { live.append(.init("pinned_truncated", .bool(true))) }
+        let lanes = [SubagentModelLane.cheapText, .cheapVision].contains { lane in
+            !(store[SubagentModelLanes.storageKey(lane, provider: .openRouter)]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        }
+        live.append(.init("lanes_bypassed", .bool(lanes)))
+        if !rows.isEmpty, let index = members.firstIndex(where: { $0.name == "choices" }), case .array(let choices) = members[index].value {
+            members[index] = .init("choices", .array(choices + [.string("pin")]))
+        }
+        listingsBuiltForTesting += 1
+        return .object(members + live)
     }
 
     @MainActor

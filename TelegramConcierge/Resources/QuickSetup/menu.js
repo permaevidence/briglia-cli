@@ -1220,10 +1220,50 @@
       onclick: function () { act('provider_host', { model: c.model, choice: 'default' }, 'ai'); } }, [T('Briglia’s host (' + preset + ')', 'Host di Briglia (' + preset + ')')]));
     if (preset || st === 'user_host' || st === 'pending_legacy' || st === 'corrupt' || st === 'unsupported') opts.push(h('button', { class: 'btn ' + (auto ? 'primary' : 'secondary') + ' small', type: 'button', id: 'or-host-auto', disabled: inflight > 0,
       onclick: function () { act('provider_host', { model: c.model, choice: 'automatic' }, 'ai'); } }, [T('Let OpenRouter choose', 'Lascia scegliere a OpenRouter')]));
+    opts.push(h('button', { class: 'btn secondary small', type: 'button', id: 'or-host-list', disabled: inflight > 0,
+      onclick: function () { act('provider_hosts', { model: c.model }, 'ai'); } }, [T('Choose another company…', 'Scegli un’altra azienda…')]));
     var lines = [h('p', { class: 'small', id: 'or-host' }, [orHostText(c)])];
-    if (st === 'user_host') lines.push(h('p', { class: 'small', text: T('Your host: ' + (c.hosts || []).join(', ') + ' (set with /orprovider)', 'Il tuo host: ' + (c.hosts || []).join(', ') + ' (impostato con /orprovider)') }));
+    if (st === 'user_host') lines.push(h('p', { class: 'small', text: T('Your host: ' + (c.hosts || []).join(', '), 'Il tuo host: ' + (c.hosts || []).join(', ')) }));
     if (opts.length) lines.push(h('div', { class: 'actions' }, opts));
+    var list = orCompanies(c);
+    if (list) lines.push(list);
     return h('div', { id: 'or-host-toggle' }, lines);
+  }
+
+  // Host picker (§10.3): the companies serving the model in use, the same
+  // rows the phone shows. A pick is checked again against a fresh list.
+  function orMoney(micro) {
+    var v = micro / 1e6;
+    var text = v === 0 ? '0' : v >= 0.01 ? v.toFixed(2) : String(+v.toPrecision(2));
+    return '$' + (lang() === 'it' ? text.replace('.', ',') : text);
+  }
+  function orCompanyLine(r) {
+    var parts = [];
+    if (r.in_micro !== undefined && r.out_micro !== undefined) parts.push(T(orMoney(r.in_micro) + ' in · ' + orMoney(r.out_micro) + ' out per 1M tokens', orMoney(r.in_micro) + ' in entrata · ' + orMoney(r.out_micro) + ' in uscita per 1M di token'));
+    if (r.cache_micro !== undefined) parts.push('cache ' + orMoney(r.cache_micro));
+    if (r.uptime_bp !== undefined) { var up = (r.uptime_bp / 100).toFixed(1); parts.push(T(up + '% up', 'attivo ' + up.replace('.', ',') + '%')); }
+    if (r.speed_tps !== undefined) parts.push(T('about ' + r.speed_tps + ' tokens/s', 'circa ' + r.speed_tps + ' token/s'));
+    if (r.degraded) parts.push(T('slower than usual', 'più lento del solito'));
+    return parts.join(' · ');
+  }
+  function orCompanies(c) {
+    var x = S.ai.openrouter_companies;
+    if (!x || x.model !== c.model) return null;
+    if (x.state === 'checking') return h('p', { class: 'small', id: 'or-companies', text: T('Asking OpenRouter…', 'Chiedo a OpenRouter…') });
+    if (x.state !== 'ok') return h('p', { class: 'small', id: 'or-companies', text: T('Couldn’t get the list from OpenRouter.', 'Non è stato possibile avere l’elenco da OpenRouter.') });
+    var rows = (x.rows || []).filter(function (r) { return !r.preset; });
+    if (!rows.length) return h('p', { class: 'small', id: 'or-companies', text: T('OpenRouter lists no other companies for this model.', 'OpenRouter non elenca altre aziende per questo modello.') });
+    var pinned = x.pinned || [];
+    var items = rows.map(function (r) {
+      var current = c.host_state === 'user_host' && pinned.length === 1 && pinned[0] === r.slug;
+      return h('div', { class: 'company' }, [
+        h('button', { class: 'btn ' + (current ? 'primary' : 'secondary') + ' small', type: 'button', id: 'or-company-' + r.slug, disabled: inflight > 0 || current,
+          onclick: function () { act('provider_host', { model: c.model, choice: 'pin', host: r.slug }, 'ai'); } }, [r.name]),
+        h('span', { class: 'small', text: ' ' + orCompanyLine(r) })]);
+    });
+    var head = h('p', { class: 'small', text: T('Companies that run ' + c.label + '. Prices are OpenRouter’s, per million tokens. Each model remembers its own choice. If the chosen company stops working, replies fail until you choose again.',
+      'Aziende che fanno girare ' + c.label + '. I prezzi sono quelli di OpenRouter, per milione di token. Ogni modello ricorda la propria scelta. Se l’azienda scelta smette di funzionare, le risposte non arrivano finché non scegli di nuovo.') });
+    return h('div', { id: 'or-companies' }, [head].concat(items));
   }
 
   function openrouterView(st) {

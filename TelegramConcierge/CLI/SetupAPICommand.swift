@@ -156,6 +156,9 @@ enum SetupAPICore {
     struct APIError: Error {
         let code: String
         let message: String
+        /// An additive closed word a caller may act on without reading the
+        /// message (host picker plan §9.2: `hosts_full`); nil for most.
+        var detail: String? = nil
     }
 
     /// Thrown by an `apply` checkpoint whose authorization was revoked.
@@ -170,9 +173,11 @@ enum SetupAPICore {
         ["schema": schemaVersion, "ok": ok]
     }
 
-    static func errorResponse(code: String, message: String) -> [String: Any] {
+    static func errorResponse(code: String, message: String, detail: String? = nil) -> [String: Any] {
         var payload = base(ok: false)
-        payload["error"] = ["code": code, "message": message]
+        var error: [String: Any] = ["code": code, "message": message]
+        if let detail { error["detail"] = detail }
+        payload["error"] = error
         return payload
     }
 
@@ -603,6 +608,7 @@ enum SetupAPICore {
         var applied: [String] = []
         var warnings: [String] = []
         var pinWritten: Bool?
+        var pinRecovered = false
         var hostPin: OpenRouterProviderPin.PinOutcome?
         // Cancellation is its own condition (separate from the caller's
         // generation checkpoint): checked on entry and before every write.
@@ -636,8 +642,9 @@ enum SetupAPICore {
             }
             if let section = request["openrouter_pin"] as? [String: Any] {
                 try checkpoint()
-                let wrote = try applyOpenRouterPin(section)
+                let (wrote, recovered) = try applyOpenRouterPin(section)
                 pinWritten = wrote
+                pinRecovered = recovered
                 applied.append("openrouter_pin")
                 if !wrote { warnings.append("openrouter_pin: unchanged (already the saved choice)") }
             }
@@ -756,7 +763,7 @@ enum SetupAPICore {
                                + "web_search_backend, toolchain, mark_complete, openrouter_pin")
             }
         } catch let error as APIError {
-            var payload = errorResponse(code: error.code, message: error.message)
+            var payload = errorResponse(code: error.code, message: error.message, detail: error.detail)
             payload["applied"] = applied  // sections committed before the failure
             return payload
         } catch let error as CheckpointRevoked {
@@ -775,6 +782,9 @@ enum SetupAPICore {
         var payload = base(ok: true)
         payload["applied"] = applied
         if let pinWritten { payload["openrouter_pin_written"] = pinWritten }
+        // (Host picker plan §8.6) Only when the saved hosts were unreadable
+        // and were backed up and recreated: ordinary replies are unchanged.
+        if pinRecovered { payload["openrouter_pin_recovered"] = true }
         if let hostPin { payload["openrouter_host_pin"] = hostPin.json }
         if !warnings.isEmpty { payload["warnings"] = warnings }
         let running = daemonRunning()
@@ -1047,8 +1057,9 @@ enum SetupAPICore {
     /// "pin"|"automatic"|"reset_default"|"forget", hosts?, host_listing?}`.
     /// The legacy `{set_if_unset}`/`{release_if}` forms are refused: the
     /// pin is per model now and every write needs the caller's basis.
-    /// Returns whether it wrote.
-    private static func applyOpenRouterPin(_ section: [String: Any]) throws -> Bool {
+    /// Returns whether it wrote, and whether an unreadable map was backed
+    /// up and recreated by the write.
+    private static func applyOpenRouterPin(_ section: [String: Any]) throws -> (Bool, Bool) {
         guard Set(section.keys).isSubset(of: ["model", "expected_basis", "choice", "hosts", "host_listing"]),
               let model = nonEmptyString(section["model"]), OpenRouterPinMap.isValidModelID(model),
               let choiceRaw = section["choice"] as? String else {
@@ -1082,15 +1093,16 @@ enum SetupAPICore {
             listing = parsed
         }
         let before = KeychainHelper._testWriteCount
+        let commit: OpenRouterProviderPin.HostCommit
         do {
-            _ = try OpenRouterProviderPin.commitHostChoice(model: model, choice: choice, listing: listing, expected: expected)
+            commit = try OpenRouterProviderPin.commitHostChoice(model: model, choice: choice, listing: listing, expected: expected)
         } catch let stale as OpenRouterProviderPin.StaleBasis {
             throw APIError(code: "stale", message: stale.reason)
         } catch let e as OpenRouterPinMap.PinMapError {
-            throw APIError(code: "invalid_value", message: e.localizedDescription)
+            throw APIError(code: "invalid_value", message: e.localizedDescription, detail: e == .capacity ? "hosts_full" : nil)
         } catch is CancellationError { throw CancellationError()
         } catch { throw saveFailed(error) }
-        return KeychainHelper._testWriteCount != before
+        return (KeychainHelper._testWriteCount != before, commit.recovered)
     }
 
     /// Named servers (ProviderServers): `{action: save|use|remove, id?, name,

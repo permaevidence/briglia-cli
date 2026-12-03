@@ -49,6 +49,14 @@ enum OpenRouterProviderPin {
         /// `/endpoints` `service_tier`: absent (old listing), explicit null
         /// (standard) or a tier name (plan §2, Codex round 3).
         var serviceTier: TierInfo = .absent
+        /// `/endpoints` `latency_last_30m` / `throughput_last_30m`: OpenRouter
+        /// documents each as a nullable object of percentiles (p50/p75/p90/
+        /// p99; latency = time to first token in milliseconds, throughput =
+        /// tokens per second). The median is kept (a bare number is taken
+        /// as-is); nil when absent, null or not a finite number. Shown to
+        /// the phone only (host picker), never used for routing.
+        var latencyP50: Double? = nil
+        var throughputP50: Double? = nil
 
         /// The part before the first "/", which `provider.only` treats as
         /// "every endpoint of this provider".
@@ -63,6 +71,21 @@ enum OpenRouterProviderPin {
 
     struct FetchError: Error, CustomStringConvertible {
         let description: String
+        /// What went wrong, as a closed word (host picker plan §8.2): set at
+        /// each throw site, so the phone's listing never forwards
+        /// `description`. Every other reader keeps using `description`,
+        /// which is unchanged.
+        var kind: Kind = .unclassified
+
+        enum Kind: String {
+            case keyRefused = "key_refused"
+            case noModel = "no_model"
+            case rateLimited = "rate_limited"
+            case serverError = "server_error"
+            case network
+            case badResponse = "bad_response"
+            case unclassified
+        }
     }
 
     // MARK: Slugs
@@ -232,7 +255,7 @@ enum OpenRouterProviderPin {
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let payload = root["data"] as? [String: Any],
               let list = payload["endpoints"] as? [[String: Any]] else {
-            throw FetchError(description: "unexpected /endpoints response shape")
+            throw FetchError(description: "unexpected /endpoints response shape", kind: .badResponse)
         }
         var seen = Set<String>()
         var result: [Endpoint] = []
@@ -250,7 +273,9 @@ enum OpenRouterProviderPin {
                 contextLength: (item["context_length"] as? NSNumber)?.intValue,
                 uptimeLast30m: (item["uptime_last_30m"] as? NSNumber)?.doubleValue,
                 status: (item["status"] as? NSNumber)?.intValue,
-                serviceTier: tierInfo(item)))
+                serviceTier: tierInfo(item),
+                latencyP50: median(item["latency_last_30m"]),
+                throughputP50: median(item["throughput_last_30m"])))
         }
         return result
     }
@@ -259,6 +284,16 @@ enum OpenRouterProviderPin {
         guard item.keys.contains("service_tier") else { return .absent }
         if let text = item["service_tier"] as? String { return .value(text) }
         return .null
+    }
+
+    /// The median of a `/endpoints` percentile object (`{"p50": …}`), or a
+    /// bare number; nil for anything else (null, text, NaN, ∞).
+    static func median(_ value: Any?) -> Double? {
+        let raw: Any?
+        if let object = value as? [String: Any] { raw = object["p50"] } else { raw = value }
+        guard let raw, let number = raw as? NSNumber, !BashTools.isJSONBoolean(raw) else { return nil }
+        let double = number.doubleValue
+        return double.isFinite ? double : nil
     }
 
     private static func perMillion(_ value: Any?) -> Double? {
@@ -316,7 +351,11 @@ enum OpenRouterProviderPin {
     /// never converted into a retry or a `FetchError` (Codex R3 rounds 1–2:
     /// a cancelled lookup must not look like a successful or a failed one,
     /// because the caller treats failure as "save anyway").
-    static func fetchEndpoints(model: String, apiKey: String) async throws -> [Endpoint] {
+    ///
+    /// `cachePolicy` (host picker plan §8.4): the phone's listing and a
+    /// phone's named pin ask OpenRouter afresh
+    /// (`.reloadIgnoringLocalCacheData`); nil keeps the request's default.
+    static func fetchEndpoints(model: String, apiKey: String, cachePolicy: URLRequest.CachePolicy? = nil) async throws -> [Endpoint] {
         try Task.checkCancellation()
         if let fetchOverride {
             do {
@@ -330,13 +369,14 @@ enum OpenRouterProviderPin {
         }
         guard let encoded = model.addingPercentEncoding(withAllowedCharacters: CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "?#"))),
               let url = URL(string: "\(apiBase)/models/\(encoded)/endpoints") else {
-            throw FetchError(description: "model id \"\(model)\" cannot be encoded in a URL")
+            throw FetchError(description: "model id \"\(model)\" cannot be encoded in a URL", kind: .badResponse)
         }
         var request = URLRequest(url: url)
+        if let cachePolicy { request.cachePolicy = cachePolicy }
         request.timeoutInterval = 20
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        var lastError: Error = FetchError(description: "no response")
+        var lastError: Error = FetchError(description: "no response", kind: .network)
         for attempt in 1...2 {
             do {
                 let (data, response) = try await URLSession.shared.data(for: request)
@@ -346,20 +386,20 @@ enum OpenRouterProviderPin {
                 case 200:
                     return try parseEndpoints(data)
                 case 404:
-                    throw FetchError(description: "OpenRouter has no model \"\(model)\" (HTTP 404)")
+                    throw FetchError(description: "OpenRouter has no model \"\(model)\" (HTTP 404)", kind: .noModel)
                 case 401, 403:
-                    throw FetchError(description: "OpenRouter refused the API key (HTTP \(http.statusCode))")
+                    throw FetchError(description: "OpenRouter refused the API key (HTTP \(http.statusCode))", kind: .keyRefused)
                 case 429, 500...599:
-                    lastError = FetchError(description: "OpenRouter answered HTTP \(http.statusCode)")
+                    lastError = FetchError(description: "OpenRouter answered HTTP \(http.statusCode)", kind: http.statusCode == 429 ? .rateLimited : .serverError)
                 default:
-                    throw FetchError(description: "OpenRouter answered HTTP \(http.statusCode)")
+                    throw FetchError(description: "OpenRouter answered HTTP \(http.statusCode)", kind: .badResponse)
                 }
             } catch let error as FetchError {
                 if Task.isCancelled { throw CancellationError() }
                 throw error
             } catch {
                 if Self.isCancellation(error) || Task.isCancelled { throw CancellationError() }
-                lastError = FetchError(description: error.localizedDescription)
+                lastError = FetchError(description: error.localizedDescription, kind: .network)
             }
             if attempt < 2 {
                 // A cancelled pause ends the lookup as cancelled, not as
