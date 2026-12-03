@@ -41,7 +41,11 @@ struct PhoneCommand: AsyncParsableCommand {
         do {
             return try OwnerSocket.request(body, timeout: timeout)
         } catch OwnerSocket.Failure.unavailable {
-            print(notRunning)
+            // Only a lock known to be free is "not running".
+            switch PhoneOwner.liveness() {
+            case .notRunning: print(notRunning)
+            case let other: print(PhoneOwner.words(other))
+            }
         } catch OwnerSocket.Failure.nack(let why) {
             // An off owner does not know the `phone` request; its own
             // `phone_switch` answer says why (never this process's guess).
@@ -354,11 +358,24 @@ enum PhoneOwner {
         case older
         /// A Briglia holds the lease but did not answer.
         case noAnswer
+        /// Whether a Briglia runs cannot be told: the instance lock cannot
+        /// be examined (never taken as "not running").
+        case unknown
     }
 
     /// Selftests only: the request (nil: the owner socket) and the lease probe.
     nonisolated(unsafe) static var requestForTesting: (([String: Any]) throws -> [String: Any])?
-    nonisolated(unsafe) static var leaseHeldForTesting: (() -> Bool)?
+    nonisolated(unsafe) static var leaseProbeForTesting: (() -> UnleasedInstances.LockProbe)?
+
+    /// Who holds this profile's instance lease, when the owner socket could
+    /// not be reached: only a lock known to be free is "not running".
+    static func liveness() -> Answer {
+        switch leaseProbeForTesting?() ?? UnleasedInstances.probe(StoragePaths.dataRoot) {
+        case .free: return .notRunning
+        case .held: return .noAnswer
+        case .unknown: return .unknown
+        }
+    }
 
     static func ask(timeout: Double = 5) -> Answer {
         do {
@@ -368,8 +385,7 @@ enum PhoneOwner {
         } catch OwnerSocket.Failure.nack(let why) where why.contains("unknown request type") {
             return .older
         } catch OwnerSocket.Failure.unavailable {
-            let held = leaseHeldForTesting?() ?? (UnleasedInstances.probe(StoragePaths.dataRoot) == .held)
-            return held ? .noAnswer : .notRunning
+            return liveness()
         } catch {
             return .noAnswer
         }
@@ -390,6 +406,7 @@ enum PhoneOwner {
         case .notRunning: return "Briglia is not running."
         case .older: return "The running Briglia is an older version: its phone app follows \(PhoneExperiment.key)=1. Update it (/upgrade) to use the switch."
         case .noAnswer: return "The running Briglia did not answer. Try again."
+        case .unknown: return "Whether Briglia is running cannot be told right now (its instance lock cannot be examined). Try again."
         }
     }
 
@@ -424,7 +441,7 @@ enum PhoneOwner {
         switch answer {
         case .notRunning:
             return what + " It takes effect when Briglia starts."
-        case .older, .noAnswer:
+        case .older, .noAnswer, .unknown:
             return what + " " + words(answer)
         case .state(let state):
             switch runningSource(state) {

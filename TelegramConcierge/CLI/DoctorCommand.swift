@@ -343,7 +343,7 @@ struct Doctor: AsyncParsableCommand {
         switch owner {
         case .state(let state): askLink = PhoneOwner.runningOn(state)
         case .notRunning: askLink = !PhoneDoctor.filesOnDisk().isEmpty
-        case .older, .noAnswer: askLink = false
+        case .older, .noAnswer, .unknown: askLink = false
         }
         if askLink {
             let asked = (try? OwnerSocket.request(["type": "phone", "action": "status"], timeout: 5))?["status"] as? [String: Any]

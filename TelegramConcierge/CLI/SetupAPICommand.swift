@@ -1801,6 +1801,7 @@ extension SetupAPICore {
         case .notRunning: out["owner"] = "not_running"
         case .older: out["owner"] = "older"
         case .noAnswer: out["owner"] = "no_answer"
+        case .unknown: out["owner"] = "unknown"
         }
         return out
     }

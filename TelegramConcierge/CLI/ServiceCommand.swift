@@ -199,7 +199,9 @@ enum AgentServiceSupport {
     static func installExtraUnit(_ profile: String, adaPath: String, home: String, others: [String], runner: Runner) -> Bool {
         let result = applyUnit(unitPath: templateUnitPath(home: home), text: templateUnitText(adaPath: adaPath, home: home),
                                unit: extraUnitName(profile), runner: runner)
-        guard result.ok else { return false }
+        // (Round-1 note) The guidance follows a written template whether or not
+        // this assistant's own steps then succeeded: a retry finds the text
+        // unchanged and would not print it again.
         if result.changed {
             let active = others.filter { runner("systemctl", ["--user", "is-active", extraUnitName($0)]).output == "active" }
             if !active.isEmpty {
@@ -207,7 +209,7 @@ enum AgentServiceSupport {
                 for other in active { print("    systemctl --user restart \(extraUnitName(other))") }
             }
         }
-        return true
+        return result.ok
     }
 
     #if os(Linux)
