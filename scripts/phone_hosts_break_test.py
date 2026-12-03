@@ -51,9 +51,9 @@ PH17_OLD = ("        if let failure = scope.failure {\n"
 PH17_NEW = ("        if let code = scope.refusalCode, scope.failure != \"revoked\" { return Self.refused(code, \"Nothing was saved.\") }\n"
             "        if let failure = scope.failure {\n"
             "            return failure == \"revoked\"")
-PH8_OLD = "            scope?.refuse(\"listing_failed\")\n            return (false,"
+PH8_OLD = "            scope?.refuse(\"listing_failed\")\n"
 PH8_NEW = ("            endpoints = [OpenRouterProviderPin.Endpoint(providerName: host, tag: host, promptUSDPerM: nil, completionUSDPerM: nil,"
-           " cacheReadUSDPerM: nil, contextLength: nil, uptimeLast30m: nil, status: nil)]\n            if false { return (false,")
+           " cacheReadUSDPerM: nil, contextLength: nil, uptimeLast30m: nil, status: nil)]\n            if true { break }\n")
 PH10_OLD = "            if value == \"default\" || value == \"automatic\" {"
 PH10_NEW = ("            if value == \"default\", let host = OpenRouterPresets.preset(forModel: model)?.autoHost {"
             " return [\"action\": \"provider_host\", \"model\": model, \"choice\": \"pin\", \"host\": host] }\n" + PH10_OLD)
