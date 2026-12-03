@@ -40,7 +40,9 @@ import Darwin
 /// OAuth answered in process, Telegram a recording transport).
 /// Host picker groups: `manager-hosts`, `manager-hosts2` (the priced
 /// OpenRouter host listing and a named host from the phone).
-/// `off`: the experimental switch unset, with phone files present.
+/// `off`: the switch forced off (`BRIGLIA_EXPERIMENTAL_PHONE=0`), with phone
+/// files present.
+/// `manager-phoneswitch`: the switch left to the setting (ON by default).
 ///
 /// Re-executes itself in a private scratch home and preference domain,
 /// once with `BRIGLIA_EXPERIMENTAL_PHONE=1` and once (group `off`) without.
@@ -95,7 +97,10 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
     /// (Stage S8, Codex round 1, R1.) Each ends its process at the exec, as
     /// `manager-restart` does: each runs in a child of its own.
     static let execGroups = ["manager-exec-restart", "manager-exec-upgrade", "manager-exec-coordinated"]
-    static let groups = hostGroups + managerGroups + ["off"]
+    /// (PHONE_MENU_DEFAULT_ON_PLAN §4.1) Run in a child with
+    /// `BRIGLIA_EXPERIMENTAL_PHONE` unset: the switch is the setting.
+    static let defaultGroups = ["manager-phoneswitch"]
+    static let groups = hostGroups + managerGroups + ["off"] + defaultGroups
 
     /// (Stage S7, second session.) Not among the groups a plain run makes:
     /// asked for with `--only manager-kill`. Its first child ends itself
@@ -121,8 +126,10 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
         let wanted = only.map { $0.split(separator: ",").map(String.init) } ?? Self.groups
         guard child else {
             // Two children: the switch on (everything but `off`), then off.
-            let on = wanted.filter { $0 != "off" && $0 != Self.killGroup && !Self.execGroups.contains($0) }
+            let on = wanted.filter { $0 != "off" && $0 != Self.killGroup && !Self.execGroups.contains($0) && !Self.defaultGroups.contains($0) }
             if !on.isEmpty { try Self.reexecIsolated(only: on, stopAfter: stopAfter, phone: true) }
+            let byDefault = wanted.filter { Self.defaultGroups.contains($0) }
+            if !byDefault.isEmpty { try Self.reexecIsolated(only: byDefault, stopAfter: stopAfter, phone: nil) }
             for exec in Self.execGroups where wanted.contains(exec) {
                 try Self.reexecIsolated(only: [exec], stopAfter: stopAfter, phone: true)
             }
@@ -183,7 +190,7 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
             }
             Self.networkGuardCheck(log, name)
         }
-        let managed = wanted.filter { Self.managerGroups.contains($0) || $0 == Self.killGroup || $0 == Self.afterKillGroup }
+        let managed = wanted.filter { Self.managerGroups.contains($0) || Self.defaultGroups.contains($0) || $0 == Self.killGroup || $0 == Self.afterKillGroup }
         if !managed.isEmpty {
             let harness = MidturnHarness(only: nil)
             try await harness.runPhoneChannel(managed, log, group)
@@ -215,7 +222,10 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
         return 0
     }
 
-    static func reexecIsolated(only: [String], stopAfter: String?, phone: Bool) throws {
+    /// `phone`: true runs the child with `BRIGLIA_EXPERIMENTAL_PHONE=1`, false
+    /// with `=0` (off: unset means the setting, ON by default, since the
+    /// phone-menu plan), nil with it unset.
+    static func reexecIsolated(only: [String], stopAfter: String?, phone: Bool?) throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent(rootPrefix + UUID().uuidString)
         defer { try? fm.removeItem(at: root) }
@@ -254,7 +264,7 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
     /// there), under the process name `domain` (its preference domain).
     /// Says how the child ended; the caller removes the home and the
     /// domain.
-    static func runChild(only: [String], stopAfter: String?, phone: Bool, root: URL, domain: String) throws -> (status: Int32, signalled: Bool) {
+    static func runChild(only: [String], stopAfter: String?, phone: Bool?, root: URL, domain: String) throws -> (status: Int32, signalled: Bool) {
         let fm = FileManager.default
         for sub in ["home", "home/.config", "home/.local/share", "tmp"] {
             try fm.createDirectory(at: root.appendingPathComponent(sub), withIntermediateDirectories: true)
@@ -268,7 +278,11 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
         env["TMPDIR"] = root.appendingPathComponent("tmp").path + "/"
         env.removeValue(forKey: "BRIGLIA_TELEGRAM_API_BASE")
         env.removeValue(forKey: ForceDetach.environmentKey)
-        if phone { env[PhoneExperiment.key] = "1" } else { env.removeValue(forKey: PhoneExperiment.key) }
+        switch phone {
+        case true?: env[PhoneExperiment.key] = "1"
+        case false?: env[PhoneExperiment.key] = "0"
+        case nil: env.removeValue(forKey: PhoneExperiment.key)
+        }
         let source = URL(fileURLWithPath: ProcessInfo.processInfo.arguments[0]).resolvingSymlinksInPath()
         // The preference domain is the process name: one per run, so that
         // runs at the same time (the load and stress runs) do not read each

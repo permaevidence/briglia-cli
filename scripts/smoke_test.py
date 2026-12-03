@@ -751,9 +751,10 @@ def main():
     bad_lines = [line for line in result.stdout.splitlines() if line.startswith("✖")]
     # One summary per child: the switch-on groups, the three exec-path
     # groups of stage S8 (each ends its own process at the intercepted
-    # exec), and the switch-off group.
+    # exec), the switch-off group, and the switch left to the setting
+    # (on by default; PHONE_MENU_DEFAULT_ON_PLAN §4.1).
     check("phone-channel-selftest", result.returncode == 0 and not bad_lines
-          and result.stdout.count("phone channel checks passed") == 5,
+          and result.stdout.count("phone channel checks passed") == 6,
           ("\n".join(bad_lines[:6]) or (result.stdout + result.stderr).strip()[-600:]))
 
     # 3c5-quater-ter-quater. /deleteuserdata with a paired phone, its process

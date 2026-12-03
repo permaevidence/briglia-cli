@@ -183,10 +183,15 @@ struct PhoneTransportSelftest: AsyncParsableCommand {
                     && timing.backoff(failures: 0, jitter: 1) == .seconds(1) && timing.backoff(failures: 5, jitter: 7) == .seconds(16)
                     && timing.backoff(failures: 9, jitter: 1) == .seconds(256) && timing.backoff(failures: 10, jitter: 1) == .seconds(300)
                     && timing.backoff(failures: 1_000_000, jitter: 1) == .seconds(300))
-        log.check("PE10 the experimental switch is exactly BRIGLIA_EXPERIMENTAL_PHONE=1",
-                  PhoneExperiment.isEnabled(["BRIGLIA_EXPERIMENTAL_PHONE": "1"]) && !PhoneExperiment.isEnabled([:])
-                    && !PhoneExperiment.isEnabled(["BRIGLIA_EXPERIMENTAL_PHONE": "0"]) && !PhoneExperiment.isEnabled(["BRIGLIA_EXPERIMENTAL_PHONE": "true"])
-                    && !PhoneExperiment.isEnabled(["BRIGLIA_EXPERIMENTAL_PROFILES": "1"]))
+        // (PHONE_MENU_DEFAULT_ON_PLAN §3.1) The environment forces with
+        // exactly "1" (on) or "0" (off); anything else leaves the setting.
+        // The lab overrides need the explicit "1".
+        log.check("PE10 the environment's switch is exactly BRIGLIA_EXPERIMENTAL_PHONE=1 (force on) or =0 (force off); anything else leaves the setting; the lab force-on is exactly =1",
+                  PhoneExperiment.isEnabled(["BRIGLIA_EXPERIMENTAL_PHONE": "1"]) && !PhoneExperiment.isEnabled(["BRIGLIA_EXPERIMENTAL_PHONE": "0"])
+                    && PhoneAppSwitch.forced([:]) == nil && PhoneAppSwitch.forced(["BRIGLIA_EXPERIMENTAL_PHONE": "true"]) == nil
+                    && PhoneAppSwitch.forced(["BRIGLIA_EXPERIMENTAL_PROFILES": "1"]) == nil
+                    && PhoneExperiment.forcedOn(["BRIGLIA_EXPERIMENTAL_PHONE": "1"]) && !PhoneExperiment.forcedOn([:])
+                    && !PhoneExperiment.forcedOn(["BRIGLIA_EXPERIMENTAL_PHONE": "true"]) && !PhoneExperiment.forcedOn(["BRIGLIA_EXPERIMENTAL_PHONE": "0"]))
         let defaults = RelayTiming()
         log.check("PE11 production timings: ping 30 s, backoff 1 s to 5 min, republish after 5 s, 15 s, 60 s, 5 min",
                   defaults.pingInterval == .seconds(30) && defaults.backoffBase == .seconds(1) && defaults.backoffCap == .seconds(300)

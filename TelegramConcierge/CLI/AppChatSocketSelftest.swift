@@ -220,13 +220,59 @@ struct AppChatSocketSelftest: AsyncParsableCommand {
         check("unknown request type → nack",
               client.readEvent(ofType: "nack")?["ref"] as? String == "u1")
 
-        // Experimental phone channel (stage S6): with the switch off (this
-        // selftest's environment) `phone` is not a request type.
+        // Phone channel (stage S6): with the switch off (forced here with
+        // =0; unset means the setting, ON by default) `phone` is not a
+        // request type. The environment is read at every call.
+        let shellPhone = ProcessInfo.processInfo.environment[PhoneExperiment.key]
+        setenv(PhoneExperiment.key, "0", 1)
         client.sendLine(["type": "phone", "action": "status", "ref": "ph1"])
         let phoneNack = client.readEvent(ofType: "nack")
-        check("phone request with the experimental switch off → the nack of an unknown request type",
+        check("phone request with the switch off → the nack of an unknown request type",
               !PhoneExperiment.isEnabled() && phoneNack?["ref"] as? String == "ph1"
                 && "\(phoneNack ?? [:])".contains("unknown request type"), "\(phoneNack ?? [:])")
+        // (PHONE_MENU_DEFAULT_ON_PLAN §3.5) `phone_switch` is answered on or
+        // off: the owner's own state, never a caller's guess.
+        client.sendLine(["type": "phone_switch", "ref": "sw1"])
+        let offState = client.readEvent(ofType: "phone_switch_result")
+        let offRunning = offState?["running"] as? [String: Any] ?? [:]
+        check("phone_switch with the switch forced off → answered: off, from the environment, nothing pending",
+              offState?["ref"] as? String == "sw1" && offRunning["on"] as? Bool == false
+                && offRunning["source"] as? String == "environment_off" && offState?["pending"] as? Bool == false, "\(offState ?? [:])")
+        unsetenv(PhoneExperiment.key)
+        client.sendLine(["type": "phone", "action": "status", "ref": "ph2"])
+        let onStatus = client.readEvent(ofType: "phone_result")
+        client.sendLine(["type": "phone_switch", "ref": "sw2"])
+        let onState = client.readEvent(ofType: "phone_switch_result")
+        check("with nothing set the app is on by default: phone status answered (available, no phones); phone_switch says on, from the default",
+              (onStatus?["status"] as? [String: Any])?["available"] as? Bool == true
+                && (onState?["running"] as? [String: Any])?["source"] as? String == "default"
+                && (onState?["running"] as? [String: Any])?["on"] as? Bool == true, "\(onStatus ?? [:]) \(onState ?? [:])")
+        // A saved off in the running owner: pending, seen through the real
+        // owner socket by `PhoneOwner.ask` (off the main actor that serves
+        // it) and by a real `briglia phone status` child whose own
+        // environment differs (=0): the owner's answer wins.
+        try? KeychainHelper.save(key: KeychainHelper.phoneAppEnabledKey, value: "false")
+        let asked = await Task.detached { PhoneOwner.ask() }.value
+        var askedPending = false
+        if case .state(let state) = asked { askedPending = state["pending"] as? Bool == true && PhoneOwner.runningOn(state) }
+        let child = await Task.detached { () -> (Int32, String) in
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+            process.arguments = ["phone", "status"]
+            var environment = ProcessInfo.processInfo.environment
+            environment[PhoneExperiment.key] = "0"
+            process.environment = environment
+            let pipe = Pipe(); process.standardOutput = pipe; process.standardError = pipe
+            do { try process.run() } catch { return (-1, error.localizedDescription) }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            return (process.terminationStatus, String(data: data, encoding: .utf8) ?? "")
+        }.value
+        check("saved off while the owner runs on: PhoneOwner.ask (real socket) reports on + pending; `briglia phone status` in a child with =0 prints the owner's state, the saved choice and the restart note",
+              askedPending && child.1.contains("Phone app: on in the running Briglia.") && child.1.contains("Saved choice: off.")
+                && child.1.contains("takes effect when Briglia restarts"), child.1)
+        try? KeychainHelper.delete(key: KeychainHelper.phoneAppEnabledKey)
+        if let shellPhone { setenv(PhoneExperiment.key, shellPhone, 1) }
 
         // shared command set: real command handled, junk refused
         client.sendLine(["type": "command", "ref": "c1", "line": "/commands"])

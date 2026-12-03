@@ -25,7 +25,7 @@ extension PhoneManagerLab {
 
     /// Pairs a phone through the surface the menu page and `briglia phone
     /// pair` use.
-    private func pairThroughSurface(_ manager: ConversationManager) async -> (phone: TransportPhone, code: ConversationManager.PhonePairingCode)? {
+    func pairThroughSurface(_ manager: ConversationManager) async -> (phone: TransportPhone, code: ConversationManager.PhonePairingCode)? {
         guard case .success(let code) = manager.phonePairingCode() else { return nil }
         let made = await simulatedPhone()
         guard (try? await made.simulator.pair(payload: code.payload)) != nil,
@@ -257,6 +257,13 @@ extension PhoneManagerLab {
 /// The running assistant as the menu page's server side sees it.
 @MainActor
 final class MenuPhoneStandIn {
+    /// The running assistant's switch state the page reads (on, from the
+    /// default; PHONE_MENU_DEFAULT_ON_PLAN §3.3).
+    static let runningOn: [String: Any] = [
+        "running": ["on": true, "source": "default"] as [String: Any],
+        "saved": ["on": true, "source": "default"] as [String: Any],
+        "applies_on_restart": true, "pending": false,
+    ]
     var requests: [[String: Any]] = []
     var phones: [[String: Any]] = []
     var pairingOpen = false
@@ -347,6 +354,7 @@ extension PhoneChannelSelftest {
             var live = MenuEnvironment()
             live.phone.enabled = { true }
             live.phone.remote = { assistant.answer($0) }
+            live.phone.switchState = { MenuPhoneStandIn.runningOn }
             let menu = MenuWorkflow(env: live, runner: SetupJobRunner(secrets: [:]))
             let seam = MenuAuthoritySeam()
             // The page shows a code of its own (Cancel and the reset would
@@ -417,6 +425,7 @@ extension PhoneChannelSelftest {
         var live = MenuEnvironment()
         live.phone.enabled = { true }
         live.phone.remote = { assistant.answer($0) }
+        live.phone.switchState = { MenuPhoneStandIn.runningOn }
         let menu = MenuWorkflow(env: live, runner: SetupJobRunner(secrets: [:]))
         _ = menu.phoneAction("phone_pair", [:])
         let asked = assistant.requests.count
@@ -452,6 +461,7 @@ extension PhoneChannelSelftest {
         var live = MenuEnvironment()
         live.phone.enabled = { true }
         live.phone.remote = { assistant.answer($0) }
+        live.phone.switchState = { MenuPhoneStandIn.runningOn }
         let menu = MenuWorkflow(env: live, runner: SetupJobRunner(secrets: [:]))
         let none = menu.phoneStatus()
         let made = menu.phoneAction("phone_pair", [:])
@@ -532,5 +542,40 @@ extension PhoneChannelSelftest {
                     && other?.1 == "ENGLISH-FROM-THE-ASSISTANT" && reset?.0 == true && assistant.requests.last?["action"] as? String == "reset",
                   "\(String(describing: busyEN)) \(String(describing: busyIT)) \(String(describing: other))")
         await menuPhoneAuthority(log)
+        await menuPhoneSwitch(log)
+    }
+
+    /// PHONE_MENU_DEFAULT_ON_PLAN §3.3: the switch's action and the pages
+    /// that show it, with the settings writer and the assistant faked.
+    @MainActor
+    static func menuPhoneSwitch(_ log: TransportLog) async {
+        var applied: [[String: Any]] = []
+        var stopped = MenuEnvironment()
+        stopped.apply = { request, _ in applied.append(request); return ["ok": true] }
+        stopped.phone.saved = { (false, .stored) }
+        stopped.phone.unitForcesOn = { true }
+        let page = MenuWorkflow(env: stopped, runner: SetupJobRunner(secrets: [:]))
+        let block = page.phoneStatus() ?? [:]
+        let saved = await page.handle(["action": "phone_switch", "on": true])
+        log.check("ME20 Briglia stopped: the card shows the saved choice (off) and a unit that still forces it; the switch's action saves exactly phone_app.enabled through the settings writer",
+                  block["running"] as? Bool == false && (block["saved"] as? [String: Any])?["on"] as? Bool == false && block["unit_forces_on"] as? Bool == true
+                    && saved?["ok"] as? Bool == true && applied.count == 1
+                    && (applied.first?["phone_app"] as? [String: Any])?["enabled"] as? Bool == true && applied.first?.count == 1,
+                  "\(block) \(String(describing: saved)) \(applied)")
+        var refusing = MenuEnvironment()
+        refusing.apply = { _, _ in ["ok": false, "error": ["code": "busy", "message": "Briglia is replacing its memory right now."] as [String: Any]] }
+        let refused = await MenuWorkflow(env: refusing, runner: SetupJobRunner(secrets: [:])).handle(["action": "phone_switch", "on": false])
+        log.check("ME21 a refusal of the settings writer (its admission closed) is the page's answer: nothing is claimed saved",
+                  refused?["ok"] as? Bool == false, "\(String(describing: refused))")
+        var running = MenuEnvironment()
+        let assistant = MenuPhoneStandIn()
+        running.phone.remote = { assistant.answer($0) }
+        running.phone.switchState = { ["running": ["on": false, "source": "stored"] as [String: Any],
+                                       "saved": ["on": true, "source": "stored"] as [String: Any],
+                                       "applies_on_restart": true, "pending": true] }
+        let off = MenuWorkflow(env: running, runner: SetupJobRunner(secrets: [:])).phoneStatus() ?? [:]
+        log.check("ME22 running with the app off and on saved: the page has the pending change and no pairing status, and the assistant's phone surface is asked nothing",
+                  off["pending"] as? Bool == true && (off["switch_running"] as? [String: Any])?["on"] as? Bool == false
+                    && off["phones"] == nil && assistant.requests.isEmpty, "\(off)")
     }
 }

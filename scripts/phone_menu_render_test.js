@@ -2,8 +2,9 @@
 // Phone app card of the menu page, rendered (experimental phone channel,
 // stage S6; plan §14.1 "menu browser test EN/IT"): the production menu.js
 // runs against a tiny DOM shim and an in-process fake server, and the test
-// clicks the real handlers. English and Italian. The card exists only when
-// the page status has a `phone` block (the experimental switch is on).
+// clicks the real handlers. English and Italian. The card exists when the
+// page status has a `phone` block (always, since PHONE_MENU_DEFAULT_ON_PLAN
+// §3.3, except on another assistant's settings page).
 // No network, no browser. Usage: node scripts/phone_menu_render_test.js
 'use strict';
 const fs = require('fs');
@@ -88,6 +89,8 @@ async function session(state) {
   };
 }
 
+// The running Briglia's own switch state (PHONE_MENU_DEFAULT_ON_PLAN §3.3).
+const ON = { on: true, source: 'default' };
 const PHONES = [{ id: '0a0b0c0d', name: 'iPhone di Matteo', paired_at: 1800000000 }, { id: '11223344', name: 'iPad', paired_at: 1800000100 }];
 const words = {
   en: { stopped: 'Briglia is not running', pair: 'Pair a phone', another: 'Pair another phone', fresh: 'This phone starts a new chat', erase: 'Remove and erase', lost: 'lost phone', stays: 'stays readable', reset: 'Every phone is removed', paired: 'Paired: iPhone di Matteo', owed: 'will be told to erase its chat', never: 'will erase its chat', kept: '30 days', after: 'will not be told after the reset' },
@@ -97,7 +100,7 @@ const words = {
 (async () => {
   for (const running of [false, true]) {
     const s = await session({ posts: [], status: () => baseStatus('en', running, null), act: () => ({}) });
-    check(`no phone block (the switch is off), Briglia ${running ? 'running' : 'stopped'}: the page has no Phone app card`, !s.el('phone-section') && !/Phone app/.test(s.text()));
+    check(`no phone block (an older page status), Briglia ${running ? 'running' : 'stopped'}: the page has no Phone app card`, !s.el('phone-section') && !/Phone app/.test(s.text()));
   }
   for (const lang of ['en', 'it']) {
     const w = words[lang];
@@ -106,7 +109,7 @@ const words = {
       check(`${lang}: Briglia stopped — the card says Briglia must run, and offers no button`, !!s.el('phone-section') && s.text().includes(w.stopped) && !s.el('phone-pair') && !s.el('phone-reset'), s.text().slice(0, 300));
     }
     {
-      const state = { posts: [], status: () => baseStatus(lang, true, { running: true, phones: [], known: true, pairing_open: false, erase_owed: 0 }), act: () => ({}) };
+      const state = { posts: [], status: () => baseStatus(lang, true, { running: true, switch_running: ON, phones: [], known: true, pairing_open: false, erase_owed: 0 }), act: () => ({}) };
       const s = await session(state);
       const button = s.el('phone-pair');
       await s.click('phone-pair');
@@ -115,7 +118,7 @@ const words = {
     }
     {
       const code = { payload: 'briglia://pair?v=1&a=KEY&r=0&s=SECRET&n=Bree&e=1', expires_at: 1, seconds_left: 581, qr: ['101', '010', '101'] };
-      const state = { posts: [], status: () => baseStatus(lang, true, { running: true, phones: [], known: true, pairing_open: true, code }), act: () => ({}) };
+      const state = { posts: [], status: () => baseStatus(lang, true, { running: true, switch_running: ON, phones: [], known: true, pairing_open: true, code }), act: () => ({}) };
       const s = await session(state);
       const picture = s.el('phone-qr');
       const dark = picture && find(picture, n => n.tagName === 'PATH');
@@ -126,7 +129,7 @@ const words = {
               && s.text().includes(w.fresh) && !s.el('phone-pair') && state.posts.some(p => p.action === 'phone_pair_cancel'), s.text().slice(0, 300));
     }
     {
-      const state = { posts: [], status: () => baseStatus(lang, true, { running: true, phones: PHONES, known: true, pairing_open: false, erase_owed: 1 }), act: () => ({}) };
+      const state = { posts: [], status: () => baseStatus(lang, true, { running: true, switch_running: ON, phones: PHONES, known: true, pairing_open: false, erase_owed: 1 }), act: () => ({}) };
       const s = await session(state);
       const listed = s.text().includes('iPhone di Matteo') && s.text().includes('iPad') && s.text().includes('0a0b0c0d') && s.text().includes(w.another) && s.text().includes(w.owed)
         && !s.text().includes(w.never) && s.text().includes(w.kept);
@@ -146,16 +149,16 @@ const words = {
       check(`${lang}: Reset phone link asks first and then sends the reset`, warned && state.posts.some(p => p.action === 'phone_reset'), s.text().slice(0, 200));
     }
     {
-      const s = await session({ posts: [], status: () => baseStatus(lang, true, { running: true, phones: PHONES, known: true, pairing_open: false, just_paired: '0a0b0c0d' }), act: () => ({}) });
+      const s = await session({ posts: [], status: () => baseStatus(lang, true, { running: true, switch_running: ON, phones: PHONES, known: true, pairing_open: false, just_paired: '0a0b0c0d' }), act: () => ({}) });
       check(`${lang}: a phone used the code — the page says which one`, s.text().includes(w.paired), s.text().slice(0, 300));
     }
     {
-      const ended = await session({ posts: [], status: () => baseStatus(lang, true, { running: true, phones: [], known: true, pairing_open: false, code_ended: true }), act: () => ({}) });
+      const ended = await session({ posts: [], status: () => baseStatus(lang, true, { running: true, switch_running: ON, phones: [], known: true, pairing_open: false, code_ended: true }), act: () => ({}) });
       const validWords = lang === 'en' ? 'The code is no longer valid' : 'Il codice non è più valido';
       const trackedWords = lang === 'en' ? 'no longer tracked here' : 'non è più seguito qui';
       check(`${lang}: a code that ended (ran out, used up, cancelled, replaced) — the page says it is no longer valid and offers a new one`,
             ended.text().includes(validWords) && !ended.text().includes(trackedWords) && !!ended.el('phone-pair'), ended.text().slice(0, 300));
-      const lost = await session({ posts: [], status: () => baseStatus(lang, true, { running: true, phones: [], known: true, pairing_open: true, code_untracked: true }), act: () => ({}) });
+      const lost = await session({ posts: [], status: () => baseStatus(lang, true, { running: true, switch_running: ON, phones: [], known: true, pairing_open: true, code_untracked: true }), act: () => ({}) });
       check(`${lang}: a code the assistant no longer tracks (it recovered its phone link) — the page says so and does not call the code invalid`,
             lost.text().includes(trackedWords) && !lost.text().includes(validWords) && !lost.el('phone-qr'), lost.text().slice(0, 300));
     }
@@ -163,7 +166,7 @@ const words = {
       // Stage S11: the relays in one line, and the user's own relay.
       const relays = { list: ['wss://relay.primal.net', 'wss://relay.example.org'], custom: true, pending: true, kept: [],
         health: [{ address: 'wss://relay.primal.net', up: true, last_ok: 1800000000 }, { address: 'wss://relay.example.org', up: false }] };
-      const state = { posts: [], status: () => baseStatus(lang, true, { running: true, phones: PHONES, known: true, pairing_open: false, relays }), act: () => ({}) };
+      const state = { posts: [], status: () => baseStatus(lang, true, { running: true, switch_running: ON, phones: PHONES, known: true, pairing_open: false, relays }), act: () => ({}) };
       const s = await session(state);
       const line = s.el('phone-relay-health');
       const lineWords = lang === 'en' ? ['Relays: 1/2 connected', 'your own list', 'the old relays stay'] : ['Relay: 1/2 connessi', 'il tuo elenco', 'i relay precedenti restano'];
@@ -178,14 +181,69 @@ const words = {
             JSON.stringify({ line: line && line.textContent, added, reset }));
     }
     {
-      const s = await session({ posts: [], status: () => baseStatus(lang, true, { running: true, phones: [], known: true, pairing_open: false }), act: () => ({}) });
+      const s = await session({ posts: [], status: () => baseStatus(lang, true, { running: true, switch_running: ON, phones: [], known: true, pairing_open: false }), act: () => ({}) });
       check(`${lang}: no phone paired and the default list: no relay line (nothing to say), the own-relay section is there`,
             !s.el('phone-relay-health') && !!s.el('phone-relay-own') && !s.el('phone-relay-reset'));
     }
     {
-      const s = await session({ posts: [], status: () => baseStatus(lang, true, { running: true, phones: PHONES, known: true, pairing_open: false, held: 'restoring' }), act: () => ({}) });
+      const s = await session({ posts: [], status: () => baseStatus(lang, true, { running: true, switch_running: ON, phones: PHONES, known: true, pairing_open: false, held: 'restoring' }), act: () => ({}) });
       const pair = s.el('phone-pair'), remove = s.el('phone-remove-0a0b0c0d'), reset = s.el('phone-reset');
       check(`${lang}: while Briglia replaces its memory every phone button is off`, !!pair && 'disabled' in pair.attrs && !!remove && 'disabled' in remove.attrs && !!reset && 'disabled' in reset.attrs);
+    }
+  }
+
+  // ---- The switch (PHONE_MENU_DEFAULT_ON_PLAN §3.3) ----
+  const sw = {
+    en: { on: 'Phone app: on.', off: 'Phone app: off.', offNote: 'Briglia does not connect to the relays', pending: 'It takes effect when Briglia restarts', forced: 'Set by BRIGLIA_EXPERIMENTAL_PHONE',
+          confirm: 'won’t reach Briglia', child: 'briglia --profile tom menu', unit: 'Run briglia service install', start: 'Takes effect when Briglia starts', relays: 'connects to the relays only while' },
+    it: { on: 'App per il telefono: attiva.', off: 'App per il telefono: disattivata.', offNote: 'Briglia non si collega ai relay', pending: 'Ha effetto quando Briglia si riavvia', forced: 'Impostata da BRIGLIA_EXPERIMENTAL_PHONE',
+          confirm: 'non raggiunger', child: 'briglia --profile tom menu', unit: 'Esegui briglia service install', start: 'Ha effetto quando Briglia si avvia', relays: 'si collega ai relay solo mentre' },
+  };
+  for (const lang of ['en', 'it']) {
+    const w = sw[lang];
+    {
+      const state = { posts: [], status: () => baseStatus(lang, false, { running: false, saved: { on: true, source: 'default' } }), act: () => ({}) };
+      const s = await session(state);
+      const row = s.el('phone-switch-row');
+      await s.click('phone-switch-toggle');
+      check(`${lang}: stopped, the default — the card shows the switch on with the relay sentence; Turn off saves off (no phones, no question)`,
+            !!row && row.textContent.includes(w.on) && s.text().includes(w.relays) && state.posts.some(p => p.action === 'phone_switch' && p.on === false), s.text().slice(0, 400));
+    }
+    {
+      const s = await session({ posts: [], status: () => baseStatus(lang, false, { running: false, saved: { on: false, source: 'stored' }, unit_forces_on: true }), act: () => ({}) });
+      check(`${lang}: stopped, saved off, a service unit still forcing it on — off shown, the next-start note and the service-install hint`,
+            s.text().includes(w.off) && s.text().includes(w.start) && !!s.el('phone-switch-unit') && s.text().includes(w.unit), s.text().slice(0, 400));
+    }
+    {
+      const state = { posts: [], status: () => baseStatus(lang, true, { running: true, switch_running: { on: false, source: 'stored' }, saved: { on: false, source: 'stored' }, pending: false }), act: () => ({}) };
+      const s = await session(state);
+      await s.click('phone-switch-toggle');
+      check(`${lang}: running with the app off — the off notice, no pairing button, no phone list; Turn on saves on`,
+            s.text().includes(w.offNote) && !s.el('phone-pair') && !s.el('phone-reset') && state.posts.some(p => p.action === 'phone_switch' && p.on === true), s.text().slice(0, 400));
+    }
+    {
+      const s = await session({ posts: [], status: () => baseStatus(lang, true, { running: true, switch_running: ON, saved: { on: false, source: 'stored' }, pending: true, phones: [], known: true, pairing_open: false }), act: () => ({}) });
+      check(`${lang}: saved off while the running Briglia is on — pairing still offered (the owner is on), with the restart note`,
+            !!s.el('phone-switch-pending') && s.text().includes(w.pending) && !!s.el('phone-pair'), s.text().slice(0, 400));
+    }
+    {
+      const s = await session({ posts: [], status: () => baseStatus(lang, true, { running: true, switch_running: { on: true, source: 'environment_on' }, saved: { on: false, source: 'stored' }, pending: false, phones: [], known: true }), act: () => ({}) });
+      check(`${lang}: forced on by the environment — no toggle, the environment sentence, no pending note`,
+            !s.el('phone-switch-toggle') && s.text().includes(w.forced) && !s.el('phone-switch-pending') && s.text().includes(w.on), s.text().slice(0, 400));
+    }
+    {
+      const state = { posts: [], status: () => baseStatus(lang, true, { running: true, switch_running: ON, saved: { on: true, source: 'default' }, phones: PHONES, known: true }), act: () => ({}) };
+      const s = await session(state);
+      await s.click('phone-switch-toggle');
+      const asked = s.text().includes(w.confirm) && !state.posts.some(p => p.action === 'phone_switch');
+      await s.click('phone-switch-off-yes');
+      check(`${lang}: turning off with phones paired asks first (they won’t reach Briglia), then saves off`,
+            asked && state.posts.some(p => p.action === 'phone_switch' && p.on === false), s.text().slice(0, 400));
+    }
+    {
+      const s = await session({ posts: [], status: () => baseStatus(lang, true, { child: true, profile: 'tom' }), act: () => ({}) });
+      check(`${lang}: another assistant's settings page — a pointer to its own menu, no switch, no pairing`,
+            !!s.el('phone-child') && s.text().includes(w.child) && !s.el('phone-switch-row') && !s.el('phone-pair'), s.text().slice(0, 300));
     }
   }
   console.log(`Phone menu render test: ${total - failures}/${total}`);

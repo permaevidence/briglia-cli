@@ -287,8 +287,10 @@ PHONE_PAIRED = {"switch": True, "link": True, "channel": True, "devices": 1, "re
 
 def run(binary, destination, active_compaction=False, phone=None):
     env = dict(os.environ, SWIFT_DETERMINISTIC_HASHING="1", LC_ALL="C", TZ="UTC")
-    env.pop("BRIGLIA_EXPERIMENTAL_PHONE", None)
-    if phone == PHONE_PAIRED: env["BRIGLIA_EXPERIMENTAL_PHONE"] = "1"
+    # Off rows say off explicitly (PHONE_MENU_DEFAULT_ON_PLAN §4.6): unset
+    # means the setting, ON by default, since the phone-menu work; the
+    # pinned reference reads only "1", so "0" is off there as unset was.
+    env["BRIGLIA_EXPERIMENTAL_PHONE"] = "1" if phone == PHONE_PAIRED else "0"
     proc = subprocess.run([str(binary), "__chat-lifecycle-selftest", "--output", str(destination)],
                           env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180)
     destination.parent.joinpath(destination.name + ".log").write_bytes(proc.stdout)

@@ -22,7 +22,7 @@ extension PhoneManagerLab {
 
     /// The switch as the next process finds it.
     func lifeSwitch(_ on: Bool) {
-        if on { setenv(PhoneExperiment.key, "1", 1) } else { unsetenv(PhoneExperiment.key) }
+        if on { setenv(PhoneExperiment.key, "1", 1) } else { setenv(PhoneExperiment.key, "0", 1) }
     }
 
     func erasures(_ phone: TransportPhone) -> Int {

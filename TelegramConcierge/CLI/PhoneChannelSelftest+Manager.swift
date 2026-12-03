@@ -106,6 +106,7 @@ extension MidturnHarness {
             case "manager-files-replace": await lab.s10FilesReplace()
             case "manager-fallback": await lab.s11Fallback()
             case "manager-presence": await lab.s11Presence()
+            case "manager-phoneswitch": await lab.phoneSwitch()
             case "manager-hosts": await lab.s12Hosts()
             case "manager-hosts2": await lab.s12Hosts2()
             case PhoneChannelSelftest.killGroup: await lab.s7Kill()
@@ -684,7 +685,7 @@ extension PhoneManagerLab {
     /// The switch as the next process finds it. (`PhoneExperiment` reads
     /// the environment each time it is asked.)
     private func setSwitch(_ on: Bool) {
-        if on { setenv(PhoneExperiment.key, "1", 1) } else { unsetenv(PhoneExperiment.key) }
+        if on { setenv(PhoneExperiment.key, "1", 1) } else { setenv(PhoneExperiment.key, "0", 1) }
     }
 
     func switchLimit() async {
@@ -837,10 +838,17 @@ extension PhoneChannelSelftest {
         let unpair = await manager.handleControlCommandIfNeeded("/unpair x erase")
         let control = await manager.handleControlCommandIfNeeded("/phonez")
         var hidden = MenuEnvironment()
-        hidden.phone.remote = { _ in ["ok": true] }
+        var remoteAsked = false
+        hidden.phone.remote = { _ in remoteAsked = true; return ["ok": true] }
+        hidden.phone.switchState = { manager.phoneSwitchState() }
         let menu = MenuWorkflow(env: hidden, runner: SetupJobRunner(secrets: [:]))
-        log.check("CO7 with the switch off /phones and /unpair are not commands (handled as an unknown word is), the menu page has no phone block, and a laboratory relay list is not read",
-                  phones == control && unpair == control && !MenuPhoneEnvironment().enabled() && menu.phoneStatus() == nil
+        let page = menu.phoneStatus() ?? [:]
+        // (PHONE_MENU_DEFAULT_ON_PLAN §3.3) The card is always there: with
+        // the switch off it shows the switch and no pairing status (the
+        // running assistant's phone surface is not even asked).
+        log.check("CO7 with the switch off /phones and /unpair are not commands (handled as an unknown word is), the menu page shows the switch off and asks the phone surface nothing, and a laboratory relay list is not read",
+                  phones == control && unpair == control && MenuPhoneEnvironment().enabled()
+                    && (page["switch_running"] as? [String: Any])?["on"] as? Bool == false && page["phones"] == nil && !remoteAsked
                     && ConversationManager.phoneLabRelays(["BRIGLIA_PHONE_LAB_RELAYS": "ws://127.0.0.1:7001"]).isEmpty
                     && ConversationManager.phoneLabRelays([PhoneExperiment.key: "1", "BRIGLIA_PHONE_LAB_RELAYS": "ws://127.0.0.1:7001, wss://relay.example.org, ws://10.0.0.1:7"]) == ["ws://127.0.0.1:7001"],
                   "phones \(phones) unpair \(unpair) control \(control)")
