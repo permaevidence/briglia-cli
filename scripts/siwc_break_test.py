@@ -377,6 +377,13 @@ BREAKS = [
      "        if taken.reportedBySignIn { return }", "", "d-telegram"),
     ("D27 the terminal and app chat inputs are not intercepted", "interceptor: terminal and app chat inputs hold a callback back", S + "ConversationManager+Channels.swift",
      "        if CallbackPaste.looksLikeCallback(trimmed) {", "        if false, CallbackPaste.looksLikeCallback(trimmed) {", "d-telegram"),
+    # 0.2.73: the interceptor's delete runs in its own task; the rows wait
+    # up to 5 s for it, so a missing delete must still fail them.
+    ("D41 the pasted message is not deleted", "interceptor: the pasted message is deleted where Telegram allows", S + "ConversationManager+SIWC.swift",
+     "        Task { [telegramService] in try? await telegramService.deleteMessage(chatId: chatId, messageId: messageId) }\n", "", "d-telegram"),
+    ("D42 the pasted caption message is not deleted", "interceptor: an address in a caption holds the whole message back", S + "ConversationManager+SIWC.swift",
+     "        Task { [telegramService] in try? await telegramService.deleteMessage(chatId: chatId, messageId: messageId) }\n",
+     "        if messageId != 109 { Task { [telegramService] in try? await telegramService.deleteMessage(chatId: chatId, messageId: messageId) } }\n", "d-telegram"),
     ("D28 the flow misses an attempt cancelled by quiescence", "flow: an attempt cancelled by quiescence ends the flow", W + "SIWCLifecycle.swift",
      "    func has(_ attemptId: String) -> Bool { lock.lock(); defer { lock.unlock() }; return attempts[attemptId] != nil }",
      "    func has(_ attemptId: String) -> Bool { true }", "d-flow"),

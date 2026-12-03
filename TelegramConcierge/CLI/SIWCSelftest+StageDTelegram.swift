@@ -100,14 +100,25 @@ extension SIWCSelftest {
             return try! JSONDecoder().decode(TelegramUpdate.self, from: JSONSerialization.data(withJSONObject: ["update_id": id, "message": message]))
         }
 
+        // The paste interceptor deletes the pasted message in its own task,
+        // not awaited by the update (ConversationManager+SIWC.swift
+        // interceptSIWCPaste): wait for that request (up to 5 s) before
+        // reading the fake Telegram log (0.2.73: a loaded Linux CI runner
+        // read the log before the delete arrived).
+        func deleted(_ messageId: Int) async -> Bool {
+            func seen() -> Bool { log.all.contains { $0.0 == "deleteMessage" && ($0.1["message_id"] as? Int) == messageId } }
+            for _ in 0..<250 where !seen() { try? await Task.sleep(nanoseconds: 20_000_000) }
+            return seen()
+        }
+
         // 1. A callback-shaped paste with no sign-in waiting.
         let stray = "127.0.0.1:5555/auth/callback?code=STRAY-SECRET&state=abc"
         await manager._testProcessUpdate(update(101, stray))
         c.check("interceptor: a callback paste with nothing waiting → fixed reply, never in history or the model's input",
                 sent().last == CallbackPaste.Rejection.noneWaiting.rawValue && manager._testMessages.isEmpty
                 && !sent().contains { $0.contains("STRAY-SECRET") })
-        c.check("interceptor: the pasted message is deleted where Telegram allows",
-                log.all.contains { $0.0 == "deleteMessage" && ($0.1["message_id"] as? Int) == 101 })
+        let deleted101 = await deleted(101)
+        c.check("interceptor: the pasted message is deleted where Telegram allows", deleted101)
         let pendingInbound = manager.pendingMidTurnMessages.map(\.content).joined()
         c.check("interceptor: not queued mid-turn, not persisted anywhere under the roots", !pendingInbound.contains("STRAY-SECRET") && !scanRoots("STRAY-SECRET"))
 
@@ -120,9 +131,10 @@ extension SIWCSelftest {
             return try! JSONDecoder().decode(TelegramUpdate.self, from: JSONSerialization.data(withJSONObject: ["update_id": 109, "message": message]))
         }()
         await manager._testProcessUpdate(captionUpdate)
+        let deleted109 = await deleted(109)
         c.check("interceptor: an address in a caption holds the whole message back (no download, not in history or files)",
                 !log.all.contains { $0.0 == "getFile" } && manager._testMessages.isEmpty && !scanRoots("CAPTION-SECRET")
-                && log.all.contains { $0.0 == "deleteMessage" && ($0.1["message_id"] as? Int) == 109 })
+                && deleted109)
 
         // The same interceptor in front of the terminal and the phone app's chat.
         let termPaste = "?code=TERM-SECRET&state=zz"
