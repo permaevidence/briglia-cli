@@ -99,6 +99,8 @@ BREAKS = [
      "detail: e == .capacity ? \"hosts_full\" : nil)", "detail: nil)", HOSTS2, "CH18"),
     ("PH20 setup-api drops the recovered flag", "CH12", SETUP,
      "        if pinRecovered { payload[\"openrouter_pin_recovered\"] = true }\n", "", HOSTS2, "CH12"),
+    ("PH22 the pin and state come from the store read before the lookup", "CH4", SNAPSHOT,
+     "        let orStore = MenuSnapshot.orStore(from: store)\n", "        let orStore = MenuSnapshot.orStore(from: asked)\n", HOSTS, "CH4"),
     ("PH21 the speed and latency medians are not read", "CH2", PIN,
      "                latencyP50: median(item[\"latency_last_30m\"]),\n                throughputP50: median(item[\"throughput_last_30m\"])))",
      "                latencyP50: nil,\n                throughputP50: nil))", HOSTS, "CH2"),
