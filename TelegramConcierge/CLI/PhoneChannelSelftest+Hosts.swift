@@ -412,10 +412,12 @@ extension PhoneManagerLab {
     /// lookup is held.
     private func hsDuringFetch(_ saved: [String: String]) async {
         let fetches = HSFetches()
-        let cases: [(String, String, () -> Void)] = [
+        let cases: [(String, String, @MainActor () -> Void)] = [
             ("the model changed", "ch4a", { _ = try? KeychainHelper.saveBatch([KeychainHelper.openRouterModelKey: "x-ai/grok-5-fast"]) }),
             ("the provider switched", "ch4b", { _ = try? KeychainHelper.saveBatch([ProviderProfiles.activeProfileKey: ProviderProfiles.Profile.opencode.rawValue]) }),
             ("the key removed", "ch4c", { _ = try? KeychainHelper.delete(key: KeychainHelper.openRouterApiKeyKey) }),
+            // (Codex round 1, Q3) same model, only the host map moved.
+            ("only the host map changed (same model)", "ch4e", { self.hsWriteMap { $0.models[PhoneManagerLab.hsModel] = self.hsEntry(["parasail"], .user) } }),
         ]
         for (what, id, change) in cases {
             guard let made = await hsSetup("CH4", fetches) else { return }
@@ -434,10 +436,14 @@ extension PhoneManagerLab {
                 ok = section?.member("listing")?.stringValue == "failed" && section?.member("reason")?.stringValue == "model_changed"
                     && hsRows(section).isEmpty && section?.member("model")?.stringValue == "x-ai/grok-5-fast"
                     && section?.member("basis")?.stringValue == PhoneRoute.current(store).basis
+            } else if id == "ch4e" {
+                ok = section?.member("listing")?.stringValue == "ok" && section?.member("state")?.stringValue == "user_host"
+                    && section?.member("pinned") == .array([.string("parasail")])
+                    && section?.member("basis")?.stringValue == PhoneRoute.current(store).basis
             } else {
                 ok = section?.encoded() == #"{"applies":false}"#
             }
-            log.check("CH4 \(what) while the lookup was held: no row of the old lookup is shown, and every member comes from the store as it is after the lookup (\(id == "ch4a" ? "`failed`/`model_changed`, the new model and basis" : "`applies: false`"))",
+            log.check("CH4 \(what) while the lookup was held: no row of the old lookup is shown, and every member comes from the store as it is after the lookup (\(id == "ch4a" ? "`failed`/`model_changed`, the new model and basis" : id == "ch4e" ? "the rows, with `state`, `pinned` and `basis` all of the new map" : "`applies: false`"))",
                       held && ok, "held \(held) section \(section?.encoded() ?? "none")")
             await sgRestore(saved)
         }
