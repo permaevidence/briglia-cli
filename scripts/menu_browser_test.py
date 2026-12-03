@@ -80,6 +80,8 @@ class Fake:
         self.servers = []          # named servers: {id, name, endpoint, model, keyed, key, text_only, effort}
         # OpenRouter picker (v0.2.56): per-model host state, as the real menu words it.
         self.or_states = {}
+        # Host picker: the company list of the model in use (None until asked).
+        self.or_companies = None
         self.active_server = None
         self.local = None
         self.lang = "en"
@@ -158,6 +160,8 @@ class Fake:
             ph = dict((i, h) for _, i, _, h in OR_PRESETS).get(orm)
             st = self.or_states.get(orm, ("auto_will_pin" if ph else "none", [ph] if ph else []))
             ai["openrouter_current_host"] = {"model": orm, "host_state": st[0], "hosts": st[1], "preset_host": ph, "label": orm}
+            if self.or_companies and self.or_companies["model"] == orm:
+                ai["openrouter_companies"] = dict(self.or_companies, pinned=st[1] if st[0] == "user_host" else [])
         if self.local:
             ai["local"] = {k: v for k, v in self.local.items() if k != "key"}
         c = dict(self.chatgpt)
@@ -230,11 +234,21 @@ class Fake:
                       "text_only": bool(body.get("text_only"))})
             self.use(k)
             msg = "Briglia now thinks with %s on %s." % (p["model_label"], LANE_TITLES[k])
+        elif a == "provider_hosts":
+            # Host picker: the same rows the phone gets (integers: micro-USD per 1M tokens, basis points).
+            self.or_companies = {"model": body["model"], "state": "ok", "total": 3, "rows": [
+                {"slug": "together", "name": "Together", "preset": True, "degraded": False, "in_micro": 130000, "out_micro": 440000, "uptime_bp": 9970, "speed_tps": 85},
+                {"slug": "deepinfra", "name": "DeepInfra", "preset": False, "degraded": False, "in_micro": 100000, "out_micro": 300000, "uptime_bp": 10000},
+                {"slug": "novita", "name": "Novita", "preset": False, "degraded": True, "in_micro": 120000, "out_micro": 400000, "uptime_bp": 9725}]}
         elif a == "provider_host":
             m, choice = body["model"], body["choice"]
             ph = dict((i, h) for _, i, _, h in OR_PRESETS).get(m)
-            self.or_states[m] = ("auto_pinned", [ph]) if choice == "default" else ("user_automatic", [])
-            msg = ("%s now runs on %s (Briglia’s host)." % (m, ph)) if choice == "default" else ("OpenRouter now chooses the host for %s." % m)
+            if choice == "pin":
+                self.or_states[m] = ("user_host", [body["host"]])
+                msg = ("%s now runs on %s (your choice)." % (m, body["host"])) if self.lang == "en" else ("%s ora gira su %s (scelto da te)." % (m, body["host"]))
+            else:
+                self.or_states[m] = ("auto_pinned", [ph]) if choice == "default" else ("user_automatic", [])
+                msg = ("%s now runs on %s (Briglia’s host)." % (m, ph)) if choice == "default" else ("OpenRouter now chooses the host for %s." % m)
         elif a in ("provider_use", "lane_select"):
             k = "local" if body.get("lane") == "server" else (body.get("profile") or body.get("lane"))
             if not self.may_run(k):
@@ -805,6 +819,21 @@ def main():
         check("picker: the toggle sends the explicit automatic choice for the model in use",
               ph.get("model") == "anthropic/claude-haiku-5.5" and ph.get("choice") == "automatic" and "your choice" in page.inner_text("#or-host"), str(ph))
         shot(page, "64a-openrouter-picker")
+        # Host picker (§10.3): "Choose another company…" lists the phone's rows; a pick is a named host.
+        page.click("#or-host-list")
+        page.wait_for_selector("#or-company-deepinfra")
+        hl = [c for c in o.calls if c.get("action") == "provider_hosts"][-1]
+        check("host picker: “Choose another company…” asks the list for the model in use and shows every company but the preset one, with prices (per 1M tokens), uptime and the slower-than-usual note",
+              hl.get("model") == "anthropic/claude-haiku-5.5" and not page.is_visible("#or-company-together")
+              and "$0.10 in · $0.30 out per 1M tokens" in page.inner_text("#or-companies") and "100.0% up" in page.inner_text("#or-companies")
+              and "slower than usual" in page.inner_text("#or-companies"), page.inner_text("#or-companies") if page.is_visible("#or-companies") else str(hl))
+        page.click("#or-company-deepinfra")
+        page.wait_for_selector("text=anthropic/claude-haiku-5.5 now runs on deepinfra (your choice).")
+        pc = [c for c in o.calls if c.get("action") == "provider_host"][-1]
+        check("host picker: a company pick sends the named host for the model in use and the page marks it",
+              pc.get("choice") == "pin" and pc.get("host") == "deepinfra" and pc.get("model") == "anthropic/claude-haiku-5.5"
+              and "primary" in (page.get_attribute("#or-company-deepinfra", "class") or ""), str(pc))
+        shot(page, "64b-openrouter-companies")
         page.click("#or-other")
         page.wait_for_selector("#f-or-model")
         page.fill("#f-or-model", "moonshotai/kimi-k3")

@@ -59,6 +59,7 @@ struct MenuSelftest: AsyncParsableCommand {
         await t.namedServers()
         await t.round5()
         await t.openRouterDefault()
+        await t.hostPicker()
         await t.aptRefresh()
         #if os(macOS)
         await t.pythonBootstrap()
@@ -121,6 +122,8 @@ final class MenuFakeWorld: @unchecked Sendable {
     /// Runs between the listing and the commit (another writer).
     var duringORListing: (() -> Void)?
     var orHostAsks: [String] = []
+    /// The listings asked through the uncached seam (host picker).
+    var orUncachedAsks: [String] = []
     /// Every host_listing the menu handed to setup-api.
     var hostListings: [[String: Any]] = []
 
@@ -163,6 +166,7 @@ final class MenuFakeWorld: @unchecked Sendable {
     func apply(_ req: [String: Any]) -> [String: Any] {
         applied.append(req)
         syncOR()
+        var pinRecovered = false
         if let id = req["identity"] as? [String: Any] { snap.userName = id["user_name"] as? String ?? "" }
         for (section, path) in [("serper", \MenuSnapshot.serperMasked), ("jina", \MenuSnapshot.jinaMasked), ("openai", \MenuSnapshot.openAIMasked)] {
             guard let body = req[section] as? [String: Any] else { continue }
@@ -239,10 +243,14 @@ final class MenuFakeWorld: @unchecked Sendable {
             let listing = (pin["host_listing"] as? [String: Any]).flatMap(OpenRouterProviderPin.HostListing.init(json:))
             do {
                 guard let expected = try SetupAPICore.expectedBasis(pin["expected_basis"]) else { return ["ok": false, "error": ["code": "missing_field", "message": "expected_basis"]] }
-                _ = try OpenRouterProviderPin.applyHostChoice(&store, model: pin["model"] as? String ?? "", choice: choice, listing: listing, expected: expected, now: clock)
+                let commit = try OpenRouterProviderPin.applyHostChoice(&store, model: pin["model"] as? String ?? "", choice: choice, listing: listing, expected: expected, now: clock)
                 snap.orStore = MenuSnapshot.orStore(from: store)
+                // (As setup-api: only when an unreadable map was recreated.)
+                if commit.recovered { pinRecovered = true }
             } catch let stale as OpenRouterProviderPin.StaleBasis {
                 return ["ok": false, "error": ["code": "stale", "message": stale.reason]]
+            } catch OpenRouterPinMap.PinMapError.capacity {
+                return ["ok": false, "error": ["code": "invalid_value", "message": OpenRouterPinMap.PinMapError.capacity.localizedDescription, "detail": "hosts_full"]]
             } catch {
                 return ["ok": false, "error": ["code": "invalid_value", "message": error.localizedDescription]]
             }
@@ -283,8 +291,10 @@ final class MenuFakeWorld: @unchecked Sendable {
             snap.emailProvider = em["provider"] as? String ?? "none"
             if let k = em["api_key"] as? String { snap.agentMailMasked = WizardIO.masked(k); snap.agentMailInbox = "bree@agentmail.to" }
         }
-        if let hostPin { return ["ok": true, "openrouter_host_pin": hostPin.json] }
-        return ["ok": true]
+        var reply: [String: Any] = ["ok": true]
+        if let hostPin { reply["openrouter_host_pin"] = hostPin.json }
+        if pinRecovered { reply["openrouter_pin_recovered"] = true }
+        return reply
     }
 
     var serverRequests: [[String: Any]] = []
@@ -419,6 +429,14 @@ final class MenuSelftestContext {
         env.openRouterHosts = { model, _ in
             if let hold = world.orHostsHold { await hold.wait() }
             return world.openRouterHosts(model)
+        }
+        env.openRouterHostsUncached = { model, _ in
+            world.orUncachedAsks.append(model)
+            if let hold = world.orHostsHold { await hold.wait() }
+            // (Counted as an uncached lookup only, not among `orHostAsks`.)
+            let result = world.openRouterHosts(model)
+            world.orHostAsks.removeLast()
+            return result
         }
         env.localModels = { base, key in
             world.localModelAsks.append(base); world.localModelKeys.append(key)

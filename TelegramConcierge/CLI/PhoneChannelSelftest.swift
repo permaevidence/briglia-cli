@@ -38,6 +38,8 @@ import Darwin
 /// `manager-remove`, `manager-siwcnotice`, `manager-signin-canary` (`siwc`,
 /// `chatgpt_computer_login`, `remove`, the Sign in with ChatGPT notices;
 /// OAuth answered in process, Telegram a recording transport).
+/// Host picker groups: `manager-hosts`, `manager-hosts2` (the priced
+/// OpenRouter host listing and a named host from the phone).
 /// `off`: the experimental switch unset, with phone files present.
 ///
 /// Re-executes itself in a private scratch home and preference domain,
@@ -85,6 +87,8 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
         "manager-files", "manager-files-in", "manager-files-copy", "manager-files-held", "manager-files-replace",
         // Stage S11 (delivery supervision).
         "manager-fallback", "manager-presence",
+        // The OpenRouter host picker (the phone's listing, a named host).
+        "manager-hosts", "manager-hosts2",
         "manager-restart",
     ] + execGroups
 
