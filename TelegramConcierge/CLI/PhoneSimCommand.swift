@@ -119,7 +119,7 @@ enum PhoneToolOutput {
     }
 
     static func refuseWithoutSwitch(_ tool: String) throws {
-        guard PhoneExperiment.isEnabled() else {
+        guard PhoneExperiment.forcedOn() else {
             FileHandle.standardError.write(Data("\(tool) is part of the experimental phone channel: set \(PhoneExperiment.key)=1\n".utf8))
             throw ExitCode(2)
         }

@@ -67,7 +67,7 @@ extension ConversationManager {
         let address = (request["address"] as? String ?? "").trimmingCharacters(in: .whitespaces)
         guard verb != "list" else { return ["ok": true, "relays": phoneRelaysReport()] }
         guard let link = ensurePhoneLink() else {
-            return ["ok": false, "code": "unavailable", "message": "The phone app is not available in this version yet."]
+            return ["ok": false, "code": "unavailable", "message": Self.phoneAppOffText]
         }
         let change: PhoneLinkService.RelayChange
         switch verb {

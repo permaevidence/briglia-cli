@@ -163,7 +163,7 @@ extension ConversationManager {
             case .taken(clean: false):
                 return .done(note: "phone link: the outgoing log could not be cleared now; it is cleared when the phone link next starts")
             case .unreadable(let file):
-                return .refused("a file of the phone app (\(file)) cannot be read, so the phones could not be told to erase their chats. Reset the phone link (briglia phone reset, which needs the phone app switched on: \(PhoneExperiment.key)=1) and delete again")
+                return .refused("a file of the phone app (\(file)) cannot be read, so the phones could not be told to erase their chats. Reset the phone link (briglia phone reset, which needs the phone app switched on: briglia menu → Phone app, or briglia phone on, then /restart) and delete again")
             case .failed:
                 return .refused("the phone app's files could not be saved")
             case .notKnown:
@@ -411,8 +411,18 @@ extension ConversationManager {
     /// a record cannot be read or resolved, and (since S7 round 5) by the
     /// startup resume and the stall re-mark, which keep the shipped
     /// behaviour on an install without it.
+    ///
+    /// Since the switch is ON by default (PHONE_MENU_DEFAULT_ON_PLAN §3.2)
+    /// "switched on" no longer means "used": the switch counts only when the
+    /// environment forces it on (the labs), and the other terms read what an
+    /// install that used the app leaves behind: a phone link in this
+    /// process, a phone key in the secret store (or a store that cannot say
+    /// there is none), a release mark, a phone link's file. Switching the app
+    /// off never removes evidence.
     var hasPhoneEvidence: Bool {
-        PhoneExperiment.isEnabled() || phoneCarriersReleasedThrough != nil || !PhoneDoctor.filesOnDisk(in: appFolder).isEmpty
+        if PhoneExperiment.forcedOn() || phoneLink != nil { return true }
+        if case .absent = PhoneLinkKeyStore.secretStore.load() {} else { return true }
+        return phoneCarriersReleasedThrough != nil || !PhoneDoctor.filesOnDisk(in: appFolder).isEmpty
     }
 
     /// A marker that no turn resumes now (startup did not resume it, a

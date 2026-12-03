@@ -354,16 +354,65 @@
     function two(n) { return (n < 10 ? '0' : '') + n; }
     return d.getFullYear() + '-' + two(d.getMonth() + 1) + '-' + two(d.getDate());
   }
+  // The switch (PHONE_MENU_DEFAULT_ON_PLAN §3.3): the saved choice; the
+  // running Briglia's own state decides what is shown below it. A change
+  // takes effect at the next start of Briglia.
+  function phoneSwitchRow(P) {
+    var saved = P.saved || { on: true, source: 'default' };
+    var R = P.switch_running || null;
+    var forced = R && (R.source === 'environment_on' || R.source === 'environment_off');
+    var shown = forced ? !!R.on : !!saved.on;
+    var phones = P.phones || [];
+    var rows = [h('p', { class: 'small', id: 'phone-switch-row' }, [
+      shown ? T('Phone app: on. ', 'App per il telefono: attiva. ') : T('Phone app: off. ', 'App per il telefono: disattivata. '),
+      forced ? null : h('button', { class: 'btn ghost small', type: 'button', id: 'phone-switch-toggle', disabled: inflight > 0, onclick: function () {
+        if (saved.on && phones.length && !(phoneConfirm && phoneConfirm.kind === 'off')) { phoneConfirm = { kind: 'off' }; render(); return; }
+        phoneConfirm = null; act('phone_switch', { on: !saved.on }, 'phone');
+      } }, [saved.on ? T('Turn off', 'Disattiva') : T('Turn on', 'Attiva')])]),
+      h('p', { class: 'small', text: T('Lets the Briglia app on your phone talk to this assistant. Briglia connects to the relays only while a phone is paired or a pairing code is showing.',
+        'Permette all’app Briglia sul telefono di parlare con questo assistente. Briglia si collega ai relay solo mentre un telefono è abbinato o è mostrato un codice di abbinamento.') })];
+    if (phoneConfirm && phoneConfirm.kind === 'off') {
+      rows.push(h('div', { class: 'notice warn', id: 'phone-switch-off-confirm' }, [h('div', {}, [
+        h('div', { text: phones.length === 1
+          ? T('Your paired phone won’t reach Briglia while the phone app is off. It stays paired.', 'Il telefono abbinato non raggiungerà Briglia finché l’app per il telefono è disattivata. Resta abbinato.')
+          : phones.length + T(' paired phones won’t reach Briglia while the phone app is off. They stay paired.', ' telefoni abbinati non raggiungeranno Briglia finché l’app per il telefono è disattivata. Restano abbinati.') }),
+        h('div', { class: 'acts' }, [
+          h('button', { class: 'btn danger small', type: 'button', id: 'phone-switch-off-yes', disabled: inflight > 0, onclick: function () { phoneConfirm = null; act('phone_switch', { on: false }, 'phone'); } }, [T('Turn off', 'Disattiva')]),
+          h('button', { class: 'btn ghost small', type: 'button', onclick: function () { phoneConfirm = null; render(); } }, [T('Cancel', 'Annulla')])])])]));
+    }
+    if (forced) {
+      rows.push(h('p', { class: 'small', id: 'phone-switch-forced', text: T('Set by BRIGLIA_EXPERIMENTAL_PHONE in this Briglia’s environment.', 'Impostata da BRIGLIA_EXPERIMENTAL_PHONE nell’ambiente di questa Briglia.') }));
+    } else if (!P.running && P.unit_forces_on) {
+      rows.push(h('p', { class: 'small', id: 'phone-switch-unit', text: T('The background service still sets BRIGLIA_EXPERIMENTAL_PHONE=1. Run briglia service install so this switch decides.',
+        'Il servizio in background imposta ancora BRIGLIA_EXPERIMENTAL_PHONE=1. Esegui briglia service install perché decida questo interruttore.') }));
+    }
+    if (P.pending) {
+      rows.push(h('div', { class: 'notice info', id: 'phone-switch-pending' }, [T('Saved. It takes effect when Briglia restarts: send /restart to Briglia (Telegram or the app), or use Stop and then Start here.',
+        'Salvato. Ha effetto quando Briglia si riavvia: invia /restart a Briglia (Telegram o l’app), oppure usa Ferma e poi Avvia qui.')]));
+    } else if (!P.running && saved.source === 'stored') {
+      rows.push(h('p', { class: 'small', id: 'phone-switch-next-start', text: T('Takes effect when Briglia starts.', 'Ha effetto quando Briglia si avvia.') }));
+    }
+    return rows;
+  }
   function phoneSection() {
     var P = S.phone;
     if (!P) return null;
     var title = h('h2', { class: 'section', text: T('Phone app', 'App per il telefono') });
+    if (P.child) {
+      return h('div', { class: 'assistants', id: 'phone-section' }, [title,
+        h('p', { class: 'small', id: 'phone-child', text: T('To pair a phone with this assistant, open its own menu: ', 'Per abbinare un telefono a questo assistente, apri il suo menu: ') + 'briglia --profile ' + P.profile + ' menu' })]);
+    }
     var lead = h('p', { class: 'small', text: T('Talk to Briglia from the Briglia app on your phone. You pair a phone here: it scans a code shown on this screen.',
       'Parla con Briglia dall’app Briglia sul telefono. Il telefono si abbina qui: inquadra un codice mostrato su questo schermo.') });
     if (!P.running) {
-      return h('div', { class: 'assistants', id: 'phone-section' }, [title, lead,
+      return h('div', { class: 'assistants', id: 'phone-section' }, [title, lead, notice('phone')].concat(phoneSwitchRow(P), [
         h('div', { class: 'notice info' }, [T('Briglia is not running. Start it (top right) to pair a phone or to see your phones.',
-          'Briglia non è in funzione. Avviala (in alto a destra) per abbinare un telefono o vedere i tuoi telefoni.')])]);
+          'Briglia non è in funzione. Avviala (in alto a destra) per abbinare un telefono o vedere i tuoi telefoni.')])]));
+    }
+    if (!(P.switch_running && P.switch_running.on)) {
+      return h('div', { class: 'assistants', id: 'phone-section' }, [title, lead, notice('phone')].concat(phoneSwitchRow(P), [
+        h('div', { class: 'notice info', id: 'phone-off' }, [T('Off: Briglia does not connect to the relays. Paired phones stay paired but cannot reach Briglia until the phone app is switched back on.',
+          'Disattivata: Briglia non si collega ai relay. I telefoni abbinati restano abbinati ma non possono raggiungere Briglia finché l’app per il telefono non viene riattivata.')])]));
     }
     var phones = P.phones || [];
     var held = P.held ? h('div', { class: 'notice warn' }, [P.held === 'updating'
@@ -371,7 +420,7 @@
       : T('Briglia is replacing its memory right now; phones can be changed again in a moment.', 'Briglia sta sostituendo la sua memoria; tra un momento potrai di nuovo modificare i telefoni.')]) : null;
     var unknown = P.known === false ? h('div', { class: 'notice warn' }, [T('The list of phones cannot be read right now. It is tried again by itself.',
       'L’elenco dei telefoni non si può leggere in questo momento. Riprovo da sola.')]) : null;
-    var kids = [title, lead, notice('phone'), held, unknown];
+    var kids = [title, lead, notice('phone'), held, unknown].concat(phoneSwitchRow(P));
     if (P.just_paired) {
       var who = phones.filter(function (p) { return p.id === P.just_paired; })[0];
       local.phone = { notice: { kind: 'ok', text: T('Paired: ', 'Abbinato: ') + (who ? who.name : P.just_paired) + '. ' +

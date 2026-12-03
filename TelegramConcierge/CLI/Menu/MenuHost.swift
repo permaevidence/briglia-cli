@@ -76,6 +76,11 @@ final class MenuHost {
         env.phone.remote = { [weak manager] request in
             manager?.phoneRemote(request) ?? ["ok": false, "message": "Briglia has stopped."]
         }
+        // The switch state, on or off (PHONE_MENU_DEFAULT_ON_PLAN §3.3): not
+        // through the gated `phoneRemote`.
+        env.phone.switchState = { [weak manager] in
+            manager?.phoneSwitchState() ?? PhoneAppSwitch.state()
+        }
         env.loginBlock = { [weak manager] in
             if manager?.subscriptionLoginInProgress == true { return .telegramLogin }
             return (try? SubscriptionSetup.checkLoginReplacement()) == nil ? .activeLogin : nil

@@ -1231,6 +1231,7 @@ extension ConversationManager {
         for line in settingsPendingStatusLines() { contextLine += "\n" + line }
         // Experimental phone channel (plan §12): empty with the switch
         // off, with no phone link and with nothing paired.
+        for line in phoneSwitchStatusLines() { contextLine += "\n" + line }
         for line in phoneStatusLines() { contextLine += "\n" + line }
         // BGPRUNE{ A-STATUS
         if backgroundPruneEngaged {

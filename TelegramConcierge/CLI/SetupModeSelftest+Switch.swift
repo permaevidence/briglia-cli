@@ -146,7 +146,7 @@ extension MidturnHarness {
         let starting = await waitUntil(timeout: 5) { manager.runMode == .starting }
         check("SX24 the switch claims .starting and holds inside its archive step", starting)
         api.clear(); server.clear()
-        let reply = SetupModeText.reply()
+        let reply = SetupModeText.reply(phoneOn: false)
         let sentReply = Self.smTelegramText(reply)
         await smTelegramText(manager, 6601, "a message while starting")
         _ = await waitUntil(timeout: 5) { api.sent.contains(sentReply) }

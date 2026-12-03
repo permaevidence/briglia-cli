@@ -456,7 +456,8 @@ class ConversationManager: ObservableObject {
     // falling back to the Telegram pairing.
     var channels: [ChannelKind: any ChatChannel] = [:]
     /// Experimental phone channel (stage S5a): the host of the phone link.
-    /// Nil unless `BRIGLIA_EXPERIMENTAL_PHONE=1` and a phone key exists (or
+    /// Nil unless the phone app is switched on in this process
+    /// (`PhoneExperiment.isEnabled()`) and a phone key exists (or
     /// a pairing was asked for in this process); see
     /// ConversationManager+Phone.swift.
     var phoneLink: PhoneLinkService?
@@ -973,7 +974,10 @@ class ConversationManager: ObservableObject {
         // Experimental phone channel: receipt recovery, against the history
         // and the queue file as loaded, before any ordinary recovery or
         // removal below (phone plan §4.7 item 11). With the switch off this
-        // returns at its first line.
+        // returns at its first line. The phone app switch's stored value is
+        // read here at the latest, before any settings save of this process
+        // (PHONE_MENU_DEFAULT_ON_PLAN §3.1).
+        PhoneAppSwitch.initialize()
         startPhoneLinkIfPaired()
         recoverInterruptedTurnSalvageIfNeeded()
         // Snapshot evidence bookkeeping (§3.12.3): the legacy list exists

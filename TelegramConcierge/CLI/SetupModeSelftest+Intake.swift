@@ -143,7 +143,7 @@ extension MidturnHarness {
         manager._testWriteActiveTurnMarker(for: earlier)
         let marker = smFileBytes(manager.activeTurnMarkerFileURL)
         api.clear(); server.clear()
-        let reply = SetupModeText.reply()
+        let reply = SetupModeText.reply(phoneOn: false)
         // (Telegram sends the `code` spans as entities: its text has no backticks.)
         let sentReply = Self.smTelegramText(reply)
         await smTelegramText(manager, 6201, "hello in setup mode")

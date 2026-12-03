@@ -208,8 +208,9 @@ enum ProviderReadiness {
 /// The fixed texts of setup mode (§1.2, §1.4, §1.5, §1.6).
 enum SetupModeText {
     /// The reply to a message while no provider is set up: one message, EN
-    /// then IT, with the app sentence only when the phone switch is on.
-    static func reply(phoneOn: Bool = PhoneExperiment.isEnabled()) -> String {
+    /// then IT, with the app sentence only when a phone is paired (the
+    /// switch on and a known, non-empty list of phones: `setupTextPhoneOn`).
+    static func reply(phoneOn: Bool) -> String {
         let en = "I can't answer yet: no AI provider is set up. On the computer, run `briglia menu` and add one (OpenRouter is the quickest)."
             + (phoneOn ? " You can also add one in the Briglia app: Settings → Provider." : "")
         let it = "Non posso ancora rispondere: nessun fornitore AI è configurato. Sul computer esegui `briglia menu` e aggiungine uno (OpenRouter è il più rapido)."
@@ -222,7 +223,7 @@ enum SetupModeText {
     static let pruneRefusal = "No AI provider is set up yet, so there is nothing to summarize."
 
     /// `/status` first line in setup mode.
-    static func statusSetupLine(phoneOn: Bool = PhoneExperiment.isEnabled()) -> String {
+    static func statusSetupLine(phoneOn: Bool) -> String {
         "⚠️ No AI provider set up yet — Briglia is in setup mode. Run `briglia menu` on the computer" + (phoneOn ? " or Settings → Provider in the app" : "")
     }
 

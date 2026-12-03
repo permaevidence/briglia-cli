@@ -118,14 +118,129 @@ struct RelayEndpoint: Sendable, Equatable {
     }
 }
 
-/// The experimental switch of the phone channel (plan §13). Stage S4 uses
-/// it for the two hidden tools that open sockets (`__phone-sim`,
-/// `__phone-relay`); stage S5a puts the channel itself behind it.
+/// The switch of the phone channel. Until 0.2.73 it was only the
+/// environment variable `BRIGLIA_EXPERIMENTAL_PHONE=1` (plan §13); since the
+/// phone-menu plan (PHONE_MENU_DEFAULT_ON_PLAN §3.1) it is a setting of the
+/// profile, ON by default, that the environment can still force:
+/// `=1` forces it on, `=0` forces it off, anything else leaves the setting.
+///
+/// The environment is read at every call, as before. The stored setting is
+/// read once per process (`PhoneAppSwitch.processStored`): every gate of the
+/// phone channel was built on a switch that does not change while the
+/// process runs, so a saved change applies at the next start.
 enum PhoneExperiment {
     static let key = "BRIGLIA_EXPERIMENTAL_PHONE"
 
     static func isEnabled(_ environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
+        PhoneAppSwitch.effective(environment)
+    }
+
+    /// The explicit force-on of the environment: the lab overrides
+    /// (`BRIGLIA_PHONE_LAB_RELAYS`, the hidden `__phone-sim` and
+    /// `__phone-relay` tools) need it; a default never enables them.
+    static func forcedOn(_ environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
         environment[key] == "1"
+    }
+}
+
+/// The phone app's setting (secrets.json `ada.phoneApp.enabled`: "true" /
+/// "false"; absent = the default, ON).
+enum PhoneAppSwitch {
+    static let defaultOn = true
+
+    enum Source: String {
+        case stored, `default`
+        case environmentOn = "environment_on"
+        case environmentOff = "environment_off"
+    }
+
+    /// What the environment forces, or nil.
+    static func forced(_ environment: [String: String]) -> Bool? {
+        switch environment[PhoneExperiment.key] {
+        case "1": return true
+        case "0": return false
+        default: return nil
+        }
+    }
+
+    /// A stored value as written ("true" / "false"); nil for anything else.
+    static func parse(_ raw: String?) -> Bool? {
+        switch raw {
+        case "true": return true
+        case "false": return false
+        default: return nil
+        }
+    }
+
+    private enum Snapshot { case uninitialized, initialized(Bool?) }
+    private static let snapshotLock = NSLock()
+    nonisolated(unsafe) private static var snapshot: Snapshot = .uninitialized
+
+    /// Selftests only: what the next initialization reads instead of the
+    /// secret store (nil: the store).
+    nonisolated(unsafe) static var storedReaderForTesting: (() -> String?)?
+
+    /// The stored value of this process, read at its first use (the
+    /// running assistant reads it while it is made, before any settings
+    /// save). The read goes to the file, never to a settings capture's
+    /// overlay.
+    static var processStored: Bool? {
+        snapshotLock.lock(); defer { snapshotLock.unlock() }
+        if case .initialized(let value) = snapshot { return value }
+        let raw = storedReaderForTesting.map { $0() } ?? KeychainHelper.loadIgnoringCapture(key: KeychainHelper.phoneAppEnabledKey)
+        let value = parse(raw)
+        snapshot = .initialized(value)
+        return value
+    }
+
+    /// Reads the stored value now (idempotent).
+    static func initialize() { _ = processStored }
+
+    /// Selftests only: whether the stored value was read, and what it was.
+    static var snapshotForTesting: (initialized: Bool, value: Bool?) {
+        snapshotLock.lock(); defer { snapshotLock.unlock() }
+        if case .initialized(let value) = snapshot { return (true, value) }
+        return (false, nil)
+    }
+
+    /// Selftests only: forget the snapshot (the next use reads again).
+    static func resetForTesting() {
+        snapshotLock.lock(); snapshot = .uninitialized; snapshotLock.unlock()
+    }
+
+    /// The switch this process runs with.
+    static func effective(_ environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
+        forced(environment) ?? processStored ?? defaultOn
+    }
+
+    static func runningSource(_ environment: [String: String] = ProcessInfo.processInfo.environment) -> Source {
+        switch forced(environment) {
+        case true?: return .environmentOn
+        case false?: return .environmentOff
+        case nil: return processStored == nil ? .default : .stored
+        }
+    }
+
+    /// The saved choice as it is now (a live read, for display only: it
+    /// never gates anything in this process).
+    static func saved() -> (on: Bool, source: Source) {
+        let stored = parse(KeychainHelper.load(key: KeychainHelper.phoneAppEnabledKey))
+        return (stored ?? defaultOn, stored == nil ? .default : .stored)
+    }
+
+    /// The running process's state, the saved choice, and what a restart
+    /// with the same environment would run with (PHONE_MENU_DEFAULT_ON_PLAN
+    /// §3.3, §3.5). No secret is in it.
+    static func state(_ environment: [String: String] = ProcessInfo.processInfo.environment) -> [String: Any] {
+        let running = effective(environment)
+        let saved = saved()
+        let applies = forced(environment) ?? saved.on
+        return [
+            "running": ["on": running, "source": runningSource(environment).rawValue] as [String: Any],
+            "saved": ["on": saved.on, "source": saved.source.rawValue] as [String: Any],
+            "applies_on_restart": applies,
+            "pending": running != applies,
+        ]
     }
 }
 

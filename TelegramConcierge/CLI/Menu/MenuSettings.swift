@@ -18,6 +18,7 @@ enum MenuSettings {
         if request["identity"] != nil { return "Your name" }
         if request["assistant"] != nil { return "Assistant name" }
         if request["web"] != nil { return "Free search" }
+        if request["phone_app"] != nil { return "Phone app" }
         if request["web_search_backend"] != nil { return "Page reading backend" }
         if request["mark_complete"] != nil { return "Setup" }
         return "Settings"

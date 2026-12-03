@@ -148,6 +148,7 @@ enum CredentialCatalog {
         Entry(key: KeychainHelper.serperApiKeyKey, treatment: .visible),
         Entry(key: KeychainHelper.jinaApiKeyKey, treatment: .visible),
         Entry(key: KeychainHelper.keylessSearchKey, treatment: .notSecret),
+        Entry(key: KeychainHelper.phoneAppEnabledKey, treatment: .notSecret),
         // /websearch's choice (live menu plan B.4) and the settings writer's
         // bookkeeping (attempt markers, scope publication marker).
         Entry(key: WebSearchBackend.secretsSelectionKey, treatment: .notSecret),

@@ -18,33 +18,69 @@ struct MenuPhoneCode {
     var serial = 0
 }
 
-/// The side effects of the menu's Phone app card (experimental phone
-/// channel, stage S6), behind closures so the selftest drives the page
-/// flows with fakes.
+/// The side effects of the menu's Phone app card (phone channel, stage S6;
+/// always shown since PHONE_MENU_DEFAULT_ON_PLAN §3.3), behind closures so
+/// the selftest drives the page flows with fakes.
 ///
 /// Pairing starts only on the computer, and only while Briglia runs: the
 /// running assistant owns the phone link and its relay connections, and the
 /// live menu (served by that assistant) asks it directly. A menu opened
 /// while Briglia is stopped shows the card and says so.
 struct MenuPhoneEnvironment {
-    /// The card is shown: the experimental switch is on, and this is not a
-    /// settings page opened for another assistant.
-    var enabled: () -> Bool = { PhoneExperiment.isEnabled() && !MenuChild.active }
+    /// The card is shown (always, on or off), except on a settings page
+    /// opened for another assistant: that page's remote would be the first
+    /// assistant's, so it points at the assistant's own menu instead.
+    var enabled: () -> Bool = { !MenuChild.active }
     /// The running assistant's phone surface
     /// (`ConversationManager.phoneRemote`); nil when no assistant runs.
     var remote: (([String: Any]) -> [String: Any])?
+    /// The running assistant's switch state (`phoneSwitchState()`), read on
+    /// or off; nil when no assistant runs. Never the gated `remote`.
+    var switchState: (() -> [String: Any])?
+    /// The saved choice now (a live read, for display).
+    var saved: () -> (on: Bool, source: PhoneAppSwitch.Source) = { PhoneAppSwitch.saved() }
+    /// Linux, Briglia stopped: whether an installed service unit still
+    /// forces the app on (it would decide at the next start).
+    var unitForcesOn: () -> Bool = {
+        #if os(Linux)
+        return !AgentServiceSupport.unitsForcingPhone().isEmpty
+        #else
+        return false
+        #endif
+    }
 }
 
 extension MenuWorkflow {
-    /// The `phone` block of the page status (nil when hidden).
+    /// The `phone` block of the page status (PHONE_MENU_DEFAULT_ON_PLAN §3.3).
+    /// `saved` is the saved choice; `switch_running` and `pending` come from
+    /// the running assistant's own answer; the pairing status is asked only
+    /// while that assistant runs with the app on.
     func phoneStatus() -> [String: Any]? {
-        guard env.phone.enabled() else { return nil }
-        guard let remote = env.phone.remote else {
+        guard env.phone.enabled() else {
             phoneCode = nil
-            return ["running": false]
+            return MenuChild.active ? ["child": true, "profile": AssistantProfile.selectedName] : nil
         }
-        var out = (remote(["action": "status"])["status"] as? [String: Any]) ?? [:]
+        let saved = env.phone.saved()
+        let savedBlock: [String: Any] = ["on": saved.on, "source": saved.source.rawValue]
+        guard let remote = env.phone.remote, let switchState = env.phone.switchState else {
+            phoneCode = nil
+            return ["running": false, "saved": savedBlock, "unit_forces_on": env.phone.unitForcesOn()]
+        }
+        let state = switchState()
+        let running = state["running"] as? [String: Any] ?? [:]
+        let runningOn = running["on"] as? Bool ?? false
+        var out: [String: Any] = [:]
+        if runningOn {
+            out = (remote(["action": "status"])["status"] as? [String: Any]) ?? [:]
+        } else {
+            phoneCode = nil
+        }
         out["running"] = true
+        out["saved"] = state["saved"] ?? savedBlock
+        out["switch_running"] = running
+        out["pending"] = state["pending"] as? Bool ?? false
+        out["applies_on_restart"] = state["applies_on_restart"] as? Bool ?? runningOn
+        guard runningOn else { return out }
         if let code = phoneCode {
             let open = out["pairing_open"] as? Bool ?? false
             let ids = ((out["phones"] as? [[String: Any]]) ?? []).compactMap { $0["id"] as? String }

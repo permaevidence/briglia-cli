@@ -65,12 +65,13 @@ extension ConversationManager {
 
     /// A laboratory on this machine (`BRIGLIA_PHONE_LAB_RELAYS`, a comma
     /// separated list of `ws://127.0.0.1:port` addresses; read only with
-    /// the experimental switch on). The addresses are dialled through the
+    /// the environment's explicit `BRIGLIA_EXPERIMENTAL_PHONE=1`: a lab
+    /// override never applies because of the default). The addresses are dialled through the
     /// loopback seam of `RelayEndpoint`, which cannot leave this machine,
     /// and a pairing code names them instead of the public default set.
     /// This is how a phone app in a simulator first meets a real assistant.
     nonisolated static func phoneLabRelays(_ environment: [String: String] = ProcessInfo.processInfo.environment) -> [String] {
-        guard PhoneExperiment.isEnabled(environment), let raw = environment["BRIGLIA_PHONE_LAB_RELAYS"] else { return [] }
+        guard PhoneExperiment.forcedOn(environment), let raw = environment["BRIGLIA_PHONE_LAB_RELAYS"] else { return [] }
         return raw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { (try? RelayEndpoint(loopback: $0)) != nil }
     }
@@ -171,7 +172,7 @@ extension ConversationManager {
     /// assistant's memory is being replaced, or an update has paused it.
     var phoneOperationRefusal: PhoneSurfaceRefusal? {
         guard PhoneExperiment.isEnabled() else {
-            return PhoneSurfaceRefusal(code: "unavailable", text: "The phone app is not available in this version yet.")
+            return PhoneSurfaceRefusal(code: "unavailable", text: Self.phoneAppOffText)
         }
         if isRestoringMind {
             return PhoneSurfaceRefusal(code: "restoring", text: "Briglia is replacing its memory right now. Try again in a moment.")
@@ -208,7 +209,7 @@ extension ConversationManager {
     func phonePairingCode() -> Result<PhonePairingCode, PhoneSurfaceRefusal> {
         if let refusal = phoneOperationRefusal { return .failure(refusal) }
         guard let link = ensurePhoneLink() else {
-            return .failure(PhoneSurfaceRefusal(code: "unavailable", text: "The phone app is not available in this version yet."))
+            return .failure(PhoneSurfaceRefusal(code: "unavailable", text: Self.phoneAppOffText))
         }
         switch link.pairingOffer(name: AssistantName.current(), defaultRelays: phonePairingDefaultRelays) {
         case .failure(.storage):
@@ -360,7 +361,7 @@ extension ConversationManager {
         guard beginSwitchSensitive() else { return PhoneAnswer(ok: false, code: "starting", message: Self.startingRefusal) }
         defer { endSwitchSensitive() }
         guard let link = ensurePhoneLink() else {
-            return PhoneAnswer(ok: false, code: "unavailable", message: "The phone app is not available in this version yet.")
+            return PhoneAnswer(ok: false, code: "unavailable", message: Self.phoneAppOffText)
         }
         switch link.reset() {
         case .taken:
@@ -438,6 +439,40 @@ extension ConversationManager {
 
     // MARK: The surface for the menu page and `briglia phone …`
 
+    /// The refusal of a phone action while the phone app is off in this
+    /// process (PHONE_MENU_DEFAULT_ON_PLAN §3.2).
+    nonisolated static var phoneAppOffText: String {
+        PhoneAppSwitch.forced(ProcessInfo.processInfo.environment) == false
+            ? "The phone app is switched off by \(PhoneExperiment.key)=0 in this Briglia's environment."
+            : "The phone app is switched off. Switch it on in briglia menu (or: briglia phone on), then restart Briglia (/restart)."
+    }
+
+    /// The owner's switch state (PHONE_MENU_DEFAULT_ON_PLAN §3.5): what this
+    /// process runs with, the saved choice, what a restart with the same
+    /// environment would run with, and whether that differs. Answered on or
+    /// off (the owner socket's `phone_switch`, the live menu). No secret.
+    func phoneSwitchState() -> [String: Any] {
+        PhoneAppSwitch.state()
+    }
+
+    /// `/status`'s phone-switch line: only when the app is off in this
+    /// process or a saved change waits for a restart; nothing in the
+    /// default state.
+    func phoneSwitchStatusLines() -> [String] {
+        let state = PhoneAppSwitch.state()
+        let running = state["running"] as? [String: Any] ?? [:]
+        let on = running["on"] as? Bool ?? true
+        if state["pending"] as? Bool == true {
+            return [(state["applies_on_restart"] as? Bool == true)
+                ? "Phone app: switched on; takes effect when Briglia restarts (/restart)."
+                : "Phone app: switched off; takes effect when Briglia restarts (/restart)."]
+        }
+        guard !on else { return [] }
+        return [running["source"] as? String == PhoneAppSwitch.Source.environmentOff.rawValue
+            ? "Phone app: off (\(PhoneExperiment.key)=0)."
+            : "Phone app: off (briglia menu → Phone app)."]
+    }
+
     /// What the phone card of the menu page and `briglia phone status`
     /// show. No secret is in it.
     func phoneStatus() -> [String: Any] {
@@ -470,7 +505,7 @@ extension ConversationManager {
     /// refusal, a `message` in plain words.
     func phoneRemote(_ request: [String: Any]) -> [String: Any] {
         guard PhoneExperiment.isEnabled() else {
-            return ["ok": false, "message": "The phone app is not available in this version yet."]
+            return ["ok": false, "message": Self.phoneAppOffText]
         }
         switch request["action"] as? String ?? "" {
         case "status":

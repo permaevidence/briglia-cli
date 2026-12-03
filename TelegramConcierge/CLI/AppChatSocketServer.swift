@@ -620,9 +620,18 @@ final class AppChatSocketServer {
                 client.send(event)
             }
 
-        // Experimental phone channel (stage S6): `briglia phone …` asks the
-        // running assistant, which owns the phone link. With the switch
-        // off this is not a request type, as before.
+        // The phone app switch (PHONE_MENU_DEFAULT_ON_PLAN §3.5): read-only,
+        // answered on or off, so a caller learns the running owner's state
+        // instead of guessing it from its own environment or snapshot.
+        case "phone_switch":
+            var event = manager.phoneSwitchState()
+            event["type"] = "phone_switch_result"
+            if let ref { event["ref"] = ref }
+            client.send(event)
+
+        // The phone channel (stage S6): `briglia phone …` asks the running
+        // assistant, which owns the phone link. With the switch off in this
+        // process this is not a request type, as before.
         case "phone" where PhoneExperiment.isEnabled():
             var event = manager.phoneRemote(object)
             event["type"] = "phone_result"

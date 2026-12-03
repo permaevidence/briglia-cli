@@ -91,6 +91,10 @@ enum SettingsKeyRoles {
         // writer, and its value decides nothing the model, its tools, the
         // media paths or the email path use.
         KeychainHelper.phoneLinkKeyKey,
+        // The phone app switch (PHONE_MENU_DEFAULT_ON_PLAN §3.1): read once
+        // per process; a save changes what the NEXT process starts, nothing
+        // a request of this one uses.
+        KeychainHelper.phoneAppEnabledKey,
     ]
 
     // MARK: Generated key families

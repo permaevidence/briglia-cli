@@ -332,6 +332,9 @@ enum SetupAPICore {
                           "keyless_search": storedKeyless,
                           "keyless_search_effective": KeylessSearchSwitch.keylessEnabled(webSnapshot),
                           "page_reader": (webSnapshot[KeychainHelper.jinaApiKeyKey] ?? "").isEmpty ? "jina-keyless" : "jina-key"] as [String: Any]
+        // The phone app switch (PHONE_MENU_DEFAULT_ON_PLAN §3.6): the saved
+        // choice, and the running owner's own answer when it can be asked.
+        payload["phone_app"] = SetupAPICore.phoneAppStatus(PhoneOwner.ask())
 
         func keyStatus(_ storageKey: String) -> [String: Any] {
             guard let value = KeychainHelper.load(key: storageKey), !value.isEmpty else {
@@ -694,6 +697,20 @@ enum SetupAPICore {
                     throw APIError(code: "invalid_value", message: "web.keyless_search must be true, false or \"default\"")
                 }
                 applied.append("web")
+            }
+            if let section = request["phone_app"] as? [String: Any] {
+                // Only `enabled` (true|false|"default"), like web.keyless_search.
+                guard let value = section["enabled"] else {
+                    throw APIError(code: "invalid_value", message: "phone_app section supports {enabled: true|false|\"default\"}")
+                }
+                if let flag = value as? Bool {
+                    try KeychainHelper.save(key: KeychainHelper.phoneAppEnabledKey, value: flag ? "true" : "false")
+                } else if let text = value as? String, text == "default" {
+                    try KeychainHelper.delete(key: KeychainHelper.phoneAppEnabledKey)
+                } else {
+                    throw APIError(code: "invalid_value", message: "phone_app.enabled must be true, false or \"default\"")
+                }
+                applied.append("phone_app")
             }
             if let backend = request["web_search_backend"] {
                 guard let raw = nonEmptyString(backend),
@@ -1765,5 +1782,26 @@ enum SetupAPICore {
         rm -f \(AgentServiceSupport.wakelockUnitPath)
         systemctl daemon-reload
         """
+    }
+}
+
+extension SetupAPICore {
+    /// setup-api's `phone_app` status block (PHONE_MENU_DEFAULT_ON_PLAN
+    /// §3.6): the saved choice always; the running owner's state and the
+    /// pending flag only from the owner's own answer, else why it is absent.
+    static func phoneAppStatus(_ answer: PhoneOwner.Answer) -> [String: Any] {
+        let saved = PhoneAppSwitch.saved()
+        var out: [String: Any] = ["saved": ["enabled": saved.on, "source": saved.source.rawValue] as [String: Any]]
+        switch answer {
+        case .state(let state):
+            let running = state["running"] as? [String: Any] ?? [:]
+            out["running"] = ["enabled": running["on"] as? Bool ?? false, "source": running["source"] as? String ?? ""] as [String: Any]
+            out["pending"] = state["pending"] as? Bool ?? false
+            out["owner"] = "running"
+        case .notRunning: out["owner"] = "not_running"
+        case .older: out["owner"] = "older"
+        case .noAnswer: out["owner"] = "no_answer"
+        }
+        return out
     }
 }

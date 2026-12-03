@@ -189,16 +189,14 @@ extension PhoneManagerLab {
     private func lifeStatics() {
         let home = "/home/phablet"
         let binary = "/home/phablet/.local/bin/briglia"
-        let off = AgentServiceSupport.userUnitText(adaPath: binary, home: home, phone: false)
-        let on = AgentServiceSupport.userUnitText(adaPath: binary, home: home, phone: true)
-        let line = "Environment=\"\(PhoneExperiment.key)=1\"\n"
-        let extraOff = AgentServiceSupport.templateUnitText(adaPath: binary, home: home, phone: false)
-        let extraOn = AgentServiceSupport.templateUnitText(adaPath: binary, home: home, phone: true)
-        log.check("XL9 a Linux service unit that is installed with the switch on carries the switch (a service does not inherit the shell's environment), for the first assistant and for every other one; installed without it the unit's text has no such line and is otherwise the same",
-                  !off.contains(PhoneExperiment.key) && on.contains(line) && on.replacingOccurrences(of: line, with: "") == off
-                    && !extraOff.contains(PhoneExperiment.key) && extraOn.contains(line) && extraOn.replacingOccurrences(of: line, with: "") == extraOff
-                    && AgentServiceSupport.userUnitText(adaPath: binary, home: home) == on,
-                  "on has line \(on.contains(line)) off has key \(off.contains(PhoneExperiment.key))")
+        // (PHONE_MENU_DEFAULT_ON_PLAN §3.7) The switch is a setting now: a
+        // unit never carries it, whatever the installing shell has.
+        let unit = AgentServiceSupport.userUnitText(adaPath: binary, home: home)
+        let extra = AgentServiceSupport.templateUnitText(adaPath: binary, home: home)
+        log.check("XL9 a Linux service unit never carries the phone switch (it is a setting of the assistant now), for the first assistant and for every other one",
+                  !unit.contains(PhoneExperiment.key) && !extra.contains(PhoneExperiment.key)
+                    && !unit.contains(AgentServiceSupport.legacyPhoneUnitLine),
+                  "unit has key \(unit.contains(PhoneExperiment.key)) template has key \(extra.contains(PhoneExperiment.key))")
         log.check("XL10 a new assistant made with its keys copied from another does not get that assistant's phone key (the allow-list of copied keys does not name it): its phone link is its own",
                   !ProfileProvisioning.copyableSecretKeys.contains(KeychainHelper.phoneLinkKeyKey) && !ProfileProvisioning.copyableSecretKeys.isEmpty)
         let services = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Services")

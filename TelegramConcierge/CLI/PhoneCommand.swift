@@ -1,21 +1,22 @@
 import ArgumentParser
 import Foundation
 
-/// `briglia phone …` (experimental phone channel, stage S6; hidden, and
-/// refused without the experimental switch): pair a phone, list the phones,
-/// remove one, reset the phone link. Every action is done by the running
-/// Briglia, which owns the phone link and its relay connections; this
-/// command asks it over the owner socket (peer-UID verified) and prints
-/// the answer. With no Briglia running there is nothing to ask: the
-/// command says so.
+/// `briglia phone …` (phone channel, stage S6; shown in help since the
+/// phone-menu plan): switch the phone app on or off, pair a phone, list the
+/// phones, remove one, reset the phone link. Every phone action is done by
+/// the running Briglia, which owns the phone link and its relay
+/// connections; this command asks it over the owner socket (peer-UID
+/// verified) and prints the answer. With no Briglia running there is
+/// nothing to ask: the command says so. The switch is a setting
+/// (PHONE_MENU_DEFAULT_ON_PLAN §3.5): `on`, `off` and `default` save it,
+/// and the running owner's own answer says what it runs with.
 struct PhoneCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "phone",
-        abstract: "Pair and manage phones of the Briglia app (experimental)",
-        shouldDisplay: false
+        abstract: "Pair and manage phones of the Briglia app"
     )
 
-    @Argument(help: "pair | list | status | unpair <name or id> | reset | relays [list | add <wss URL> | remove <wss URL> | reset] | blobs [list | add <https URL> | remove <https URL> | reset] | push [show | set <https URL> | reset]")
+    @Argument(help: "on | off | default | status | pair | list | unpair <name or id> | reset | relays [list | add <wss URL> | remove <wss URL> | reset] | blobs [list | add <https URL> | remove <https URL> | reset] | push [show | set <https URL> | reset]")
     var action: String = "list"
 
     @Argument(help: "For unpair: the phone's name or id. For blobs: list, add, remove or reset, and the host's address")
@@ -42,9 +43,16 @@ struct PhoneCommand: AsyncParsableCommand {
         } catch OwnerSocket.Failure.unavailable {
             print(notRunning)
         } catch OwnerSocket.Failure.nack(let why) {
-            print(why.contains("unknown request type")
-                ? "The running Briglia was started without the phone app (\(PhoneExperiment.key)=1). Restart it with the switch on."
-                : why)
+            // An off owner does not know the `phone` request; its own
+            // `phone_switch` answer says why (never this process's guess).
+            if why.contains("unknown request type") {
+                switch PhoneOwner.ask() {
+                case .state(let state): print(PhoneOwner.runningWords(state))
+                case let other: print(PhoneOwner.words(other))
+                }
+            } else {
+                print(why)
+            }
         } catch {
             print("The running Briglia did not answer. Try again.")
         }
@@ -79,12 +87,16 @@ struct PhoneCommand: AsyncParsableCommand {
 
     func run() async throws {
         AdaCLI.prepareIO()
-        guard PhoneExperiment.isEnabled() else {
-            print("✖ The phone app is not available in this version yet.")
-            throw ExitCode(2)
-        }
         switch action {
-        case "list", "status":
+        case "on", "off", "default":
+            try await Self.saveSwitch(action)
+        case "status":
+            let answer = PhoneOwner.ask()
+            print(PhoneOwner.statusWords(answer))
+            guard case .state(let state) = answer, PhoneOwner.runningOn(state) else { return }
+            guard let reply = Self.ask(["action": "status"]) else { throw ExitCode(1) }
+            Self.printList(reply)
+        case "list":
             guard let reply = Self.ask(["action": "status"]) else { throw ExitCode(1) }
             Self.printList(reply)
         case "pair":
@@ -121,6 +133,21 @@ struct PhoneCommand: AsyncParsableCommand {
             print("Usage: briglia phone pair | list | unpair <name or id> [--erase] | reset | relays [list | add <url> | remove <url> | reset] | blobs [list | add <url> | remove <url> | reset] | push [show | set <url> | reset]")
             throw ExitCode(2)
         }
+    }
+
+    /// `briglia phone on|off|default`: saves the switch through the settings
+    /// writer (the running owner's, or the offline one), then asks the owner
+    /// what it runs with and says what a restart would change.
+    @MainActor
+    static func saveSwitch(_ verb: String) async throws {
+        let value: Any = verb == "default" ? "default" : (verb == "on")
+        let reply = await MenuSettings.apply(["phone_app": ["enabled": value]], checkpoint: {}, origin: "phone-command")
+        guard reply["ok"] as? Bool == true else {
+            let error = reply["error"] as? [String: Any]
+            print("✖ Nothing was saved: \(error?["message"] as? String ?? reply["message"] as? String ?? "the setting could not be saved")")
+            throw ExitCode(1)
+        }
+        print(PhoneOwner.afterSaveWords(saved: verb == "default" ? PhoneAppSwitch.defaultOn : verb == "on", answer: PhoneOwner.ask()))
     }
 
     /// `briglia phone relays …` (stage S11, plan §4.5, §12): the relays the
@@ -310,5 +337,107 @@ struct PhoneCommand: AsyncParsableCommand {
         }
         print("The code is no longer valid. Run briglia phone pair again for a new one.")
         throw ExitCode(1)
+    }
+}
+
+/// The running owner's phone switch, asked over the owner socket
+/// (`phone_switch`, PHONE_MENU_DEFAULT_ON_PLAN §3.5). A caller's own
+/// snapshot or environment never describes the owner; when it cannot be
+/// asked, the answer says why and nothing is invented.
+enum PhoneOwner {
+    enum Answer {
+        /// The owner's `phoneSwitchState()`.
+        case state([String: Any])
+        /// No Briglia holds this profile's instance lease.
+        case notRunning
+        /// The owner does not know `phone_switch` (a release before it).
+        case older
+        /// A Briglia holds the lease but did not answer.
+        case noAnswer
+    }
+
+    /// Selftests only: the request (nil: the owner socket) and the lease probe.
+    nonisolated(unsafe) static var requestForTesting: (([String: Any]) throws -> [String: Any])?
+    nonisolated(unsafe) static var leaseHeldForTesting: (() -> Bool)?
+
+    static func ask(timeout: Double = 5) -> Answer {
+        do {
+            let reply = try (requestForTesting ?? { try OwnerSocket.request($0, timeout: timeout) })(["type": "phone_switch"])
+            guard reply["running"] is [String: Any] else { return .noAnswer }
+            return .state(reply)
+        } catch OwnerSocket.Failure.nack(let why) where why.contains("unknown request type") {
+            return .older
+        } catch OwnerSocket.Failure.unavailable {
+            let held = leaseHeldForTesting?() ?? (UnleasedInstances.probe(StoragePaths.dataRoot) == .held)
+            return held ? .noAnswer : .notRunning
+        } catch {
+            return .noAnswer
+        }
+    }
+
+    static func runningOn(_ state: [String: Any]) -> Bool {
+        (state["running"] as? [String: Any])?["on"] as? Bool ?? false
+    }
+
+    private static func runningSource(_ state: [String: Any]) -> String {
+        (state["running"] as? [String: Any])?["source"] as? String ?? ""
+    }
+
+    /// The words for an owner that could not be asked.
+    static func words(_ answer: Answer) -> String {
+        switch answer {
+        case .state(let state): return runningWords(state)
+        case .notRunning: return "Briglia is not running."
+        case .older: return "The running Briglia is an older version: its phone app follows \(PhoneExperiment.key)=1. Update it (/upgrade) to use the switch."
+        case .noAnswer: return "The running Briglia did not answer. Try again."
+        }
+    }
+
+    /// What the running owner runs with.
+    static func runningWords(_ state: [String: Any]) -> String {
+        let on = runningOn(state)
+        switch runningSource(state) {
+        case PhoneAppSwitch.Source.environmentOn.rawValue:
+            return "Phone app: on in the running Briglia (set by \(PhoneExperiment.key)=1 in its environment)."
+        case PhoneAppSwitch.Source.environmentOff.rawValue:
+            return "Phone app: off in the running Briglia (set by \(PhoneExperiment.key)=0 in its environment)."
+        default:
+            return on ? "Phone app: on in the running Briglia."
+                : "Phone app: off in the running Briglia. Switch it on (briglia menu, or briglia phone on), then restart Briglia (/restart)."
+        }
+    }
+
+    /// `briglia phone status`'s first lines.
+    static func statusWords(_ answer: Answer) -> String {
+        let saved = PhoneAppSwitch.saved()
+        let savedLine = "Saved choice: \(saved.on ? "on" : "off")\(saved.source == .default ? " (default)" : "")."
+        guard case .state(let state) = answer else { return words(answer) + "\n" + savedLine }
+        var lines = [runningWords(state), savedLine]
+        if state["pending"] as? Bool == true { lines.append("The saved choice takes effect when Briglia restarts (/restart).") }
+        return lines.joined(separator: "\n")
+    }
+
+    /// After a successful save of `saved` (round-2 note 1: a save the owner's
+    /// environment overrides is said so, never "already in effect").
+    static func afterSaveWords(saved: Bool, answer: Answer) -> String {
+        let what = "Saved: phone app \(saved ? "on" : "off")."
+        switch answer {
+        case .notRunning:
+            return what + " It takes effect when Briglia starts."
+        case .older, .noAnswer:
+            return what + " " + words(answer)
+        case .state(let state):
+            switch runningSource(state) {
+            case PhoneAppSwitch.Source.environmentOn.rawValue where !saved,
+                 PhoneAppSwitch.Source.environmentOff.rawValue where saved:
+                return what + " The running Briglia's environment sets \(PhoneExperiment.key)=\(saved ? "0" : "1"), so a restart with the same environment keeps it \(saved ? "off" : "on")."
+            default:
+                break
+            }
+            if state["pending"] as? Bool == true {
+                return what + " It takes effect when Briglia restarts: send /restart to Briglia (Telegram or the app), or stop and start it."
+            }
+            return what + " The running Briglia already runs with it."
+        }
     }
 }

@@ -326,11 +326,26 @@ struct Doctor: AsyncParsableCommand {
                 : "unreadable: \(storage.errors.prefix(3).joined(separator: "; "))")
         if storage.truncated { note("storage scan stopped at its entry budget") }
 
-        // Experimental phone channel (plan §12): nothing without the switch.
-        // The running assistant is asked what it knows (the request of
-        // `briglia phone list`); with none running, the files are named.
-        if PhoneExperiment.isEnabled() {
-            print("\nPhone app (experimental)")
+        // Phone app (plan §12; PHONE_MENU_DEFAULT_ON_PLAN §3.6): always shown.
+        // The switch comes from the running owner's own answer; the link is
+        // asked only when that owner runs with it on, or no owner runs and
+        // the phone link's files are there.
+        print("\nPhone app")
+        let owner = PhoneOwner.ask()
+        for line in PhoneOwner.statusWords(owner).split(separator: "\n") { note(String(line)) }
+        #if os(Linux)
+        for unit in AgentServiceSupport.unitsForcingPhone() {
+            check("\(unit) does not set \(PhoneExperiment.key)", ok: false,
+                  hint: "run briglia service install (the switch in briglia menu now decides)")
+        }
+        #endif
+        let askLink: Bool
+        switch owner {
+        case .state(let state): askLink = PhoneOwner.runningOn(state)
+        case .notRunning: askLink = !PhoneDoctor.filesOnDisk().isEmpty
+        case .older, .noAnswer: askLink = false
+        }
+        if askLink {
             let asked = (try? OwnerSocket.request(["type": "phone", "action": "status"], timeout: 5))?["status"] as? [String: Any]
             for finding in PhoneDoctor.findings(enabled: true, status: asked, files: PhoneDoctor.filesOnDisk()) {
                 switch finding.kind {

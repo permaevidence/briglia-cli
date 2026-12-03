@@ -130,6 +130,14 @@ enum KeychainHelper {
         return storeLocked()[key]
     }
 
+    /// The file's value, ignoring a settings capture's overlay (the phone
+    /// app switch's per-process snapshot, `PhoneAppSwitch`).
+    static func loadIgnoringCapture(key: String) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storeLocked()[key]
+    }
+
     /// One coherent file version for an operation's provider selection. Callers
     /// must never log or persist this in-memory snapshot. Atomic store replacement
     /// gives a complete old-or-new dictionary even across another process's write.
@@ -541,7 +549,7 @@ extension KeychainHelper {
     /// The assistant's private key of the phone link (experimental phone
     /// channel, plan §4.1): lower-case hex. Whoever holds it can read and
     /// impersonate the channel, as with the bot token. Written only when a
-    /// first pairing offer is made, with `BRIGLIA_EXPERIMENTAL_PHONE=1`.
+    /// first pairing offer is made, with the phone app switched on.
     static let phoneLinkKeyKey = "phone_link_key"
     static let telegramChatIdKey = "telegram_chat_id"
     /// The bot's @username as last seen by getMe (display only; several
@@ -562,6 +570,9 @@ extension KeychainHelper {
     /// build default (KeylessSearchSwitch). A search switch only: page
     /// reading without a Jina key is unaffected.
     static let keylessSearchKey = "ada.web.keylessSearch"
+    /// The phone app switch: "true" / "false"; absent = the build default
+    /// (ON). Read once per process (`PhoneAppSwitch`).
+    static let phoneAppEnabledKey = "ada.phoneApp.enabled"
 
     // Low-balance warning thresholds (BalanceMonitor). Empty/unset → built-in
     // defaults ($5 / 200 credits / 1M tokens, settled 2026-07-07).

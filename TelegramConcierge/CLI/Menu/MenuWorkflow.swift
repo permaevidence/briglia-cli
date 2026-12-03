@@ -738,7 +738,8 @@ final class MenuWorkflow {
         out["security"] = securityNote()
         // Several assistants (§28.3): absent otherwise, so the page is unchanged.
         if let assistants = assistantsStatus() { out["assistants"] = assistants }
-        // Phone app (experimental): absent with the switch off, so the page is unchanged.
+        // Phone app (PHONE_MENU_DEFAULT_ON_PLAN §3.3): always present, except
+        // on another assistant's settings page (a pointer there).
         if let phone = phoneStatus() { out["phone"] = phone }
         if MenuChild.active {
             out["menu_child"] = true
@@ -1056,6 +1057,18 @@ final class MenuWorkflow {
             return snapshot.freeSearchOn
                 ? (true, L("Key removed. Briglia searches for free with Parallel.", "Chiave rimossa. Briglia cerca gratis con Parallel."))
                 : (true, L("Key removed. Web search is off (free search is switched off).", "Chiave rimossa. La ricerca web è disattivata (la ricerca gratuita è spenta)."))
+
+        case "phone_switch":
+            // PHONE_MENU_DEFAULT_ON_PLAN §3.3: the saved choice, through the
+            // settings writer like free search. It takes effect at the next
+            // start of Briglia; the page says how.
+            guard env.phone.enabled(), let on = body["on"] as? Bool else { return (false, nil) }
+            try checkpoint()
+            let result = await env.apply(["phone_app": ["enabled": on]], checkpoint)
+            try checkpoint()
+            await reload()
+            guard result["ok"] as? Bool == true else { return (false, applyError(result)) }
+            return (true, nil)
 
         case "freesearch":
             let on = body["on"] as? Bool ?? true

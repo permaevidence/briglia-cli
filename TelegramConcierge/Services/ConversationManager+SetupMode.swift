@@ -168,7 +168,7 @@ extension ConversationManager {
     /// The fixed reply, appended to history and sent to the message's
     /// channel (a phone's answer is never handed to Telegram).
     func answerSetupExchange(to userMessage: Message) {
-        let text = SetupModeText.reply()
+        let text = SetupModeText.reply(phoneOn: setupTextPhoneOn)
         messages.append(Message(role: .assistant, content: text))
         saveConversation()
         Self.setupRepliesForTesting += 1
@@ -325,11 +325,20 @@ extension ConversationManager {
 
     // MARK: Surfaces (§1.6)
 
+    /// Whether the setup-mode texts mention the app (PHONE_MENU_DEFAULT_ON_PLAN
+    /// §3.2): the switch on in this process and a phone known to be paired.
+    /// A key or an open pairing code is not a paired phone; a list that is
+    /// not known is not one either.
+    var setupTextPhoneOn: Bool {
+        guard PhoneExperiment.isEnabled(), let phones = pairedPhoneEntries() else { return false }
+        return !phones.isEmpty
+    }
+
     /// `/status`'s first line(s), or nil in an ordinary full mode.
     func runModeStatusLines() -> [String]? {
         switch runMode {
         case .setup:
-            return [SetupModeText.statusSetupLine()]
+            return [SetupModeText.statusSetupLine(phoneOn: setupTextPhoneOn)]
         case .starting:
             return ["⏳ An AI provider was just set: Briglia is starting its AI work."]
         case .full:

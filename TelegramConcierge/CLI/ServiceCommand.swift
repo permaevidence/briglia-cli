@@ -29,7 +29,7 @@ enum AgentServiceSupport {
     /// crash, SIGINT for Briglia's own graceful shutdown path, and a PATH that
     /// resolves the ada binary's own directory first (self-upgrade swaps the
     /// binary in place there).
-    static func userUnitText(adaPath: String, home: String, phone: Bool = PhoneExperiment.isEnabled()) -> String {
+    static func userUnitText(adaPath: String, home: String) -> String {
         let binDir = (adaPath as NSString).deletingLastPathComponent
         return """
         [Unit]
@@ -40,7 +40,7 @@ enum AgentServiceSupport {
         ExecStart="\(adaPath)" daemon
         WorkingDirectory=\(home)
         Environment="HOME=\(home)"
-        Environment="PATH=\(binDir):/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"\(phoneUnitLine(phone))
+        Environment="PATH=\(binDir):/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
         Restart=always
         RestartSec=5
         KillSignal=SIGINT
@@ -52,14 +52,73 @@ enum AgentServiceSupport {
         """
     }
 
-    /// (Experimental phone channel, plan §13 and §27 row 21.) The switch
-    /// of the phone app, written into a unit when the unit is installed
-    /// by a process that has it on: a service started by systemd does not
-    /// inherit the shell's environment as a re-executed process does.
-    /// Without the switch nothing is added and the unit's text is what it
-    /// always was, byte for byte.
-    static func phoneUnitLine(_ on: Bool) -> String {
-        on ? "\nEnvironment=\"\(PhoneExperiment.key)=1\"" : ""
+    /// The line 0.2.62–0.2.73 wrote into a unit installed with
+    /// `BRIGLIA_EXPERIMENTAL_PHONE=1` (plan §13, §27 row 21). Never written
+    /// since the switch became a setting (PHONE_MENU_DEFAULT_ON_PLAN §3.7):
+    /// in a unit it forces the app on whatever the setting says.
+    static let legacyPhoneUnitLine = "Environment=\"\(PhoneExperiment.key)=1\""
+
+    /// The installed units that still carry `legacyPhoneUnitLine` (doctor).
+    static func unitsForcingPhone(home: String = FileManager.default.homeDirectoryForCurrentUser.path) -> [String] {
+        [userUnitDirectory(home: home) + "/" + userUnitName, templateUnitPath(home: home)].filter { path in
+            (try? String(contentsOfFile: path, encoding: .utf8))?.contains(legacyPhoneUnitLine) == true
+        }
+    }
+
+    /// The systemctl steps after a unit was written (or found unchanged) and
+    /// `daemon-reload` ran (PHONE_MENU_DEFAULT_ON_PLAN §3.7). `enable --now`
+    /// does not restart a unit that is already active, so a changed unit
+    /// never reached a running daemon: a changed, active unit is restarted.
+    static func installSteps(oldText: String?, newText: String, wasActive: Bool, unit: String) -> [[String]] {
+        if let oldText, oldText != newText, wasActive {
+            return [["--user", "enable", unit], ["--user", "restart", unit]]
+        }
+        return [["--user", "enable", "--now", unit]]
+    }
+
+    typealias Runner = (_ executable: String, _ args: [String]) -> (status: Int32, output: String)
+
+    /// Writes `text` to `unitPath` when it differs, reloads systemd and runs
+    /// `installSteps` (PHONE_MENU_DEFAULT_ON_PLAN §3.7). Every step's status
+    /// is checked; the first failure stops with its output. A failure after
+    /// the new text was written prints the exact command that applies it: a
+    /// second install then finds the text unchanged and does not restart.
+    /// Returns whether every step succeeded, and whether the unit changed.
+    static func applyUnit(unitPath: String, text: String, unit: String, runner: Runner) -> (ok: Bool, changed: Bool) {
+        let oldText = try? String(contentsOfFile: unitPath, encoding: .utf8)
+        let wasActive = runner("systemctl", ["--user", "is-active", unit]).output == "active"
+        let changed = oldText != text
+        if changed {
+            do {
+                try FileManager.default.createDirectory(
+                    atPath: (unitPath as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+                try text.write(toFile: unitPath, atomically: true, encoding: .utf8)
+                print("  ✔ wrote \(unitPath)")
+            } catch {
+                print("  ✖ could not write \(unitPath): \(error.localizedDescription)")
+                return (false, false)
+            }
+        } else {
+            print("  ✔ \(unitPath) is up to date")
+        }
+        let reload = runner("systemctl", ["--user", "daemon-reload"])
+        guard reload.status == 0 else {
+            print("  ✖ systemctl --user daemon-reload failed: \(reload.output)")
+            print("    (no systemd user session? On a headless box, log in once or reboot.)")
+            if changed, wasActive { print("    Then apply the new unit with: systemctl --user daemon-reload && systemctl --user restart \(unit)") }
+            return (false, changed)
+        }
+        let steps = installSteps(oldText: oldText, newText: text, wasActive: wasActive, unit: unit)
+        for step in steps {
+            let result = runner("systemctl", step)
+            guard result.status == 0 else {
+                print("  ✖ systemctl \(step.joined(separator: " ")) failed: \(result.output)")
+                if changed, wasActive { print("    The unit was updated but the running service still uses the old one. Apply it with: systemctl --user restart \(unit)") }
+                return (false, changed)
+            }
+        }
+        print(steps.count == 2 ? "  ✔ \(unit) restarted with the new unit" : "  ✔ \(unit) enabled and started")
+        return (true, changed)
     }
 
     // MARK: Extra assistants (MULTI_ASSISTANT_PLAN §4.2)
@@ -73,7 +132,7 @@ enum AgentServiceSupport {
     /// environment: an older binary then fails to parse instead of acting on
     /// default's data, §13). While assistants are experimental the unit also
     /// carries the experimental switch.
-    static func templateUnitText(adaPath: String, home: String, phone: Bool = PhoneExperiment.isEnabled()) -> String {
+    static func templateUnitText(adaPath: String, home: String) -> String {
         let binDir = (adaPath as NSString).deletingLastPathComponent
         return """
         [Unit]
@@ -85,7 +144,7 @@ enum AgentServiceSupport {
         WorkingDirectory=\(home)
         Environment="HOME=\(home)"
         Environment="PATH=\(binDir):/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-        Environment="\(AssistantProfile.experimentalKey)=1"\(phoneUnitLine(phone))
+        Environment="\(AssistantProfile.experimentalKey)=1"
         Restart=always
         RestartSec=5
         KillSignal=SIGINT
@@ -105,31 +164,53 @@ enum AgentServiceSupport {
     /// Install (or refresh) the template and enable `briglia@<profile>`.
     static func installExtraService(_ profile: String) -> Bool {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let unitDir = userUnitDirectory(home: home)
         guard PlatformBinary.find("systemctl") != nil else {
             print("  ✖ systemctl not found — this system doesn't run systemd.")
             return false
         }
-        do {
-            try FileManager.default.createDirectory(atPath: unitDir, withIntermediateDirectories: true)
-            try templateUnitText(adaPath: adaExecutablePath(), home: home)
-                .write(toFile: templateUnitPath(home: home), atomically: true, encoding: .utf8)
-            print("  ✔ wrote \(templateUnitPath(home: home))")
-        } catch {
-            print("  ✖ could not write the unit template: \(error.localizedDescription)")
+        guard installExtraUnit(profile, adaPath: adaExecutablePath(), home: home, others: AssistantProfile.listExtras().filter { $0 != profile }, runner: run) else {
             return false
         }
-        var step = run("systemctl", ["--user", "daemon-reload"])
-        guard step.status == 0 else { print("  ✖ systemctl --user daemon-reload failed: \(step.output)"); return false }
-        step = run("systemctl", ["--user", "enable", "--now", extraUnitName(profile)])
-        guard step.status == 0 else { print("  ✖ enable --now failed: \(step.output)"); return false }
-        print("  ✔ \(extraUnitName(profile)) enabled and started")
         if !lingerEnabled() {
             print("  ⚠ linger is off — enable it once from the default assistant (`briglia service install`) or: sudo loginctl enable-linger \(NSUserName())")
         }
         return true
     }
 
+    #endif
+
+    /// The unit part of `installUserService`, with its runner injected
+    /// (selftests): writes the unit when it changed and restarts an active
+    /// service that runs the old one (PHONE_MENU_DEFAULT_ON_PLAN §3.7).
+    static func installUserUnit(adaPath: String, home: String, runner: Runner,
+                                environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
+        if PhoneAppSwitch.forced(environment) != nil {
+            print("  ℹ The phone app is a setting now (on by default; briglia menu → Phone app, or briglia phone on|off): \(PhoneExperiment.key) is no longer written into the service.")
+        }
+        return applyUnit(unitPath: userUnitDirectory(home: home) + "/" + userUnitName,
+                         text: userUnitText(adaPath: adaPath, home: home), unit: userUnitName, runner: runner).ok
+    }
+
+    /// The template part of `installExtraService`, with its runner injected
+    /// (selftests). When the shared template changed, the other active
+    /// instances keep their old environment until systemd restarts them: a
+    /// later install for them finds the text unchanged, and `/restart`
+    /// re-executes in place. Their exact restart commands are printed.
+    static func installExtraUnit(_ profile: String, adaPath: String, home: String, others: [String], runner: Runner) -> Bool {
+        let result = applyUnit(unitPath: templateUnitPath(home: home), text: templateUnitText(adaPath: adaPath, home: home),
+                               unit: extraUnitName(profile), runner: runner)
+        guard result.ok else { return false }
+        if result.changed {
+            let active = others.filter { runner("systemctl", ["--user", "is-active", extraUnitName($0)]).output == "active" }
+            if !active.isEmpty {
+                print("  ⚠ The shared unit template changed. These assistants keep the old one until they are restarted:")
+                for other in active { print("    systemctl --user restart \(extraUnitName(other))") }
+            }
+        }
+        return true
+    }
+
+    #if os(Linux)
     /// Disable `briglia@<profile>`; the template (machine-wide) is removed
     /// only when no other extra's unit is still enabled.
     static func uninstallExtraService(_ profile: String, others: [String]) {
@@ -266,37 +347,11 @@ enum AgentServiceSupport {
     /// sudo instead (setup-api reports it as `linger_command`).
     static func installUserService(interactiveSudoFallback: Bool = true) -> Bool {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let adaPath = adaExecutablePath()
-        let unitDir = userUnitDirectory(home: home)
-        let unitPath = unitDir + "/" + userUnitName
-
         guard PlatformBinary.find("systemctl") != nil else {
             print("  ✖ systemctl not found — this system doesn't run systemd.")
             return false
         }
-        do {
-            try FileManager.default.createDirectory(
-                atPath: unitDir, withIntermediateDirectories: true)
-            try userUnitText(adaPath: adaPath, home: home)
-                .write(toFile: unitPath, atomically: true, encoding: .utf8)
-            print("  ✔ wrote \(unitPath)")
-        } catch {
-            print("  ✖ could not write \(unitPath): \(error.localizedDescription)")
-            return false
-        }
-
-        var step = run("systemctl", ["--user", "daemon-reload"])
-        if step.status != 0 {
-            print("  ✖ systemctl --user daemon-reload failed: \(step.output)")
-            print("    (no systemd user session? On a headless box, log in once or reboot.)")
-            return false
-        }
-        step = run("systemctl", ["--user", "enable", "--now", userUnitName])
-        guard step.status == 0 else {
-            print("  ✖ enable --now failed: \(step.output)")
-            return false
-        }
-        print("  ✔ service enabled and started")
+        guard installUserUnit(adaPath: adaExecutablePath(), home: home, runner: run) else { return false }
 
         // Linger: without it, the user's systemd session — and Briglia with it —
         // only exists while logged in, and nothing starts at boot.
@@ -614,6 +669,22 @@ struct ServiceSelftest: AsyncParsableCommand {
         check("user unit: path with spaces stays quoted",
               spaced.contains("ExecStart=\"/opt/my tools/ada\" daemon"))
 
+        check("user unit: never carries the phone switch (a setting now)",
+              !unit.contains(PhoneExperiment.key))
+
+        // 1b. Install steps (PHONE_MENU_DEFAULT_ON_PLAN §3.7): a changed,
+        // active unit is restarted; otherwise enable --now as before.
+        let u = AgentServiceSupport.userUnitName
+        check("install steps: first install → enable --now",
+              AgentServiceSupport.installSteps(oldText: nil, newText: "a", wasActive: false, unit: u) == [["--user", "enable", "--now", u]])
+        check("install steps: unchanged and active → enable --now only (no restart)",
+              AgentServiceSupport.installSteps(oldText: "a", newText: "a", wasActive: true, unit: u) == [["--user", "enable", "--now", u]])
+        check("install steps: changed and active → enable, then restart",
+              AgentServiceSupport.installSteps(oldText: "a", newText: "b", wasActive: true, unit: u) == [["--user", "enable", u], ["--user", "restart", u]])
+        check("install steps: changed and inactive → enable --now",
+              AgentServiceSupport.installSteps(oldText: "a", newText: "b", wasActive: false, unit: u) == [["--user", "enable", "--now", u]])
+        try installerChecks(check)
+
         // 2. Wakelock unit text.
         let wl = AgentServiceSupport.wakelockUnitText()
         check("wakelock unit: gated on the sysfs interface",
@@ -660,5 +731,75 @@ struct ServiceSelftest: AsyncParsableCommand {
         print(failures == 0 ? "\nservice selftest: all checks passed"
                             : "\nservice selftest: \(failures) FAILED")
         if failures > 0 { throw ExitCode(1) }
+    }
+}
+
+extension ServiceSelftest {
+    /// The installers with a fake systemctl and a temporary unit directory
+    /// (PHONE_MENU_DEFAULT_ON_PLAN §3.7, §4.3): which calls each case makes,
+    /// a failing restart reported as a failure (and a retry that then finds
+    /// the text unchanged), and the per-instance commands for the other
+    /// active assistants when the shared template changed.
+    func installerChecks(_ check: (String, Bool) -> Void) throws {
+        let fm = FileManager.default
+        let home = fm.temporaryDirectory.appendingPathComponent("briglia-service-installer-\(UUID().uuidString)").path
+        try fm.createDirectory(atPath: home, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(atPath: home) }
+        final class Fake {
+            var calls: [[String]] = []
+            var active: Set<String> = []
+            var failing: [String]? = nil
+            func run(_ executable: String, _ args: [String]) -> (status: Int32, output: String) {
+                calls.append(args)
+                if args.count == 3, args[1] == "is-active" { return (active.contains(args[2]) ? 0 : 3, active.contains(args[2]) ? "active" : "inactive") }
+                if let failing, args == failing { return (1, "Job failed") }
+                return (0, "")
+            }
+            var actions: [[String]] { calls.filter { !($0.count == 3 && $0[1] == "is-active") } }
+        }
+        let unit = AgentServiceSupport.userUnitName
+        let path = AgentServiceSupport.userUnitDirectory(home: home) + "/" + unit
+        let binary = home + "/bin/briglia"
+
+        let first = Fake()
+        let ok1 = AgentServiceSupport.installUserUnit(adaPath: binary, home: home, runner: first.run, environment: [:])
+        check("installer: first install writes the unit, reloads, enable --now",
+              ok1 && fm.fileExists(atPath: path)
+                && first.actions == [["--user", "daemon-reload"], ["--user", "enable", "--now", unit]])
+
+        let same = Fake(); same.active = [unit]
+        let ok2 = AgentServiceSupport.installUserUnit(adaPath: binary, home: home, runner: same.run, environment: [:])
+        check("installer: unchanged unit of a running service → no restart",
+              ok2 && same.actions == [["--user", "daemon-reload"], ["--user", "enable", "--now", unit]])
+
+        // A unit left by 0.2.62–0.2.73 with the phone line, the service running.
+        let legacy = AgentServiceSupport.userUnitText(adaPath: binary, home: home)
+            .replacingOccurrences(of: "Restart=always", with: AgentServiceSupport.legacyPhoneUnitLine + "\nRestart=always")
+        try legacy.write(toFile: path, atomically: true, encoding: .utf8)
+        check("doctor: a unit with the old phone line is found (it forces the app on)",
+              AgentServiceSupport.unitsForcingPhone(home: home) == [path])
+        let changed = Fake(); changed.active = [unit]
+        let ok3 = AgentServiceSupport.installUserUnit(adaPath: binary, home: home, runner: changed.run, environment: [PhoneExperiment.key: "1"])
+        let rewritten = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
+        check("doctor: after the install no unit forces the app", AgentServiceSupport.unitsForcingPhone(home: home).isEmpty)
+        check("installer: a changed unit of a running service (the old phone line) is rewritten without the line and the service restarted",
+              ok3 && !rewritten.contains(PhoneExperiment.key)
+                && changed.actions == [["--user", "daemon-reload"], ["--user", "enable", unit], ["--user", "restart", unit]])
+
+        try legacy.write(toFile: path, atomically: true, encoding: .utf8)
+        let failing = Fake(); failing.active = [unit]; failing.failing = ["--user", "restart", unit]
+        let ok4 = AgentServiceSupport.installUserUnit(adaPath: binary, home: home, runner: failing.run, environment: [:])
+        let retry = Fake(); retry.active = [unit]
+        _ = AgentServiceSupport.installUserUnit(adaPath: binary, home: home, runner: retry.run, environment: [:])
+        check("installer: a failing restart is a failure; a retry finds the text unchanged and does not restart (hence the printed recovery command)",
+              !ok4 && retry.actions == [["--user", "daemon-reload"], ["--user", "enable", "--now", unit]])
+
+        let extra = Fake(); extra.active = [AgentServiceSupport.extraUnitName("b"), AgentServiceSupport.extraUnitName("c")]
+        let ok5 = AgentServiceSupport.installExtraUnit("a", adaPath: binary, home: home, others: ["b", "c", "d"], runner: extra.run)
+        let template = (try? String(contentsOfFile: AgentServiceSupport.templateUnitPath(home: home), encoding: .utf8)) ?? ""
+        check("installer: an extra's first template install → enable --now for it, the other active instances are only asked (never restarted)",
+              ok5 && !template.contains(PhoneExperiment.key)
+                && extra.actions == [["--user", "daemon-reload"], ["--user", "enable", "--now", AgentServiceSupport.extraUnitName("a")]]
+                && !extra.calls.contains { $0.count >= 2 && $0[1] == "restart" })
     }
 }
