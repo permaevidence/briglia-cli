@@ -592,7 +592,7 @@ BREAKS = [
     ("F1 a file that cannot be read is an absent one", "PM10", COMMAND,
      "        guard let data = try? Data(contentsOf: url) else { return .unreadable }\n",
      "        guard let data = try? Data(contentsOf: url) else { return .absent }\n", "sim"),
-    ("F2 the tools run without the switch", "PM1", COMMAND, "        guard PhoneExperiment.isEnabled() else {\n", "        guard true else {\n", "sim"),
+    ("F2 the tools run without the switch", "PM1", COMMAND, "        guard PhoneExperiment.forcedOn() else {\n", "        guard true else {\n", "sim"),
     ("F3 the device key is readable by others", "PM7", COMMAND,
      "to: keyFile, mode: 0o600)", "to: keyFile, mode: 0o644)", "sim"),
     ("F4 the chat is not kept across a restart", "PM6", COMMAND,

@@ -167,22 +167,65 @@ extension PhoneManagerLab {
                     && SetupAPICore.phoneAppStatus(.older)["running"] == nil
                     && (SetupAPICore.phoneAppStatus(.state(saved))["running"] as? [String: Any])?["enabled"] as? Bool == true)
 
-        // PS6: the other evidence terms (a key, a key that cannot be read,
-        // the environment's =0 with a key, files only).
+        // PS6: each other evidence term on its own (round-1 finding 3): no
+        // live link, no phone file, no release mark, no environment force.
         await manager.stopPhoneLink()
-        let withKey = manager.hasPhoneEvidence
         let goodKey = KeychainHelper.load(key: KeychainHelper.phoneLinkKeyKey)
+        for name in Self.phoneFiles { try? FileManager.default.removeItem(at: StoragePaths.dataRoot.appendingPathComponent(name)) }
+        let isolated = manager.phoneLink == nil && PhoneDoctor.filesOnDisk().isEmpty && manager.phoneCarriersReleasedThrough == nil
+            && ProcessInfo.processInfo.environment[PhoneExperiment.key] == nil
+        let withKey = manager.hasPhoneEvidence
         try? KeychainHelper.save(key: KeychainHelper.phoneLinkKeyKey, value: "not a key")
         let malformed = manager.hasPhoneEvidence
         setenv(PhoneExperiment.key, "0", 1)
         let forcedOffEvidence = manager.hasPhoneEvidence
         unsetenv(PhoneExperiment.key)
         try? KeychainHelper.delete(key: KeychainHelper.phoneLinkKeyKey)
+        let control = manager.hasPhoneEvidence
+        try? Data("{}".utf8).write(to: StoragePaths.dataRoot.appendingPathComponent(Self.phoneFiles[0]))
         let filesOnly = manager.hasPhoneEvidence && !PhoneDoctor.filesOnDisk().isEmpty
+        try? FileManager.default.removeItem(at: StoragePaths.dataRoot.appendingPathComponent(Self.phoneFiles[0]))
         if let goodKey { try? KeychainHelper.save(key: KeychainHelper.phoneLinkKeyKey, value: goodKey) }
-        log.check("PS6c phone evidence: a key, a key that cannot be read, the environment's =0 with a key, and phone files alone each count; switching off never removes evidence",
-                  withKey && malformed && forcedOffEvidence && filesOnly,
-                  "key \(withKey) malformed \(malformed) forced off \(forcedOffEvidence) files \(filesOnly)")
+        log.check("PS6c phone evidence, each term alone (no link, no phone file, no release mark, no environment force): a key counts, a key that cannot be read counts, the environment's =0 with a malformed key still counts, a readable store without a key does not; phone files alone count",
+                  isolated && withKey && malformed && forcedOffEvidence && !control && filesOnly,
+                  "isolated \(isolated) key \(withKey) malformed \(malformed) forced off \(forcedOffEvidence) control \(control) files \(filesOnly)")
+
+        // PS10: the owner cannot be asked: only a lock known to be free is
+        // "not running" (round-1 finding 2).
+        PhoneOwner.requestForTesting = { _ in throw OwnerSocket.Failure.unavailable }
+        PhoneOwner.leaseProbeForTesting = { .free }
+        let free = PhoneOwner.ask()
+        PhoneOwner.leaseProbeForTesting = { .held }
+        let held = PhoneOwner.ask()
+        PhoneOwner.leaseProbeForTesting = { .unknown("ELOOP") }
+        let unknown = PhoneOwner.ask()
+        PhoneOwner.requestForTesting = { _ in throw OwnerSocket.Failure.nack("unknown request type") }
+        let older = PhoneOwner.ask()
+        PhoneOwner.requestForTesting = nil
+        PhoneOwner.leaseProbeForTesting = nil
+        func name(_ a: PhoneOwner.Answer) -> String { switch a { case .state: "state"; case .notRunning: "notRunning"; case .older: "older"; case .noAnswer: "noAnswer"; case .unknown: "unknown" } }
+        log.check("PS10 an owner that cannot be asked: a free lock is not running, a held one did not answer, a lock that cannot be examined is unknown (never \"not running\"), an unknown request type is an older Briglia",
+                  name(free) == "notRunning" && name(held) == "noAnswer" && name(unknown) == "unknown" && name(older) == "older"
+                    && !PhoneOwner.statusWords(unknown).contains("not running") && SetupAPICore.phoneAppStatus(unknown)["owner"] as? String == "unknown",
+                  "\(name(free)) \(name(held)) \(name(unknown)) \(name(older))")
+
+        // PS2: started with "false" saved and a phone key: no link, the
+        // surface says unavailable, the owner state says off from the store.
+        try? KeychainHelper.delete(key: KeychainHelper.phoneAppEnabledKey)
+        PhoneAppSwitch.resetForTesting()
+        PhoneAppSwitch.storedReaderForTesting = { "false" }
+        PhoneAppSwitch.initialize()
+        PhoneAppSwitch.storedReaderForTesting = nil
+        let connectionsBefore = await relay?.currentStats().connections ?? -1
+        let offManager = await h.freshManager()
+        await transportPause(1.0)
+        let connectionsAfter = await relay?.currentStats().connections ?? -1
+        let offRunning = offManager.phoneSwitchState()["running"] as? [String: Any] ?? [:]
+        log.check("PS2 started with off saved and a phone key in the store: no phone link, no channel, no relay dialled; the surface says unavailable; the owner's state says off, from the store",
+                  KeychainHelper.load(key: KeychainHelper.phoneLinkKeyKey) != nil && offManager.phoneLink == nil && offManager.channels[.phone] == nil
+                    && connectionsBefore == connectionsAfter && offManager.phoneStatus()["available"] as? Bool == false
+                    && offRunning["on"] as? Bool == false && offRunning["source"] as? String == "stored",
+                  "\(offRunning) connections \(connectionsBefore)→\(connectionsAfter)")
         try? KeychainHelper.delete(key: KeychainHelper.phoneAppEnabledKey)
         PhoneAppSwitch.resetForTesting()
     }
