@@ -1,0 +1,180 @@
+import Foundation
+#if canImport(Glibc)
+import Glibc
+#else
+import Darwin
+#endif
+
+// MARK: - M1b: self-test harness (§7.4), worker groups and their recovery (§4.1)
+
+extension PacksHarness {
+    func runSelfTestHarness() {
+        run("selftest harness") {
+            try withServer { s in
+                use([try toolPin("st", server: s, selfTest: PackSelfTestSpec(timeoutSeconds: 20, steps: [.init(argv: ["bin/st", "hello"], stdoutContains: ["ok hello"])]))])
+                let ok = try install("st")
+                check("TB75", "self-test: a passing self-test publishes, its result in .complete", ok.outcome == .installed
+                      && PackStore.marker(PackGenRef(pin: ref("st"), generation: 1))?.selfTest.result == "passed", outcome(ok))
+                use([try toolPin("sf", server: s, script: "#!/bin/sh\necho token=abc123 >&2\nexit 3\n",
+                                 selfTest: PackSelfTestSpec(timeoutSeconds: 20, steps: [.init(argv: ["bin/sf"])]))])
+                let bad = try install("sf")
+                check("TB76", "self-test: a failing step is step selftest, its exit code and a redacted stderr tail, nothing published",
+                      bad.report?.step == .selftest && bad.report?.details["exit_code"] == "3" && bad.report?.details["stderr_tail"]?.contains("abc123") == false
+                      && PackStore.generations(of: ref("sf")).isEmpty && attemptLeftovers("sf").isEmpty, outcome(bad))
+                use([try toolPin("sh", server: s, script: "#!/bin/sh\nexec sleep 300\n", selfTest: PackSelfTestSpec(timeoutSeconds: 2, steps: [.init(argv: ["bin/sh"])]))])
+                let t0 = Date()
+                let hang = try install("sh")
+                check("TB77", "self-test: a hang (e.g. at a prompt) fails at its deadline and its group is gone",
+                      hang.report?.step == .selftest && hang.report?.details["reason"]?.contains("did not finish") == true
+                      && Date().timeIntervalSince(t0) < 15 && attemptLeftovers("sh").isEmpty, outcome(hang))
+                use([try toolPin("so", server: s, selfTest: PackSelfTestSpec(timeoutSeconds: 20, steps: [.init(argv: ["bin/so"], stdoutContains: ["never printed"])]))])
+                let out = try install("so")
+                check("TB78", "self-test: missing expected output fails", out.report?.cause == .selftest_failed, outcome(out))
+            }
+        }
+    }
+
+    /// A pack whose self-test leaves `started` in its scratch and then
+    /// sleeps (optionally forking a child first): a running worker to kill.
+    func sleeperPin(_ id: String, server s: PacksHTTPServer, script: String) throws -> PackPin {
+        try toolPin(id, server: s, script: script,
+                    selfTest: PackSelfTestSpec(timeoutSeconds: 120, steps: [.init(argv: ["bin/\(id)", "{scratch}"])]))
+    }
+
+    func scratchOf(_ id: String) -> URL? {
+        guard let a = attempt(id) else { return nil }
+        return PackRecovery.scratchDir(ref(id), attemptId: a.attemptId).appendingPathComponent("selftest")
+    }
+
+    func runWorkers() {
+        run("workers") {
+            try withServer { s in
+                use([try sleeperPin("wk", server: s, script: "#!/bin/sh\ntouch \"$1/started\"\nexec sleep 300\n")])
+                let (p, out) = try startInstallChild("wk")
+                let started = waitFor(30) { scratchOf("wk").map { RuntimeFS.kind($0.appendingPathComponent("started").path) != .absent } ?? false }
+                let a = attempt("wk")
+                let g = a?.workerGroups.last
+                check("TB79", "workers: each step is recorded {pgid, leader pid+start, step} before it runs", started && g?.step == "selftest-0"
+                      && g?.leaderStart == RuntimeProcessIdentity.startTime(pid: g?.leaderPid ?? -1), "\(String(describing: a))")
+                let supervisorGroup = a?.supervisor.map { getpgid($0.pid) } ?? -1
+                check("TB80", "workers: the leader leads its own group, apart from the supervisor's",
+                      g.map { getpgid($0.leaderPid) == $0.pgid && $0.pgid == $0.leaderPid && $0.pgid != supervisorGroup } == true)
+                if let sup = a?.supervisor { kill(sup.pid, SIGKILL) }
+                _ = childResult(p, out)
+                let lockFree: Bool = {
+                    if case .acquired(let l) = PackInstallLock.acquire(ref("wk"), timeout: 2) { l.release(); return true }
+                    return false
+                }()
+                check("TB81", "workers: the install lock is not inherited (free while the orphaned worker lives)",
+                      lockFree && g.map { kill($0.leaderPid, 0) == 0 } == true)
+                guard case .acquired(let lock) = PackInstallLock.acquire(ref("wk"), timeout: 2) else { throw PackStoreError("lock") }
+                let rec = PackRecovery.recover(lock)
+                lock.release()
+                check("TB82", "recovery: a recorded leader alive with its start time → its group is killed and confirmed gone, then cleanup",
+                      rec.kind == .clean && rec.killedGroups == [g?.pgid ?? -2] && g.map { PackProcessTable.groupGone($0.pgid) == true } == true
+                      && attemptLeftovers("wk").isEmpty && PackStore.generations(of: ref("wk")).isEmpty, "\(rec)")
+                // Supervisor death before the gate opens: the worker never runs.
+                use([try sleeperPin("wg", server: s, script: "#!/bin/sh\ntouch \"$1/started\"\nexec sleep 300\n")])
+                let gate = try install("wg", env: ["BRIGLIA_PACK_TEST_CRASH": "worker-recorded-selftest-0"])
+                let ran = scratchOf("wg").map { RuntimeFS.kind($0.appendingPathComponent("started").path) != .absent } ?? false
+                let gg = attempt("wg")?.workerGroups.last
+                check("TB83", "workers: a supervisor that dies before release leaves a worker that never runs",
+                      gate.outcome == .failed && !ran && gg.map { g in waitFor(10) { PackProcessTable.groupGone(g.pgid) == true } } == true, outcome(gate))
+                guard case .acquired(let l2) = PackInstallLock.acquire(ref("wg"), timeout: 2) else { throw PackStoreError("lock") }
+                let rec2 = PackRecovery.recover(l2)
+                l2.release()
+                check("TB84", "recovery: groups already gone need no signal; the attempt is cleaned", rec2.kind == .clean && rec2.killedGroups.isEmpty
+                      && attemptLeftovers("wg").isEmpty, "\(rec2)")
+            }
+        }
+    }
+
+    func recoverNow(_ id: String) -> PackRecoveryOutcome? {
+        guard case .acquired(let l) = PackInstallLock.acquire(ref(id), timeout: 5) else { return nil }
+        defer { l.release() }
+        return PackRecovery.recover(l)
+    }
+
+    func runWorkerRecovery() {
+        run("worker recovery") {
+            try withServer { s in
+                // Post-record descendant: leader and supervisor die, a child stays.
+                use([try sleeperPin("wd", server: s, script: "#!/bin/sh\nsleep 300 &\necho $! > \"$1/child\"\ntouch \"$1/started\"\nexec sleep 300\n")])
+                let (p, out) = try startInstallChild("wd")
+                _ = waitFor(30) { scratchOf("wd").map { RuntimeFS.kind($0.appendingPathComponent("started").path) != .absent } ?? false }
+                let a = attempt("wd")
+                let child = scratchOf("wd").flatMap { try? String(contentsOf: $0.appendingPathComponent("child"), encoding: .utf8) }
+                    .flatMap { Int32($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? -1
+                if let sup = a?.supervisor { kill(sup.pid, SIGKILL) }
+                if let g = a?.workerGroups.last { kill(g.leaderPid, SIGKILL) }
+                _ = childResult(p, out)
+                usleep(300_000)
+                let rec = recoverNow("wd")
+                var survivorsOK = false
+                if case .survivors(let list)? = rec?.kind {
+                    survivorsOK = list.contains { $0.pid == child && $0.ppid > 0 && !$0.command.isEmpty && $0.start > 0 }
+                }
+                check("TB85", "recovery: leader gone, member present → survivors_unconfirmed (pid, parent, start, command), never signalled",
+                      survivorsOK && kill(child, 0) == 0, "\(String(describing: rec))")
+                check("TB86", "recovery: with survivors nothing is deleted and the report says what to check",
+                      attempt("wd") != nil && rec?.report?.userAction?.contains("kill -TERM \(child)") == true && rec?.report?.userMustAct == true)
+                kill(child, SIGKILL)
+                _ = waitFor(5) { kill(child, 0) != 0 }
+                let rec2 = recoverNow("wd")
+                check("TB87", "recovery: once the group is gone the next recovery cleans", rec2?.kind == .clean && attemptLeftovers("wd").isEmpty, "\(String(describing: rec2))")
+                // Leader present at entry, exits on SIGTERM leaving a child: no SIGKILL (r7-1).
+                let lateFile = group.appendingPathComponent("late").path
+                var wt = try sleeperPin("wt", server: s, script: "#!/bin/sh\nexec 2>/dev/null >/dev/null\ntrap 'sleep 300 & echo $! > \"$2\"; exit 0' TERM\ntouch \"$1/started\"\nwhile :; do sleep 1; done\n")
+                wt.selfTest = PackSelfTestSpec(timeoutSeconds: 120, steps: [.init(argv: ["bin/wt", "{scratch}", lateFile])])
+                use([wt])
+                let (p2, out2) = try startInstallChild("wt")
+                _ = waitFor(30) { scratchOf("wt").map { RuntimeFS.kind($0.appendingPathComponent("started").path) != .absent } ?? false }
+                if let sup = attempt("wt")?.supervisor { kill(sup.pid, SIGKILL) }
+                _ = childResult(p2, out2)
+                let rec3 = recoverNow("wt")
+                let late = (try? String(contentsOfFile: lateFile, encoding: .utf8))
+                    .flatMap { Int32($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? -1
+                var t = false
+                if case .survivors(let l)? = rec3?.kind { t = l.contains { $0.pid == late } }
+                check("TB88", "recovery: a leader that exits after SIGTERM leaving a child → survivors_unconfirmed, no SIGKILL",
+                      t && kill(late, 0) == 0, "\(String(describing: rec3)) late=\(late)")
+                if late > 0 { kill(late, SIGKILL) }
+                _ = waitFor(5) { recoverNow("wt")?.kind == .clean }
+                try runPgidReuse()
+            }
+        }
+    }
+
+    /// The recorded group's number now belongs to an unrelated group whose
+    /// leader identity differs: recovery kills nothing.
+    func runPgidReuse() throws {
+        guard let sh = PacksRun.spawnGroup(["/bin/sh", "-c", "sleep 300 & exit 0"]) else { throw PackStoreError("spawn") }
+        var st: Int32 = 0
+        waitpid(sh, &st, 0)
+        let fake = PackPinRef(pack: "reuse", version: "1.0", digest: String(repeating: "c", count: 64))
+        guard case .acquired(let lock) = PackInstallLock.acquire(fake, timeout: 2) else { throw PackStoreError("lock") }
+        defer { lock.release() }
+        _ = try PackStore.allocateGeneration(lock, attemptId: "reuse")
+        try PackSupervisorRecords.appendWorker(lock, .init(pgid: sh, leaderPid: sh, leaderStart: 12345, step: "extract"))
+        let members = PackProcessTable.liveMembers(of: sh) ?? []
+        let rec = PackRecovery.recover(lock)
+        var ok = false
+        if case .survivors = rec.kind { ok = true }
+        check("TB89", "PGID reuse: the group's leader is gone (foreign members remain) → nothing killed, survivors reported",
+              ok && !members.isEmpty && members.allSatisfy { kill($0.pid, 0) == 0 }, "\(rec)")
+        guard let leader = PacksRun.spawnGroup(["/bin/sleep", "300"]) else { throw PackStoreError("spawn") }
+        var a = try PackStore.attempt(fake)!
+        a.workerGroups = [.init(pgid: leader, leaderPid: leader, leaderStart: (RuntimeProcessIdentity.startTime(pid: leader) ?? 0) &+ 7, step: "extract")]
+        try PackFS.writeJSON(a, PackStorePaths.pinFile(fake, "attempt.json"))
+        let rec2 = PackRecovery.recover(lock)
+        var ok2 = false
+        if case .survivors = rec2.kind { ok2 = true }
+        check("TB90", "PGID reuse: a live process with the pid but another start time is never signalled", ok2 && kill(leader, 0) == 0, "\(rec2)")
+        a.bootId = "another-boot"
+        try PackFS.writeJSON(a, PackStorePaths.pinFile(fake, "attempt.json"))
+        let rec3 = PackRecovery.recover(lock)
+        check("TB91", "recovery: a different boot id counts every group as gone (nothing signalled)", rec3.kind == .clean && kill(leader, 0) == 0, "\(rec3)")
+        for m in members { kill(m.pid, SIGKILL) }
+        kill(leader, SIGKILL); waitpid(leader, &st, 0)
+    }
+}

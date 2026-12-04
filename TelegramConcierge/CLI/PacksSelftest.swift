@@ -151,6 +151,7 @@ final class PacksHarness {
         runRecovery()
         runRecords()
         runRoundOne()
+        runM1b()
     }
 
     // MARK: Children (cross-process and crash cases)
@@ -319,6 +320,8 @@ enum PacksSelftestOps {
             print("READY"); fflush(stdout)
             sleep(120)
             lock.release()
+        case "install":
+            install(pack ?? "")
         case "hold-use":
             guard case .admitted(let lease) = PackStore.admit(pack ?? "", table: table) else { print("NOT-ADMITTED"); throw ExitCode(5) }
             print("READY"); fflush(stdout)
