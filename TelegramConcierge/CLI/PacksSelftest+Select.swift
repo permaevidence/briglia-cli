@@ -7,16 +7,32 @@ import Darwin
 
 extension PacksHarness {
     func runSelection() {
-        run("publication and selection") {
+        run("marker placement") {
+            // Publication by hand (no fixture clean-up afterwards), so a
+            // misplaced marker shows here as an assertion, not a setup error.
             let a = PacksFixture.pin("alpha", "1.0")
             table.pins = [a]
-            let g1 = try PacksFixture.install(a)
-            let dir = PackStorePaths.genDir(g1.pin, 1)
+            let r = PacksFixture.ref(a)
+            guard case .acquired(let lock) = PackInstallLock.acquire(r) else { setupFailed("mp-lock", "busy"); return }
+            let (n, dir) = try PackStore.allocateGeneration(lock, attemptId: "placement")
+            try FileManager.default.createDirectory(at: dir.appendingPathComponent("bin"), withIntermediateDirectories: true)
+            try Data("hello".utf8).write(to: dir.appendingPathComponent("bin/alpha"))
+            try PackStore.publish(lock, marker: PackCompleteMarker(pack: "alpha", version: "1.0", pinDigest: r.digest, generation: n,
+                                                                   platform: PacksFixture.platform.rawValue,
+                                                                   members: PacksFixture.defaultMembers("alpha"),
+                                                                   selfTest: .init(result: "passed", seconds: 0.1), publishedAt: Date()))
+            lock.release()
+            let g1 = PackGenRef(pin: r, generation: n)
             let inside = PackFS.names(in: dir)
             check("TC13", "publication: payload read-only, .complete and .use beside it (not inside), marker valid",
                   !PacksFixture.hasWriteBit(dir) && inside == ["bin"]
                     && RuntimeFS.kind(dir.path + ".complete") == .regular && RuntimeFS.kind(dir.path + ".use") == .regular
                     && PackStore.marker(g1)?.pinDigest == g1.digest, "\(inside)")
+        }
+        run("publication and selection") {
+            let a = PacksFixture.pin("alpha", "1.0")
+            table.pins = [a]
+            let g1 = try PacksFixture.install(a)
             guard case .acquired(let lock) = PackInstallLock.acquire(g1.pin) else { setupFailed("pub-lock", "busy"); return }
             let again = PackCompleteMarker(pack: "alpha", version: "1.0", pinDigest: g1.digest, generation: 1, platform: "x",
                                            members: [], selfTest: .init(result: "passed"), publishedAt: Date())
@@ -75,7 +91,8 @@ extension PacksHarness {
         try? PackFS.writeJSON(PackRemovingMarker(pid: 1, processStart: nil, startedAt: Date()), PackStorePaths.genSidecar(g2.pin, 2, "removing"))
         let removing = PackStore.isReady("alpha", table: table)
         try? PackFS.unlinkFile(PackStorePaths.genSidecar(g2.pin, 2, "removing"))
-        check("TC21", "a fresh readiness check rejects a .removing generation", !removing.isReady, "\(removing)")
+        // g1 retired, g2 removing, g3 a collision: the canonical selector has nothing.
+        check("TC21", "a fresh readiness check rejects a .removing generation (and picks no other)", removing == .notInstalled, "\(removing)")
         try? PackFS.write(Data("x".utf8), to: PackStorePaths.pinFile(g2.pin, "refused"))
         let refused = PackStore.isReady("alpha", table: table)
         try? PackFS.unlinkFile(PackStorePaths.pinFile(g2.pin, "refused"))

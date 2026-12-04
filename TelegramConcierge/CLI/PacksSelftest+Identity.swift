@@ -57,8 +57,27 @@ extension PacksHarness {
             let evil = PacksFixture.pin("evil", "1.0")
             var refused = false
             if case .failed = PackInstallLock.acquire(PacksFixture.ref(evil)) { refused = true }
-            check("TC6", "a pack folder that is a symlink is refused (no redirect out of the store)",
-                  refused && PackFS.names(in: outside).isEmpty)
+            // A store file replaced by a link out of the store: never followed.
+            let gamma = PacksFixture.pin("gamma", "1.0")
+            let gref = PacksFixture.ref(gamma)
+            let victim = outside.appendingPathComponent("victim.txt")
+            try Data("untouched".utf8).write(to: victim)
+            var linkRefused = false
+            if case .acquired(let gl) = PackInstallLock.acquire(gref) {
+                try FileManager.default.createSymbolicLink(at: PackStorePaths.pinFile(gref, "generation"), withDestinationURL: victim)
+                do { _ = try PackStore.allocateGeneration(gl, attemptId: "x") } catch { linkRefused = true }
+                gl.release()
+            }
+            // A write whose final path is a link (no read before it): only containment stops it.
+            try FileManager.default.createDirectory(at: PackStorePaths.pinnedDir, withIntermediateDirectories: true)
+            try FileManager.default.createSymbolicLink(at: PackStore.ownPinnedURL(), withDestinationURL: victim)
+            var recordRefused = false
+            do { try PackStore.writePinnedRecord(table: table, selections: [:]) } catch { recordRefused = true }
+            try FileManager.default.removeItem(at: PackStore.ownPinnedURL())
+            linkRefused = linkRefused && recordRefused
+            check("TC6", "a pack folder or a store file that is a symlink is refused (no redirect out of the store)",
+                  refused && linkRefused && (try? String(contentsOf: victim, encoding: .utf8)) == "untouched"
+                    && PackFS.names(in: outside) == ["victim.txt"])
             // Seams (§11.2)
             setenv("BRIGLIA_PACK_TEST_FREE_BYTES", "5", 1)
             let env = ProcessInfo.processInfo.environment

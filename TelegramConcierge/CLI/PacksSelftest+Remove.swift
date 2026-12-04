@@ -16,14 +16,18 @@ extension PacksHarness {
             guard case .acquired(let busyLock) = PackInstallLock.acquire(g1.pin) else { setupFailed("rm-lock", "busy"); return }
             let r1 = PackStore.remove("alpha", oldOnly: false, table: table)
             busyLock.release()
+            check("TC31", "removal refuses with busy_in_use while the install lock is held, deleting nothing",
+                  r1.items.count == 1 && refusedCause(r1.items[0].outcome) == .busy_in_use && PacksFixture.snapshot() == before,
+                  "\(r1.items)")
             // A consumer's admission lock.
-            guard case .admitted(let lease) = PackStore.admit("alpha", table: table) else { setupFailed("rm-admit", "not admitted"); return }
+            guard case .admitted(let lease) = PackStore.admit("alpha", table: table) else {
+                check("TC31", "a consumer can still be admitted after the refused removal", false); return
+            }
             let r2 = PackStore.remove("alpha", oldOnly: false, table: table)
             lease.release()
-            check("TC31", "removal refuses with busy_in_use while the install lock or a .use lock is held, deleting nothing",
-                  r1.items.count == 1 && refusedCause(r1.items[0].outcome) == .busy_in_use
-                    && r2.items.count == 1 && refusedCause(r2.items[0].outcome) == .busy_in_use
-                    && PacksFixture.snapshot() == before, "\(r1.items) \(r2.items)")
+            check("TC31", "removal refuses with busy_in_use while a .use lock is held, deleting nothing",
+                  r2.items.count == 1 && refusedCause(r2.items[0].outcome) == .busy_in_use
+                    && PacksFixture.snapshot() == before, "\(r2.items)")
             let g2 = try PacksFixture.install(a)
             guard case .acquired(let rl) = PackInstallLock.acquire(g1.pin) else { setupFailed("rm-ret", "busy"); return }
             try PackStore.retire(rl, generation: 1, replacedBy: 2)

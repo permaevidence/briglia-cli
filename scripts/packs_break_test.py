@@ -30,9 +30,9 @@ PATHS, LOCKS, STORE, INST, ADM, REC, STAT, REM = (T + "PackStorePaths.swift", T 
 
 # (id, label, witness check, selftest group filter, file, [(old, new)])
 MUTATIONS = [
-    ("P1", ".complete written inside the payload", "TC13", "publication", INST,
-     [('try PackFS.writeJSON(marker, URL(fileURLWithPath: base + ".complete"))',
-       'try PackFS.writeJSON(marker, dir.appendingPathComponent(".complete"))')]),
+    ("P1", ".complete written inside the payload", "TC13", "marker placement", INST,
+     [("        try PackFS.makeReadOnly(dir)\n", "        try PackFS.writeJSON(marker, dir.appendingPathComponent(\".complete\"))\n        try PackFS.makeReadOnly(dir)\n"),
+      ('        try PackFS.writeJSON(marker, URL(fileURLWithPath: base + ".complete"))\n', "")]),
     ("P2", "an automatic deletion path (status deletes old generations)", "TC47", "no automatic", STAT,
      [("        let gens = classify(table: table, pruneDeadRecords: true)\n",
        "        let gens = classify(table: table, pruneDeadRecords: true)\n"
@@ -94,7 +94,7 @@ MUTATIONS = [
     ("P23", "a pin collision is selected (full digest not compared)", "TC17", "publication", STORE,
      [("generations(of: ref).filter { $0.selectable && $0.marker?.pinDigest == ref.digest }",
        "generations(of: ref).filter { $0.selectable }")]),
-    ("P24", "the payload is not made read-only", "TC13", "publication", INST,
+    ("P24", "the payload is not made read-only", "TC13", "marker placement", INST,
      [("        try PackFS.makeReadOnly(dir)\n", "")]),
     ("P25", "allocation overwrites an unrecovered attempt", "TC9", "generation allocation", INST,
      [("        if let stale = try unrecoveredAttempt(ref) {\n            throw PackStoreError(\"install attempt",
