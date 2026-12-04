@@ -1,0 +1,163 @@
+import Foundation
+#if os(macOS)
+
+// MARK: - HTML→PDF on macOS: engine choice and the tool result (§26.4, §27)
+
+struct HTMLPDFResult: Codable, Equatable, Sendable {
+    var ok: Bool
+    /// "chrome" or "webkit"; nil when nothing printed.
+    var engine: String?
+    var engineVersion: String?
+    /// Why WebKit was used (or why nothing printed).
+    var reason: String?
+    var pdf: String?
+    var pages: Int?
+    var limitations: [String]?
+    /// `render_isolation_unavailable`, `render_unavailable`,
+    /// `user_app_needs_first_open`, `timeout`, `render_failed`, `bad_request`.
+    var error: String?
+    var cause: String?
+    var detail: String?
+    var at: Date?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, engine, reason, pdf, pages, limitations, error, cause, detail, at
+        case engineVersion = "engine_version"
+    }
+}
+
+/// Inputs to the engine decision, gathered once per render.
+struct HTMLPDFFacts: Equatable {
+    enum ChromeState: Equatable {
+        case notInstalled
+        case notProven(version: String)
+        case selfTestFailed(version: String, why: String)
+        case admitted(MacAppCandidate)
+    }
+    var chrome: ChromeState
+    var webkitBuild: String?
+    var webkitAdmitted: Bool
+}
+
+enum HTMLPDFDecision: Equatable {
+    case chrome(MacAppCandidate)
+    case webkit(reason: String)
+    case refuse(reason: String)
+}
+
+enum HTMLPDFRender {
+    /// Chrome first whenever it is admitted; WebKit only where Chrome would
+    /// be refused for isolation reasons or is not available (§27.1); and
+    /// WebKit itself only when admitted (§27.3).
+    static func decide(_ f: HTMLPDFFacts) -> HTMLPDFDecision {
+        let why: String
+        switch f.chrome {
+        case .admitted(let c): return .chrome(c)
+        case .notInstalled: why = "Chrome not installed yet"
+        case .notProven(let v): why = "Chrome \(v) not yet checked by Briglia"
+        case .selfTestFailed(let v, let w): why = "Chrome \(v) self-test failed: \(w)"
+        }
+        guard f.webkitAdmitted else {
+            return .refuse(reason: "\(why); WebKit \(f.webkitBuild ?? "(unknown build)") not yet checked by Briglia")
+        }
+        return .webkit(reason: why)
+    }
+
+    /// Chrome's state: detection, the proven list, then the cached or a
+    /// fresh local self-test for this exact version, path and configuration.
+    static func chromeState(detected: MacAppCandidate?) -> HTMLPDFFacts.ChromeState {
+        guard let c = detected else { return .notInstalled }
+        let config = ChromeHTMLPDF.isolationConfigId
+        guard HTMLPDFProvenList.contains(.chrome, version: c.version, configId: config) else { return .notProven(version: c.version) }
+        if MacAppRecords.passingSelfTest(version: c.version, executable: c.executable, configId: config) != nil { return .admitted(c) }
+        switch ChromeSelfTest.run(c) {
+        case .passed(let rec):
+            try? PackFS.writeJSON(rec, MacAppRecords.chromeSelfTest)
+            return .admitted(c)
+        case .leaked(let tcp, let udp): return .selfTestFailed(version: c.version, why: "traffic left the browser (tcp \(tcp), udp \(udp))")
+        case .inconclusive(let w): return .selfTestFailed(version: c.version, why: "could not run (\(w))")
+        }
+    }
+
+    static func facts() -> HTMLPDFFacts {
+        let build = WebKitIsolation.build
+        return HTMLPDFFacts(chrome: chromeState(detected: MacAppDetector.cached(.chrome).selected), webkitBuild: build, webkitAdmitted: WebKitIsolation.admitted(build: build))
+    }
+
+    /// The whole request. `output` must not exist; the PDF is first written
+    /// inside a private run folder and then linked into place exclusively.
+    static func render(input: URL, output: URL, paper: String, facts: HTMLPDFFacts? = nil,
+                       webkitDeadline: TimeInterval = HTMLPDFRender.webkitDeadline) -> HTMLPDFResult {
+        func fail(_ error: String, _ cause: String? = nil, _ detail: String? = nil, engine: String? = nil, version: String? = nil, reason: String? = nil) -> HTMLPDFResult {
+            HTMLPDFResult(ok: false, engine: engine, engineVersion: version, reason: reason, error: error, cause: cause, detail: detail, at: Date())
+        }
+        guard RuntimeFS.kind(input.path) == .regular else { return fail("bad_request", "input_missing", input.path) }
+        guard RuntimeFS.kind(output.path) == .absent else { return fail("bad_request", "output_exists", output.path) }
+        guard RuntimeFS.kind(output.deletingLastPathComponent().path) == .directory else {
+            return fail("bad_request", "output_folder_missing", output.deletingLastPathComponent().path)
+        }
+        guard paper == "a4" || paper == "letter" else { return fail("bad_request", "paper", paper) }
+        let decision = decide(facts ?? self.facts())
+        let run = FileManager.default.temporaryDirectory.appendingPathComponent("briglia-html-pdf-\(UUID().uuidString)", isDirectory: true)
+        do { try PrivateStorage.ensureDirectory(run) } catch { return fail("render_failed", "run_folder", "\(error)") }
+        defer { ChromeHTMLPDF.removeRunFolder(run) }
+        let staged = run.appendingPathComponent("out.pdf")
+        var result: HTMLPDFResult
+        switch decision {
+        case .refuse(let reason):
+            result = fail("render_isolation_unavailable", nil, nil, reason: reason)
+        case .chrome(let c):
+            switch ChromeHTMLPDF.render(c, input: input, output: staged) {
+            case .pdf(let pages, _):
+                result = HTMLPDFResult(ok: true, engine: "chrome", engineVersion: c.version, pdf: output.path, pages: pages)
+            case .needsFirstOpen:
+                result = fail("user_app_needs_first_open", nil, "open Google Chrome once", engine: "chrome", version: c.version)
+            case .timedOut: result = fail("timeout", nil, nil, engine: "chrome", version: c.version)
+            case .failed(let why): result = fail("render_failed", nil, why, engine: "chrome", version: c.version)
+            }
+        case .webkit(let reason):
+            result = webkit(input: input, staged: staged, run: run, paper: paper, reason: reason, deadline: webkitDeadline)
+            result.pdf = result.ok ? output.path : nil
+        }
+        if result.ok {
+            // Exclusive: never replaces a file that appeared meanwhile.
+            if link(staged.path, output.path) != 0 {
+                result = fail("render_failed", "output_exists", "\(output.path): \(String(cString: strerror(errno)))",
+                              engine: result.engine, version: result.engineVersion, reason: result.reason)
+            }
+        }
+        result.at = Date()
+        if result.ok || result.engine != nil || result.error == "render_isolation_unavailable" {
+            try? PackFS.writeJSON(result, MacAppRecords.lastRender)
+        }
+        return result
+    }
+
+    static let webkitDeadline: TimeInterval = 60
+
+    /// Runs `__webkit-pdf` as the leader of its own process group, bounded
+    /// by the 60 s deadline (§27.2).
+    static func webkit(input: URL, staged: URL, run: URL, paper: String, reason: String,
+                       deadline: TimeInterval = HTMLPDFRender.webkitDeadline) -> HTMLPDFResult {
+        let me = (Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])).resolvingSymlinksInPath().path
+        var env = ProcessInfo.processInfo.environment
+        env["TMPDIR"] = run.path + "/"
+        let r = GroupProcess.run(me, ["__webkit-pdf", "--in", input.path, "--out", staged.path, "--paper", paper, "--run-dir", run.path],
+                                 env: env, cwd: run.path, deadline: deadline, outputDir: run)
+        let line = String(decoding: r.stdout, as: UTF8.self).split(separator: "\n").last.map(String.init) ?? ""
+        let obj = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any] ?? [:]
+        let version = obj["engine_version"] as? String ?? WebKitIsolation.build
+        if r.end == .timedOut {
+            return HTMLPDFResult(ok: false, engine: "webkit", engineVersion: version, reason: reason, error: "timeout")
+        }
+        guard obj["ok"] as? Bool == true, let pages = ChromeHTMLPDF.validPDF(staged) else {
+            let cause = obj["cause"] as? String ?? "helper_failed"
+            return HTMLPDFResult(ok: false, engine: "webkit", engineVersion: version, reason: reason,
+                                 error: cause == "no_gui_session" ? "render_unavailable" : "render_failed", cause: cause,
+                                 detail: (obj["detail"] as? String) ?? (line.isEmpty ? "\(r.end)" : nil))
+        }
+        return HTMLPDFResult(ok: true, engine: "webkit", engineVersion: version, reason: reason, pages: pages,
+                             limitations: WebKitIsolation.limitations)
+    }
+}
+#endif

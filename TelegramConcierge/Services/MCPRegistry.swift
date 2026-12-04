@@ -561,7 +561,18 @@ actor MCPRegistry {
             return (config.name, Entry(client: client, config: config, failed: true, failureReason: "disabled in mcp.json"))
         }
 
-        let env = Self.resolveEnvironment(for: config)
+        var env = Self.resolveEnvironment(for: config)
+        // Managed Browse on macOS: the verified browser is chosen here, at
+        // spawn time, in the runtime environment only (toolchain plan §26.4);
+        // the saved entry never changes.
+        if Self.isManagedBrowse(config) {
+            let browse = await ManagedBrowseRuntime.spawnEnvironment()
+            env = Self.managedBrowseEnvironment(base: env, runtime: browse.env)
+            if browse.detection != nil {
+                DebugTelemetry.log(.toolStart, summary: "mcp browse: \(config.name)",
+                                   detail: ManagedBrowseRuntime.describe(browse.detection))
+            }
+        }
         let resolved = Self.resolveExecutable(config: config)
         let client = MCPClient(config: resolved, resolvedEnvironment: env)
         // Owned before it is started: a terminal shutdown that lands while
@@ -659,6 +670,22 @@ actor MCPRegistry {
                 env[ref] = value
             }
         }
+        return env
+    }
+
+    /// Only the managed Playwright entry gets the runtime browser choice; an
+    /// edited or user-authored entry is left exactly as written.
+    nonisolated static func isManagedBrowse(_ config: MCPServerConfig) -> Bool {
+        if case .managed = ManagedPlaywright.shape(of: config, layout: ManagedPlaywright.Layout()) { return true }
+        return false
+    }
+
+    /// The runtime variables win over anything inherited or written in the
+    /// entry: the executable is the one detection verified, and the sandbox
+    /// is on (toolchain plan §26.4, §25.3 item 5).
+    nonisolated static func managedBrowseEnvironment(base: [String: String], runtime: [String: String]) -> [String: String] {
+        var env = base
+        for (k, v) in runtime { env[k] = v }
         return env
     }
 

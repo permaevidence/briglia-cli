@@ -24,6 +24,13 @@ struct AdaCLI: AsyncParsableCommand {
     /// before ArgumentParser or any storage/preferences static runs, then
     /// parse the remaining argv exactly as before.
     static func main() async {
+        #if os(macOS)
+        // The WebKit HTML→PDF helper (toolchain plan §27.2): dispatched
+        // before any assistant start-up; it never returns.
+        if CommandLine.arguments.count > 1, CommandLine.arguments[1] == "__webkit-pdf" {
+            WebKitPDFHelper.main(Array(CommandLine.arguments.dropFirst(2)))
+        }
+        #endif
         let arguments = ProfileBootstrap.run()
         // Member lease and entry protocol (MULTI_ASSISTANT_PLAN §4.4): before
         // ArgumentParser, before any command touches profile state.
@@ -63,7 +70,7 @@ struct AdaCLI: AsyncParsableCommand {
                       UpgradeCheck.self, UpdateCheckOnceCommand.self, UpdateNoticeSendOnceCommand.self, UpdateNoticeSelftest.self, ReleaseSecurityParseCommand.self,
                       LocalToolsSelftest.self, TestSignAdvisoryCommand.self, AdvisoryListParseCommand.self,
                       LocalToolsInventoryCommand.self, LocalToolsCheckOnceCommand.self, LocalToolsVersionCompareCommand.self,
-                      RetiredIntegrationsSelftest.self, PrivateRuntimeSelftest.self, PacksSelftest.self,
+                      RetiredIntegrationsSelftest.self, PrivateRuntimeSelftest.self, PacksSelftest.self, MacAppsSelftest.self, MacAppDetectCommand.self, HTMLPDFCommand.self,
                       ProfilesCommand.self, WorktreeCommand.self, BoardProbeCommand.self, Stage3ManagerCheckCommand.self, ProfileInitCommand.self, ProfileInfoCommand.self, ProfileIsolationSelftest.self,
                       ReleaseIdentityCommand.self, MultiAssistantSelftest.self, MindExportOfflineCommand.self, MemberProbeCommand.self, ManagedBotCommand.self, ManagedBotProbeCommand.self, Stage4Selftest.self, UpgradeReadinessCheckCommand.self, SharedLoginProbeCommand.self],
         defaultSubcommand: Chat.self
