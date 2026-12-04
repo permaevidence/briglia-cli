@@ -108,7 +108,7 @@ enum PackRecovery {
                 // after the group SIGKILL are complete on Linux, so the
                 // TERM phase ends early only on an atomic table or ESRCH.
                 if sig == SIGKILL || PackProcessTable.snapshotIsAtomic || (killpg(g.pgid, 0) != 0 && errno == ESRCH) {
-                    switch PackProcessTable.proveGone(g.pgid) {
+                    switch PackProcessTable.proveGone(g.pgid, afterGroupKill: sig == SIGKILL) {
                     case .gone: return .killed
                     case .unknown: last = unreadable(g.pgid)
                     case .live(let l): last = l
@@ -215,8 +215,13 @@ enum PackRecovery {
         if let why = resolveDiskImage(tmp, lock: lock, record: PackStorePaths.pinFile(ref, "attempt.json")) {
             // Park it: everything stays, the pin may try again.
             do {
+                // The CURRENT durable record: recovery's own detach workers
+                // were appended to it meanwhile and must stay owned (R3 C4).
+                guard let current = try PackStore.attempt(ref), current.attemptId == a.attemptId else {
+                    throw PackStoreError("the attempt record changed while it was being parked")
+                }
                 try PackFS.ensureDir(parkedDir(ref))
-                try PackFS.writeJSON(a, parkedDir(ref).appendingPathComponent("\(a.attemptId).json"))
+                try PackFS.writeJSON(current, parkedDir(ref).appendingPathComponent("\(a.attemptId).json"))
                 PackCancel.clearStale(lock, keepAttempt: nil)
                 try PackFS.unlinkFile(PackStorePaths.pinFile(ref, "attempt.json"))
             } catch {

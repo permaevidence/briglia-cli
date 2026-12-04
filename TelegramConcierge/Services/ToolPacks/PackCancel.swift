@@ -24,7 +24,9 @@ struct PackCancelRequest: Codable, Equatable, Sendable {
 }
 
 struct PackCancelAck: Codable, Equatable, Sendable {
-    enum State: String, Codable, Sendable { case accepted, stopped, survivorsUnconfirmed = "survivors_unconfirmed" }
+    /// `stopped_retained`: the supervisor stopped but kept the attempt (an
+    /// unresolved disk-image attach or a failed cleanup): nothing was removed.
+    enum State: String, Codable, Sendable { case accepted, stopped, stoppedRetained = "stopped_retained", survivorsUnconfirmed = "survivors_unconfirmed" }
     var state: State
     var pids: [Int32] = []
     var at: Date
@@ -83,6 +85,8 @@ enum PackCancel {
 
     enum WaitOutcome: Equatable {
         case stopped
+        /// Stopped, but its attempt was kept (nothing removed).
+        case stoppedRetained
         case survivorsUnconfirmed([Int32])
         /// No `stopped` within the timeout; the last acknowledgement seen.
         case pending(String)
@@ -103,6 +107,7 @@ enum PackCancel {
                 last = ack.state.rawValue
                 switch ack.state {
                 case .stopped: return done(.stopped)
+                case .stoppedRetained: return done(.stoppedRetained)
                 case .survivorsUnconfirmed: return done(.survivorsUnconfirmed(ack.pids))
                 case .accepted: break
                 }

@@ -331,7 +331,7 @@ final class PackSupervisorRun {
             return result
         }
         if let unresolved = PackRecovery.resolveDiskImage(scratch, lock: lock, record: PackStorePaths.pinFile(ref, "attempt.json")) {
-            finalAcks(.stopped, clear: false)
+            finalAcks(.stoppedRetained, clear: false)
             return fail(.unpack, .attach_unresolved, ["reason": unresolved],
                         userAction: "An interrupted disk-image install may still be completing. Restarting the Mac resolves it.")
         }
@@ -347,7 +347,7 @@ final class PackSupervisorRun {
                 result.refusalNotice = "Briglia refused a download of \(name): the file did not match its fingerprint twice. This can mean tampering or a network problem. Nothing was installed."
             }
         } catch {
-            finalAcks(.stopped, clear: false)
+            finalAcks(.stoppedRetained, clear: false)
             return fail(.unpack, .store_error, ["reason": "cleanup after \(failure.cause.rawValue) failed: \(error)"])
         }
         finalAcks(.stopped, clear: true)

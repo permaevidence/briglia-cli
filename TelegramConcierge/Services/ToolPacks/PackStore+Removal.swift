@@ -163,6 +163,10 @@ extension PackStore {
             case .stopped?, .alreadyComplete?:
                 if outcome == .stopped { items.append(.init(pack: pack, generation: label, outcome: .removed(freedBytes: 0))) }
                 continue
+            case .stoppedRetained?:
+                items.append(refused(.attach_unresolved, ["reason": "the install stopped but its attempt was kept (an unresolved disk-image attach or a failed cleanup)"],
+                                     "An interrupted disk-image install may still be completing. Restarting the Mac resolves it."))
+                continue
             case .survivorsUnconfirmed(let pids)?:
                 items.append(refused(.survivors_unconfirmed, ["pids": pids.map(String.init).joined(separator: " ")])); continue
             case .pending(let last)?:

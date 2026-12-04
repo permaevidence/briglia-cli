@@ -160,39 +160,22 @@ enum PackProcessTable {
 
     enum GroupState { case gone, live([PackProcessInfo]), unknown }
 
-    /// Proof that a group holds no live process (round-2 review, C1).
+    /// Proof that a group holds no live process (round-2/3 reviews, C1).
     /// ESRCH is proof; an unreadable table is unknown. A scan with no live
-    /// member is proof on an atomic table (macOS). On Linux it is proof
-    /// only when the group's zombies are the same non-empty set over three
-    /// scans spread over ≈ 1 s with no live member in any of them: a process
-    /// that persists is listed by a later scan, and a fork chain fast enough
-    /// to hide from every scan creates and exits processes, which changes
-    /// that set. An empty, non-ESRCH group is never proof there.
-    static func proveGone(_ pgid: Int32) -> GroupState {
+    /// member is proof only (a) on an atomic table (macOS), or (b) after a
+    /// group SIGKILL sent while we still owned the group number (the live
+    /// supervisor's unreaped leader, or recovery's verified live leader): no
+    /// member can fork after that signal, so the scans that follow are
+    /// complete. Otherwise, on Linux, only ESRCH proves it: a group that
+    /// still exists with nothing live listed stays unresolved.
+    static func proveGone(_ pgid: Int32, afterGroupKill: Bool = false) -> GroupState {
         if !(PackSeams.isDev && overrideTable != nil), killpg(pgid, 0) != 0 && errno == ESRCH { return .gone }
         guard let t = all() else { return .unknown }
-        let mine = t.filter { $0.pgid == pgid }
-        let live = mine.filter { !$0.zombie }
+        let live = t.filter { $0.pgid == pgid && !$0.zombie }
         if !live.isEmpty { return .live(live.map { var p = $0; p.command = commandLine($0.pid); return p }) }
-        if snapshotIsAtomic { return .gone }
-        let zombies = Set(mine.map(\.pid))
-        guard !zombies.isEmpty else {
-            return .live([PackProcessInfo(pid: pgid, ppid: 0, pgid: pgid, start: 0, zombie: false,
-                                          command: "(the group exists but no member could be listed)")])
-        }
-        for _ in 0..<3 {
-            usleep(350_000)
-            if killpg(pgid, 0) != 0 && errno == ESRCH { return .gone }
-            guard let t2 = all() else { return .unknown }
-            let m2 = t2.filter { $0.pgid == pgid }
-            let l2 = m2.filter { !$0.zombie }
-            if !l2.isEmpty { return .live(l2.map { var p = $0; p.command = commandLine($0.pid); return p }) }
-            if Set(m2.map(\.pid)) != zombies {
-                return .live([PackProcessInfo(pid: pgid, ppid: 0, pgid: pgid, start: 0, zombie: false,
-                                              command: "(the group changed while it was being checked)")])
-            }
-        }
-        return .gone
+        if snapshotIsAtomic || afterGroupKill { return .gone }
+        return .live([PackProcessInfo(pid: pgid, ppid: 0, pgid: pgid, start: 0, zombie: false,
+                                      command: "(the group still exists and its members cannot be proven gone on this system; restarting the computer ends it)")])
     }
 
     /// Our own child has exited but is not reaped yet (a zombie): its pid,
@@ -582,7 +565,7 @@ final class PackWorkerRunner {
         let end = Date().addingTimeInterval(Self.confirmWindow)
         var last: [PackProcessInfo] = unknown()
         repeat {
-            switch PackProcessTable.proveGone(pgid) {
+            switch PackProcessTable.proveGone(pgid, afterGroupKill: true) {
             case .gone: return []
             case .unknown: last = unknown()
             case .live(let l): last = l
