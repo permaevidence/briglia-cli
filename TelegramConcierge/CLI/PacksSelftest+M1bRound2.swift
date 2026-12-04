@@ -41,9 +41,12 @@ extension PacksHarness {
             let unreadable = PackProcessTable.proveGone(g)
             PackProcessTable.forceNonAtomicForTests = false
             PackProcessTable.overrideTable = { [z(g)] }
+            // The platform's own rule: proof on macOS's atomic table, never
+            // by scans alone on Linux (round-4 note 1).
             let atomic = PackProcessTable.proveGone(g)
+            let platformOK = PackProcessTable.snapshotIsAtomic ? isGone(atomic) : isLive(atomic)
             check("TB129", "proof: on a non-atomic table (Linux) a group that still exists is never proven gone by scans alone; after our own group SIGKILL, or on an atomic table, a scan without live members is proof",
-                  isLive(zombiesOnly) && isGone(afterKill) && isLive(empty) && isLive(lateLive) && isUnknown(unreadable) && isGone(atomic),
+                  isLive(zombiesOnly) && isGone(afterKill) && isLive(empty) && isLive(lateLive) && isUnknown(unreadable) && platformOK,
                   "\(zombiesOnly) \(afterKill) \(empty) \(lateLive) \(unreadable) \(atomic)")
             let q0 = Date()
             let q = PackQuery.run("/bin/sleep", ["30"], timeout: 0.5)
