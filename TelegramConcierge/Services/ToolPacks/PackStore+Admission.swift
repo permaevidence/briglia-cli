@@ -87,7 +87,7 @@ extension PackStore {
             if let prior = out[pack] {
                 guard prior.sel.gen == resolved.sel.gen else {
                     return depFailed(pack, resolved.sel.gen.pin,
-                                     "two packs need different versions of it (g\(prior.sel.gen.generation) and g\(resolved.sel.gen.generation))",
+                                     "two packs need different versions of it (\(prior.sel.gen.version)-\(prior.sel.gen.digest.prefix(16)) g\(prior.sel.gen.generation) and \(resolved.sel.gen.version)-\(resolved.sel.gen.digest.prefix(16)) g\(resolved.sel.gen.generation))",
                                      from: item.from)
                 }
                 continue
