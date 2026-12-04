@@ -251,6 +251,9 @@ def preflight(evidence=None):
             f.write(make_profile(decoy_read, decoy_write))
         r = subprocess.run(["/usr/bin/sandbox-exec", "-f", prof, "/usr/bin/true"], capture_output=True, text=True)
         row("J1 sandbox-exec applies a profile", r.returncode == 0, r.stderr.strip())
+        if r.returncode != 0:
+            print("✖ the sandbox cannot be applied in this session: nothing below could prove anything")
+            raise SystemExit(1)
         # Off-host numeric targets (§25.3 item 10). The jail's denial must
         # show as EPERM inside (the sandbox refused before any routing),
         # with an outside control that succeeds on this machine. IPv6 is
@@ -263,7 +266,7 @@ def preflight(evidence=None):
                 row(f"J4 {fam} {proto} control from outside reaches {host} (or this machine has no {fam} route)",
                     out_ok or no_route, out_d)
                 row(f"J5 {fam} {proto} to {host} from inside the jail (child process) is refused by the sandbox",
-                    (not in_ok) and DENIED in in_d, in_d)
+                    (not in_ok) and in_d.startswith("FAIL") and DENIED in in_d, in_d)
                 if no_route:
                     notes.append(f"{fam} {proto}: no route outside; denial shown by EPERM inside only")
         # Own non-loopback addresses count as localhost to the sandbox: the
