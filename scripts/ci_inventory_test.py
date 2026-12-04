@@ -1,36 +1,48 @@
 #!/usr/bin/env python3
-"""CI inventory test: nothing dropped, nothing weakened.
+"""CI inventory test v3: nothing dropped, nothing weakened, every move reviewed.
 
 The pre-split workflow (one Linux job, one macOS job) is frozen in
-scripts/fixtures/ci-inventory.json, recorded from an exact commit. This test
-re-derives that fixture from the commit itself (so it provably came from the
-pre-split file) and then checks the current .github/workflows/ci.yml:
+scripts/fixtures/ci-inventory.json, recorded from an exact commit and re-derived
+from that commit on every run; its reviewed amendments give the RECORDED state:
+exactly the steps the pre-v3 workflow ran, per platform.
 
-  * workflow keys exactly {name, on, jobs}; name and the raw `on:` text frozen;
-  * the five test jobs and the `CI complete` aggregator, with closed key sets,
-    exact runs-on/container, an exact setup prefix per job;
-  * per platform, the multiset of COMPLETE step mappings equals the frozen one
-    (every key: name, run/uses/with, env, shell, working-directory, if,
-    continue-on-error, timeout-minutes, ...), so nothing is lost, duplicated,
-    altered or moved to the other platform;
-  * `job-setup` amendments: a fixed extra setup step (e.g. host swap) that must
-    sit, exactly once and unchanged, right after the setup prefix (and the
-    inventory step) of every job of its platform, and on no other job;
-  * frozen relative order inside each job, and co-location of prerequisites
-    (build before its binary consumers, Playwright before the browser tests,
-    Linux smoke with Node, each artifact upload with and after its producer);
-  * the aggregator's exact structure, plus a behavioural truth table of its
-    script over 1,026 synthetic `needs` contexts;
-  * deliberate breaks: mutated copies of ci.yml (and of the fixture) must fail.
+v3 (CI_PUBLIC_ONLY_PLAN §9) maps that recorded state onto the release tier
+(.github/workflows/ci.yml) and the nightly tier (.github/workflows/nightly.yml)
+through scripts/fixtures/ci-tiers.json:
 
-The YAML is read by ONE small strict parser for exactly the subset ci.yml
-uses. Anything outside the subset is an error, never skipped.
+  * a tier map: one entry per recorded step (and per nested sub-command that
+    moves on its own), with its tiers (R, N or X), jobs, fast-list membership,
+    and its reason (n_reason a/b/c for N, x_reason A1..A7 for X);
+  * a closed list of reviewed transformations T1..T15: each changed step is the
+    exact `after` text of one transformation listed for that (entry, job) pair;
+    every other step is the recorded text, byte for byte;
+  * per job, the exact frozen header (name, runs-on, container, if,
+    continue-on-error, needs, permissions, outputs) and the exact ordered step
+    list; both workflows must equal that rendering key for key;
+  * named rules on top: the T8 job conditions, nightly tolerance, no
+    continue-on-error in the release tier, prerequisites (Build before its
+    binary consumers, Playwright before the browser test, uploads after their
+    producers), pinned smoke invocations per shard;
+  * the `CI complete` aggregator and the smoke-coverage step as exact templates
+    with frozen dependency ids, plus a bounded behavioural oracle of the
+    aggregator under `bash -e` (all success, each dependency failed/cancelled/
+    skipped, missing/extra key, malformed/empty input, 20 seeded multi-failures);
+  * the smoke shard map against the sections parsed from scripts/smoke_test.py,
+    no section reading another section's locals, and the selection controls
+    (release excludes the live row even with node/npm on PATH; nightly-live
+    fails without them and its report shows the section ran);
+  * the fast list tools/prepromote.sh runs (every row a real release command);
+  * the unit tests of the two CI checkers it freezes the invocation of
+    (scripts/smoke_coverage_test.py, scripts/nightly_summary_test.py);
+  * deliberate breaks: mutated copies of the workflows, the fixtures and the
+    shard map must each fail for the reason they break.
+
+The YAML is read by ONE small strict parser for exactly the subset the
+workflows use. Anything outside the subset is an error, never skipped.
 
 Modes:
   (no argument)            full check (CI mode)
-  --precheck               pre-split self-check: provenance + parser tests +
-                           the current ci.yml still equals the recorded one
-  --record COMMIT          (re)write the fixture from COMMIT:.github/workflows/ci.yml
+  --record COMMIT          (re)write the 0.2.58 fixture from COMMIT:.github/workflows/ci.yml
   --psych REF [REF ...]    one-time oracle comparison against Ruby Psych
                            (REF is a file path or COMMIT:PATH); not a CI path
 """
@@ -431,43 +443,8 @@ def verify_provenance(fixture):
 
 
 # ---------------------------------------------------------------------------
-# Checks on the new workflow
+# Recorded steps: the 0.2.58 inventory plus its reviewed amendments
 # ---------------------------------------------------------------------------
-
-LAYOUT = {
-    "linux-core": ("linux", ["checkout", "safe-directory", "deps", "node"]),
-    "linux-gates-a": ("linux", ["checkout", "safe-directory", "deps"]),
-    "linux-gates-b": ("linux", ["checkout", "safe-directory", "deps"]),
-    "macos-core": ("macos", ["checkout"]),
-    "macos-gates": ("macos", ["checkout"]),
-}
-CORE_JOBS = ("linux-core", "macos-core")
-AGG_ID = "ci-complete"
-AGG_NAME = "CI complete"
-INVENTORY_STEP = {
-    "name": "CI inventory (every pre-split step still runs, unchanged)",
-    "run": "python3 scripts/ci_inventory_test.py",
-}
-RESULTS = ("success", "failure", "cancelled", "skipped")
-# Build commands the prerequisite check recognises; which one each platform must use is
-# fixed by the frozen inventory plus its `replace` amendment (Linux: -j 2, macOS: plain).
-BUILD_RUNS = ("swift build", "swift build -j 2")
-
-
-def _strings(obj):
-    if isinstance(obj, str):
-        yield obj
-    elif isinstance(obj, dict):
-        for v in obj.values():
-            yield from _strings(v)
-    elif isinstance(obj, list):
-        for v in obj:
-            yield from _strings(v)
-
-
-def _mentions(step, needle):
-    return any(needle in s for s in _strings(step))
-
 
 def expected_tests(fixture, plat):
     exp = [canon(t) for t in fixture["platforms"][plat]["tests"]]
@@ -537,207 +514,600 @@ def job_setup_steps(fixture):
     return out
 
 
-def check_workflow(text, fixture, truth_cache=None):
-    """Return a list of human-readable errors (empty = pass)."""
-    try:
-        doc = parse_workflow(text)
-    except ParseError as e:
-        return [f"parse error: {e}"]
-    errors = []
-    if set(doc) != {"name", "on", "jobs"}:
-        errors.append(f"workflow keys must be exactly name/on/jobs, got {sorted(doc)}")
-    if doc.get("name") != fixture["workflow"]["name"]:
-        errors.append(f"workflow name {doc.get('name')!r} != frozen {fixture['workflow']['name']!r}")
-    if doc.get("on") != fixture["workflow"]["on_raw"]:
-        errors.append("raw `on:` text differs from the frozen text")
-    jobs = doc.get("jobs")
-    if not isinstance(jobs, dict):
-        return errors + ["jobs is not a mapping"]
-    want_ids = set(LAYOUT) | {AGG_ID}
-    if set(jobs) != want_ids:
-        errors.append(f"job ids {sorted(jobs)} != {sorted(want_ids)}")
 
-    setup_records = {plat: {s["id"]: s["step"] for s in fixture["platforms"][plat]["setup"]}
-                     for plat in ("linux", "macos")}
-    all_setup_canon = {canon(s) for recs in setup_records.values() for s in recs.values()}
-    placed = {"linux": [], "macos": []}  # (job, position-in-job, step)
-    node_jobs = []
-    try:
-        job_setup = job_setup_steps(fixture)
-    except (ValueError, KeyError) as e:
-        errors.append(f"fixture amendments invalid: {e}")
-        job_setup = {"linux": [], "macos": []}
-    job_setup_plat = {c: p for p, cs in job_setup.items() for c in cs}
+# ---------------------------------------------------------------------------
+# v3: tier map and closed transformation list (CI_PUBLIC_ONLY_PLAN §9)
+# ---------------------------------------------------------------------------
+# The recorded state is the 0.2.58 inventory above plus its reviewed
+# amendments: exactly the steps today's (pre-v3) workflow ran, per platform.
+# scripts/fixtures/ci-tiers.json maps EVERY recorded step (and the nested
+# sub-commands that move separately) to its tiers (R = ci.yml release jobs,
+# N = nightly.yml jobs, X = retired with a reason A1..A7), and freezes, per
+# job, the exact ordered step list. A step is either the recorded text
+# (identity) or the exact `after` text of a transformation T1..T15 listed for
+# that (entry, job) pair. Nothing else is accepted: both workflows must equal
+# the rendering of the fixture step for step, key for key.
 
-    for jid, (plat, prefix) in LAYOUT.items():
-        job = jobs.get(jid)
-        if not isinstance(job, dict):
-            errors.append(f"{jid}: missing or not a mapping")
-            continue
-        pf = fixture["platforms"][plat]
-        allowed = {"name", "runs-on", "container", "steps"} if plat == "linux" else {"name", "runs-on", "steps"}
-        if set(job) != allowed:
-            errors.append(f"{jid}: job keys {sorted(job)} != {sorted(allowed)}")
-        name = job.get("name")
-        if not isinstance(name, str) or not name or name == AGG_NAME:
-            errors.append(f"{jid}: job name {name!r} invalid (must be a non-empty string, not {AGG_NAME!r})")
-        if job.get("runs-on") != pf["runs_on"] or not isinstance(job.get("runs-on"), str):
-            errors.append(f"{jid}: runs-on {job.get('runs-on')!r} != frozen {pf['runs_on']!r}")
-        if plat == "linux" and (not isinstance(job.get("container"), str) or job.get("container") != pf["container"]):
-            errors.append(f"{jid}: container {job.get('container')!r} != frozen {pf['container']!r}")
-        steps = job.get("steps")
-        if not isinstance(steps, list) or not all(isinstance(s, dict) for s in steps):
-            errors.append(f"{jid}: steps must be a list of mappings")
-            continue
-        for k, sid in enumerate(prefix):
-            want = setup_records[plat][sid]
-            if k >= len(steps) or canon(steps[k]) != canon(want):
-                errors.append(f"{jid}: setup position {k} must be exactly the frozen {sid!r} step")
-        if "node" in prefix:
-            node_jobs.append(jid)
-        rest = list(enumerate(steps))[len(prefix):]
-        inv_count = 0
-        js_count = collections.Counter()
-        for pos, step in rest:
-            c = canon(step)
-            if c in all_setup_canon:
-                errors.append(f"{jid}: setup step outside the setup prefix at position {pos}: {step.get('name') or step.get('uses')}")
-                continue
-            if c == canon(INVENTORY_STEP):
-                inv_count += 1
-                continue
-            if c in job_setup_plat:
-                js_count[c] += 1
-                continue
-            placed[plat].append((jid, pos, step))
-        if jid in CORE_JOBS:
-            if inv_count != 1:
-                errors.append(f"{jid}: the inventory step must appear exactly once (found {inv_count})")
-            elif canon(steps[len(prefix)]) != canon(INVENTORY_STEP):
-                errors.append(f"{jid}: the inventory step must come right after the setup prefix")
-        elif inv_count:
-            errors.append(f"{jid}: inventory step only belongs in the core jobs")
-        for c, p2 in job_setup_plat.items():
-            nm = json.loads(c).get("name")
-            if p2 != plat and js_count[c]:
-                errors.append(f"{jid}: per-job setup step {nm!r} belongs only on {p2} jobs")
-            elif p2 == plat and js_count[c] != 1:
-                errors.append(f"{jid}: per-job setup step {nm!r} must appear exactly once (found {js_count[c]})")
-        start = len(prefix) + (1 if jid in CORE_JOBS else 0)
-        want = job_setup[plat]
-        if want and [canon(s) for s in steps[start:start + len(want)]] != want:
-            errors.append(f"{jid}: per-job setup steps must come right after the setup prefix"
-                          f"{' and the inventory step' if jid in CORE_JOBS else ''}, in amendment order")
+TIERS_PATH = os.path.join(ROOT, "scripts", "fixtures", "ci-tiers.json")
+SMOKE_PATH = os.path.join(ROOT, "scripts", "smoke_test.py")
+SHARDS_PATH = os.path.join(ROOT, "scripts", "fixtures", "smoke-shards.json")
+FLAKE_PATH = os.path.join(ROOT, "scripts", "fixtures", "flake-hunt.json")
+WORKFLOWS = {"ci": ".github/workflows/ci.yml", "nightly": ".github/workflows/nightly.yml"}
+AGG_ID = "ci-complete"
+AGG_NAME = "CI complete"
+COVERAGE_ID = "smoke-coverage"
+SUMMARY_ID = "nightly-summary"
+INVENTORY_STEP = {
+    "name": "CI inventory (every pre-split step still runs, unchanged)",
+    "run": "python3 scripts/ci_inventory_test.py",
+}
+# T8: the only job-level conditions (exact strings).
+IF_RELEASE = "vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispatch'"
+IF_RELEASE_ALWAYS = "always() && (vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispatch')"
+IF_NIGHTLY = "vars.CI_AUTORUN == 'true'"
+IF_NIGHTLY_ALWAYS = "always() && vars.CI_AUTORUN == 'true'"
+TRANSFORM_IDS = {f"T{i}" for i in range(1, 16)} - {"T8"}
+X_REASONS = {f"A{i}" for i in range(1, 8)}
+N_REASONS = {"a", "b", "c"}
+RESULTS = ("success", "failure", "cancelled", "skipped")
+BUILD_RUNS = ("swift build", "swift build -j 2")
+JOB_KEYS = {"name", "runs-on", "container", "if", "continue-on-error", "needs", "permissions", "outputs", "steps"}
 
+
+def load_tiers():
+    with open(TIERS_PATH, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def platform_of(job_header):
+    return "macos" if str(job_header.get("runs-on", "")).startswith("macos") else "linux"
+
+
+def recorded_steps(fixture):
+    """{entry key: step mapping} for every step the pre-v3 workflow ran."""
+    out = {}
     for plat in ("linux", "macos"):
-        try:
-            # frozen order = the recorded tests with in-place `replace` amendments applied
-            frozen = expected_tests(fixture, plat)
-            exp = collections.Counter(frozen)
-        except (ValueError, KeyError) as e:
-            errors.append(f"fixture amendments invalid: {e}")
-            continue
-        got = collections.Counter(canon(s) for _, _, s in placed[plat])
-        for c, n in (exp - got).items():
-            errors.append(f"{plat}: frozen step missing or altered ({n}x): {json.loads(c).get('name') or c}")
-        for c, n in (got - exp).items():
-            errors.append(f"{plat}: step not in the frozen inventory ({n}x): {json.loads(c).get('name') or c}")
-        # frozen relative order within each job
-        by_job = collections.defaultdict(list)
-        for jid, pos, step in placed[plat]:
-            by_job[jid].append((pos, step))
-        for jid, items in by_job.items():
-            idx = [frozen.index(canon(s)) for _, s in sorted(items, key=lambda t: t[0]) if canon(s) in frozen]
-            if idx != sorted(idx) or len(set(idx)) != len(idx):
-                errors.append(f"{jid}: test steps are not in their frozen relative order")
-        # prerequisites
-        builds = [(j, p) for j, p, s in placed[plat] if s.get("name") == "Build" and s.get("run") in BUILD_RUNS]
-        if len(builds) != 1:
-            errors.append(f"{plat}: expected exactly one Build step, found {len(builds)}")
+        for s in fixture["platforms"][plat]["setup"]:
+            out[f"{plat}:setup:{s['id']}"] = s["step"]
+        out[f"{plat}:inventory"] = INVENTORY_STEP
+        for c in expected_tests(fixture, plat):
+            st = json.loads(c)
+            key = f"{plat}:{st.get('name')}"
+            if key in out:
+                raise ValueError(f"two recorded steps named {key!r}")
+            out[key] = st
+    for c in job_setup_steps(fixture)["linux"]:
+        out["linux:job-setup:swap"] = json.loads(c)
+    return out
+
+
+def _render_template(tiers, name):
+    """The template's steps with every @PARAM@ in every string replaced."""
+    t = tiers["templates"][name]
+
+    def sub(o):
+        if isinstance(o, str):
+            for k, v in t["params"].items():
+                o = o.replace("@" + k + "@", v)
+            return o
+        if isinstance(o, dict):
+            return {k: sub(v) for k, v in o.items()}
+        if isinstance(o, list):
+            return [sub(v) for v in o]
+        return o
+    return sub(t["steps"])
+
+
+def render_job_steps(tiers, recorded, jid):
+    """The exact expected step list of one job, from the fixture layout."""
+    steps = []
+    for key in tiers["jobs"][jid]["layout"]:
+        entry = tiers["entries"][key]
+        spec = entry["jobs"][jid]
+        if "template" in spec:
+            steps.extend(_render_template(tiers, spec["template"]))
+        elif spec["transform"] == "identity":
+            steps.append(recorded[key])
         else:
-            bj, bp = builds[0]
-            for j, p, s in placed[plat]:
-                if _mentions(s, ".build/debug/briglia") and not (j == bj and p > bp):
-                    errors.append(f"{plat}: {s.get('name')!r} uses .build/debug/briglia but is not after Build in {bj}")
-        providers = [(j, p) for j, p, s in placed[plat] if "playwright install" in (s.get("run") or "")]
-        for j, p, s in placed[plat]:
-            run = s.get("run") or ""
-            if re.search(r"_browser_test\.py|browser_settings_test\.py", run):
-                if not any(pj == j and pp <= p for pj, pp in providers):
-                    errors.append(f"{plat}: browser step {s.get('name')!r} is not with/after a Playwright install step")
-        for j, p, s in placed[plat]:
-            uses = s.get("uses")
-            if isinstance(uses, str) and uses.startswith("actions/upload-artifact@"):
-                path = (s.get("with") or {}).get("path")
-                if not any(pj == j and pp < p and f"--save-reference {path}" in (ps.get("run") or "")
-                           for pj, pp, ps in placed[plat]):
-                    errors.append(f"{plat}: upload {s.get('name')!r} is not in the same job after the step producing {path!r}")
-            m = re.search(r"--save-reference (\S+)", s.get("run") or "")
-            if m:
-                if not any(pj == j and pp > p and isinstance(ps.get("uses"), str)
-                           and ps["uses"].startswith("actions/upload-artifact@")
-                           and (ps.get("with") or {}).get("path") == m.group(1)
-                           for pj, pp, ps in placed[plat]):
-                    errors.append(f"{plat}: {s.get('name')!r} produces {m.group(1)!r} but its upload is not later in the same job")
-        if plat == "linux":
-            smoke = [j for j, p, s in placed[plat] if s.get("name") == "Smoke test"]
-            if len(node_jobs) != 1 or smoke != node_jobs:
-                errors.append(f"linux: smoke {smoke} must be in the one job holding the Node setup {node_jobs}")
-
-    errors.extend(check_aggregator(jobs.get(AGG_ID), truth_cache))
-    return errors
+            steps.extend(spec["steps"])
+    return steps
 
 
-def check_aggregator(agg, truth_cache=None):
-    errors = []
-    if not isinstance(agg, dict):
-        return [f"{AGG_ID}: missing or not a mapping"]
-    if set(agg) != {"name", "runs-on", "if", "needs", "steps"}:
-        errors.append(f"{AGG_ID}: job keys {sorted(agg)} != [if, name, needs, runs-on, steps]")
-    if agg.get("name") != AGG_NAME:
-        errors.append(f"{AGG_ID}: name must be {AGG_NAME!r}")
-    if agg.get("runs-on") != "ubuntu-latest":
-        errors.append(f"{AGG_ID}: runs-on must be ubuntu-latest")
-    if agg.get("if") != "${{ always() }}":
-        errors.append(f"{AGG_ID}: job if must be exactly '${{{{ always() }}}}'")
-    needs = agg.get("needs")
-    if not isinstance(needs, list) or len(needs) != len(LAYOUT) or set(needs) != set(LAYOUT):
-        errors.append(f"{AGG_ID}: needs must be exactly the five test jobs, got {needs!r}")
-    steps = agg.get("steps")
-    if not isinstance(steps, list) or len(steps) != 1 or not isinstance(steps[0], dict):
-        return errors + [f"{AGG_ID}: must have exactly one step"]
-    step = steps[0]
-    if set(step) != {"name", "env", "run"}:
-        errors.append(f"{AGG_ID}: step keys {sorted(step)} != [env, name, run] (no if/shell/continue-on-error/...)")
-    if step.get("env") != {"NEEDS_JSON": "${{ toJSON(needs) }}"}:
-        errors.append(f"{AGG_ID}: step env must be exactly NEEDS_JSON: ${{{{ toJSON(needs) }}}}")
-    if not isinstance(step.get("run"), str):
-        return errors + [f"{AGG_ID}: step run must be a script"]
-    if errors:
-        return errors
-    return truth_table(step["run"], truth_cache)
+def check_tier_map(fixture, tiers):
+    """Consistency of the fixture itself (independent of the workflows)."""
+    errs = []
+    try:
+        recorded = recorded_steps(fixture)
+    except (ValueError, KeyError) as e:
+        return [f"recorded steps: {e}"], {}
+    entries, jobs = tiers.get("entries", {}), tiers.get("jobs", {})
+    wf_of = {j: h["workflow"] for j, h in jobs.items()}
+    # every recorded step has exactly one entry; nothing else claims to be recorded
+    for key in recorded:
+        if key not in entries:
+            errs.append(f"tier map: recorded step without a tier entry: {key}")
+    for key, e in entries.items():
+        base = key.split("#", 1)[0]
+        if key.startswith("new:"):
+            if e.get("new") is not True:
+                errs.append(f"tier map: {key}: a new entry must say new: true")
+        elif base not in recorded:
+            errs.append(f"tier map: {key}: no recorded step of that name")
+        elif "#" in key and e.get("parent") != base:
+            errs.append(f"tier map: {key}: nested entry must name its parent {base!r}")
+        allowed = {"tiers", "jobs", "fast", "n_reason", "x_reason", "setup", "new", "parent",
+                   "excluded_sections", "note"}
+        if set(e) - allowed:
+            errs.append(f"tier map: {key}: unknown keys {sorted(set(e) - allowed)}")
+        tiers_decl = e.get("tiers")
+        if not isinstance(tiers_decl, list) or not tiers_decl or not set(tiers_decl) <= {"R", "N", "X"} \
+                or ("X" in tiers_decl and tiers_decl != ["X"]):
+            errs.append(f"tier map: {key}: tiers must be a non-empty subset of R,N or exactly X")
+            continue
+        ej = e.get("jobs", {})
+        derived = sorted({"R" if wf_of.get(j) == "ci" else "N" for j in ej})
+        if any(j not in jobs for j in ej):
+            errs.append(f"tier map: {key}: unknown job(s) {sorted(j for j in ej if j not in jobs)}")
+        if tiers_decl == ["X"]:
+            if ej:
+                errs.append(f"tier map: {key}: a retired (X) step must not run in any job")
+            if e.get("x_reason") not in X_REASONS:
+                errs.append(f"tier map: {key}: X needs x_reason in A1..A7")
+        elif sorted(tiers_decl) != derived:
+            errs.append(f"tier map: {key}: declared tiers {sorted(tiers_decl)} but its jobs give {derived}")
+        if "N" in tiers_decl and not e.get("setup") and e.get("n_reason") not in N_REASONS:
+            errs.append(f"tier map: {key}: N needs n_reason a, b or c (§3)")
+        if "N" not in tiers_decl and "n_reason" in e:
+            errs.append(f"tier map: {key}: n_reason without N")
+        if "X" not in tiers_decl and "x_reason" in e:
+            errs.append(f"tier map: {key}: x_reason without X")
+        for jid, spec in ej.items():
+            t = spec.get("transform")
+            if "template" in spec:
+                if t not in ("T14", "T15") or spec["template"] not in tiers.get("templates", {}):
+                    errs.append(f"tier map: {key} in {jid}: unknown template")
+            elif t == "identity":
+                if key.startswith("new:") or "#" in key or "steps" in spec:
+                    errs.append(f"tier map: {key} in {jid}: identity needs a recorded step and no steps")
+            elif t in TRANSFORM_IDS:
+                pairs = tiers.get("transforms", {}).get(t, {}).get("pairs", [])
+                if [key, jid] not in pairs:
+                    errs.append(f"tier map: {key} in {jid}: transform {t} does not list this (entry, job) pair")
+                if not isinstance(spec.get("steps"), list) or not spec["steps"]:
+                    errs.append(f"tier map: {key} in {jid}: transform {t} needs exact after steps")
+            else:
+                errs.append(f"tier map: {key} in {jid}: transform {t!r} is not identity or T1..T15")
+            if jid in jobs and key not in jobs[jid].get("layout", []):
+                errs.append(f"tier map: {key} runs in {jid} but the job layout does not place it")
+    # closed transformation list: every listed pair exists
+    for t, spec in tiers.get("transforms", {}).items():
+        if t not in TRANSFORM_IDS:
+            errs.append(f"transforms: unknown id {t}")
+        for key, jid in spec.get("pairs", []):
+            if entries.get(key, {}).get("jobs", {}).get(jid, {}).get("transform") != t:
+                errs.append(f"transforms: {t} lists ({key}, {jid}) but that entry does not use it there")
+    # layouts reference entries that run there, each once
+    for jid, h in jobs.items():
+        lay = h.get("layout", [])
+        for key in lay:
+            if jid not in entries.get(key, {}).get("jobs", {}):
+                errs.append(f"job {jid}: layout places {key!r}, which has no step for this job")
+        for key in {k for k in lay if lay.count(k) > 1}:
+            errs.append(f"job {jid}: layout places {key!r} twice")
+    # the fast list (tools/prepromote.sh): every row is a real command of its entry in a release job
+    fast_entries = {k for k, e in entries.items() if e.get("fast")}
+    rows = tiers.get("fast_list", [])
+    if not rows:
+        errs.append("fast list: empty")
+    seen = set()
+    for r in rows:
+        if set(r) != {"id", "entry", "run"} or r["id"] in seen:
+            errs.append(f"fast list: malformed or duplicate row {r!r}")
+            continue
+        seen.add(r["id"])
+        e = entries.get(r["entry"], {})
+        if not e.get("fast"):
+            errs.append(f"fast list: {r['id']} names {r['entry']!r}, which is not marked fast")
+            continue
+        lines = set()
+        for jid in e.get("jobs", {}):
+            if tiers["jobs"].get(jid, {}).get("workflow") != "ci":
+                continue
+            for st in render_job_steps({**tiers, "jobs": {jid: {"layout": [r["entry"]]}}}, recorded, jid):
+                lines |= {ln.strip() for ln in str(st.get("run", "")).splitlines()}
+        if r["run"] not in lines:
+            errs.append(f"fast list: {r['id']}: {r['run']!r} is not a command of {r['entry']} in a release job")
+    for k in sorted(fast_entries - {r.get("entry") for r in rows}):
+        errs.append(f"fast list: entry {k} is marked fast but has no fast row")
+    return errs, recorded
 
 
-def _needs_cases():
-    jobs = list(LAYOUT)
-    for combo in itertools.product(RESULTS, repeat=len(jobs)):
-        yield "/".join(combo), {j: {"result": r, "outputs": {}} for j, r in zip(jobs, combo)}, all(r == "success" for r in combo)
-    missing = {j: {"result": "success", "outputs": {}} for j in jobs[:-1]}
-    yield "missing-key", missing, False
-    extra = {j: {"result": "success", "outputs": {}} for j in jobs}
-    extra["extra-job"] = {"result": "success", "outputs": {}}
-    yield "extra-key", extra, False
+def _job_header(job):
+    return {k: v for k, v in job.items() if k != "steps"}
 
 
-def truth_table(script, cache=None):
-    """Run the aggregator script exactly as GitHub runs a step with no `shell:`.
+def _first_diff(got, want):
+    for i, (g, w) in enumerate(zip(got, want)):
+        if canon(g) != canon(w):
+            return f"step {i + 1} ({w.get('name') or w.get('uses')!r}) differs"
+    if len(got) != len(want):
+        return f"{len(got)} steps, expected {len(want)}"
+    return "differs"
 
-    The aggregator sets no shell, so GitHub uses its default `bash -e {0}`
-    (no pipefail). Running it here with pipefail would let an edit such as
-    piping the script through `cat` pass this test yet go green in CI.
-    """
-    if cache is not None and script in cache:
-        return cache[script]
+
+def check_workflows(texts, fixture, tiers, recorded, truth_cache=None):
+    """Both workflows against the fixture rendering; returns error strings."""
+    errs = []
+    docs = {}
+    for wf, text in texts.items():
+        try:
+            docs[wf] = parse_workflow(text)
+        except ParseError as e:
+            errs.append(f"{wf}: parse error: {e}")
+    if errs:
+        return errs
+    for wf, doc in docs.items():
+        spec = tiers["workflows"][wf]
+        if sorted(doc) != sorted(spec["keys"]):
+            errs.append(f"{wf}: workflow keys {sorted(doc)} != {sorted(spec['keys'])}")
+        if doc.get("name") != spec["name"]:
+            errs.append(f"{wf}: workflow name {doc.get('name')!r} != {spec['name']!r}")
+        if doc.get("on") != spec["on_raw"]:
+            errs.append(f"{wf}: raw `on:` text differs from the frozen text")
+        if "concurrency" in spec and canon(doc.get("concurrency")) != canon(spec["concurrency"]):
+            errs.append(f"{wf}: concurrency differs from the frozen value")
+        jobs = doc.get("jobs") if isinstance(doc.get("jobs"), dict) else {}
+        want_ids = [j for j, h in tiers["jobs"].items() if h["workflow"] == wf]
+        if list(jobs) != want_ids:
+            errs.append(f"{wf}: job ids {list(jobs)} != frozen {want_ids}")
+        for jid in want_ids:
+            job = jobs.get(jid)
+            if not isinstance(job, dict):
+                errs.append(f"{jid}: missing or not a mapping")
+                continue
+            if set(job) - JOB_KEYS:
+                errs.append(f"{jid}: job keys {sorted(job)} include keys outside {sorted(JOB_KEYS)}")
+            if canon(_job_header(job)) != canon(tiers["jobs"][jid]["header"]):
+                diff = sorted(k for k in set(_job_header(job)) | set(tiers["jobs"][jid]["header"])
+                              if canon(_job_header(job).get(k)) != canon(tiers["jobs"][jid]["header"].get(k)))
+                errs.append(f"{jid}: job keys/values differ from the frozen header ({', '.join(diff)})")
+            steps = job.get("steps")
+            if not isinstance(steps, list) or not all(isinstance(s, dict) for s in steps):
+                errs.append(f"{jid}: steps must be a list of mappings")
+                continue
+            want = render_job_steps(tiers, recorded, jid)
+            if [canon(s) for s in steps] != [canon(s) for s in want]:
+                errs.append(f"{jid}: steps differ from the frozen layout: {_first_diff(steps, want)}")
+    # The named rules run even when the exact comparison already failed, so a
+    # break is reported for the rule it breaks (and the exact comparison is
+    # never the only line of defence).
+    if all(isinstance(d.get("jobs"), dict) for d in docs.values()) and set(docs) == {"ci", "nightly"}:
+        errs += check_conditions(docs, tiers)
+        errs += check_prerequisites(docs)
+        if isinstance(docs["ci"]["jobs"].get(AGG_ID), dict):
+            errs += check_aggregator(docs["ci"]["jobs"], tiers, truth_cache)
+        else:
+            errs.append(f"{AGG_ID}: missing")
+        errs += check_shard_steps(docs, tiers)
+    return errs
+
+
+def check_conditions(docs, tiers):
+    """T8 and the nightly tolerance, stated directly (the header freeze alone
+    would also catch them; this names the rule that was broken)."""
+    errs = []
+    for jid, job in docs["ci"]["jobs"].items():
+        want = IF_RELEASE_ALWAYS if jid in (AGG_ID, COVERAGE_ID) else IF_RELEASE
+        if job.get("if") != want:
+            errs.append(f"{jid}: release job condition must be exactly {want!r} (T8)")
+        if "continue-on-error" in job:
+            errs.append(f"{jid}: release jobs must not continue on error")
+        for s in job.get("steps", []):
+            if "continue-on-error" in s:
+                errs.append(f"{jid}: release step {s.get('name')!r} must not continue on error")
+    for jid, job in docs["nightly"]["jobs"].items():
+        want = IF_NIGHTLY_ALWAYS if jid == SUMMARY_ID else IF_NIGHTLY
+        if job.get("if") != want:
+            errs.append(f"{jid}: nightly job condition must be exactly {want!r}")
+        if job.get("continue-on-error") is not True:
+            errs.append(f"{jid}: nightly job must be continue-on-error: true (never blocks)")
+    for jid in (AGG_ID, COVERAGE_ID):
+        for s in docs["ci"]["jobs"].get(jid, {}).get("steps", []):
+            if "if" in s:
+                errs.append(f"{jid}: checking steps must not carry their own if:")
+    return errs
+
+
+def check_prerequisites(docs):
+    errs = []
+    for wf, doc in docs.items():
+        for jid, job in doc["jobs"].items():
+            steps = job.get("steps", [])
+            builds = [i for i, s in enumerate(steps) if s.get("name") == "Build" and s.get("run") in BUILD_RUNS]
+            for i, s in enumerate(steps):
+                if _mentions(s, ".build/debug/briglia") and not any(b < i for b in builds):
+                    errs.append(f"{jid}: {s.get('name')!r} uses .build/debug/briglia but is not after Build")
+                if re.search(r"_browser_test\.py", s.get("run") or "") and \
+                        not any("playwright install" in (p.get("run") or "") for p in steps[:i]):
+                    errs.append(f"{jid}: browser step {s.get('name')!r} is not after a Playwright install")
+                uses = s.get("uses")
+                if isinstance(uses, str) and uses.startswith("actions/upload-artifact@"):
+                    path = (s.get("with") or {}).get("path")
+                    if not any(path and (f"--save-reference {path}" in (p.get("run") or "")
+                                         or f"--report {path}" in (p.get("run") or "")
+                                         or f"--out {path}" in (p.get("run") or "")) for p in steps[:i]):
+                        errs.append(f"{jid}: upload {s.get('name')!r} is not after the step producing {path!r}")
+    return errs
+
+
+def _mentions(step, needle):
+    def strings(o):
+        if isinstance(o, str):
+            yield o
+        elif isinstance(o, dict):
+            for v in o.values():
+                yield from strings(v)
+        elif isinstance(o, list):
+            for v in o:
+                yield from strings(v)
+    return any(needle in s for s in strings(step))
+
+
+def check_shard_steps(docs, tiers):
+    """Smoke invocations: release shards pinned to --mode release with their
+    own K/N; the live run pinned to --mode nightly-live; nothing else runs
+    smoke_test.py."""
+    errs = []
+    smap = load_shards()
+    for wf, doc in docs.items():
+        for jid, job in doc["jobs"].items():
+            for s in job.get("steps", []):
+                run = s.get("run") or ""
+                if "scripts/smoke_test.py" not in run:
+                    continue
+                m = re.fullmatch(r"(linux|macos)-smoke-([1-9])", jid)
+                if wf == "ci" and m:
+                    plat, k = m.group(1), int(m.group(2))
+                    n = len(smap.get(plat, []))
+                    want = (f"python3 scripts/smoke_test.py .build/debug/briglia --mode release --platform {plat} "
+                            f"--shard {k}/{n} --timings --report smoke-shard-{plat}-{k}.json")
+                    if run != want:
+                        errs.append(f"{jid}: smoke step must be exactly {want!r}")
+                elif wf == "nightly" and jid.startswith("playwright-live-"):
+                    plat = jid.rsplit("-", 1)[1]
+                    want = (f"python3 scripts/smoke_test.py .build/debug/briglia --mode nightly-live --platform {plat} "
+                            f"--report smoke-live-{plat}.json")
+                    if run != want:
+                        errs.append(f"{jid}: live smoke step must be exactly {want!r}")
+                else:
+                    errs.append(f"{jid}: unexpected smoke_test.py invocation")
+    for plat in ("linux", "macos"):
+        producers = [j for j in docs["ci"]["jobs"] if re.fullmatch(rf"{plat}-smoke-[1-9]", j)]
+        if len(producers) != len(smap.get(plat, [])):
+            errs.append(f"{plat}: {len(producers)} smoke jobs but the shard map has {len(smap.get(plat, []))} shards")
+    cov_needs = docs["ci"]["jobs"].get(COVERAGE_ID, {}).get("needs")
+    want_prod = [j for j in docs["ci"]["jobs"] if re.fullmatch(r"(linux|macos)-smoke-[1-9]", j)]
+    if cov_needs != want_prod:
+        errs.append(f"{COVERAGE_ID}: needs must be exactly the smoke jobs {want_prod}")
+    return errs
+
+
+# ---- smoke sections and the shard map (§6, §9.3) ---------------------------
+
+def source_sections(text=None):
+    import ast
+    if text is None:
+        with open(SMOKE_PATH, encoding="utf-8") as f:
+            text = f.read()
+    tree = ast.parse(text)
+    names = []
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef):
+            for d in node.decorator_list:
+                if isinstance(d, ast.Call) and isinstance(d.func, ast.Name) and d.func.id == "section":
+                    names.append(d.args[0].value)
+    return names
+
+
+def load_shards():
+    with open(SHARDS_PATH, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def check_shard_map(smap, names):
+    errs = []
+    if not isinstance(smap, dict) or smap.get("schema") != 1:
+        return ["shard map: schema must be 1"]
+    if smap.get("excluded_sections") != {"release": ["playwright-live"]}:
+        errs.append("shard map: excluded_sections must be exactly {release: [playwright-live]}")
+    if "integrated" not in names:
+        errs.append("smoke source: the indivisible `integrated` section is missing")
+    for reserved in ("preamble", "epilogue"):
+        if reserved in names:
+            errs.append(f"smoke source: {reserved!r} is not an assignable section")
+    excluded = (smap.get("excluded_sections") or {}).get("release", [])
+    if len(set(names)) != len(names):
+        errs.append("smoke source: duplicate section names")
+    want_counts = {"linux": 4, "macos": 3}
+    for plat in ("linux", "macos"):
+        shards = smap.get(plat)
+        if not isinstance(shards, list) or len(shards) != want_counts[plat] \
+                or not all(isinstance(s, list) and s for s in shards):
+            errs.append(f"shard map: {plat} must have exactly {want_counts[plat]} non-empty shards")
+            continue
+        flat = [n for s in shards for n in s]
+        for n in sorted(set(flat) - set(names)):
+            errs.append(f"shard map: {plat}: unknown section {n!r}")
+        for n in sorted({n for n in flat if flat.count(n) > 1}):
+            errs.append(f"shard map: {plat}: section {n!r} is in more than one shard")
+        for n in sorted(set(flat) & set(excluded)):
+            errs.append(f"shard map: {plat}: excluded section {n!r} is mapped to a shard")
+        for n in names:
+            if n not in flat and n not in excluded:
+                errs.append(f"shard map: {plat}: section {n!r} is in no shard")
+    skips = smap.get("permitted_skips")
+    if not isinstance(skips, dict) or set(skips) != {"node-render-linux"}:
+        errs.append("shard map: permitted_skips must be exactly the reviewed list {node-render-linux}")
+    return errs
+
+
+def check_section_isolation(text=None):
+    """No section reads a local another section (or the preamble) assigns:
+    a shard runs a subset of the sections, so a hidden dependency would be a
+    NameError or a silently different check."""
+    import ast
+    import builtins
+    if text is None:
+        with open(SMOKE_PATH, encoding="utf-8") as f:
+            text = f.read()
+    tree = ast.parse(text)
+    module = set(dir(builtins)) | {"__file__"}
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+            module.add(node.name)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            for t in (node.targets if isinstance(node, ast.Assign) else [node.target]):
+                for x in ast.walk(t):
+                    if isinstance(x, ast.Name):
+                        module.add(x.id)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for a in node.names:
+                module.add((a.asname or a.name).split(".")[0])
+    errs = []
+    for node in tree.body:
+        if not (isinstance(node, ast.FunctionDef) and (node.name.startswith("_section_") or node.name == "_epilogue")):
+            continue
+        stores, loads = set(), set()
+        for x in ast.walk(node):
+            if isinstance(x, ast.Name):
+                (loads if isinstance(x.ctx, ast.Load) else stores).add(x.id)
+            elif isinstance(x, (ast.FunctionDef, ast.ClassDef)) and x is not node:
+                stores.add(x.name)
+            elif isinstance(x, ast.arg):
+                stores.add(x.arg)
+            elif isinstance(x, (ast.Import, ast.ImportFrom)):
+                for a in x.names:
+                    stores.add((a.asname or a.name).split(".")[0])
+            elif isinstance(x, ast.ExceptHandler) and x.name:
+                stores.add(x.name)
+            elif isinstance(x, ast.Global):
+                errs.append(f"smoke {node.name}: sections must not declare globals")
+        ext = sorted(loads - stores - module)
+        if ext:
+            errs.append(f"smoke {node.name}: reads names no module-level code defines: {ext}")
+    return errs
+
+
+def selection_tests():
+    """§9.5 selection controls, executed against scripts/smoke_test.py."""
+    import importlib
+    import shutil
+    errs = []
+    with tempfile.TemporaryDirectory(prefix="briglia-ci-selection-") as td:
+        fakebin = os.path.join(td, "fakebin")
+        os.makedirs(fakebin)
+        for tool in ("node", "npm"):
+            p = os.path.join(fakebin, tool)
+            with open(p, "w") as f:
+                f.write("#!/bin/sh\necho v99\n")
+            os.chmod(p, 0o755)
+        old_path = os.environ.get("PATH", "")
+        old_ci = os.environ.pop("GITHUB_ACTIONS", None)
+        os.environ["PATH"] = fakebin + os.pathsep + old_path
+        try:
+            sys.path.insert(0, os.path.join(ROOT, "scripts"))
+            st = importlib.import_module("smoke_test")
+            if not (shutil.which("node") or "").startswith(fakebin):
+                errs.append("selection: could not put a fake node first on PATH")
+            smap = load_shards()
+            for plat in ("linux", "macos"):
+                for k in range(1, len(smap.get(plat, [])) + 1):
+                    a = st._parse_args(["x", "--mode", "release", "--platform", st.PLATFORM, "--shard", f"{k}/{len(smap[st.PLATFORM])}"]) \
+                        if plat == st.PLATFORM else None
+                    if a is not None and "playwright-live" in st._select_sections(a):
+                        errs.append(f"selection: release shard {k} runs playwright-live with node/npm on PATH")
+            a = st._parse_args(["x", "--mode", "release"])
+            sel = st._select_sections(a)
+            if "playwright-live" in sel or "playwright" not in sel:
+                errs.append("selection: release mode must exclude playwright-live by name and keep the offline playwright section")
+        finally:
+            os.environ["PATH"] = old_path
+            if old_ci is not None:
+                os.environ["GITHUB_ACTIONS"] = old_ci
+            sys.path.pop(0)
+        # nightly-live with node/npm absent: a FAIL row, and the report shows the section ran
+        fake = os.path.join(td, "bin", "briglia-under-test")
+        os.makedirs(os.path.dirname(fake))
+        with open(fake, "w") as f:
+            f.write("#!/bin/sh\nexit 3\n")
+        os.chmod(fake, 0o755)
+        bare = "/usr/bin:/bin:/usr/sbin:/sbin"
+        if shutil.which("node", path=bare) or shutil.which("npm", path=bare):
+            errs.append("selection: the bare PATH still has node/npm; cannot run the absent-prerequisite control")
+            return errs
+        report = os.path.join(td, "live.json")
+        env = dict(os.environ, PATH=bare, HOME=os.path.join(td, "home"), XDG_CONFIG_HOME=os.path.join(td, "cfg"),
+                   XDG_DATA_HOME=os.path.join(td, "data"))
+        env.pop("GITHUB_ACTIONS", None)
+        env["BRIGLIA_SMOKE_EXE"] = "briglia-smoke-selection"
+        p = subprocess.run([sys.executable, SMOKE_PATH, fake, "--mode", "nightly-live", "--report", report],
+                           env=env, capture_output=True, text=True, timeout=300)
+        try:
+            with open(report, encoding="utf-8") as f:
+                rep = json.load(f)
+        except (OSError, ValueError) as e:
+            return errs + [f"selection: nightly-live wrote no report ({e}); rc={p.returncode}"]
+        live = [x for x in rep.get("parts", []) if x.get("name") == "playwright-live"]
+        live_fail = live and any(c["outcome"] == "FAIL" and "--live" in c["label"] for c in live[0]["checks"])
+        if p.returncode == 0 or not live or not live[0].get("ended") or not live_fail or rep.get("complete") is not True:
+            errs.append(f"selection: nightly-live without node/npm must run the live section and FAIL it (rc={p.returncode})")
+        names = [x["name"] for x in rep.get("parts", [])]
+        if names != ["preamble", "playwright-live", "epilogue"]:
+            errs.append(f"selection: nightly-live ran {names}, expected preamble, playwright-live, epilogue")
+    return errs
+
+
+# ---- the aggregator: exact template + bounded behavioural oracle (§9.4) ----
+
+def check_aggregator(jobs, tiers, truth_cache=None):
+    errs = []
+    agg = jobs.get(AGG_ID)
+    test_ids = [j for j in jobs if j not in (AGG_ID,)]
+    want_needs = tiers["templates"]["aggregator"]["needs"]
+    if agg.get("needs") != want_needs or set(want_needs) != set(test_ids):
+        errs.append(f"{AGG_ID}: needs must be exactly the {len(test_ids)} other jobs")
+    if COVERAGE_ID not in (agg.get("needs") or []):
+        errs.append(f"{AGG_ID}: needs must include {COVERAGE_ID}")
+    steps = agg.get("steps") or []
+    if len(steps) != 1 or set(steps[0]) != {"name", "env", "run"}:
+        return errs + [f"{AGG_ID}: must have exactly one step with keys name, env, run"]
+    return errs + truth_table(steps[0]["run"], want_needs, truth_cache)
+
+
+def _oracle_cases(ids):
+    import random
+    ok = {j: {"result": "success", "outputs": {}} for j in ids}
+    yield "all success", json.dumps(ok), True
+    for j in ids:
+        for r in ("failure", "cancelled", "skipped"):
+            yield f"{j} {r}", json.dumps(dict(ok, **{j: {"result": r, "outputs": {}}})), False
+    yield "missing key", json.dumps({j: v for j, v in ok.items() if j != ids[-1]}), False
+    yield "extra key", json.dumps(dict(ok, **{"extra-job": {"result": "success", "outputs": {}}})), False
+    yield "malformed", "{not json", False
+    yield "empty", "", False
+    rnd = random.Random(20261204)
+    for i in range(20):
+        bad = rnd.sample(ids, rnd.randint(2, 5))
+        yield f"multi {i}", json.dumps(dict(ok, **{j: {"result": rnd.choice(RESULTS[1:]), "outputs": {}} for j in bad})), False
+
+
+def truth_table(script, ids, cache=None):
+    """Run the aggregator exactly as GitHub runs a step with no `shell:`
+    (`bash -e {0}`, no pipefail) over the bounded case set."""
+    key = (script, tuple(ids))
+    if cache is not None and key in cache:
+        return cache[key]
+    cases = list(_oracle_cases(ids))
     with tempfile.TemporaryDirectory() as td:
         path = os.path.join(td, "agg.sh")
         with open(path, "w", encoding="utf-8") as f:
@@ -745,29 +1115,46 @@ def truth_table(script, cache=None):
 
         def run(case):
             label, needs, expect = case
-            env = dict(os.environ, NEEDS_JSON=json.dumps(needs))
-            p = subprocess.run(["bash", "-e", path], env=env,
-                               capture_output=True, timeout=60)
+            env = dict(os.environ, NEEDS_JSON=needs)
+            p = subprocess.run(["bash", "-e", path], env=env, capture_output=True, timeout=60)
             return label, expect, p.returncode == 0
 
-        cases = list(_needs_cases())
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
             results = list(ex.map(run, cases))
-    wrong = [(label, expect) for label, expect, ok in results if ok != expect]
-    accepted = sum(1 for _, _, ok in results if ok)
+    wrong = [(label, expect) for label, expect, got in results if got != expect]
     out = []
-    if len(results) != 1026:
-        out.append(f"{AGG_ID}: truth table ran {len(results)} cases, expected 1026")
+    want_n = 1 + 3 * len(ids) + 4 + 20
+    if len(results) != want_n:
+        out.append(f"{AGG_ID}: oracle ran {len(results)} cases, expected {want_n}")
     if wrong:
-        out.append(f"{AGG_ID}: truth table: {len(wrong)} wrong verdicts of {len(results)} "
-                   f"(accepted {accepted}); first: {wrong[0][0]} expected {'accept' if wrong[0][1] else 'refuse'}")
+        out.append(f"{AGG_ID}: oracle: {len(wrong)} wrong verdicts of {len(results)}; "
+                   f"first: {wrong[0][0]} expected {'accept' if wrong[0][1] else 'refuse'}")
     if cache is not None:
-        cache[script] = out
+        cache[key] = out
     return out
 
 
+def check_all(texts, fixture, tiers, smap, smoke_text, cache=None):
+    errs, recorded = check_tier_map(fixture, tiers)
+    if errs:
+        return errs
+    errs += check_workflows(texts, fixture, tiers, recorded, cache)
+    names = source_sections(smoke_text)
+    errs += check_shard_map(smap, names)
+    errs += check_section_isolation(smoke_text)
+    try:
+        with open(FLAKE_PATH, encoding="utf-8") as f:
+            flake = json.load(f)
+        unknown = [s for s in flake.get("sections", []) if s not in names]
+        if unknown or not flake.get("sections") or flake.get("repeat") != 5:
+            errs.append(f"flake hunt: fixture must name existing sections and repeat 5 (unknown {unknown})")
+    except (OSError, ValueError) as e:
+        errs.append(f"flake hunt: {e}")
+    return errs
+
+
 # ---------------------------------------------------------------------------
-# Deliberate breaks
+# Deliberate breaks (§9.5)
 # ---------------------------------------------------------------------------
 
 class BreakSetupError(Exception):
@@ -792,7 +1179,6 @@ def sub_once(text, old, new, job=None):
 
 
 def step_text(text, job, name_line):
-    """Return the exact text of the step starting with `      - name: <...>` in job."""
     lo, hi = _job_span(text, job)
     seg = text[lo:hi]
     start = seg.find(name_line)
@@ -824,77 +1210,73 @@ def _insert_after(text, job, anchor, insertion):
     return sub_once(text, anchor, anchor + insertion, job=job)
 
 
-ACTIVE = "      - name: Active-turn compaction owners and negative controls\n"
-SNAPSHOT = "      - name: Snapshot owner transactions and Mind transfer\n"
-RESPONSES = "      - name: Responses real-owner lifecycle\n"
-WIRE_NEG = "      - name: Wire comparator negative tests\n"
-BROWSER_LINUX = "      - name: Quick-setup browser test\n"
-PLAYWRIGHT_LINUX = "      - name: Install Playwright (browser test of the quick-setup page)\n"
-SMOKE = "      - name: Smoke test\n"
-# A macOS-core step that runs the built binary (was the browser-settings
-# step, retired in 0.2.67); an `add` amendment, so outside the frozen order.
-MACOS_CORE_ONLY_STEP = "      - name: Security Phase 0 (dependency inventory, security watch, resolved Swift pins, read-only Security line)\n"
-WIRE_UPLOAD = "      - name: Preserve pinned-release reference\n"
-INV_LINE = "      - name: CI inventory (every pre-split step still runs, unchanged)\n        run: python3 scripts/ci_inventory_test.py\n"
-CHECKOUT = "      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0\n        with:\n          fetch-depth: 0\n"
-NODE_STEP_START = "      - name: Install Node.js LTS"
-
-
-def _swap_browser(t):
-    t, pw = remove_step(t, "linux-core", PLAYWRIGHT_LINUX)
-    return append_to_job(t, "linux-core", pw)
-
-
-def _node_into_gate(t):
-    node = step_text(t, "linux-core", NODE_STEP_START)
-    return _insert_after(t, "linux-gates-a", "        run: git config --global --add safe.directory \"$GITHUB_WORKSPACE\"\n", node)
-
-
-def _reorder_gates_b(t):
-    t, snap = remove_step(t, "linux-gates-b", SNAPSHOT)
-    return sub_once(t, ACTIVE, snap + ACTIVE, job="linux-gates-b")
-
-
-# The reason each break must be caught for (a substring of one reported error),
-# so a break caught only incidentally by another rule does not count.
-# 0.2.59: the add amendment verifying the immutable ConversationManager split (C1 -> C2).
 SPLIT_STEP = ("      - name: ConversationManager split moved-lines check (C1 to C2, through 0.2.60)\n"
               "        run: python3 scripts/cm_split_check.py --verify-commit 8bd2718465e1b2150cfcaac03d8274a59e56039e"
               " --c1 47865661a67cbaefe969cf60e7652e3f310bbcdd\n")
+SNAPSHOT = "      - name: Snapshot owner transactions and Mind transfer\n"
+ACTIVE = "      - name: Active-turn compaction owners and negative controls\n"
+RESPONSES = "      - name: Responses real-owner lifecycle\n"
+WIRE_UPLOAD = "      - name: Preserve pinned-release reference\n"
+BROWSER = "      - name: Menu page browser test\n"
+PLAYWRIGHT = "      - name: Install Playwright (browser test of the quick-setup page)\n"
+SEC0 = "      - name: Security Phase 0 (dependency inventory, security watch, resolved Swift pins, read-only Security line)\n"
+INV_LINE = "      - name: CI inventory (every pre-split step still runs, unchanged)\n        run: python3 scripts/ci_inventory_test.py\n"
+CHECKOUT = "      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0\n        with:\n          fetch-depth: 0\n"
+SWAP_STEP = "      - name: Add host swap (Linux compiler memory headroom)\n        run: python3 scripts/ci_host_swap.py\n"
+REL_IF_LINE = f"    if: {IF_RELEASE}\n"
 
-EXPECT = {
-    "01": "missing or altered", "02": "not in the frozen inventory", "03": "missing or altered",
-    "04": "macos: step not in the frozen inventory", "05": "missing or altered", "06": "missing or altered",
-    "07": "missing or altered", "08": "missing or altered", "09": "missing or altered",
-    "10": "missing or altered", "11": "missing or altered", "12": "missing or altered",
-    "13": "job keys", "14": "workflow keys", "15": "workflow keys", "16": "job keys", "17": "job keys",
-    "18": "job keys", "19": "job keys", "20a": "container", "20b": "job keys", "20c": "container",
-    "21": "runs-on", "22": "setup position", "23": "uses .build/debug/briglia but is not after Build",
-    "24": "not with/after a Playwright install", "25": "uses .build/debug/briglia but is not after Build",
-    "26": "holding the Node setup", "27": "inventory step must appear exactly once",
-    "28": "needs must be exactly", "29": "job keys", "30": "step keys", "31": "truth table",
-    "32": "truth table", "33": "raw `on:`", "34": "re-derived", "35": "upload",
-    "36": "inventory step must appear exactly once", "37": "setup", "38": "job name",
-    "39": "frozen relative order", "40": "truth table",
-    "41": "linux: frozen step missing or altered", "42": "macos: step not in the frozen inventory",
-    "43": "replace amendment may change only", "44": "frozen relative order",
-    "45": "per-job setup step 'Add host swap (Linux compiler memory headroom)' must appear exactly once",
-    "46": "belongs only on linux jobs", "47": "must come right after the setup prefix and the inventory step",
-    "48": "linux: step not in the frozen inventory", "49": "job-setup amendment step must be exactly {name, run}",
-    "50": "must come right after the setup prefix, in amendment order",
-    "51": "linux: frozen step missing or altered (1x): ConversationManager split moved-lines check",
-    "52": "linux: frozen step missing or altered (1x): ConversationManager split moved-lines check",
-    "53": "macos: step not in the frozen inventory (1x): ConversationManager split moved-lines check",
-    "54": "job-setup amendment step run is not an approved setup command",
-    "55": "job-setup amendment step run is not an approved setup command",
-    "P1": "duplicate key", "P2": "indicator '&'", "P3": "unrecognised line", "P4": "indicator '{'",
-    "P5": "tab character", "P6": "unsupported block scalar", "P7": "document marker",
-}
+
+def _fx(fn):
+    """A tier-fixture mutation (applied to a deep copy)."""
+    def mutate(tiers):
+        t = copy.deepcopy(tiers)
+        fn(t)
+        return t
+    return mutate
+
+
+def _smap(fn):
+    def mutate(smap):
+        m = copy.deepcopy(smap)
+        fn(m)
+        return m
+    return mutate
+
+
+def _reorder_gates(t):
+    t, snap = remove_step(t, "linux-gates-lifecycle", SNAPSHOT)
+    return sub_once(t, "      - name: Chat Completions lifecycle r3 and shipped-client differential gate\n",
+                    snap + "      - name: Chat Completions lifecycle r3 and shipped-client differential gate\n",
+                    job="linux-gates-lifecycle")
+
+
+def _r_to_n_without_reason(t):
+    e = t["entries"]["linux:Responses real-owner lifecycle"]
+    spec = e["jobs"].pop("linux-gates-wire")
+    e["jobs"]["wire-frozen-linux"] = spec
+    e["tiers"] = ["N"]
+    t["jobs"]["linux-gates-wire"]["layout"].remove("linux:Responses real-owner lifecycle")
+    t["jobs"]["wire-frozen-linux"]["layout"].append("linux:Responses real-owner lifecycle")
+
+
+def _drop_section(m):
+    m["linux"][0].pop(0)
+
+
+def _section_twice(m):
+    m["macos"][1].append(m["macos"][0][0])
+
+
+def _unexclude_live(m):
+    m["excluded_sections"]["release"] = []
+    m["linux"][0].append("playwright-live")
+    m["macos"][0].append("playwright-live")
 
 
 def _tamper_fixture(fx):
     fx = copy.deepcopy(fx)
-    fx["platforms"]["linux"]["tests"][-1]["run"] = fx["platforms"]["linux"]["tests"][-1]["run"].replace("menu_browser_test.py", "menu_browser_tests.py")
+    fx["platforms"]["linux"]["tests"][-1]["run"] = fx["platforms"]["linux"]["tests"][-1]["run"].replace(
+        "menu_browser_test.py", "menu_browser_tests.py")
     return fx
 
 
@@ -905,29 +1287,6 @@ def _amend_more_than_run(fx):
             a["with"] = dict(a["with"], **{"continue-on-error": True})
             return fx
     raise BreakSetupError("no replace amendment in the fixture")
-
-
-SWAP_STEP = "      - name: Add host swap (Linux compiler memory headroom)\n        run: python3 scripts/ci_host_swap.py\n"
-SWAP_NAME = "      - name: Add host swap (Linux compiler memory headroom)\n"
-
-
-def _swap_after_build(t):
-    t = sub_once(t, SWAP_STEP, "", job="linux-core")
-    b = "      - name: Build\n        run: swift build -j 2\n"
-    return sub_once(t, b, b + SWAP_STEP, job="linux-core")
-
-
-def _swap_to_macos(t):
-    return _insert_after(t, "macos-core", INV_LINE, SWAP_STEP)
-
-
-def _job_setup_widened(fx):
-    fx = copy.deepcopy(fx)
-    for a in fx.get("amendments", []):
-        if a.get("op") == "job-setup":
-            a["step"] = dict(a["step"], **{"continue-on-error": True})
-            return fx
-    raise BreakSetupError("no job-setup amendment in the fixture")
 
 
 def _job_setup_run(run):
@@ -941,139 +1300,192 @@ def _job_setup_run(run):
     return mutate
 
 
-def _swap_after_first_gate_test(t):
-    t = sub_once(t, SWAP_STEP, "", job="linux-gates-b")
-    st = step_text(t, "linux-gates-b", ACTIVE)
-    return sub_once(t, st, st + SWAP_STEP, job="linux-gates-b")
+def _cov_step_if(t):
+    return _insert_after(t, COVERAGE_ID, "      - name: Every release smoke section ran exactly once per platform\n",
+                         "        if: ${{ success() }}\n")
 
 
-def _build_after_smoke(t):
-    lo, hi = _job_span(t, "linux-core")
-    seg = t[lo:hi]
-    b = "      - name: Build\n        run: swift build -j 2\n"
-    if b not in seg:
-        raise BreakSetupError("linux-core Build step not found")
-    seg = seg.replace(b, "", 1)
-    k = seg.index("      - name: Smoke test\n")
-    k2 = seg.index("      - name:", k + 1)
-    return t[:lo] + seg[:k2] + b + seg[k2:] + t[hi:]
-
-
+# (name, ci.yml mutation, nightly.yml mutation, fixture mutation, tiers mutation, shard-map mutation, reason)
 def breaks():
-    """(name, text_mutation, fixture_mutation_or_None)."""
-    agg = "ci-complete"
+    I = lambda t: t  # noqa: E731
     B = [
-        ("01 remove a test step", lambda t: remove_step(t, "linux-gates-b", SNAPSHOT)[0]),
-        ("02 duplicate a test step into another job",
-         lambda t: append_to_job(t, "linux-gates-b", step_text(t, "linux-gates-a", RESPONSES))),
-        ("03 change one character of a command",
-         lambda t: sub_once(t, "run: python3 scripts/user_context_wire_test.py\n", "run: python3 scripts/user_context_wire_test.pz\n", job="linux-gates-b")),
-        ("04 move a Linux test step to a macOS job", lambda t: _move(t, "linux-gates-a", "macos-gates", RESPONSES)),
-        ("05 add step if: false", lambda t: _insert_after(t, "linux-gates-b", ACTIVE, "        if: ${{ false }}\n")),
-        ("06 change the lifecycle upload if", lambda t: sub_once(t, "if: ${{ !cancelled() }}", "if: ${{ always() }}", job="linux-gates-a")),
-        ("07 add step continue-on-error", lambda t: _insert_after(t, "linux-gates-b", SNAPSHOT, "        continue-on-error: true\n")),
-        ("08 remove the macOS best-effort continue-on-error", lambda t: sub_once(t, "        continue-on-error: true\n", "", job="macos-core")),
-        ("09 add step shell: bash {0}", lambda t: _insert_after(t, "linux-gates-b", ACTIVE, "        shell: bash {0}\n")),
-        ("10 add step working-directory", lambda t: _insert_after(t, "linux-gates-b", SNAPSHOT, "        working-directory: scripts\n")),
-        ("11 add step timeout-minutes", lambda t: _insert_after(t, "linux-gates-a", RESPONSES, "        timeout-minutes: 5\n")),
-        ("12 add step env PYTHONOPTIMIZE", lambda t: _insert_after(t, "linux-gates-b", ACTIVE, "        env:\n          PYTHONOPTIMIZE: \"1\"\n")),
-        ("13 job-level env PYTHONOPTIMIZE", lambda t: _insert_after(t, "linux-gates-b", "    container: swift:6.1-jammy\n", "    env:\n      PYTHONOPTIMIZE: \"1\"\n")),
-        ("14 workflow-level env", lambda t: sub_once(t, "\njobs:\n", "\nenv:\n  PYTHONOPTIMIZE: \"1\"\n\njobs:\n")),
-        ("15 workflow defaults run shell", lambda t: sub_once(t, "\njobs:\n", "\ndefaults:\n  run:\n    shell: bash {0}\n\njobs:\n")),
-        ("16 job defaults", lambda t: _insert_after(t, "macos-gates", "    runs-on: macos-15\n", "    defaults:\n      run:\n        shell: bash {0}\n")),
-        ("17 job-level continue-on-error", lambda t: _insert_after(t, "linux-gates-a", "    container: swift:6.1-jammy\n", "    continue-on-error: true\n")),
-        ("18 job-level if", lambda t: _insert_after(t, "macos-gates", "    runs-on: macos-15\n", "    if: ${{ github.event_name != 'pull_request' }}\n")),
-        ("19 job strategy matrix", lambda t: _insert_after(t, "linux-gates-b", "    container: swift:6.1-jammy\n", "    strategy:\n      matrix:\n        shard:\n          - one\n")),
-        ("20a container changed", lambda t: sub_once(t, "    container: swift:6.1-jammy\n", "    container: swift:6.2-jammy\n", job="linux-gates-b")),
-        ("20b container removed", lambda t: sub_once(t, "    container: swift:6.1-jammy\n", "", job="linux-gates-a")),
-        ("20c container in mapping form", lambda t: sub_once(t, "    container: swift:6.1-jammy\n", "    container:\n      image: swift:6.1-jammy\n", job="linux-core")),
-        ("21 runs-on changed", lambda t: sub_once(t, "    runs-on: macos-15\n", "    runs-on: macos-14\n", job="macos-gates")),
-        ("22 unknown step in the setup position", lambda t: _insert_after(t, "linux-gates-a", CHECKOUT, "      - run: pip install x\n")),
-        ("23 binary consumer moved to a gate job", lambda t: _move(t, "linux-core", "linux-gates-a", WIRE_NEG)),
-        ("24 browser block before the Playwright install", _swap_browser),
-        ("25 macOS core step using the binary moved to macos-gates", lambda t: _move(t, "macos-core", "macos-gates", MACOS_CORE_ONLY_STEP)),
-        ("26 smoke moved away from the Node job", lambda t: _move(t, "linux-core", "linux-gates-b", SMOKE)),
-        ("27 inventory step removed from one core job", lambda t: sub_once(t, INV_LINE, "", job="macos-core")),
-        ("28 aggregator: job dropped from needs", lambda t: sub_once(t, "      - macos-gates\n", "", job=agg)),
-        ("29 aggregator: if always() removed", lambda t: sub_once(t, "    if: ${{ always() }}\n", "", job=agg)),
-        ("30 aggregator step gated on success()", lambda t: _insert_after(t, agg, "      - name: Require every job to have succeeded\n", "        if: ${{ success() }}\n")),
-        ("31 aggregator script replaced by true", lambda t: _replace_agg_script(t, "true\n")),
-        ("32 aggregator script ignores one job", lambda t: sub_once(sub_once(t, ', "macos-gates"}', "}", job=agg), "if set(needs) != expected or bad:", "if bad:", job=agg)),
-        ("33 on: changed", lambda t: sub_once(t, "'wip/release-*']", "'wip/release-*', 'wip/other-*']")),
-        ("34 fixture tampered (one recorded step edited)", lambda t: t, _tamper_fixture),
-        ("35 artifact upload moved away from its producer", lambda t: _move(t, "linux-gates-a", "linux-gates-b", WIRE_UPLOAD)),
-        ("36 inventory step altered (extra env)", lambda t: sub_once(t, INV_LINE, INV_LINE + "        env:\n          CI_INVENTORY_SKIP: \"1\"\n", job="linux-core")),
-        ("37 Node setup copied into a gate job", _node_into_gate),
-        ("38 a test job named CI complete", lambda t: sub_once(t, "    name: macOS gates", "    name: CI complete", job="macos-gates")),
-        ("39 two steps reordered inside a job", _reorder_gates_b),
-        ("40 aggregator output piped through cat", lambda t: sub_once(t, "python3 - <<'PY'\n", "python3 - <<'PY' | cat\n", job=agg)),
-        ("41 Linux Build back to unbounded swift build", lambda t: sub_once(t, "        run: swift build -j 2\n", "        run: swift build\n", job="linux-core")),
-        ("42 macOS Build silently given -j 2", lambda t: sub_once(t, "        run: swift build\n", "        run: swift build -j 2\n", job="macos-core")),
-        ("43 Build amendment widened beyond `run`", lambda t: t, _amend_more_than_run),
-        ("44 Linux Build moved after smoke", _build_after_smoke),
-        ("45 host swap step missing from a Linux gate job", lambda t: sub_once(t, SWAP_STEP, "", job="linux-gates-b")),
-        ("46 host swap step added to a macOS job", _swap_to_macos),
-        ("47 host swap step moved after the Linux Build", _swap_after_build),
-        ("48 host swap step given continue-on-error", lambda t: _insert_after(t, "linux-gates-a", SWAP_STEP, "        continue-on-error: true\n")),
-        ("49 job-setup amendment widened beyond {name, run}", lambda t: t, _job_setup_widened),
-        ("50 host swap step moved after a gate test", _swap_after_first_gate_test),
-        ("51 split moved-lines check removed", lambda t: sub_once(t, SPLIT_STEP, "", job="linux-core")),
-        ("52 split moved-lines check pointed at another commit", lambda t: sub_once(t, "--verify-commit 8bd2718", "--verify-commit 0000000", job="linux-core")),
-        ("53 split moved-lines check moved to macOS", lambda t: sub_once(sub_once(t, SPLIT_STEP, "", job="linux-core"), "        run: python3 scripts/smoke_test.py .build/debug/briglia\n", "        run: python3 scripts/smoke_test.py .build/debug/briglia\n" + SPLIT_STEP, job="macos-core")),
-        ("54 job-setup amendment builds with two spaces (swift  build)", lambda t: t, _job_setup_run("swift  build -j 2")),
-        ("55 job-setup amendment runs a script that builds indirectly", lambda t: t, _job_setup_run("python3 scripts/responses_lifecycle_test.py")),
-        ("P1 parser: duplicate key", lambda t: _insert_after(t, "macos-gates", "    runs-on: macos-15\n", "    runs-on: macos-15\n")),
-        ("P2 parser: anchor and alias", lambda t: sub_once(sub_once(t, "    runs-on: macos-15\n", "    runs-on: &rn macos-15\n", job="macos-core"), "    runs-on: macos-15\n", "    runs-on: *rn\n", job="macos-gates")),
-        ("P3 parser: merge key", lambda t: _insert_after(t, "macos-gates", "    runs-on: macos-15\n", "    <<: *base\n")),
-        ("P4 parser: flow mapping", lambda t: sub_once(t, "        with:\n          fetch-depth: 0\n", "        with: {fetch-depth: 0}\n", job="macos-gates")),
-        ("P5 parser: tab indentation", lambda t: sub_once(t, "    runs-on: macos-15\n", "\truns-on: macos-15\n", job="macos-gates")),
-        ("P6 parser: |- block scalar", lambda t: sub_once(t, "        run: |\n", "        run: |-\n", job=agg)),
-        ("P7 parser: second document", lambda t: t + "---\nname: other\n"),
+        # §9.5 inventory breaks
+        ("B01 drop a section from the shard map", I, I, None, None, _smap(_drop_section), "is in no shard"),
+        ("B02 a section in two shards", I, I, None, None, _smap(_section_twice), "in more than one shard"),
+        ("B03 playwright-live no longer excluded", I, I, None, None, _smap(_unexclude_live), "excluded_sections must be exactly"),
+        ("B04 --mode release dropped from a release smoke step",
+         lambda t: sub_once(t, "--mode release --platform linux --shard 2/4", "--platform linux --shard 2/4", job="linux-smoke-2"),
+         I, None, None, None, "linux-smoke-2: steps differ"),
+        ("B05 an R step moved to N without n_reason", I, I, None, _fx(_r_to_n_without_reason), None, "N needs n_reason"),
+        ("B06 a step added to a job without a tier entry",
+         lambda t: append_to_job(t, "linux-gates-active", "      - name: Extra\n        run: python3 scripts/extra.py\n"),
+         I, None, None, None, "linux-gates-active: steps differ"),
+        ("B07 a release job conditional on something else",
+         lambda t: sub_once(t, REL_IF_LINE, "    if: github.event_name != 'pull_request'\n", job="macos-gates-2"),
+         I, None, None, None, "release job condition must be exactly"),
+        ("B08 continue-on-error on a release step",
+         lambda t: _insert_after(t, "linux-gates-lifecycle", SNAPSHOT, "        continue-on-error: true\n"),
+         I, None, None, None, "linux-gates-lifecycle: steps differ"),
+        ("B09 smoke-coverage removed from the aggregator",
+         lambda t: sub_once(t, "      - smoke-coverage\n", "", job=AGG_ID), I, None, None, None, "needs must be exactly"),
+        ("B10 a nightly job made blocking",
+         I, lambda t: sub_once(t, "    continue-on-error: true\n", "", job="flake-hunt-linux"), None, None, None,
+         "must be continue-on-error: true"),
+        ("B11 the nightly summary made blocking",
+         I, lambda t: sub_once(t, "    continue-on-error: true\n", "", job=SUMMARY_ID), None, None, None,
+         "must be continue-on-error: true"),
+        ("B12 the cm-split step re-added without an entry",
+         lambda t: append_to_job(t, "linux-checks", SPLIT_STEP), I, None, None, None, "linux-checks: steps differ"),
+        ("B13 a transformed step altered by one character (T6 unknown-image arm)",
+         lambda t: sub_once(t, "              exit $? ;;\n", "              exit 0 ;;\n", job="macos-gates-1"),
+         I, None, None, None, "macos-gates-1: steps differ"),
+        ("B14 a transformed step altered by one character (T11 records then reds)",
+         I, lambda t: sub_once(t, "              exit 1 ;;\n", "              exit 0 ;;\n", job="macos-lifecycle-frozen"),
+         None, None, None, "macos-lifecycle-frozen: steps differ"),
+        ("B15 a transformed step altered by one character (T13 retention)",
+         lambda t: sub_once(t, "          retention-days: 7\n", "          retention-days: 70\n", job="linux-gates-wire"),
+         I, None, None, None, "linux-gates-wire: steps differ"),
+        # job shape and conditions
+        ("B20 remove a test step", lambda t: remove_step(t, "linux-gates-lifecycle", SNAPSHOT)[0], I, None, None, None,
+         "linux-gates-lifecycle: steps differ"),
+        ("B21 change one character of a command",
+         lambda t: sub_once(t, "run: python3 scripts/user_context_wire_test.py\n", "run: python3 scripts/user_context_wire_test.pz\n",
+                            job="linux-gates-profile"), I, None, None, None, "linux-gates-profile: steps differ"),
+        ("B22 a Linux step moved to a macOS job", lambda t: _move(t, "linux-gates-wire", "macos-gates-2", RESPONSES), I,
+         None, None, None, "steps differ"),
+        ("B23 step if: false", lambda t: _insert_after(t, "linux-gates-active", ACTIVE, "        if: ${{ false }}\n"), I,
+         None, None, None, "linux-gates-active: steps differ"),
+        ("B24 lifecycle upload if changed", lambda t: sub_once(t, "if: ${{ !cancelled() }}", "if: ${{ always() }}", job="linux-gates-lifecycle"),
+         I, None, None, None, "linux-gates-lifecycle: steps differ"),
+        ("B25 job-level env", lambda t: _insert_after(t, "linux-gates-active", "    container: swift:6.1-jammy\n", "    env:\n      PYTHONOPTIMIZE: \"1\"\n"),
+         I, None, None, None, "job keys"),
+        ("B26 workflow-level env", lambda t: sub_once(t, "\njobs:\n", "\nenv:\n  PYTHONOPTIMIZE: \"1\"\n\njobs:\n"), I, None, None, None,
+         "workflow keys"),
+        ("B27 workflow defaults", I, lambda t: sub_once(t, "\njobs:\n", "\ndefaults:\n  run:\n    shell: bash {0}\n\njobs:\n"), None, None, None,
+         "workflow keys"),
+        ("B28 job strategy matrix", lambda t: _insert_after(t, "linux-gates-profile", "    container: swift:6.1-jammy\n",
+                                                             "    strategy:\n      matrix:\n        shard:\n          - one\n"),
+         I, None, None, None, "job keys"),
+        ("B29 container changed", lambda t: sub_once(t, "    container: swift:6.1-jammy\n", "    container: swift:6.2-jammy\n", job="linux-gates-wire"),
+         I, None, None, None, "frozen header"),
+        ("B30 runs-on changed", lambda t: sub_once(t, "    runs-on: macos-15\n", "    runs-on: macos-14\n", job="macos-smoke-3"),
+         I, None, None, None, "frozen header"),
+        ("B31 unknown step in the setup position", lambda t: _insert_after(t, "linux-gates-wire", CHECKOUT, "      - run: pip install x\n"),
+         I, None, None, None, "linux-gates-wire: steps differ"),
+        ("B32 job-level continue-on-error on a release job",
+         lambda t: _insert_after(t, "linux-checks", "    container: swift:6.1-jammy\n", "    continue-on-error: true\n"),
+         I, None, None, None, "must not continue on error"),
+        ("B33 on: changed", lambda t: sub_once(t, "    branches: [main]\n", "    branches: [main, 'wip/release-*']\n"),
+         I, None, None, None, "raw `on:`"),
+        ("B34 concurrency no longer cancels superseded pushes",
+         lambda t: sub_once(t, "  cancel-in-progress: ${{ github.event_name == 'push' }}\n", "  cancel-in-progress: false\n"),
+         I, None, None, None, "concurrency"),
+        ("B35 two steps reordered inside a job", _reorder_gates, I, None, None, None, "linux-gates-lifecycle: steps differ"),
+        ("B36 inventory step removed", lambda t: sub_once(t, INV_LINE, "", job="macos-smoke-1"), I, None, None, None,
+         "macos-smoke-1: steps differ"),
+        ("B37 host swap missing from a Linux job", lambda t: sub_once(t, SWAP_STEP, "", job="linux-gates-profile"), I, None, None, None,
+         "linux-gates-profile: steps differ"),
+        ("B38 Linux Build back to unbounded swift build",
+         lambda t: sub_once(t, "        run: swift build -j 2\n", "        run: swift build\n", job="linux-smoke-3"), I, None, None, None,
+         "linux-smoke-3: steps differ"),
+        ("B39 a test job named CI complete", lambda t: sub_once(t, "    name: macOS smoke 2/3\n", "    name: CI complete\n", job="macos-smoke-2"),
+         I, None, None, None, "frozen header"),
+        ("B40 nightly job condition changed", I, lambda t: sub_once(t, f"    if: {IF_NIGHTLY}\n", "    if: always()\n", job="flake-hunt-macos"),
+         None, None, None, "nightly job condition must be exactly"),
+        ("B41 the nightly summary no longer runs after failures",
+         I, lambda t: sub_once(t, f"    if: {IF_NIGHTLY_ALWAYS}\n", f"    if: {IF_NIGHTLY}\n", job=SUMMARY_ID), None, None, None,
+         "nightly job condition must be exactly"),
+        # aggregator and coverage templates
+        ("B50 aggregator: a test job dropped from needs", lambda t: sub_once(t, "      - macos-gates-2\n", "", job=AGG_ID), I, None, None, None,
+         "needs must be exactly"),
+        ("B51 aggregator: if always() removed", lambda t: sub_once(t, f"    if: {IF_RELEASE_ALWAYS}\n", f"    if: {IF_RELEASE}\n", job=AGG_ID),
+         I, None, None, None, "release job condition must be exactly"),
+        ("B52 aggregator checking step gated on success()",
+         lambda t: _insert_after(t, AGG_ID, "      - name: Require every job to have succeeded\n", "        if: ${{ success() }}\n"),
+         I, None, None, None, "ci-complete: steps differ"),
+        ("B53 aggregator script weakened (ignores one job)",
+         lambda t: sub_once(t, "if set(needs) != expected or bad:", "if bad:", job=AGG_ID), I, None, None, None, "ci-complete: steps differ"),
+        ("B54 aggregator output piped through cat",
+         lambda t: sub_once(t, "python3 - <<'PY'\n", "python3 - <<'PY' | cat\n", job=AGG_ID), I, None, None, None, "ci-complete: steps differ"),
+        ("B55 aggregator shell changed",
+         lambda t: _insert_after(t, AGG_ID, "      - name: Require every job to have succeeded\n", "        shell: bash {0}\n"),
+         I, None, None, None, "ci-complete: steps differ"),
+        ("B56 continue-on-error on the aggregator",
+         lambda t: _insert_after(t, AGG_ID, "    runs-on: ubuntu-latest\n", "    continue-on-error: true\n"), I, None, None, None,
+         "must not continue on error"),
+        ("B57 smoke-coverage: a producer dropped from its check",
+         lambda t: sub_once(t, ",macos-smoke-3\n", "\n", job=COVERAGE_ID), I, None, None, None, "smoke-coverage: steps differ"),
+        ("B58 smoke-coverage: checking step given an if",
+         _cov_step_if, I, None, None, None, "checking steps must not carry their own if"),
+        ("B59 aggregator weakened in the fixture template AND the workflow (only the oracle can see it)",
+         lambda t: sub_once(t, "if set(needs) != expected or bad:", "if bad:", job=AGG_ID),
+         I, None, _fx(lambda t: t["templates"]["aggregator"]["steps"][0].update(
+             run=t["templates"]["aggregator"]["steps"][0]["run"].replace("if set(needs) != expected or bad:", "if bad:"))),
+         None, "oracle"),
+        # fixture integrity
+        ("B60 recorded fixture tampered", I, I, _tamper_fixture, None, None, "re-derived"),
+        ("B61 Build amendment widened beyond `run`", I, I, _amend_more_than_run, None, None, "replace amendment may change only"),
+        ("B62 job-setup amendment builds with two spaces", I, I, _job_setup_run("swift  build -j 2"), None, None,
+         "not an approved setup command"),
+        ("B63 a transform pair not on the closed list", I, I, None,
+         _fx(lambda t: t["transforms"]["T1"]["pairs"].clear()), None, "does not list this (entry, job) pair"),
+        ("B64 a retired step with a reason outside A1..A7", I, I, None,
+         _fx(lambda t: t["entries"]["linux:ConversationManager split moved-lines check (C1 to C2, through 0.2.60)"].update(x_reason="A9")),
+         None, "x_reason in A1..A7"),
+        ("B65 a fast row that runs nothing in the release tier", I, I, None,
+         _fx(lambda t: t["fast_list"].append({"id": "bogus", "entry": "linux:Background prune selftest",
+                                              "run": "python3 scripts/not_a_check.py"})),
+         None, "is not a command of"),
+        # parser
+        ("P1 parser: duplicate key", lambda t: _insert_after(t, "macos-gates-2", "    runs-on: macos-15\n", "    runs-on: macos-15\n"),
+         I, None, None, None, "duplicate key"),
+        ("P2 parser: anchor and alias", lambda t: sub_once(t, "    runs-on: macos-15\n", "    runs-on: &rn macos-15\n", job="macos-gates-1"),
+         I, None, None, None, "indicator '&'"),
+        ("P3 parser: merge key", lambda t: _insert_after(t, "macos-gates-2", "    runs-on: macos-15\n", "    <<: *base\n"), I, None, None, None,
+         "unrecognised line"),
+        ("P4 parser: flow mapping", lambda t: sub_once(t, "        with:\n          fetch-depth: 0\n", "        with: {fetch-depth: 0}\n", job="macos-gates-2"),
+         I, None, None, None, "indicator '{'"),
+        ("P5 parser: tab indentation", I, lambda t: sub_once(t, "    runs-on: macos-15\n", "\truns-on: macos-15\n", job="flake-hunt-macos"),
+         None, None, None, "tab character"),
+        ("P6 parser: |- block scalar", lambda t: sub_once(t, "        run: |\n", "        run: |-\n", job=AGG_ID), I, None, None, None,
+         "unsupported block scalar"),
+        ("P7 parser: second document", I, lambda t: t + "---\nname: other\n", None, None, None, "document marker"),
     ]
-    return [(b[0], b[1], b[2] if len(b) > 2 else None) for b in B]
+    return B
 
 
-def _replace_agg_script(t, script):
-    lo, hi = _job_span(t, "ci-complete")
-    seg = t[lo:hi]
-    k = seg.index("        run: |\n")
-    return t[:lo] + seg[:k] + "        run: |\n" + "".join("          " + ln + "\n" for ln in script.splitlines()) + t[hi:]
-
-
-def run_breaks(text, fixture, cache):
-    passed_breaks = []
+def run_breaks(texts, fixture, tiers, smap, smoke_text, cache):
+    missed = []
     count = 0
-    for name, mut_text, mut_fx in breaks():
+    for name, m_ci, m_nightly, m_fx, m_tiers, m_smap, want in breaks():
         count += 1
         try:
-            t = mut_text(text)
+            t = {"ci": m_ci(texts["ci"]), "nightly": m_nightly(texts["nightly"])}
+            fx = m_fx(fixture) if m_fx else fixture
+            tr = m_tiers(tiers) if m_tiers else tiers
+            sm = m_smap(smap) if m_smap else smap
         except BreakSetupError as e:
-            passed_breaks.append(f"{name}: could not be applied ({e})")
+            missed.append(f"{name}: could not be applied ({e})")
             print(f"  BREAK {name}: NOT APPLIED ({e})")
             continue
-        fx = mut_fx(fixture) if mut_fx else fixture
-        if t == text and fx is fixture:
-            passed_breaks.append(f"{name}: mutation changed nothing")
+        if t == texts and fx is fixture and tr is tiers and sm is smap:
+            missed.append(f"{name}: mutation changed nothing")
             continue
         errs = []
-        if mut_fx:
-            # The fixture is checked against its source commit on every run.
+        if m_fx:
             errs += provenance_against(fx, fixture)
-        errs += check_workflow(t, fx, cache)
-        want = EXPECT.get(name.split(" ", 1)[0])
-        hit = [e for e in errs if want and want in e]
-        if errs and want is None:
-            passed_breaks.append(f"{name}: no expected reason defined")
-            print(f"  BREAK {name}: NO EXPECTED REASON")
-        elif hit:
-            print(f"  BREAK {name}: caught — {hit[0]}")
+        errs += check_all(t, fx, tr, sm, smoke_text, cache) if not m_smap else \
+            (check_shard_map(sm, source_sections(smoke_text)))
+        hit = [e for e in errs if want in e]
+        if hit:
+            print(f"  BREAK {name}: caught — {hit[0][:150]}")
         elif errs:
-            passed_breaks.append(f"{name}: caught only for another reason ({errs[0]})")
-            print(f"  BREAK {name}: WRONG REASON — {errs[0]}")
+            missed.append(f"{name}: caught only for another reason ({errs[0]})")
+            print(f"  BREAK {name}: WRONG REASON — {errs[0][:150]}")
         else:
-            passed_breaks.append(name)
+            missed.append(name)
             print(f"  BREAK {name}: NOT CAUGHT")
-    return count, passed_breaks
+    return count, missed
 
 
 def provenance_against(fx, real):
@@ -1086,6 +1498,10 @@ def provenance_against(fx, real):
     for key in ("workflow", "platforms"):
         if canon(derived[key]) != canon(fx.get(key)):
             errs.append(f"fixture {key!r} differs from the inventory re-derived from the source commit")
+    try:
+        recorded_steps(fx)
+    except (ValueError, KeyError) as e:
+        errs.append(f"fixture amendments invalid: {e}")
     return errs
 
 
@@ -1522,6 +1938,9 @@ def main(argv):
         return 0
     if argv[:1] == ["--psych"] and len(argv) >= 2:
         return 0 if psych(argv[1:]) else 1
+    if argv:
+        print(__doc__)
+        return 2
 
     n, pfail = parser_tests()
     print(f"parser tests: {n - len(pfail)}/{n}")
@@ -1532,35 +1951,38 @@ def main(argv):
     print(f"fixture provenance ({fixture['source']['commit'][:12]}): {'ok' if not prov else 'FAILED'}")
     for e in prov:
         print(f"  {e}")
-    with open(os.path.join(ROOT, WORKFLOW_PATH), encoding="utf-8") as f:
-        text = f.read()
-
-    if argv == ["--precheck"]:
-        errs = []
-        try:
-            cur = derive_inventory(text)
-            for key in ("workflow", "platforms"):
-                if canon(cur[key]) != canon(fixture[key]):
-                    errs.append(f"current ci.yml {key!r} differs from the fixture")
-        except ParseError as e:
-            errs.append(f"current ci.yml: {e}")
-        print(f"pre-split self-check: {'ok' if not errs else 'FAILED'}")
-        for e in errs:
-            print(f"  {e}")
-        return 0 if not (pfail or prov or errs) else 1
-    if argv:
-        print(__doc__)
-        return 2
-
+    texts = {}
+    for wf, path in WORKFLOWS.items():
+        with open(os.path.join(ROOT, path), encoding="utf-8") as f:
+            texts[wf] = f.read()
+    tiers = load_tiers()
+    smap = load_shards()
+    with open(SMOKE_PATH, encoding="utf-8") as f:
+        smoke_text = f.read()
     cache = {}
-    errs = check_workflow(text, fixture, cache)
-    counts = {p: len(fixture["platforms"][p]["tests"]) for p in ("linux", "macos")}
-    print(f"inventory of {WORKFLOW_PATH}: {'ok' if not errs else 'FAILED'} "
-          f"(frozen test steps: linux {counts['linux']}, macos {counts['macos']}; aggregator truth table 1026 cases)")
+    errs = check_all(texts, fixture, tiers, smap, smoke_text, cache)
+    n_entries = len(tiers["entries"])
+    n_jobs = len(tiers["jobs"])
+    print(f"tier map, both workflows, shard map, section isolation: {'ok' if not errs else 'FAILED'} "
+          f"({n_entries} tier entries, {n_jobs} jobs, {len(source_sections(smoke_text))} smoke sections, "
+          f"aggregator oracle {1 + 3 * (len(tiers['templates']['aggregator']['needs'])) + 24} cases)")
     for e in errs:
         print(f"  {e}")
+    sel = selection_tests()
+    print(f"smoke selection controls (release excludes the live row; nightly-live fails without node/npm): "
+          f"{'ok' if not sel else 'FAILED'}")
+    for e in sel:
+        print(f"  {e}")
+    unit = []
+    for script in ("smoke_coverage_test.py", "nightly_summary_test.py"):
+        p = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", script)], capture_output=True, text=True, timeout=600)
+        last = (p.stdout.strip().splitlines() or ["(no output)"])[-1]
+        print(f"checker unit tests {script}: {last}")
+        if p.returncode != 0:
+            unit.append(script)
+            print(p.stdout[-3000:] + p.stderr[-2000:])
     print("deliberate breaks:")
-    nb, missed = run_breaks(text, fixture, cache)
+    nb, missed = run_breaks(texts, fixture, tiers, smap, smoke_text, cache)
     print(f"deliberate breaks caught: {nb - len(missed)}/{nb}")
     for m in missed:
         print(f"  NOT CAUGHT: {m}")
@@ -1573,7 +1995,7 @@ def main(argv):
     print(f"host swap helper breaks caught: {ns - len(smissed)}/{ns}")
     for m in smissed:
         print(f"  NOT CAUGHT: {m}")
-    return 0 if not (pfail or prov or errs or missed or swap_errs or smissed) else 1
+    return 0 if not (pfail or prov or errs or sel or unit or missed or swap_errs or smissed) else 1
 
 
 if __name__ == "__main__":

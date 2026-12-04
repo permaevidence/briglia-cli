@@ -67,8 +67,10 @@ More: [Install](https://briglia.dev/install) · [First setup](https://briglia.de
 
 ### From source
 
+Build a published release, not `main` (`main` can briefly hold a commit whose tests are still running). Pick the version shown on the [latest release](https://github.com/permaevidence/briglia-cli/releases/latest) page, then:
+
 ```sh
-git clone https://github.com/permaevidence/briglia-cli.git
+git clone --branch vX.Y.Z https://github.com/permaevidence/briglia-cli.git
 cd briglia-cli
 ./scripts/install.sh        # builds a release and installs the `briglia` command
 ```

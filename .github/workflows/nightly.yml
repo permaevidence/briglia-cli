@@ -1,0 +1,360 @@
+name: Nightly
+
+on:
+  schedule:
+    - cron: '17 7 * * *'
+  workflow_dispatch:
+
+jobs:
+  # Nightly tier (CI_PUBLIC_ONLY_PLAN §4.2): drift detectors, the live network
+  # check and the flake hunt. It never blocks a release: every job, the
+  # summary included, is continue-on-error, so a failing test does not fail
+  # the run (no failure email). Each job records its REAL step outcomes;
+  # `nightly-summary` turns a missing report or any non-success into a red row.
+  # Public repository only (CI_AUTORUN). ci_ok never counts this file.
+  wire-frozen-linux:
+    name: Nightly wire frozen comparison (Linux)
+    runs-on: ubuntu-latest
+    container: swift:6.1-jammy
+    if: vars.CI_AUTORUN == 'true'
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          fetch-depth: 0
+      - name: Trust the exact checkout in the Swift container
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Install runtime dependencies
+        run: |
+          apt-get update
+          apt-get install -y python3 python3-pip sudo poppler-utils imagemagick procps curl xz-utils zip unzip
+      - name: Add host swap (Linux compiler memory headroom)
+        run: python3 scripts/ci_host_swap.py
+      - name: Chat Completions pinned-release differential gate
+        id: test
+        run: python3 scripts/chat_wire_baseline.py --save-reference chat-wire-reference.json --baseline scripts/fixtures/chat-wire/ci-linux-x86_64-r2.json
+      - name: Preserve pinned-release reference
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: chat-wire-reference-${{ runner.os }}-${{ runner.arch }}-a${{ github.run_attempt }}
+          path: chat-wire-reference.json
+          retention-days: 7
+      - name: Record the real step outcomes
+        if: always()
+        env:
+          OUTCOME_TEST: ${{ steps.test.outcome }}
+        run: python3 scripts/nightly_summary.py --capture wire-frozen-linux --out nightly-wire-frozen-linux.json
+      - name: Preserve the nightly report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nightly-wire-frozen-linux-a${{ github.run_attempt }}
+          path: nightly-wire-frozen-linux.json
+          retention-days: 7
+
+  wire-frozen-macos:
+    name: Nightly wire frozen comparison (macOS)
+    runs-on: macos-15
+    if: vars.CI_AUTORUN == 'true'
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          fetch-depth: 0
+      - name: Chat Completions pinned-release differential gate
+        id: test
+        run: python3 scripts/chat_wire_baseline.py --save-reference chat-wire-reference.json --baseline scripts/fixtures/chat-wire/ci-darwin-arm64-r2.json
+      - name: Preserve pinned-release reference
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: chat-wire-reference-${{ runner.os }}-${{ runner.arch }}-a${{ github.run_attempt }}
+          path: chat-wire-reference.json
+          retention-days: 7
+      - name: Record the real step outcomes
+        if: always()
+        env:
+          OUTCOME_TEST: ${{ steps.test.outcome }}
+        run: python3 scripts/nightly_summary.py --capture wire-frozen-macos --out nightly-wire-frozen-macos.json
+      - name: Preserve the nightly report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nightly-wire-frozen-macos-a${{ github.run_attempt }}
+          path: nightly-wire-frozen-macos.json
+          retention-days: 7
+
+  linux-lifecycle-frozen:
+    name: Nightly lifecycle frozen comparison (Linux)
+    runs-on: ubuntu-latest
+    container: swift:6.1-jammy
+    if: vars.CI_AUTORUN == 'true'
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          fetch-depth: 0
+      - name: Trust the exact checkout in the Swift container
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Install runtime dependencies
+        run: |
+          apt-get update
+          apt-get install -y python3 python3-pip sudo poppler-utils imagemagick procps curl xz-utils zip unzip
+      - name: Add host swap (Linux compiler memory headroom)
+        run: python3 scripts/ci_host_swap.py
+      - name: Chat Completions lifecycle r3 and shipped-client differential gate
+        id: test
+        run: python3 scripts/chat_lifecycle_baseline.py --save-reference chat-lifecycle-reference.json --baseline scripts/fixtures/chat-lifecycle/ci-linux-x86_64-r2.json
+      - name: Preserve pinned lifecycle reference
+        # The reference is built from the pinned SOURCE, never the candidate, so
+        # it is worth keeping when the frozen comparison fails: that is exactly
+        # the evidence needed to review an environmental drift (runner image).
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: chat-lifecycle-reference-${{ runner.os }}-${{ runner.arch }}-a${{ github.run_attempt }}
+          path: chat-lifecycle-reference.json
+          retention-days: 7
+      - name: Record the real step outcomes
+        if: always()
+        env:
+          OUTCOME_TEST: ${{ steps.test.outcome }}
+        run: python3 scripts/nightly_summary.py --capture linux-lifecycle-frozen --out nightly-linux-lifecycle-frozen.json
+      - name: Preserve the nightly report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nightly-linux-lifecycle-frozen-a${{ github.run_attempt }}
+          path: nightly-linux-lifecycle-frozen.json
+          retention-days: 7
+
+  macos-lifecycle-frozen:
+    name: Nightly lifecycle frozen comparison (macOS runner image drift)
+    runs-on: macos-15
+    if: vars.CI_AUTORUN == 'true'
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          fetch-depth: 0
+      - name: Chat Completions lifecycle r3 and shipped-client differential gate
+        # Nightly drift detector: a known image runs exactly as in the release
+        # tier. An image with no reviewed fixture first builds and saves the
+        # pinned reference (the recording, uploaded below), then marks the row
+        # red so the coordinator commits the fixture.
+        id: test
+        run: |
+          echo "runner image: $ImageOS $ImageVersion"
+          case "$ImageVersion" in
+            20260829.*) fixture=scripts/fixtures/chat-lifecycle/ci-darwin-arm64-r2.json ;;
+            20260907.*) fixture=scripts/fixtures/chat-lifecycle/ci-darwin-arm64-r2-image20260907.json ;;
+            20261028.*) fixture=scripts/fixtures/chat-lifecycle/ci-darwin-arm64-r2-image20261028.json ;;
+            20261104.*) fixture=scripts/fixtures/chat-lifecycle/ci-darwin-arm64-r2-image20261104.json ;;
+            20261112.*) fixture=scripts/fixtures/chat-lifecycle/ci-darwin-arm64-r2-image20261112.json ;;
+            20261123.*) fixture=scripts/fixtures/chat-lifecycle/ci-darwin-arm64-r2-image20261123.json ;;
+            20261130.*) fixture=scripts/fixtures/chat-lifecycle/ci-darwin-arm64-r2-image20261130.json ;;
+            *)
+              python3 scripts/chat_lifecycle_baseline.py --save-reference chat-lifecycle-reference.json
+              echo "::error::no frozen fixture for $ImageVersion"
+              exit 1 ;;
+          esac
+          python3 scripts/chat_lifecycle_baseline.py --save-reference chat-lifecycle-reference.json --baseline "$fixture"
+      - name: Preserve pinned lifecycle reference
+        # The reference is built from the pinned SOURCE, never the candidate, so
+        # it is worth keeping when the frozen comparison fails: that is exactly
+        # the evidence needed to review an environmental drift (runner image).
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: chat-lifecycle-reference-${{ runner.os }}-${{ runner.arch }}-a${{ github.run_attempt }}
+          path: chat-lifecycle-reference.json
+          retention-days: 7
+      - name: Record the real step outcomes
+        if: always()
+        env:
+          OUTCOME_TEST: ${{ steps.test.outcome }}
+        run: python3 scripts/nightly_summary.py --capture macos-lifecycle-frozen --out nightly-macos-lifecycle-frozen.json
+      - name: Preserve the nightly report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nightly-macos-lifecycle-frozen-a${{ github.run_attempt }}
+          path: nightly-macos-lifecycle-frozen.json
+          retention-days: 7
+
+  playwright-live-linux:
+    name: Nightly live Playwright bootstrap (Linux)
+    runs-on: ubuntu-latest
+    container: swift:6.1-jammy
+    if: vars.CI_AUTORUN == 'true'
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          fetch-depth: 0
+      - name: Trust the exact checkout in the Swift container
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Install runtime dependencies
+        run: |
+          apt-get update
+          apt-get install -y python3 python3-pip sudo poppler-utils imagemagick procps curl xz-utils zip unzip
+      - name: Add host swap (Linux compiler memory headroom)
+        run: python3 scripts/ci_host_swap.py
+      - name: Install Node.js LTS (nodejs.org, SHASUMS256-verified) for the live Playwright bootstrap check
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(curl -fsSL https://nodejs.org/dist/index.json | python3 -c 'import json,sys; print(next(e["version"] for e in json.load(sys.stdin) if isinstance(e.get("lts"), str)))')"
+          FILE="node-${VERSION}-linux-x64.tar.xz"
+          curl -fsSLO "https://nodejs.org/dist/${VERSION}/${FILE}"
+          curl -fsSL "https://nodejs.org/dist/${VERSION}/SHASUMS256.txt" | grep " ${FILE}\$" | sha256sum -c -
+          mkdir -p /opt/node && tar -xJf "${FILE}" -C /opt/node --strip-components=1
+          echo "/opt/node/bin" >> "$GITHUB_PATH"
+          /opt/node/bin/node --version
+      - name: Build
+        run: swift build -j 2
+      - name: Live Playwright bootstrap (real npm ci, real MCP handshake)
+        id: live
+        run: python3 scripts/smoke_test.py .build/debug/briglia --mode nightly-live --platform linux --report smoke-live-linux.json
+        env:
+          PYTHONUNBUFFERED: "1"
+      - name: Record the real step outcomes
+        if: always()
+        env:
+          OUTCOME_LIVE: ${{ steps.live.outcome }}
+        run: python3 scripts/nightly_summary.py --capture playwright-live-linux --out nightly-playwright-live-linux.json --attach smoke-live-linux.json
+      - name: Preserve the nightly report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nightly-playwright-live-linux-a${{ github.run_attempt }}
+          path: nightly-playwright-live-linux.json
+          retention-days: 7
+
+  playwright-live-macos:
+    name: Nightly live Playwright bootstrap (macOS)
+    runs-on: macos-15
+    if: vars.CI_AUTORUN == 'true'
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          fetch-depth: 0
+      - name: Build
+        run: swift build
+      - name: Live Playwright bootstrap (real npm ci, real MCP handshake)
+        id: live
+        run: python3 scripts/smoke_test.py .build/debug/briglia --mode nightly-live --platform macos --report smoke-live-macos.json
+        env:
+          PYTHONUNBUFFERED: "1"
+      - name: Record the real step outcomes
+        if: always()
+        env:
+          OUTCOME_LIVE: ${{ steps.live.outcome }}
+        run: python3 scripts/nightly_summary.py --capture playwright-live-macos --out nightly-playwright-live-macos.json --attach smoke-live-macos.json
+      - name: Preserve the nightly report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nightly-playwright-live-macos-a${{ github.run_attempt }}
+          path: nightly-playwright-live-macos.json
+          retention-days: 7
+
+  flake-hunt-linux:
+    name: Nightly flake hunt (Linux)
+    runs-on: ubuntu-latest
+    container: swift:6.1-jammy
+    if: vars.CI_AUTORUN == 'true'
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          fetch-depth: 0
+      - name: Trust the exact checkout in the Swift container
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Install runtime dependencies
+        run: |
+          apt-get update
+          apt-get install -y python3 python3-pip sudo poppler-utils imagemagick procps curl xz-utils zip unzip
+      - name: Add host swap (Linux compiler memory headroom)
+        run: python3 scripts/ci_host_swap.py
+      - name: Build
+        run: swift build -j 2
+      - name: Flake hunt (repeat the recent timing-row sections)
+        id: hunt
+        run: python3 scripts/flake_hunt.py .build/debug/briglia
+        env:
+          PYTHONUNBUFFERED: "1"
+      - name: Record the real step outcomes
+        if: always()
+        env:
+          OUTCOME_HUNT: ${{ steps.hunt.outcome }}
+        run: python3 scripts/nightly_summary.py --capture flake-hunt-linux --out nightly-flake-hunt-linux.json
+      - name: Preserve the nightly report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nightly-flake-hunt-linux-a${{ github.run_attempt }}
+          path: nightly-flake-hunt-linux.json
+          retention-days: 7
+
+  flake-hunt-macos:
+    name: Nightly flake hunt (macOS)
+    runs-on: macos-15
+    if: vars.CI_AUTORUN == 'true'
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          fetch-depth: 0
+      - name: Build
+        run: swift build
+      - name: Flake hunt (repeat the recent timing-row sections)
+        id: hunt
+        run: python3 scripts/flake_hunt.py .build/debug/briglia
+        env:
+          PYTHONUNBUFFERED: "1"
+      - name: Record the real step outcomes
+        if: always()
+        env:
+          OUTCOME_HUNT: ${{ steps.hunt.outcome }}
+        run: python3 scripts/nightly_summary.py --capture flake-hunt-macos --out nightly-flake-hunt-macos.json
+      - name: Preserve the nightly report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nightly-flake-hunt-macos-a${{ github.run_attempt }}
+          path: nightly-flake-hunt-macos.json
+          retention-days: 7
+
+  nightly-summary:
+    name: Nightly summary
+    runs-on: ubuntu-latest
+    if: always() && vars.CI_AUTORUN == 'true'
+    continue-on-error: true
+    needs:
+      - wire-frozen-linux
+      - wire-frozen-macos
+      - linux-lifecycle-frozen
+      - macos-lifecycle-frozen
+      - playwright-live-linux
+      - playwright-live-macos
+      - flake-hunt-linux
+      - flake-hunt-macos
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          fetch-depth: 0
+      - name: Summarize the real outcome of every nightly job
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/nightly_summary.py --summarize --repo "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" --jobs wire-frozen-linux,wire-frozen-macos,linux-lifecycle-frozen,macos-lifecycle-frozen,playwright-live-linux,playwright-live-macos,flake-hunt-linux,flake-hunt-macos --out nightly-result.json
+      - name: Preserve the nightly result
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nightly-result-a${{ github.run_attempt }}
+          path: nightly-result.json
+          retention-days: 7

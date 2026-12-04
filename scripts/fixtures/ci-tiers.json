@@ -1,0 +1,2474 @@
+{
+ "comment": "CI tier map v3 (CI_PUBLIC_ONLY_PLAN §9): every recorded step of the pre-v3 workflow (scripts/fixtures/ci-inventory.json plus its amendments) mapped to its tiers (R ci.yml, N nightly.yml, X retired), the closed transformation list T1..T15 (T8 = the job conditions in the headers), the exact header and step layout of every job, the aggregator and smoke-coverage templates, and the fast list tools/prepromote.sh runs. Checked by scripts/ci_inventory_test.py.",
+ "schema": 1,
+ "workflows": {
+  "ci": {
+   "keys": [
+    "concurrency",
+    "jobs",
+    "name",
+    "on"
+   ],
+   "name": "CI",
+   "on_raw": "on:\n  push:\n    branches: [main]\n  pull_request:\n  workflow_dispatch:\n\n",
+   "concurrency": {
+    "group": "ci-${{ github.ref }}",
+    "cancel-in-progress": "${{ github.event_name == 'push' }}"
+   }
+  },
+  "nightly": {
+   "keys": [
+    "jobs",
+    "name",
+    "on"
+   ],
+   "name": "Nightly",
+   "on_raw": "on:\n  schedule:\n    - cron: '17 7 * * *'\n  workflow_dispatch:\n\n"
+  }
+ },
+ "transforms": {
+  "T1": {
+   "text": "Quick-setup browser test (Linux): identical but `name: Menu page browser test`.",
+   "pairs": [
+    [
+     "linux:Quick-setup browser test",
+     "linux-checks"
+    ]
+   ]
+  },
+  "T2": {
+   "text": "Smoke test (both): per shard `smoke_test.py .build/debug/briglia --mode release --platform <os> --shard k/N --timings --report smoke-shard-<os>-<k>.json`, PYTHONUNBUFFERED=1 added to the recorded env (Linux keeps BRIGLIA_SELFTEST_REAL_PIP), followed by an `if: ${{ !cancelled() }}` upload `smoke-<os>-<k>-a<attempt>` (retention 7 days) whose artifact id is a job output.",
+   "pairs": [
+    [
+     "linux:Smoke test",
+     "linux-smoke-1"
+    ],
+    [
+     "linux:Smoke test",
+     "linux-smoke-2"
+    ],
+    [
+     "linux:Smoke test",
+     "linux-smoke-3"
+    ],
+    [
+     "linux:Smoke test",
+     "linux-smoke-4"
+    ],
+    [
+     "macos:Smoke test",
+     "macos-smoke-1"
+    ],
+    [
+     "macos:Smoke test",
+     "macos-smoke-2"
+    ],
+    [
+     "macos:Smoke test",
+     "macos-smoke-3"
+    ]
+   ]
+  },
+  "T3": {
+   "text": "Wire comparator negative tests: Linux runs the 8 Python commands verbatim in the recorded order; the binary image-schema contract becomes its own step after Build on both OSes.",
+   "pairs": [
+    [
+     "linux:Wire comparator negative tests",
+     "linux-checks"
+    ],
+    [
+     "linux:Wire comparator negative tests#image_schema",
+     "linux-checks"
+    ],
+    [
+     "macos:Wire comparator negative tests#image_schema",
+     "macos-smoke-1"
+    ]
+   ]
+  },
+  "T4": {
+   "text": "Lifecycle comparator negative tests: Linux only, verbatim (text unchanged; the macOS copy is X/A4).",
+   "pairs": [
+    [
+     "linux:Lifecycle comparator negative tests",
+     "linux-checks"
+    ]
+   ]
+  },
+  "T5": {
+   "text": "gws / WhatsApp removal: Linux only, `python3 scripts/drop_gws_whatsapp_migration_test.py` (the binary call removed, A2); name drops the retired selftest.",
+   "pairs": [
+    [
+     "linux:gws / WhatsApp removal (retirement migration selftest, wire-migration negative tests)",
+     "linux-checks"
+    ]
+   ]
+  },
+  "T6": {
+   "text": "macOS lifecycle differential (release): the recorded date-prefix case; a known image runs with --baseline and fails on failure; the `*)` arm runs the same differential without --baseline with a ::notice::.",
+   "pairs": [
+    [
+     "macos:Chat Completions lifecycle r3 and shipped-client differential gate",
+     "macos-gates-1"
+    ]
+   ]
+  },
+  "T7": {
+   "text": "Wire/lifecycle differentials in nightly: the recorded step plus `id: test` (and the T12 capture).",
+   "pairs": [
+    [
+     "linux:Chat Completions lifecycle r3 and shipped-client differential gate",
+     "linux-lifecycle-frozen"
+    ],
+    [
+     "linux:Chat Completions pinned-release differential gate",
+     "wire-frozen-linux"
+    ],
+    [
+     "macos:Chat Completions pinned-release differential gate",
+     "wire-frozen-macos"
+    ]
+   ]
+  },
+  "T9": {
+   "text": "Install Node.js LTS (Linux): moved unchanged to the nightly playwright-live-linux job.",
+   "pairs": [
+    [
+     "linux:setup:node",
+     "playwright-live-linux"
+    ]
+   ]
+  },
+  "T10": {
+   "text": "Nested smoke section playwright-live: nightly job per OS: [Linux: T9 Node step] -> Build -> `smoke_test.py .build/debug/briglia --mode nightly-live --platform <os> --report smoke-live-<os>.json` with `id: live` and PYTHONUNBUFFERED=1 -> T12.",
+   "pairs": [
+    [
+     "linux:Smoke test#playwright-live",
+     "playwright-live-linux"
+    ],
+    [
+     "macos:Smoke test#playwright-live",
+     "playwright-live-macos"
+    ]
+   ]
+  },
+  "T11": {
+   "text": "macOS lifecycle differential (nightly): the recorded case; the `*)` arm builds and saves the reference without --baseline, keeps the upload, then ::error:: and exit 1 (tolerated job, red row, the artifact is the recording).",
+   "pairs": [
+    [
+     "macos:Chat Completions lifecycle r3 and shipped-client differential gate",
+     "macos-lifecycle-frozen"
+    ]
+   ]
+  },
+  "T12": {
+   "text": "Outcome capture in every nightly job: an `if: always()` step writing the real step outcomes (OUTCOME_<id> from steps.<id>.outcome) to nightly-<job>.json, then its `if: always()` upload (retention 7 days).",
+   "pairs": [
+    [
+     "new:nightly-capture",
+     "flake-hunt-linux"
+    ],
+    [
+     "new:nightly-capture",
+     "flake-hunt-macos"
+    ],
+    [
+     "new:nightly-capture",
+     "linux-lifecycle-frozen"
+    ],
+    [
+     "new:nightly-capture",
+     "macos-lifecycle-frozen"
+    ],
+    [
+     "new:nightly-capture",
+     "playwright-live-linux"
+    ],
+    [
+     "new:nightly-capture",
+     "playwright-live-macos"
+    ],
+    [
+     "new:nightly-capture",
+     "wire-frozen-linux"
+    ],
+    [
+     "new:nightly-capture",
+     "wire-frozen-macos"
+    ]
+   ]
+  },
+  "T13": {
+   "text": "Reference uploads: the recorded `with` mapping plus `retention-days: 7` and an attempt-qualified name (`-a${{ github.run_attempt }}`); `if: ${{ !cancelled() }}` kept where recorded.",
+   "pairs": [
+    [
+     "linux:Preserve pinned lifecycle reference",
+     "linux-gates-lifecycle"
+    ],
+    [
+     "linux:Preserve pinned lifecycle reference",
+     "linux-lifecycle-frozen"
+    ],
+    [
+     "linux:Preserve pinned-release reference",
+     "linux-gates-wire"
+    ],
+    [
+     "linux:Preserve pinned-release reference",
+     "wire-frozen-linux"
+    ],
+    [
+     "macos:Preserve pinned lifecycle reference",
+     "macos-gates-1"
+    ],
+    [
+     "macos:Preserve pinned lifecycle reference",
+     "macos-lifecycle-frozen"
+    ],
+    [
+     "macos:Preserve pinned-release reference",
+     "macos-gates-1"
+    ],
+    [
+     "macos:Preserve pinned-release reference",
+     "wire-frozen-macos"
+    ]
+   ]
+  },
+  "T14": {
+   "text": "CI complete: the frozen aggregator template rendered with the 15 dependency ids (14 test jobs + smoke-coverage).",
+   "pairs": [
+    [
+     "new:aggregator",
+     "ci-complete"
+    ]
+   ]
+  },
+  "T15": {
+   "text": "New steps with no recorded ancestor: smoke-coverage's checking step (template, 7 producer ids), the nightly summary and its upload, the flake hunt.",
+   "pairs": [
+    [
+     "new:flake-hunt",
+     "flake-hunt-linux"
+    ],
+    [
+     "new:flake-hunt",
+     "flake-hunt-macos"
+    ],
+    [
+     "new:nightly-summary",
+     "nightly-summary"
+    ],
+    [
+     "new:smoke-coverage",
+     "smoke-coverage"
+    ]
+   ]
+  }
+ },
+ "templates": {
+  "aggregator": {
+   "needs": [
+    "linux-checks",
+    "linux-smoke-1",
+    "linux-smoke-2",
+    "linux-smoke-3",
+    "linux-smoke-4",
+    "linux-gates-wire",
+    "linux-gates-lifecycle",
+    "linux-gates-active",
+    "linux-gates-profile",
+    "macos-smoke-1",
+    "macos-smoke-2",
+    "macos-smoke-3",
+    "macos-gates-1",
+    "macos-gates-2",
+    "smoke-coverage"
+   ],
+   "params": {
+    "EXPECTED": "{\"linux-checks\", \"linux-smoke-1\", \"linux-smoke-2\", \"linux-smoke-3\", \"linux-smoke-4\", \"linux-gates-wire\", \"linux-gates-lifecycle\", \"linux-gates-active\", \"linux-gates-profile\", \"macos-smoke-1\", \"macos-smoke-2\", \"macos-smoke-3\", \"macos-gates-1\", \"macos-gates-2\", \"smoke-coverage\"}",
+    "COUNT": "15"
+   },
+   "steps": [
+    {
+     "name": "Require every job to have succeeded",
+     "env": {
+      "NEEDS_JSON": "${{ toJSON(needs) }}"
+     },
+     "run": "python3 - <<'PY'\nimport json, os, sys\nexpected = @EXPECTED@\nneeds = json.loads(os.environ[\"NEEDS_JSON\"])\nbad = sorted(k for k in expected if needs.get(k, {}).get(\"result\") != \"success\")\nif set(needs) != expected or bad:\n    print(\"not all jobs succeeded:\", {k: v.get(\"result\") for k, v in needs.items()}, file=sys.stderr)\n    sys.exit(1)\nprint(\"all @COUNT@ jobs succeeded\")\nPY\n"
+    }
+   ]
+  },
+  "smoke-coverage": {
+   "needs": [
+    "linux-smoke-1",
+    "linux-smoke-2",
+    "linux-smoke-3",
+    "linux-smoke-4",
+    "macos-smoke-1",
+    "macos-smoke-2",
+    "macos-smoke-3"
+   ],
+   "params": {
+    "PRODUCERS": "linux-smoke-1,linux-smoke-2,linux-smoke-3,linux-smoke-4,macos-smoke-1,macos-smoke-2,macos-smoke-3"
+   },
+   "steps": [
+    {
+     "name": "Every release smoke section ran exactly once per platform",
+     "env": {
+      "NEEDS_JSON": "${{ toJSON(needs) }}",
+      "GH_TOKEN": "${{ github.token }}"
+     },
+     "run": "python3 scripts/smoke_coverage.py --repo \"$GITHUB_REPOSITORY\" --run-id \"$GITHUB_RUN_ID\" --run-attempt \"$GITHUB_RUN_ATTEMPT\" --sha \"$GITHUB_SHA\" --producers @PRODUCERS@"
+    }
+   ]
+  }
+ },
+ "fast_list": [
+  {
+   "id": "ci_inventory_test",
+   "entry": "linux:inventory",
+   "run": "python3 scripts/ci_inventory_test.py"
+  },
+  {
+   "id": "build",
+   "entry": "macos:Build",
+   "run": "swift build"
+  },
+  {
+   "id": "background-prune-selftest",
+   "entry": "linux:Background prune selftest",
+   "run": ".build/debug/briglia __background-prune-selftest"
+  },
+  {
+   "id": "chat_persistence_contract_test",
+   "entry": "linux:Persisted model source contract and negative tests",
+   "run": "python3 scripts/chat_persistence_contract_test.py"
+  },
+  {
+   "id": "installer_next_step_test",
+   "entry": "linux:Installer next-step wording",
+   "run": "python3 scripts/installer_next_step_test.py"
+  },
+  {
+   "id": "chat_wire_baseline_test",
+   "entry": "linux:Wire comparator negative tests",
+   "run": "python3 scripts/chat_wire_baseline_test.py"
+  },
+  {
+   "id": "chronology_wire_migration_test",
+   "entry": "linux:Wire comparator negative tests",
+   "run": "python3 scripts/chronology_wire_migration_test.py"
+  },
+  {
+   "id": "web_subagent_r2_wire_migration_test",
+   "entry": "linux:Wire comparator negative tests",
+   "run": "python3 scripts/web_subagent_r2_wire_migration_test.py"
+  },
+  {
+   "id": "harness_identity_migration_test",
+   "entry": "linux:Wire comparator negative tests",
+   "run": "python3 scripts/harness_identity_migration_test.py"
+  },
+  {
+   "id": "agents_md_migration_test",
+   "entry": "linux:Wire comparator negative tests",
+   "run": "python3 scripts/agents_md_migration_test.py"
+  },
+  {
+   "id": "image_explicit_send_migration_test",
+   "entry": "linux:Wire comparator negative tests",
+   "run": "python3 scripts/image_explicit_send_migration_test.py"
+  },
+  {
+   "id": "read_file_description_migration_test",
+   "entry": "linux:Wire comparator negative tests",
+   "run": "python3 scripts/read_file_description_migration_test.py"
+  },
+  {
+   "id": "reasoning_history_removal_migration_test",
+   "entry": "linux:Wire comparator negative tests",
+   "run": "python3 scripts/reasoning_history_removal_migration_test.py"
+  },
+  {
+   "id": "image_schema_contract_test",
+   "entry": "linux:Wire comparator negative tests#image_schema",
+   "run": "python3 scripts/image_schema_contract_test.py .build/debug/briglia"
+  },
+  {
+   "id": "chat_lifecycle_baseline_test",
+   "entry": "linux:Lifecycle comparator negative tests",
+   "run": "python3 scripts/chat_lifecycle_baseline_test.py"
+  },
+  {
+   "id": "prune_lifecycle_migration_test",
+   "entry": "linux:Lifecycle comparator negative tests",
+   "run": "python3 scripts/prune_lifecycle_migration_test.py"
+  },
+  {
+   "id": "active_compaction_lifecycle_migration_test",
+   "entry": "linux:Lifecycle comparator negative tests",
+   "run": "python3 scripts/active_compaction_lifecycle_migration_test.py"
+  },
+  {
+   "id": "newest_turn_protection_lifecycle_migration_test",
+   "entry": "linux:Lifecycle comparator negative tests",
+   "run": "python3 scripts/newest_turn_protection_lifecycle_migration_test.py"
+  },
+  {
+   "id": "subagent_dialogue_compaction_lifecycle_migration_test",
+   "entry": "linux:Lifecycle comparator negative tests",
+   "run": "python3 scripts/subagent_dialogue_compaction_lifecycle_migration_test.py"
+  },
+  {
+   "id": "chronology_lifecycle_migration_test",
+   "entry": "linux:Lifecycle comparator negative tests",
+   "run": "python3 scripts/chronology_lifecycle_migration_test.py"
+  },
+  {
+   "id": "web_subagent_r2_lifecycle_migration_test",
+   "entry": "linux:Lifecycle comparator negative tests",
+   "run": "python3 scripts/web_subagent_r2_lifecycle_migration_test.py"
+  },
+  {
+   "id": "output_cap_removal_migration_test",
+   "entry": "linux:Lifecycle comparator negative tests",
+   "run": "python3 scripts/output_cap_removal_migration_test.py"
+  },
+  {
+   "id": "summary_retention_lifecycle_migration_test",
+   "entry": "linux:Lifecycle comparator negative tests",
+   "run": "python3 scripts/summary_retention_lifecycle_migration_test.py"
+  },
+  {
+   "id": "keep_summaries_lifecycle_migration_test",
+   "entry": "linux:Lifecycle comparator negative tests",
+   "run": "python3 scripts/keep_summaries_lifecycle_migration_test.py"
+  },
+  {
+   "id": "prune_schema_contract_test",
+   "entry": "linux:Lifecycle comparator negative tests",
+   "run": "python3 scripts/prune_schema_contract_test.py"
+  },
+  {
+   "id": "subscription_client_test",
+   "entry": "linux:Configured subscription shipped-client compatibility",
+   "run": "python3 scripts/subscription_client_test.py .build/debug/briglia"
+  },
+  {
+   "id": "security_phase0_test",
+   "entry": "linux:Security Phase 0 (dependency inventory, security watch, resolved Swift pins, read-only Security line)",
+   "run": "python3 scripts/security_phase0_test.py .build/debug/briglia"
+  },
+  {
+   "id": "security_phase2_test",
+   "entry": "linux:Security Phase 2 (signed security metadata, release tooling, update-available notice)",
+   "run": "python3 scripts/security_phase2_test.py .build/debug/briglia"
+  },
+  {
+   "id": "security_phase3_test",
+   "entry": "linux:Security Phase 3 (known-vulnerability check of your own tools, signed advisory list, local matching, send-once messages)",
+   "run": "python3 scripts/security_phase3_test.py .build/debug/briglia"
+  },
+  {
+   "id": "drop_gws_whatsapp_migration_test",
+   "entry": "linux:gws / WhatsApp removal (retirement migration selftest, wire-migration negative tests)",
+   "run": "python3 scripts/drop_gws_whatsapp_migration_test.py"
+  },
+  {
+   "id": "active_compaction_contract_test",
+   "entry": "linux:Active-turn compaction owners and negative controls",
+   "run": "python3 scripts/active_compaction_contract_test.py"
+  }
+ ],
+ "jobs": {
+  "linux-checks": {
+   "workflow": "ci",
+   "header": {
+    "name": "Linux checks (build, contracts, browser, security)",
+    "runs-on": "ubuntu-latest",
+    "container": "swift:6.1-jammy",
+    "if": "vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispatch'"
+   },
+   "layout": [
+    "linux:setup:checkout",
+    "linux:setup:safe-directory",
+    "linux:setup:deps",
+    "linux:inventory",
+    "linux:job-setup:swap",
+    "linux:Build",
+    "linux:Background prune selftest",
+    "linux:Persisted model source contract and negative tests",
+    "linux:Installer next-step wording",
+    "linux:Wire comparator negative tests",
+    "linux:Wire comparator negative tests#image_schema",
+    "linux:Lifecycle comparator negative tests",
+    "linux:Configured subscription shipped-client compatibility",
+    "linux:Install Playwright (browser test of the quick-setup page)",
+    "linux:Quick-setup browser test",
+    "linux:Security Phase 0 (dependency inventory, security watch, resolved Swift pins, read-only Security line)",
+    "linux:Security Phase 2 (signed security metadata, release tooling, update-available notice)",
+    "linux:Security Phase 3 (known-vulnerability check of your own tools, signed advisory list, local matching, send-once messages)",
+    "linux:gws / WhatsApp removal (retirement migration selftest, wire-migration negative tests)",
+    "linux:Install Python 3.11 with venv (Security Phase 1 Python environment checks)",
+    "linux:Security Phase 1 (private AgentMail / Node / Python runtimes, pin-freshness release gate)"
+   ]
+  },
+  "linux-smoke-1": {
+   "workflow": "ci",
+   "header": {
+    "name": "Linux smoke 1/4",
+    "runs-on": "ubuntu-latest",
+    "container": "swift:6.1-jammy",
+    "if": "vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispatch'",
+    "outputs": {
+     "report_artifact_id": "${{ steps.report.outputs.artifact-id }}",
+     "report_attempt": "${{ github.run_attempt }}"
+    }
+   },
+   "layout": [
+    "linux:setup:checkout",
+    "linux:setup:safe-directory",
+    "linux:setup:deps",
+    "linux:job-setup:swap",
+    "linux:Build",
+    "linux:Smoke test"
+   ]
+  },
+  "linux-smoke-2": {
+   "workflow": "ci",
+   "header": {
+    "name": "Linux smoke 2/4",
+    "runs-on": "ubuntu-latest",
+    "container": "swift:6.1-jammy",
+    "if": "vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispatch'",
+    "outputs": {
+     "report_artifact_id": "${{ steps.report.outputs.artifact-id }}",
+     "report_attempt": "${{ github.run_attempt }}"
+    }
+   },
+   "layout": [
+    "linux:setup:checkout",
+    "linux:setup:safe-directory",
+    "linux:setup:deps",
+    "linux:job-setup:swap",
+    "linux:Build",
+    "linux:Smoke test"
+   ]
+  },
+  "linux-smoke-3": {
+   "workflow": "ci",
+   "header": {
+    "name": "Linux smoke 3/4",
+    "runs-on": "ubuntu-latest",
+    "container": "swift:6.1-jammy",
+    "if": "vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispatch'",
+    "outputs": {
+     "report_artifact_id": "${{ steps.report.outputs.artifact-id }}",
+     "report_attempt": "${{ github.run_attempt }}"
+    }
+   },
+   "layout": [
+    "linux:setup:checkout",
+    "linux:setup:safe-directory",
+    "linux:setup:deps",
+    "linux:job-setup:swap",
+    "linux:Build",
+    "linux:Smoke test"
+   ]
+  },
+  "linux-smoke-4": {
+   "workflow": "ci",
+   "header": {
+    "name": "Linux smoke 4/4",
+    "runs-on": "ubuntu-latest",
+    "container": "swift:6.1-jammy",
+    "if": "vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispatch'",
+    "outputs": {
+     "report_artifact_id": "${{ steps.report.outputs.artifact-id }}",
+     "report_attempt": "${{ github.run_attempt }}"
+    }
+   },
+   "layout": [
+    "linux:setup:checkout",
+    "linux:setup:safe-directory",
+    "linux:setup:deps",
+    "linux:job-setup:swap",
+    "linux:Build",
+    "linux:Smoke test"
+   ]
+  },
+  "linux-gates-wire": {
+   "workflow": "ci",
+   "header": {
+    "name": "Linux gates (wire, Responses)",
+    "runs-on": "ubuntu-latest",
+    "container": "swift:6.1-jammy",
+    "if": "vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispatch'"
+   },
+   "layout": [
+    "linux:setup:checkout",
+    "linux:setup:safe-directory",
+    "linux:setup:deps",
+    "linux:job-setup:swap",
+    "linux:Chat Completions pinned-release differential gate",
+    "linux:Preserve pinned-release reference",
+    "linux:Responses real-owner lifecycle"
+   ]
+  },
+  "linux-gates-lifecycle": {
+   "workflow": "ci",
+   "header": {
+    "name": "Linux gates (lifecycle, snapshots)",
+    "runs-on": "ubuntu-latest",
+    "container": "swift:6.1-jammy",
+    "if": "vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispatch'"
+   },
+   "layout": [
+    "linux:setup:checkout",
+    "linux:setup:safe-directory",
+    "linux:setup:deps",
+    "linux:job-setup:swap",
+    "linux:Chat Completions lifecycle r3 and shipped-client differential gate",
+    "linux:Preserve pinned lifecycle reference",
+    "linux:Snapshot owner transactions and Mind transfer"
+   ]
+  },
+  "linux-gates-active": {
+   "workflow": "ci",
+   "header": {
+    "name": "Linux gates (active-turn compaction)",
+    "runs-on": "ubuntu-latest",
+    "container": "swift:6.1-jammy",
+    "if": "vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispatch'"
+   },
+   "layout": [
+    "linux:setup:checkout",
+    "linux:setup:safe-directory",
+    "linux:setup:deps",
+    "linux:job-setup:swap",
+    "linux:Active-turn compaction owners and negative controls"
+   ]
+  },
+  "linux-gates-profile": {
+   "workflow": "ci",
+   "header": {
+    "name": "Linux gates (user profile vs v0.2.48)",
+    "runs-on": "ubuntu-latest",
+    "container": "swift:6.1-jammy",
+    "if": "vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispatch'"
+   },
+   "layout": [
+    "linux:setup:checkout",
+    "linux:setup:safe-directory",
+    "linux:setup:deps",
+    "linux:job-setup:swap",
+    "linux:User-profile maintenance against v0.2.48 (unchanged requests, downgrade and re-upgrade)"
+   ]
+  },
+  "macos-smoke-1": {
+   "workflow": "ci",
+   "header": {
+    "name": "macOS smoke 1/3 (with build checks and security)",
+    "runs-on": "macos-15",
+    "if": "vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispatch'",
+    "outputs": {
+     "report_artifact_id": "${{ steps.report.outputs.artifact-id }}",
+     "report_attempt": "${{ github.run_attempt }}"
+    }
+   },
+   "layout": [
+    "macos:setup:checkout",
+    "macos:inventory",
+    "macos:Build",
+    "macos:Background prune selftest",
+    "macos:Wire comparator negative tests#image_schema",
+    "macos:Configured subscription shipped-client compatibility",
+    "macos:Smoke test",
+    "macos:Security Phase 0 (dependency inventory, security watch, resolved Swift pins, read-only Security line)",
+    "macos:Security Phase 2 (signed security metadata, release tooling, update-available notice)",
+    "macos:Security Phase 3 (known-vulnerability check of your own tools, signed advisory list, local matching, send-once messages)",
+    "macos:Security Phase 1 (private AgentMail / Node / Python runtimes, pin-freshness release gate)"
+   ]
+  },
+  "macos-smoke-2": {
+   "workflow": "ci",
+   "header": {
+    "name": "macOS smoke 2/3",
+    "runs-on": "macos-15",
+    "if": "vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispatch'",
+    "outputs": {
+     "report_artifact_id": "${{ steps.report.outputs.artifact-id }}",
+     "report_attempt": "${{ github.run_attempt }}"
+    }
+   },
+   "layout": [
+    "macos:setup:checkout",
+    "macos:Build",
+    "macos:Smoke test"
+   ]
+  },
+  "macos-smoke-3": {
+   "workflow": "ci",
+   "header": {
+    "name": "macOS smoke 3/3",
+    "runs-on": "macos-15",
+    "if": "vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispatch'",
+    "outputs": {
+     "report_artifact_id": "${{ steps.report.outputs.artifact-id }}",
+     "report_attempt": "${{ github.run_attempt }}"
+    }
+   },
+   "layout": [
+    "macos:setup:checkout",
+    "macos:Build",
+    "macos:Smoke test"
+   ]
+  },
+  "macos-gates-1": {
+   "workflow": "ci",
+   "header": {
+    "name": "macOS gates (wire, lifecycle, Responses)",
+    "runs-on": "macos-15",
+    "if": "vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispatch'"
+   },
+   "layout": [
+    "macos:setup:checkout",
+    "macos:Chat Completions pinned-release differential gate",
+    "macos:Preserve pinned-release reference",
+    "macos:Chat Completions lifecycle r3 and shipped-client differential gate",
+    "macos:Preserve pinned lifecycle reference",
+    "macos:Responses real-owner lifecycle"
+   ]
+  },
+  "macos-gates-2": {
+   "workflow": "ci",
+   "header": {
+    "name": "macOS gates (active-turn, snapshots, user profile)",
+    "runs-on": "macos-15",
+    "if": "vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispatch'"
+   },
+   "layout": [
+    "macos:setup:checkout",
+    "macos:Active-turn compaction owners and negative controls",
+    "macos:Snapshot owner transactions and Mind transfer",
+    "macos:User-profile maintenance against v0.2.48 (unchanged requests, downgrade and re-upgrade)"
+   ]
+  },
+  "smoke-coverage": {
+   "workflow": "ci",
+   "header": {
+    "name": "Smoke coverage",
+    "runs-on": "ubuntu-latest",
+    "if": "always() && (vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispatch')",
+    "needs": [
+     "linux-smoke-1",
+     "linux-smoke-2",
+     "linux-smoke-3",
+     "linux-smoke-4",
+     "macos-smoke-1",
+     "macos-smoke-2",
+     "macos-smoke-3"
+    ],
+    "permissions": {
+     "actions": "read",
+     "contents": "read"
+    }
+   },
+   "layout": [
+    "linux:setup:checkout",
+    "new:smoke-coverage"
+   ]
+  },
+  "ci-complete": {
+   "workflow": "ci",
+   "header": {
+    "name": "CI complete",
+    "runs-on": "ubuntu-latest",
+    "if": "always() && (vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispatch')",
+    "needs": [
+     "linux-checks",
+     "linux-smoke-1",
+     "linux-smoke-2",
+     "linux-smoke-3",
+     "linux-smoke-4",
+     "linux-gates-wire",
+     "linux-gates-lifecycle",
+     "linux-gates-active",
+     "linux-gates-profile",
+     "macos-smoke-1",
+     "macos-smoke-2",
+     "macos-smoke-3",
+     "macos-gates-1",
+     "macos-gates-2",
+     "smoke-coverage"
+    ]
+   },
+   "layout": [
+    "new:aggregator"
+   ]
+  },
+  "wire-frozen-linux": {
+   "workflow": "nightly",
+   "header": {
+    "name": "Nightly wire frozen comparison (Linux)",
+    "runs-on": "ubuntu-latest",
+    "container": "swift:6.1-jammy",
+    "if": "vars.CI_AUTORUN == 'true'",
+    "continue-on-error": true
+   },
+   "layout": [
+    "linux:setup:checkout",
+    "linux:setup:safe-directory",
+    "linux:setup:deps",
+    "linux:job-setup:swap",
+    "linux:Chat Completions pinned-release differential gate",
+    "linux:Preserve pinned-release reference",
+    "new:nightly-capture"
+   ]
+  },
+  "wire-frozen-macos": {
+   "workflow": "nightly",
+   "header": {
+    "name": "Nightly wire frozen comparison (macOS)",
+    "runs-on": "macos-15",
+    "if": "vars.CI_AUTORUN == 'true'",
+    "continue-on-error": true
+   },
+   "layout": [
+    "macos:setup:checkout",
+    "macos:Chat Completions pinned-release differential gate",
+    "macos:Preserve pinned-release reference",
+    "new:nightly-capture"
+   ]
+  },
+  "linux-lifecycle-frozen": {
+   "workflow": "nightly",
+   "header": {
+    "name": "Nightly lifecycle frozen comparison (Linux)",
+    "runs-on": "ubuntu-latest",
+    "container": "swift:6.1-jammy",
+    "if": "vars.CI_AUTORUN == 'true'",
+    "continue-on-error": true
+   },
+   "layout": [
+    "linux:setup:checkout",
+    "linux:setup:safe-directory",
+    "linux:setup:deps",
+    "linux:job-setup:swap",
+    "linux:Chat Completions lifecycle r3 and shipped-client differential gate",
+    "linux:Preserve pinned lifecycle reference",
+    "new:nightly-capture"
+   ]
+  },
+  "macos-lifecycle-frozen": {
+   "workflow": "nightly",
+   "header": {
+    "name": "Nightly lifecycle frozen comparison (macOS runner image drift)",
+    "runs-on": "macos-15",
+    "if": "vars.CI_AUTORUN == 'true'",
+    "continue-on-error": true
+   },
+   "layout": [
+    "macos:setup:checkout",
+    "macos:Chat Completions lifecycle r3 and shipped-client differential gate",
+    "macos:Preserve pinned lifecycle reference",
+    "new:nightly-capture"
+   ]
+  },
+  "playwright-live-linux": {
+   "workflow": "nightly",
+   "header": {
+    "name": "Nightly live Playwright bootstrap (Linux)",
+    "runs-on": "ubuntu-latest",
+    "container": "swift:6.1-jammy",
+    "if": "vars.CI_AUTORUN == 'true'",
+    "continue-on-error": true
+   },
+   "layout": [
+    "linux:setup:checkout",
+    "linux:setup:safe-directory",
+    "linux:setup:deps",
+    "linux:job-setup:swap",
+    "linux:setup:node",
+    "linux:Build",
+    "linux:Smoke test#playwright-live",
+    "new:nightly-capture"
+   ]
+  },
+  "playwright-live-macos": {
+   "workflow": "nightly",
+   "header": {
+    "name": "Nightly live Playwright bootstrap (macOS)",
+    "runs-on": "macos-15",
+    "if": "vars.CI_AUTORUN == 'true'",
+    "continue-on-error": true
+   },
+   "layout": [
+    "macos:setup:checkout",
+    "macos:Build",
+    "macos:Smoke test#playwright-live",
+    "new:nightly-capture"
+   ]
+  },
+  "flake-hunt-linux": {
+   "workflow": "nightly",
+   "header": {
+    "name": "Nightly flake hunt (Linux)",
+    "runs-on": "ubuntu-latest",
+    "container": "swift:6.1-jammy",
+    "if": "vars.CI_AUTORUN == 'true'",
+    "continue-on-error": true
+   },
+   "layout": [
+    "linux:setup:checkout",
+    "linux:setup:safe-directory",
+    "linux:setup:deps",
+    "linux:job-setup:swap",
+    "linux:Build",
+    "new:flake-hunt",
+    "new:nightly-capture"
+   ]
+  },
+  "flake-hunt-macos": {
+   "workflow": "nightly",
+   "header": {
+    "name": "Nightly flake hunt (macOS)",
+    "runs-on": "macos-15",
+    "if": "vars.CI_AUTORUN == 'true'",
+    "continue-on-error": true
+   },
+   "layout": [
+    "macos:setup:checkout",
+    "macos:Build",
+    "new:flake-hunt",
+    "new:nightly-capture"
+   ]
+  },
+  "nightly-summary": {
+   "workflow": "nightly",
+   "header": {
+    "name": "Nightly summary",
+    "runs-on": "ubuntu-latest",
+    "if": "always() && vars.CI_AUTORUN == 'true'",
+    "continue-on-error": true,
+    "needs": [
+     "wire-frozen-linux",
+     "wire-frozen-macos",
+     "linux-lifecycle-frozen",
+     "macos-lifecycle-frozen",
+     "playwright-live-linux",
+     "playwright-live-macos",
+     "flake-hunt-linux",
+     "flake-hunt-macos"
+    ],
+    "permissions": {
+     "actions": "read",
+     "contents": "read"
+    }
+   },
+   "layout": [
+    "linux:setup:checkout",
+    "new:nightly-summary"
+   ]
+  }
+ },
+ "entries": {
+  "linux:Active-turn compaction owners and negative controls": {
+   "jobs": {
+    "linux-gates-active": {
+     "transform": "identity"
+    }
+   },
+   "tiers": [
+    "R"
+   ],
+   "fast": true
+  },
+  "linux:Background prune selftest": {
+   "jobs": {
+    "linux-checks": {
+     "transform": "identity"
+    }
+   },
+   "tiers": [
+    "R"
+   ],
+   "fast": true
+  },
+  "linux:Build": {
+   "jobs": {
+    "linux-checks": {
+     "transform": "identity"
+    },
+    "linux-smoke-1": {
+     "transform": "identity"
+    },
+    "linux-smoke-2": {
+     "transform": "identity"
+    },
+    "linux-smoke-3": {
+     "transform": "identity"
+    },
+    "linux-smoke-4": {
+     "transform": "identity"
+    },
+    "playwright-live-linux": {
+     "transform": "identity"
+    },
+    "flake-hunt-linux": {
+     "transform": "identity"
+    }
+   },
+   "tiers": [
+    "N",
+    "R"
+   ],
+   "setup": true
+  },
+  "linux:Chat Completions lifecycle r3 and shipped-client differential gate": {
+   "jobs": {
+    "linux-gates-lifecycle": {
+     "transform": "identity"
+    },
+    "linux-lifecycle-frozen": {
+     "transform": "T7",
+     "steps": [
+      {
+       "name": "Chat Completions lifecycle r3 and shipped-client differential gate",
+       "id": "test",
+       "run": "python3 scripts/chat_lifecycle_baseline.py --save-reference chat-lifecycle-reference.json --baseline scripts/fixtures/chat-lifecycle/ci-linux-x86_64-r2.json"
+      }
+     ]
+    }
+   },
+   "tiers": [
+    "N",
+    "R"
+   ],
+   "n_reason": "b"
+  },
+  "linux:Chat Completions pinned-release differential gate": {
+   "jobs": {
+    "linux-gates-wire": {
+     "transform": "identity"
+    },
+    "wire-frozen-linux": {
+     "transform": "T7",
+     "steps": [
+      {
+       "name": "Chat Completions pinned-release differential gate",
+       "id": "test",
+       "run": "python3 scripts/chat_wire_baseline.py --save-reference chat-wire-reference.json --baseline scripts/fixtures/chat-wire/ci-linux-x86_64-r2.json"
+      }
+     ]
+    }
+   },
+   "tiers": [
+    "N",
+    "R"
+   ],
+   "n_reason": "b"
+  },
+  "linux:Configured subscription shipped-client compatibility": {
+   "jobs": {
+    "linux-checks": {
+     "transform": "identity"
+    }
+   },
+   "tiers": [
+    "R"
+   ],
+   "fast": true
+  },
+  "linux:ConversationManager split moved-lines check (C1 to C2, through 0.2.60)": {
+   "jobs": {},
+   "tiers": [
+    "X"
+   ],
+   "x_reason": "A1",
+   "note": "Verifies the immutable 0.2.59 C1->C2 git objects; independent of the candidate. Script kept for manual --selftest."
+  },
+  "linux:Install Playwright (browser test of the quick-setup page)": {
+   "jobs": {
+    "linux-checks": {
+     "transform": "identity"
+    }
+   },
+   "tiers": [
+    "R"
+   ]
+  },
+  "linux:Install Python 3.11 with venv (Security Phase 1 Python environment checks)": {
+   "jobs": {
+    "linux-checks": {
+     "transform": "identity"
+    }
+   },
+   "tiers": [
+    "R"
+   ]
+  },
+  "linux:Installer next-step wording": {
+   "jobs": {
+    "linux-checks": {
+     "transform": "identity"
+    }
+   },
+   "tiers": [
+    "R"
+   ],
+   "fast": true
+  },
+  "linux:Lifecycle comparator negative tests": {
+   "jobs": {
+    "linux-checks": {
+     "transform": "T4",
+     "steps": [
+      {
+       "name": "Lifecycle comparator negative tests",
+       "run": "python3 scripts/chat_lifecycle_baseline_test.py\npython3 scripts/prune_lifecycle_migration_test.py\npython3 scripts/active_compaction_lifecycle_migration_test.py\npython3 scripts/newest_turn_protection_lifecycle_migration_test.py\npython3 scripts/subagent_dialogue_compaction_lifecycle_migration_test.py\npython3 scripts/chronology_lifecycle_migration_test.py\npython3 scripts/web_subagent_r2_lifecycle_migration_test.py\npython3 scripts/output_cap_removal_migration_test.py\npython3 scripts/summary_retention_lifecycle_migration_test.py\npython3 scripts/keep_summaries_lifecycle_migration_test.py\npython3 scripts/prune_schema_contract_test.py\n"
+      }
+     ]
+    }
+   },
+   "tiers": [
+    "R"
+   ],
+   "fast": true
+  },
+  "linux:Persisted model source contract and negative tests": {
+   "jobs": {
+    "linux-checks": {
+     "transform": "identity"
+    }
+   },
+   "tiers": [
+    "R"
+   ],
+   "fast": true
+  },
+  "linux:Preserve pinned lifecycle reference": {
+   "jobs": {
+    "linux-gates-lifecycle": {
+     "transform": "T13",
+     "steps": [
+      {
+       "name": "Preserve pinned lifecycle reference",
+       "if": "${{ !cancelled() }}",
+       "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+       "with": {
+        "name": "chat-lifecycle-reference-${{ runner.os }}-${{ runner.arch }}-a${{ github.run_attempt }}",
+        "path": "chat-lifecycle-reference.json",
+        "retention-days": 7
+       }
+      }
+     ]
+    },
+    "linux-lifecycle-frozen": {
+     "transform": "T13",
+     "steps": [
+      {
+       "name": "Preserve pinned lifecycle reference",
+       "if": "${{ !cancelled() }}",
+       "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+       "with": {
+        "name": "chat-lifecycle-reference-${{ runner.os }}-${{ runner.arch }}-a${{ github.run_attempt }}",
+        "path": "chat-lifecycle-reference.json",
+        "retention-days": 7
+       }
+      }
+     ]
+    }
+   },
+   "tiers": [
+    "N",
+    "R"
+   ],
+   "n_reason": "b"
+  },
+  "linux:Preserve pinned-release reference": {
+   "jobs": {
+    "linux-gates-wire": {
+     "transform": "T13",
+     "steps": [
+      {
+       "name": "Preserve pinned-release reference",
+       "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+       "with": {
+        "name": "chat-wire-reference-${{ runner.os }}-${{ runner.arch }}-a${{ github.run_attempt }}",
+        "path": "chat-wire-reference.json",
+        "retention-days": 7
+       }
+      }
+     ]
+    },
+    "wire-frozen-linux": {
+     "transform": "T13",
+     "steps": [
+      {
+       "name": "Preserve pinned-release reference",
+       "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+       "with": {
+        "name": "chat-wire-reference-${{ runner.os }}-${{ runner.arch }}-a${{ github.run_attempt }}",
+        "path": "chat-wire-reference.json",
+        "retention-days": 7
+       }
+      }
+     ]
+    }
+   },
+   "tiers": [
+    "N",
+    "R"
+   ],
+   "n_reason": "b"
+  },
+  "linux:Quick-setup browser test": {
+   "jobs": {
+    "linux-checks": {
+     "transform": "T1",
+     "steps": [
+      {
+       "name": "Menu page browser test",
+       "run": "python3 scripts/menu_browser_test.py\n"
+      }
+     ]
+    }
+   },
+   "tiers": [
+    "R"
+   ]
+  },
+  "linux:Responses real-owner lifecycle": {
+   "jobs": {
+    "linux-gates-wire": {
+     "transform": "identity"
+    }
+   },
+   "tiers": [
+    "R"
+   ]
+  },
+  "linux:Security Phase 0 (dependency inventory, security watch, resolved Swift pins, read-only Security line)": {
+   "jobs": {
+    "linux-checks": {
+     "transform": "identity"
+    }
+   },
+   "tiers": [
+    "R"
+   ],
+   "fast": true
+  },
+  "linux:Security Phase 1 (private AgentMail / Node / Python runtimes, pin-freshness release gate)": {
+   "jobs": {
+    "linux-checks": {
+     "transform": "identity"
+    }
+   },
+   "tiers": [
+    "R"
+   ]
+  },
+  "linux:Security Phase 2 (signed security metadata, release tooling, update-available notice)": {
+   "jobs": {
+    "linux-checks": {
+     "transform": "identity"
+    }
+   },
+   "tiers": [
+    "R"
+   ],
+   "fast": true
+  },
+  "linux:Security Phase 3 (known-vulnerability check of your own tools, signed advisory list, local matching, send-once messages)": {
+   "jobs": {
+    "linux-checks": {
+     "transform": "identity"
+    }
+   },
+   "tiers": [
+    "R"
+   ],
+   "fast": true
+  },
+  "linux:Smoke test": {
+   "jobs": {
+    "linux-smoke-1": {
+     "transform": "T2",
+     "steps": [
+      {
+       "name": "Smoke test",
+       "run": "python3 scripts/smoke_test.py .build/debug/briglia --mode release --platform linux --shard 1/4 --timings --report smoke-shard-linux-1.json",
+       "env": {
+        "BRIGLIA_SELFTEST_REAL_PIP": "1",
+        "PYTHONUNBUFFERED": "1"
+       }
+      },
+      {
+       "name": "Preserve the smoke shard report",
+       "id": "report",
+       "if": "${{ !cancelled() }}",
+       "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+       "with": {
+        "name": "smoke-linux-1-a${{ github.run_attempt }}",
+        "path": "smoke-shard-linux-1.json",
+        "retention-days": 7
+       }
+      }
+     ]
+    },
+    "linux-smoke-2": {
+     "transform": "T2",
+     "steps": [
+      {
+       "name": "Smoke test",
+       "run": "python3 scripts/smoke_test.py .build/debug/briglia --mode release --platform linux --shard 2/4 --timings --report smoke-shard-linux-2.json",
+       "env": {
+        "BRIGLIA_SELFTEST_REAL_PIP": "1",
+        "PYTHONUNBUFFERED": "1"
+       }
+      },
+      {
+       "name": "Preserve the smoke shard report",
+       "id": "report",
+       "if": "${{ !cancelled() }}",
+       "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+       "with": {
+        "name": "smoke-linux-2-a${{ github.run_attempt }}",
+        "path": "smoke-shard-linux-2.json",
+        "retention-days": 7
+       }
+      }
+     ]
+    },
+    "linux-smoke-3": {
+     "transform": "T2",
+     "steps": [
+      {
+       "name": "Smoke test",
+       "run": "python3 scripts/smoke_test.py .build/debug/briglia --mode release --platform linux --shard 3/4 --timings --report smoke-shard-linux-3.json",
+       "env": {
+        "BRIGLIA_SELFTEST_REAL_PIP": "1",
+        "PYTHONUNBUFFERED": "1"
+       }
+      },
+      {
+       "name": "Preserve the smoke shard report",
+       "id": "report",
+       "if": "${{ !cancelled() }}",
+       "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+       "with": {
+        "name": "smoke-linux-3-a${{ github.run_attempt }}",
+        "path": "smoke-shard-linux-3.json",
+        "retention-days": 7
+       }
+      }
+     ]
+    },
+    "linux-smoke-4": {
+     "transform": "T2",
+     "steps": [
+      {
+       "name": "Smoke test",
+       "run": "python3 scripts/smoke_test.py .build/debug/briglia --mode release --platform linux --shard 4/4 --timings --report smoke-shard-linux-4.json",
+       "env": {
+        "BRIGLIA_SELFTEST_REAL_PIP": "1",
+        "PYTHONUNBUFFERED": "1"
+       }
+      },
+      {
+       "name": "Preserve the smoke shard report",
+       "id": "report",
+       "if": "${{ !cancelled() }}",
+       "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+       "with": {
+        "name": "smoke-linux-4-a${{ github.run_attempt }}",
+        "path": "smoke-shard-linux-4.json",
+        "retention-days": 7
+       }
+      }
+     ]
+    }
+   },
+   "tiers": [
+    "R"
+   ],
+   "excluded_sections": [
+    "playwright-live"
+   ]
+  },
+  "linux:Smoke test#playwright-live": {
+   "jobs": {
+    "playwright-live-linux": {
+     "transform": "T10",
+     "steps": [
+      {
+       "name": "Live Playwright bootstrap (real npm ci, real MCP handshake)",
+       "id": "live",
+       "run": "python3 scripts/smoke_test.py .build/debug/briglia --mode nightly-live --platform linux --report smoke-live-linux.json",
+       "env": {
+        "PYTHONUNBUFFERED": "1"
+       }
+      }
+     ]
+    }
+   },
+   "tiers": [
+    "N"
+   ],
+   "parent": "linux:Smoke test",
+   "n_reason": "a"
+  },
+  "linux:Snapshot owner transactions and Mind transfer": {
+   "jobs": {
+    "linux-gates-lifecycle": {
+     "transform": "identity"
+    }
+   },
+   "tiers": [
+    "R"
+   ]
+  },
+  "linux:User-profile maintenance against v0.2.48 (unchanged requests, downgrade and re-upgrade)": {
+   "jobs": {
+    "linux-gates-profile": {
+     "transform": "identity"
+    }
+   },
+   "tiers": [
+    "R"
+   ]
+  },
+  "linux:Wire comparator negative tests": {
+   "jobs": {
+    "linux-checks": {
+     "transform": "T3",
+     "steps": [
+      {
+       "name": "Wire comparator negative tests",
+       "run": "python3 scripts/chat_wire_baseline_test.py\npython3 scripts/chronology_wire_migration_test.py\npython3 scripts/web_subagent_r2_wire_migration_test.py\npython3 scripts/harness_identity_migration_test.py\npython3 scripts/agents_md_migration_test.py\npython3 scripts/image_explicit_send_migration_test.py\npython3 scripts/read_file_description_migration_test.py\npython3 scripts/reasoning_history_removal_migration_test.py\n"
+      }
+     ]
+    }
+   },
+   "tiers": [
+    "R"
+   ],
+   "fast": true
+  },
+  "linux:Wire comparator negative tests#image_schema": {
+   "jobs": {
+    "linux-checks": {
+     "transform": "T3",
+     "steps": [
+      {
+       "name": "Image schema contract (the built binary)",
+       "run": "python3 scripts/image_schema_contract_test.py .build/debug/briglia"
+      }
+     ]
+    }
+   },
+   "tiers": [
+    "R"
+   ],
+   "parent": "linux:Wire comparator negative tests",
+   "fast": true
+  },
+  "linux:gws / WhatsApp removal (retirement migration selftest, wire-migration negative tests)": {
+   "jobs": {
+    "linux-checks": {
+     "transform": "T5",
+     "steps": [
+      {
+       "name": "gws / WhatsApp removal (wire-migration negative tests)",
+       "run": "python3 scripts/drop_gws_whatsapp_migration_test.py"
+      }
+     ]
+    }
+   },
+   "tiers": [
+    "R"
+   ],
+   "fast": true
+  },
+  "linux:inventory": {
+   "jobs": {
+    "linux-checks": {
+     "transform": "identity"
+    }
+   },
+   "tiers": [
+    "R"
+   ],
+   "setup": true,
+   "fast": true
+  },
+  "linux:job-setup:swap": {
+   "jobs": {
+    "linux-checks": {
+     "transform": "identity"
+    },
+    "linux-smoke-1": {
+     "transform": "identity"
+    },
+    "linux-smoke-2": {
+     "transform": "identity"
+    },
+    "linux-smoke-3": {
+     "transform": "identity"
+    },
+    "linux-smoke-4": {
+     "transform": "identity"
+    },
+    "linux-gates-wire": {
+     "transform": "identity"
+    },
+    "linux-gates-lifecycle": {
+     "transform": "identity"
+    },
+    "linux-gates-active": {
+     "transform": "identity"
+    },
+    "linux-gates-profile": {
+     "transform": "identity"
+    },
+    "wire-frozen-linux": {
+     "transform": "identity"
+    },
+    "linux-lifecycle-frozen": {
+     "transform": "identity"
+    },
+    "playwright-live-linux": {
+     "transform": "identity"
+    },
+    "flake-hunt-linux": {
+     "transform": "identity"
+    }
+   },
+   "tiers": [
+    "N",
+    "R"
+   ],
+   "setup": true
+  },
+  "linux:setup:checkout": {
+   "jobs": {
+    "linux-checks": {
+     "transform": "identity"
+    },
+    "linux-smoke-1": {
+     "transform": "identity"
+    },
+    "linux-smoke-2": {
+     "transform": "identity"
+    },
+    "linux-smoke-3": {
+     "transform": "identity"
+    },
+    "linux-smoke-4": {
+     "transform": "identity"
+    },
+    "linux-gates-wire": {
+     "transform": "identity"
+    },
+    "linux-gates-lifecycle": {
+     "transform": "identity"
+    },
+    "linux-gates-active": {
+     "transform": "identity"
+    },
+    "linux-gates-profile": {
+     "transform": "identity"
+    },
+    "smoke-coverage": {
+     "transform": "identity"
+    },
+    "wire-frozen-linux": {
+     "transform": "identity"
+    },
+    "linux-lifecycle-frozen": {
+     "transform": "identity"
+    },
+    "playwright-live-linux": {
+     "transform": "identity"
+    },
+    "flake-hunt-linux": {
+     "transform": "identity"
+    },
+    "nightly-summary": {
+     "transform": "identity"
+    }
+   },
+   "tiers": [
+    "N",
+    "R"
+   ],
+   "setup": true
+  },
+  "linux:setup:deps": {
+   "jobs": {
+    "linux-checks": {
+     "transform": "identity"
+    },
+    "linux-smoke-1": {
+     "transform": "identity"
+    },
+    "linux-smoke-2": {
+     "transform": "identity"
+    },
+    "linux-smoke-3": {
+     "transform": "identity"
+    },
+    "linux-smoke-4": {
+     "transform": "identity"
+    },
+    "linux-gates-wire": {
+     "transform": "identity"
+    },
+    "linux-gates-lifecycle": {
+     "transform": "identity"
+    },
+    "linux-gates-active": {
+     "transform": "identity"
+    },
+    "linux-gates-profile": {
+     "transform": "identity"
+    },
+    "wire-frozen-linux": {
+     "transform": "identity"
+    },
+    "linux-lifecycle-frozen": {
+     "transform": "identity"
+    },
+    "playwright-live-linux": {
+     "transform": "identity"
+    },
+    "flake-hunt-linux": {
+     "transform": "identity"
+    }
+   },
+   "tiers": [
+    "N",
+    "R"
+   ],
+   "setup": true
+  },
+  "linux:setup:node": {
+   "jobs": {
+    "playwright-live-linux": {
+     "transform": "T9",
+     "steps": [
+      {
+       "name": "Install Node.js LTS (nodejs.org, SHASUMS256-verified) for the live Playwright bootstrap check",
+       "shell": "bash",
+       "run": "set -euo pipefail\nVERSION=\"$(curl -fsSL https://nodejs.org/dist/index.json | python3 -c 'import json,sys; print(next(e[\"version\"] for e in json.load(sys.stdin) if isinstance(e.get(\"lts\"), str)))')\"\nFILE=\"node-${VERSION}-linux-x64.tar.xz\"\ncurl -fsSLO \"https://nodejs.org/dist/${VERSION}/${FILE}\"\ncurl -fsSL \"https://nodejs.org/dist/${VERSION}/SHASUMS256.txt\" | grep \" ${FILE}\\$\" | sha256sum -c -\nmkdir -p /opt/node && tar -xJf \"${FILE}\" -C /opt/node --strip-components=1\necho \"/opt/node/bin\" >> \"$GITHUB_PATH\"\n/opt/node/bin/node --version\n"
+      }
+     ]
+    }
+   },
+   "tiers": [
+    "N"
+   ],
+   "n_reason": "a"
+  },
+  "linux:setup:safe-directory": {
+   "jobs": {
+    "linux-checks": {
+     "transform": "identity"
+    },
+    "linux-smoke-1": {
+     "transform": "identity"
+    },
+    "linux-smoke-2": {
+     "transform": "identity"
+    },
+    "linux-smoke-3": {
+     "transform": "identity"
+    },
+    "linux-smoke-4": {
+     "transform": "identity"
+    },
+    "linux-gates-wire": {
+     "transform": "identity"
+    },
+    "linux-gates-lifecycle": {
+     "transform": "identity"
+    },
+    "linux-gates-active": {
+     "transform": "identity"
+    },
+    "linux-gates-profile": {
+     "transform": "identity"
+    },
+    "wire-frozen-linux": {
+     "transform": "identity"
+    },
+    "linux-lifecycle-frozen": {
+     "transform": "identity"
+    },
+    "playwright-live-linux": {
+     "transform": "identity"
+    },
+    "flake-hunt-linux": {
+     "transform": "identity"
+    }
+   },
+   "tiers": [
+    "N",
+    "R"
+   ],
+   "setup": true
+  },
+  "macos:Active-turn compaction owners and negative controls": {
+   "jobs": {
+    "macos-gates-2": {
+     "transform": "identity"
+    }
+   },
+   "tiers": [
+    "R"
+   ]
+  },
+  "macos:Background prune selftest": {
+   "jobs": {
+    "macos-smoke-1": {
+     "transform": "identity"
+    }
+   },
+   "tiers": [
+    "R"
+   ]
+  },
+  "macos:Build": {
+   "jobs": {
+    "macos-smoke-1": {
+     "transform": "identity"
+    },
+    "macos-smoke-2": {
+     "transform": "identity"
+    },
+    "macos-smoke-3": {
+     "transform": "identity"
+    },
+    "playwright-live-macos": {
+     "transform": "identity"
+    },
+    "flake-hunt-macos": {
+     "transform": "identity"
+    }
+   },
+   "tiers": [
+    "N",
+    "R"
+   ],
+   "setup": true,
+   "fast": true
+  },
+  "macos:Chat Completions lifecycle r3 and shipped-client differential gate": {
+   "jobs": {
+    "macos-gates-1": {
+     "transform": "T6",
+     "steps": [
+      {
+       "name": "Chat Completions lifecycle r3 and shipped-client differential gate",
+       "run": "echo \"runner image: $ImageOS $ImageVersion\"\ncase \"$ImageVersion\" in\n  20260829.*) fixture=scripts/fixtures/chat-lifecycle/ci-darwin-arm64-r2.json ;;\n  20260907.*) fixture=scripts/fixtures/chat-lifecycle/ci-darwin-arm64-r2-image20260907.json ;;\n  20261028.*) fixture=scripts/fixtures/chat-lifecycle/ci-darwin-arm64-r2-image20261028.json ;;\n  20261104.*) fixture=scripts/fixtures/chat-lifecycle/ci-darwin-arm64-r2-image20261104.json ;;\n  20261112.*) fixture=scripts/fixtures/chat-lifecycle/ci-darwin-arm64-r2-image20261112.json ;;\n  20261123.*) fixture=scripts/fixtures/chat-lifecycle/ci-darwin-arm64-r2-image20261123.json ;;\n  20261130.*) fixture=scripts/fixtures/chat-lifecycle/ci-darwin-arm64-r2-image20261130.json ;;\n  *)\n    echo \"::notice::no frozen lifecycle fixture recorded for runner image '$ImageVersion'; running the differential without the frozen anchor (the nightly run records it)\"\n    python3 scripts/chat_lifecycle_baseline.py --save-reference chat-lifecycle-reference.json\n    exit $? ;;\nesac\npython3 scripts/chat_lifecycle_baseline.py --save-reference chat-lifecycle-reference.json --baseline \"$fixture\"\n"
+      }
+     ]
+    },
+    "macos-lifecycle-frozen": {
+     "transform": "T11",
+     "steps": [
+      {
+       "name": "Chat Completions lifecycle r3 and shipped-client differential gate",
+       "id": "test",
+       "run": "echo \"runner image: $ImageOS $ImageVersion\"\ncase \"$ImageVersion\" in\n  20260829.*) fixture=scripts/fixtures/chat-lifecycle/ci-darwin-arm64-r2.json ;;\n  20260907.*) fixture=scripts/fixtures/chat-lifecycle/ci-darwin-arm64-r2-image20260907.json ;;\n  20261028.*) fixture=scripts/fixtures/chat-lifecycle/ci-darwin-arm64-r2-image20261028.json ;;\n  20261104.*) fixture=scripts/fixtures/chat-lifecycle/ci-darwin-arm64-r2-image20261104.json ;;\n  20261112.*) fixture=scripts/fixtures/chat-lifecycle/ci-darwin-arm64-r2-image20261112.json ;;\n  20261123.*) fixture=scripts/fixtures/chat-lifecycle/ci-darwin-arm64-r2-image20261123.json ;;\n  20261130.*) fixture=scripts/fixtures/chat-lifecycle/ci-darwin-arm64-r2-image20261130.json ;;\n  *)\n    python3 scripts/chat_lifecycle_baseline.py --save-reference chat-lifecycle-reference.json\n    echo \"::error::no frozen fixture for $ImageVersion\"\n    exit 1 ;;\nesac\npython3 scripts/chat_lifecycle_baseline.py --save-reference chat-lifecycle-reference.json --baseline \"$fixture\"\n"
+      }
+     ]
+    }
+   },
+   "tiers": [
+    "N",
+    "R"
+   ],
+   "n_reason": "b"
+  },
+  "macos:Chat Completions pinned-release differential gate": {
+   "jobs": {
+    "macos-gates-1": {
+     "transform": "identity"
+    },
+    "wire-frozen-macos": {
+     "transform": "T7",
+     "steps": [
+      {
+       "name": "Chat Completions pinned-release differential gate",
+       "id": "test",
+       "run": "python3 scripts/chat_wire_baseline.py --save-reference chat-wire-reference.json --baseline scripts/fixtures/chat-wire/ci-darwin-arm64-r2.json"
+      }
+     ]
+    }
+   },
+   "tiers": [
+    "N",
+    "R"
+   ],
+   "n_reason": "b"
+  },
+  "macos:Configured subscription shipped-client compatibility": {
+   "jobs": {
+    "macos-smoke-1": {
+     "transform": "identity"
+    }
+   },
+   "tiers": [
+    "R"
+   ]
+  },
+  "macos:Installer next-step wording": {
+   "jobs": {},
+   "tiers": [
+    "X"
+   ],
+   "x_reason": "A4",
+   "note": "Python over the installer text, host-independent (plan §5: linux-checks only); runs once on Linux."
+  },
+  "macos:Lifecycle comparator negative tests": {
+   "jobs": {},
+   "tiers": [
+    "X"
+   ],
+   "x_reason": "A4",
+   "note": "The 11 host-independent Python commands run once on Linux."
+  },
+  "macos:Persisted model source contract and negative tests": {
+   "jobs": {},
+   "tiers": [
+    "X"
+   ],
+   "x_reason": "A4",
+   "note": "Python over the candidate sources, host-independent (plan §5: linux-checks only); runs once on Linux."
+  },
+  "macos:Preserve pinned lifecycle reference": {
+   "jobs": {
+    "macos-gates-1": {
+     "transform": "T13",
+     "steps": [
+      {
+       "name": "Preserve pinned lifecycle reference",
+       "if": "${{ !cancelled() }}",
+       "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+       "with": {
+        "name": "chat-lifecycle-reference-${{ runner.os }}-${{ runner.arch }}-a${{ github.run_attempt }}",
+        "path": "chat-lifecycle-reference.json",
+        "retention-days": 7
+       }
+      }
+     ]
+    },
+    "macos-lifecycle-frozen": {
+     "transform": "T13",
+     "steps": [
+      {
+       "name": "Preserve pinned lifecycle reference",
+       "if": "${{ !cancelled() }}",
+       "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+       "with": {
+        "name": "chat-lifecycle-reference-${{ runner.os }}-${{ runner.arch }}-a${{ github.run_attempt }}",
+        "path": "chat-lifecycle-reference.json",
+        "retention-days": 7
+       }
+      }
+     ]
+    }
+   },
+   "tiers": [
+    "N",
+    "R"
+   ],
+   "n_reason": "b"
+  },
+  "macos:Preserve pinned-release reference": {
+   "jobs": {
+    "macos-gates-1": {
+     "transform": "T13",
+     "steps": [
+      {
+       "name": "Preserve pinned-release reference",
+       "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+       "with": {
+        "name": "chat-wire-reference-${{ runner.os }}-${{ runner.arch }}-a${{ github.run_attempt }}",
+        "path": "chat-wire-reference.json",
+        "retention-days": 7
+       }
+      }
+     ]
+    },
+    "wire-frozen-macos": {
+     "transform": "T13",
+     "steps": [
+      {
+       "name": "Preserve pinned-release reference",
+       "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+       "with": {
+        "name": "chat-wire-reference-${{ runner.os }}-${{ runner.arch }}-a${{ github.run_attempt }}",
+        "path": "chat-wire-reference.json",
+        "retention-days": 7
+       }
+      }
+     ]
+    }
+   },
+   "tiers": [
+    "N",
+    "R"
+   ],
+   "n_reason": "b"
+  },
+  "macos:Quick-setup browser test (best effort on the macOS runner)": {
+   "jobs": {},
+   "tiers": [
+    "X"
+   ],
+   "x_reason": "A3",
+   "note": "continue-on-error diagnostic sample; Linux runs the same menu_browser_test.py as a real gate."
+  },
+  "macos:Responses real-owner lifecycle": {
+   "jobs": {
+    "macos-gates-1": {
+     "transform": "identity"
+    }
+   },
+   "tiers": [
+    "R"
+   ]
+  },
+  "macos:Security Phase 0 (dependency inventory, security watch, resolved Swift pins, read-only Security line)": {
+   "jobs": {
+    "macos-smoke-1": {
+     "transform": "identity"
+    }
+   },
+   "tiers": [
+    "R"
+   ]
+  },
+  "macos:Security Phase 1 (private AgentMail / Node / Python runtimes, pin-freshness release gate)": {
+   "jobs": {
+    "macos-smoke-1": {
+     "transform": "identity"
+    }
+   },
+   "tiers": [
+    "R"
+   ]
+  },
+  "macos:Security Phase 2 (signed security metadata, release tooling, update-available notice)": {
+   "jobs": {
+    "macos-smoke-1": {
+     "transform": "identity"
+    }
+   },
+   "tiers": [
+    "R"
+   ]
+  },
+  "macos:Security Phase 3 (known-vulnerability check of your own tools, signed advisory list, local matching, send-once messages)": {
+   "jobs": {
+    "macos-smoke-1": {
+     "transform": "identity"
+    }
+   },
+   "tiers": [
+    "R"
+   ]
+  },
+  "macos:Smoke test": {
+   "jobs": {
+    "macos-smoke-1": {
+     "transform": "T2",
+     "steps": [
+      {
+       "name": "Smoke test",
+       "run": "python3 scripts/smoke_test.py .build/debug/briglia --mode release --platform macos --shard 1/3 --timings --report smoke-shard-macos-1.json",
+       "env": {
+        "PYTHONUNBUFFERED": "1"
+       }
+      },
+      {
+       "name": "Preserve the smoke shard report",
+       "id": "report",
+       "if": "${{ !cancelled() }}",
+       "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+       "with": {
+        "name": "smoke-macos-1-a${{ github.run_attempt }}",
+        "path": "smoke-shard-macos-1.json",
+        "retention-days": 7
+       }
+      }
+     ]
+    },
+    "macos-smoke-2": {
+     "transform": "T2",
+     "steps": [
+      {
+       "name": "Smoke test",
+       "run": "python3 scripts/smoke_test.py .build/debug/briglia --mode release --platform macos --shard 2/3 --timings --report smoke-shard-macos-2.json",
+       "env": {
+        "PYTHONUNBUFFERED": "1"
+       }
+      },
+      {
+       "name": "Preserve the smoke shard report",
+       "id": "report",
+       "if": "${{ !cancelled() }}",
+       "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+       "with": {
+        "name": "smoke-macos-2-a${{ github.run_attempt }}",
+        "path": "smoke-shard-macos-2.json",
+        "retention-days": 7
+       }
+      }
+     ]
+    },
+    "macos-smoke-3": {
+     "transform": "T2",
+     "steps": [
+      {
+       "name": "Smoke test",
+       "run": "python3 scripts/smoke_test.py .build/debug/briglia --mode release --platform macos --shard 3/3 --timings --report smoke-shard-macos-3.json",
+       "env": {
+        "PYTHONUNBUFFERED": "1"
+       }
+      },
+      {
+       "name": "Preserve the smoke shard report",
+       "id": "report",
+       "if": "${{ !cancelled() }}",
+       "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+       "with": {
+        "name": "smoke-macos-3-a${{ github.run_attempt }}",
+        "path": "smoke-shard-macos-3.json",
+        "retention-days": 7
+       }
+      }
+     ]
+    }
+   },
+   "tiers": [
+    "R"
+   ],
+   "excluded_sections": [
+    "playwright-live"
+   ]
+  },
+  "macos:Smoke test#playwright-live": {
+   "jobs": {
+    "playwright-live-macos": {
+     "transform": "T10",
+     "steps": [
+      {
+       "name": "Live Playwright bootstrap (real npm ci, real MCP handshake)",
+       "id": "live",
+       "run": "python3 scripts/smoke_test.py .build/debug/briglia --mode nightly-live --platform macos --report smoke-live-macos.json",
+       "env": {
+        "PYTHONUNBUFFERED": "1"
+       }
+      }
+     ]
+    }
+   },
+   "tiers": [
+    "N"
+   ],
+   "parent": "macos:Smoke test",
+   "n_reason": "a"
+  },
+  "macos:Snapshot owner transactions and Mind transfer": {
+   "jobs": {
+    "macos-gates-2": {
+     "transform": "identity"
+    }
+   },
+   "tiers": [
+    "R"
+   ]
+  },
+  "macos:User-profile maintenance against v0.2.48 (unchanged requests, downgrade and re-upgrade)": {
+   "jobs": {
+    "macos-gates-2": {
+     "transform": "identity"
+    }
+   },
+   "tiers": [
+    "R"
+   ]
+  },
+  "macos:Wire comparator negative tests": {
+   "jobs": {},
+   "tiers": [
+    "X"
+   ],
+   "x_reason": "A4",
+   "note": "The 8 Python commands are host-independent and run once on Linux; the binary image-schema check stays on macOS (#image_schema)."
+  },
+  "macos:Wire comparator negative tests#image_schema": {
+   "jobs": {
+    "macos-smoke-1": {
+     "transform": "T3",
+     "steps": [
+      {
+       "name": "Image schema contract (the built binary)",
+       "run": "python3 scripts/image_schema_contract_test.py .build/debug/briglia"
+      }
+     ]
+    }
+   },
+   "tiers": [
+    "R"
+   ],
+   "parent": "macos:Wire comparator negative tests"
+  },
+  "macos:gws / WhatsApp removal (retirement migration selftest, wire-migration negative tests)": {
+   "jobs": {},
+   "tiers": [
+    "X"
+   ],
+   "x_reason": "A2",
+   "note": "Its binary call duplicates smoke section retired-integrations; its migration comparator is host-independent and runs once on Linux (T5)."
+  },
+  "macos:inventory": {
+   "jobs": {
+    "macos-smoke-1": {
+     "transform": "identity"
+    }
+   },
+   "tiers": [
+    "R"
+   ],
+   "setup": true
+  },
+  "macos:setup:checkout": {
+   "jobs": {
+    "macos-smoke-1": {
+     "transform": "identity"
+    },
+    "macos-smoke-2": {
+     "transform": "identity"
+    },
+    "macos-smoke-3": {
+     "transform": "identity"
+    },
+    "macos-gates-1": {
+     "transform": "identity"
+    },
+    "macos-gates-2": {
+     "transform": "identity"
+    },
+    "wire-frozen-macos": {
+     "transform": "identity"
+    },
+    "macos-lifecycle-frozen": {
+     "transform": "identity"
+    },
+    "playwright-live-macos": {
+     "transform": "identity"
+    },
+    "flake-hunt-macos": {
+     "transform": "identity"
+    }
+   },
+   "tiers": [
+    "N",
+    "R"
+   ],
+   "setup": true
+  },
+  "new:aggregator": {
+   "jobs": {
+    "ci-complete": {
+     "transform": "T14",
+     "template": "aggregator"
+    }
+   },
+   "tiers": [
+    "R"
+   ],
+   "new": true,
+   "setup": true
+  },
+  "new:flake-hunt": {
+   "jobs": {
+    "flake-hunt-linux": {
+     "transform": "T15",
+     "steps": [
+      {
+       "name": "Flake hunt (repeat the recent timing-row sections)",
+       "id": "hunt",
+       "run": "python3 scripts/flake_hunt.py .build/debug/briglia",
+       "env": {
+        "PYTHONUNBUFFERED": "1"
+       }
+      }
+     ]
+    },
+    "flake-hunt-macos": {
+     "transform": "T15",
+     "steps": [
+      {
+       "name": "Flake hunt (repeat the recent timing-row sections)",
+       "id": "hunt",
+       "run": "python3 scripts/flake_hunt.py .build/debug/briglia",
+       "env": {
+        "PYTHONUNBUFFERED": "1"
+       }
+      }
+     ]
+    }
+   },
+   "tiers": [
+    "N"
+   ],
+   "new": true,
+   "n_reason": "c"
+  },
+  "new:nightly-capture": {
+   "jobs": {
+    "wire-frozen-linux": {
+     "transform": "T12",
+     "steps": [
+      {
+       "name": "Record the real step outcomes",
+       "if": "always()",
+       "env": {
+        "OUTCOME_TEST": "${{ steps.test.outcome }}"
+       },
+       "run": "python3 scripts/nightly_summary.py --capture wire-frozen-linux --out nightly-wire-frozen-linux.json"
+      },
+      {
+       "name": "Preserve the nightly report",
+       "if": "always()",
+       "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+       "with": {
+        "name": "nightly-wire-frozen-linux-a${{ github.run_attempt }}",
+        "path": "nightly-wire-frozen-linux.json",
+        "retention-days": 7
+       }
+      }
+     ]
+    },
+    "wire-frozen-macos": {
+     "transform": "T12",
+     "steps": [
+      {
+       "name": "Record the real step outcomes",
+       "if": "always()",
+       "env": {
+        "OUTCOME_TEST": "${{ steps.test.outcome }}"
+       },
+       "run": "python3 scripts/nightly_summary.py --capture wire-frozen-macos --out nightly-wire-frozen-macos.json"
+      },
+      {
+       "name": "Preserve the nightly report",
+       "if": "always()",
+       "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+       "with": {
+        "name": "nightly-wire-frozen-macos-a${{ github.run_attempt }}",
+        "path": "nightly-wire-frozen-macos.json",
+        "retention-days": 7
+       }
+      }
+     ]
+    },
+    "linux-lifecycle-frozen": {
+     "transform": "T12",
+     "steps": [
+      {
+       "name": "Record the real step outcomes",
+       "if": "always()",
+       "env": {
+        "OUTCOME_TEST": "${{ steps.test.outcome }}"
+       },
+       "run": "python3 scripts/nightly_summary.py --capture linux-lifecycle-frozen --out nightly-linux-lifecycle-frozen.json"
+      },
+      {
+       "name": "Preserve the nightly report",
+       "if": "always()",
+       "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+       "with": {
+        "name": "nightly-linux-lifecycle-frozen-a${{ github.run_attempt }}",
+        "path": "nightly-linux-lifecycle-frozen.json",
+        "retention-days": 7
+       }
+      }
+     ]
+    },
+    "macos-lifecycle-frozen": {
+     "transform": "T12",
+     "steps": [
+      {
+       "name": "Record the real step outcomes",
+       "if": "always()",
+       "env": {
+        "OUTCOME_TEST": "${{ steps.test.outcome }}"
+       },
+       "run": "python3 scripts/nightly_summary.py --capture macos-lifecycle-frozen --out nightly-macos-lifecycle-frozen.json"
+      },
+      {
+       "name": "Preserve the nightly report",
+       "if": "always()",
+       "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+       "with": {
+        "name": "nightly-macos-lifecycle-frozen-a${{ github.run_attempt }}",
+        "path": "nightly-macos-lifecycle-frozen.json",
+        "retention-days": 7
+       }
+      }
+     ]
+    },
+    "playwright-live-linux": {
+     "transform": "T12",
+     "steps": [
+      {
+       "name": "Record the real step outcomes",
+       "if": "always()",
+       "env": {
+        "OUTCOME_LIVE": "${{ steps.live.outcome }}"
+       },
+       "run": "python3 scripts/nightly_summary.py --capture playwright-live-linux --out nightly-playwright-live-linux.json --attach smoke-live-linux.json"
+      },
+      {
+       "name": "Preserve the nightly report",
+       "if": "always()",
+       "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+       "with": {
+        "name": "nightly-playwright-live-linux-a${{ github.run_attempt }}",
+        "path": "nightly-playwright-live-linux.json",
+        "retention-days": 7
+       }
+      }
+     ]
+    },
+    "playwright-live-macos": {
+     "transform": "T12",
+     "steps": [
+      {
+       "name": "Record the real step outcomes",
+       "if": "always()",
+       "env": {
+        "OUTCOME_LIVE": "${{ steps.live.outcome }}"
+       },
+       "run": "python3 scripts/nightly_summary.py --capture playwright-live-macos --out nightly-playwright-live-macos.json --attach smoke-live-macos.json"
+      },
+      {
+       "name": "Preserve the nightly report",
+       "if": "always()",
+       "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+       "with": {
+        "name": "nightly-playwright-live-macos-a${{ github.run_attempt }}",
+        "path": "nightly-playwright-live-macos.json",
+        "retention-days": 7
+       }
+      }
+     ]
+    },
+    "flake-hunt-linux": {
+     "transform": "T12",
+     "steps": [
+      {
+       "name": "Record the real step outcomes",
+       "if": "always()",
+       "env": {
+        "OUTCOME_HUNT": "${{ steps.hunt.outcome }}"
+       },
+       "run": "python3 scripts/nightly_summary.py --capture flake-hunt-linux --out nightly-flake-hunt-linux.json"
+      },
+      {
+       "name": "Preserve the nightly report",
+       "if": "always()",
+       "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+       "with": {
+        "name": "nightly-flake-hunt-linux-a${{ github.run_attempt }}",
+        "path": "nightly-flake-hunt-linux.json",
+        "retention-days": 7
+       }
+      }
+     ]
+    },
+    "flake-hunt-macos": {
+     "transform": "T12",
+     "steps": [
+      {
+       "name": "Record the real step outcomes",
+       "if": "always()",
+       "env": {
+        "OUTCOME_HUNT": "${{ steps.hunt.outcome }}"
+       },
+       "run": "python3 scripts/nightly_summary.py --capture flake-hunt-macos --out nightly-flake-hunt-macos.json"
+      },
+      {
+       "name": "Preserve the nightly report",
+       "if": "always()",
+       "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+       "with": {
+        "name": "nightly-flake-hunt-macos-a${{ github.run_attempt }}",
+        "path": "nightly-flake-hunt-macos.json",
+        "retention-days": 7
+       }
+      }
+     ]
+    }
+   },
+   "tiers": [
+    "N"
+   ],
+   "new": true,
+   "setup": true
+  },
+  "new:nightly-summary": {
+   "jobs": {
+    "nightly-summary": {
+     "transform": "T15",
+     "steps": [
+      {
+       "name": "Summarize the real outcome of every nightly job",
+       "env": {
+        "GH_TOKEN": "${{ github.token }}"
+       },
+       "run": "python3 scripts/nightly_summary.py --summarize --repo \"$GITHUB_REPOSITORY\" --run-id \"$GITHUB_RUN_ID\" --run-attempt \"$GITHUB_RUN_ATTEMPT\" --jobs wire-frozen-linux,wire-frozen-macos,linux-lifecycle-frozen,macos-lifecycle-frozen,playwright-live-linux,playwright-live-macos,flake-hunt-linux,flake-hunt-macos --out nightly-result.json"
+      },
+      {
+       "name": "Preserve the nightly result",
+       "if": "always()",
+       "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+       "with": {
+        "name": "nightly-result-a${{ github.run_attempt }}",
+        "path": "nightly-result.json",
+        "retention-days": 7
+       }
+      }
+     ]
+    }
+   },
+   "tiers": [
+    "N"
+   ],
+   "new": true,
+   "setup": true
+  },
+  "new:smoke-coverage": {
+   "jobs": {
+    "smoke-coverage": {
+     "transform": "T15",
+     "template": "smoke-coverage"
+    }
+   },
+   "tiers": [
+    "R"
+   ],
+   "new": true,
+   "setup": true
+  }
+ }
+}
