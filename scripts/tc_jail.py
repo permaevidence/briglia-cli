@@ -17,8 +17,15 @@ macOS: `sandbox-exec` with a generated profile that
 Linux: `docker run --network none` with only the lab folder mounted.
 
 Every `run` is preceded by a preflight that must PROVE the denial: numeric
-IPv4 TCP, IPv6 TCP and UDP to a canary on this machine's own non-loopback
-addresses fail inside the jail while the same probes from outside succeed;
+IPv4 and IPv6 TCP and UDP to OFF-HOST targets (1.1.1.1 port 80 and a DNS
+query to port 53; 2606:4700:4700::1111) fail inside the jail with EPERM (the
+sandbox refused before any routing) while the same probes from outside
+succeed. IPv6 is accepted on EPERM alone when this machine has no IPv6 route;
+that stays a recorded gap (plan §25.4 item 10), not a full proof. NOTE: the
+profile's `remote ip "localhost:*"` also admits this machine's OWN interface
+addresses (LAN IPv4, link-local IPv6): such traffic stays on this machine,
+but an on-host canary can never prove denial, and a jailed run can reach
+services this Mac exposes on those addresses (recorded in the evidence);
 a read-denied and a write-denied decoy are refused inside and usable
 outside; a child process is covered. Without that proof the harness refuses
 to run anything. The jailed command gets a private binary name
