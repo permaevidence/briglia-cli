@@ -150,6 +150,7 @@ final class PacksHarness {
         runNoAutomaticDeletion()
         runRecovery()
         runRecords()
+        runRoundOne()
     }
 
     // MARK: Children (cross-process and crash cases)

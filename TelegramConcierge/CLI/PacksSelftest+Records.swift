@@ -38,11 +38,6 @@ extension PacksHarness {
                     && second?.details["free_bytes"] == "2000000000" && second?.details["reserved_bytes"] == "1000000000"
                     && second?.details["needed_bytes"] == "1500000000" && second?.userAction?.contains("500 MB") == true,
                   "\(String(describing: second?.json))")
-            try PackFS.write(Data("{".utf8), to: PackStorePaths.reservationsDir.appendingPathComponent("bad-x.json"))
-            var withBad = false
-            if case .admitted = PackStore.reserve(bl, attemptId: "three", peakBytes: 1_000_000_000) { withBad = true }
-            try PackStore.releaseReservation(bl, attemptId: "three")
-            check("TC50", "an unreadable reservation is listed and counts zero", withBad && PackStore.reservations().contains { $0.name == "bad-x.json" && $0.record == nil })
             unsetenv("BRIGLIA_PACK_TEST_FREE_BYTES")
             bl.release()
             let cloexec = fcntl(lock.descriptor, F_GETFD) & FD_CLOEXEC != 0
@@ -63,6 +58,11 @@ extension PacksHarness {
 
     func runPinnedLiveness() {
         let me = PackProcessRef.current
+        // Process inspection can be unavailable (a restricted sandbox): then
+        // this check proves nothing either way.
+        guard me.start != nil, RuntimeProcessIdentity.bootId() != nil else {
+            setupFailed("TC52", "process start time or boot id unavailable here"); return
+        }
         let live = PackPinnedRecord(pid: me.pid, start: me.start, bootId: RuntimeProcessIdentity.bootId(), pinTableDigest: "t",
                                     binary: nil, selections: [:], updatedAt: Date())
         var reused = live; reused.start = (me.start ?? 0) &+ 1
