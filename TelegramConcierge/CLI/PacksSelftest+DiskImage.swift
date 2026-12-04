@@ -69,20 +69,20 @@ extension PacksHarness {
                 pin.version = "2.0"
                 use([pin])
                 _ = try install("dc", env: ["BRIGLIA_PACK_TEST_CRASH": "dmg-attaching"])
-                let rec2 = recoverNow("dc")
-                var unresolved = false
-                if case .attachUnresolved? = rec2?.kind { unresolved = true }
                 let a = attempt("dc")
+                let rec2 = recoverNow("dc")
                 let scratch = a.map { PackRecovery.scratchDir(ref("dc"), attemptId: $0.attemptId) }
-                check("TB109", "dmg recovery: an `attaching` state with nothing listed is unresolved; record, scratch and reservation are kept",
-                      unresolved && a != nil && scratch.map { RuntimeFS.kind($0.path) == .directory } == true
-                      && PackStore.reservations().contains { $0.name.hasPrefix(ref("dc").pin32) } && rec2?.report?.userAction?.contains("Restarting the Mac") == true,
-                      "\(String(describing: rec2))")
+                check("TB109", "dmg recovery: an `attaching` state with nothing listed is unresolved; the attempt is parked whole (record, scratch, reservation)",
+                      a != nil && rec2?.kind == .clean && rec2?.parkedUnresolved.first?.contains("restarting the Mac") == true
+                      && PackRecovery.parked(ref("dc")).map(\.attemptId) == [a!.attemptId] && attempt("dc") == nil
+                      && scratch.map { RuntimeFS.kind($0.path) == .directory } == true
+                      && PackStore.reservations().contains { $0.name.hasPrefix(ref("dc").pin32) }, "\(String(describing: rec2))")
                 let state = scratch.flatMap { try? PackDiskImage.readState($0) }
                 let lateOK = state.map { attach($0.image, at: $0.mountpoint) } ?? false
                 let rec3 = recoverNow("dc")
-                check("TB110", "dmg recovery: when the attach completes later, the next recovery detaches it and cleans",
-                      lateOK && rec3?.kind == .clean && attachedUnder(PackStorePaths.root.path).isEmpty && attemptLeftovers("dc").isEmpty,
+                check("TB110", "dmg recovery: when the attach completes later, the next recovery detaches it and cleans the parked attempt",
+                      lateOK && rec3?.kind == .clean && rec3?.parkedUnresolved.isEmpty == true && PackRecovery.parked(ref("dc")).isEmpty
+                      && attachedUnder(PackStorePaths.root.path).isEmpty && attemptLeftovers("dc").isEmpty,
                       "\(String(describing: rec3))")
                 pin.version = "3.0"
                 use([pin])

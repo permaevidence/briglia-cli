@@ -105,16 +105,16 @@ enum PacksZip {
             let name = Array(m.name.utf8)
             let crc = crc32(m.data)
             let offset = UInt32(out.count)
-            out += le32(0x0403_4b50) + le16(10) + le16(0x800) + le16(0) + le16(0) + le16(0x21)
-            out += le32(crc) + le32(UInt32(m.data.count)) + le32(UInt32(m.data.count)) + le16(name.count) + le16(0) + name + [UInt8](m.data)
-            cd += le32(0x0201_4b50) + le16(3 << 8 | 20) + le16(10) + le16(0x800) + le16(0) + le16(0) + le16(0x21)
-            cd += le32(crc) + le32(UInt32(m.data.count)) + le32(UInt32(m.data.count)) + le16(name.count) + le16(0) + le16(0)
-            cd += le16(0) + le16(0) + le32(m.mode << 16) + le32(offset) + name
+            out += ([le32(0x0403_4b50), le16(10), le16(0x800), le16(0), le16(0), le16(0x21)] as [[UInt8]]).flatMap { $0 }
+            out += ([le32(crc), le32(UInt32(m.data.count)), le32(UInt32(m.data.count)), le16(name.count), le16(0), name, [UInt8](m.data)] as [[UInt8]]).flatMap { $0 }
+            cd += ([le32(0x0201_4b50), le16(3 << 8 | 20), le16(10), le16(0x800), le16(0), le16(0), le16(0x21)] as [[UInt8]]).flatMap { $0 }
+            cd += ([le32(crc), le32(UInt32(m.data.count)), le32(UInt32(m.data.count)), le16(name.count), le16(0), le16(0)] as [[UInt8]]).flatMap { $0 }
+            cd += ([le16(0), le16(0), le32(m.mode << 16), le32(offset), name] as [[UInt8]]).flatMap { $0 }
         }
         let cdOffset = out.count
         out += cd
-        out += le32(0x0605_4b50) + le16(0) + le16(0) + le16(members.count) + le16(members.count)
-        out += le32(UInt32(cd.count)) + le32(UInt32(cdOffset)) + le16(0)
+        out += ([le32(0x0605_4b50), le16(0), le16(0), le16(members.count), le16(members.count)] as [[UInt8]]).flatMap { $0 }
+        out += ([le32(UInt32(cd.count)), le32(UInt32(cdOffset)), le16(0)] as [[UInt8]]).flatMap { $0 }
         return Data(out)
     }
 }
@@ -124,7 +124,7 @@ enum PacksDeb {
         var out = [UInt8]("!<arch>\n".utf8)
         for (name, data) in members {
             func field(_ s: String, _ w: Int) -> [UInt8] { Array((s + String(repeating: " ", count: max(0, w - s.count))).utf8.prefix(w)) }
-            out += field(name + "/", 16) + field("0", 12) + field("0", 6) + field("0", 6) + field("100644", 8) + field("\(data.count)", 10) + [0x60, 0x0a]
+            out += ([field(name + "/", 16), field("0", 12), field("0", 6), field("0", 6), field("100644", 8), field("\(data.count)", 10), [0x60, 0x0a]] as [[UInt8]]).flatMap { $0 }
             out += [UInt8](data)
             if data.count % 2 == 1 { out.append(0x0a) }
         }
