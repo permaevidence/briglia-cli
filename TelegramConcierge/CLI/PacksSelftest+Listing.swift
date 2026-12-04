@@ -28,6 +28,7 @@ extension PacksHarness {
         runDiskImage()
         runDiskImageRecovery()
         runM1bRoundOne()
+        runM1bRoundTwo()
     }
 
     /// Lists a tar built in memory through the real reader (a pipe).
