@@ -171,7 +171,7 @@ extension MacAppsHarness {
                   PackSeams.env(MacAppSeams.key, environment: env, version: "0.2.75") == nil
                   && PackSeams.env(MacAppSeams.key, environment: env, version: "0.2.75-dev") != nil)
             try writeSeam(floors: ["chrome": "158.0.8127.108"])
-            let c155 = MacAppCandidate(path: "/x", bundle: "/x", version: "155.0.8059.41", executable: "/x/e", source: "applications")
+            let c155 = MacAppCandidate(path: "/x", bundle: "/x", version: "155.0.8059.41", executable: "/x/e", source: "applications", cdhash: "00", requirement: "r")
             var c158 = c155; c158.version = "158.0.8127.108"
             check("MA45", "a user app below the safe minimum gets one notice (EN/IT); at the minimum, none",
                   MacAppFloors.notice(c155, app: .chrome) == "Your Google Chrome 155.0.8059.41 is older than the safe minimum 158.0.8127.108; please update it."

@@ -34,6 +34,22 @@ extension MacAppsHarness {
             check("MD4", "a missing input and an unknown paper are bad requests",
                   missing.cause == "input_missing"
                   && HTMLPDFRender.render(input: page, output: group.appendingPathComponent("y.pdf"), paper: "a3", facts: refuse).cause == "paper")
+            let real = group.appendingPathComponent("output-real", isDirectory: true)
+            try FileManager.default.createDirectory(at: real, withIntermediateDirectories: true)
+            let linked = group.appendingPathComponent("output-link")
+            try FileManager.default.createSymbolicLink(at: linked, withDestinationURL: real)
+            let viaLink = HTMLPDFRender.render(input: page, output: linked.appendingPathComponent("v.pdf"), paper: "a4",
+                                               facts: HTMLPDFFacts(chrome: .admitted(c), webkitBuild: "1", webkitAdmitted: true))
+            check("MD6", "a destination folder reached through a link is accepted; the PDF lands in the real folder",
+                  viaLink.ok && RuntimeFS.kind(real.appendingPathComponent("v.pdf").path) == .regular, "\(viaLink)")
+            let staged = group.appendingPathComponent("staged.pdf")
+            try FakeChrome.writePDF(staged, pages: 1)
+            let taken = real.appendingPathComponent("taken.pdf")
+            try Data("mine".utf8).write(to: taken)
+            let clash = HTMLPDFRender.publish(staged, to: taken)
+            let leftovers = (try? FileManager.default.contentsOfDirectory(atPath: real.path))?.filter { $0.hasSuffix(".partial") } ?? ["?"]
+            check("MD7", "a file that appears at the destination meanwhile is never replaced (output_exists), and no partial is left",
+                  clash?.cause == "output_exists" && (try? Data(contentsOf: taken)) == Data("mine".utf8) && leftovers.isEmpty, "\(String(describing: clash))")
             setenv("BRIGLIA_PACK_TEST_NO_GUI", "1", 1)
             defer { unsetenv("BRIGLIA_PACK_TEST_NO_GUI") }
             let nogui = HTMLPDFRender.render(input: page, output: group.appendingPathComponent("g.pdf"), paper: "a4",
@@ -85,12 +101,17 @@ extension MacAppsHarness {
             _ = HTMLPDFRender.render(input: page, output: letter, paper: "letter", facts: facts)
             let ls = PDFDocument(url: letter)?.page(at: 0)?.bounds(for: .mediaBox).size
             check("ME7", "Letter is honoured when asked", ls.map { abs($0.width - 612) < 1 && abs($0.height - 792) < 1 } == true, "\(String(describing: ls))")
-            setenv("BRIGLIA_PACK_TEST_WEBKIT_HANG", "1", 1)
-            defer { unsetenv("BRIGLIA_PACK_TEST_WEBKIT_HANG") }
+            setenv("BRIGLIA_PACK_TEST_WEBKIT_HANG", "outer", 1)
             let t0 = Date()
             let hung = HTMLPDFRender.render(input: page, output: group.appendingPathComponent("h.pdf"), paper: "a4", facts: facts, webkitDeadline: 3)
-            check("ME8", "a hung helper is killed at the deadline and reported as a timeout",
-                  hung.error == "timeout" && hung.engine == "webkit" && Date().timeIntervalSince(t0) < 12, "\(hung)")
+            check("ME8", "a helper hung before its own watchdog is killed at the group deadline: timeout (deadline)",
+                  hung.error == "timeout" && hung.cause == "deadline" && hung.engine == "webkit" && Date().timeIntervalSince(t0) < 12, "\(hung)")
+            setenv("BRIGLIA_PACK_TEST_WEBKIT_HANG", "inner", 1)
+            setenv("BRIGLIA_PACK_TEST_WEBKIT_WATCHDOG", "2", 1)
+            defer { unsetenv("BRIGLIA_PACK_TEST_WEBKIT_HANG"); unsetenv("BRIGLIA_PACK_TEST_WEBKIT_WATCHDOG") }
+            let inner = HTMLPDFRender.render(input: page, output: group.appendingPathComponent("i.pdf"), paper: "a4", facts: facts, webkitDeadline: 20)
+            check("ME9", "the helper's own watchdog is also a timeout (not render_failed)",
+                  inner.error == "timeout" && inner.cause == "timeout" && inner.engine == "webkit", "\(inner)")
         }
     }
 }

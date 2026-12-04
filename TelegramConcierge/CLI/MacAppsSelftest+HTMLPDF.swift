@@ -22,7 +22,7 @@ extension MacAppsHarness {
     func runDecision() {
         run("decision") {
             let c = MacAppCandidate(path: "/A/Google Chrome.app", bundle: "/A/Google Chrome.app", version: "158.0.8127.108",
-                                    executable: "/A/x", source: "applications")
+                                    executable: "/A/x", source: "applications", cdhash: "aa", requirement: "r")
             func d(_ s: HTMLPDFFacts.ChromeState, _ wk: Bool) -> HTMLPDFDecision {
                 HTMLPDFRender.decide(HTMLPDFFacts(chrome: s, webkitBuild: "22625.1", webkitAdmitted: wk))
             }
@@ -83,14 +83,15 @@ extension MacAppsHarness {
         run("selftest cache") {
             PackStorePaths.rootOverride = group.appendingPathComponent("briglia-packs")
             defer { PackStorePaths.rootOverride = nil }
-            let rec = ChromeSelfTestRecord(version: "158.0.8127.108", executable: "/A/chrome", isolationConfigId: "c1", passedAt: Date(timeIntervalSince1970: 1_800_000_000),
+            let rec = ChromeSelfTestRecord(version: "158.0.8127.108", executable: "/A/chrome", cdhash: "h1", isolationConfigId: "c1", passedAt: Date(timeIntervalSince1970: 1_800_000_000),
                                            productionTcp: 0, productionUdp: 0, controlTcp: 8, controlUdp: 1)
             try PackFS.writeJSON(rec, MacAppRecords.chromeSelfTest)
-            check("MB23", "the self-test cache answers only for the same version, executable path and configuration",
-                  MacAppRecords.passingSelfTest(version: "158.0.8127.108", executable: "/A/chrome", configId: "c1") == rec
-                  && MacAppRecords.passingSelfTest(version: "158.0.8127.110", executable: "/A/chrome", configId: "c1") == nil
-                  && MacAppRecords.passingSelfTest(version: "158.0.8127.108", executable: "/B/chrome", configId: "c1") == nil
-                  && MacAppRecords.passingSelfTest(version: "158.0.8127.108", executable: "/A/chrome", configId: "c2") == nil)
+            check("MB23", "the self-test cache answers only for the same version, executable path, code and configuration",
+                  MacAppRecords.passingSelfTest(version: "158.0.8127.108", executable: "/A/chrome", cdhash: "h1", configId: "c1") == rec
+                  && MacAppRecords.passingSelfTest(version: "158.0.8127.110", executable: "/A/chrome", cdhash: "h1", configId: "c1") == nil
+                  && MacAppRecords.passingSelfTest(version: "158.0.8127.108", executable: "/B/chrome", cdhash: "h1", configId: "c1") == nil
+                  && MacAppRecords.passingSelfTest(version: "158.0.8127.108", executable: "/A/chrome", cdhash: "h2", configId: "c1") == nil
+                  && MacAppRecords.passingSelfTest(version: "158.0.8127.108", executable: "/A/chrome", cdhash: "h1", configId: "c2") == nil)
             check("MB24", "launch records: a first launch is recognised once, per executable and version",
                   !MacAppRecords.hasLaunched("/A/chrome", "1") && { MacAppRecords.recordLaunch("/A/chrome", "1"); return true }()
                   && MacAppRecords.hasLaunched("/A/chrome", "1") && !MacAppRecords.hasLaunched("/A/chrome", "2"))

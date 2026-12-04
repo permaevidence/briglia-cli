@@ -4,59 +4,47 @@ import CoreGraphics
 import Darwin
 import PDFKit
 
-/// A stand-in for Chrome: a shell script that writes a fixture PDF to the
-/// `--print-to-pdf=` path and, in the modes below, reaches the loopback
-/// canaries named in the page (curl for TCP, nc for UDP). Its mode is read
-/// from a file next to it (Chrome gets a reduced environment).
+/// A stand-in for Chrome that is real signed code: a copy of this very
+/// binary inside `<dir>/Google Chrome.app`, signed ad hoc with the fixture
+/// identifier, so the suspended-start code check (§26.4) applies to it as to
+/// Chrome. Run under that name in a `-dev` build with a mode file beside the
+/// app, `main` hands it to `FakeChromeMain` (nothing else runs). It writes
+/// the fixture PDF to `--print-to-pdf=` and, per mode, reaches the loopback
+/// canaries named in the page:
 ///   honest  – traffic only without the isolation flags (the real behaviour)
 ///   leak    – traffic with the isolation flags too
 ///   silent  – never any traffic (a control that cannot fire)
-///   hang    – starts a child, then never ends
+///   hang    – starts a child (`/bin/sleep 297`), then never ends
 ///   nopdf   – exits 0 without writing a PDF
 ///   exit2   – writes the PDF, then exits 2 (Chrome for Testing's watchdog)
 enum FakeChrome {
-    static let script = #"""
-    #!/bin/sh
-    here=$(cd "$(dirname "$0")" && pwd)
-    mode=$(cat "$here/mode" 2>/dev/null || echo honest)
-    echo x >> "$here/runs"
-    out=""; iso=0; page=""
-    for a in "$@"; do
-      case "$a" in
-        --print-to-pdf=*) out="${a#--print-to-pdf=}" ;;
-        --proxy-server=*) iso=1 ;;
-        file://*) page="${a#file://}" ;;
-      esac
-    done
-    echo "$*" > "$here/last-args"
-    if [ "$mode" = hang ]; then sleep 297 & sleep 297; exit 0; fi
-    send=0
-    [ "$mode" = honest ] && [ $iso = 0 ] && send=1
-    [ "$mode" = leak ] && send=1
-    if [ $send = 1 ] && [ -n "$page" ]; then
-      h=$(grep -o 'http://127.0.0.1:[0-9]*' "$page" | head -1)
-      u=$(grep -o 'stun:127.0.0.1:[0-9]*' "$page" | head -1 | sed 's/.*://')
-      [ -n "$h" ] && /usr/bin/curl -s -m 3 "$h/fake" > /dev/null
-      [ -n "$u" ] && printf 'stun' | /usr/bin/nc -u -w 1 127.0.0.1 "$u"
-    fi
-    [ "$mode" = nopdf ] && exit 0
-    cp "$here/fixture.pdf" "$out"
-    [ "$mode" = exit2 ] && exit 2
-    exit 0
-    """#
+    static let modeFile = "briglia-fake-chrome-mode"
 
-    /// `<dir>/chrome` + `fixture.pdf`; returns a candidate for it.
+    /// `<dir>/Google Chrome.app` + mode file + `fixture.pdf`; returns the
+    /// candidate exactly as detection would (fixture requirement, cdhash).
+    @discardableResult
     static func make(in dir: URL, version: String = "158.0.8127.108", mode: String = "honest") throws -> MacAppCandidate {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let exe = dir.appendingPathComponent("chrome")
-        try Data(script.utf8).write(to: exe)
-        chmod(exe.path, 0o755)
+        let app = dir.appendingPathComponent("Google Chrome.app")
+        if RuntimeFS.kind(app.path) != .absent { PacksFixture.forceRemove(app) }
+        let macos = app.appendingPathComponent("Contents/MacOS")
+        try FileManager.default.createDirectory(at: macos, withIntermediateDirectories: true)
+        let me = URL(fileURLWithPath: ProcessInfo.processInfo.arguments[0]).resolvingSymlinksInPath()
+        try FileManager.default.copyItem(at: me, to: macos.appendingPathComponent("Google Chrome"))   // APFS clone
+        let info: [String: Any] = ["CFBundleIdentifier": "com.google.Chrome", "CFBundleShortVersionString": version,
+                                   "CFBundleVersion": version, "CFBundleExecutable": "Google Chrome", "CFBundlePackageType": "APPL"]
+        try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+            .write(to: app.appendingPathComponent("Contents/Info.plist"))
+        try MacAppsFixture.sign(app, identifier: MacAppsFixture.fixtureId(.chrome))
         try writePDF(dir.appendingPathComponent("fixture.pdf"), pages: 2)
         try setMode(dir, mode)
-        return MacAppCandidate(path: dir.path, bundle: dir.path, version: version, executable: exe.path, source: "applications")
+        guard case .valid(let c) = MacAppDetector.examine(.init(path: app.path, source: "applications"), spec: MacAppsFixture.spec(.chrome)) else {
+            throw PackStoreError("the fake Chrome does not validate")
+        }
+        return c
     }
 
-    static func setMode(_ dir: URL, _ mode: String) throws { try Data(mode.utf8).write(to: dir.appendingPathComponent("mode")) }
+    static func setMode(_ dir: URL, _ mode: String) throws { try Data(mode.utf8).write(to: dir.appendingPathComponent(modeFile)) }
 
     static func runs(_ dir: URL) -> Int {
         (try? String(contentsOf: dir.appendingPathComponent("runs"), encoding: .utf8))?.split(separator: "\n").count ?? 0
@@ -67,6 +55,82 @@ enum FakeChrome {
         guard let ctx = CGContext(url as CFURL, mediaBox: &box, nil) else { throw PackStoreError("cannot create a fixture PDF") }
         for _ in 0..<pages { ctx.beginPDFPage(nil); ctx.endPDFPage() }
         ctx.closePDF()
+    }
+}
+
+/// The fake's behaviour (development builds only; see `FakeChrome`).
+enum FakeChromeMain {
+    /// `<dir>` when this process is a fake Chrome of a `-dev` build.
+    static func fixtureDir(_ argv0: String) -> URL? {
+        guard PackSeams.isDev, argv0.hasSuffix(".app/Contents/MacOS/Google Chrome") else { return nil }
+        let dir = URL(fileURLWithPath: argv0).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        return RuntimeFS.kind(dir.appendingPathComponent(FakeChrome.modeFile).path) == .regular ? dir : nil
+    }
+
+    static func run(_ dir: URL, _ args: [String]) -> Never {
+        let mode = ((try? String(contentsOf: dir.appendingPathComponent(FakeChrome.modeFile), encoding: .utf8)) ?? "honest")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        append(dir.appendingPathComponent("runs"), "x\n")
+        try? Data(args.joined(separator: " ").utf8).write(to: dir.appendingPathComponent("last-args"))
+        var out = "", isolated = false, page = ""
+        for a in args {
+            if a.hasPrefix("--print-to-pdf=") { out = String(a.dropFirst("--print-to-pdf=".count)) }
+            if a.hasPrefix("--proxy-server=") { isolated = true }
+            if a.hasPrefix("file://") { page = URL(string: a)?.path ?? "" }
+        }
+        if mode == "hang" {
+            var pid: pid_t = 0
+            let argv: [UnsafeMutablePointer<CChar>?] = [strdup("/bin/sleep"), strdup("297"), nil]
+            _ = posix_spawn(&pid, "/bin/sleep", nil, nil, argv, nil)
+            while true { sleep(60) }
+        }
+        if (mode == "honest" && !isolated) || mode == "leak", let html = try? String(contentsOfFile: page, encoding: .utf8) {
+            if let p = port(html, after: "http://127.0.0.1:") { tcp(p) }
+            if let p = port(html, after: "stun:127.0.0.1:") { udp(p) }
+        }
+        if mode == "nopdf" { exit(0) }
+        _ = try? FileManager.default.copyItem(at: dir.appendingPathComponent("fixture.pdf"), to: URL(fileURLWithPath: out))
+        exit(mode == "exit2" ? 2 : 0)
+    }
+
+    static func append(_ url: URL, _ s: String) {
+        if let h = try? FileHandle(forWritingTo: url) { h.seekToEndOfFile(); h.write(Data(s.utf8)); try? h.close() }
+        else { try? Data(s.utf8).write(to: url) }
+    }
+
+    static func port(_ html: String, after prefix: String) -> UInt16? {
+        guard let r = html.range(of: prefix) else { return nil }
+        return UInt16(html[r.upperBound...].prefix(while: { $0.isNumber }))
+    }
+
+    static func address(_ port: UInt16) -> sockaddr_in {
+        var a = sockaddr_in()
+        a.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        a.sin_family = sa_family_t(AF_INET)
+        a.sin_port = port.bigEndian
+        a.sin_addr.s_addr = inet_addr("127.0.0.1")
+        return a
+    }
+
+    static func tcp(_ port: UInt16) {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        var a = address(port)
+        let ok = withUnsafePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
+        if ok == 0 { _ = "GET /fake HTTP/1.0\r\n\r\n".withCString { send(fd, $0, strlen($0), 0) }; var b = [UInt8](repeating: 0, count: 256); _ = recv(fd, &b, b.count, 0) }
+        close(fd)
+    }
+
+    static func udp(_ port: UInt16) {
+        let fd = socket(AF_INET, SOCK_DGRAM, 0)
+        var a = address(port)
+        let payload: [UInt8] = Array("stun".utf8)
+        _ = withUnsafePointer(to: &a) { sa in
+            sa.withMemoryRebound(to: sockaddr.self, capacity: 1) { dst in
+                payload.withUnsafeBytes { sendto(fd, $0.baseAddress, 4, 0, dst, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+            }
+        }
+        close(fd)
     }
 }
 
@@ -99,6 +163,31 @@ extension MacAppsHarness {
             check("MC5", "Chrome is executed directly with the mock keychain, a profile under the run folder and the network-off flags",
                   args.contains("--use-mock-keychain") && args.contains("--user-data-dir=") && args.contains("--host-resolver-rules=MAP * ~NOTFOUND"), args)
         }
+        run("chrome replaced") {
+            PackStorePaths.rootOverride = group.appendingPathComponent("briglia-packs")
+            defer { PackStorePaths.rootOverride = nil }
+            let dir = fakeDir("fake")
+            let admitted = try FakeChrome.make(in: dir, version: "1.0.0.1")
+            try FakeChrome.make(in: dir, version: "2.0.0.1")          // replaced in place after detection
+            let page = group.appendingPathComponent("p.html")
+            try Data("<p>hi</p>".utf8).write(to: page)
+            let before = FakeChrome.runs(dir)
+            let out = group.appendingPathComponent("x.pdf")
+            let r = ChromeHTMLPDF.render(admitted, input: page, output: out)
+            if case .changed = r {
+                check("MC20", "an app replaced after detection is stopped before it runs: no PDF, no run",
+                      RuntimeFS.kind(out.path) == .absent && FakeChrome.runs(dir) == before, "runs \(FakeChrome.runs(dir) - before)")
+            } else { check("MC20", "an app replaced after detection is stopped before it runs", false, "\(r)") }
+            let fresh = MacAppDetector.examine(.init(path: dir.appendingPathComponent("Google Chrome.app").path, source: "applications"),
+                                               spec: MacAppsFixture.spec(.chrome))
+            if case .valid(let c2) = fresh, case .pdf = ChromeHTMLPDF.render(c2, input: page, output: out) {
+                check("MC21", "the freshly detected code runs normally (the check is the cdhash, not a blanket refusal)", c2.cdhash != admitted.cdhash)
+            } else { check("MC21", "the freshly detected code runs normally", false, "\(fresh)") }
+            let res = HTMLPDFRender.render(input: page, output: group.appendingPathComponent("y.pdf"), paper: "a4",
+                                           facts: HTMLPDFFacts(chrome: .admitted(admitted), webkitBuild: "1", webkitAdmitted: true))
+            check("MC22", "through the request, a replaced Chrome is a render failure (app_changed), never a PDF credited to the admitted version",
+                  !res.ok && res.cause == "app_changed" && res.pdf == nil, "\(res)")
+        }
         run("chrome deadlines") {
             PackStorePaths.rootOverride = group.appendingPathComponent("briglia-packs")
             defer { PackStorePaths.rootOverride = nil }
@@ -128,7 +217,7 @@ extension MacAppsHarness {
         try? p.run()
         let text = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
         p.waitUntilExit()
-        return text.split(separator: "\n").filter { $0.contains("sleep 297") }.count
+        return text.split(separator: "\n").filter { $0.contains("/bin/sleep 297") }.count
     }
 
     func runChromeState() {
@@ -157,7 +246,7 @@ extension MacAppsHarness {
             try writeSeam(proven: [HTMLPDFProven(engine: .chrome, version: c.version, isolationConfigId: ChromeHTMLPDF.isolationConfigId)])
             check("MC15", "a listed version runs the local self-test once and is admitted",
                   HTMLPDFRender.chromeState(detected: c) == .admitted(c) && FakeChrome.runs(dir) == before + 2
-                  && MacAppRecords.passingSelfTest(version: c.version, executable: c.executable, configId: ChromeHTMLPDF.isolationConfigId) != nil)
+                  && MacAppRecords.passingSelfTest(version: c.version, executable: c.executable, cdhash: c.cdhash, configId: ChromeHTMLPDF.isolationConfigId) != nil)
             check("MC16", "the next render uses the cached pass (Chrome not run again)",
                   HTMLPDFRender.chromeState(detected: c) == .admitted(c) && FakeChrome.runs(dir) == before + 2)
             try FakeChrome.setMode(dir, "leak")
