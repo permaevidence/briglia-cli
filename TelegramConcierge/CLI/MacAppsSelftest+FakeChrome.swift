@@ -1,0 +1,176 @@
+import Foundation
+#if os(macOS)
+import CoreGraphics
+import Darwin
+import PDFKit
+
+/// A stand-in for Chrome: a shell script that writes a fixture PDF to the
+/// `--print-to-pdf=` path and, in the modes below, reaches the loopback
+/// canaries named in the page (curl for TCP, nc for UDP). Its mode is read
+/// from a file next to it (Chrome gets a reduced environment).
+///   honest  – traffic only without the isolation flags (the real behaviour)
+///   leak    – traffic with the isolation flags too
+///   silent  – never any traffic (a control that cannot fire)
+///   hang    – starts a child, then never ends
+///   nopdf   – exits 0 without writing a PDF
+///   exit2   – writes the PDF, then exits 2 (Chrome for Testing's watchdog)
+enum FakeChrome {
+    static let script = #"""
+    #!/bin/sh
+    here=$(cd "$(dirname "$0")" && pwd)
+    mode=$(cat "$here/mode" 2>/dev/null || echo honest)
+    echo x >> "$here/runs"
+    out=""; iso=0; page=""
+    for a in "$@"; do
+      case "$a" in
+        --print-to-pdf=*) out="${a#--print-to-pdf=}" ;;
+        --proxy-server=*) iso=1 ;;
+        file://*) page="${a#file://}" ;;
+      esac
+    done
+    echo "$*" > "$here/last-args"
+    if [ "$mode" = hang ]; then sleep 297 & sleep 297; exit 0; fi
+    send=0
+    [ "$mode" = honest ] && [ $iso = 0 ] && send=1
+    [ "$mode" = leak ] && send=1
+    if [ $send = 1 ] && [ -n "$page" ]; then
+      h=$(grep -o 'http://127.0.0.1:[0-9]*' "$page" | head -1)
+      u=$(grep -o 'stun:127.0.0.1:[0-9]*' "$page" | head -1 | sed 's/.*://')
+      [ -n "$h" ] && /usr/bin/curl -s -m 3 "$h/fake" > /dev/null
+      [ -n "$u" ] && printf 'stun' | /usr/bin/nc -u -w 1 127.0.0.1 "$u"
+    fi
+    [ "$mode" = nopdf ] && exit 0
+    cp "$here/fixture.pdf" "$out"
+    [ "$mode" = exit2 ] && exit 2
+    exit 0
+    """#
+
+    /// `<dir>/chrome` + `fixture.pdf`; returns a candidate for it.
+    static func make(in dir: URL, version: String = "158.0.8127.108", mode: String = "honest") throws -> MacAppCandidate {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let exe = dir.appendingPathComponent("chrome")
+        try Data(script.utf8).write(to: exe)
+        chmod(exe.path, 0o755)
+        try writePDF(dir.appendingPathComponent("fixture.pdf"), pages: 2)
+        try setMode(dir, mode)
+        return MacAppCandidate(path: dir.path, bundle: dir.path, version: version, executable: exe.path, source: "applications")
+    }
+
+    static func setMode(_ dir: URL, _ mode: String) throws { try Data(mode.utf8).write(to: dir.appendingPathComponent("mode")) }
+
+    static func runs(_ dir: URL) -> Int {
+        (try? String(contentsOf: dir.appendingPathComponent("runs"), encoding: .utf8))?.split(separator: "\n").count ?? 0
+    }
+
+    static func writePDF(_ url: URL, pages: Int) throws {
+        var box = CGRect(x: 0, y: 0, width: 595, height: 842)
+        guard let ctx = CGContext(url as CFURL, mediaBox: &box, nil) else { throw PackStoreError("cannot create a fixture PDF") }
+        for _ in 0..<pages { ctx.beginPDFPage(nil); ctx.endPDFPage() }
+        ctx.closePDF()
+    }
+}
+
+extension MacAppsHarness {
+    func fakeDir(_ name: String) -> URL { group.appendingPathComponent(name, isDirectory: true) }
+
+    func runFakeChrome() {
+        run("chrome render") {
+            PackStorePaths.rootOverride = group.appendingPathComponent("briglia-packs")
+            defer { PackStorePaths.rootOverride = nil }
+            let dir = fakeDir("fake")
+            let c = try FakeChrome.make(in: dir)
+            let page = group.appendingPathComponent("p.html")
+            try Data("<p>hi</p>".utf8).write(to: page)
+            let out = group.appendingPathComponent("o.pdf")
+            if case .pdf(2, _) = ChromeHTMLPDF.render(c, input: page, output: out) {
+                check("MC1", "a fresh valid PDF is a success, with its page count", RuntimeFS.kind(out.path) == .regular)
+            } else { check("MC1", "a fresh valid PDF is a success", false) }
+            check("MC2", "an existing output is never replaced", ChromeHTMLPDF.render(c, input: page, output: out) == .failed("the output already exists"))
+            try FakeChrome.setMode(dir, "exit2")
+            if case .pdf(2, _) = ChromeHTMLPDF.render(c, input: page, output: group.appendingPathComponent("o3.pdf")) {
+                check("MC3", "a non-zero exit with a fresh valid PDF is accepted (Chrome for Testing's teardown watchdog)", true)
+            } else { check("MC3", "a non-zero exit with a fresh valid PDF is accepted", false) }
+            try FakeChrome.setMode(dir, "nopdf")
+            let o4 = group.appendingPathComponent("o4.pdf")
+            if case .failed = ChromeHTMLPDF.render(c, input: page, output: o4) {
+                check("MC4", "exit 0 without a PDF is a failure, and nothing is left at the output", RuntimeFS.kind(o4.path) == .absent)
+            } else { check("MC4", "exit 0 without a PDF is a failure", false) }
+            let args = (try? String(contentsOf: dir.appendingPathComponent("last-args"), encoding: .utf8)) ?? ""
+            check("MC5", "Chrome is executed directly with the mock keychain, a profile under the run folder and the network-off flags",
+                  args.contains("--use-mock-keychain") && args.contains("--user-data-dir=") && args.contains("--host-resolver-rules=MAP * ~NOTFOUND"), args)
+        }
+        run("chrome deadlines") {
+            PackStorePaths.rootOverride = group.appendingPathComponent("briglia-packs")
+            defer { PackStorePaths.rootOverride = nil }
+            let dir = fakeDir("fake")
+            let c = try FakeChrome.make(in: dir, mode: "hang")
+            let page = group.appendingPathComponent("p.html")
+            try Data("<p>hi</p>".utf8).write(to: page)
+            let t0 = Date()
+            let first = ChromeHTMLPDF.render(c, input: page, output: group.appendingPathComponent("a.pdf"), deadlines: (first: 2, normal: 4))
+            let firstSecs = Date().timeIntervalSince(t0)
+            check("MC6", "a first launch that hangs is stopped at the first-launch deadline and reported as needing a first open",
+                  first == .needsFirstOpen && firstSecs < 9, "\(first) after \(firstSecs) s")
+            let left = sleepersLeft(dir)
+            check("MC7", "the hung run's whole process group is gone (its child too)", left == 0, "\(left) left")
+            MacAppRecords.recordLaunch(c.executable, c.version)
+            let later = ChromeHTMLPDF.render(c, input: page, output: group.appendingPathComponent("b.pdf"), deadlines: (first: 2, normal: 3))
+            check("MC8", "after a successful launch the same hang is an ordinary timeout", later == .timedOut, "\(later)")
+        }
+    }
+
+    /// `sleep 297` processes started by the fake in `dir` (none must survive).
+    func sleepersLeft(_ dir: URL) -> Int {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/ps")
+        p.arguments = ["-axo", "pid=,pgid=,command="]
+        let pipe = Pipe(); p.standardOutput = pipe
+        try? p.run()
+        let text = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        p.waitUntilExit()
+        return text.split(separator: "\n").filter { $0.contains("sleep 297") }.count
+    }
+
+    func runChromeState() {
+        run("chrome selftest") {
+            PackStorePaths.rootOverride = group.appendingPathComponent("briglia-packs")
+            defer { PackStorePaths.rootOverride = nil }
+            let dir = fakeDir("fake")
+            let c = try FakeChrome.make(in: dir)
+            if case .passed(let r) = ChromeSelfTest.run(c, settle: 0.5) {
+                check("MC10", "the honest stand-in passes: production silent, control reached TCP and UDP",
+                      r.productionTcp == 0 && r.productionUdp == 0 && r.controlTcp > 0 && r.controlUdp > 0, "\(r)")
+            } else { check("MC10", "the honest stand-in passes", false) }
+            try FakeChrome.setMode(dir, "leak")
+            let leak = ChromeSelfTest.run(c, settle: 0.5)
+            if case .leaked = leak { check("MC11", "traffic despite the flags is a failure", true) } else { check("MC11", "traffic despite the flags is a failure", false, "\(leak)") }
+            try FakeChrome.setMode(dir, "silent")
+            let silent = ChromeSelfTest.run(c, settle: 0.5)
+            if case .inconclusive = silent { check("MC12", "a control that never fires proves nothing: inconclusive, not a pass", true) } else {
+                check("MC12", "a control that never fires is inconclusive", false, "\(silent)")
+            }
+            try FakeChrome.setMode(dir, "honest")
+            try writeSeam(proven: [])
+            let before = FakeChrome.runs(dir)
+            check("MC14", "an unlisted version never runs Chrome at all (no self-test)",
+                  HTMLPDFRender.chromeState(detected: c) == .notProven(version: c.version) && FakeChrome.runs(dir) == before)
+            try writeSeam(proven: [HTMLPDFProven(engine: .chrome, version: c.version, isolationConfigId: ChromeHTMLPDF.isolationConfigId)])
+            check("MC15", "a listed version runs the local self-test once and is admitted",
+                  HTMLPDFRender.chromeState(detected: c) == .admitted(c) && FakeChrome.runs(dir) == before + 2
+                  && MacAppRecords.passingSelfTest(version: c.version, executable: c.executable, configId: ChromeHTMLPDF.isolationConfigId) != nil)
+            check("MC16", "the next render uses the cached pass (Chrome not run again)",
+                  HTMLPDFRender.chromeState(detected: c) == .admitted(c) && FakeChrome.runs(dir) == before + 2)
+            try FakeChrome.setMode(dir, "leak")
+            var c2 = c; c2.version = "158.0.8127.109"
+            try writeSeam(proven: [HTMLPDFProven(engine: .chrome, version: c2.version, isolationConfigId: ChromeHTMLPDF.isolationConfigId)])
+            if case .selfTestFailed = HTMLPDFRender.chromeState(detected: c2) {
+                check("MC17", "a version change invalidates the cache; a leaking self-test is not admitted", FakeChrome.runs(dir) == before + 3)
+            } else { check("MC17", "a version change invalidates the cache; a leaking self-test is not admitted", false) }
+            try FakeChrome.setMode(dir, "nopdf")
+            if case .inconclusive = ChromeSelfTest.run(c, settle: 0.1) { check("MC13", "a run that does not print makes the self-test inconclusive", true) } else {
+                check("MC13", "a run that does not print makes the self-test inconclusive", false)
+            }
+        }
+    }
+}
+#endif
