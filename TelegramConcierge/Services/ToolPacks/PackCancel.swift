@@ -131,8 +131,20 @@ enum PackCancel {
         }.filter { $0.attemptId == attemptId }
     }
 
-    static func ack(_ ref: PackPinRef, requestId: String, _ state: PackCancelAck.State, pids: [Int32] = []) {
-        try? PackFS.writeJSON(PackCancelAck(state: state, pids: pids, at: Date()), dir(ref).appendingPathComponent("\(requestId).ack"))
+    /// Acknowledgements move only forward (round-1 review, R7): a final
+    /// `stopped`/`survivors_unconfirmed` is never replaced. Every write
+    /// happens under `cancel.lock` (`holdingCancelLock`: the caller has it).
+    static func ack(_ ref: PackPinRef, requestId: String, _ state: PackCancelAck.State, pids: [Int32] = [],
+                    holdingCancelLock: Bool = false) {
+        var lock: PackFlock?
+        if !holdingCancelLock {
+            guard let l = try? takeCancelLock(ref) else { return }
+            lock = l
+        }
+        defer { lock?.release() }
+        let url = dir(ref).appendingPathComponent("\(requestId).ack")
+        if let old = try? PackFS.readJSON(PackCancelAck.self, url), old.state != .accepted { return }
+        try? PackFS.writeJSON(PackCancelAck(state: state, pids: pids, at: Date()), url)
     }
 
     /// Under the install lock: requests and acks that name another attempt

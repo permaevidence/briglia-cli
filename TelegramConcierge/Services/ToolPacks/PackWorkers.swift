@@ -67,8 +67,17 @@ struct PackProcessInfo: Codable, Equatable, Sendable {
 }
 
 enum PackProcessTable {
+    /// Selftest seam (development builds only): a substitute table; nil
+    /// from the closure means "the table cannot be read".
+    nonisolated(unsafe) static var overrideTable: (() -> [PackProcessInfo]?)?
+
     /// Every process (nil when the table cannot be read).
     static func all() -> [PackProcessInfo]? {
+        if PackSeams.isDev, let o = overrideTable { return o() }
+        return systemTable()
+    }
+
+    static func systemTable() -> [PackProcessInfo]? {
         #if os(Linux)
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: "/proc") else { return nil }
         var out: [PackProcessInfo] = []
@@ -129,10 +138,27 @@ enum PackProcessTable {
     }
 
     /// Positively gone: no live member (zombies hold nothing), or ESRCH.
+    /// nil: it cannot be established (never evidence of extinction).
     static func groupGone(_ pgid: Int32) -> Bool? {
-        if killpg(pgid, 0) != 0 && errno == ESRCH { return true }
+        if overrideTable == nil || !PackSeams.isDev, killpg(pgid, 0) != 0 && errno == ESRCH { return true }
         guard let m = all() else { return nil }
         return !m.contains { $0.pgid == pgid && !$0.zombie }
+    }
+
+    /// Our own child has exited but is not reaped yet (a zombie): its pid,
+    /// and so its group number, cannot be reused until we reap it.
+    static func isZombie(_ pid: Int32) -> Bool {
+        #if os(Linux)
+        guard let stat = try? String(contentsOfFile: "/proc/\(pid)/stat", encoding: .utf8),
+              let close = stat.range(of: ")", options: .backwards) else { return false }
+        return stat[close.upperBound...].split(separator: " ").first == "Z"
+        #else
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        guard sysctl(&mib, 4, &info, &size, nil, 0) == 0, size > 0 else { return false }
+        return Int32(info.kp_proc.p_stat) == SZOMB
+        #endif
     }
 }
 
@@ -164,11 +190,26 @@ enum PackGate {
         }
         // Nothing of the installer leaks into the command: every descriptor
         // above stderr is closed (the install lock is close-on-exec anyway).
-        let maxFd = min(Int32(getdtablesize()), 65_536)
-        if maxFd > 3 { for fd in 3..<maxFd { close(fd) } }
+        closeInheritedDescriptors()
         execv(exe, cargs)
         FileHandle.standardError.write(Data("briglia __pack-gate: exec \(exe) failed: \(String(cString: strerror(errno)))\n".utf8))
         exit(127)
+    }
+
+    /// Every open descriptor above stderr, from the kernel's own list
+    /// (`/dev/fd`, `/proc/self/fd`), else the whole table size.
+    static func closeInheritedDescriptors() {
+        #if os(Linux)
+        let dir = "/proc/self/fd"
+        #else
+        let dir = "/dev/fd"
+        #endif
+        if let names = try? FileManager.default.contentsOfDirectory(atPath: dir) {
+            for fd in names.compactMap({ Int32($0) }) where fd > 2 { close(fd) }
+            return
+        }
+        let maxFd = Int32(clamping: Int(getdtablesize()))
+        if maxFd > 3 { for fd in 3..<maxFd { close(fd) } }
     }
 }
 
@@ -208,9 +249,21 @@ final class PackWorkerRunner {
     /// Polled often; true stops the current worker (cancel requests,
     /// coordinator death, SIGTERM).
     let shouldCancel: () -> Bool
-    static let termGrace: TimeInterval = 5
-    static let confirmWindow: TimeInterval = 10
+    static var termGrace: TimeInterval { windows.0 }
+    static var confirmWindow: TimeInterval { windows.1 }
     static let startupDeadline: TimeInterval = 10
+    /// `BRIGLIA_PACK_TEST_KILL_WINDOWS=<grace>,<confirm>` (development builds).
+    static var windows: (TimeInterval, TimeInterval) {
+        if let v = PackSeams.env("BRIGLIA_PACK_TEST_KILL_WINDOWS") {
+            let p = v.split(separator: ",").compactMap { Double($0) }
+            if p.count == 2 { return (p[0], p[1]) }
+        }
+        return (5, 10)
+    }
+    /// Every process any worker of this attempt left that could not be
+    /// proven gone. Non-empty: nothing of the attempt may be cleaned up or
+    /// published, whatever error ends the attempt (round-1 review, R4).
+    private(set) var unconfirmed: [PackProcessInfo] = []
 
     init(lock: PackInstallLock, selfPath: String, shouldCancel: @escaping () -> Bool) {
         self.lock = lock; self.selfPath = selfPath; self.shouldCancel = shouldCancel
@@ -225,6 +278,18 @@ final class PackWorkerRunner {
 
     // swiftlint:disable:next function_body_length
     func run(_ spec: PackWorkerSpec) -> PackWorkerResult {
+        var spec = spec
+        // `BRIGLIA_PACK_TEST_WORKER_WRAP=<step>`: the step leaves a child
+        // behind in its group (development builds; survivor tests).
+        if PackSeams.env("BRIGLIA_PACK_TEST_WORKER_WRAP") == spec.step {
+            spec.argv = ["/bin/sh", "-c", "/bin/sleep 300 >/dev/null 2>&1 </dev/null & exec \"$@\"", "wrap"] + spec.argv
+        }
+        let r = runUnwrapped(spec)
+        unconfirmed += r.survivors
+        return r
+    }
+
+    private func runUnwrapped(_ spec: PackWorkerSpec) -> PackWorkerResult {
         func notStarted(_ why: String) -> PackWorkerResult {
             PackWorkerResult(end: .notStarted(why), stdoutTail: "", stderrTail: "", survivors: [], consumerError: nil)
         }
@@ -279,13 +344,26 @@ final class PackWorkerRunner {
         func refuse(_ why: String) -> PackWorkerResult {
             close(release.w); close(ready.r)
             var st: Int32 = 0
-            let end = Date().addingTimeInterval(5)
-            while Date() < end {
-                let r = waitpid(pid, &st, WNOHANG)
-                if r == pid || (r < 0 && errno == ECHILD) { break }
-                usleep(20_000)
+            var reaped = false
+            // Our own unreaped child: its pid cannot have been reused, so
+            // killing it is safe. EOF on the release pipe makes it exit 125;
+            // SIGKILL if it does not.
+            for (wait, sig) in [(5.0, SIGKILL), (5.0, Int32(0))] {
+                let end = Date().addingTimeInterval(wait)
+                while Date() < end {
+                    let r = waitpid(pid, &st, WNOHANG)
+                    if r == pid || (r < 0 && errno == ECHILD) { reaped = true; break }
+                    usleep(20_000)
+                }
+                if reaped || sig == 0 { break }
+                kill(pid, sig)
             }
             close(out.r); close(err.r)
+            if !reaped {
+                let leftover = PackProcessInfo(pid: pid, ppid: getpid(), pgid: pid, start: RuntimeProcessIdentity.startTime(pid: pid) ?? 0,
+                                               zombie: false, command: "(installer gate for \(spec.step))")
+                return PackWorkerResult(end: .notStarted(why), stdoutTail: "", stderrTail: "", survivors: [leftover], consumerError: nil)
+            }
             return notStarted(why)
         }
         guard let line = Self.readLine(ready.r, deadline: Self.startupDeadline) else { return refuse("the worker did not report READY within 10 s") }
@@ -374,92 +452,75 @@ final class PackWorkerRunner {
     // swiftlint:disable:next function_parameter_count
     private func waitAndConfirm(pid: Int32, start: UInt64, spec: PackWorkerSpec, deadline: Date, outTail: PackTail,
                                 errTail: PackTail, drains: DispatchGroup, box: PackErrorBox?) -> PackWorkerResult {
-        var status: Int32 = 0
-        var exited = false
         var stop: PackWorkerResult.End?
         var nextPoll = Date().addingTimeInterval(2)
-        while !exited {
-            let r = waitpid(pid, &status, WNOHANG)
-            if r == pid { exited = true; break }
-            if r < 0 && errno != EINTR { exited = true; break }
-            if stop == nil {
-                if shouldCancel() { stop = .cancelled }
-                else if Date() >= deadline { stop = .timedOut }
-                else if let box, box.error != nil { stop = .aborted("\(box.error!)") }
-                else if Date() >= nextPoll {
-                    nextPoll = Date().addingTimeInterval(2)
-                    if let reason = spec.poll?() { stop = .aborted(reason) }
-                }
-                if stop != nil {
-                    exited = terminate(pid: pid, start: start, status: &status)
-                    if exited { break }
-                }
+        // The leader is never reaped before its group is settled: while it is
+        // an unreaped zombie its pid, and so the group number, cannot be
+        // reused, which is what gives us authority over the members
+        // (round-1 review, R5).
+        while !PackProcessTable.isZombie(pid) {
+            // Gone without a zombie (auto-reaped: never with our SIGCHLD
+            // default) ends the wait too.
+            if kill(pid, 0) != 0 && errno == ESRCH { break }
+            if shouldCancel() { stop = .cancelled }
+            else if Date() >= deadline { stop = .timedOut }
+            else if let box, box.error != nil { stop = .aborted("\(box.error!)") }
+            else if Date() >= nextPoll {
+                nextPoll = Date().addingTimeInterval(2)
+                if let reason = spec.poll?() { stop = .aborted(reason) }
             }
+            if stop != nil { break }
             usleep(20_000)
         }
-        let reapedAt = Date()
-        let survivors = confirmGone(pgid: pid, leaderStart: start, reapedAt: reapedAt)
-        _ = drains.wait(timeout: .now() + 5)
+        let survivors = endGroup(pid)
+        // Reap only a leader that has exited; an unkillable one stays ours.
+        var status: Int32 = 0
+        var reaped = false
+        let reapBy = Date().addingTimeInterval(2)
+        while Date() < reapBy {
+            let r = waitpid(pid, &status, WNOHANG)
+            if r == pid || (r < 0 && errno == ECHILD) { reaped = true; break }
+            usleep(20_000)
+        }
+        _ = drains.wait(timeout: .now() + (reaped ? 5 : 0.5))
+        var all = survivors
+        if !reaped && !all.contains(where: { $0.pid == pid }) {
+            all.append(PackProcessInfo(pid: pid, ppid: getpid(), pgid: pid, start: start, zombie: false,
+                                       command: PackProcessTable.commandLine(pid)))
+        }
         let end: PackWorkerResult.End
-        if let stop { end = stop } else {
+        if let stop { end = stop }
+        else if !reaped { end = .aborted("the worker could not be reaped") }
+        else {
             let sig = status & 0x7f
             end = sig != 0 ? .signaled(sig) : .exited((status >> 8) & 0xff)
         }
-        return PackWorkerResult(end: end, stdoutTail: outTail.text, stderrTail: errTail.text, survivors: survivors,
+        return PackWorkerResult(end: end, stdoutTail: outTail.text, stderrTail: errTail.text, survivors: all,
                                 consumerError: box?.error)
     }
 
-    /// SIGTERM to the group, SIGKILL after the grace; the leader identity is
-    /// re-checked before each signal. Returns true when the leader exited
-    /// (and was reaped) meanwhile.
-    private func terminate(pid: Int32, start: UInt64, status: inout Int32) -> Bool {
-        if RuntimeProcessIdentity.startTime(pid: pid) == start { killpg(pid, SIGTERM) }
-        let grace = Date().addingTimeInterval(Self.termGrace)
-        while Date() < grace {
-            let r = waitpid(pid, &status, WNOHANG)
-            if r == pid || (r < 0 && errno == ECHILD) { return true }
-            usleep(20_000)
+    /// Ends every live process of the group while the leader is still
+    /// unreaped (alive or a zombie): SIGTERM, the grace, SIGKILL, the
+    /// confirmation window. Returns what could not be proven gone (an
+    /// unreadable process table proves nothing).
+    private func endGroup(_ pgid: Int32) -> [PackProcessInfo] {
+        func live() -> [PackProcessInfo]? { PackProcessTable.liveMembers(of: pgid) }
+        func unknown() -> [PackProcessInfo] {
+            [PackProcessInfo(pid: pgid, ppid: getpid(), pgid: pgid, start: 0, zombie: false, command: "(process table unreadable)")]
         }
-        if RuntimeProcessIdentity.startTime(pid: pid) == start { killpg(pid, SIGKILL) }
-        let hard = Date().addingTimeInterval(Self.confirmWindow)
-        while Date() < hard {
-            let r = waitpid(pid, &status, WNOHANG)
-            if r == pid || (r < 0 && errno == ECHILD) { return true }
-            usleep(20_000)
-        }
-        return false
-    }
-
-    /// After this worker's leader was reaped: the group must be gone. Live
-    /// members that started between the leader's start and its reaping are
-    /// this worker's descendants (a pgid cannot be reused while any member
-    /// lives, M0 report §13); they get SIGTERM, then SIGKILL, re-checked
-    /// before every signal. Anything else is reported, never signalled.
-    private func confirmGone(pgid: Int32, leaderStart: UInt64, reapedAt: Date) -> [PackProcessInfo] {
-        let end = Date().addingTimeInterval(Self.confirmWindow + Self.termGrace)
-        let reapedMicros = UInt64(max(0, reapedAt.timeIntervalSince1970) * 1_000_000) + 1_000_000
-        var signals = 0
-        while true {
-            guard let live = PackProcessTable.liveMembers(of: pgid) else {
-                if killpg(pgid, 0) != 0 && errno == ESRCH { return [] }
-                if Date() >= end { return [PackProcessInfo(pid: pgid, ppid: 0, pgid: pgid, start: leaderStart, zombie: false, command: "(process table unreadable)")] }
-                usleep(100_000); continue
+        guard let first = live() else { return unknown() }
+        if first.isEmpty { return [] }
+        if PackSeams.env("BRIGLIA_PACK_TEST_NOKILL") != nil { return first }   // an unkillable worker (tests)
+        for (sig, window) in [(SIGTERM, Self.termGrace), (SIGKILL, Self.confirmWindow)] {
+            killpg(pgid, sig)
+            let end = Date().addingTimeInterval(window)
+            while Date() < end {
+                guard let now = live() else { return unknown() }
+                if now.isEmpty { return [] }
+                usleep(50_000)
             }
-            if live.isEmpty { return [] }
-            #if os(Linux)
-            // /proc start times are in clock ticks since boot, not wall time:
-            // only the ordering against the leader's start is comparable.
-            let ours = live.filter { $0.start >= leaderStart }
-            #else
-            let ours = live.filter { $0.start >= leaderStart && $0.start <= reapedMicros }
-            #endif
-            if ours.count != live.count || Date() >= end { return live }
-            for p in ours where RuntimeProcessIdentity.startTime(pid: p.pid) == p.start {
-                kill(p.pid, signals < 1 ? SIGTERM : SIGKILL)
-            }
-            signals += 1
-            usleep(signals == 1 ? 500_000 : 200_000)
         }
+        return live() ?? unknown()
     }
 }
 

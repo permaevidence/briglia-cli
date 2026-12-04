@@ -117,6 +117,7 @@ final class PackExtractor {
                                               var reader = PackTarReader(fd: fd)
                                               box.entries = try reader.list(maxBytes: bound)
                                           }, poll: nil))
+        if !r.survivors.isEmpty { try check(r, step: "list", tool: tool.rawValue) }   // survivors first (R4)
         if let v = r.consumerError as? PackArchiveViolation { throw PackRecipeFailure.unsafe(v) }
         try check(r, step: "list", tool: tool.rawValue)
         guard let entries = box.entries else { throw PackRecipeFailure(step: .unpack, cause: .archive_unsafe, details: ["reason": "the archive could not be listed"]) }
@@ -250,19 +251,25 @@ final class PackExtractor {
                                               }
                                               plist.data = d
                                           }, poll: nil))
-        let listed = PackDiskImage.listing().map { PackDiskImage.ownMounts($0, state: state) } ?? []
-        guard r.succeeded, let dev = listed.first?.wholeDisk else {
-            // hdiutil itself reported failure and nothing is listed: the
-            // attach is concluded. Killed, timed out or cancelled: it may
-            // still complete, so the state stays `attaching` (recovery).
-            if let dev = listed.first?.wholeDisk {
-                state.state = .attached; state.device = dev
+        if !r.survivors.isEmpty {
+            // The attach worker's group is not proven gone: nothing more
+            // happens to this attempt; recovery takes it (state `attaching`).
+            throw PackRecipeFailure(step: .unpack, cause: .survivors_unconfirmed,
+                                    details: ["step": "dmg-attach", "pids": r.survivors.map { "\($0.pid)" }.joined(separator: ",")])
+        }
+        // An unreadable listing is "unknown", never "nothing attached" (R6).
+        let listing = PackDiskImage.listing()
+        let own = listing.map { PackDiskImage.ownMounts($0, state: state) }
+        guard r.succeeded, let dev = own?.first?.wholeDisk else {
+            if own?.first?.wholeDisk != nil {
+                state.state = .attached; state.device = own?.first?.wholeDisk
                 try? PackDiskImage.writeState(state, scratch)
-                if PackDiskImage.detachAndConfirm(dev, state: state, runner: runner, cwd: scratch.path) {
+                if PackDiskImage.detachAndConfirm(state: state, runner: runner, cwd: scratch.path) {
                     state.state = .detached; try? PackDiskImage.writeState(state, scratch)
                 }
-            } else if case .exited(let code) = r.end, code != 0, r.survivors.isEmpty {
-                state.state = .attachFailed; try? PackDiskImage.writeState(state, scratch)
+            } else {
+                state.state = PackDiskImage.afterFailedAttach(end: r.end, listing: listing, state: state)
+                try? PackDiskImage.writeState(state, scratch)
             }
             if r.end == .cancelled { throw PackRecipeFailure(step: .unpack, cause: .cancelled, details: [:]) }
             throw PackRecipeFailure(step: .unpack, cause: .archive_unsafe,
@@ -292,7 +299,7 @@ final class PackExtractor {
             }
             try place(sel, from: x)
         } catch { failure = error }
-        guard PackDiskImage.detachAndConfirm(dev, state: state, runner: runner, cwd: scratch.path) else {
+        guard PackDiskImage.detachAndConfirm(state: state, runner: runner, cwd: scratch.path) else {
             throw PackRecipeFailure(step: .unpack, cause: .store_error, details: ["reason": "the disk image could not be detached", "device": dev])
         }
         state.state = .detached
@@ -410,6 +417,14 @@ enum PackPayload {
         let base = gen.path
         var total: Int64 = 0
         var problem: PackRecipeFailure?
+        // Every link of the tree first: a link is checked through all of
+        // them (round-1 review, R1).
+        var links: [String: String] = [:]
+        try PackFS.walk(base) { p, st in
+            guard p != base, (st.st_mode & S_IFMT) == S_IFLNK else { return }
+            links[PackArchivePath.collisionKey(String(p.dropFirst(base.count + 1)), foldCase: PackListingRules.foldCase)] =
+                RuntimeFS.readLink(URL(fileURLWithPath: p)) ?? ""
+        }
         try PackFS.walk(base) { p, st in
             guard problem == nil, p != base else { return }
             let rel = String(p.dropFirst(base.count + 1))
@@ -420,7 +435,8 @@ enum PackPayload {
                 if st.st_mode & 0o6000 != 0 { _ = chmod(p, st.st_mode & 0o1777) }
             case S_IFDIR: break
             case S_IFLNK:
-                guard let t = RuntimeFS.readLink(URL(fileURLWithPath: p)), PackArchivePath.resolveLink(member: rel, target: t) != nil else {
+                guard let t = RuntimeFS.readLink(URL(fileURLWithPath: p)),
+                      PackArchivePath.linkStaysInside(member: rel, target: t, links: links, foldCase: PackListingRules.foldCase) else {
                     return bad("link leaves the payload")
                 }
             default: return bad("not a file, folder or link")

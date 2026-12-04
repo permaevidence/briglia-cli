@@ -56,8 +56,12 @@ enum PackDiskImage {
 
     // MARK: Listing (`hdiutil info -plist`)
 
+    /// Selftest seam (development builds): a substitute listing.
+    nonisolated(unsafe) static var listingOverride: (() -> [PackMountEntry]?)?
+
     /// Every attached image; nil when hdiutil cannot be asked.
     static func listing() -> [PackMountEntry]? {
+        if PackSeams.isDev, let o = listingOverride { return o() }
         #if os(macOS)
         guard let hdiutil = PackTool.hdiutil.path else { return nil }
         guard let out = PackQuery.run(hdiutil, ["info", "-plist"], timeout: 30), out.status == 0 else { return nil }
@@ -128,20 +132,38 @@ enum PackDiskImage {
 
     // MARK: Actions (the supervisor's and recovery's)
 
-    /// Detaches `device` (hdiutil detach, then -force), then proves with a
-    /// fresh listing that no own mount remains.
-    static func detachAndConfirm(_ device: String, state: PackAttachState, runner: PackWorkerRunner?, cwd: String) -> Bool {
+    /// After hdiutil attach failed with nothing of ours listed: concluded
+    /// (`attach_failed`) only when hdiutil exited non-zero BY ITSELF and the
+    /// listing was actually read; anything else stays `attaching`.
+    static func afterFailedAttach(end: PackWorkerResult.End, listing: [PackMountEntry]?, state: PackAttachState) -> PackAttachState.State {
+        guard let listing, ownMounts(listing, state: state).isEmpty else { return .attaching }
+        if case .exited(let code) = end, code != 0 { return .attachFailed }
+        return .attaching
+    }
+
+    /// Detaches the attempt's own image, re-establishing ownership before
+    /// EVERY detach from a fresh listing (by mountpoint or image path, never
+    /// a remembered device number), plain then `-force`; true only when a
+    /// fresh listing shows nothing of ours. An unreadable listing or a
+    /// detach worker whose group is not proven gone is false (R4, R6).
+    static func detachAndConfirm(state: PackAttachState, runner: PackWorkerRunner?, cwd: String) -> Bool {
         guard let hdiutil = PackTool.hdiutil.path else { return false }
-        for args in [["detach", device], ["detach", "-force", device]] {
+        for force in [false, true] {
+            guard let l = listing() else { return false }
+            guard let dev = ownMounts(l, state: state).first?.wholeDisk else {
+                return ownMounts(l, state: state).isEmpty
+            }
+            let args = force ? ["detach", "-force", dev] : ["detach", dev]
             if let runner {
-                _ = runner.run(PackWorkerSpec(step: "dmg-detach", argv: [hdiutil] + args, cwd: cwd, env: PackRecipe.workerEnv(cwd),
-                                              deadline: 60, stdoutConsumer: nil, poll: nil))
+                let r = runner.run(PackWorkerSpec(step: "dmg-detach", argv: [hdiutil] + args, cwd: cwd, env: PackRecipe.workerEnv(cwd),
+                                                  deadline: 60, stdoutConsumer: nil, poll: nil))
+                if !r.survivors.isEmpty { return false }
             } else {
                 _ = PackQuery.run(hdiutil, args, timeout: 60)
             }
-            if let l = listing(), ownMounts(l, state: state).isEmpty { return true }
         }
-        return false
+        guard let l = listing() else { return false }
+        return ownMounts(l, state: state).isEmpty
     }
 
     /// `lsof -t -- <image>`: evidence for status only, never authority.

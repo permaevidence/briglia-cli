@@ -86,6 +86,42 @@ enum PackArchivePath {
         return stack.joined(separator: "/")
     }
 
+    /// Resolution through the whole link graph (round-1 review, R1): walks
+    /// `start` (relative to the root) component by component, substituting
+    /// every component that is itself a link (`links`: path → target, keys
+    /// as `collisionKey`), at most 40 substitutions. nil when the walk climbs
+    /// above the root, meets an absolute target, or loops.
+    static func resolveThroughLinks(_ start: String, links: [String: String], foldCase: Bool) -> String? {
+        var pending = start.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        var stack: [String] = []
+        var hops = 0
+        while !pending.isEmpty {
+            let c = pending.removeFirst()
+            if c == "." { continue }
+            if c == ".." {
+                guard !stack.isEmpty else { return nil }
+                stack.removeLast(); continue
+            }
+            let candidate = (stack + [c]).joined(separator: "/")
+            if let t = links[collisionKey(candidate, foldCase: foldCase)] {
+                hops += 1
+                guard hops <= 40, !t.isEmpty, !t.hasPrefix("/") else { return nil }
+                pending = t.split(separator: "/", omittingEmptySubsequences: true).map(String.init) + pending
+                continue
+            }
+            stack.append(c)
+        }
+        return stack.joined(separator: "/")
+    }
+
+    /// The link stored at `member` stays inside the root, through every
+    /// intermediate link.
+    static func linkStaysInside(member: String, target: String, links: [String: String], foldCase: Bool) -> Bool {
+        guard !target.isEmpty, !target.hasPrefix("/") else { return false }
+        let parent = member.split(separator: "/").dropLast().joined(separator: "/")
+        return resolveThroughLinks(parent.isEmpty ? target : parent + "/" + target, links: links, foldCase: foldCase) != nil
+    }
+
     /// Case- and normalisation-insensitive key on macOS (APFS is case- and
     /// normalisation-insensitive by default), exact elsewhere.
     static func collisionKey(_ p: String, foldCase: Bool) -> String {
@@ -255,13 +291,19 @@ enum PackListingRules {
             guard dests.insert(PackArchivePath.collisionKey(dest, foldCase: foldCase)).inserted else {
                 throw PackArchiveViolation(member: e.path, reason: "two members map to \(dest)")
             }
-            if e.kind == .symlink, let t = e.linkTarget {
-                // Resolved in the PAYLOAD (its own location), never above it.
-                guard PackArchivePath.resolveLink(member: dest, target: t) != nil else {
-                    throw PackArchiveViolation(member: e.path, reason: "symlink to \(t) leaves the payload")
-                }
-            }
             items.append(.init(entry: e, dest: dest))
+        }
+        // Selected links resolve inside the PAYLOAD (their placed locations),
+        // through every other selected link.
+        var links: [String: String] = [:]
+        for it in items where it.entry.kind == .symlink {
+            if let t = it.entry.linkTarget { links[PackArchivePath.collisionKey(it.dest, foldCase: foldCase)] = t }
+        }
+        for it in items where it.entry.kind == .symlink {
+            guard let t = it.entry.linkTarget else { continue }
+            guard PackArchivePath.linkStaysInside(member: it.dest, target: t, links: links, foldCase: foldCase) else {
+                throw PackArchiveViolation(member: it.entry.path, reason: "symlink to \(t) leaves the payload")
+            }
         }
         for (i, r) in rules.enumerated() where !used[i] {
             if case .skipDeb = r.form { continue }
@@ -535,6 +577,7 @@ enum PackZipReader {
             let xEnd = x + xlen
             while x + 4 <= xEnd {
                 let id = u16(cd, x), len = u16(cd, x + 2)
+                guard x + 4 + len <= xEnd else { throw PackArchiveViolation(member: nil, reason: "corrupt zip extra field") }
                 if id == 0x0001 {
                     var p = x + 4
                     if usize == 0xffff_ffff, p + 8 <= x + 4 + len { usize = u64(cd, p); p += 8 }

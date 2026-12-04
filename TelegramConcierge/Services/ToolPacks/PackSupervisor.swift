@@ -139,6 +139,10 @@ final class PackSupervisorRun {
     var seenRequests = Set<String>()
     let seenLock = NSLock()
     var lastProgress = Date.distantPast
+    var runner: PackWorkerRunner?
+    /// Set with the final acknowledgements: requests that arrive later get
+    /// that answer, not `accepted` (round-1 review, Q5).
+    var finalState: (PackCancelAck.State, [Int32])?
 
     init(request: PackInstallRequest) { self.request = request }
 
@@ -211,6 +215,7 @@ final class PackSupervisorRun {
         let scratch = PackRecovery.scratchDir(ref, attemptId: aid)
         watchCancelRequests()
         let runner = PackWorkerRunner(lock: lock, selfPath: selfPath, shouldCancel: { PackSupervisor.flags.cancel })
+        self.runner = runner
         do {
             try PackFS.ensureDir(scratch)
             PackSeams.crash("after-allocate")
@@ -281,6 +286,12 @@ final class PackSupervisorRun {
                                         platform: table.platform!.rawValue, members: members,
                                         selfTest: .init(result: "passed", seconds: selfTestSeconds), dependsOn: [], publishedAt: Date())
         PackSeams.pause("before-publish")
+        // Nothing is published while any worker of this attempt is unproven.
+        if let left = runner?.unconfirmed, !left.isEmpty {
+            return abandon(gen: gen.generation, scratch: scratch,
+                           failure: PackRecipeFailure(step: .unpack, cause: .survivors_unconfirmed,
+                                                      details: ["pids": left.map { "\($0.pid)" }.joined(separator: ",")]))
+        }
         let cl = try PackCancel.takeCancelLock(ref)
         if !PackCancel.requests(ref, attemptId: attemptId!).isEmpty || PackSupervisor.flags.cancel {
             cl.release()
@@ -305,9 +316,17 @@ final class PackSupervisorRun {
     func abandon(gen: Int, scratch: URL, failure: PackRecipeFailure, refusal: PackRefusalRaised? = nil) -> PackInstallResult {
         let aid = attemptId!
         var result = fail(failure.step, failure.cause, failure.details, userAction: failure.userAction)
-        if failure.cause == .survivors_unconfirmed {
-            // Nothing is deleted: recovery takes over once the group is gone.
-            finalAcks(.survivorsUnconfirmed, pids: (failure.details["pids"] ?? "").split(separator: ",").compactMap { Int32($0) }, clear: false)
+        // Whatever cause ended the attempt, a worker group that was not
+        // proven gone keeps everything for recovery (round-1 review, R4).
+        let left = runner?.unconfirmed ?? []
+        if failure.cause == .survivors_unconfirmed || !left.isEmpty {
+            let pids = left.map(\.pid) + (failure.details["pids"] ?? "").split(separator: ",").compactMap { Int32($0) }
+            if failure.cause != .survivors_unconfirmed {
+                result = fail(.unpack, .survivors_unconfirmed, ["pids": pids.map(String.init).joined(separator: ","),
+                                                                "ended_by": failure.cause.rawValue],
+                              userAction: PackRecoveryOutcome(kind: .survivors(left)).report?.userAction)
+            }
+            finalAcks(.survivorsUnconfirmed, pids: pids, clear: false)
             return result
         }
         if let unresolved = PackRecovery.resolveDiskImage(scratch) {
@@ -340,7 +359,10 @@ final class PackSupervisorRun {
     func finalAcks(_ state: PackCancelAck.State, pids: [Int32] = [], clear: Bool) {
         guard let aid = attemptId, let cl = try? PackCancel.takeCancelLock(ref) else { return }
         defer { cl.release() }
-        for r in PackCancel.requests(ref, attemptId: aid) { PackCancel.ack(ref, requestId: r.requestId, state, pids: pids) }
+        seenLock.lock(); finalState = (state, pids); seenLock.unlock()
+        for r in PackCancel.requests(ref, attemptId: aid) {
+            PackCancel.ack(ref, requestId: r.requestId, state, pids: pids, holdingCancelLock: true)
+        }
         if clear { try? PackStore.clearAttempt(lock) }
     }
 
@@ -353,8 +375,10 @@ final class PackSupervisorRun {
                 for r in PackCancel.requests(ref, attemptId: aid) {
                     self.seenLock.lock()
                     let fresh = self.seenRequests.insert(r.requestId).inserted
+                    let final = self.finalState
                     self.seenLock.unlock()
-                    if fresh { PackCancel.ack(ref, requestId: r.requestId, .accepted) }
+                    if let final { PackCancel.ack(ref, requestId: r.requestId, final.0, pids: final.1) }
+                    else if fresh { PackCancel.ack(ref, requestId: r.requestId, .accepted) }
                     PackSupervisor.flags.requested = true
                 }
                 sleep(1)

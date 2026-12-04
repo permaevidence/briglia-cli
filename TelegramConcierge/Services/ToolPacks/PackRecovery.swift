@@ -31,6 +31,8 @@ struct PackRecoveryOutcome: Equatable {
     var kind: Kind
     var discardedGeneration: Int?
     var killedGroups: [Int32] = []
+    /// Parked attempts of this pin that are still unresolved (status).
+    var parkedUnresolved: [String] = []
 
     var report: PackFailureReport? {
         switch kind {
@@ -55,88 +57,159 @@ struct PackRecoveryOutcome: Equatable {
 enum PackRecovery {
     // MARK: one recorded worker group
 
-    enum GroupVerdict: Equatable { case gone, killed, survivors([PackProcessInfo]) }
+    enum GroupVerdict: Equatable {
+        case gone, killed
+        /// Not proven gone (members listed, or a placeholder when the
+        /// process table cannot be read): never evidence of extinction.
+        case unresolved([PackProcessInfo])
+    }
 
-    /// §4.1 "Recovery of leftover workers": a different boot → gone; ESRCH
-    /// (or only zombies) → gone; the recorded leader alive with its pid AND
-    /// start time → the group is ours: SIGTERM, SIGKILL, each preceded by a
-    /// re-check of the leader; anything else → reported, never signalled.
+    static func unreadable(_ pgid: Int32) -> [PackProcessInfo] {
+        [PackProcessInfo(pid: pgid, ppid: 0, pgid: pgid, start: 0, zombie: false, command: "(process table unreadable: the group may still exist)")]
+    }
+
+    /// §4.1 "Recovery of leftover workers": a different boot → gone; no live
+    /// member (or ESRCH) → gone; the recorded leader alive with its pid AND
+    /// start time, still leading the group, and no member older than it →
+    /// the group is ours: SIGTERM, SIGKILL, each preceded by a re-check of the
+    /// leader; anything else → reported, never signalled.
     static func settle(_ g: PackAttemptRecord.WorkerGroup, recordedBoot: String?) -> GroupVerdict {
         if let b = recordedBoot, let now = RuntimeProcessIdentity.bootId(), b != now { return .gone }
-        if PackProcessTable.groupGone(g.pgid) == true { return .gone }
+        func members() -> [PackProcessInfo]? { PackProcessTable.liveMembers(of: g.pgid) }
+        guard let first = members() else {
+            return PackProcessTable.groupGone(g.pgid) == true ? .gone : .unresolved(unreadable(g.pgid))
+        }
+        if first.isEmpty { return .gone }
         func leaderAlive() -> Bool {
             guard let s = g.leaderStart, let live = RuntimeProcessIdentity.startTime(pid: g.leaderPid) else { return false }
             return live == s && getpgid(g.leaderPid) == g.pgid
         }
-        guard leaderAlive() else { return .survivors(PackProcessTable.liveMembers(of: g.pgid) ?? []) }
+        guard leaderAlive(), let leaderStart = g.leaderStart else { return .unresolved(first) }
+        // A member that started before the recorded leader cannot be its
+        // descendant: the group is not provably ours.
+        if first.contains(where: { $0.pid != g.leaderPid && $0.start < leaderStart }) { return .unresolved(first) }
         for (sig, wait) in [(SIGTERM, PackWorkerRunner.termGrace), (SIGKILL, PackWorkerRunner.confirmWindow)] {
             guard leaderAlive() else {
                 // The leader left between signals: no authority for more.
-                if PackProcessTable.groupGone(g.pgid) == true { return .killed }
-                return .survivors(PackProcessTable.liveMembers(of: g.pgid) ?? [])
+                guard let now = members() else { return .unresolved(unreadable(g.pgid)) }
+                return now.isEmpty ? .killed : .unresolved(now)
             }
             killpg(g.pgid, sig)
             let end = Date().addingTimeInterval(wait)
             while Date() < end {
-                if PackProcessTable.groupGone(g.pgid) == true { return .killed }
+                guard let now = members() else { return .unresolved(unreadable(g.pgid)) }
+                if now.isEmpty { return .killed }
                 usleep(50_000)
             }
         }
-        return .survivors(PackProcessTable.liveMembers(of: g.pgid) ?? [])
+        return .unresolved(members() ?? unreadable(g.pgid))
     }
 
     // MARK: one pin, under its install lock
+
+    /// `<stem>.parked.d/<attemptId>.json`: attempts whose worker groups are
+    /// gone but whose disk-image attach is unresolved (§25.3 item 9). They
+    /// keep their record, generation folder, scratch and reservation; a new
+    /// attempt may proceed if the reservation check admits it.
+    static func parkedDir(_ ref: PackPinRef) -> URL { PackStorePaths.pinFile(ref, "parked.d") }
+
+    static func parked(_ ref: PackPinRef) -> [PackAttemptRecord] {
+        PackFS.names(in: parkedDir(ref)).filter { $0.hasSuffix(".json") && !$0.hasPrefix(".") }.compactMap {
+            try? PackFS.readJSON(PackAttemptRecord.self, parkedDir(ref).appendingPathComponent($0))
+        }
+    }
 
     /// Recovery of this pin's dead attempt. Deletes only after every
     /// recorded worker group is confirmed gone and any disk-image attach is
     /// resolved: the attempt's unpublished generation (never one with
     /// `.complete` or `.removing`), its scratch folder (never while mounted),
     /// its reservation, its stale cancel requests, then the record itself.
-    /// Leftover scratch folders and reservations of this pin that name no
-    /// attempt record are removed too (their attempt was cleared).
+    /// An attempt whose groups are gone but whose attach is unresolved is
+    /// parked (kept whole) and recovery reports it without blocking a new
+    /// attempt. Leftover scratch folders and reservations of this pin that
+    /// no record names are removed too.
     static func recover(_ lock: PackInstallLock) -> PackRecoveryOutcome {
         let ref = lock.ref
         do { try lock.require(ref) } catch { return PackRecoveryOutcome(kind: .failed("\(error)")) }
+        var parkedReasons: [String] = []
+        for p in parked(ref) {
+            if let why = settleParked(lock, p) { parkedReasons.append(why) }
+        }
         let attempt: PackAttemptRecord?
         do { attempt = try PackStore.attempt(ref) } catch {
             return PackRecoveryOutcome(kind: .failed("the attempt record is unreadable: \(error)"))
         }
         guard let a = attempt else {
             PackCancel.clearStale(lock, keepAttempt: nil)
-            sweepLeftovers(lock, keep: nil)
-            return PackRecoveryOutcome(kind: .clean)
+            sweepLeftovers(lock, keep: Set(parked(ref).map(\.attemptId)))
+            return PackRecoveryOutcome(kind: .clean, parkedUnresolved: parkedReasons)
         }
         var killed: [Int32] = []
-        var survivors: [PackProcessInfo] = []
+        var unresolved: [PackProcessInfo] = []
+        var anyUnresolved = false
         for g in a.workerGroups {
             switch settle(g, recordedBoot: a.bootId) {
             case .gone: break
             case .killed: killed.append(g.pgid)
-            case .survivors(let s): survivors += s
+            case .unresolved(let s): anyUnresolved = true; unresolved += s
             }
         }
-        if !survivors.isEmpty { return PackRecoveryOutcome(kind: .survivors(survivors), discardedGeneration: nil, killedGroups: killed) }
+        if anyUnresolved {
+            return PackRecoveryOutcome(kind: .survivors(unresolved), discardedGeneration: nil, killedGroups: killed, parkedUnresolved: parkedReasons)
+        }
         let tmp = scratchDir(ref, attemptId: a.attemptId)
-        if let unresolved = resolveDiskImage(tmp) {
-            return PackRecoveryOutcome(kind: .attachUnresolved(unresolved), discardedGeneration: nil, killedGroups: killed)
+        if let why = resolveDiskImage(tmp) {
+            // Park it: everything stays, the pin may try again.
+            do {
+                try PackFS.ensureDir(parkedDir(ref))
+                try PackFS.writeJSON(a, parkedDir(ref).appendingPathComponent("\(a.attemptId).json"))
+                PackCancel.clearStale(lock, keepAttempt: nil)
+                try PackFS.unlinkFile(PackStorePaths.pinFile(ref, "attempt.json"))
+            } catch {
+                return PackRecoveryOutcome(kind: .attachUnresolved(why), discardedGeneration: nil, killedGroups: killed, parkedUnresolved: parkedReasons)
+            }
+            return PackRecoveryOutcome(kind: .clean, discardedGeneration: nil, killedGroups: killed, parkedUnresolved: parkedReasons + [why])
         }
         do {
             // A generation that was published (crash after `.complete`) or is
             // being removed is never discarded; only the record is ended.
-            let base = PackStorePaths.genDir(ref, a.generation).path
-            let finished = RuntimeFS.kind(base + ".complete") != .absent || RuntimeFS.kind(base + ".removing") != .absent
-            let discarded = finished ? nil : try PackStore.discardAttemptGeneration(lock)
+            let discarded = try discard(lock, a)
             PackSeams.crash("recovery-after-discard")
             try removeScratch(tmp)
             try? PackFS.unlinkFile(PackStorePaths.pinFile(ref, "progress"))
             try PackStore.releaseReservation(lock, attemptId: a.attemptId)
             PackCancel.clearStale(lock, keepAttempt: nil)
             try PackStore.clearAttempt(lock)
-            sweepLeftovers(lock, keep: nil)
-            return PackRecoveryOutcome(kind: .clean, discardedGeneration: discarded, killedGroups: killed)
+            sweepLeftovers(lock, keep: Set(parked(ref).map(\.attemptId)))
+            return PackRecoveryOutcome(kind: .clean, discardedGeneration: discarded, killedGroups: killed, parkedUnresolved: parkedReasons)
         } catch {
-            return PackRecoveryOutcome(kind: .failed("\(error)"), discardedGeneration: nil, killedGroups: killed)
+            return PackRecoveryOutcome(kind: .failed("\(error)"), discardedGeneration: nil, killedGroups: killed, parkedUnresolved: parkedReasons)
         }
+    }
+
+    /// The generation `record` names, only when it has neither `.complete`
+    /// nor `.removing` (the §4.1 recovery deletion).
+    static func discard(_ lock: PackInstallLock, _ record: PackAttemptRecord) throws -> Int? {
+        try lock.require(lock.ref)
+        let base = PackStorePaths.genDir(lock.ref, record.generation).path
+        guard RuntimeFS.kind(base + ".complete") == .absent, RuntimeFS.kind(base + ".removing") == .absent else { return nil }
+        guard RuntimeFS.kind(base) != .absent else { return nil }
+        try PackFS.removeTree(URL(fileURLWithPath: base, isDirectory: true))
+        return record.generation
+    }
+
+    /// A parked attempt: nil once it was cleaned (its attach resolved), else
+    /// why it stays.
+    static func settleParked(_ lock: PackInstallLock, _ p: PackAttemptRecord) -> String? {
+        let tmp = scratchDir(lock.ref, attemptId: p.attemptId)
+        if let why = resolveDiskImage(tmp) { return why }
+        do {
+            _ = try discard(lock, p)
+            try removeScratch(tmp)
+            try PackStore.releaseReservation(lock, attemptId: p.attemptId)
+            try PackFS.unlinkFile(parkedDir(lock.ref).appendingPathComponent("\(p.attemptId).json"))
+            return nil
+        } catch { return "\(error)" }
     }
 
     static func scratchDir(_ ref: PackPinRef, attemptId: String) -> URL {
@@ -155,7 +228,8 @@ enum PackRecovery {
         case .resolved:
             return PackDiskImage.isMountPoint(PackDiskImage.mountURL(tmp)) ? "a disk image is still mounted in the scratch folder" : nil
         case .detach(let dev):
-            guard PackDiskImage.detachAndConfirm(dev, state: state, runner: nil, cwd: tmp.path) else {
+            _ = dev   // ownership is re-established from a fresh listing before each detach
+            guard PackDiskImage.detachAndConfirm(state: state, runner: nil, cwd: tmp.path) else {
                 return "the attempt's disk image \(dev) could not be detached"
             }
             var s = state
@@ -178,17 +252,17 @@ enum PackRecovery {
 
     /// Under the pin's lock with no live attempt: scratch folders and
     /// reservations of this pin that belong to no recorded attempt.
-    static func sweepLeftovers(_ lock: PackInstallLock, keep: String?) {
+    static func sweepLeftovers(_ lock: PackInstallLock, keep: Set<String>) {
         let ref = lock.ref
         for name in PackFS.names(in: PackStorePaths.tmpDir) where name.hasPrefix(ref.pin32 + "-") {
             let id = String(name.dropFirst(ref.pin32.count + 1))
-            if id == keep { continue }
+            if keep.contains(id) { continue }
             let tmp = PackStorePaths.tmpDir.appendingPathComponent(name, isDirectory: true)
             if resolveDiskImage(tmp) == nil { try? removeScratch(tmp) }
         }
         for r in PackStore.reservations() where r.name.hasPrefix(ref.pin32 + "-") {
             let id = String(r.name.dropFirst(ref.pin32.count + 1).dropLast(".json".count))
-            if id == keep { continue }
+            if keep.contains(id) { continue }
             try? PackFS.unlinkFile(PackStorePaths.reservationsDir.appendingPathComponent(r.name))
         }
     }
