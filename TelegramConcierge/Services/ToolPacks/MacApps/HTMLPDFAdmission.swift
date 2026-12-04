@@ -46,12 +46,16 @@ enum HTMLPDFConfigId {
 // MARK: - Local self-test records (cached in the shared store, §26.4 item 2)
 
 /// `briglia-packs/macapps/chrome-selftest.json`: the last PASSING local
-/// self-test. The key is the version, the executable path and the
-/// isolationConfigId; a change of any one invalidates it. Failures are not
+/// self-test. The key is the version, the executable path, the code
+/// directory hash and the isolationConfigId; a change of any one
+/// invalidates it. Failures are not
 /// cached (the next render tries again).
 struct ChromeSelfTestRecord: Codable, Equatable, Sendable {
     var version: String
     var executable: String
+    /// The exact code that passed (a rebuilt or replaced app with the same
+    /// version string is a different code and must pass again).
+    var cdhash: String
     var isolationConfigId: String
     var passedAt: Date
     var productionTcp: Int
@@ -73,9 +77,9 @@ enum MacAppRecords {
     static var launched: URL { dir.appendingPathComponent("launched.json") }
     static var lastRender: URL { dir.appendingPathComponent("last-html-pdf.json") }
 
-    static func passingSelfTest(version: String, executable: String, configId: String) -> ChromeSelfTestRecord? {
+    static func passingSelfTest(version: String, executable: String, cdhash: String, configId: String) -> ChromeSelfTestRecord? {
         guard let r = try? PackFS.readJSON(ChromeSelfTestRecord.self, chromeSelfTest) else { return nil }
-        return (r.version == version && r.executable == executable && r.isolationConfigId == configId) ? r : nil
+        return (r.version == version && r.executable == executable && r.cdhash == cdhash && r.isolationConfigId == configId) ? r : nil
     }
 
     static func launchKey(_ executable: String, _ version: String) -> String { "\(version) \(executable)" }

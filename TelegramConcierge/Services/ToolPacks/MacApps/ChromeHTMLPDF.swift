@@ -47,6 +47,9 @@ enum ChromeHTMLPDF {
         /// The child never finished within the first-launch deadline: a
         /// Gatekeeper first-open prompt would look exactly like this.
         case needsFirstOpen
+        /// The code that started is not the admitted one (the app was
+        /// replaced or updated since detection): nothing ran.
+        case changed(String)
         case timedOut
         case failed(String)
     }
@@ -65,9 +68,16 @@ enum ChromeHTMLPDF {
         var env = ["HOME": NSHomeDirectory(), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "TMPDIR": run.path + "/"]
         if let lang = ProcessInfo.processInfo.environment["LANG"] { env["LANG"] = lang }
         let r = GroupProcess.run(chrome.executable, arguments(input: input, output: output, profile: profile, isolated: isolated),
-                                 env: env, cwd: run.path, deadline: first ? deadlines.first : deadlines.normal, outputDir: run)
+                                 env: env, cwd: run.path, deadline: first ? deadlines.first : deadlines.normal, outputDir: run,
+                                 verify: { pid in
+                                     let v = MacCodeCheck.validateRunning(pid: pid, requirement: chrome.requirement, cdhash: chrome.cdhash)
+                                     return v.ok ? nil : v.message
+                                 })
         switch r.end {
         case .notStarted(let why): return .failed("Chrome did not start: \(why)")
+        case .refused(let why):
+            MacAppDetector.invalidate(.chrome)
+            return .changed(why)
         case .timedOut:
             discardPartial(output)
             return first ? .needsFirstOpen : .timedOut
@@ -159,7 +169,7 @@ enum ChromeSelfTest {
         guard ctl.tcpAccepts > 0, ctl.udpPackets > 0 else {
             return .inconclusive("the control reached tcp \(ctl.tcpAccepts) / udp \(ctl.udpPackets) times; both must fire")
         }
-        return .passed(ChromeSelfTestRecord(version: chrome.version, executable: chrome.executable,
+        return .passed(ChromeSelfTestRecord(version: chrome.version, executable: chrome.executable, cdhash: chrome.cdhash,
                                             isolationConfigId: ChromeHTMLPDF.isolationConfigId, passedAt: Date(),
                                             productionTcp: prod.tcpAccepts, productionUdp: prod.udpPackets,
                                             controlTcp: ctl.tcpAccepts, controlUdp: ctl.udpPackets))

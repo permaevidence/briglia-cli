@@ -17,6 +17,12 @@ struct MacAppCandidate: Codable, Equatable, Sendable {
     /// "applications" (`/Applications`), "user-applications"
     /// (`~/Applications`) or "launchservices".
     var source: String
+    /// Code directory hash of the validated main executable: every launch
+    /// must run exactly this code (checked on the suspended process).
+    var cdhash: String
+    /// The requirement it was validated against (the same is required of
+    /// the running process).
+    var requirement: String
 }
 
 struct MacAppRejection: Codable, Equatable, Sendable {
@@ -122,7 +128,11 @@ enum MacAppDetector {
         guard check.ok else {
             return .rejected(MacAppRejection(path: loc.path, reason: "signature check failed: \(check.message)", status: check.status))
         }
-        return .valid(MacAppCandidate(path: loc.path, bundle: real, version: version, executable: exe, source: loc.source))
+        guard let cdhash = check.cdhash else {
+            return .rejected(MacAppRejection(path: loc.path, reason: "signature check gave no code directory hash"))
+        }
+        return .valid(MacAppCandidate(path: loc.path, bundle: real, version: version, executable: exe, source: loc.source,
+                                      cdhash: cdhash, requirement: spec.requirement))
         #else
         return .rejected(MacAppRejection(path: loc.path, reason: "official apps are used on macOS only"))
         #endif

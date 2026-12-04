@@ -13,15 +13,18 @@ import Darwin
 /// WebKit helper (§26.4, §27.2).
 enum GroupProcess {
     struct Result {
-        enum End: Equatable { case exited(Int32), signaled(Int32), timedOut, notStarted(String) }
+        enum End: Equatable { case exited(Int32), signaled(Int32), timedOut, notStarted(String), refused(String) }
         var end: End
         var seconds: Double
         var stdout: Data
         var stderr: Data
     }
 
+    /// `verify`, when given, sees the child after exec but before it runs a
+    /// single instruction (spawned suspended, macOS): a non-nil answer kills
+    /// the group and the run ends as `.refused`.
     static func run(_ exe: String, _ args: [String], env: [String: String], cwd: String, deadline: TimeInterval,
-                    outputDir: URL) -> Result {
+                    outputDir: URL, verify: ((pid_t) -> String?)? = nil) -> Result {
         let t0 = Date()
         let outPath = outputDir.appendingPathComponent("stdout-\(UUID().uuidString)").path
         let errPath = outputDir.appendingPathComponent("stderr-\(UUID().uuidString)").path
@@ -47,6 +50,7 @@ enum GroupProcess {
         var flags = Int16(POSIX_SPAWN_SETPGROUP) | Int16(POSIX_SPAWN_SETSIGDEF) | Int16(POSIX_SPAWN_SETSIGMASK)
         #if os(macOS)
         flags |= Int16(POSIX_SPAWN_CLOEXEC_DEFAULT)
+        if verify != nil { flags |= Int16(POSIX_SPAWN_START_SUSPENDED) }
         #endif
         posix_spawnattr_setflags(&attr, flags)
         let argv = ([exe] + args).map { strdup($0) } + [nil]
@@ -58,6 +62,16 @@ enum GroupProcess {
         posix_spawnattr_destroy(&attr)
         guard rc == 0 else {
             return Result(end: .notStarted(String(cString: strerror(rc))), seconds: 0, stdout: Data(), stderr: Data())
+        }
+        if let verify {
+            if let refusal = verify(pid) {
+                killpg(pid, SIGKILL)
+                var status: Int32 = 0
+                while waitpid(pid, &status, 0) < 0 && errno == EINTR {}
+                stopGroup(pid)
+                return Result(end: .refused(refusal), seconds: Date().timeIntervalSince(t0), stdout: Data(), stderr: Data())
+            }
+            kill(pid, SIGCONT)
         }
         let end = wait(pid, until: t0.addingTimeInterval(deadline))
         stopGroup(pid)

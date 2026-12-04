@@ -101,14 +101,18 @@ enum WebKitPDFHelper {
             emit(["ok": false, "cause": "no_gui_session", "error": "render_unavailable",
                   "detail": "printing HTML to PDF needs a logged-in Mac session"], exit: 3)
         }
-        if PackSeams.env("BRIGLIA_PACK_TEST_WEBKIT_HANG") == "1" { while true { sleep(60) } }
+        let hang = PackSeams.env("BRIGLIA_PACK_TEST_WEBKIT_HANG")
+        if hang == "outer" { while true { sleep(60) } }
         guard RuntimeFS.kind(args.input.path) == .regular else { emit(["ok": false, "cause": "input_missing"], exit: 2) }
         guard RuntimeFS.kind(args.output.path) == .absent else { emit(["ok": false, "cause": "output_exists"], exit: 2) }
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
         let job = WebKitPDFJob(args)
-        DispatchQueue.main.async { job.start() }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 55) { emit(["ok": false, "cause": "timeout"], exit: 9) }
+        if hang != "inner" { DispatchQueue.main.async { job.start() } }
+        // The helper's own watchdog, inside the parent's 60 s group deadline;
+        // both end as `timeout` (§27.2).
+        let watchdog = PackSeams.env("BRIGLIA_PACK_TEST_WEBKIT_WATCHDOG").flatMap(Double.init) ?? 55
+        DispatchQueue.main.asyncAfter(deadline: .now() + watchdog) { emit(["ok": false, "cause": "timeout"], exit: 9) }
         NSApp.run()
         emit(["ok": false, "cause": "run_loop_ended"], exit: 9)
     }

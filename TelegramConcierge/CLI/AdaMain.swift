@@ -30,6 +30,10 @@ struct AdaCLI: AsyncParsableCommand {
         if CommandLine.arguments.count > 1, CommandLine.arguments[1] == "__webkit-pdf" {
             WebKitPDFHelper.main(Array(CommandLine.arguments.dropFirst(2)))
         }
+        // Development builds only: the selftest's signed stand-in for Chrome.
+        if let fake = FakeChromeMain.fixtureDir(CommandLine.arguments[0]) {
+            FakeChromeMain.run(fake, Array(CommandLine.arguments.dropFirst()))
+        }
         #endif
         let arguments = ProfileBootstrap.run()
         // Member lease and entry protocol (MULTI_ASSISTANT_PLAN §4.4): before
