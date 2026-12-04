@@ -13,6 +13,7 @@ extension PacksHarness {
         runRoundTwoFinal()
         runRoundTwoParkedRecords()
         runRoundTwoDetachSurvivor()
+        runRoundThree()
     }
 
     func runRoundTwoProof() {
@@ -25,25 +26,25 @@ extension PacksHarness {
             let g = leader
             func z(_ pid: Int32) -> PackProcessInfo { PackProcessInfo(pid: pid, ppid: 1, pgid: g, start: 1, zombie: true, command: "") }
             func live(_ pid: Int32) -> PackProcessInfo { PackProcessInfo(pid: pid, ppid: 1, pgid: g, start: 1, zombie: false, command: "") }
-            PackProcessTable.forceNonAtomicForTests = true
-            PackProcessTable.overrideTable = { [z(g)] }
-            let stable = PackProcessTable.proveGone(g)
-            var calls = 0
-            PackProcessTable.overrideTable = { calls += 1; return calls == 1 ? [z(g)] : [z(g), z(g + 1)] }
-            let changing = PackProcessTable.proveGone(g)
-            PackProcessTable.overrideTable = { [] }
-            let empty = PackProcessTable.proveGone(g)
-            calls = 0
-            PackProcessTable.overrideTable = { calls += 1; return calls == 1 ? [z(g)] : [z(g), live(g + 2)] }
-            let late = PackProcessTable.proveGone(g)
-            PackProcessTable.overrideTable = { nil }
-            let unreadable = PackProcessTable.proveGone(g)
             func isGone(_ s: PackProcessTable.GroupState) -> Bool { if case .gone = s { return true }; return false }
             func isLive(_ s: PackProcessTable.GroupState) -> Bool { if case .live = s { return true }; return false }
             func isUnknown(_ s: PackProcessTable.GroupState) -> Bool { if case .unknown = s { return true }; return false }
-            check("TB129", "proof (non-atomic table): the same zombies over every scan prove extinction; a changing set, an existing group with no member listed, a late live member or an unreadable table never do",
-                  isGone(stable) && isLive(changing) && isLive(empty) && isLive(late) && isUnknown(unreadable),
-                  "\(stable) \(changing) \(empty) \(late) \(unreadable)")
+            PackProcessTable.forceNonAtomicForTests = true
+            PackProcessTable.overrideTable = { [z(g)] }
+            let zombiesOnly = PackProcessTable.proveGone(g)
+            let afterKill = PackProcessTable.proveGone(g, afterGroupKill: true)
+            PackProcessTable.overrideTable = { [] }
+            let empty = PackProcessTable.proveGone(g)
+            PackProcessTable.overrideTable = { [z(g), live(g + 2)] }
+            let lateLive = PackProcessTable.proveGone(g, afterGroupKill: true)
+            PackProcessTable.overrideTable = { nil }
+            let unreadable = PackProcessTable.proveGone(g)
+            PackProcessTable.forceNonAtomicForTests = false
+            PackProcessTable.overrideTable = { [z(g)] }
+            let atomic = PackProcessTable.proveGone(g)
+            check("TB129", "proof: on a non-atomic table (Linux) a group that still exists is never proven gone by scans alone; after our own group SIGKILL, or on an atomic table, a scan without live members is proof",
+                  isLive(zombiesOnly) && isGone(afterKill) && isLive(empty) && isLive(lateLive) && isUnknown(unreadable) && isGone(atomic),
+                  "\(zombiesOnly) \(afterKill) \(empty) \(lateLive) \(unreadable) \(atomic)")
             let q0 = Date()
             let q = PackQuery.run("/bin/sleep", ["30"], timeout: 0.5)
             check("TB133", "queries: a query past its deadline is ended and answers nothing, within a bounded time", q == nil && Date().timeIntervalSince(q0) < 10)
