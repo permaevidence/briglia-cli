@@ -42,6 +42,9 @@ struct PackDerivedRecord: Codable, Equatable, Sendable {
 /// `reservations/<pin32>-<attempt>.json` (§10).
 struct PackReservation: Codable, Equatable, Sendable {
     var pack: String
+    /// The pin's version (stem = `<version>-<pin32>`), so another installer
+    /// can find the pin's lock and recover a dead owner's reservation.
+    var version: String?
     var pinDigest: String
     var attemptId: String
     var peakBytes: Int64
@@ -167,7 +170,7 @@ extension PackStore {
         let me = PackProcessRef.current
         let url = reservationURL(ref, attemptId: attemptId)
         do {
-            try PackFS.writeJSON(PackReservation(pack: ref.pack, pinDigest: ref.digest, attemptId: attemptId, peakBytes: peakBytes,
+            try PackFS.writeJSON(PackReservation(pack: ref.pack, version: ref.version, pinDigest: ref.digest, attemptId: attemptId, peakBytes: peakBytes,
                                                  pid: me.pid, start: me.start, bootId: RuntimeProcessIdentity.bootId(),
                                                  createdAt: Date()), url)
         } catch { return .failed("\(error)") }

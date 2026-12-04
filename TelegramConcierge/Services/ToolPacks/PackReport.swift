@@ -14,6 +14,7 @@ struct PackFailureReport: Codable, Equatable, Sendable {
         case cancelled, cancel_pending, busy_orphan, busy_removing, busy_in_use, survivors_unconfirmed
         case release_mismatch, assistant_not_running
         case lsreg_cleanup_failed, store_error
+        case missing_system_tool, attach_unresolved
     }
     var pack: String
     var name: String?

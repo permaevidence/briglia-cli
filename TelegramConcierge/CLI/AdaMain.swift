@@ -24,6 +24,16 @@ struct AdaCLI: AsyncParsableCommand {
     /// before ArgumentParser or any storage/preferences static runs, then
     /// parse the remaining argv exactly as before.
     static func main() async {
+        // The pack installer's supervisor and its worker gate run before
+        // anything else: no profile, no settings, no assistant start-up
+        // (private toolchain plan §4.1).
+        if CommandLine.arguments.count > 1 {
+            switch CommandLine.arguments[1] {
+            case "__pack-supervise": PackSupervisor.main(Array(CommandLine.arguments.dropFirst(2)))
+            case "__pack-gate": PackGate.main(Array(CommandLine.arguments.dropFirst(2)))
+            default: break
+            }
+        }
         let arguments = ProfileBootstrap.run()
         // Member lease and entry protocol (MULTI_ASSISTANT_PLAN §4.4): before
         // ArgumentParser, before any command touches profile state.

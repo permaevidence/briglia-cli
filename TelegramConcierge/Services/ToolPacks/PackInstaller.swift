@@ -1,0 +1,105 @@
+import Foundation
+#if canImport(Glibc)
+import Glibc
+#else
+import Darwin
+#endif
+
+// MARK: - The coordinator side (plan §4.1 item 1, §5.1 dependsOn, §6.4)
+//
+// The running assistant's PackOwner and the explicit terminal install (M1c)
+// call `ensure`: dependencies first (a lock is never held while a dependency
+// installs), then one `__pack-supervise` child per pack. The child gets the
+// request on its stdin, and the coordinator keeps that pipe open for the
+// child's whole life: if the coordinator dies, the child reads EOF and
+// cancels. Cancelling from elsewhere (`remove`, the menu) goes through the
+// cancel handshake, never through this process.
+
+enum PackInstaller {
+    static var selfPath: String {
+        (Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])).resolvingSymlinksInPath().path
+    }
+
+    /// Dependencies (depth-first, each once), then the pack itself.
+    static func ensure(_ id: String, table: PackPinTable, hints: [PackAddressHint] = [], retryRefusal: Bool = false,
+                       binary: String? = nil, onProgress: ((String, PackProgressRecord) -> Void)? = nil) -> PackInstallResult {
+        var visiting = Set<String>()
+        return ensure(id, table: table, hints: hints, retryRefusal: retryRefusal, binary: binary, onProgress: onProgress, visiting: &visiting)
+    }
+
+    // swiftlint:disable:next function_parameter_count
+    private static func ensure(_ id: String, table: PackPinTable, hints: [PackAddressHint], retryRefusal: Bool, binary: String?,
+                               onProgress: ((String, PackProgressRecord) -> Void)?, visiting: inout Set<String>) -> PackInstallResult {
+        guard let pin = table.pin(id) else {
+            return PackInstallResult(outcome: .failed, pack: id, report: .make(id, step: .dependency, cause: .store_error, details: ["reason": "unknown pack"]))
+        }
+        guard visiting.insert(id).inserted else {
+            return PackInstallResult(outcome: .failed, pack: id, report: .make(id, step: .dependency, cause: .dependency_failed, details: ["reason": "dependency cycle"]))
+        }
+        for dep in pin.dependsOn {
+            if PackStore.isReady(dep, table: table).isReady { continue }
+            let r = ensure(dep, table: table, hints: hints, retryRefusal: false, binary: binary, onProgress: onProgress, visiting: &visiting)
+            guard r.outcome == .installed || r.outcome == .alreadyComplete else {
+                var rep = PackFailureReport.make(id, step: .dependency, cause: .dependency_failed,
+                                                 details: ["dependency": dep, "dependency_cause": r.report?.cause.rawValue ?? r.outcome.rawValue])
+                rep.nextActions = ["briglia-toolchain status \(dep)", "briglia-toolchain fix \(dep)"]
+                return PackInstallResult(outcome: r.outcome == .cancelled ? .cancelled : .failed, pack: id, report: rep)
+            }
+        }
+        if case .ready(let sel, _) = PackStore.isReady(id, table: table), !sel.viaPrevious {
+            return PackInstallResult(outcome: .alreadyComplete, pack: id, generation: sel.gen.generation)
+        }
+        guard let platform = table.platform, pin.platform(platform)?.provider == .private else {
+            return PackInstallResult(outcome: .failed, pack: id, report: .make(id, step: .dependency, cause: .store_error,
+                                                                               details: ["reason": "not a private pack on this platform"]))
+        }
+        return install(id, table: table, hints: hints, retryRefusal: retryRefusal, binary: binary,
+                       onProgress: onProgress.map { cb in { cb(id, $0) } })
+    }
+
+    /// One supervisor child for one pack; blocks until it reports.
+    static func install(_ id: String, table: PackPinTable, hints: [PackAddressHint] = [], retryRefusal: Bool = false,
+                        binary: String? = nil, environment: [String: String]? = nil,
+                        onProgress: ((PackProgressRecord) -> Void)? = nil) -> PackInstallResult {
+        func failed(_ why: String) -> PackInstallResult {
+            PackInstallResult(outcome: .failed, pack: id, report: .make(id, step: .download, cause: .store_error, details: ["reason": why]))
+        }
+        let req = PackInstallRequest(pack: id, pinsDigest: table.digest, hints: hints, retryRefusal: retryRefusal)
+        guard var line = try? JSONEncoder().encode(req) else { return failed("could not encode the request") }
+        line.append(0x0a)
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: binary ?? selfPath)
+        p.arguments = ["__pack-supervise"]
+        if let environment { p.environment = environment }
+        let input = Pipe(), output = Pipe()
+        // Only this process may hold the write end: its death is the EOF.
+        _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETFD, FD_CLOEXEC)
+        _ = fcntl(output.fileHandleForReading.fileDescriptor, F_SETFD, FD_CLOEXEC)
+        p.standardInput = input
+        p.standardOutput = output
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return failed("could not start the installer: \(error.localizedDescription)") }
+        try? input.fileHandleForWriting.write(contentsOf: line)
+        var result: PackInstallResult?
+        var pending = Data()
+        let dec = JSONDecoder()
+        dec.dateDecodingStrategy = .iso8601
+        while true {
+            let chunk = output.fileHandleForReading.availableData
+            if chunk.isEmpty { break }
+            pending.append(chunk)
+            while let nl = pending.firstIndex(of: 0x0a) {
+                let l = pending[pending.startIndex..<nl]
+                pending = Data(pending[(nl + 1)...])
+                if l.starts(with: Data("RESULT ".utf8)) {
+                    result = try? JSONDecoder().decode(PackInstallResult.self, from: Data(l.dropFirst(7)))
+                } else if l.starts(with: Data("PROGRESS ".utf8)), let pr = try? dec.decode(PackProgressRecord.self, from: Data(l.dropFirst(9))) {
+                    onProgress?(pr)
+                }
+            }
+        }
+        p.waitUntilExit()
+        try? input.fileHandleForWriting.close()
+        return result ?? failed("the installer ended without a result (exit \(p.terminationStatus)); the next install recovers its leftovers")
+    }
+}
