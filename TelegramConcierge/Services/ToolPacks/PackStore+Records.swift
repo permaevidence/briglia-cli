@@ -1,0 +1,163 @@
+import Foundation
+#if canImport(CryptoKit)
+import CryptoKit
+#else
+import Crypto
+#endif
+#if canImport(Glibc)
+import Glibc
+#else
+import Darwin
+#endif
+
+// MARK: - pinned/, derived/, reservations/ (§4.1, §4.2, §10)
+
+/// `pinned/<pid>-<start>.json`: what one running Briglia process currently
+/// SELECTS, per pack (fallbacks included). Rewritten atomically whenever its
+/// selection changes. Used only for status and the "old" classification.
+struct PackPinnedRecord: Codable, Equatable, Sendable {
+    var pid: Int32
+    var start: UInt64?
+    var bootId: String?
+    var pinTableDigest: String
+    var binary: String?
+    var selections: [String: PackGenRef]
+    var updatedAt: Date
+
+    /// Positively alive: same boot, the pid exists, same start time.
+    var isLive: Bool {
+        if let b = bootId, let now = RuntimeProcessIdentity.bootId(), b != now { return false }
+        return PackProcessRef(pid: pid, start: start).isAlive
+    }
+}
+
+/// `derived/<sha256(path)>.json`: a venv made with `briglia-python -m venv`
+/// (written by M2's wrapper) and the python generation it is based on.
+struct PackDerivedRecord: Codable, Equatable, Sendable {
+    var path: String
+    var base: PackGenRef
+    var createdAt: Date
+}
+
+/// `reservations/<pin32>-<attempt>.json` (§10).
+struct PackReservation: Codable, Equatable, Sendable {
+    var pack: String
+    var pinDigest: String
+    var attemptId: String
+    var peakBytes: Int64
+    var pid: Int32
+    var start: UInt64?
+    var bootId: String?
+    var createdAt: Date
+}
+
+extension PackStore {
+    // MARK: pinned/
+
+    static func ownPinnedURL() -> URL {
+        let me = PackProcessRef.current
+        return PackStorePaths.pinnedDir.appendingPathComponent("\(me.pid)-\(me.start ?? 0).json")
+    }
+
+    /// Called by the running assistant (M1c) whenever its selection changes.
+    static func writePinnedRecord(table: PackPinTable, selections: [String: Selection]) throws {
+        let me = PackProcessRef.current
+        let rec = PackPinnedRecord(pid: me.pid, start: me.start, bootId: RuntimeProcessIdentity.bootId(),
+                                   pinTableDigest: table.digest, binary: Bundle.main.executableURL?.path,
+                                   selections: selections.mapValues(\.gen), updatedAt: Date())
+        try PackFS.writeJSON(rec, ownPinnedURL())
+    }
+
+    static func removeOwnPinnedRecord() { try? PackFS.unlinkFile(ownPinnedURL()) }
+
+    /// Every readable record, with liveness. A record of a process that is
+    /// positively gone is metadata about nothing and may be dropped by
+    /// `status` (`pruneDead`); generations are never touched.
+    static func pinnedRecords(pruneDead: Bool = false) -> [PackPinnedRecord] {
+        var out: [PackPinnedRecord] = []
+        for name in PackFS.names(in: PackStorePaths.pinnedDir) where name.hasSuffix(".json") && !name.hasPrefix(".") {
+            let url = PackStorePaths.pinnedDir.appendingPathComponent(name)
+            guard let rec = try? PackFS.readJSON(PackPinnedRecord.self, url) else { continue }
+            if rec.isLive { out.append(rec) } else if pruneDead { try? PackFS.unlinkFile(url) }
+        }
+        return out
+    }
+
+    // MARK: derived/
+
+    static func recordDerivedEnvironment(path: String, base: PackGenRef) throws {
+        let key = SHA256.hash(data: Data(path.utf8)).map { String(format: "%02x", $0) }.joined()
+        try PackFS.writeJSON(PackDerivedRecord(path: path, base: base, createdAt: Date()),
+                             PackStorePaths.derivedDir.appendingPathComponent("\(key).json"))
+    }
+
+    /// Records whose venv folder still exists (a deleted venv protects nothing).
+    static func derivedRecords() -> [PackDerivedRecord] {
+        PackFS.names(in: PackStorePaths.derivedDir).filter { $0.hasSuffix(".json") && !$0.hasPrefix(".") }.compactMap {
+            guard let r = try? PackFS.readJSON(PackDerivedRecord.self, PackStorePaths.derivedDir.appendingPathComponent($0)),
+                  RuntimeFS.kind(r.path) == .directory else { return nil }
+            return r
+        }
+    }
+
+    // MARK: reservations/ and the disk check (§10)
+
+    static let diskMargin: Int64 = 500 * 1_000_000
+
+    static func reservationURL(_ ref: PackPinRef, attemptId: String) -> URL {
+        PackStorePaths.reservationsDir.appendingPathComponent("\(ref.pin32)-\(attemptId).json")
+    }
+
+    /// Every reservation file, readable or not (an unreadable one counts 0
+    /// bytes and is listed by status).
+    static func reservations() -> [(name: String, record: PackReservation?)] {
+        PackFS.names(in: PackStorePaths.reservationsDir).filter { $0.hasSuffix(".json") && !$0.hasPrefix(".") }.map {
+            (name: $0, record: try? PackFS.readJSON(PackReservation.self, PackStorePaths.reservationsDir.appendingPathComponent($0)))
+        }
+    }
+
+    enum ReservationOutcome { case admitted(URL), diskFull(PackFailureReport), failed(String) }
+
+    /// Admits an install only if `free − Σ reservations ≥ peakBytes + 500 MB`.
+    /// Every reservation on disk counts until its supervisor releases it or
+    /// recovery removes it under that pin's lock (it may belong to workers
+    /// that still write).
+    static func reserve(_ lock: PackInstallLock, attemptId: String, peakBytes: Int64) -> ReservationOutcome {
+        let ref = lock.ref
+        do { try lock.require(ref); try PackFS.ensureDir(PackStorePaths.reservationsDir) } catch { return .failed("\(error)") }
+        let guardLock: PackFlock
+        switch PackFlock.take(PackStorePaths.reservationsLock, mode: .exclusive, create: true, timeout: 10) {
+        case .locked(let f): guardLock = f
+        case .busy: return .failed("reservations.lock is busy")
+        case .absent: return .failed("reservations.lock could not be created")
+        case .failed(let why): return .failed(why)
+        }
+        defer { guardLock.release() }
+        guard let free = PackFS.freeBytes() else { return .failed("cannot read the free space of the store's disk") }
+        let reserved = reservations().reduce(Int64(0)) { $0 + max(0, $1.record?.peakBytes ?? 0) }
+        let needed = peakBytes + diskMargin
+        guard free - reserved >= needed else {
+            let mb = (needed - (free - reserved) + 999_999) / 1_000_000
+            return .diskFull(.make(ref.pack, ref: ref, step: .disk, cause: .disk_full,
+                                   details: ["free_bytes": "\(free)", "needed_bytes": "\(needed)", "reserved_bytes": "\(reserved)"],
+                                   userAction: "Free at least \(mb) MB on this disk, then run `briglia-toolchain retry \(ref.pack)`.",
+                                   next: ["briglia-toolchain status"]))
+        }
+        let me = PackProcessRef.current
+        let url = reservationURL(ref, attemptId: attemptId)
+        do {
+            try PackFS.writeJSON(PackReservation(pack: ref.pack, pinDigest: ref.digest, attemptId: attemptId, peakBytes: peakBytes,
+                                                 pid: me.pid, start: me.start, bootId: RuntimeProcessIdentity.bootId(),
+                                                 createdAt: Date()), url)
+        } catch { return .failed("\(error)") }
+        return .admitted(url)
+    }
+
+    /// At commit or failure by the supervisor, or by recovery (M1b) once
+    /// every recorded worker group of that attempt is confirmed gone; both
+    /// hold the pin's install lock.
+    static func releaseReservation(_ lock: PackInstallLock, attemptId: String) throws {
+        try lock.require(lock.ref)
+        try PackFS.unlinkFile(reservationURL(lock.ref, attemptId: attemptId))
+    }
+}
