@@ -11,7 +11,8 @@ import cm_split_paths as cmp
 
 # Pinned-tree builds on Linux compile with 2 jobs: 4 parallel frontends of the
 # large ConversationManager were OOM-killed (exit 137) on the 16 GB runner.
-LINUX_JOBS = ["-j", "2"] if sys.platform.startswith("linux") else []
+from ci_build_jobs import linux_jobs  # noqa: E402  (memory-aware -j; see that module)
+LINUX_JOBS = linux_jobs()
 
 ROOT = wire.ROOT
 root = Path(tempfile.mkdtemp(prefix='briglia-snapshot-owner-build-'))
