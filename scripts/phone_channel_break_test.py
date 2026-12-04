@@ -1718,6 +1718,12 @@ BREAKS = [
      '                unpingable.insert(identity); counts.registrationsUnpingable += 1', 'host-push'),
     ("N345 the default relay set names the dead relay again", 'PR1b', DELIVERYCM,
      '        return lab.isEmpty ? phoneReleaseDefaultRelays : lab', '        return lab.isEmpty ? LinkRelays.defaults : lab', 'host-relays'),
+    # 0.2.74: LV1/LV4 stop the phone only once a relay took the text's own
+    # wrap. The wait must not make LV1 vacuous: a host that drops what the
+    # relays serve from their backlog after a restart is still caught.
+    ("N346 after a restart the link drops every backlog wrap (a text the phone sent while the computer was off is never taken)", 'LV1', SERVICE,
+     '        case .wrap(let wrap, _, let live):\n',
+     '        case .wrap(let wrap, _, let live):\n            guard live else { return }\n', 'host-presence'),
 ]
 
 
