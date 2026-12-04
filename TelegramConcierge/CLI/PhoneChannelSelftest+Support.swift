@@ -351,6 +351,34 @@ final class ChannelWorld {
         return total
     }
 
+    /// The events the relays were given to publish, by anyone (each
+    /// relay's newest 512, in the order it read them).
+    func publishedEvents() async -> [NostrEvent] {
+        var all: [NostrEvent] = []
+        for server in servers { all += await server.publishedEvents() }
+        return all
+    }
+
+    /// Whether a stored gift wrap (kind 1059) for the assistant whose
+    /// message is the chat text `text` reached a relay, and `phone`'s relay
+    /// set has no publish left that waits for a relay's acceptance (so the
+    /// relay took it). `published() > before` says less: any publish counts
+    /// there, on arrival and accepted or not, also the phone's delayed
+    /// deletion request (kind 5) for wraps it had processed.
+    func relayTook(_ text: String, from phone: TransportPhone) async -> Bool {
+        guard let assistant = keys.current else { return false }
+        let now = clock.now().seconds
+        let carried = await publishedEvents().contains { event in
+            guard event.kind == GiftWrap.durableKind,
+                  let opened = try? GiftWrap.unwrap(event, recipient: assistant, now: now, acceptSigner: { _ in true }),
+                  let envelope = try? LinkEnvelope(rumor: opened.rumor, recipient: assistant.publicKey),
+                  case .chat(let said) = envelope.body else { return false }
+            return said == text
+        }
+        guard carried else { return false }
+        return await phone.simulator.relayStatus()?.waiting == 0
+    }
+
     /// The first phone's key as the assistant knows it.
     func device(_ index: Int = 0) async -> LinkPublicKey? {
         guard let hex = await phones[index].simulator.snapshot().device else { return nil }

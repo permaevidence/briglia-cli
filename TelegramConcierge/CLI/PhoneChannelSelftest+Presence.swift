@@ -26,12 +26,21 @@ extension PhoneChannelSelftest {
     /// (30 s): on a loaded runner (macOS CI image 20261123, 0.2.73) the
     /// backlog save took longer than the former 10 s. `detail` says what
     /// happened (published, saves, time from the restart).
+    ///
+    /// The phone is stopped only once a relay took the text's own wrap
+    /// (`relayTook`). The former wait, "any new publish reached a relay",
+    /// was met by another publish of the phone (its delayed deletion
+    /// request, another of its wraps) or by the text's wrap read but not yet
+    /// accepted; the phone was then stopped with the text still waiting in
+    /// its relay set, which drops it, and after the restart nothing stored
+    /// was there to take (0.2.74 public CI, macOS: "published true saves 0
+    /// taken after 30 s", LV4 then LV1). A real phone keeps the text in its
+    /// file and sends it again at its next start (LV2's return).
     private static func goneThenRestart(_ world: ChannelWorld, _ text: String) async -> (published: Bool, taken: Bool, caughtUp: Bool, detail: String) {
         let phone = world.phones[0]
         await world.service.stop()
-        let before = await world.published()
         _ = try? await phone.simulator.say(text)
-        let published = await transportEventually { await world.published() > before }
+        let published = await transportEventually { await world.relayTook(text, from: phone) }
         await phone.simulator.stop()
         world.clock.advance(seconds: 600)
         await world.restart()
