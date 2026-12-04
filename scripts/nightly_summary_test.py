@@ -65,6 +65,8 @@ def main():
     case("a report from another attempt only (upload of this attempt failed) is red", all_good, JOBS, attempt=2)
     d = dict(all_good); d["wire-frozen-linux"] = dict(good("wire-frozen-linux"), outcomes={"test": "failure"})
     case("a failed test step is red even though the job was tolerated", d, ["wire-frozen-linux"])
+    d = dict(all_good); d["wire-frozen-linux"] = dict(good("wire-frozen-linux"), outcomes={"test": "success", "reference": "failure"})
+    case("a failed reference upload is red even when the comparison passed", d, ["wire-frozen-linux"])
     d = dict(all_good); d["wire-frozen-linux"] = dict(good("wire-frozen-linux"), outcomes={})
     case("a report with no step outcome is red", d, ["wire-frozen-linux"])
     d = dict(all_good); d["playwright-live-macos"] = dict(good("playwright-live-macos", True),

@@ -635,8 +635,10 @@ def check_tier_map(fixture, tiers):
             errs.append(f"tier map: {key}: no recorded step of that name")
         elif "#" in key and e.get("parent") != base:
             errs.append(f"tier map: {key}: nested entry must name its parent {base!r}")
-        allowed = {"tiers", "jobs", "fast", "n_reason", "x_reason", "setup", "new", "parent",
+        allowed = {"tiers", "jobs", "fast", "fast_runs", "n_reason", "x_reason", "setup", "new", "parent",
                    "excluded_sections", "note"}
+        if bool(e.get("fast")) != ("fast_runs" in e):
+            errs.append(f"tier map: {key}: a fast entry must freeze its fast_runs (and only a fast entry)")
         if set(e) - allowed:
             errs.append(f"tier map: {key}: unknown keys {sorted(set(e) - allowed)}")
         tiers_decl = e.get("tiers")
@@ -717,8 +719,13 @@ def check_tier_map(fixture, tiers):
                 lines |= {ln.strip() for ln in str(st.get("run", "")).splitlines()}
         if r["run"] not in lines:
             errs.append(f"fast list: {r['id']}: {r['run']!r} is not a command of {r['entry']} in a release job")
-    for k in sorted(fast_entries - {r.get("entry") for r in rows}):
-        errs.append(f"fast list: entry {k} is marked fast but has no fast row")
+    for k in sorted(fast_entries):
+        want = entries[k].get("fast_runs") or []
+        got = [r["run"] for r in rows if isinstance(r, dict) and r.get("entry") == k]
+        if not want or sorted(got) != sorted(want) or len(set(want)) != len(want):
+            missing = [w for w in want if w not in got]
+            errs.append(f"fast list: entry {k}: rows {sorted(got)} != its frozen fast_runs"
+                        + (f" (missing {missing})" if missing else ""))
     return errs, recorded
 
 
@@ -914,6 +921,17 @@ def load_shards():
         return json.load(f)
 
 
+# The closed list of permitted smoke skips, frozen here: widening it is a
+# reviewed edit of this test (Codex implementation review round 1, note 2).
+REVIEWED_SKIPS = {
+    "node-render-linux": {
+        "mode": "release", "platform": "linux", "section": "menu",
+        "labels": ["siwc menu render test", "phone menu render test"],
+        "why": "Release CI installs no Node on Linux; these host-independent DOM-shim renders run in the macOS release shards.",
+    },
+}
+
+
 def check_shard_map(smap, names):
     errs = []
     if not isinstance(smap, dict) or smap.get("schema") != 1:
@@ -946,8 +964,8 @@ def check_shard_map(smap, names):
             if n not in flat and n not in excluded:
                 errs.append(f"shard map: {plat}: section {n!r} is in no shard")
     skips = smap.get("permitted_skips")
-    if not isinstance(skips, dict) or set(skips) != {"node-render-linux"}:
-        errs.append("shard map: permitted_skips must be exactly the reviewed list {node-render-linux}")
+    if canon(skips) != canon(REVIEWED_SKIPS):
+        errs.append("shard map: permitted_skips must be exactly the reviewed rule set (REVIEWED_SKIPS)")
     return errs
 
 
@@ -1313,6 +1331,9 @@ def breaks():
         ("B01 drop a section from the shard map", I, I, None, None, _smap(_drop_section), "is in no shard"),
         ("B02 a section in two shards", I, I, None, None, _smap(_section_twice), "in more than one shard"),
         ("B03 playwright-live no longer excluded", I, I, None, None, _smap(_unexclude_live), "excluded_sections must be exactly"),
+        ("B03b a label added to the permitted node-render skip", I, I, None, None,
+         _smap(lambda m: m["permitted_skips"]["node-render-linux"]["labels"].append("menu-selftest")),
+         "permitted_skips must be exactly the reviewed rule set"),
         ("B04 --mode release dropped from a release smoke step",
          lambda t: sub_once(t, "--mode release --platform linux --shard 2/4", "--platform linux --shard 2/4", job="linux-smoke-2"),
          I, None, None, None, "linux-smoke-2: steps differ"),
@@ -1432,6 +1453,9 @@ def breaks():
         ("B64 a retired step with a reason outside A1..A7", I, I, None,
          _fx(lambda t: t["entries"]["linux:ConversationManager split moved-lines check (C1 to C2, through 0.2.60)"].update(x_reason="A9")),
          None, "x_reason in A1..A7"),
+        ("B65b one command dropped from a multi-command fast entry", I, I, None,
+         _fx(lambda t: t.__setitem__("fast_list", [r for r in t["fast_list"] if r["id"] != "chronology_wire_migration_test"])),
+         None, "missing ['python3 scripts/chronology_wire_migration_test.py']"),
         ("B65 a fast row that runs nothing in the release tier", I, I, None,
          _fx(lambda t: t["fast_list"].append({"id": "bogus", "entry": "linux:Background prune selftest",
                                               "run": "python3 scripts/not_a_check.py"})),

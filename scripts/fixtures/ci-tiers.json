@@ -199,7 +199,7 @@
    ]
   },
   "T13": {
-   "text": "Reference uploads: the recorded `with` mapping plus `retention-days: 7` and an attempt-qualified name (`-a${{ github.run_attempt }}`); `if: ${{ !cancelled() }}` kept where recorded.",
+   "text": "Reference uploads: the recorded `with` mapping plus `retention-days: 7` and an attempt-qualified name (`-a${{ github.run_attempt }}`); `if: ${{ !cancelled() }}` kept where recorded; the nightly copies also carry `id: reference` so the T12 capture records the upload outcome.",
    "pairs": [
     [
      "linux:Preserve pinned lifecycle reference",
@@ -983,7 +983,10 @@
    "tiers": [
     "R"
    ],
-   "fast": true
+   "fast": true,
+   "fast_runs": [
+    "python3 scripts/active_compaction_contract_test.py"
+   ]
   },
   "linux:Background prune selftest": {
    "jobs": {
@@ -994,7 +997,10 @@
    "tiers": [
     "R"
    ],
-   "fast": true
+   "fast": true,
+   "fast_runs": [
+    ".build/debug/briglia __background-prune-selftest"
+   ]
   },
   "linux:Build": {
    "jobs": {
@@ -1079,7 +1085,10 @@
    "tiers": [
     "R"
    ],
-   "fast": true
+   "fast": true,
+   "fast_runs": [
+    "python3 scripts/subscription_client_test.py .build/debug/briglia"
+   ]
   },
   "linux:ConversationManager split moved-lines check (C1 to C2, through 0.2.60)": {
    "jobs": {},
@@ -1118,7 +1127,10 @@
    "tiers": [
     "R"
    ],
-   "fast": true
+   "fast": true,
+   "fast_runs": [
+    "python3 scripts/installer_next_step_test.py"
+   ]
   },
   "linux:Lifecycle comparator negative tests": {
    "jobs": {
@@ -1135,7 +1147,20 @@
    "tiers": [
     "R"
    ],
-   "fast": true
+   "fast": true,
+   "fast_runs": [
+    "python3 scripts/chat_lifecycle_baseline_test.py",
+    "python3 scripts/prune_lifecycle_migration_test.py",
+    "python3 scripts/active_compaction_lifecycle_migration_test.py",
+    "python3 scripts/newest_turn_protection_lifecycle_migration_test.py",
+    "python3 scripts/subagent_dialogue_compaction_lifecycle_migration_test.py",
+    "python3 scripts/chronology_lifecycle_migration_test.py",
+    "python3 scripts/web_subagent_r2_lifecycle_migration_test.py",
+    "python3 scripts/output_cap_removal_migration_test.py",
+    "python3 scripts/summary_retention_lifecycle_migration_test.py",
+    "python3 scripts/keep_summaries_lifecycle_migration_test.py",
+    "python3 scripts/prune_schema_contract_test.py"
+   ]
   },
   "linux:Persisted model source contract and negative tests": {
    "jobs": {
@@ -1146,7 +1171,10 @@
    "tiers": [
     "R"
    ],
-   "fast": true
+   "fast": true,
+   "fast_runs": [
+    "python3 scripts/chat_persistence_contract_test.py"
+   ]
   },
   "linux:Preserve pinned lifecycle reference": {
    "jobs": {
@@ -1170,6 +1198,7 @@
      "steps": [
       {
        "name": "Preserve pinned lifecycle reference",
+       "id": "reference",
        "if": "${{ !cancelled() }}",
        "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
        "with": {
@@ -1208,6 +1237,7 @@
      "steps": [
       {
        "name": "Preserve pinned-release reference",
+       "id": "reference",
        "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
        "with": {
         "name": "chat-wire-reference-${{ runner.os }}-${{ runner.arch }}-a${{ github.run_attempt }}",
@@ -1259,7 +1289,10 @@
    "tiers": [
     "R"
    ],
-   "fast": true
+   "fast": true,
+   "fast_runs": [
+    "python3 scripts/security_phase0_test.py .build/debug/briglia"
+   ]
   },
   "linux:Security Phase 1 (private AgentMail / Node / Python runtimes, pin-freshness release gate)": {
    "jobs": {
@@ -1280,7 +1313,10 @@
    "tiers": [
     "R"
    ],
-   "fast": true
+   "fast": true,
+   "fast_runs": [
+    "python3 scripts/security_phase2_test.py .build/debug/briglia"
+   ]
   },
   "linux:Security Phase 3 (known-vulnerability check of your own tools, signed advisory list, local matching, send-once messages)": {
    "jobs": {
@@ -1291,7 +1327,10 @@
    "tiers": [
     "R"
    ],
-   "fast": true
+   "fast": true,
+   "fast_runs": [
+    "python3 scripts/security_phase3_test.py .build/debug/briglia"
+   ]
   },
   "linux:Smoke test": {
    "jobs": {
@@ -1456,7 +1495,17 @@
    "tiers": [
     "R"
    ],
-   "fast": true
+   "fast": true,
+   "fast_runs": [
+    "python3 scripts/chat_wire_baseline_test.py",
+    "python3 scripts/chronology_wire_migration_test.py",
+    "python3 scripts/web_subagent_r2_wire_migration_test.py",
+    "python3 scripts/harness_identity_migration_test.py",
+    "python3 scripts/agents_md_migration_test.py",
+    "python3 scripts/image_explicit_send_migration_test.py",
+    "python3 scripts/read_file_description_migration_test.py",
+    "python3 scripts/reasoning_history_removal_migration_test.py"
+   ]
   },
   "linux:Wire comparator negative tests#image_schema": {
    "jobs": {
@@ -1474,7 +1523,10 @@
     "R"
    ],
    "parent": "linux:Wire comparator negative tests",
-   "fast": true
+   "fast": true,
+   "fast_runs": [
+    "python3 scripts/image_schema_contract_test.py .build/debug/briglia"
+   ]
   },
   "linux:gws / WhatsApp removal (retirement migration selftest, wire-migration negative tests)": {
    "jobs": {
@@ -1491,7 +1543,10 @@
    "tiers": [
     "R"
    ],
-   "fast": true
+   "fast": true,
+   "fast_runs": [
+    "python3 scripts/drop_gws_whatsapp_migration_test.py"
+   ]
   },
   "linux:inventory": {
    "jobs": {
@@ -1503,7 +1558,10 @@
     "R"
    ],
    "setup": true,
-   "fast": true
+   "fast": true,
+   "fast_runs": [
+    "python3 scripts/ci_inventory_test.py"
+   ]
   },
   "linux:job-setup:swap": {
    "jobs": {
@@ -1764,7 +1822,10 @@
     "R"
    ],
    "setup": true,
-   "fast": true
+   "fast": true,
+   "fast_runs": [
+    "swift build"
+   ]
   },
   "macos:Chat Completions lifecycle r3 and shipped-client differential gate": {
    "jobs": {
@@ -1872,6 +1933,7 @@
      "steps": [
       {
        "name": "Preserve pinned lifecycle reference",
+       "id": "reference",
        "if": "${{ !cancelled() }}",
        "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
        "with": {
@@ -1910,6 +1972,7 @@
      "steps": [
       {
        "name": "Preserve pinned-release reference",
+       "id": "reference",
        "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
        "with": {
         "name": "chat-wire-reference-${{ runner.os }}-${{ runner.arch }}-a${{ github.run_attempt }}",
@@ -2242,7 +2305,8 @@
        "name": "Record the real step outcomes",
        "if": "always()",
        "env": {
-        "OUTCOME_TEST": "${{ steps.test.outcome }}"
+        "OUTCOME_TEST": "${{ steps.test.outcome }}",
+        "OUTCOME_REFERENCE": "${{ steps.reference.outcome }}"
        },
        "run": "python3 scripts/nightly_summary.py --capture wire-frozen-linux --out nightly-wire-frozen-linux.json"
       },
@@ -2265,7 +2329,8 @@
        "name": "Record the real step outcomes",
        "if": "always()",
        "env": {
-        "OUTCOME_TEST": "${{ steps.test.outcome }}"
+        "OUTCOME_TEST": "${{ steps.test.outcome }}",
+        "OUTCOME_REFERENCE": "${{ steps.reference.outcome }}"
        },
        "run": "python3 scripts/nightly_summary.py --capture wire-frozen-macos --out nightly-wire-frozen-macos.json"
       },
@@ -2288,7 +2353,8 @@
        "name": "Record the real step outcomes",
        "if": "always()",
        "env": {
-        "OUTCOME_TEST": "${{ steps.test.outcome }}"
+        "OUTCOME_TEST": "${{ steps.test.outcome }}",
+        "OUTCOME_REFERENCE": "${{ steps.reference.outcome }}"
        },
        "run": "python3 scripts/nightly_summary.py --capture linux-lifecycle-frozen --out nightly-linux-lifecycle-frozen.json"
       },
@@ -2311,7 +2377,8 @@
        "name": "Record the real step outcomes",
        "if": "always()",
        "env": {
-        "OUTCOME_TEST": "${{ steps.test.outcome }}"
+        "OUTCOME_TEST": "${{ steps.test.outcome }}",
+        "OUTCOME_REFERENCE": "${{ steps.reference.outcome }}"
        },
        "run": "python3 scripts/nightly_summary.py --capture macos-lifecycle-frozen --out nightly-macos-lifecycle-frozen.json"
       },

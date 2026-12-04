@@ -316,10 +316,10 @@ struct PlaywrightSelftest: AsyncParsableCommand {
               again == .configured(token: hA, changed: false) && readConfigBytes() == before3 && fx.npmInvocations().count == 1, "\(again)")
 
         // The steady-state path must wait the handshake delay; a legacy entry
-        // must not. Both sides compare against the same delay, which is long
-        // enough that a loaded CI runner's scheduling noise (0.92 s for the
-        // legacy path on GitHub's Linux runner, 0.2.74 public CI) cannot
-        // reach it, so only actually waiting the delay can fail the check.
+        // must not. Both sides compare against the same delay. Its 3 s margin
+        // is far above the stalls seen on loaded CI runners so far (0.61 s in
+        // v0.2.39, 0.92 s for the legacy path in 0.2.74 public CI); only a
+        // stall longer than the delay itself could still fail the legacy side.
         let handshakeDelay: TimeInterval = 3.0
         var delayed = fx.dependencies(manifests: mA, flag: flag)
         delayed.steadyStateHandshakeDelay = handshakeDelay

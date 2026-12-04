@@ -34,6 +34,7 @@ jobs:
         id: test
         run: python3 scripts/chat_wire_baseline.py --save-reference chat-wire-reference.json --baseline scripts/fixtures/chat-wire/ci-linux-x86_64-r2.json
       - name: Preserve pinned-release reference
+        id: reference
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: chat-wire-reference-${{ runner.os }}-${{ runner.arch }}-a${{ github.run_attempt }}
@@ -43,6 +44,7 @@ jobs:
         if: always()
         env:
           OUTCOME_TEST: ${{ steps.test.outcome }}
+          OUTCOME_REFERENCE: ${{ steps.reference.outcome }}
         run: python3 scripts/nightly_summary.py --capture wire-frozen-linux --out nightly-wire-frozen-linux.json
       - name: Preserve the nightly report
         if: always()
@@ -65,6 +67,7 @@ jobs:
         id: test
         run: python3 scripts/chat_wire_baseline.py --save-reference chat-wire-reference.json --baseline scripts/fixtures/chat-wire/ci-darwin-arm64-r2.json
       - name: Preserve pinned-release reference
+        id: reference
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: chat-wire-reference-${{ runner.os }}-${{ runner.arch }}-a${{ github.run_attempt }}
@@ -74,6 +77,7 @@ jobs:
         if: always()
         env:
           OUTCOME_TEST: ${{ steps.test.outcome }}
+          OUTCOME_REFERENCE: ${{ steps.reference.outcome }}
         run: python3 scripts/nightly_summary.py --capture wire-frozen-macos --out nightly-wire-frozen-macos.json
       - name: Preserve the nightly report
         if: always()
@@ -105,6 +109,7 @@ jobs:
         id: test
         run: python3 scripts/chat_lifecycle_baseline.py --save-reference chat-lifecycle-reference.json --baseline scripts/fixtures/chat-lifecycle/ci-linux-x86_64-r2.json
       - name: Preserve pinned lifecycle reference
+        id: reference
         # The reference is built from the pinned SOURCE, never the candidate, so
         # it is worth keeping when the frozen comparison fails: that is exactly
         # the evidence needed to review an environmental drift (runner image).
@@ -118,6 +123,7 @@ jobs:
         if: always()
         env:
           OUTCOME_TEST: ${{ steps.test.outcome }}
+          OUTCOME_REFERENCE: ${{ steps.reference.outcome }}
         run: python3 scripts/nightly_summary.py --capture linux-lifecycle-frozen --out nightly-linux-lifecycle-frozen.json
       - name: Preserve the nightly report
         if: always()
@@ -159,6 +165,7 @@ jobs:
           esac
           python3 scripts/chat_lifecycle_baseline.py --save-reference chat-lifecycle-reference.json --baseline "$fixture"
       - name: Preserve pinned lifecycle reference
+        id: reference
         # The reference is built from the pinned SOURCE, never the candidate, so
         # it is worth keeping when the frozen comparison fails: that is exactly
         # the evidence needed to review an environmental drift (runner image).
@@ -172,6 +179,7 @@ jobs:
         if: always()
         env:
           OUTCOME_TEST: ${{ steps.test.outcome }}
+          OUTCOME_REFERENCE: ${{ steps.reference.outcome }}
         run: python3 scripts/nightly_summary.py --capture macos-lifecycle-frozen --out nightly-macos-lifecycle-frozen.json
       - name: Preserve the nightly report
         if: always()
