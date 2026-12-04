@@ -51,38 +51,73 @@ extension PackStore {
 
     enum Resolution { case ok([Resolved]), notReady(String, PackReadiness), failed(PackFailureReport) }
 
+    /// Every dependsOn edge is checked: an edge with a baked exact generation
+    /// requires exactly that one; an edge without uses the canonical
+    /// selector. Two edges requiring different generations of one pack fail
+    /// with dependency_failed (round-1 review, item 2): a lease never holds
+    /// one generation while another edge needs a different one.
     static func resolveClosure(_ id: String, table: PackPinTable) -> Resolution {
+        guard let platform = table.platform else { return .notReady(id, .unsupported) }
         var out: [String: Resolved] = [:]
-        var pending: [(String, PackGenRef?)] = [(id, nil)]
+        var pending: [(pack: String, exact: PackGenRef?, from: String?)] = [(id, nil, nil)]
+        func depFailed(_ pack: String, _ ref: PackPinRef?, _ why: String, from: String?) -> Resolution {
+            .failed(.make(id, ref: ref, step: .dependency, cause: .dependency_failed,
+                          details: ["dependency": pack, "needed_by": from ?? id, "reason": why],
+                          next: ["briglia-toolchain fix \(from ?? id)", "briglia-toolchain status \(pack)"]))
+        }
         while let item = pending.popLast() {
-            let (pack, exactRef) = item
-            if out[pack] != nil { continue }
+            let pack = item.pack
             guard let pin = table.pin(pack) else { return .notReady(pack, .unknownPack) }
             let resolved: Resolved
-            if let exactRef {
-                guard let info = generations(of: exactRef.pin).first(where: { $0.generation == exactRef.generation }),
-                      info.selectable, info.marker?.pinDigest == exactRef.digest else {
-                    return .failed(.make(id, ref: exactRef.pin, step: .dependency, cause: .dependency_failed,
-                                         details: ["dependency": "\(pack) g\(exactRef.generation)",
-                                                   "reason": "the exact version it was built with is missing, retired or being removed"],
-                                         next: ["briglia-toolchain fix \(id)"]))
+            if let exact = item.exact {
+                if let why = exactProblem(exact, pin: pin, platform: platform) {
+                    return depFailed(pack, exact.pin, "g\(exact.generation), the exact version it was built with: \(why)", from: item.from)
                 }
-                resolved = Resolved(pack: pack, sel: Selection(gen: exactRef, viaPrevious: false), exact: true)
+                let own = pin.digest(for: platform)
+                resolved = Resolved(pack: pack, sel: Selection(gen: exact, viaPrevious: exact.digest != own), exact: true)
             } else {
                 let r = isReady(pack, table: table)
                 switch r {
                 case .ready(let sel, _): resolved = Resolved(pack: pack, sel: sel, exact: false)
                 case .distroReady: continue          // nothing of Briglia's to lock
-                default: return .notReady(pack, r)
+                default:
+                    return .notReady(pack, r)
                 }
+            }
+            if let prior = out[pack] {
+                guard prior.sel.gen == resolved.sel.gen else {
+                    return depFailed(pack, resolved.sel.gen.pin,
+                                     "two packs need different versions of it (g\(prior.sel.gen.generation) and g\(resolved.sel.gen.generation))",
+                                     from: item.from)
+                }
+                continue
             }
             out[pack] = resolved
             let baked = marker(resolved.sel.gen)?.dependsOn ?? []
-            for dep in pin.dependsOn where out[dep] == nil {
-                pending.append((dep, baked.first { $0.pack == dep }))
+            for dep in pin.dependsOn {
+                pending.append((dep, baked.first { $0.pack == dep }, pack))
             }
         }
         return .ok(out.values.sorted { $0.pack < $1.pack })
+    }
+
+    /// An exact (baked) dependency generation must be a version this binary
+    /// accepts for that pack (its own pin or an acceptsPrevious pin), not
+    /// refused, published and intact, with every member present (round-1
+    /// review, item 3). nil when acceptable.
+    static func exactProblem(_ exact: PackGenRef, pin: PackPin, platform: PackPlatform) -> String? {
+        guard let pp = pin.platform(platform), pp.provider == .private, let own = pin.digest(for: platform) else {
+            return "this platform has no private pin for it"
+        }
+        let accepted = (exact.digest == own && exact.version == pin.version)
+            || pp.acceptsPrevious.contains { $0.digest == exact.digest && $0.version == exact.version }
+        guard accepted else { return "this release does not accept that version" }
+        if isRefused(exact.pin) { return "that version's download was refused" }
+        guard let info = generations(of: exact.pin).first(where: { $0.generation == exact.generation }),
+              info.selectable, info.marker?.pinDigest == exact.digest else {
+            return "it is missing, retired or being removed"
+        }
+        return selectedProblem(Selection(gen: exact, viaPrevious: exact.digest != own), pp, ownDigest: own)
     }
 
     /// Step 3: what a locked generation must still satisfy.

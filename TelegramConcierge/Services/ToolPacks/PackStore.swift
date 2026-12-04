@@ -218,19 +218,24 @@ extension PackStore {
         }
         // 4. no refusal for the selected pin
         if isRefused(sel.gen.pin) { return .refused(sel.gen.pin) }
+        if let problem = selectedProblem(sel, pp, ownDigest: digest) { return .damaged(sel, problem) }
+        return .ready(sel, path: PackStorePaths.genDir(sel.gen.pin, sel.gen.generation).path)
+    }
+
+    /// §6.2 items 1–3 for one chosen generation: a real directory whose
+    /// realpath is inside the store, a marker carrying the full digest, and
+    /// every member present with its pinned size (the compiled members for
+    /// the own pin; the marker's for python and previous pins).
+    static func selectedProblem(_ sel: Selection, _ pp: PackPlatformPin, ownDigest: String) -> String? {
         let dir = PackStorePaths.genDir(sel.gen.pin, sel.gen.generation)
-        // 1. a real directory whose realpath is inside the store
-        guard RuntimeFS.kind(dir.path) == .directory else { return .damaged(sel, "the version folder is not a directory") }
+        guard RuntimeFS.kind(dir.path) == .directory else { return "the version folder is not a directory" }
         guard let real = realPath(dir.path), let rootReal = realPath(PackStorePaths.root.path),
-              real.hasPrefix(rootReal + "/") else { return .damaged(sel, "the version folder resolves outside the pack store") }
-        // 2. the marker carries the full digest of the pin it was selected for
+              real.hasPrefix(rootReal + "/") else { return "the version folder resolves outside the pack store" }
         guard let m = marker(sel.gen), m.pinDigest == sel.gen.digest else {
-            return .damaged(sel, "the .complete marker does not carry this pin's digest")
+            return "the .complete marker does not carry this pin's digest"
         }
-        // 3. every member exists with its pinned size
-        let members = (!sel.viaPrevious && !pp.members.isEmpty) ? pp.members : m.members
-        if let problem = memberProblem(dir: dir.path, members: members) { return .damaged(sel, problem) }
-        return .ready(sel, path: dir.path)
+        let members = (sel.gen.digest == ownDigest && !pp.members.isEmpty) ? pp.members : m.members
+        return memberProblem(dir: dir.path, members: members)
     }
 
     static func realPath(_ p: String) -> String? {

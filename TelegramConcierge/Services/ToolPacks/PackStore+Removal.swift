@@ -58,7 +58,9 @@ extension PackStore {
                 break
             }
             if oldOnly && g.cls != .old && g.cls != .removalInterrupted { continue }
-            let ref = PackPinRef(pack: pack, version: g.info.version, digest: g.info.marker?.pinDigest ?? g.info.pin32)
+            // Identity from the folder's validated name only: a marker never
+            // redirects the deletion or the locks (round-1 review, item 1).
+            let ref = PackPinRef(pack: pack, version: g.info.version, digest: g.info.pin32)
             let outcome = removeGeneration(ref, generation: g.info.generation, pack: pack)
             if case .removed = outcome, let gref = g.info.genRef {
                 result.dependentVenvs += venvs.filter { $0.base == gref }.map(\.path)

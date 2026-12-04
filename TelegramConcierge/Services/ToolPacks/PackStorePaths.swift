@@ -172,7 +172,16 @@ enum PackFS {
     }
 
     static func names(in dir: URL) -> [String] {
-        guard RuntimeFS.kind(dir.path) == .directory else { return [] }
+        switch RuntimeFS.kind(dir.path) {
+        case .directory: break
+        case .symlink:
+            // Only the store root itself may be a link (a relocated store);
+            // every entry below it must be a real directory.
+            var isDir: ObjCBool = false
+            guard dir.standardizedFileURL.path == PackStorePaths.root.standardizedFileURL.path,
+                  FileManager.default.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue else { return [] }
+        default: return []
+        }
         return ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []).sorted()
     }
 

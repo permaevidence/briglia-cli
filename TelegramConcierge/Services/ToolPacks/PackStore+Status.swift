@@ -60,6 +60,7 @@ extension PackStore {
     static func classify(table: PackPinTable, pruneDeadRecords: Bool = false) -> [PackGenStatus] {
         let live = pinnedRecords(pruneDead: pruneDeadRecords)
         let venvs = derivedRecords()
+        let unreadableVenvRecords = unreadableDerivedRecords()
         var mine = Set<PackGenRef>()
         if let platform = table.platform {
             for pin in table.pins { if let s = select(pin, platform: platform) { mine.insert(s.gen) } }
@@ -74,6 +75,7 @@ extension PackStore {
             for rec in live where rec.selections.values.contains(ref) { r.append("selected by running Briglia pid \(rec.pid)") }
             if mine.contains(ref) { r.append("selected by this Briglia") }
             for v in venvs where v.base == ref { r.append("base of venv \(v.path)") }
+            if ref.pack == "python", let bad = unreadableVenvRecords.first { r.append("an unreadable venv record (derived/\(bad)) may name it") }
             if !r.isEmpty { reasons[ref] = r }
         }
         // (4) dependsOn targets of kept generations, to a fixpoint.

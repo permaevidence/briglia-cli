@@ -85,17 +85,30 @@ extension PackStore {
 
     // MARK: derived/
 
-    static func recordDerivedEnvironment(path: String, base: PackGenRef) throws {
+    static func recordDerivedEnvironment(path rawPath: String, base: PackGenRef) throws {
+        guard rawPath.hasPrefix("/") else { throw PackStoreError("a derived environment path must be absolute") }
+        let path = URL(fileURLWithPath: rawPath).standardizedFileURL.path
         let key = SHA256.hash(data: Data(path.utf8)).map { String(format: "%02x", $0) }.joined()
         try PackFS.writeJSON(PackDerivedRecord(path: path, base: base, createdAt: Date()),
                              PackStorePaths.derivedDir.appendingPathComponent("\(key).json"))
     }
 
-    /// Records whose venv folder still exists (a deleted venv protects nothing).
+    /// Records whose venv is not positively gone: only ENOENT/ENOTDIR on the
+    /// recorded path drops the protection; a link, a file, or a path that
+    /// cannot be inspected keeps it.
+    /// Record files that cannot be read: their base is unknown, so the
+    /// classification keeps every python generation while one exists.
+    static func unreadableDerivedRecords() -> [String] {
+        PackFS.names(in: PackStorePaths.derivedDir).filter { $0.hasSuffix(".json") && !$0.hasPrefix(".") }.filter {
+            (try? PackFS.readJSON(PackDerivedRecord.self, PackStorePaths.derivedDir.appendingPathComponent($0))) == nil
+        }
+    }
+
     static func derivedRecords() -> [PackDerivedRecord] {
         PackFS.names(in: PackStorePaths.derivedDir).filter { $0.hasSuffix(".json") && !$0.hasPrefix(".") }.compactMap {
-            guard let r = try? PackFS.readJSON(PackDerivedRecord.self, PackStorePaths.derivedDir.appendingPathComponent($0)),
-                  RuntimeFS.kind(r.path) == .directory else { return nil }
+            guard let r = try? PackFS.readJSON(PackDerivedRecord.self, PackStorePaths.derivedDir.appendingPathComponent($0)) else { return nil }
+            var st = stat()
+            if lstat(r.path, &st) != 0 && (errno == ENOENT || errno == ENOTDIR) { return nil }
             return r
         }
     }
@@ -108,15 +121,16 @@ extension PackStore {
         PackStorePaths.reservationsDir.appendingPathComponent("\(ref.pin32)-\(attemptId).json")
     }
 
-    /// Every reservation file, readable or not (an unreadable one counts 0
-    /// bytes and is listed by status).
+    /// Every reservation file, readable or not (an unreadable one blocks new
+    /// reservations: its amount cannot be established, and its workers may
+    /// still be writing).
     static func reservations() -> [(name: String, record: PackReservation?)] {
         PackFS.names(in: PackStorePaths.reservationsDir).filter { $0.hasSuffix(".json") && !$0.hasPrefix(".") }.map {
             (name: $0, record: try? PackFS.readJSON(PackReservation.self, PackStorePaths.reservationsDir.appendingPathComponent($0)))
         }
     }
 
-    enum ReservationOutcome { case admitted(URL), diskFull(PackFailureReport), failed(String) }
+    enum ReservationOutcome { case admitted(URL), diskFull(PackFailureReport), blocked(PackFailureReport), failed(String) }
 
     /// Admits an install only if `free − Σ reservations ≥ peakBytes + 500 MB`.
     /// Every reservation on disk counts until its supervisor releases it or
@@ -134,7 +148,14 @@ extension PackStore {
         }
         defer { guardLock.release() }
         guard let free = PackFS.freeBytes() else { return .failed("cannot read the free space of the store's disk") }
-        let reserved = reservations().reduce(Int64(0)) { $0 + max(0, $1.record?.peakBytes ?? 0) }
+        let all = reservations()
+        if let bad = all.first(where: { $0.record == nil || $0.record!.peakBytes < 0 }) {
+            return .blocked(.make(ref.pack, ref: ref, step: .disk, cause: .store_error,
+                                  details: ["reservation": bad.name,
+                                            "reason": "an earlier install's disk reservation cannot be read, so the space it holds is unknown; installer recovery for that version clears it"],
+                                  next: ["briglia-toolchain status"]))
+        }
+        let reserved = all.reduce(Int64(0)) { $0 + $1.record!.peakBytes }
         let needed = peakBytes + diskMargin
         guard free - reserved >= needed else {
             let mb = (needed - (free - reserved) + 999_999) / 1_000_000
