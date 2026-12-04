@@ -17,8 +17,10 @@ import chat_wire_baseline as wire
 import cm_split_paths as cmp
 import prefs_normalize
 
-# Pinned-tree builds on Linux compile with 2 jobs: 4 parallel frontends of the
-# large ConversationManager were OOM-killed (exit 137) on the 16 GB runner.
+# Pinned-tree builds on Linux compile with 2 jobs on runners with 12 GiB or more
+# (4 parallel frontends of the large ConversationManager were OOM-killed, exit
+# 137, on the 16 GB runner) and with 1 job below that (2 thrashed the 7.6 GiB
+# private runner into "lost communication"); see scripts/ci_build_jobs.py.
 from ci_build_jobs import linux_jobs  # noqa: E402  (memory-aware -j; see that module)
 LINUX_JOBS = linux_jobs()
 

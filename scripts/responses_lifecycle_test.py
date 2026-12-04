@@ -106,9 +106,11 @@ def main():
         # Large batches of legacy diagnostics can stall macOS SwiftPM's output
         # regex. Production/CI builds still report warnings; this disposable
         # instrumented build suppresses warnings only, never compiler errors.
-        # -j 2 bounds peak compiler memory: with 4 parallel jobs this build of
-        # the pinned tree was OOM-killed (exit 137) on the 16 GB Linux runner.
-        wire.command(['swift', 'build', *wire.LINUX_JOBS, '-Xswiftc', '-suppress-warnings', '--scratch-path', str(scratch)], cwd=tree)
+        # Bounded parallelism bounds peak compiler memory: with 4 parallel jobs
+        # this build was OOM-killed (exit 137) on the 16 GB Linux runner. Linux
+        # takes the memory-aware choice of scripts/ci_build_jobs.py (1 or 2);
+        # macOS keeps its fixed -j 2.
+        wire.command(['swift', 'build', *(wire.LINUX_JOBS or ['-j', '2']), '-Xswiftc', '-suppress-warnings', '--scratch-path', str(scratch)], cwd=tree)
         binarydir = subprocess.check_output(['swift', 'build', '--scratch-path', str(scratch), '--show-bin-path'], cwd=tree, text=True).strip()
         binary = Path(binarydir) / 'briglia'
         print('Instrumented binary: ' + str(binary), flush=True)
