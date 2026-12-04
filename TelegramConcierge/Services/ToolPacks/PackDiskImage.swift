@@ -154,13 +154,12 @@ enum PackDiskImage {
                 return ownMounts(l, state: state).isEmpty
             }
             let args = force ? ["detach", "-force", dev] : ["detach", dev]
-            if let runner {
-                let r = runner.run(PackWorkerSpec(step: "dmg-detach", argv: [hdiutil] + args, cwd: cwd, env: PackRecipe.workerEnv(cwd),
-                                                  deadline: 60, stdoutConsumer: nil, poll: nil))
-                if !r.survivors.isEmpty { return false }
-            } else {
-                _ = PackQuery.run(hdiutil, args, timeout: 60)
-            }
+            // The mutating detach is always a recorded worker: a detach that
+            // outlives its deadline stays owned by the attempt (C4).
+            guard let runner else { return false }
+            let r = runner.run(PackWorkerSpec(step: "dmg-detach", argv: [hdiutil] + args, cwd: cwd, env: PackRecipe.workerEnv(cwd),
+                                              deadline: 60, stdoutConsumer: nil, poll: nil))
+            if !r.survivors.isEmpty { return false }
         }
         guard let l = listing() else { return false }
         return ownMounts(l, state: state).isEmpty
@@ -201,10 +200,21 @@ enum PackQuery {
         reader.start()
         let end = Date().addingTimeInterval(timeout)
         while p.isRunning && Date() < end { usleep(20_000) }
-        if p.isRunning { p.terminate(); usleep(200_000); if p.isRunning { kill(p.processIdentifier, SIGKILL) } }
-        p.waitUntilExit()
+        if p.isRunning {
+            p.terminate()
+            let hard = Date().addingTimeInterval(2)
+            while p.isRunning && Date() < hard { usleep(20_000) }
+            if p.isRunning { kill(p.processIdentifier, SIGKILL) }
+            // Bounded: a query that cannot be ended is "no answer", never a
+            // wait without end (round-2 review, C4). Queries are read-only;
+            // the mutating detach always runs as a recorded worker.
+            let killEnd = Date().addingTimeInterval(5)
+            while p.isRunning && Date() < killEnd { usleep(20_000) }
+            return nil
+        }
         let readEnd = Date().addingTimeInterval(2)
         while !box.finished && Date() < readEnd { usleep(10_000) }
+        guard box.finished else { return nil }
         return Output(status: p.terminationStatus, stdout: box.data)
     }
 }

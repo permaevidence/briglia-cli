@@ -73,6 +73,11 @@ enum PackCancel {
         let req = PackCancelRequest(attemptId: a.attemptId, requestId: RuntimeFS.randomHex(8), requester: .current, at: Date())
         try PackFS.ensureDir(dir(ref))
         try PackFS.writeJSON(req, dir(ref).appendingPathComponent("\(req.requestId).json"))
+        // The attempt already reached its final state: answer now, under the
+        // same lock its supervisor wrote that state with.
+        if let final = try? PackFS.readJSON(PackCancelAck.self, finalURL(ref, attemptId: a.attemptId)) {
+            ack(ref, requestId: req.requestId, final.state, pids: final.pids, holdingCancelLock: true)
+        }
         return .requested(requestId: req.requestId, attemptId: a.attemptId)
     }
 
@@ -124,6 +129,15 @@ enum PackCancel {
     }
 
     // MARK: supervisor side
+
+    static func finalURL(_ ref: PackPinRef, attemptId: String) -> URL { dir(ref).appendingPathComponent("\(attemptId).final") }
+
+    /// Written under `cancel.lock` by the final pass of an attempt that is
+    /// kept (survivors, unresolved attach); recovery clears it as stale.
+    static func writeFinal(_ ref: PackPinRef, attemptId: String, _ a: PackCancelAck) {
+        try? PackFS.ensureDir(dir(ref))
+        try? PackFS.writeJSON(a, finalURL(ref, attemptId: attemptId))
+    }
 
     static func requests(_ ref: PackPinRef, attemptId: String) -> [PackCancelRequest] {
         PackFS.names(in: dir(ref)).filter { $0.hasSuffix(".json") && !$0.hasPrefix(".") }.compactMap {

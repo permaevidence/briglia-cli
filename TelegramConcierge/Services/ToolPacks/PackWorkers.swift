@@ -145,6 +145,56 @@ enum PackProcessTable {
         return !m.contains { $0.pgid == pgid && !$0.zombie }
     }
 
+    /// macOS answers the whole table from one kernel snapshot
+    /// (`KERN_PROC_ALL` under the process-list lock); Linux `/proc` is read
+    /// process by process, so a scan can miss a process forked meanwhile.
+    static var snapshotIsAtomic: Bool {
+        #if os(Linux)
+        return false
+        #else
+        return !(PackSeams.isDev && forceNonAtomicForTests)
+        #endif
+    }
+    /// Selftest seam: the Linux proof rule on macOS.
+    nonisolated(unsafe) static var forceNonAtomicForTests = false
+
+    enum GroupState { case gone, live([PackProcessInfo]), unknown }
+
+    /// Proof that a group holds no live process (round-2 review, C1).
+    /// ESRCH is proof; an unreadable table is unknown. A scan with no live
+    /// member is proof on an atomic table (macOS). On Linux it is proof
+    /// only when the group's zombies are the same non-empty set over three
+    /// scans spread over ≈ 1 s with no live member in any of them: a process
+    /// that persists is listed by a later scan, and a fork chain fast enough
+    /// to hide from every scan creates and exits processes, which changes
+    /// that set. An empty, non-ESRCH group is never proof there.
+    static func proveGone(_ pgid: Int32) -> GroupState {
+        if !(PackSeams.isDev && overrideTable != nil), killpg(pgid, 0) != 0 && errno == ESRCH { return .gone }
+        guard let t = all() else { return .unknown }
+        let mine = t.filter { $0.pgid == pgid }
+        let live = mine.filter { !$0.zombie }
+        if !live.isEmpty { return .live(live.map { var p = $0; p.command = commandLine($0.pid); return p }) }
+        if snapshotIsAtomic { return .gone }
+        let zombies = Set(mine.map(\.pid))
+        guard !zombies.isEmpty else {
+            return .live([PackProcessInfo(pid: pgid, ppid: 0, pgid: pgid, start: 0, zombie: false,
+                                          command: "(the group exists but no member could be listed)")])
+        }
+        for _ in 0..<3 {
+            usleep(350_000)
+            if killpg(pgid, 0) != 0 && errno == ESRCH { return .gone }
+            guard let t2 = all() else { return .unknown }
+            let m2 = t2.filter { $0.pgid == pgid }
+            let l2 = m2.filter { !$0.zombie }
+            if !l2.isEmpty { return .live(l2.map { var p = $0; p.command = commandLine($0.pid); return p }) }
+            if Set(m2.map(\.pid)) != zombies {
+                return .live([PackProcessInfo(pid: pgid, ppid: 0, pgid: pgid, start: 0, zombie: false,
+                                              command: "(the group changed while it was being checked)")])
+            }
+        }
+        return .gone
+    }
+
     /// Our own child has exited but is not reaped yet (a zombie): its pid,
     /// and so its group number, cannot be reused until we reap it.
     static func isZombie(_ pid: Int32) -> Bool {
@@ -265,8 +315,13 @@ final class PackWorkerRunner {
     /// published, whatever error ends the attempt (round-1 review, R4).
     private(set) var unconfirmed: [PackProcessInfo] = []
 
-    init(lock: PackInstallLock, selfPath: String, shouldCancel: @escaping () -> Bool) {
+    /// The record every worker group is appended to before release: the
+    /// pin's `attempt.json`, or a parked attempt's record during recovery.
+    let record: URL
+
+    init(lock: PackInstallLock, selfPath: String, record: URL? = nil, shouldCancel: @escaping () -> Bool) {
         self.lock = lock; self.selfPath = selfPath; self.shouldCancel = shouldCancel
+        self.record = record ?? PackStorePaths.pinFile(lock.ref, "attempt.json")
     }
 
     private static func cloexecPipe() -> (r: Int32, w: Int32)? {
@@ -373,7 +428,8 @@ final class PackWorkerRunner {
               rpid == pid, rpgid == pid, getpgid(pid) == pid,
               let start = RuntimeProcessIdentity.startTime(pid: pid) else { return refuse("the worker's identity does not match (pid, group)") }
         do {
-            try PackSupervisorRecords.appendWorker(lock, PackAttemptRecord.WorkerGroup(pgid: pid, leaderPid: pid, leaderStart: start, step: spec.step))
+            try PackSupervisorRecords.appendWorker(lock, PackAttemptRecord.WorkerGroup(pgid: pid, leaderPid: pid, leaderStart: start, step: spec.step),
+                                                   record: record)
         } catch {
             return refuse("could not record the worker group: \(error)")
         }
@@ -499,28 +555,41 @@ final class PackWorkerRunner {
                                 consumerError: box?.error)
     }
 
-    /// Ends every live process of the group while the leader is still
-    /// unreaped (alive or a zombie): SIGTERM, the grace, SIGKILL, the
-    /// confirmation window. Returns what could not be proven gone (an
-    /// unreadable process table proves nothing).
+    /// Ends the group while the leader is still unreaped (alive or a
+    /// zombie), so the group number is still ours: SIGTERM and the grace
+    /// when members are listed, then ALWAYS a group SIGKILL (a group signal
+    /// reaches every member, also one being forked, so the scans after it
+    /// are complete), then proof of extinction within the confirmation
+    /// window. Returns what could not be proven gone.
     private func endGroup(_ pgid: Int32) -> [PackProcessInfo] {
-        func live() -> [PackProcessInfo]? { PackProcessTable.liveMembers(of: pgid) }
         func unknown() -> [PackProcessInfo] {
             [PackProcessInfo(pid: pgid, ppid: getpid(), pgid: pgid, start: 0, zombie: false, command: "(process table unreadable)")]
         }
-        guard let first = live() else { return unknown() }
-        if first.isEmpty { return [] }
-        if PackSeams.env("BRIGLIA_PACK_TEST_NOKILL") != nil { return first }   // an unkillable worker (tests)
-        for (sig, window) in [(SIGTERM, Self.termGrace), (SIGKILL, Self.confirmWindow)] {
-            killpg(pgid, sig)
-            let end = Date().addingTimeInterval(window)
+        if PackSeams.env("BRIGLIA_PACK_TEST_NOKILL") != nil {   // an unkillable worker (tests)
+            guard let l = PackProcessTable.liveMembers(of: pgid) else { return unknown() }
+            return l
+        }
+        if let first = PackProcessTable.liveMembers(of: pgid), !first.isEmpty {
+            killpg(pgid, SIGTERM)
+            let end = Date().addingTimeInterval(Self.termGrace)
             while Date() < end {
-                guard let now = live() else { return unknown() }
-                if now.isEmpty { return [] }
+                guard let now = PackProcessTable.liveMembers(of: pgid) else { break }
+                if now.isEmpty { break }
                 usleep(50_000)
             }
         }
-        return live() ?? unknown()
+        killpg(pgid, SIGKILL)
+        let end = Date().addingTimeInterval(Self.confirmWindow)
+        var last: [PackProcessInfo] = unknown()
+        repeat {
+            switch PackProcessTable.proveGone(pgid) {
+            case .gone: return []
+            case .unknown: last = unknown()
+            case .live(let l): last = l
+            }
+            usleep(100_000)
+        } while Date() < end
+        return last
     }
 }
 

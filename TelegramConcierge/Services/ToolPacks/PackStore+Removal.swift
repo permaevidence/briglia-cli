@@ -137,8 +137,14 @@ extension PackStore {
     /// waited for (≤ 15 s); dead → recovered under its install lock.
     static func endInstalls(_ pack: String) -> [PackRemovalResult.Item] {
         var items: [PackRemovalResult.Item] = []
-        for name in PackFS.names(in: PackStorePaths.packDir(pack)) where name.hasSuffix(".attempt.json") {
-            let stem = String(name.dropLast(".attempt.json".count))
+        var stems: [String] = []
+        for name in PackFS.names(in: PackStorePaths.packDir(pack)) {
+            for suffix in [".attempt.json", ".parked.d"] where name.hasSuffix(suffix) {
+                let stem = String(name.dropLast(suffix.count))
+                if !stems.contains(stem) { stems.append(stem) }
+            }
+        }
+        for stem in stems {
             guard let dash = stem.range(of: "-", options: .backwards) else { continue }
             let version = String(stem[..<dash.lowerBound]), pin32 = String(stem[dash.upperBound...])
             guard PackPin.validVersion(version), pin32.count == 32 else { continue }
@@ -173,6 +179,10 @@ extension PackStore {
             if var rep = rec.report {
                 rep.pack = pack
                 items.append(.init(pack: pack, generation: label, outcome: .refused(rep)))
+            } else if !rec.parkedUnresolved.isEmpty {
+                // Parked (or still parked): kept whole, never reported removed.
+                items.append(refused(.attach_unresolved, ["parked": rec.parkedUnresolved.joined(separator: "; ")],
+                                     "An interrupted disk-image install may still be completing. Restarting the Mac resolves it."))
             } else if rec.discardedGeneration != nil || gen != nil {
                 items.append(.init(pack: pack, generation: label, outcome: .removed(freedBytes: 0)))
             }

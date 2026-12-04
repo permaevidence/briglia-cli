@@ -327,9 +327,10 @@ final class PackSupervisorRun {
                               userAction: PackRecoveryOutcome(kind: .survivors(left)).report?.userAction)
             }
             finalAcks(.survivorsUnconfirmed, pids: pids, clear: false)
+            PackSeams.pause("after-final-acks")
             return result
         }
-        if let unresolved = PackRecovery.resolveDiskImage(scratch) {
+        if let unresolved = PackRecovery.resolveDiskImage(scratch, lock: lock, record: PackStorePaths.pinFile(ref, "attempt.json")) {
             finalAcks(.stopped, clear: false)
             return fail(.unpack, .attach_unresolved, ["reason": unresolved],
                         userAction: "An interrupted disk-image install may still be completing. Restarting the Mac resolves it.")
@@ -360,6 +361,9 @@ final class PackSupervisorRun {
         guard let aid = attemptId, let cl = try? PackCancel.takeCancelLock(ref) else { return }
         defer { cl.release() }
         seenLock.lock(); finalState = (state, pids); seenLock.unlock()
+        // A retained attempt stays "live" until this process exits: requests
+        // admitted after this pass get this answer at once (round-2, C2).
+        if !clear { PackCancel.writeFinal(ref, attemptId: aid, PackCancelAck(state: state, pids: pids, at: Date())) }
         for r in PackCancel.requests(ref, attemptId: aid) {
             PackCancel.ack(ref, requestId: r.requestId, state, pids: pids, holdingCancelLock: true)
         }
