@@ -239,9 +239,8 @@ MUTATIONS = [
     ("P81", "an unresolved attach blocks every new attempt (not parked)", "TB127", "m1b r1 parked", RCV,
      [("            return PackRecoveryOutcome(kind: .clean, discardedGeneration: nil, killedGroups: killed, parkedUnresolved: parkedReasons + [\"\\(a.attemptId): \\(why)\"])",
        "            return PackRecoveryOutcome(kind: .attachUnresolved(why), discardedGeneration: nil, killedGroups: killed, parkedUnresolved: parkedReasons)")]),
-    ("P82", "a non-atomic empty scan taken as extinction", "TB129", "m1b r2 proof", WRK,
-     [("        guard !zombies.isEmpty else {", "        guard !zombies.isEmpty || true else {"),
-      ("            if Set(m2.map(\\.pid)) != zombies {", "            if Set(m2.map(\\.pid)) != zombies && false {")]),
+    ("P82", "scans alone taken as extinction on a non-atomic table", "TB129", "m1b r2 proof", WRK,
+     [("        if snapshotIsAtomic || afterGroupKill { return .gone }", "        if true { return .gone }")]),
     ("P83", "a retained attempt's final answer hidden from late requests", "TB131", "m1b r2 final", SUP,
      [("        if !clear { PackCancel.writeFinal(ref, attemptId: aid, PackCancelAck(state: state, pids: pids, at: Date())) }\n", "")]),
     ("P84", "an unreadable parked record silently dropped", "TB132", "m1b r2 parked records", RCV,
@@ -249,6 +248,12 @@ MUTATIONS = [
       ("        var keepIds: Set<String> { Set(records.map(\\.attemptId) + unreadableIds) }", "        var keepIds: Set<String> { Set(records.map(\\.attemptId)) }")]),
     ("P85", "a parked install reported as removed", "TB134b", "m1b r2 detach survivor", REM,
      [("            } else if !rec.parkedUnresolved.isEmpty {", "            } else if !rec.parkedUnresolved.isEmpty && false {")]),
+    # --- M1b round 3 ---
+    ("P86", "parking writes a stale record (recovery's own detach group lost)", "TB135", "m1b r3 park record", RCV,
+     [("                try PackFS.writeJSON(current, parkedDir(ref).appendingPathComponent(\"\\(a.attemptId).json\"))",
+       "                try PackFS.writeJSON(a, parkedDir(ref).appendingPathComponent(\"\\(a.attemptId).json\")); _ = current")]),
+    ("P87", "a retained stop reported as a plain stop", "TB136", "m1b r3 retained stop", CAN,
+     [("                case .stoppedRetained: return done(.stoppedRetained)", "                case .stoppedRetained: return done(.stopped)")]),
 ]
 
 
