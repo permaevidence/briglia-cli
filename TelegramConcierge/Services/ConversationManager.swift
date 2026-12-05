@@ -1031,16 +1031,15 @@ class ConversationManager: ObservableObject {
             }
             await BalanceMonitor.shared.start()
             #if os(macOS)
-            // The official macOS apps (toolchain plan §26.3, §28.1): the one
-            // chat line before an install goes to the active chat; install
-            // requests from this assistant's child processes (HTML→PDF) are
-            // picked up here. M1c's ordered notice queue and app socket
-            // replace both hooks.
-            await MacAppInstallOwner.shared.setAnnouncer { [weak self] message in
-                guard let self else { return }
-                try? await self.sendText(message)
+            // The official macOS apps (toolchain plan §26.3, §28.1, §30.9):
+            // the one chat line before an install and a refusal notice go
+            // through the ordered owner-notice queue (the install waits at
+            // most 30 s for its line). Install requests from this
+            // assistant's child processes (HTML→PDF) arrive on the app
+            // socket (`macapp_request`).
+            await MacAppInstallOwner.shared.setAnnouncer { message in
+                _ = await PackNoticeOutbox.shared.enqueueAndWait(message, timeout: 30)
             }
-            await MacAppInstallOwner.shared.startWatchingRequests()
             #endif
         }
 

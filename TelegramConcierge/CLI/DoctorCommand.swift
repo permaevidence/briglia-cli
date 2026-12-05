@@ -475,6 +475,9 @@ struct Doctor: AsyncParsableCommand {
         for line in RetiredIntegrations.doctorLines() { note(line) }
 
         print("\nTool packs")
+        #if os(macOS)
+        MacAppStatus.register()          // the official apps' lines (plan §30.9)
+        #endif
         for line in PackStatusText.doctorLines(table: PackPinTable.compiled, context: PackLaunchers.liveContext()) {
             if line.hasPrefix("✖ ") { check(String(line.dropFirst(2)), ok: false) } else { print("  \(line)") }
         }

@@ -18,11 +18,10 @@ import Darwin
 // The chat line is sent exactly once, by the coordinator whose supervisor
 // reaches its download (`ANNOUNCE`), never by one that only waited.
 //
-// Integration points left for M1c (PackOwner, ordered notices, /status):
-// the owner's announcer is the assistant's plain `sendText` for now, and
-// child processes (`__html-pdf`, later the LibreOffice launcher) ask for an
-// install through a request file the running assistant picks up
-// (`MacAppInstallRequests`), until the app socket of §6.4 replaces it.
+// The owner's announcer is the assistant's ordered owner-notice queue
+// (`PackNoticeOutbox`), and child processes (`__html-pdf`; later the
+// LibreOffice launcher) ask for an install over the app socket of §6.4
+// (`macapp_request`, `MacAppInstallRequests`) (plan §30.9).
 
 enum MacAppInstallText {
     static let chromeTermsURL = "https://www.google.com/chrome/terms/"
@@ -114,7 +113,6 @@ actor MacAppInstallOwner {
     typealias Announcer = @Sendable (String) async -> Void
     private var announcer: Announcer?
     private var inFlight: [MacAppID: Task<MacAppInstallResult, Never>] = [:]
-    private var watcher: Task<Void, Never>?
     /// Development builds only (selftests): the binary and environment of
     /// the supervisor child.
     private var childBinary: String?
@@ -169,55 +167,41 @@ actor MacAppInstallOwner {
                                    report: .make(app.rawValue, step: .download, cause: .store_error, details: ["reason": "macOS only"]))
         #endif
     }
-
-    /// Picks up install requests that child processes of THIS assistant
-    /// left (`MacAppInstallRequests`): checked every few seconds while the
-    /// assistant runs; each request is a task's need, never a schedule.
-    func startWatchingRequests(every seconds: Double = 5) {
-        #if os(macOS)
-        guard watcher == nil else { return }
-        watcher = Task { [weak self] in
-            while !Task.isCancelled {
-                for want in MacAppInstallRequests.take(profile: AssistantProfile.selectedName) {
-                    guard let self else { return }
-                    Task { _ = await self.ensure(want.app, reason: want.reason) }
-                }
-                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-            }
-        }
-        #endif
-    }
-
-    func stopWatchingRequests() { watcher?.cancel(); watcher = nil }
 }
 
-/// `macapps/requests/<profile>.<app>.json`: a child process of an assistant
-/// (`__html-pdf`; later the LibreOffice launcher) asks that assistant to
-/// install an app. Requests older than 30 minutes are dropped unread.
+/// A child process of an assistant (`__html-pdf`; later the LibreOffice
+/// launcher) asks that assistant to install an app: one `macapp_request`
+/// over the profile's app socket (§6.4). Best effort: with no running
+/// assistant nothing is asked, and the task goes on as §27 says.
 enum MacAppInstallRequests {
-    struct Want: Codable, Equatable { var app: MacAppID; var reason: String; var profile: String; var at: Date }
-    static let maxAge: TimeInterval = 30 * 60
-    static var dir: URL { MacAppRecords.dir.appendingPathComponent("requests", isDirectory: true) }
+    /// Development builds only (selftests): the assistant's side of a
+    /// request, in place of `MacAppInstallOwner.ensure`.
+    nonisolated(unsafe) static var startForTesting: ((MacAppID, String) -> Void)?
 
-    static func url(profile: String, app: MacAppID) -> URL { dir.appendingPathComponent("\(profile).\(app.rawValue).json") }
-
-    static func post(_ app: MacAppID, reason: String, profile: String = AssistantProfile.selectedName) {
-        guard AssistantProfile.isValidName(profile) || profile == AssistantProfile.defaultName else { return }
-        try? PackFS.writeJSON(Want(app: app, reason: reason, profile: profile, at: Date()), url(profile: profile, app: app))
+    @discardableResult
+    static func post(_ app: MacAppID, reason: String) -> Bool {
+        let reply = try? OwnerSocket.request(["type": "macapp_request", "app": app.rawValue, "reason": reason], timeout: 2)
+        return reply?["state"] as? String == "started"
     }
 
-    /// This profile's fresh requests; every one read is removed.
-    static func take(profile: String, now: Date = Date()) -> [Want] {
-        var out: [Want] = []
-        for app in MacAppID.allCases {
-            let u = url(profile: profile, app: app)
-            guard RuntimeFS.kind(u.path) == .regular else { continue }
-            let w = try? PackFS.readJSON(Want.self, u)
-            try? PackFS.unlinkFile(u)
-            if let w, w.app == app, w.profile == profile, now.timeIntervalSince(w.at) < maxAge, w.at <= now.addingTimeInterval(60) {
-                out.append(w)
-            }
+    /// The running assistant's side: an app it knows starts (or joins) its
+    /// install; anything else starts nothing.
+    static func handle(_ o: [String: Any]) -> [String: Any] {
+        guard let raw = o["app"] as? String, let app = MacAppID(rawValue: raw) else {
+            return ["state": "failed", "error": "unknown app"]
         }
-        return out
+        let given = (o["reason"] as? String) ?? ""
+        let reason = !given.isEmpty && given.count <= 32 && given.allSatisfy({ ("a"..."z").contains($0) || ("0"..."9").contains($0) || $0 == "-" })
+            ? given : "request"
+        #if os(macOS)
+        if PackSeams.isDev, let start = startForTesting {
+            start(app, reason)
+        } else {
+            Task.detached { _ = await MacAppInstallOwner.shared.ensure(app, reason: reason) }
+        }
+        return ["state": "started", "app": app.rawValue]
+        #else
+        return ["state": "failed", "app": app.rawValue, "error": "macOS only"]
+        #endif
     }
 }

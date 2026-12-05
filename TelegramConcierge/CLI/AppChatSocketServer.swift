@@ -652,6 +652,16 @@ final class AppChatSocketServer {
                 client.send(event)
             }
 
+        // The official macOS apps (toolchain plan §26.3, §30.8): a child
+        // process of this assistant (`__html-pdf`) asks it to install an
+        // app a task needs. Answered at once; the install runs in the
+        // assistant's install owner (joins a running one).
+        case "macapp_request":
+            var event = MacAppInstallRequests.handle(object)
+            event["type"] = "macapp_result"
+            if let ref { event["ref"] = ref }
+            client.send(event)
+
         case "ping":
             var event: [String: Any] = ["type": "pong"]
             if let ref { event["ref"] = ref }
