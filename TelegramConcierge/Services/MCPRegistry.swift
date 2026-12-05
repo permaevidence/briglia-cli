@@ -252,11 +252,25 @@ actor MCPRegistry {
         guard r.outcome == .installed || r.outcome == .alreadyPresent else {
             return "Browsing needs Google Chrome, which is not installed: \(MacAppInstaller.describe(r))"
         }
-        guard let old = entries[name], old.browseWithoutChrome else { return nil }
+        guard entries[name]?.browseWithoutChrome == true else { return nil }
         MacAppDetector.invalidate(.chrome)
+        if let problem = await respawnServer(name) { return problem }
+        if entries[name]?.browseWithoutChrome == true { return "Google Chrome was installed but is not verified yet; try again" }
+        return nil
+    }
+
+    /// Replaces one published server with a fresh spawn of its config. The
+    /// retiring client stays tracked (`draining`) until it is gone, so a
+    /// terminal shutdown during the swap still waits for it.
+    private func respawnServer(_ name: String) async -> String? {
+        guard let old = entries[name] else { return "MCP server '\(name)' is not running" }
         let startedIn = generation
         entries.removeValue(forKey: name)
+        // Tracked while it drains: a terminal shutdown that lands during this
+        // await addresses it too, and does not return before it is gone.
+        draining[ObjectIdentifier(old.client)] = old.client
         await old.client.shutdown()
+        releaseDrained(old.client)
         let (_, fresh) = await spawnOne(config: old.config)
         inFlight.removeValue(forKey: ObjectIdentifier(fresh.client))
         guard startedIn == generation, !isShuttingDown else {
@@ -266,8 +280,13 @@ actor MCPRegistry {
         entries[name] = fresh
         await rebuildSurface()
         if fresh.failed { return "MCP server '\(name)' could not restart (\(fresh.failureReason ?? "unknown"))" }
-        if fresh.browseWithoutChrome { return "Google Chrome was installed but is not verified yet; try again" }
         return nil
+    }
+
+    /// Selftests (the MCP lifecycle suite): the respawn used by the Browse
+    /// repair, on any published server.
+    func respawnServerForSelftest(_ name: String) async -> String? {
+        await respawnServer(name)
     }
 
     /// Status snapshot for settings UI / telemetry. Reports every configured

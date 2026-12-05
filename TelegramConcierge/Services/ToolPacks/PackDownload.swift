@@ -117,6 +117,11 @@ final class PackDownloader: NSObject, @unchecked Sendable {
         self.shouldCancel = shouldCancel; self.onProgress = onProgress
     }
 
+    /// When set, every hop's host (the first address and each redirect)
+    /// must pass it (Chrome: Google's host only, §26.3); nil = any host
+    /// `allowed` admits (every pack and LibreOffice: their hash pins them).
+    var hostAllowed: ((String) -> Bool)?
+
     /// Bytes written by the last hop (the received file's size).
     var receivedBytes: Int64 { lock.lock(); defer { lock.unlock() }; return received }
 
@@ -136,6 +141,10 @@ final class PackDownloader: NSObject, @unchecked Sendable {
         for _ in 0...Self.maxRedirects {
             guard Self.allowed(current), let u = URL(string: current) else {
                 return .failure(.init(cause: .network_blocked, transient: false, details: ["url": current, "network_error": "refused address (not https)"]))
+            }
+            if let hostAllowed, !hostAllowed((u.host ?? "").lowercased()) {
+                return .failure(.init(cause: .network_blocked, transient: false,
+                                      details: ["url": current, "network_error": "refused address (host not allowed for this download)"]))
             }
             switch once(u) {
             case .finished(let sha): return .success(sha)

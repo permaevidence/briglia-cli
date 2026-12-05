@@ -42,6 +42,9 @@ struct MacAppSource: Codable, Equatable, Sendable {
     var installedBound: Int64
     /// CPU architectures the pinned download runs on; nil = universal.
     var architectures: [String]?
+    /// The only hosts the download and every redirect may use (Chrome:
+    /// Google's; nil = any https host, the hash pins the file).
+    var hosts: [String]? = nil
 
     var downloadSize: PackDownloadSize? {
         if let size, sha256 != nil { return .exact(size) }
@@ -63,7 +66,7 @@ struct MacAppSource: Codable, Equatable, Sendable {
         app: .chrome, urls: [chromeURL], size: nil, sha256: nil, sizeMin: 100_000_000, sizeMax: 600_000_000, version: nil,
         imageRequirement: #"anchor apple generic and certificate leaf[subject.OU] = "EQHXZ8M8AV""#,
         notarization: "notarized", notarizationCombined: true,
-        downloadBytes: 600_000_000, installedBound: 1_200_000_000, architectures: nil)
+        downloadBytes: 600_000_000, installedBound: 1_200_000_000, architectures: nil, hosts: ["dl.google.com"])
 
     static let libreoffice = MacAppSource(
         app: .libreoffice,
@@ -98,6 +101,8 @@ struct MacAppInstallSeam: Codable, Equatable {
     var sources: [String: MacAppSource]?
     /// Stands in for this Mac's CPU architecture.
     var architecture: String?
+    /// Stands in for the free space of the install volume.
+    var freeBytes: Int64? = nil
 }
 
 enum MacAppInstallPaths {

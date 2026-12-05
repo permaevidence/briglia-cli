@@ -40,7 +40,8 @@ enum MacAppInstallText {
 
 enum MacAppInstaller {
     /// One supervisor child; blocks until it reports. `onAnnounce` runs once,
-    /// right before the download starts.
+    /// before the download starts: the supervisor waits for this process's
+    /// `ANNOUNCED` reply, written when `onAnnounce` has returned.
     static func install(_ app: MacAppID, retryRefusal: Bool = false, binary: String? = nil, environment: [String: String]? = nil,
                         onAnnounce: (() -> Void)? = nil, onProgress: ((PackProgressRecord) -> Void)? = nil) -> MacAppInstallResult {
         func failed(_ why: String) -> MacAppInstallResult {
@@ -80,6 +81,7 @@ enum MacAppInstaller {
                     result = try? JSONDecoder().decode(MacAppInstallResult.self, from: Data(l.dropFirst(7)))
                 } else if l.starts(with: Data("ANNOUNCE ".utf8)) {
                     if !announced { announced = true; onAnnounce?() }
+                    try? input.fileHandleForWriting.write(contentsOf: Data("ANNOUNCED\n".utf8))
                 } else if l.starts(with: Data("PROGRESS ".utf8)), let pr = try? dec.decode(PackProgressRecord.self, from: Data(l.dropFirst(9))) {
                     onProgress?(pr)
                 }
@@ -138,9 +140,20 @@ actor MacAppInstallOwner {
         let task = Task.detached { () -> MacAppInstallResult in
             await withCheckedContinuation { (cont: CheckedContinuation<MacAppInstallResult, Never>) in
                 Thread.detachNewThread {
+                    // The chat line is sent before the download starts (the
+                    // supervisor waits); at most 30 s, then it goes ahead.
                     let r = MacAppInstaller.install(app, binary: binary, environment: env, onAnnounce: {
-                        if let announce { Task { await announce(text) } }
+                        guard let announce else { return }
+                        let sent = DispatchSemaphore(value: 0)
+                        Task { await announce(text); sent.signal() }
+                        _ = sent.wait(timeout: .now() + 30)
                     })
+                    // A refusal (§7.3) is told once, here, whoever asked.
+                    if let notice = r.refusalNotice, let announce {
+                        let sent = DispatchSemaphore(value: 0)
+                        Task { await announce(notice); sent.signal() }
+                        _ = sent.wait(timeout: .now() + 30)
+                    }
                     cont.resume(returning: r)
                 }
             }

@@ -74,6 +74,10 @@ enum MacAppInstallRef {
     }
     static func receipt(_ app: MacAppID) -> URL { MacAppRecords.dir.appendingPathComponent("\(app.rawValue).json") }
     static func progress(_ app: MacAppID) -> URL { PackStorePaths.pinFile(ref(app), "progress") }
+    /// `<stem>-g0.complete`: the app was moved into place; what PackCancel
+    /// reads as `already_complete` (an app attempt has no generation folder,
+    /// and g0 is never a pack generation).
+    static func committed(_ app: MacAppID) -> URL { PackStorePaths.genSidecar(ref(app), 0, "complete") }
 }
 
 enum MacAppSupervisor {
@@ -88,6 +92,29 @@ enum MacAppSupervisor {
             buf.append(byte)
         }
         return try? JSONDecoder().decode(MacAppInstallRequest.self, from: Data(buf))
+    }
+
+    /// Set when the coordinator writes `ANNOUNCED` (its chat line was sent).
+    nonisolated(unsafe) static var announcedFlag = false
+    static let announcedLock = NSLock()
+    static var announced: Bool { announcedLock.lock(); defer { announcedLock.unlock() }; return announcedFlag }
+
+    /// stdin after the request: `ANNOUNCED` lines from the coordinator; EOF =
+    /// the coordinator is gone (cancel), as `__pack-supervise`.
+    static func watchParent() {
+        Thread.detachNewThread {
+            var line = [UInt8]()
+            var byte: UInt8 = 0
+            while true {
+                let n = read(STDIN_FILENO, &byte, 1)
+                if n < 0 && errno == EINTR { continue }
+                if n <= 0 { PackSupervisor.flags.parentGone = true; return }
+                if byte == 0x0a {
+                    if String(decoding: line, as: UTF8.self) == "ANNOUNCED" { announcedLock.lock(); announcedFlag = true; announcedLock.unlock() }
+                    line.removeAll()
+                } else if line.count < 256 { line.append(byte) }
+            }
+        }
     }
 
     static func finish(_ r: MacAppInstallResult) -> Never {
@@ -109,7 +136,7 @@ enum MacAppSupervisor {
             finish(MacAppInstallResult(outcome: .failed, app: "", report: .make("macapps", step: .download, cause: .store_error,
                                                                                details: ["reason": "no install request on stdin"])))
         }
-        PackSupervisor.watchParent()
+        watchParent()
         PackSeams.crash("macapp-supervisor-start")
         let started = Date()
         var r = MacAppSupervisorRun(request: req).run()
@@ -198,6 +225,12 @@ final class MacAppSupervisorRun {
             return MacAppInstallResult(outcome: .failed, app: id.rawValue, report: rep)
         }
         MacAppStaging.sweep(app: id, root: stagingRoot, keep: PackRecovery.parkedListing(ref).keepIds)
+        // With the dead attempt recovered, a commit marker it left is stale;
+        // it would answer a cancel request for a new attempt with
+        // already_complete.
+        do { try PackFS.unlinkFile(MacAppInstallRef.committed(id)) } catch {
+            return fail(.install, .store_error, ["reason": "\(error)"])
+        }
         PackRecovery.sweepStaleReservations(except: ref)
         // Re-detect: a verified app anywhere (the user's, or one an earlier
         // or another installer committed) ends the request.
@@ -233,6 +266,15 @@ final class MacAppSupervisorRun {
         }
         if let why = MacAppStaging.sameVolumeProblem(stagingRoot: stagingRoot, applicationsDir: appsDir) {
             return fail(.install, .store_error, ["reason": why])
+        }
+        // The install volume (staging and ~/Applications) may differ from the
+        // store's, whose reservation covers the download: the app itself
+        // must fit there too.
+        if let free = MacAppStaging.freeBytes(stagingRoot), free < source.installedBound + PackStore.diskMargin {
+            let needed = source.installedBound + PackStore.diskMargin
+            let mb = (needed - free + 999_999) / 1_000_000
+            return fail(.disk, .disk_full, ["free_bytes": "\(free)", "needed_bytes": "\(needed)", "volume_of": stagingRoot],
+                        userAction: "Free at least \(mb) MB on the disk that holds your home folder; Briglia tries again the next time a task needs \(spec.displayName).")
         }
         let aid = RuntimeFS.randomHex(8)
         attemptId = aid
@@ -301,6 +343,12 @@ final class MacAppSupervisorRun {
     // MARK: download, image, copy, verification
 
     func build(size: PackDownloadSize, strict: Bool, scratch: URL, staging: URL, runner: PackWorkerRunner) throws -> URL {
+        // The chat line comes first: nothing is fetched until the coordinator
+        // confirms it was sent (or gave up on it); cancellable.
+        while !MacAppSupervisor.announced {
+            try check()
+            usleep(50_000)
+        }
         let dmg = scratch.appendingPathComponent("download.dmg")
         try download(size: size, strict: strict, to: dmg)
         PackSeams.crash("macapp-after-download")
@@ -364,6 +412,7 @@ final class MacAppSupervisorRun {
                 try check()
                 let d = PackDownloader(size: size, destination: dmg, shouldCancel: { PackSupervisor.flags.cancel },
                                        onProgress: { [weak self] p in self?.progress("download", p.bytes, p.total) })
+                if let hosts = source.hosts.map({ Set($0.map { $0.lowercased() }) }) { d.hostAllowed = { hosts.contains($0) } }
                 switch d.fetch(url) {
                 case .success: return
                 case .failure(let f):
@@ -440,25 +489,36 @@ final class MacAppSupervisorRun {
             try MacAppStaging.ensureApplicationsDir(appsDir)
             PackSeams.crash("macapp-before-rename")
             try MacAppStaging.exclusiveRename(staged.path, to: target)
-            // The commit point: the attempt ends in the same critical section
-            // (a later cancel request reads `not_running`). Its scratch,
-            // staging folder and reservation are cleaned below or, after a
-            // crash, by the next installer's recovery.
-            PackSeams.crash("macapp-after-rename")
-            try PackFS.unlinkFile(PackStorePaths.pinFile(ref, "attempt.json"))
         } catch {
             cl.release()
             throw error
         }
+        // The commit point. The attempt record stays until its scratch,
+        // staging folder and reservation are gone (after a crash the next
+        // installer's recovery finishes them); a cancel request from now on
+        // reads `already_complete` from the commit marker.
+        PackSeams.crash("macapp-after-rename")
+        try? PackFS.write(Data("{}".utf8), to: MacAppInstallRef.committed(app))
         cl.release()
+        PackSeams.crash("macapp-after-commit")
+        PackSeams.pause("macapp-after-commit")
         // From here the app is the user's: never removed by Briglia.
         try? PackFS.writeJSON(MacAppReceipt(app: app.rawValue, path: target, version: stagedVersion, cdhash: receiptCdhash,
                                             source: source.urls.first ?? "", imageIdentifier: imageIdentifier, installedAt: Date()),
                               MacAppInstallRef.receipt(app))
-        try? MacAppStaging.remove(staging, root: staging.deletingLastPathComponent())
-        try? PackRecovery.removeScratch(scratch)
-        try? PackStore.releaseReservation(lock, attemptId: attemptId!)
+        var cleaned = true
+        do { try MacAppStaging.remove(staging, root: staging.deletingLastPathComponent()) } catch { cleaned = false }
+        PackSeams.crash("macapp-mid-cleanup")
+        do { try PackRecovery.removeScratch(scratch) } catch { cleaned = false }
+        do { try PackStore.releaseReservation(lock, attemptId: attemptId!) } catch { cleaned = false }
         try? PackFS.unlinkFile(MacAppInstallRef.progress(app))
+        if cleaned, let cl = try? PackCancel.takeCancelLock(ref) {
+            // Only now does the attempt end; anything left keeps its record.
+            if (try? PackFS.unlinkFile(PackStorePaths.pinFile(ref, "attempt.json"))) != nil {
+                try? PackFS.unlinkFile(MacAppInstallRef.committed(app))
+            }
+            cl.release()
+        }
         MacAppDetector.invalidate(app)
         let d = MacAppDetector.detect(app)
         guard let sel = d.selected, MacAppDetector.realPath(sel.bundle) == MacAppDetector.realPath(target) else {

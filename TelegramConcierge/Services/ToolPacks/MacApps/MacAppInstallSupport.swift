@@ -84,6 +84,21 @@ enum MacAppStaging {
         }
     }
 
+    /// Free bytes on the volume of `path` (or its nearest existing
+    /// ancestor); the dev seam may stand in for it.
+    static func freeBytes(_ path: String) -> Int64? {
+        if let forced = MacAppSeams.overrides?.install?.freeBytes { return forced }
+        var p = path
+        while RuntimeFS.kind(p) == .absent {
+            let parent = (p as NSString).deletingLastPathComponent
+            if parent == p || parent.isEmpty { return nil }
+            p = parent
+        }
+        var s = statvfs()
+        guard statvfs(p, &s) == 0 else { return nil }
+        return Int64(s.f_bavail) * Int64(s.f_frsize)
+    }
+
     /// The exclusive rename only works within one volume.
     static func sameVolumeProblem(stagingRoot: String, applicationsDir: String) -> String? {
         guard let a = device(stagingRoot), let b = device(applicationsDir) else { return "cannot read the disks of \(stagingRoot) and \(applicationsDir)" }
@@ -191,6 +206,12 @@ enum MacAppDiskImage {
                                               cwd: scratch.path, env: env, deadline: 1800, stdoutConsumer: nil,
                                               poll: { PackFS.diskBytes(staging) > bound ? "the app is larger than its allowed size" : nil }))
             try workerCheck(c, step: "dmg-copy")
+            // The poll runs every 2 s: a fast copy is measured once more, whole.
+            let size = PackFS.diskBytes(staging)
+            if size > bound {
+                throw PackRecipeFailure(step: .unpack, cause: .archive_unsafe,
+                                        details: ["reason": "the app is larger than its allowed size", "bytes": "\(size)", "bound": "\(bound)"])
+            }
         } catch { failure = error }
         guard PackDiskImage.detachAndConfirm(state: state, runner: runner, cwd: scratch.path) else {
             if let f = failure as? PackRecipeFailure, f.cause == .survivors_unconfirmed { throw f }
