@@ -428,7 +428,7 @@ extension PacksHarness {
             let started = PackOwnerStartup.convergeSetupLayer(owner: owner, environment: ["BRIGLIA_RUNTIME_STARTUP_PACKS": "1"])
             _ = owner.waitForJob("lone", timeout: 60); _ = owner.waitForJob("side", timeout: 60)
             check("TM30", "start-up: Layer 1 (infra) packs converge with the setup layer; on-demand packs do not",
-                  !marked || Set(started) == ["lone", "side"], "\(marked) \(started)")
+                  (marked || !PythonPack.applies()) && (!marked || Set(started) == ["lone", "side"]), "\(marked) \(started)")
         }
     }
 
