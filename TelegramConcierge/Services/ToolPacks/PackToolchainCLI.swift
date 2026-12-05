@@ -306,10 +306,23 @@ enum PackToolchainCLI {
         return pending ? PackRun.exitInstalling : 0
     }
 
-    /// `pack_cancel` to the profile's assistant; with no assistant there is
-    /// nothing of its to cancel.
+    /// `pack_cancel` to the profile's assistant. Confirmed only by an answer
+    /// that says the jobs ended (round-4 review): no assistant (nothing was
+    /// sent) or one that does not know tool packs has nothing of its to
+    /// cancel; a lost answer, a timeout or an answer without `ended` is an
+    /// unconfirmed cancellation.
     static func cancelOwnerJobs(_ pack: String) -> (cancelled: [String], ended: Bool) {
-        guard let r = try? OwnerSocket.request(["type": "pack_cancel", "pack": pack], timeout: 30) else { return ([], true) }
-        return ((r["cancelled"] as? [String]) ?? [], (r["ended"] as? Bool) ?? true)
+        let r: [String: Any]
+        do {
+            r = try OwnerSocket.request(["type": "pack_cancel", "pack": pack], timeout: 30)
+        } catch OwnerSocket.Failure.unavailable {
+            return ([], true)
+        } catch OwnerSocket.Failure.nack(_) {
+            return ([], true)
+        } catch {
+            return (["(the running Briglia's answer was lost)"], false)
+        }
+        guard let ended = r["ended"] as? Bool else { return ((r["cancelled"] as? [String]) ?? [], false) }
+        return ((r["cancelled"] as? [String]) ?? [], ended)
     }
 }
