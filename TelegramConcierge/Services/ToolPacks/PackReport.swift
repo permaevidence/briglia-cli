@@ -7,6 +7,9 @@ struct PackFailureReport: Codable, Equatable, Sendable {
     enum Step: String, Codable, Sendable {
         case download, hash, unpack, dependency, selftest, disk, permission, refused
         case removal, admission
+        /// The official macOS apps (§26.3): signature and notarization
+        /// checks of the copied app, and its move into ~/Applications.
+        case verify, install
     }
     enum Cause: String, Codable, Sendable {
         case offline, http, timeout, network_blocked, hash_mismatch, hash_mismatch_repeated, archive_unsafe
@@ -15,6 +18,8 @@ struct PackFailureReport: Codable, Equatable, Sendable {
         case release_mismatch, assistant_not_running
         case lsreg_cleanup_failed, store_error
         case missing_system_tool, attach_unresolved
+        /// The official macOS apps (§26.3, §26.6).
+        case signature_invalid, notarization_unconfirmed, user_app_conflict, briglia_update_required, below_floor
     }
     var pack: String
     var name: String?

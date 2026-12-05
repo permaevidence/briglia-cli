@@ -21,6 +21,9 @@ enum MacCodeCheck {
         var bundleId: String? = nil
         var version: String? = nil
         var mainExecutable: String? = nil
+        /// The signing identifier (a disk image's, e.g.
+        /// `GoogleChrome-158.0.8127.108-GGRO`, is recorded at install).
+        var identifier: String? = nil
     }
 
     enum Depth {
@@ -62,7 +65,8 @@ enum MacCodeCheck {
         return Outcome(ok: true, status: status, message: "valid", cdhash: data.map { String(format: "%02x", $0) }.joined(),
                        bundleId: plist?["CFBundleIdentifier"] as? String,
                        version: plist?["CFBundleShortVersionString"] as? String,
-                       mainExecutable: (dict[kSecCodeInfoMainExecutable as String] as? URL)?.path)
+                       mainExecutable: (dict[kSecCodeInfoMainExecutable as String] as? URL)?.path,
+                       identifier: dict[kSecCodeInfoIdentifier as String] as? String)
     }
 
     static func uniqueHash(_ code: SecStaticCode) -> String? {

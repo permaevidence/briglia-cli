@@ -19,10 +19,13 @@ struct HTMLPDFResult: Codable, Equatable, Sendable {
     var cause: String?
     var detail: String?
     var at: Date?
+    /// "chrome" when no Chrome was installed and this render asked the
+    /// running assistant to install it (§26.3); the next render can use it.
+    var installRequested: String?
 
     enum CodingKeys: String, CodingKey {
         case ok, engine, reason, pdf, pages, limitations, error, cause, detail, at
-        case engineVersion = "engine_version"
+        case engineVersion = "engine_version", installRequested = "install_requested"
     }
 }
 
@@ -102,7 +105,13 @@ enum HTMLPDFRender {
         let destination = URL(fileURLWithPath: folder).appendingPathComponent(name)
         guard RuntimeFS.kind(destination.path) == .absent else { return fail("bad_request", "output_exists", output.path) }
         guard paper == "a4" || paper == "letter" else { return fail("bad_request", "paper", paper) }
-        let decision = decide(facts ?? self.facts())
+        let gathered = facts ?? self.facts()
+        let decision = decide(gathered)
+        // A task needs Chrome and none is installed: the assistant installs
+        // the official app (the chat says so first); this render goes on
+        // with WebKit or refuses as §27 says.
+        let requested = gathered.chrome == .notInstalled
+        if requested { MacAppInstallRequests.post(.chrome, reason: "html-pdf") }
         let run = FileManager.default.temporaryDirectory.appendingPathComponent("briglia-html-pdf-\(UUID().uuidString)", isDirectory: true)
         do { try PrivateStorage.ensureDirectory(run) } catch { return fail("render_failed", "run_folder", "\(error)") }
         defer { ChromeHTMLPDF.removeRunFolder(run) }
@@ -130,6 +139,7 @@ enum HTMLPDFRender {
             result = fail("render_failed", problem.cause, problem.detail, engine: result.engine, version: result.engineVersion, reason: result.reason)
         }
         result.at = Date()
+        if requested { result.installRequested = "chrome" }
         if result.ok || result.engine != nil || result.error == "render_isolation_unavailable" {
             try? PackFS.writeJSON(result, MacAppRecords.lastRender)
         }

@@ -62,12 +62,35 @@ struct PackDownloadFailure: Error, Equatable {
     var details: [String: String]
 }
 
+/// How many bytes a download may have. Every pack and the LibreOffice app
+/// are pinned to an exact size and hash; Google's moving Chrome download has
+/// neither (plan §26.3), only an allowed range: a declared length outside
+/// it is refused up front and bytes beyond its upper bound abort, both as
+/// `network_blocked` (a portal or proxy page, not tampering).
+enum PackDownloadSize: Equatable, Sendable {
+    case exact(Int64)
+    case range(ClosedRange<Int64>)
+
+    var upper: Int64 {
+        switch self { case .exact(let n): return n; case .range(let r): return r.upperBound }
+    }
+    func admits(_ n: Int64) -> Bool {
+        switch self { case .exact(let e): return n == e; case .range(let r): return r.contains(n) }
+    }
+    var isExact: Bool { if case .exact = self { return true }; return false }
+    var text: String {
+        switch self { case .exact(let n): return "\(n)"; case .range(let r): return "\(r.lowerBound)...\(r.upperBound)" }
+    }
+}
+
 /// One HTTP(S) fetch into a file, synchronous (the supervisor has no run
 /// loop of its own). Cancellation is polled.
 final class PackDownloader: NSObject, @unchecked Sendable {
     struct Progress { var bytes: Int64; var total: Int64 }
 
-    let expected: Int64
+    let size: PackDownloadSize
+    /// The exact size (every pack); for a range, its upper bound.
+    var expected: Int64 { size.upper }
     let destination: URL
     let shouldCancel: () -> Bool
     let onProgress: (Progress) -> Void
@@ -81,12 +104,21 @@ final class PackDownloader: NSObject, @unchecked Sendable {
     private var failure: PackDownloadFailure?
     private var redirect: String?
     private var status = 0
+    /// The length the server declared for this hop (-1: none).
+    private var declared: Int64 = -1
     private var done = DispatchSemaphore(value: 0)
 
-    init(expected: Int64, destination: URL, shouldCancel: @escaping () -> Bool, onProgress: @escaping (Progress) -> Void) {
-        self.expected = expected; self.destination = destination
+    convenience init(expected: Int64, destination: URL, shouldCancel: @escaping () -> Bool, onProgress: @escaping (Progress) -> Void) {
+        self.init(size: .exact(expected), destination: destination, shouldCancel: shouldCancel, onProgress: onProgress)
+    }
+
+    init(size: PackDownloadSize, destination: URL, shouldCancel: @escaping () -> Bool, onProgress: @escaping (Progress) -> Void) {
+        self.size = size; self.destination = destination
         self.shouldCancel = shouldCancel; self.onProgress = onProgress
     }
+
+    /// Bytes written by the last hop (the received file's size).
+    var receivedBytes: Int64 { lock.lock(); defer { lock.unlock() }; return received }
 
     /// https, or http to a loopback host in development builds (selftests).
     static func allowed(_ s: String) -> Bool {
@@ -97,7 +129,8 @@ final class PackDownloader: NSObject, @unchecked Sendable {
     }
 
     /// Fetches `url` (following up to 5 redirects by hand) and returns the
-    /// SHA-256 of exactly `expected` bytes.
+    /// SHA-256 of what was received: exactly the pinned size, or, for a
+    /// range, everything the server declared (or sent) within the range.
     func fetch(_ url: String) -> Result<String, PackDownloadFailure> {
         var current = url
         for _ in 0...Self.maxRedirects {
@@ -125,7 +158,7 @@ final class PackDownloader: NSObject, @unchecked Sendable {
         FileManager.default.createFile(atPath: destination.path, contents: nil, attributes: [.posixPermissions: 0o600])
         guard let h = FileHandle(forWritingAtPath: destination.path) else { throw PackStoreError("cannot write \(destination.lastPathComponent)") }
         handle = h
-        hasher = SHA256(); received = 0; failure = nil; redirect = nil; status = 0
+        hasher = SHA256(); received = 0; failure = nil; redirect = nil; status = 0; declared = -1
         done = DispatchSemaphore(value: 0)
     }
 
@@ -162,10 +195,18 @@ final class PackDownloader: NSObject, @unchecked Sendable {
         if cancelled { return .failed(.init(cause: .cancelled, transient: false, details: ["url": url.absoluteString])) }
         if let redirect { return .redirect(redirect) }
         if let failure { return .failed(failure) }
-        guard received == expected else {
+        // Complete only at exactly the pinned size, or, for a range, at the
+        // declared length (a close-delimited body must at least reach the
+        // lower bound; it can never exceed the upper one, see didReceive).
+        let complete: Bool
+        switch size {
+        case .exact(let e): complete = received == e
+        case .range(let r): complete = declared >= 0 ? received == declared : received >= r.lowerBound
+        }
+        guard complete else {
             return .failed(.init(cause: .http, transient: true,
-                                 details: ["url": url.absoluteString, "bytes_expected": "\(expected)", "bytes_received": "\(received)",
-                                           "network_error": "the connection ended early"]))
+                                 details: ["url": url.absoluteString, "bytes_expected": declared >= 0 ? "\(declared)" : size.text,
+                                           "bytes_received": "\(received)", "network_error": "the connection ended early"]))
         }
         return .finished(hasher.finalize().map { String(format: "%02x", $0) }.joined())
     }
@@ -225,12 +266,13 @@ extension PackDownloader: URLSessionDataDelegate, RoutedDataTaskDelegate {
             fail(.init(cause: .network_blocked, transient: false, details: d))
             completionHandler(.cancel); return
         }
-        let declared = response.expectedContentLength
-        if declared >= 0 && declared != expected {
-            d["bytes_expected"] = "\(expected)"; d["bytes_received"] = "0"; d["declared_length"] = "\(declared)"
+        let declaredLength = response.expectedContentLength
+        if declaredLength >= 0 && !size.admits(declaredLength) {
+            d["bytes_expected"] = size.text; d["bytes_received"] = "0"; d["declared_length"] = "\(declaredLength)"
             fail(.init(cause: .network_blocked, transient: false, details: d))
             completionHandler(.cancel); return
         }
+        declared = declaredLength
         completionHandler(.allow)
     }
 
@@ -238,10 +280,11 @@ extension PackDownloader: URLSessionDataDelegate, RoutedDataTaskDelegate {
         lock.lock()
         guard failure == nil, let handle else { lock.unlock(); dataTask.cancel(); return }
         received += Int64(data.count)
-        if received > expected {
+        if received > size.upper || (declared >= 0 && received > declared) {
             fail(.init(cause: .network_blocked, transient: false,
-                       details: ["url": dataTask.originalRequest?.url?.absoluteString ?? "", "bytes_expected": "\(expected)",
-                                 "bytes_received": "\(received)", "network_error": "more bytes than the pinned size"]))
+                       details: ["url": dataTask.originalRequest?.url?.absoluteString ?? "", "bytes_expected": declared >= 0 ? "\(declared)" : size.text,
+                                 "bytes_received": "\(received)",
+                                 "network_error": size.isExact ? "more bytes than the pinned size" : "more bytes than the allowed size"]))
             lock.unlock(); dataTask.cancel(); return
         }
         do { try handle.write(contentsOf: data) } catch {
@@ -249,7 +292,7 @@ extension PackDownloader: URLSessionDataDelegate, RoutedDataTaskDelegate {
             lock.unlock(); dataTask.cancel(); return
         }
         hasher.update(data: data)
-        let p = Progress(bytes: received, total: expected)
+        let p = Progress(bytes: received, total: declared >= 0 ? declared : size.upper)
         lock.unlock()
         onProgress(p)
     }

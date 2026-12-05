@@ -69,6 +69,8 @@ struct MacAppSeamFile: Codable, Equatable {
     var floors: [String: String]?
     /// Extra proven (engine, version, isolationConfigId) pairs (§26.4, §27.3).
     var proven: [HTMLPDFProven]?
+    /// Install folders and download sources (§26.3, B3).
+    var install: MacAppInstallSeam?
 }
 
 extension MacAppSpec: Codable {}

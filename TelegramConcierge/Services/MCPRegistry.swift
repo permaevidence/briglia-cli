@@ -37,7 +37,14 @@ actor MCPRegistry {
         let config: MCPServerConfig
         var failed: Bool
         var failureReason: String?
+        /// Managed Browse spawned (macOS) with no verified Google Chrome:
+        /// the first tool call installs it, then respawns this server
+        /// (toolchain plan §26.3).
+        var browseWithoutChrome = false
     }
+
+    /// One install-and-respawn per Browse server at a time; later calls join.
+    private var browseRepairs: [String: Task<String?, Never>] = [:]
 
     private var entries: [String: Entry] = [:]   // key = server name
     private var bootstrapTask: Task<Void, Never>?
@@ -192,9 +199,21 @@ actor MCPRegistry {
             let hint = alias.map { "use \($0)" } ?? "use the canonical alias from tool_search"
             return MCPToolCallResult(text: jsonError("Legacy MCP tool name '\(requested)' is no longer accepted — \(hint)"), images: [])
         }
-        guard let entry = entries[accepted.serverName], !entry.failed else {
+        guard var entry = entries[accepted.serverName], !entry.failed else {
             let reason = entries[accepted.serverName]?.failureReason ?? "not installed or not configured"
             return MCPToolCallResult(text: jsonError("MCP server '\(accepted.serverHandle)' unavailable (\(reason))"), images: [])
+        }
+        if entry.browseWithoutChrome {
+            // A task needs the browser and no verified Chrome exists: install
+            // the official app (announced once in chat), then respawn.
+            if let problem = await repairBrowse(accepted.serverName) {
+                return MCPToolCallResult(text: jsonError(problem), images: [])
+            }
+            guard let fresh = entries[accepted.serverName], !fresh.failed else {
+                let reason = entries[accepted.serverName]?.failureReason ?? "not installed or not configured"
+                return MCPToolCallResult(text: jsonError("MCP server '\(accepted.serverHandle)' unavailable (\(reason))"), images: [])
+            }
+            entry = fresh
         }
 
         // Parse arguments. Empty string → empty dict. Anything else must be a
@@ -215,6 +234,40 @@ actor MCPRegistry {
         } catch {
             return MCPToolCallResult(text: jsonError("MCP tool '\(accepted.alias)' failed: \(error)"), images: [])
         }
+    }
+
+    /// nil when the Browse server now runs with a verified Chrome; else the
+    /// error for the tool call. Concurrent calls join one repair.
+    private func repairBrowse(_ name: String) async -> String? {
+        if let running = browseRepairs[name] { return await running.value }
+        let task = Task { await self.performBrowseRepair(name) }
+        browseRepairs[name] = task
+        let r = await task.value
+        browseRepairs[name] = nil
+        return r
+    }
+
+    private func performBrowseRepair(_ name: String) async -> String? {
+        let r = await MacAppInstallOwner.shared.ensure(.chrome, reason: "browse")
+        guard r.outcome == .installed || r.outcome == .alreadyPresent else {
+            return "Browsing needs Google Chrome, which is not installed: \(MacAppInstaller.describe(r))"
+        }
+        guard let old = entries[name], old.browseWithoutChrome else { return nil }
+        MacAppDetector.invalidate(.chrome)
+        let startedIn = generation
+        entries.removeValue(forKey: name)
+        await old.client.shutdown()
+        let (_, fresh) = await spawnOne(config: old.config)
+        inFlight.removeValue(forKey: ObjectIdentifier(fresh.client))
+        guard startedIn == generation, !isShuttingDown else {
+            await fresh.client.shutdown()
+            return "the MCP servers were reloaded meanwhile; try again"
+        }
+        entries[name] = fresh
+        await rebuildSurface()
+        if fresh.failed { return "MCP server '\(name)' could not restart (\(fresh.failureReason ?? "unknown"))" }
+        if fresh.browseWithoutChrome { return "Google Chrome was installed but is not verified yet; try again" }
+        return nil
     }
 
     /// Status snapshot for settings UI / telemetry. Reports every configured
@@ -565,10 +618,12 @@ actor MCPRegistry {
         // Managed Browse on macOS: the verified browser is chosen here, at
         // spawn time, in the runtime environment only (toolchain plan §26.4);
         // the saved entry never changes.
+        var browseWithoutChrome = false
         if Self.isManagedBrowse(config) {
             let browse = await ManagedBrowseRuntime.spawnEnvironment()
             env = Self.managedBrowseEnvironment(base: env, runtime: browse.env)
-            if browse.detection != nil {
+            if let d = browse.detection {
+                browseWithoutChrome = d.selected == nil
                 DebugTelemetry.log(.toolStart, summary: "mcp browse: \(config.name)",
                                    detail: ManagedBrowseRuntime.describe(browse.detection))
             }
@@ -593,7 +648,8 @@ actor MCPRegistry {
                 summary: "mcp spawn ok: \(config.name)",
                 detail: "\(resolved.command) \(resolved.arguments.joined(separator: " "))"
             )
-            return (config.name, Entry(client: client, config: config, failed: false, failureReason: nil))
+            return (config.name, Entry(client: client, config: config, failed: false, failureReason: nil,
+                                       browseWithoutChrome: browseWithoutChrome))
         } catch {
             await client.shutdown()
             DebugTelemetry.log(

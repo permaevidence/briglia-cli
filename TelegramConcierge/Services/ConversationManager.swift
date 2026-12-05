@@ -1030,6 +1030,18 @@ class ConversationManager: ObservableObject {
                 return await self.sendAmbientOnce(message)
             }
             await BalanceMonitor.shared.start()
+            #if os(macOS)
+            // The official macOS apps (toolchain plan §26.3, §28.1): the one
+            // chat line before an install goes to the active chat; install
+            // requests from this assistant's child processes (HTML→PDF) are
+            // picked up here. M1c's ordered notice queue and app socket
+            // replace both hooks.
+            await MacAppInstallOwner.shared.setAnnouncer { [weak self] message in
+                guard let self else { return }
+                try? await self.sendText(message)
+            }
+            await MacAppInstallOwner.shared.startWatchingRequests()
+            #endif
         }
 
         if shouldResumePollingOnLaunch && hasRequiredPollingConfiguration() {

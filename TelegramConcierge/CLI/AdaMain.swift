@@ -31,6 +31,8 @@ struct AdaCLI: AsyncParsableCommand {
             switch CommandLine.arguments[1] {
             case "__pack-supervise": PackSupervisor.main(Array(CommandLine.arguments.dropFirst(2)))
             case "__pack-gate": PackGate.main(Array(CommandLine.arguments.dropFirst(2)))
+            // The official macOS apps' installer (toolchain plan §26.3).
+            case "__macapp-supervise": MacAppSupervisor.main(Array(CommandLine.arguments.dropFirst(2)))
             default: break
             }
         }
@@ -84,7 +86,7 @@ struct AdaCLI: AsyncParsableCommand {
                       UpgradeCheck.self, UpdateCheckOnceCommand.self, UpdateNoticeSendOnceCommand.self, UpdateNoticeSelftest.self, ReleaseSecurityParseCommand.self,
                       LocalToolsSelftest.self, TestSignAdvisoryCommand.self, AdvisoryListParseCommand.self,
                       LocalToolsInventoryCommand.self, LocalToolsCheckOnceCommand.self, LocalToolsVersionCompareCommand.self,
-                      RetiredIntegrationsSelftest.self, PrivateRuntimeSelftest.self, PacksSelftest.self, MacAppsSelftest.self, MacAppDetectCommand.self, HTMLPDFCommand.self,
+                      RetiredIntegrationsSelftest.self, PrivateRuntimeSelftest.self, PacksSelftest.self, MacAppsSelftest.self, MacAppDetectCommand.self, MacAppInstallCommand.self, HTMLPDFCommand.self,
                       ProfilesCommand.self, WorktreeCommand.self, BoardProbeCommand.self, Stage3ManagerCheckCommand.self, ProfileInitCommand.self, ProfileInfoCommand.self, ProfileIsolationSelftest.self,
                       ReleaseIdentityCommand.self, MultiAssistantSelftest.self, MindExportOfflineCommand.self, MemberProbeCommand.self, ManagedBotCommand.self, ManagedBotProbeCommand.self, Stage4Selftest.self, UpgradeReadinessCheckCommand.self, SharedLoginProbeCommand.self],
         defaultSubcommand: Chat.self
