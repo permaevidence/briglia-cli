@@ -646,6 +646,21 @@ extension MacAppsHarness {
                 let late = try? PackCancel.request(ref)
                 FileManager.default.createFile(atPath: gate.path, contents: Data())
                 _ = waitFor(90) { done.all.count == 1 }
+                let markerFail = MacAppsResults()
+                let gate2 = group.appendingPathComponent("pause-before-commit")
+                PacksFixture.forceRemove(target(.chrome))
+                Thread.detachNewThread { markerFail.add(self.installApp(.chrome, env: ["BRIGLIA_PACK_TEST_PAUSE": "macapp-before-commit:" + gate2.path])) }
+                let reached2 = waitFor(90) { RuntimeFS.kind(gate2.path + ".reached") != .absent }
+                try FileManager.default.createDirectory(at: MacAppInstallRef.committed(.chrome), withIntermediateDirectories: true)
+                FileManager.default.createFile(atPath: gate2.path, contents: Data())
+                _ = waitFor(90) { markerFail.all.count == 1 }
+                let failedCommit = markerFail.all.first
+                let nothingMoved = RuntimeFS.kind(target(.chrome).path) == .absent
+                try FileManager.default.removeItem(at: MacAppInstallRef.committed(.chrome))
+                let after = installApp(.chrome)
+                check("MI66", "cleanup: without a commit marker nothing is moved into place; the next request installs",
+                      reached2 && failedCommit?.outcome == .failed && nothingMoved && after.outcome == .installed && installLeftovers(.chrome).isEmpty,
+                      "\(failedCommit.map(describe) ?? "no result") moved \(!nothingMoved) \(describe(after)) \(installLeftovers(.chrome))")
                 check("MI65", "cleanup: a cancel request after the commit reads already_complete",
                       reached && late == .alreadyComplete(generation: 0) && done.all.first?.outcome == .installed
                         && installLeftovers(.chrome).isEmpty, "\(String(describing: late)) \(done.all.first.map(describe) ?? "no result")")

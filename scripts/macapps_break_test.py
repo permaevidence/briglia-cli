@@ -170,7 +170,10 @@ MUTATIONS = [
     ("Q94", "the attempt record ends before its cleanup", "MI64", "install round1 cleanup", SUP,
      [("        PackSeams.crash(\"macapp-after-commit\")\n", "        try? PackFS.unlinkFile(PackStorePaths.pinFile(ref, \"attempt.json\"))\n        PackSeams.crash(\"macapp-after-commit\")\n")]),
     ("Q95", "no commit marker for late cancel requests", "MI65", "install round1 cleanup", SUP,
-     [("        try? PackFS.write(Data(\"{}\".utf8), to: MacAppInstallRef.committed(app))\n", "")]),
+     [("            do { try PackFS.write(Data(\"{}\".utf8), to: marker) } catch {", "            do { _ = marker } catch {")]),
+    # B3 round-2 correction
+    ("Q96", "a failed commit marker is ignored and the app moved anyway", "MI66", "install round1 cleanup", SUP,
+     [("            do { try PackFS.write(Data(\"{}\".utf8), to: marker) } catch {", "            do { try? PackFS.write(Data(\"{}\".utf8), to: marker) } catch {")]),
 ]
 
 

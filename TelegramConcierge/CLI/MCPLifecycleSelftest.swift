@@ -520,6 +520,39 @@ struct MCPLifecycleSelftest: AsyncParsableCommand {
             for pid in liveChildren() { _ = Darwin.kill(pid, SIGKILL) }
         }
 
+        // §6b: a reload while the retiring server drains: nothing is spawned
+        // from the old configuration, and nothing is left unowned.
+        do {
+            let spawnLog = tempRoot.appendingPathComponent("stubborn6b.pids")
+            try JSONSerialization.data(withJSONObject: ["mcpServers": [
+                "stubborn": ["command": python, "args": [script.path, "stubborn", "ignore-term", spawnLog.path]]]], options: [.prettyPrinted])
+                .write(to: StoragePaths.configRoot.appendingPathComponent("mcp.json"))
+            await registry.reopenAfterExitShutdownForSelftest()
+            await registry.reloadFromDisk()
+            func spawned() -> Int { ((try? String(contentsOf: spawnLog, encoding: .utf8)) ?? "").split(separator: "\n").count }
+            let firstSpawns = spawned()
+            let respawn = Task { await registry.respawnServerForSelftest("stubborn") }
+            var draining = false
+            let by = Date().addingTimeInterval(3)
+            while Date() < by {
+                if await registry.drainingCount() == 1 { draining = true; break }
+                try? await Task.sleep(nanoseconds: 1_000_000)
+            }
+            try JSONSerialization.data(withJSONObject: ["mcpServers": [String: Any]()], options: [.prettyPrinted])
+                .write(to: StoragePaths.configRoot.appendingPathComponent("mcp.json"))
+            await registry.reloadFromDisk()
+            let outcome = await respawn.value
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            check("6.6 a reload during the respawn wins: no server is spawned from the old configuration",
+                  firstSpawns == 1 && draining && outcome != nil && spawned() == 1,
+                  "first \(firstSpawns) draining \(draining) outcome \(outcome ?? "nil") spawned \(spawned())")
+            let owned6b = await registry.ownedProcessIdentifiers()
+            let drained6b = await registry.drainingCount()
+            check("6.7 nothing owned, draining or alive afterwards", owned6b.isEmpty && drained6b == 0 && liveChildren().isEmpty,
+                  "owned \(owned6b) draining \(drained6b) kids \(liveChildren())")
+            for pid in liveChildren() { _ = Darwin.kill(pid, SIGKILL) }
+        }
+
         let stragglersAfterCleanup = (LeftoverChildSweep.snapshot() ?? []).filter { $0.ppid == getpid() && !$0.zombie }
         for pid in stragglersAfterCleanup.map(\.pid) { _ = Darwin.kill(pid, SIGKILL) }
 
@@ -680,6 +713,9 @@ struct MCPLifecycleSelftest: AsyncParsableCommand {
         stubborn = mode == "ignore-term"
         if stubborn:
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            if len(sys.argv) > 3:
+                with open(sys.argv[3], "a") as f:
+                    f.write(str(os.getpid()) + "\\n")
         if mode == "fork-detached":
             if os.fork() == 0:
                 os.setsid()
