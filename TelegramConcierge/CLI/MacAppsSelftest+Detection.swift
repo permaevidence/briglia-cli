@@ -130,6 +130,24 @@ extension MacAppsHarness {
             let d2 = MacAppDetector.detect(.chrome)
             check("MA28", "a name that is a file (or a link to one) is rejected", d2.rejected.contains { $0.reason.contains("not an application folder") }, "\(d2)")
         }
+        run("swap during detection") {
+            let staging = group.appendingPathComponent("staging", isDirectory: true)
+            let v2 = try MacAppsFixture.makeApp(in: staging, .chrome, version: "2.0.0.1")
+            try MacAppsFixture.makeApp(in: sysApps, .chrome, version: "1.0.0.1")
+            let target = sysApps.appendingPathComponent("Google Chrome.app")
+            let spec = MacAppSpec.compiled(.chrome)
+            let r = MacAppDetector.examine(.init(path: target.path, source: "applications"), spec: spec) {
+                let aside = self.group.appendingPathComponent("aside.app")
+                _ = rename(target.path, aside.path)
+                _ = rename(v2.path, target.path)
+            }
+            var stable = ""
+            if case .valid(let c) = MacAppDetector.examine(.init(path: target.path, source: "applications"), spec: spec) { stable = "\(c.version) \(c.cdhash)" }
+            if case .rejected(let rej) = r {
+                check("MA32", "an app swapped between the file reads and the signature check is rejected (never old version + new hash)",
+                      rej.reason.contains("changed during detection") && stable.hasPrefix("2.0.0.1 "), "\(rej) / now \(stable)")
+            } else { check("MA32", "an app swapped during detection is rejected", false, "\(r)") }
+        }
         run("versions") {
             let ok = MacAppVersion.parse("158.0.8127.108") == [158, 0, 8127, 108] && MacAppVersion.parse("26.8.3.1") == [26, 8, 3, 1]
             let bad = ["", "1..2", "1.2a", "-1", "1.2.3.4.5.6.7", "１.2"].allSatisfy { MacAppVersion.parse($0) == nil }
