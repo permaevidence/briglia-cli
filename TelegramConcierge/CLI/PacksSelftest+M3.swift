@@ -496,7 +496,7 @@ extension PacksHarness {
         check("TM31", "selftest child: its exit status, or 128 + the signal that ended it",
               SelftestChild.run("/bin/sh", ["-c", "exit 7"], env: [:]) == 7 && SelftestChild.run("/bin/sh", ["-c", "kill -9 $$"], env: [:]) == 137)
         let pidFile = group.appendingPathComponent("child.pid").path
-        func scenario(_ sig: Int32, mode: String = "plain") throws -> (parentStatus: Int32, childGone: Bool, groupLeader: Bool) {
+        func scenario(_ sig: Int32, mode: String = "plain") throws -> (parentStatus: Int32, childGone: Bool, groupLeader: Bool, childPid: pid_t, descGroup: pid_t) {
             unlink(pidFile)
             let p = Process()
             p.executableURL = URL(fileURLWithPath: selfPath)
@@ -513,11 +513,18 @@ extension PacksHarness {
                 return pid > 0
             }
             let leader = pid > 0 && getpgid(pid) == pid
+            var descGroup: pid_t = -1
+            if mode == "trap" {
+                _ = waitFor(5) { FileManager.default.fileExists(atPath: pidFile + ".desc") }
+                if let d = Int32((try? String(contentsOfFile: pidFile + ".desc", encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") {
+                    descGroup = getpgid(d)
+                }
+            }
             kill(p.processIdentifier, sig)
             p.waitUntilExit()
-            let gone = pid > 0 && waitFor(8) { kill(pid, 0) != 0 && errno == ESRCH }
+            let gone = pid > 0 && waitFor(8) { Self.goneOrZombie(pid) }
             if !gone && pid > 0 { kill(pid, SIGKILL) }
-            return (p.terminationStatus, gone, leader)
+            return (p.terminationStatus, gone, leader, pid, descGroup)
         }
         let killed = try scenario(SIGKILL)
         check("TM32", "selftest child: it leads its own process group and stops itself once its parent is SIGKILLed",
@@ -531,10 +538,25 @@ extension PacksHarness {
         unlink(pidFile + ".desc")
         let trap = try scenario(SIGKILL, mode: "trap")
         let desc = Int32((try? String(contentsOfFile: pidFile + ".desc", encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") ?? 0
-        let descGone = desc > 0 && waitFor(8) { kill(desc, 0) != 0 && errno == ESRCH }
+        let sameGroup = desc > 0 && trap.descGroup == trap.childPid
+        let descGone = desc > 0 && waitFor(8) { Self.goneOrZombie(desc) }
         if !descGone && desc > 0 { kill(desc, SIGKILL) }
         check("TM38", "selftest child: a same-group descendant that ignores TERM is stopped too (the child survives its own TERM to send the KILL)",
-              trap.childGone && descGone, "\(trap) desc \(desc) gone \(descGone)")
+              trap.childGone && descGone && sameGroup, "\(trap) desc \(desc) same group \(sameGroup) gone \(descGone)")
+    }
+}
+
+extension PacksHarness {
+    /// Gone, or a zombie nobody reaped yet (a container's PID 1 may not reap).
+    static func goneOrZombie(_ pid: pid_t) -> Bool {
+        if kill(pid, 0) != 0 && errno == ESRCH { return true }
+        #if os(Linux)
+        if let st = try? String(contentsOfFile: "/proc/\(pid)/stat", encoding: .utf8),
+           let close = st.lastIndex(of: ")"), st.index(close, offsetBy: 2) < st.endIndex {
+            return st[st.index(close, offsetBy: 2)] == "Z"
+        }
+        #endif
+        return false
     }
 }
 
@@ -563,10 +585,14 @@ extension PacksSelftestOps {
         } else {
             SelftestChild.watchParent()
             if mode == "trap" {
-                let p = Process()
-                p.executableURL = URL(fileURLWithPath: "/bin/sh")
-                p.arguments = ["-c", "trap '' TERM; echo $$ > '\(pidFile).desc'; while :; do sleep 1; done"]
-                try? p.run()
+                // posix_spawn without a process-group attribute: the descendant
+                // stays in this child's group (Foundation's Process would move it).
+                var pid: pid_t = 0
+                let words: [String] = ["/bin/sh", "-c", "trap '' TERM; echo $$ > '\(pidFile).desc'; while :; do sleep 1; done"]
+                let envWords: [String] = ["PATH=/usr/bin:/bin"]
+                let argv: [UnsafeMutablePointer<CChar>?] = words.map { strdup($0) } + [nil]
+                let envp: [UnsafeMutablePointer<CChar>?] = envWords.map { strdup($0) } + [nil]
+                _ = posix_spawn(&pid, "/bin/sh", nil, nil, argv, envp)
                 for _ in 0..<50 where !FileManager.default.fileExists(atPath: pidFile + ".desc") { usleep(100_000) }
             }
             try? Data("\(getpid())\n".utf8).write(to: URL(fileURLWithPath: pidFile))
