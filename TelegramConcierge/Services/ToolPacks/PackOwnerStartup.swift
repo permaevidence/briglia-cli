@@ -5,6 +5,9 @@ import Foundation
 /// Socket requests (`pack_request`, `pack_status`, `pack_invalidate`) from
 /// launchers, `briglia-toolchain`, the terminal install and setup-api.
 enum PackOwnerSocket {
+    /// A request handed to another thread (JSON values only).
+    struct Request: @unchecked Sendable { var type: String; var object: [String: Any] }
+
     static func handle(_ type: String, _ o: [String: Any], owner: PackOwner = .shared) -> [String: Any] {
         let pack = (o["pack"] as? String) ?? ""
         if type == "pack_invalidate" || type == "pack_cancel" {
@@ -12,7 +15,11 @@ enum PackOwnerSocket {
             var out: [String: Any] = ["state": "ok", "pack": pack]
             // `remove` first cancels the owner's jobs for the pack (and for
             // packs that need it), so none starts a supervisor afterwards.
-            if type == "pack_cancel", !pack.isEmpty { out["cancelled"] = owner.cancel(pack) }
+            if type == "pack_cancel", !pack.isEmpty {
+                let r = owner.cancelAndWait(pack)
+                out["cancelled"] = r.cancelled
+                out["ended"] = r.ended
+            }
             owner.invalidate(pack.isEmpty ? nil : pack)
             // A repair or removal elsewhere changes what this process
             // selects: its pinned/ record follows (round-1 review, R4).

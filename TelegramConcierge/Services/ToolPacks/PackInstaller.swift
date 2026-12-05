@@ -26,15 +26,25 @@ enum PackInstaller {
     /// cancelled by `remove`, round-1 review R2).
     static func ensure(_ id: String, table: PackPinTable, hints: [PackAddressHint] = [], retryRefusal: Bool = false,
                        binary: String? = nil, environment: [String: String]? = nil, shouldStop: () -> Bool = { false },
+                       hooks: LaunchHooks = LaunchHooks(),
                        onProgress: ((String, PackProgressRecord) -> Void)? = nil) -> PackInstallResult {
         var path = Set<String>(), done = Set<String>()
         return ensure(id, table: table, hints: hints, retryRefusal: retryRefusal, binary: binary, environment: environment,
-                      shouldStop: shouldStop, onProgress: onProgress, path: &path, done: &done)
+                      shouldStop: shouldStop, hooks: hooks, onProgress: onProgress, path: &path, done: &done)
+    }
+
+    /// What the owner hears around each supervisor launch: `willLaunch`
+    /// right before it (selftests pause there), `launched` with a way to
+    /// stop that supervisor (SIGTERM = its cancel), so a cancellation that
+    /// lands between the stop check and the launch still ends it.
+    struct LaunchHooks {
+        var willLaunch: (String) -> Void = { _ in }
+        var launched: (String, @escaping () -> Void) -> Void = { _, _ in }
     }
 
     // swiftlint:disable:next function_parameter_count
     private static func ensure(_ id: String, table: PackPinTable, hints: [PackAddressHint], retryRefusal: Bool, binary: String?,
-                               environment: [String: String]?, shouldStop: () -> Bool,
+                               environment: [String: String]?, shouldStop: () -> Bool, hooks: LaunchHooks,
                                onProgress: ((String, PackProgressRecord) -> Void)?,
                                path: inout Set<String>, done: inout Set<String>) -> PackInstallResult {
         guard let pin = table.pin(id) else {
@@ -46,7 +56,7 @@ enum PackInstaller {
         defer { path.remove(id) }
         for dep in pin.dependsOn where !done.contains(dep) {
             let r = ensure(dep, table: table, hints: hints, retryRefusal: false, binary: binary, environment: environment,
-                           shouldStop: shouldStop, onProgress: onProgress, path: &path, done: &done)
+                           shouldStop: shouldStop, hooks: hooks, onProgress: onProgress, path: &path, done: &done)
             guard r.outcome == .installed || r.outcome == .alreadyComplete else {
                 var rep = PackFailureReport.make(id, step: .dependency, cause: r.outcome == .cancelled ? .cancelled : .dependency_failed,
                                                  details: ["dependency": dep, "dependency_cause": r.report?.cause.rawValue ?? r.outcome.rawValue])
@@ -76,13 +86,15 @@ enum PackInstaller {
             return PackInstallResult(outcome: .cancelled, pack: id, report: .make(id, step: .download, cause: .cancelled,
                                                                                   details: ["reason": "the install was cancelled before it started"]))
         }
+        hooks.willLaunch(id)
         return install(id, table: table, hints: hints, retryRefusal: retryRefusal, binary: binary, environment: environment,
-                       onProgress: onProgress.map { cb in { cb(id, $0) } })
+                       launched: { hooks.launched(id, $0) }, onProgress: onProgress.map { cb in { cb(id, $0) } })
     }
 
     /// One supervisor child for one pack; blocks until it reports.
     static func install(_ id: String, table: PackPinTable, hints: [PackAddressHint] = [], retryRefusal: Bool = false,
                         repair: Bool = false, binary: String? = nil, environment: [String: String]? = nil,
+                        launched: ((@escaping () -> Void) -> Void)? = nil,
                         onProgress: ((PackProgressRecord) -> Void)? = nil) -> PackInstallResult {
         func failed(_ why: String) -> PackInstallResult {
             PackInstallResult(outcome: .failed, pack: id, report: .make(id, step: .download, cause: .store_error, details: ["reason": why]))
@@ -103,6 +115,7 @@ enum PackInstaller {
         p.standardError = FileHandle.nullDevice
         do { try p.run() } catch { return failed("could not start the installer: \(error.localizedDescription)") }
         try? input.fileHandleForWriting.write(contentsOf: line)
+        launched? { if p.isRunning { p.terminate() } }
         var result: PackInstallResult?
         var pending = Data()
         let dec = JSONDecoder()

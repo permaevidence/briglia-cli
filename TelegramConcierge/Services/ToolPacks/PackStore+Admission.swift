@@ -60,6 +60,7 @@ extension PackStore {
         guard let platform = table.platform else { return .notReady(id, .unsupported) }
         var out: [String: Resolved] = [:]
         var pending: [(pack: String, exact: PackGenRef?, from: String?)] = [(id, nil, nil)]
+        var distroSeen = Set<String>()
         func depFailed(_ pack: String, _ ref: PackPinRef?, _ why: String, from: String?) -> Resolution {
             .failed(.make(id, ref: ref, step: .dependency, cause: .dependency_failed,
                           details: ["dependency": pack, "needed_by": from ?? id, "reason": why],
@@ -79,7 +80,13 @@ extension PackStore {
                 let r = isReady(pack, table: table)
                 switch r {
                 case .ready(let sel, _): resolved = Resolved(pack: pack, sel: sel, exact: false)
-                case .distroReady: continue          // nothing of Briglia's to lock
+                case .distroReady:
+                    // Nothing of Briglia's to lock, but its own dependencies
+                    // are still part of the closure (round-2 review, R3).
+                    if distroSeen.insert(pack).inserted {
+                        for dep in pin.dependsOn { pending.append((dep, nil, pack)) }
+                    }
+                    continue
                 default:
                     return .notReady(pack, r)
                 }

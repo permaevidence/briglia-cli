@@ -83,6 +83,8 @@ final class PackOwner: @unchecked Sendable {
         /// Set by `cancel` (an explicit removal of the pack or of a pack in
         /// its closure): the job starts no further supervisor.
         var cancelled = false
+        /// Stops the supervisor this job launched last (SIGTERM = cancel).
+        var stopSupervisor: (() -> Void)?
         init(pack: String, origin: Origin, retryRefusal: Bool) { self.pack = pack; self.origin = origin; self.retryRefusal = retryRefusal }
     }
 
@@ -149,6 +151,9 @@ final class PackOwner: @unchecked Sendable {
         }
         lock.unlock()
         refreshLaunchersIfDue()
+        // A fresh read may show a selection another process changed: the
+        // record follows it (round-2 review, R4).
+        recordSelections()
         var r = readiness(pack)
         // The pack itself may be ready while a dependency is not (or the
         // closure conflicts): the launcher's admission needs the whole
@@ -203,11 +208,21 @@ final class PackOwner: @unchecked Sendable {
 
     /// What a waiting caller sees: the job's progress, or the readiness.
     func status(_ pack: String) -> Answer {
+        let cl = closure(of: pack)
         lock.lock()
         if let job = jobs[pack] { let a = installingAnswer(job); lock.unlock(); return a }
-        let f = lastFailure[pack]
+        // A dependency's own job or failure is this pack's too (round-2, R3).
+        if let (p, job) = cl.sorted().compactMap({ p in jobs[p].map { (p, $0) } }).first {
+            var a = installingAnswer(job)
+            a.pack = pack
+            a.phase = "\(a.phase ?? "starting") \(p)"
+            lock.unlock()
+            return a
+        }
+        let f = lastFailure[pack] ?? cl.sorted().compactMap { lastFailure[$0] }.first
         lock.unlock()
         invalidate(pack)
+        defer { recordSelections() }
         let r = readiness(pack)
         // Ready means the whole dependsOn closure is (round-1 review, R3):
         // a failed dependency is not masked by the pack's own generation.
@@ -323,14 +338,38 @@ final class PackOwner: @unchecked Sendable {
     /// cancel handshake. Returns the cancelled jobs' packs.
     @discardableResult
     func cancel(_ pack: String) -> [String] {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
         var out: [String] = []
+        var stops: [() -> Void] = []
         for (p, job) in jobs where p == pack || closure(of: p).contains(pack) {
             job.cancelled = true
+            if let s = job.stopSupervisor { stops.append(s) }
             out.append(p)
         }
+        lock.unlock()
+        // A supervisor already launched is cancelled too (round-2 review,
+        // R2): together with the check in `launched`, a cancellation can no
+        // longer slip between the stop check and the launch.
+        for s in stops { s() }
         return out.sorted()
     }
+
+    /// Cancels, then waits (bounded) until those jobs ended, so a removal
+    /// that follows finds no attempt still starting.
+    func cancelAndWait(_ pack: String, timeout: TimeInterval = 20) -> (cancelled: [String], ended: Bool) {
+        let c = cancel(pack)
+        let end = Date().addingTimeInterval(timeout)
+        var ended = true
+        for p in c where waitForJob(p, timeout: max(0, end.timeIntervalSinceNow)) == nil {
+            lock.lock(); let running = jobs[p] != nil; lock.unlock()
+            if running { ended = false }
+        }
+        return (c, ended)
+    }
+
+    /// Selftests: called right before a supervisor launch (after the stop
+    /// check), to pause a job exactly there.
+    var willLaunchHookForTesting: ((String) -> Void)?
 
     func closure(of pack: String) -> Set<String> {
         var seen = Set<String>(), todo = [pack]
@@ -364,8 +403,18 @@ final class PackOwner: @unchecked Sendable {
         }
         #endif
         lock.lock(); job.phase = "download"; lock.unlock()
+        var hooks = PackInstaller.LaunchHooks()
+        hooks.willLaunch = { [weak self] p in self?.willLaunchHookForTesting?(p) }
+        hooks.launched = { [weak self] _, stop in
+            guard let self else { stop(); return }
+            self.lock.lock()
+            job.stopSupervisor = stop
+            let cancelled = job.cancelled
+            self.lock.unlock()
+            if cancelled { stop() }
+        }
         let r = PackInstaller.ensure(job.pack, table: table, retryRefusal: job.retryRefusal, binary: binary, environment: environment,
-                                     shouldStop: { [weak self] in self?.isCancelled(job) ?? true },
+                                     shouldStop: { [weak self] in self?.isCancelled(job) ?? true }, hooks: hooks,
                                      onProgress: { [weak self] _, p in self?.progress(job, p) })
         #if os(macOS)
         if let activity { ProcessInfo.processInfo.endActivity(activity) }
@@ -402,19 +451,34 @@ final class PackOwner: @unchecked Sendable {
     /// there is nothing to record.
     func recordSelections() {
         guard let platform = table.platform, RuntimeFS.kind(PackStorePaths.root.path) != .absent else { return }
+        // Sampling, writing and remembering are one step (round-2 review,
+        // R4): a slower invocation can never write an older selection over
+        // a newer one, and what is remembered is what was written.
+        recordLock.lock(); defer { recordLock.unlock() }
         var sels: [String: PackStore.Selection] = [:]
         for pin in table.pins { if let s = PackStore.select(pin, platform: platform) { sels[pin.id] = s } }
         let now = sels.mapValues(\.gen)
-        lock.lock()
-        let same = recorded == now
-        recorded = now
-        lock.unlock()
-        guard !same else { return }
+        guard recorded != now else { return }
+        recordHookForTesting?()
         // Nothing selected any more (everything removed): the old record
-        // must not keep naming what this process no longer uses (R4).
-        if sels.isEmpty { PackStore.removeOwnPinnedRecord(); return }
-        try? PackStore.writePinnedRecord(table: table, selections: sels)
+        // must not keep naming what this process no longer uses.
+        if sels.isEmpty {
+            PackStore.removeOwnPinnedRecord()
+        } else {
+            guard (try? PackStore.writePinnedRecord(table: table, selections: sels)) != nil else { return }
+        }
+        recorded = now
     }
+
+    private let recordLock = NSLock()
+
+    /// Selftests: refresh as if nothing had been written yet.
+    func recordSelectionsForcedForTesting() {
+        recordLock.lock(); recorded = nil; recordLock.unlock()
+        recordSelections()
+    }
+    /// Selftests: runs between sampling and writing the record.
+    var recordHookForTesting: (() -> Void)?
 
     /// What this process last wrote to `pinned/` (nil: nothing yet).
     private var recorded: [String: PackGenRef]?

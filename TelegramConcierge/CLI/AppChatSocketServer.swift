@@ -642,10 +642,15 @@ final class AppChatSocketServer {
         // and the terminal install ask this assistant's pack owner. Answered
         // at once; the install runs on its own thread.
         case "pack_request", "pack_status", "pack_invalidate", "pack_cancel":
-            var event = PackOwnerSocket.handle(type, object)
-            event["type"] = "pack_result"
-            if let ref { event["ref"] = ref }
-            client.send(event)
+            // Off the main actor: `pack_cancel` waits (bounded) for the
+            // cancelled jobs to end.
+            let request = PackOwnerSocket.Request(type: type, object: object)
+            Thread.detachNewThread {
+                var event = PackOwnerSocket.handle(request.type, request.object)
+                event["type"] = "pack_result"
+                if let ref { event["ref"] = ref }
+                client.send(event)
+            }
 
         case "ping":
             var event: [String: Any] = ["type": "pong"]

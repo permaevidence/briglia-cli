@@ -273,9 +273,10 @@ enum PackToolchainCLI {
         // The assistant's jobs for this pack (or for packs that need it) are
         // cancelled first, also while they still wait (for a network, for a
         // dependency) and nothing is on disk yet (round-1 review, R2).
-        if !old, let r = try? OwnerSocket.request(["type": "pack_cancel", "pack": pack], timeout: 5),
+        if !old, let r = try? OwnerSocket.request(["type": "pack_cancel", "pack": pack], timeout: 30),
            let c = r["cancelled"] as? [String], !c.isEmpty {
-            emit("· cancelled the running Briglia's install of \(c.joined(separator: ", "))")
+            emit("· cancelled the running Briglia's install of \(c.joined(separator: ", "))"
+                 + ((r["ended"] as? Bool) == false ? " (it is still stopping; `briglia-toolchain status \(pack)` shows what is left)" : ""))
         }
         guard RuntimeFS.kind(PackStorePaths.packDir(pack).path) == .directory else {
             emit("Nothing of \(pack) is installed."); return 0
