@@ -28,10 +28,21 @@ struct PackGenStatus: Equatable {
     var bytes: Int64
 }
 
+/// A parked install attempt (§25.3 item 9): its disk-image attach is
+/// unresolved, so its record, generation, scratch and reservation stay.
+struct PackParkedStatus: Equatable {
+    var pin: String
+    var attemptId: String
+    /// `attaching`, `attached`, … from its attach state; "unreadable" when
+    /// the record or the state cannot be read.
+    var attachState: String
+}
+
 struct PackStoreStatus {
     var generations: [PackGenStatus]
     var reservations: [(name: String, record: PackReservation?)]
     var refusedPins: [String]
+    var parked: [PackParkedStatus] = []
 
     var oldBytes: Int64 { generations.filter { $0.cls == .old }.reduce(0) { $0 + $1.bytes } }
     /// One `/status` note above about 2 GB of old versions (§4.1, §10).
@@ -131,6 +142,21 @@ extension PackStore {
                 refused.append("\(pack)/\(name.dropLast(".refused".count))")
             }
         }
-        return PackStoreStatus(generations: gens, reservations: reservations(), refusedPins: refused)
+        var parked: [PackParkedStatus] = []
+        for pack in packIDs() {
+            for name in PackFS.names(in: PackStorePaths.packDir(pack)) where name.hasSuffix(".parked.d") {
+                let stem = String(name.dropLast(".parked.d".count))
+                guard let dash = stem.range(of: "-", options: .backwards) else { continue }
+                let ref = PackPinRef(pack: pack, version: String(stem[..<dash.lowerBound]), digest: String(stem[dash.upperBound...]))
+                let listing = PackRecovery.parkedListing(ref)
+                for r in listing.records {
+                    let state = (try? PackDiskImage.readState(PackRecovery.scratchDir(ref, attemptId: r.attemptId)))??.state.rawValue ?? "unreadable"
+                    parked.append(PackParkedStatus(pin: "\(pack)/\(stem)", attemptId: r.attemptId, attachState: state))
+                }
+                for id in listing.unreadableIds { parked.append(PackParkedStatus(pin: "\(pack)/\(stem)", attemptId: id, attachState: "unreadable")) }
+                if listing.listingFailed != nil { parked.append(PackParkedStatus(pin: "\(pack)/\(stem)", attemptId: "?", attachState: "unreadable")) }
+            }
+        }
+        return PackStoreStatus(generations: gens, reservations: reservations(), refusedPins: refused, parked: parked)
     }
 }

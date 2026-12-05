@@ -28,6 +28,16 @@ enum PackSeams {
         kill(getpid(), SIGKILL)
         while true { sleep(10) }
     }
+
+    /// `BRIGLIA_PACK_TEST_PAUSE=<point>:<file>` writes `<file>.reached` at
+    /// the named point, then waits (at most 60 s) until `<file>` exists.
+    static func pause(_ point: String) {
+        guard let v = env("BRIGLIA_PACK_TEST_PAUSE"), let colon = v.firstIndex(of: ":"), v[..<colon] == point else { return }
+        let file = String(v[v.index(after: colon)...])
+        FileManager.default.createFile(atPath: file + ".reached", contents: Data())
+        let end = Date().addingTimeInterval(60)
+        while Date() < end && !FileManager.default.fileExists(atPath: file) { usleep(50_000) }
+    }
 }
 
 struct PackStoreError: Error, CustomStringConvertible, LocalizedError {

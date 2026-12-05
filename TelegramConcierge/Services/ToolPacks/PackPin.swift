@@ -90,6 +90,9 @@ struct PackPin: Codable, Equatable, Sendable {
     var exposure: String = "briglia-output"
     var dependsOn: [String] = []
     var platforms: [String: PackPlatformPin] = [:]
+    /// The pre-publication self-test (§7.4); not part of the pin identity
+    /// (it checks the payload, it does not shape it).
+    var selfTest: PackSelfTestSpec?
 
     func platform(_ p: PackPlatform) -> PackPlatformPin? { platforms[p.rawValue] }
 

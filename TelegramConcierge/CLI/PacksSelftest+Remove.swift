@@ -53,10 +53,13 @@ extension PacksHarness {
             let unknown = PackStorePaths.packDir("alpha").appendingPathComponent("\(g3.pin.stem)-g99")
             try FileManager.default.createDirectory(at: unknown, withIntermediateDirectories: true)
             let r5 = PackStore.remove("alpha", oldOnly: false, table: table)
-            check("TC34", "removal never deletes a markerless folder (an unfinished install or an unknown folder)",
-                  RuntimeFS.kind(dir.path) == .directory && RuntimeFS.kind(unknown.path) == .directory
-                    && r5.items.filter { if case .leftInPlace = $0.outcome { return true }; return false }.count == 2
-                    && n == 4, "\(r5.items)")
+            // M1b: plain `remove` ends an install whose lock nobody holds through
+            // installer recovery, which may delete only the generation its own
+            // attempt record names; an unknown folder is still left alone.
+            check("TC34", "removal deletes no markerless folder itself: a dead install goes to recovery, an unknown folder stays",
+                  RuntimeFS.kind(dir.path) == .absent && RuntimeFS.kind(unknown.path) == .directory
+                    && r5.items.filter { if case .leftInPlace = $0.outcome { return true }; return false }.count == 1
+                    && r5.items.contains { $0.generation.hasSuffix("(install)") } && n == 4, "\(r5.items)")
         }
     }
 

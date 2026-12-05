@@ -40,6 +40,13 @@ extension PackStore {
     /// unfinished install belongs to installer recovery (M1b).
     static func remove(_ pack: String, oldOnly: Bool, table: PackPinTable) -> PackRemovalResult {
         var result = PackRemovalResult()
+        // Plain `remove` first ends every install of this pack: a live one
+        // through the cancel handshake (§6.4), a dead one through recovery
+        // under its lock (§4.1). `--old` never touches installs.
+        if !oldOnly {
+            result.items += endInstalls(pack)
+            PackRecovery.sweepStaleReservations(except: nil)
+        }
         let classes = classify(table: table).filter { $0.pack == pack }
         let venvs = derivedRecords()
         var allMarkers: [PackCompleteMarker] = []
@@ -124,5 +131,66 @@ extension PackStore {
             return refuse(.store_error, "\(error)")
         }
         return .removed(freedBytes: bytes)
+    }
+
+    /// Every pin of `pack` with an attempt record: live → cancelled and
+    /// waited for (≤ 15 s); dead → recovered under its install lock.
+    static func endInstalls(_ pack: String) -> [PackRemovalResult.Item] {
+        var items: [PackRemovalResult.Item] = []
+        var stems: [String] = []
+        for name in PackFS.names(in: PackStorePaths.packDir(pack)) {
+            for suffix in [".attempt.json", ".parked.d"] where name.hasSuffix(suffix) {
+                let stem = String(name.dropLast(suffix.count))
+                if !stems.contains(stem) { stems.append(stem) }
+            }
+        }
+        for stem in stems {
+            guard let dash = stem.range(of: "-", options: .backwards) else { continue }
+            let version = String(stem[..<dash.lowerBound]), pin32 = String(stem[dash.upperBound...])
+            guard PackPin.validVersion(version), pin32.count == 32 else { continue }
+            let ref = PackPinRef(pack: pack, version: version, digest: pin32)
+            let label = "\(stem) (install)"
+            func refused(_ cause: PackFailureReport.Cause, _ d: [String: String], _ action: String? = nil) -> PackRemovalResult.Item {
+                .init(pack: pack, generation: label, outcome: .refused(.make(pack, ref: ref, step: .removal, cause: cause, details: d,
+                                                                                  userAction: action, next: ["briglia-toolchain status \(pack)"])))
+            }
+            let gen = (try? PackStore.attempt(ref))??.generation
+            let outcome: PackCancel.WaitOutcome?
+            do { outcome = try PackCancel.cancelAndWait(ref) } catch {
+                items.append(refused(.store_error, ["reason": "\(error)"])); continue
+            }
+            switch outcome {
+            case .stopped?, .alreadyComplete?:
+                if outcome == .stopped { items.append(.init(pack: pack, generation: label, outcome: .removed(freedBytes: 0))) }
+                continue
+            case .stoppedRetained?:
+                items.append(refused(.attach_unresolved, ["reason": "the install stopped but its attempt was kept (an unresolved disk-image attach or a failed cleanup)"],
+                                     "An interrupted disk-image install may still be completing. Restarting the Mac resolves it."))
+                continue
+            case .survivorsUnconfirmed(let pids)?:
+                items.append(refused(.survivors_unconfirmed, ["pids": pids.map(String.init).joined(separator: " ")])); continue
+            case .pending(let last)?:
+                items.append(refused(.cancel_pending, ["last_ack": last])); continue
+            case nil:
+                break
+            }
+            // Not running: recover the dead attempt under its lock.
+            guard case .acquired(let lock) = PackInstallLock.acquire(ref, timeout: 0) else {
+                items.append(refused(.busy_in_use, ["reason": "an install of this version just started"])); continue
+            }
+            let rec = PackRecovery.recover(lock)
+            lock.release()
+            if var rep = rec.report {
+                rep.pack = pack
+                items.append(.init(pack: pack, generation: label, outcome: .refused(rep)))
+            } else if !rec.parkedUnresolved.isEmpty {
+                // Parked (or still parked): kept whole, never reported removed.
+                items.append(refused(.attach_unresolved, ["parked": rec.parkedUnresolved.joined(separator: "; ")],
+                                     "An interrupted disk-image install may still be completing. Restarting the Mac resolves it."))
+            } else if rec.discardedGeneration != nil || gen != nil {
+                items.append(.init(pack: pack, generation: label, outcome: .removed(freedBytes: 0)))
+            }
+        }
+        return items
     }
 }
