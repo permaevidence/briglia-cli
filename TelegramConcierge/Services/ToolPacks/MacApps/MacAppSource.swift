@@ -55,8 +55,12 @@ struct MacAppSource: Codable, Equatable, Sendable {
     /// Identifies this exact source (a refusal belongs to it, §7.3): a new
     /// LibreOffice pin starts with no refusal.
     var digest: String {
-        let parts = [app.rawValue, urls.joined(separator: " "), size.map(String.init) ?? "-", sha256 ?? "-",
-                     sizeMin.map(String.init) ?? "-", sizeMax.map(String.init) ?? "-", version ?? "-", imageRequirement ?? "-"]
+        // Typed one by one: Linux's type checker gives up on the single literal.
+        let sizeText: String = size.map { String($0) } ?? "-"
+        let minText: String = sizeMin.map { String($0) } ?? "-"
+        let maxText: String = sizeMax.map { String($0) } ?? "-"
+        let parts: [String] = [app.rawValue, urls.joined(separator: " "), sizeText, sha256 ?? "-",
+                               minText, maxText, version ?? "-", imageRequirement ?? "-"]
         return RuntimeFS.sha256(Data(parts.joined(separator: "\n").utf8))
     }
 

@@ -5,6 +5,9 @@ import Glibc
 import Darwin
 #endif
 
+// macOS only: every user (Chrome and WebKit HTML→PDF, the WebKit matrix
+// and their selftests) is macOS-only (plan §26.4, §27).
+#if os(macOS)
 /// Runs one program as the leader of a new process group, with stdin from
 /// /dev/null and stdout/stderr into files (no pipe can fill and stall it),
 /// bounded by a deadline after which the whole group is stopped (TERM, KILL
@@ -121,3 +124,4 @@ enum GroupProcess {
     /// `true` once the group has no member left.
     static func groupGone(_ pgid: pid_t) -> Bool { killpg(pgid, 0) != 0 && errno == ESRCH }
 }
+#endif

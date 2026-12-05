@@ -5,6 +5,9 @@ import Glibc
 import Darwin
 #endif
 
+// macOS only: every user (Chrome and WebKit HTML→PDF, the WebKit matrix
+// and their selftests) is macOS-only (plan §26.4, §27).
+#if os(macOS)
 /// A TCP (minimal HTTP) and UDP listener that counts every
 /// connection and datagram it receives. Used by the local isolation
 /// self-tests (§26.4 item 2) and their positive controls, and by selftests.
@@ -161,3 +164,4 @@ final class LoopbackCanary {
 
     deinit { stop() }
 }
+#endif
