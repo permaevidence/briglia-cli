@@ -448,7 +448,7 @@ MUTATIONS = [
        "        for (k, v) in cmd.envDefault { setenv(k, substituted(v), 1) }")]),
     ("P174", "a venv made through briglia-python not recorded", "TP42", "m2 python launcher", RUN,
      [("        if inv.pack == PythonPack.id, let dirs = PythonPack.venvTargets(inv.args) {", "        if inv.pack == PythonPack.id, let dirs = PythonPack.venvTargets(inv.args), dirs.isEmpty {")]),
-    ("P175", "a retired venv still serves briglia-python", "TP58", "m2 python legacy not retired", PYP,
+    ("P175", "a retired venv still serves briglia-python", "TP58b", "m2 python legacy not retired", PYP,
      [("    static func legacyBridgeAllowed() -> Bool { legacyRetiredAt() == nil && legacyReceipt()?.verifiedRecord != nil }",
        "    static func legacyBridgeAllowed() -> Bool { legacyReceipt()?.verifiedRecord != nil }")]),
     ("P176", "the venv retired before the pack is complete", "TP51", "m2 python legacy bridge", PYP,
@@ -508,8 +508,9 @@ MUTATIONS = [
     # --- M2 round 3 ---
     ("P199", "an unlistable interpreter folder counted as having no links", "TP42e", "m2 python launcher", REC,
      [("        } else {\n            linkUnknown = true\n        }\n        for name in names", "        } else {\n            names = []\n        }\n        for name in names")]),
-    ("P187", "`-c` code mistaken for the venv module", "TP1", "m2 python units", PYP,
-     [('                if c == "c" { return nil }                                         // -c code\n', "")]),
+    ("P187", "`-c` code read as an option value, so a later `-m venv` counts", "TP1", "m2 python units", PYP,
+     [('                if c == "c" { return nil }                                         // -c code\n',
+       '                if c == "c" { if chars.isEmpty { i += 1 }; chars = []; break }    // -c code\n')]),
 ]
 
 
