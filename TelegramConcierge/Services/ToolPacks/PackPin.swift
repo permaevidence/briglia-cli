@@ -69,15 +69,19 @@ struct PackCommand: Codable, Equatable, Sendable {
     var name: String
     var member: String
     var env: [String: String] = [:]
+    /// Set only when the variable is unset in the caller's environment
+    /// (the python wrapper's `SSL_CERT_FILE`, §4.2).
+    var envDefault: [String: String] = [:]
 
-    init(name: String, member: String, env: [String: String] = [:]) {
-        self.name = name; self.member = member; self.env = env
+    init(name: String, member: String, env: [String: String] = [:], envDefault: [String: String] = [:]) {
+        self.name = name; self.member = member; self.env = env; self.envDefault = envDefault
     }
     init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
         name = try c.decode(String.self, forKey: .name)
         member = try c.decode(String.self, forKey: .member)
         env = try c.decodeIfPresent([String: String].self, forKey: .env) ?? [:]
+        envDefault = try c.decodeIfPresent([String: String].self, forKey: .envDefault) ?? [:]
     }
 
     /// Launcher file names: plain, never a path or a dot file.
@@ -106,6 +110,10 @@ struct PackPlatformPin: Codable, Equatable, Sendable {
     var members: [PackMember] = []
     /// python only: SHA-256 of the embedded requirements.lock (§4.2).
     var lockSha256: String?
+    /// python only: the lock itself, compiled in. The installer re-hashes it
+    /// against `lockSha256` and passes only that copy to pip; the resource
+    /// bundle's mutable lock is never consulted for the pack.
+    var lockText: String?
     /// `distro` providers: every tool `PlatformBinary.find` must resolve (§6.2 item 5).
     var distroBinaries: [String] = []
     var acceptsPrevious: [PackPreviousPin] = []
@@ -124,6 +132,7 @@ struct PackPlatformPin: Codable, Equatable, Sendable {
         artifacts = try c.decodeIfPresent([PackArtifact].self, forKey: .artifacts) ?? []
         members = try c.decodeIfPresent([PackMember].self, forKey: .members) ?? []
         lockSha256 = try c.decodeIfPresent(String.self, forKey: .lockSha256)
+        lockText = try c.decodeIfPresent(String.self, forKey: .lockText)
         distroBinaries = try c.decodeIfPresent([String].self, forKey: .distroBinaries) ?? []
         acceptsPrevious = try c.decodeIfPresent([PackPreviousPin].self, forKey: .acceptsPrevious) ?? []
         commands = try c.decodeIfPresent([PackCommand].self, forKey: .commands) ?? []
@@ -225,8 +234,11 @@ struct PackPinTable: Sendable {
                 })
                 if !pp.distroBinaries.isEmpty { o["distroBinaries"] = .array(pp.distroBinaries.map { .string($0) }) }
                 if !pp.commands.isEmpty {
-                    o["commands"] = .array(pp.commands.map {
-                        .object(["name": .string($0.name), "member": .string($0.member), "env": .object($0.env.mapValues { .string($0) })])
+                    o["commands"] = .array(pp.commands.map { cmd in
+                        var e: [String: PackJSONValue] = ["name": .string(cmd.name), "member": .string(cmd.member),
+                                                          "env": .object(cmd.env.mapValues { .string($0) })]
+                        if !cmd.envDefault.isEmpty { e["envDefault"] = .object(cmd.envDefault.mapValues { .string($0) }) }
+                        return .object(e)
                     })
                 }
                 plats[p.rawValue] = .object(o)

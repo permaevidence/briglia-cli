@@ -78,8 +78,11 @@ enum ProfileBootstrap {
         case "toolchain":
             // Tool packs live in one store shared by every assistant (toolchain
             // plan §4.1): `toolchain <verb> <pack>` is fine from any profile.
-            if arguments.count >= 3 || (arguments.count == 2 && ["fix", "wait", "retry"].contains(arguments[1])) { return nil }
-            if arguments.count >= 2, arguments.dropFirst().contains(where: { $0 == "--packs" || $0 == "--json" }) { return nil }
+            // A `--` separator is not a word (`toolchain -- status` is the
+            // phone toolchain's status, still refused here).
+            let words = arguments.filter { $0 != "--" }
+            if words.count >= 3 || (words.count == 2 && ["fix", "wait", "retry"].contains(words[1])) { return nil }
+            if words.count >= 2, words.dropFirst().contains(where: { $0 == "--packs" || $0 == "--json" }) { return nil }
             return "The phone toolchain belongs to the default assistant; run `briglia toolchain …` without --profile."
         case "migrate", "__migrate-run", "__migrate-probe", "__migrate-gate":
             return "Migrations run only for the default assistant; run the command without --profile."

@@ -225,6 +225,8 @@ enum PythonRuntime {
     /// The package the menu's terminal job must install before the detached
     /// `briglia python-env install` can build (nil = none needed/possible).
     static func venvPackageNeededBlocking() -> String? {
+        // The python pack replaces the host interpreter's venv (toolchain §4.2).
+        if PythonPack.applies() { return nil }
         let s = selectBaseBlocking()
         guard s.base == nil, let mv = s.missingVenv else { return nil }
         return venvPackage(for: mv)
@@ -296,7 +298,9 @@ enum PythonRuntime {
     /// install` job: only when NO usable Python 3.11–3.<max> exists anywhere
     /// Briglia scans (Apple's 3.9 only, only a newer one, none). nil otherwise.
     static func homebrewPythonFormulaNeededBlocking() -> String? {
-        selectBaseBlocking().base == nil ? homebrewPythonFormula : nil
+        // Never Homebrew's Python where the python pack exists (toolchain §4.2, R1).
+        if PythonPack.applies() { return nil }
+        return selectBaseBlocking().base == nil ? homebrewPythonFormula : nil
     }
 
     /// Homebrew present (selftests: the fake installer, or forced absent).
@@ -314,6 +318,7 @@ enum PythonRuntime {
     /// (QuickSetupEnvironment.defaultToolchainJobs). Selftests never reach
     /// the real Homebrew: with the base-dir seam set, only the fake installs.
     static func canInstallPythonInteractively() -> Bool {
+        if PythonPack.applies() { return false }
         if ProcessInfo.processInfo.environment["BRIGLIA_PATH_FRONT"] != nil { return false }
         if RuntimeSeams.env("BRIGLIA_PYTHON_TEST_BREW_INSTALLER") == nil, RuntimeSeams.env("BRIGLIA_PYTHON_TEST_BASE_DIRS") != nil { return false }
         let terminal = RuntimeSeams.env("BRIGLIA_PYTHON_TEST_INTERACTIVE").map { $0 == "1" } ?? (isatty(STDIN_FILENO) == 1)
@@ -556,6 +561,10 @@ enum PythonRuntime {
     }
 
     static func ensureWrapper() throws {
+        // Where the python pack exists, `briglia-python` is its launcher
+        // (PackLaunchers), which also bridges to this venv until the pack is
+        // complete (toolchain §9 item 3).
+        if PythonPack.applies() { return }
         let bytes = Data(wrapperScript(brigliaPath: AgentMailService.brigliaPath()).utf8)
         if (try? Data(contentsOf: wrapperURL)) == bytes, FileManager.default.isExecutableFile(atPath: wrapperURL.path) { return }
         try RuntimeFS.ensureDir(RuntimePaths.binDir)
@@ -626,6 +635,8 @@ enum PythonRuntime {
 
     /// Doctor: the full tree check of the verified environment.
     static func doctorTreeLine() -> (ok: Bool, text: String)? {
+        // A venv the python pack retired is an old version, not a check.
+        if PythonPack.applies(), PythonPack.legacyRetiredAt() != nil { return nil }
         guard let v = ((try? RuntimeFS.readJSON(RuntimeReceipt.self, RuntimePaths.receipt(.python))) ?? nil)?.verifiedRecord else { return nil }
         if let why = verifyTree(v, RuntimePaths.dir(.python).appendingPathComponent(v.directory, isDirectory: true)) {
             return (false, "Briglia's Python environment: \(why) — run `briglia python-env install`")
@@ -694,6 +705,13 @@ enum PythonRuntime {
     /// builds; startup (`.auto`) only rebuilds an existing venv for a new lock
     /// or moves a machine that had set Python features up the old way.
     static func converge(trigger: RuntimeTrigger, progress: (@Sendable (String) -> Void)? = nil) async -> Status {
+        // Toolchain §4.2/§9: where the python pack exists, setup installs the
+        // pack and start-up never builds or rebuilds this venv (an existing
+        // one keeps serving until the pack is complete, then retires).
+        if PythonPack.applies() {
+            guard trigger == .install else { return .notSetUp }
+            return await PythonPack.installForSetup(progress: progress)
+        }
         var selection = await selectBase()
         // Debian/Ubuntu: the only supported python lacks python3.X-venv. An
         // explicit install run from a terminal installs exactly that package

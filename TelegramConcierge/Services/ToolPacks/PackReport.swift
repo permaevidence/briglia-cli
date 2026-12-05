@@ -15,6 +15,8 @@ struct PackFailureReport: Codable, Equatable, Sendable {
         case release_mismatch, assistant_not_running
         case lsreg_cleanup_failed, store_error
         case missing_system_tool, attach_unresolved
+        /// The python pack's offline pip or byte-code step failed (§4.2).
+        case package_install_failed
     }
     var pack: String
     var name: String?

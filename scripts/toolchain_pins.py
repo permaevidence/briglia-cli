@@ -45,7 +45,18 @@ SOURCE = ROOT / "packs" / "packs.json"
 OUT = ROOT / "TelegramConcierge" / "Services" / "ToolPacks" / "PackPins.generated.swift"
 PLATFORMS = ["macos-arm64", "linux-x64", "linux-arm64"]
 PROVIDERS = {"private", "distro", "unsupported"}
-KINDS = {"tar.gz", "zip", "dmg", "deb-tarball"}
+KINDS = {"tar.gz", "zip", "dmg", "deb-tarball", "wheel"}
+# The python pack (plan §4.2, M2): per platform, the uv target, the
+# platform tags pip on that platform accepts (best first, as pip ranks them),
+# and the ceiling those tags stop at (macOS 14 is Briglia's floor; glibc
+# 2.28 is below every supported Linux, M0 report §4).
+PY_TRIPLES = {
+    "macos-arm64": {"uv": "aarch64-apple-darwin", "macos": "14.0"},
+    "linux-arm64": {"uv": "aarch64-manylinux_2_28"},
+    "linux-x64": {"uv": "x86_64-manylinux_2_28"},
+}
+PY_MINOR = 14
+LOCK_MAGIC = "# briglia-python-pack-lock v1"
 RESERVED = {"pinned", "derived", "reservations", "tmp", "macapps"}
 
 
@@ -105,10 +116,19 @@ def table_digest(packs):
             if pp.get("distroBinaries"):
                 o["distroBinaries"] = list(pp["distroBinaries"])
             if pp.get("commands"):
-                o["commands"] = [{"name": c["name"], "member": c["member"], "env": dict(c.get("env", {}))} for c in pp["commands"]]
+                o["commands"] = [command_digest_entry(c) for c in pp["commands"]]
             plats[p] = o
         entries.append({"id": pack["id"], "version": pack["version"], "dependsOn": list(pack.get("dependsOn", [])), "platforms": plats})
     return sha256_hex(canonical({"format": 1, "pins": entries}).encode("utf-8"))
+
+
+def command_digest_entry(c):
+    """One command as PackPinTable.digest spells it: `envDefault` (set only
+    when the variable is unset) appears only when non-empty."""
+    o = {"name": c["name"], "member": c["member"], "env": dict(c.get("env", {}))}
+    if c.get("envDefault"):
+        o["envDefault"] = dict(c["envDefault"])
+    return o
 
 
 # MARK: validation
@@ -159,9 +179,11 @@ def validate(src, need_recorded):
                 if n in names_seen and p == "macos-arm64":
                     problems.append(f"{pid}: command {n} listed twice")
                 names_seen.add(n)
-                for k in c.get("env", {}):
+                for k in list(c.get("env", {})) + list(c.get("envDefault", {})):
                     if not k.replace("_", "").isalnum() or not k.isupper():
                         problems.append(f"{pid}/{p}: environment name {k!r}")
+                if set(c.get("env", {})) & set(c.get("envDefault", {})):
+                    problems.append(f"{pid}/{p}: command {n} sets a variable both always and only-when-unset")
             if prov != "private":
                 if pp.get("artifacts") or pp.get("commands"):
                     problems.append(f"{pid}/{p}: only private providers carry artifacts or commands")
@@ -174,8 +196,19 @@ def validate(src, need_recorded):
                     problems.append(f"{pid}/{p}: artifact kind {a.get('kind')!r}")
                 if not a.get("urls") or any(not u.startswith("https://") for u in a["urls"]):
                     problems.append(f"{pid}/{p}: artifact addresses must be https")
-                if not a.get("extract"):
+                if a.get("kind") == "wheel":
+                    # A wheel is handed to pip as a file, never extracted:
+                    # no extract map, a plain wheel file name, and a lock.
+                    if a.get("extract"):
+                        problems.append(f"{pid}/{p}: wheel {a.get('name')} must not have an extract map")
+                    if not wheel_name_ok(a.get("name", "")):
+                        problems.append(f"{pid}/{p}: {a.get('name')!r} is not a plain wheel file name")
+                    if not pp.get("lockFile"):
+                        problems.append(f"{pid}/{p}: wheels need a lock (lockFile)")
+                elif not a.get("extract"):
                     problems.append(f"{pid}/{p}: artifact {a.get('name')} has no extract map")
+            if pp.get("lockFile") or pp.get("lockSha256"):
+                problems += lock_problems(pid, p, pp, need_recorded)
                 if need_recorded and (len(a.get("sha256", "")) != 64 or not a.get("size") or not a.get("upstreamCheck")):
                     problems.append(f"{pid}/{p}: artifact {a.get('name')} is not recorded (run --bump {pid})")
             if need_recorded:
@@ -189,6 +222,71 @@ def validate(src, need_recorded):
                     if pid != "python" and (m is None or m["type"] != "file"):
                         problems.append(f"{pid}/{p}: command {c['name']} names {c['member']}, which is not a file member")
     return problems
+
+
+def wheel_name_ok(name):
+    parts = name[:-4].split("-") if name.endswith(".whl") else []
+    return (len(parts) in (5, 6) and all(parts) and "/" not in name and not name.startswith(".")
+            and all(c.isascii() and (c.isalnum() or c in "._+-!") for c in name))
+
+
+def parse_lock(text):
+    """[(normalised name, version, sha256)] of a pack lock; raises ValueError."""
+    lines = text.split("\n")
+    if not lines or lines[0] != LOCK_MAGIC:
+        raise ValueError("the lock does not start with " + LOCK_MAGIC)
+    out = []
+    for line in lines[1:]:
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(" ")
+        if len(parts) != 2 or "==" not in parts[0] or not parts[1].startswith("--hash=sha256:"):
+            raise ValueError(f"lock line {line!r} is not `name==version --hash=sha256:<hex>`")
+        name, version = parts[0].split("==", 1)
+        h = parts[1][len("--hash=sha256:"):]
+        if len(h) != 64 or any(c not in "0123456789abcdef" for c in h) or not name or not version:
+            raise ValueError(f"lock line {line!r} is malformed")
+        out.append((norm_name(name), version, h))
+    if len({n for n, _, _ in out}) != len(out):
+        raise ValueError("the lock names a package twice")
+    return out
+
+
+def norm_name(n):
+    import re
+    return re.sub(r"[-_.]+", "-", n).lower()
+
+
+def wheel_identity(name):
+    """(normalised distribution name, version) of a wheel file name."""
+    parts = name[:-4].split("-")
+    return norm_name(parts[0]), parts[1]
+
+
+def lock_text(pp):
+    return (ROOT / pp["lockFile"]).read_text(encoding="utf-8")
+
+
+def lock_problems(pid, p, pp, need_recorded):
+    """The lock binds exactly the wheel artifacts: one line per wheel, the
+    same name, version and SHA-256; its file hash is the recorded one."""
+    out = []
+    lf = pp.get("lockFile")
+    if not lf or not safe_relative(lf) or not (ROOT / lf).is_file():
+        return [f"{pid}/{p}: lockFile {lf!r} is missing"]
+    text = lock_text(pp)
+    if need_recorded and sha256_hex(text.encode("utf-8")) != pp.get("lockSha256"):
+        out.append(f"{pid}/{p}: {lf} does not match its recorded lockSha256 (run --bump {pid})")
+    try:
+        rows = parse_lock(text)
+    except ValueError as e:
+        return out + [f"{pid}/{p}: {e}"]
+    wheels = [a for a in pp.get("artifacts", []) if a.get("kind") == "wheel"]
+    if need_recorded:
+        want = sorted((wheel_identity(a["name"])[0], wheel_identity(a["name"])[1], a.get("sha256", "")) for a in wheels)
+        if sorted(rows) != want:
+            out.append(f"{pid}/{p}: the lock and the wheel artifacts disagree (run --bump {pid})")
+    return out
 
 
 # MARK: the generated Swift file
@@ -216,12 +314,23 @@ def swift_pin(pack):
             "members": [{k: v for k, v in m.items() if v is not None} for m in pp.get("members", [])],
             "distroBinaries": pp.get("distroBinaries", []),
             "acceptsPrevious": pp.get("acceptsPrevious", []),
-            "commands": [{"name": c["name"], "member": c["member"], "env": c.get("env", {})} for c in pp.get("commands", [])],
+            "commands": [swift_command(c) for c in pp.get("commands", [])],
         }
         if pp.get("lockSha256"):
             o["lockSha256"] = pp["lockSha256"]
+        if pp.get("lockFile"):
+            # The lock itself is compiled in (§4.2): the installer re-hashes
+            # this text against lockSha256 and passes only that copy to pip.
+            o["lockText"] = lock_text(pp)
         out["platforms"][p] = o
     return out
+
+
+def swift_command(c):
+    o = {"name": c["name"], "member": c["member"], "env": c.get("env", {})}
+    if c.get("envDefault"):
+        o["envDefault"] = c["envDefault"]
+    return o
 
 
 def render(src):
@@ -230,8 +339,8 @@ def render(src):
     body = canonical(pins)
     digests = {p["id"]: {pl: pin_digest(p, pl) for pl in PLATFORMS if p["platforms"].get(pl, {}).get("provider") == "private"} for p in packs}
     for text in (body, canonical(digests)):
-        if '"#' in text:
-            die("the pin JSON contains the sequence \"#, which the raw string literal cannot hold")
+        if '"##' in text:
+            die("the pin JSON contains the sequence \"##, which the raw string literal cannot hold")
     return (
         "// Generated by scripts/toolchain_pins.py --generate from packs/packs.json.\n"
         "// Do not edit: CI runs `toolchain_pins.py --check` and fails on any difference.\n"
@@ -242,8 +351,8 @@ def render(src):
         f"    /// `PackPinTable.digest` of this table, as Python computed it.\n"
         f"    static let tableDigest = \"{table_digest(packs)}\"\n"
         f"    /// Every private pin's identity digest, as Python computed it.\n"
-        f"    static let pinDigestsJSON = #\"{canonical(digests)}\"#\n"
-        f"    static let pinsJSON = #\"{body}\"#\n"
+        f"    static let pinDigestsJSON = ##\"{canonical(digests)}\"##\n"
+        f"    static let pinsJSON = ##\"{body}\"##\n"
         "}\n"
     )
 
@@ -436,6 +545,162 @@ def bump(src, pack_id, cache_dir, allow_tofu):
         print(f"  {p}: {len(pp['members'])} members, installed {pp['installedBytes']} B, peak {pp['peakBytes']} B")
 
 
+# MARK: bump of the python pack (plan §4.2, M2)
+
+def supported_tags(platform):
+    """{(python tag, abi tag, platform tag): rank} as pip on `platform`
+    with CPython 3.14 ranks them (packaging.tags order: cpython tags, then
+    the compatible tags), stopping at the PY_TRIPLES ceiling. Lower is better."""
+    if platform == "macos-arm64":
+        plats = []
+        for major in range(14, 10, -1):
+            plats += [f"macosx_{major}_0_arm64", f"macosx_{major}_0_universal2"]
+        plats += [f"macosx_10_{minor}_universal2" for minor in range(16, 3, -1)]
+    else:
+        arch = "aarch64" if platform == "linux-arm64" else "x86_64"
+        plats = []
+        for g in range(28, 16 if arch == "aarch64" else 4, -1):
+            plats.append(f"manylinux_2_{g}_{arch}")
+            legacy = {17: "manylinux2014", 12: "manylinux2010", 5: "manylinux1"}.get(g)
+            if legacy and (arch == "x86_64" or g == 17):
+                plats.append(f"{legacy}_{arch}")
+    cp = f"cp3{PY_MINOR}"
+    tags = []
+    for abi in (cp, "abi3", "none"):
+        tags += [(cp, abi, pl) for pl in plats]
+    for minor in range(PY_MINOR - 1, 1, -1):
+        tags += [(f"cp3{minor}", "abi3", pl) for pl in plats]
+    pys = [f"py3{PY_MINOR}", "py3"] + [f"py3{m}" for m in range(PY_MINOR - 1, -1, -1)]
+    for py in pys:
+        tags += [(py, "none", pl) for pl in plats]
+    tags.append((cp, "none", "any"))
+    tags += [(py, "none", "any") for py in pys]
+    out = {}
+    for i, t in enumerate(tags):
+        out.setdefault(t, i)
+    return out
+
+
+def wheel_rank(platform, filename, _cache={}):
+    """pip's preference for this wheel on `platform` (lower is better), or
+    None when pip there would not install it (free-threaded, too new, other OS)."""
+    if not wheel_name_ok(filename):
+        return None
+    if platform not in _cache:
+        _cache[platform] = supported_tags(platform)
+    table = _cache[platform]
+    pyt, abit, platt = filename[:-4].split("-")[-3:]
+    ranks = [table[(a, b, c)] for a in pyt.split(".") for b in abit.split(".") for c in platt.split(".") if (a, b, c) in table]
+    return min(ranks) if ranks else None
+
+
+def bump_python(pack, cache_dir, run=None, pypi=None):
+    """Resolves the lock per platform with uv, picks each platform's wheel
+    exactly as pip there would, downloads it and checks it against PyPI's
+    published SHA-256, then records the interpreter archive, the wheels (as
+    artifacts), the lock file and its hash, and the estimated sizes."""
+    import re
+    import subprocess
+    run = run or (lambda cmd, env: subprocess.run(cmd, env=env, capture_output=True, text=True, check=True).stdout)
+    pypi = pypi or (lambda n, v: json.load(urllib.request.urlopen(urllib.request.Request(
+        f"https://pypi.org/pypi/{n}/{v}/json", headers={"User-Agent": "briglia-toolchain-pins"}), timeout=60)))
+    cfg = pack["python"]
+    req = ROOT / cfg["requirements"]
+    req_sha = sha256_hex(req.read_bytes())
+    uv_version = run(["uv", "--version"], dict(os.environ)).strip()
+    ucache = {}
+    for p in PLATFORMS:
+        pp = pack["platforms"].get(p)
+        if not pp or pp["provider"] != "private":
+            continue
+        tri = PY_TRIPLES[p]
+        interp = [a for a in pp["artifacts"] if a["kind"] != "wheel"]
+        if len(interp) != 1 or interp[0]["kind"] != "tar.gz":
+            die(f"python/{p}: exactly one interpreter tar.gz artifact is expected")
+        a = interp[0]
+        path = Path(cache_dir) / a["name"]
+        if not path.exists():
+            print(f"  fetching {a['urls'][0]}")
+            fetch(a["urls"][0], path)
+        blob = path.read_bytes()
+        digest = sha256_hex(blob)
+        expected, how = upstream_value(pack, a, ucache)
+        ok, how = upstream_decision(pack.get("upstream", {}).get("type"), expected, digest, how, False)
+        if not ok:
+            die(f"{a['name']}: {how}")
+        a["sha256"], a["size"], a["upstreamCheck"] = digest, len(blob), how
+        placed = members_of(a, list_archive("tar.gz", blob))
+        interp_bytes = sum(m.get("size", 0) for m in placed.values())
+        stdlib_py = sum(m.get("size", 0) for k, m in placed.items()
+                        if k.startswith(f"python/lib/python3.{PY_MINOR}/") and k.endswith(".py"))
+        print(f"  {a['name']}: {digest} ({len(blob)} B) — {how}")
+        cmd = ["uv", "pip", "compile", str(req), "--python-version", f"3.{PY_MINOR}", "--python-platform", tri["uv"],
+               "--only-binary", ":all:", "--no-header", "--no-annotate", "--exclude-newer", cfg["excludeNewer"], "--refresh", "-q"]
+        env = dict(os.environ)
+        if tri.get("macos"):
+            env["MACOSX_DEPLOYMENT_TARGET"] = tri["macos"]
+        resolved = []
+        for line in run(cmd, env).splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            m = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s;]+)$", line)
+            if not m:
+                die(f"python/{p}: unexpected uv output line {line!r}")
+            resolved.append((norm_name(m.group(1)), m.group(2)))
+        wheels, rows = [], []
+        wheel_unc = wheel_py = 0
+        for n, v in sorted(resolved):
+            meta = pypi(n, v)
+            cands = []
+            for f in meta.get("urls", []):
+                if f.get("packagetype") != "bdist_wheel" or f.get("yanked"):
+                    continue
+                r = wheel_rank(p, f["filename"])
+                if r is not None:
+                    cands.append((r, f["filename"], f))
+            if not cands:
+                die(f"python/{p}: {n}=={v} has no wheel pip on {p} would install")
+            f = min(cands, key=lambda c: (c[0], c[1]))[2]
+            wpath = Path(cache_dir) / f["filename"]
+            if not wpath.exists():
+                fetch(f["url"], wpath)
+            wblob = wpath.read_bytes()
+            wd = sha256_hex(wblob)
+            if wd != f["digests"]["sha256"] or len(wblob) != f["size"]:
+                die(f"{f['filename']}: SHA-256 or size differs from PyPI's published values")
+            if wheel_identity(f["filename"]) != (n, v) and wheel_identity(f["filename"])[0] != n:
+                die(f"{f['filename']} does not carry {n}=={v}")
+            with zipfile.ZipFile(io.BytesIO(wblob)) as z:
+                for i in z.infolist():
+                    wheel_unc += i.file_size
+                    if i.filename.endswith(".py"):
+                        wheel_py += i.file_size
+            wheels.append({"name": f["filename"], "urls": [f["url"]], "kind": "wheel", "extract": [],
+                           "sha256": wd, "size": len(wblob), "upstreamCheck": "PyPI published SHA-256 and size"})
+            rows.append(f"{wheel_identity(f['filename'])[0]}=={wheel_identity(f['filename'])[1]} --hash=sha256:{wd}")
+            print(f"  {p}: {f['filename']}")
+        header = [LOCK_MAGIC,
+                  f"# platform: {p} ({tri['uv']}{', macOS ' + tri['macos'] if tri.get('macos') else ''}), CPython 3.{PY_MINOR}",
+                  f"# input: {cfg['requirements']} sha256 {req_sha}",
+                  f"# resolved by: {uv_version} pip compile --python-version 3.{PY_MINOR} --python-platform {tri['uv']} "
+                  f"--only-binary :all: --exclude-newer {cfg['excludeNewer']}",
+                  "# one wheel per package: the one pip on this platform prefers, fetched by Briglia and installed offline"]
+        text = "\n".join(header + rows) + "\n"
+        lock_path = f"packs/python/{p}.lock"
+        (ROOT / lock_path).write_text(text, encoding="utf-8")
+        pp["lockFile"], pp["lockSha256"] = lock_path, sha256_hex(text.encode("utf-8"))
+        pp["artifacts"] = [a] + wheels
+        pp["members"] = []
+        # Members are recorded at install (§4.2); sizes are estimated from
+        # the archives: the interpreter, the unpacked wheels, their byte code
+        # (≈ 1.4 × their .py) and the compiled standard library (≈ 0.7 × its
+        # .py), measured on macOS arm64 2026-12-05 (M2 calibration).
+        pp["installedBytes"] = interp_bytes + wheel_unc + int(1.4 * wheel_py) + int(0.7 * stdlib_py) + (1 << 20)
+        pp["peakBytes"] = pp["installedBytes"] + sum(x["size"] for x in pp["artifacts"]) + (32 << 20)
+        print(f"  {p}: {len(wheels)} wheels, lock {pp['lockSha256'][:16]}…, installed ≈ {pp['installedBytes']} B, peak ≈ {pp['peakBytes']} B")
+
+
 # MARK: self-test (offline)
 
 def self_test():
@@ -482,8 +747,52 @@ def self_test():
     ok, how = upstream_decision("none", None, "a" * 64, "none", True)
     check("trust on first fetch only for upstream none, and disclosed", ok and "TRUST ON FIRST FETCH" in how
           and upstream_decision("none", None, "a" * 64, "none", False)[0] is False)
+    # The python pack (M2): pip's wheel choice per platform, the lock.
+    wr = wheel_rank
+    check("wheel choice: cp314 macOS arm64 and universal2 wheels fit macOS 14; newer macOS, free-threaded and other CPUs do not",
+          wr("macos-arm64", "a-1-cp314-cp314-macosx_11_0_arm64.whl") is not None
+          and wr("macos-arm64", "a-1-cp314-cp314-macosx_10_15_universal2.whl") is not None
+          and wr("macos-arm64", "a-1-cp314-cp314-macosx_15_0_arm64.whl") is None
+          and wr("macos-arm64", "a-1-cp314-cp314t-macosx_11_0_arm64.whl") is None
+          and wr("macos-arm64", "a-1-cp314-cp314-macosx_11_0_x86_64.whl") is None)
+    check("wheel choice: manylinux up to glibc 2.28 on the right CPU; musl and newer glibc refused",
+          wr("linux-arm64", "a-1-cp314-cp314-manylinux_2_28_aarch64.whl") is not None
+          and wr("linux-arm64", "a-1-cp314-cp314-manylinux2014_aarch64.manylinux_2_17_aarch64.whl") is not None
+          and wr("linux-arm64", "a-1-cp314-cp314-manylinux_2_31_aarch64.whl") is None
+          and wr("linux-arm64", "a-1-cp314-cp314-musllinux_1_2_aarch64.whl") is None
+          and wr("linux-x64", "a-1-cp314-cp314-manylinux_2_28_aarch64.whl") is None
+          and wr("linux-x64", "a-1-cp39-abi3-manylinux1_x86_64.whl") is not None)
+    check("wheel choice: pip's order (the CPU-specific cp314 build before abi3, before pure Python)",
+          wr("linux-x64", "a-1-cp314-cp314-manylinux_2_17_x86_64.whl") < wr("linux-x64", "a-1-cp312-abi3-manylinux_2_28_x86_64.whl")
+          < wr("linux-x64", "a-1-py3-none-any.whl"))
+    lock = LOCK_MAGIC + "\n# x\nfoo_bar==1.0 --hash=sha256:" + "a" * 64 + "\n"
+    check("lock: rows parse with normalised names", parse_lock(lock) == [("foo-bar", "1.0", "a" * 64)])
+    for bad_lock in ("# other\n", lock + "foo-bar==2 --hash=sha256:" + "b" * 64 + "\n", lock.replace("a" * 64, "z" * 64)):
+        try:
+            parse_lock(bad_lock)
+            ok = False
+        except ValueError:
+            ok = True
+        check("lock: a missing magic line, a duplicate name or a malformed hash is refused", ok)
+    check("wheel names: plain only", wheel_name_ok("a-1-py3-none-any.whl") and not wheel_name_ok("../a-1-py3-none-any.whl")
+          and not wheel_name_ok("a-1-any.whl"))
     src = json.loads(SOURCE.read_text())
     check("packs.json validates and is fully recorded", validate(src, True) == [])
+    tampered = json.loads(json.dumps(src))
+    for pack in tampered["packs"]:
+        for pp in pack["platforms"].values():
+            if pp.get("lockSha256"):
+                pp["lockSha256"] = "0" * 64
+    check("a lock file that differs from its recorded lockSha256 fails validation",
+          any("lockSha256" in p for p in validate(tampered, True)))
+    swapped = json.loads(json.dumps(src))
+    for pack in swapped["packs"]:
+        for pp in pack["platforms"].values():
+            for a in pp.get("artifacts", []):
+                if a["kind"] == "wheel":
+                    a["sha256"] = "1" * 64
+                    break
+    check("a wheel whose hash is not the lock's fails validation", any("disagree" in p for p in validate(swapped, True)))
     print(f"\n{'all' if fails == 0 else fails} self-test check(s) {'passed' if fails == 0 else 'FAILED'}")
     return 1 if fails else 0
 
@@ -506,7 +815,11 @@ def main():
         if problems:
             die("; ".join(problems))
         cache = a.cache or tempfile.mkdtemp(prefix="toolchain-pins-")
-        bump(src, a.bump, cache, a.allow_tofu)
+        pack = next((p for p in src["packs"] if p["id"] == a.bump), None)
+        if pack is not None and "python" in pack:
+            bump_python(pack, cache)
+        else:
+            bump(src, a.bump, cache, a.allow_tofu)
         SOURCE.write_text(json.dumps(src, indent=2, ensure_ascii=False) + "\n")
         print(f"✔ recorded {a.bump}; now run --generate")
         return 0

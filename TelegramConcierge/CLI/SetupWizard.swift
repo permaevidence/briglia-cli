@@ -914,9 +914,19 @@ struct SetupWizard {
             print("  Skipped.")
             return
         }
-        #if os(macOS)
-        await offerPythonBootstrap()
-        #endif
+        if PythonPack.applies() {
+            // Toolchain §4.2: Briglia's own Python (no Homebrew, no password).
+            if PythonPack.readySelection() == nil {
+                let mb = (PackPinTable.compiled.platform.flatMap { PackPinTable.compiled.pin(PythonPack.id)?.platform($0) }?
+                    .artifacts.reduce(Int64(0)) { $0 + $1.size } ?? 0) / 1_000_000
+                print("  Installing Briglia's own Python (about \(mb) MB download)…")
+                if case .failed(let why) = await PythonPack.installForSetup(progress: { print("    \($0)") }) { print("  ✖ \(why)") }
+            }
+        } else {
+            #if os(macOS)
+            await offerPythonBootstrap()
+            #endif
+        }
         guard let report = ToolchainService.runDoctor() else {
             #if os(macOS)
             // A failed Python bootstrap already printed its precise reason.

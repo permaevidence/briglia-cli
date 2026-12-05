@@ -100,7 +100,7 @@ extension PackStore {
                 continue
             }
             out[pack] = resolved
-            let baked = marker(resolved.sel.gen)?.dependsOn ?? []
+            let baked = headerMarker(resolved.sel.gen)?.dependsOn ?? []
             for dep in pin.dependsOn {
                 pending.append((dep, baked.first { $0.pack == dep }, pack))
             }

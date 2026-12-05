@@ -80,6 +80,11 @@ struct RuntimeReceipt: Codable, Equatable {
     var records: [RuntimeRecord] = []
     /// `directory` of the verified record.
     var verified: String?
+    /// Python only (toolchain plan §4.2 "Migration"): when the python pack
+    /// replaced this venv (ISO 8601). A retired venv is an old version: it
+    /// never serves `briglia-python` again and is deleted only by an explicit
+    /// `briglia-toolchain remove python --old`.
+    var retired: String?
 
     func record(directory: String) -> RuntimeRecord? { records.first { $0.directory == directory } }
     var verifiedRecord: RuntimeRecord? { verified.flatMap(record(directory:)) }

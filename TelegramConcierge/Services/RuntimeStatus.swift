@@ -61,6 +61,23 @@ enum RuntimeStatus {
 
     static func python() -> SecurityStatus.Component? {
         let name = "Python environment"
+        // Toolchain §4.2: where the python pack exists it is Briglia's Python.
+        if PythonPack.applies() {
+            let table = PackPinTable.compiled
+            if let sel = PythonPack.readySelection(table) {
+                var detail = "Briglia's Python \(sel.gen.version) (shared tool pack, g\(sel.gen.generation))"
+                if PythonPack.legacyPresent(), PythonPack.legacyRetiredAt() != nil {
+                    detail += "; the environment of earlier releases is retired (`briglia-toolchain remove python --old` deletes it)"
+                }
+                return .init(name: name, state: .pinned, detail: detail)
+            }
+            if PythonPack.legacyBridgeAllowed() {
+                return .init(name: name, state: .differs,
+                             detail: "the environment of earlier releases serves briglia-python until Briglia's Python is installed (`briglia-toolchain status python`)")
+            }
+            guard PythonPack.legacyPresent() || RuntimeFS.kind(PackStorePaths.root.path) != .absent else { return nil }
+            return .init(name: name, state: .notInstalled, detail: "Briglia's Python is not installed yet (`briglia-toolchain install python`)")
+        }
         let st = RuntimeSelectionStore.peek()?[.python]
         let receipt = (try? RuntimeFS.readJSON(RuntimeReceipt.self, RuntimePaths.receipt(.python))) ?? nil
         guard receipt?.verifiedRecord != nil || st?.attempts.isEmpty == false else { return nil }

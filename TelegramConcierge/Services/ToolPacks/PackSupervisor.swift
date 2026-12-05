@@ -275,6 +275,12 @@ final class PackSupervisorRun {
                runner: PackWorkerRunner, strict: Bool) throws {
         let extractor = PackExtractor(runner: runner, scratch: scratch, gen: gen.dir, pp: pp)
         let total = pp.artifacts.reduce(Int64(0)) { $0 + $1.size }
+        // Wheels belong to a lock (the python pack, §4.2); a pin with one and
+        // not the other is refused before anything is downloaded.
+        let hasWheels = pp.artifacts.contains { $0.kind == "wheel" }
+        if hasWheels || pp.lockSha256 != nil || pp.lockText != nil, let why = PackPythonRecipe.lockProblem(pp) {
+            throw PackRecipeFailure(step: .download, cause: .store_error, details: ["reason": why])
+        }
         var before: Int64 = 0
         for (i, a) in pp.artifacts.enumerated() {
             if PackSupervisor.flags.cancel { throw PackRecipeFailure(step: .download, cause: .cancelled, details: [:]) }
@@ -294,10 +300,19 @@ final class PackSupervisorRun {
             }
             PackSeams.crash("after-download")
             before += a.size
+            if a.kind == "wheel" {
+                try PackPythonRecipe.stageWheel(a, file: file, scratch: scratch)
+                continue
+            }
             progress("unpack", before, total)
             try extractor.extract(a, index: i, file: file)
             try? FileManager.default.removeItem(at: file)
             PackSeams.crash("after-extract")
+        }
+        if pp.lockSha256 != nil {
+            progress("packages", total, total)
+            if PackSupervisor.flags.cancel { throw PackRecipeFailure(step: .unpack, cause: .cancelled, details: [:]) }
+            try PackPythonRecipe.install(pp, gen: gen.dir, scratch: scratch, runner: runner)
         }
         try PackPayload.validate(gen.dir, bound: pp.installedBytes * 5 / 4)
         try PackQuarantine.strip(gen.dir)

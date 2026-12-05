@@ -203,6 +203,12 @@ final class PackOwner: @unchecked Sendable {
         if origin == .launcher, let f = recentFailure(pack) {
             return Answer(state: .failed, pack: pack, report: f)
         }
+        // Background requests (start-up convergence, the legacy python
+        // bridge on every briglia-python run) never restart a pack that
+        // failed recently: an offline machine is not hammered.
+        if origin == .background, let f = recentFailure(pack, hold: Self.backgroundFailureHoldSeconds) {
+            return Answer(state: .failed, pack: pack, report: f)
+        }
         return start(pack, origin: origin, retryRefusal: retryRefusal)
     }
 
@@ -305,11 +311,14 @@ final class PackOwner: @unchecked Sendable {
         return a
     }
 
-    private func recentFailure(_ pack: String) -> PackFailureReport? {
+    private func recentFailure(_ pack: String, hold: TimeInterval = PackOwner.failureHoldSeconds) -> PackFailureReport? {
         lock.lock(); defer { lock.unlock() }
-        guard let f = lastFailure[pack], Date().timeIntervalSince(f.at) < Self.failureHoldSeconds else { return nil }
+        guard let f = lastFailure[pack], Date().timeIntervalSince(f.at) < hold else { return nil }
         return f.report
     }
+
+    /// How long a background request waits after a failed attempt.
+    static let backgroundFailureHoldSeconds: TimeInterval = 600
 
     /// Jobs this owner started (selftests check that requests join).
     private(set) var jobsStarted = 0
@@ -440,6 +449,11 @@ final class PackOwner: @unchecked Sendable {
         // The selection record and the notice come before anyone waiting is
         // woken: a waiter sees the whole outcome.
         recordSelections()
+        // §4.2 "Migration": the complete python pack retires this profile's
+        // venv of earlier releases (marked, never deleted).
+        if job.pack == PythonPack.id, r.outcome == .installed || r.outcome == .alreadyComplete {
+            PythonPack.retireLegacyIfPackReady(table)
+        }
         if let notice = r.refusalNotice { refusalSink?(notice) }
         lock.lock()
         job.result = r

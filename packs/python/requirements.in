@@ -1,0 +1,16 @@
+# The python pack's packages (private toolchain plan §3 "Python contents", D14; licence decision D1:
+# no PyMuPDF, no WeasyPrint). scripts/toolchain_pins.py --bump python resolves this per platform with uv
+# (CPython 3.14, binary wheels only, upload cutoff in packs.json) and writes packs/python/<platform>.lock.
+# A line is a bare name, optionally with ONE upper-bound cap ("name<version").
+openpyxl
+python-docx
+python-pptx
+pillow
+formulas
+# numpy-financial (needed by formulas) is capped below 1.1 (owner decision 2026-11-10): 1.1.0 ships
+# compiled wheels for macOS, Linux x86_64 and Windows only; 1.0.0 is pure Python.
+numpy-financial<1.1
+pypdfium2
+certifi
+pandas
+matplotlib

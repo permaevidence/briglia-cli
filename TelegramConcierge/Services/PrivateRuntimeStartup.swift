@@ -11,8 +11,9 @@ enum PrivateRuntimeStartup {
         // calling `briglia-python` gets a clear answer even before a venv.
         do { try PythonRuntime.ensureWrapper() } catch { log("python wrapper: \(error)") }
         // Tool packs (toolchain plan §6.4–§6.7): this binary's launchers,
-        // placeholders and hints; refusal notices to the owner. Installs
-        // nothing by itself.
+        // placeholders and hints; refusal notices to the owner; the python
+        // pack retiring the venv of earlier releases, and the setup-layer
+        // packs a set-up profile misses requested in the background (§5.3).
         PackOwnerStartup.run(manager: manager, log: log)
         let gate = idleGate(manager: manager)
         await AgentMailService.startupConvergence(idle: gate, log: log)

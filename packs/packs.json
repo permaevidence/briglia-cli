@@ -251,6 +251,1126 @@
           "peakBytes": 8899353
         }
       }
+    },
+    {
+      "id": "python",
+      "version": "3.14.10",
+      "names": {
+        "en": "Briglia's Python (documents, spreadsheets, charts)",
+        "it": "Python di Briglia (documenti, fogli di calcolo, grafici)"
+      },
+      "licence": "PSF-2.0 (CPython, python-build-standalone) plus each locked package's own licence",
+      "layer": "setup",
+      "scope": "load",
+      "exposure": "untrusted-input",
+      "dependsOn": [],
+      "selfTest": {
+        "timeoutSeconds": 120,
+        "steps": [
+          {
+            "argv": [
+              "python/bin/python3.14",
+              "-I",
+              "-c",
+              "import sys; print('briglia-python %d.%d.%d' % sys.version_info[:3])"
+            ],
+            "stdoutContains": [
+              "briglia-python 3.14.10"
+            ]
+          },
+          {
+            "argv": [
+              "python/bin/python3.14",
+              "-I",
+              "-c",
+              "import venv, ensurepip, ssl, sqlite3, ctypes, zlib, lzma, bz2; print('briglia-stdlib-ok')"
+            ],
+            "stdoutContains": [
+              "briglia-stdlib-ok"
+            ]
+          },
+          {
+            "argv": [
+              "python/bin/python3.14",
+              "-I",
+              "-c",
+              "import matplotlib; matplotlib.use('Agg'); import matplotlib.pyplot, pandas, numpy, scipy, openpyxl, docx, pptx, PIL, formulas, numpy_financial, pypdfium2, certifi, lxml; print('briglia-probe-ok')"
+            ],
+            "stdoutContains": [
+              "briglia-probe-ok"
+            ]
+          },
+          {
+            "argv": [
+              "python/bin/python3.14",
+              "-I",
+              "-m",
+              "pip",
+              "--isolated",
+              "--disable-pip-version-check",
+              "check"
+            ],
+            "stdoutContains": [
+              "No broken requirements found."
+            ]
+          }
+        ]
+      },
+      "upstream": {
+        "type": "github-digest",
+        "repo": "astral-sh/python-build-standalone",
+        "tag": "20261124"
+      },
+      "python": {
+        "requirements": "packs/python/requirements.in",
+        "excludeNewer": "2026-12-01T00:00:00Z"
+      },
+      "platforms": {
+        "macos-arm64": {
+          "provider": "private",
+          "recipe": 1,
+          "commands": [
+            {
+              "name": "briglia-python",
+              "member": "python/bin/python3.14",
+              "env": {
+                "PYTHONNOUSERSITE": "1",
+                "MPLBACKEND": "Agg"
+              },
+              "envDefault": {
+                "SSL_CERT_FILE": "{gen:python}/python/lib/python3.14/site-packages/certifi/cacert.pem"
+              }
+            }
+          ],
+          "artifacts": [
+            {
+              "name": "cpython-3.14.10+20261124-aarch64-apple-darwin-install_only_stripped.tar.gz",
+              "urls": [
+                "https://github.com/astral-sh/python-build-standalone/releases/download/20261124/cpython-3.14.10%2B20261124-aarch64-apple-darwin-install_only_stripped.tar.gz"
+              ],
+              "kind": "tar.gz",
+              "extract": [
+                {
+                  "from": "python/",
+                  "to": "python"
+                }
+              ],
+              "sha256": "81fca81fcc8a715288fd12286b66bbdaaf4a0db6818bc91826ddbcffae2ac2cf",
+              "size": 26957069,
+              "upstreamCheck": "GitHub asset digest (astral-sh/python-build-standalone 20261124)"
+            },
+            {
+              "name": "certifi-2026.11.20-py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/6d/39/5eec3296860b94ac20bb8ed807725b88f6adfab3f343df592afd975f5f86/certifi-2026.11.20-py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f",
+              "size": 127913,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "click-8.5.1-py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/31/7d/164b7ffc8624fe9efb4221bf9af485d5c1e41b9ae118045d2b6dc5457d8b/click-8.5.1-py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "8bb5376d2006950386f8c6427613334a2acadc5f559cb80e638d00b4df957e37",
+              "size": 126163,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "contourpy-1.4.0-cp314-cp314-macosx_11_0_arm64.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/04/5a/513484208742f65af2648c519f0b7ab034616e183c4403538024c136a1ab/contourpy-1.4.0-cp314-cp314-macosx_11_0_arm64.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "072a702e2e178f4fcf96f04775d0c059e4c917925abf0d3208ebb6865df3c23d",
+              "size": 283729,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "cycler-0.12.1-py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/e7/05/c19819d5e3d95294a6f5947fb9b9629efb316b96de511b418c53d245aae6/cycler-0.12.1-py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "85cef7cff222d8644161529808465972e51340599459b8ac3ccbac5a854e0d30",
+              "size": 8321,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "et_xmlfile-2.0.0-py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/c1/8b/5fe2cc11fee489817272089c4203e679c63b570a5aaeb18d852ae3cbba6a/et_xmlfile-2.0.0-py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "7a91720bc756843502c3b7504c77b8fe44217c85c537d85037f0f536151b2caa",
+              "size": 18059,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "fonttools-4.69.1-cp314-cp314-macosx_10_15_universal2.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/6f/dd/b08f1c88bd171d113220502036ed36c0ecdbc4a137aa15893fe2d5363403/fonttools-4.69.1-cp314-cp314-macosx_10_15_universal2.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "10a0effa186298c2ad6f5e743d85387b7ccee3692d57c5c8a33258177f07fb8e",
+              "size": 3757431,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "formulas-1.3.4-py2.py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/96/a0/4ddef4c1e4ccfa320f8780070fd6364b63a094b0ca6afd5d6fcf8c440669/formulas-1.3.4-py2.py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "ee2c9795217885158d9ce8d68a78ea0fb0a96e0814d491aa83759ef96e5645a0",
+              "size": 126489,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "kiwisolver-1.5.1-cp314-cp314-macosx_11_0_arm64.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/e1/f4/b3007a3ed5c9be73f81161140684cf7d9bdb9c4b632f5f484d2a1c713fb9/kiwisolver-1.5.1-cp314-cp314-macosx_11_0_arm64.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "c2306e8bb53601979fcb3fa09cc65e031876d9ae01eff2fcbcd7a84ef94d5bc1",
+              "size": 64720,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "lxml-6.2.1-cp314-cp314-macosx_10_15_universal2.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/c3/11/41063470d6151c5dd2c9d716f8b21f1502f4a73fc01f52dbbec46474fdeb/lxml-6.2.1-cp314-cp314-macosx_10_15_universal2.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "5358dd5661a33aaf60022f2a2367d9296a788f3f2e2560dbcdbefb6d88fefbd3",
+              "size": 8837809,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "matplotlib-3.11.2-cp314-cp314-macosx_11_0_arm64.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/4c/a0/bba05f0a25bfeb0475c2f2a87958b31103aa6b7a5386017afb1a96212825/matplotlib-3.11.2-cp314-cp314-macosx_11_0_arm64.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "1a3040b209f3968b4e84161df7b174f07a9fad33b0f2d7e48ea3bbd3075e2863",
+              "size": 9307932,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "numpy-2.5.5-cp314-cp314-macosx_14_0_arm64.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/4c/e1/016c3d9c9c6e5a457d615cfbcf6bcd01a4cabde82c639776be23365186c1/numpy-2.5.5-cp314-cp314-macosx_14_0_arm64.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "229743571f901a082f031f511dc4f926b4b4a714075d98b1ff2af62d836365ac",
+              "size": 5518338,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "numpy_financial-1.0.0-py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/6a/be/d07585e440d58835bad8f1c9ca7823b5252ffeda4c797e653a20215fca65/numpy_financial-1.0.0-py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "bae534b357516f12258862d1f0181d911032d0467f215bfcd1c264b4da579047",
+              "size": 14025,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "openpyxl-3.1.5-py2.py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/c0/da/977ded879c29cbd04de313843e76868e6e13408a94ed6b987245dc7c8506/openpyxl-3.1.5-py2.py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "5282c12b107bffeef825f4617dc029afaf41d0ea60823bbb665ef3079dc79de2",
+              "size": 250910,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "packaging-26.4-py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/ba/7b/5504f91c9c2733f693d7759e50ede5d27119d4da7e5836c46d3b5ff81d56/packaging-26.4-py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2",
+              "size": 140049,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "pandas-3.1.2-cp314-cp314-macosx_11_0_arm64.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/a1/9d/5da2e9fb93503f113cf9cf9bb9475144b671c1e356701d5daba1a41ed102/pandas-3.1.2-cp314-cp314-macosx_11_0_arm64.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "042e8696c5c5b2595c2b3ff830923076d73c1bbaeed95a628b24a63072b97bd0",
+              "size": 11267777,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "pillow-13.0.0-cp314-cp314-macosx_11_0_arm64.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/b5/f4/0bf6f1ac9ba7ee2ffe9914aeb410a1035a0c1a3c42f122388d7fc950bc4b/pillow-13.0.0-cp314-cp314-macosx_11_0_arm64.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "d9b0a2bee3f3e03e9f29057aedb807dbf1e1d96ee1b9d0f422d9db6c8583271d",
+              "size": 4852269,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "pyparsing-3.3.3-py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/38/bb/d215ee7c73b61497b28a5503f9f53523f294fcc936762b7caf90e0c1c2b5/pyparsing-3.3.3-py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "ece8c00a69cf01b45d0b1dedabb469c90d8caf996d4fda40f147627a122849a4",
+              "size": 126420,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "pypdfium2-5.15.2-py3-none-macosx_13_0_arm64.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/e7/bb/bf88a781a53c905022b25b2d1fb742c908f86b8076403471f626cc41a508/pypdfium2-5.15.2-py3-none-macosx_13_0_arm64.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "e71fe832e94421ac3c28d6a6ed4a9e61f22417089652d339f391c4ffc2a44c35",
+              "size": 3710813,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "python_dateutil-4.0.0-py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/2f/a9/52b89563d154433d79b51ed1eb4842bf7334cb2696891a7fe135618853d7/python_dateutil-4.0.0-py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "a5e246f79eb80475e691bf93862cead98decd8a498cf53ba0516fcdc0f50dc1c",
+              "size": 92853,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "python_docx-1.2.0-py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/d0/00/1e03a4989fa5795da308cd774f05b704ace555a70f9bf9d3be057b680bcf/python_docx-1.2.0-py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "3fd478f3250fbbbfd3b94fe1e985955737c145627498896a8a6bf81f4baf66c7",
+              "size": 252987,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "python_pptx-1.0.2-py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/d9/4f/00be2196329ebbff56ce564aa94efb0fbc828d00de250b1980de1a34ab49/python_pptx-1.0.2-py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "160838e0b8565a8b1f67947675886e9fea18aa5e795db7ae531606d68e785cba",
+              "size": 472788,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "regex-2026.11.30-cp314-cp314-macosx_11_0_arm64.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/86/eb/336f280ee4ea14433c8731643caea5c93d1df4d6bfc47b7458bd82f18a4e/regex-2026.11.30-cp314-cp314-macosx_11_0_arm64.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "e030d7dcf76d0425983f2f47b7ddf212f0a669a6df7afd94b0ca707bc5688424",
+              "size": 297646,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "schedula-1.6.15-py2.py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/24/96/b24b329a5a1aac05814ed9842fa37378434dab5b6ec602db8ecf939040f6/schedula-1.6.15-py2.py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "69b7c84931d484406828d7568f3d7d86c4edea319e349a021a8b08db518b8c39",
+              "size": 6371149,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "scipy-1.18.1-cp314-cp314-macosx_14_0_arm64.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/70/e8/6b0c288c50942d78193696c9f15f9a0874f5178aa0ddf40f83d9924b3e8d/scipy-1.18.1-cp314-cp314-macosx_14_0_arm64.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "011413b7426b75012840e35649e00fe0a2c3bae89fed433876e3a99251572efc",
+              "size": 20466839,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "tqdm-4.70.1-py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/a7/03/921a3d3c75785aca9ebfbfcabfbc3a1be12e2ab5265deb026d55a5a3f83e/tqdm-4.70.1-py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "c293e525e6fef9c20e8728fd4612df02a0aa31bb5fe91ecd93e123b1b7bffa73",
+              "size": 80199,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "typing_extensions-4.16.0-py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/49/d3/b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80/typing_extensions-4.16.0-py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8",
+              "size": 45571,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "tzdata-2026.6-py2.py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/0a/66/9a06c2227fedfd4919f0eaaa8b94377d9730882a7e4f95823c9a331ab5e1/tzdata-2026.6-py2.py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "0a10eec6e13ef16b627fabed9a5f2ba61a62b1c67f327305f4e7e412a70b4aec",
+              "size": 348210,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "xlsxwriter-3.3.5-py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/a8/30/c896baec721610b0c594ff3660387c21227c8fa0ed05610cae036c90447e/xlsxwriter-3.3.5-py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "655bd84020f3edbff5b5b6bd188d0b9865064c999aafccdae63e44d3f9dadf7e",
+              "size": 192819,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            }
+          ],
+          "lockFile": "packs/python/macos-arm64.lock",
+          "lockSha256": "bbae6df3fd35ff466849012f346d6d415823136820b9f09c6e7b58d59d570f7a",
+          "members": [],
+          "installedBytes": 427343570,
+          "peakBytes": 565015299
+        },
+        "linux-x64": {
+          "provider": "private",
+          "recipe": 1,
+          "commands": [
+            {
+              "name": "briglia-python",
+              "member": "python/bin/python3.14",
+              "env": {
+                "PYTHONNOUSERSITE": "1",
+                "MPLBACKEND": "Agg"
+              },
+              "envDefault": {
+                "SSL_CERT_FILE": "{gen:python}/python/lib/python3.14/site-packages/certifi/cacert.pem"
+              }
+            }
+          ],
+          "artifacts": [
+            {
+              "name": "cpython-3.14.10+20261124-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz",
+              "urls": [
+                "https://github.com/astral-sh/python-build-standalone/releases/download/20261124/cpython-3.14.10%2B20261124-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"
+              ],
+              "kind": "tar.gz",
+              "extract": [
+                {
+                  "from": "python/",
+                  "to": "python"
+                }
+              ],
+              "sha256": "73ee0629c19e9f87077f318cd50d7e703137c274479ce8e8fd5723e75c86c9bc",
+              "size": 36887544,
+              "upstreamCheck": "GitHub asset digest (astral-sh/python-build-standalone 20261124)"
+            },
+            {
+              "name": "certifi-2026.11.20-py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/6d/39/5eec3296860b94ac20bb8ed807725b88f6adfab3f343df592afd975f5f86/certifi-2026.11.20-py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f",
+              "size": 127913,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "click-8.5.1-py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/31/7d/164b7ffc8624fe9efb4221bf9af485d5c1e41b9ae118045d2b6dc5457d8b/click-8.5.1-py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "8bb5376d2006950386f8c6427613334a2acadc5f559cb80e638d00b4df957e37",
+              "size": 126163,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "contourpy-1.4.0-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/cf/8c/9677dad226e5aaac5b823d5b09d881ebc32ff1648af417597649841e516c/contourpy-1.4.0-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "e439ab450c93455feb0218532ded3e946ec7a9b5f459069f122cfa44b89229f6",
+              "size": 384850,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "cycler-0.12.1-py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/e7/05/c19819d5e3d95294a6f5947fb9b9629efb316b96de511b418c53d245aae6/cycler-0.12.1-py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "85cef7cff222d8644161529808465972e51340599459b8ac3ccbac5a854e0d30",
+              "size": 8321,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "et_xmlfile-2.0.0-py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/c1/8b/5fe2cc11fee489817272089c4203e679c63b570a5aaeb18d852ae3cbba6a/et_xmlfile-2.0.0-py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "7a91720bc756843502c3b7504c77b8fe44217c85c537d85037f0f536151b2caa",
+              "size": 18059,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "fonttools-4.69.1-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/1b/d2/c1833090bc2598fd907bd30ead74d40460542232e4962a416590880262ca/fonttools-4.69.1-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "b8049f31d648732458a4b1c7b2e68b5ce90c7f033961990bf3dbfecfe688343c",
+              "size": 6634523,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "formulas-1.3.4-py2.py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/96/a0/4ddef4c1e4ccfa320f8780070fd6364b63a094b0ca6afd5d6fcf8c440669/formulas-1.3.4-py2.py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "ee2c9795217885158d9ce8d68a78ea0fb0a96e0814d491aa83759ef96e5645a0",
+              "size": 126489,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "kiwisolver-1.5.1-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/a1/13/08188f0cafa3a800403e4ff62b9aad4e7a17f9c4c7e080dc8f18c64794cf/kiwisolver-1.5.1-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "18a0cfb124546a4c2e6087c5f3029c7f44b37c85b142e0ced71f73a7599ac208",
+              "size": 1475867,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "lxml-6.2.1-cp314-cp314-manylinux_2_26_x86_64.manylinux_2_28_x86_64.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/b0/56/255202d03d5fa53d26c5ddf7e9b867d309a464558ccc04719b346a6886dd/lxml-6.2.1-cp314-cp314-manylinux_2_26_x86_64.manylinux_2_28_x86_64.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "2f42f649a9d5939a73f2a09da4fce97f18f4017a7c54e07f14dcda3e710550a8",
+              "size": 5273521,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "matplotlib-3.11.2-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/29/5e/52f56f93d5b20815ee0ae352f7a38eff25580edb180b4fa7df87cfeba68f/matplotlib-3.11.2-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "8c8255de28f986d935a64c9ca71c0ec2d2f41d355691f5ea684725dc91413f71",
+              "size": 10954597,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "numpy-2.5.5-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/a4/1f/fcdce1061fba2bfb2e9bfda01fbd8132d5f7522a4f7c8e2b2f629d54ee38/numpy-2.5.5-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "c48960d420e90cf305cb1fde0d4e6082cc90512cda87a9acf0b6e04e91cf4abe",
+              "size": 15718051,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "numpy_financial-1.0.0-py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/6a/be/d07585e440d58835bad8f1c9ca7823b5252ffeda4c797e653a20215fca65/numpy_financial-1.0.0-py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "bae534b357516f12258862d1f0181d911032d0467f215bfcd1c264b4da579047",
+              "size": 14025,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "openpyxl-3.1.5-py2.py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/c0/da/977ded879c29cbd04de313843e76868e6e13408a94ed6b987245dc7c8506/openpyxl-3.1.5-py2.py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "5282c12b107bffeef825f4617dc029afaf41d0ea60823bbb665ef3079dc79de2",
+              "size": 250910,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "packaging-26.4-py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/ba/7b/5504f91c9c2733f693d7759e50ede5d27119d4da7e5836c46d3b5ff81d56/packaging-26.4-py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2",
+              "size": 140049,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "pandas-3.1.2-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/43/a2/2b19983a63aa647966b50dcd16a963ab1721a53f79f40f3324130b8bfeaa/pandas-3.1.2-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "e197a15ffe7a712afedbbf28cd3d4149bbf1f08a2bfad48c86141fcf22ec5d01",
+              "size": 12043034,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "pillow-13.0.0-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/1d/f2/1371707ce438ba9a43f9d24089828494ec6f9396e28cd7903aa704dd6306/pillow-13.0.0-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "e91c2b1cbeae768c98752e67e717e283d68dae45717b41f2d91eaee648e37b7d",
+              "size": 7142574,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "pyparsing-3.3.3-py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/38/bb/d215ee7c73b61497b28a5503f9f53523f294fcc936762b7caf90e0c1c2b5/pyparsing-3.3.3-py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "ece8c00a69cf01b45d0b1dedabb469c90d8caf996d4fda40f147627a122849a4",
+              "size": 126420,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "pypdfium2-5.15.2-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/c8/e5/2e668bc1bc6fe22f9006694b5571a2dd2c9b874d6a21d16ee839c8f7f6ea/pypdfium2-5.15.2-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "dc31aea5b0fb9fefc9b537a65f4113980b2c40798445736a7e6565bc85161e37",
+              "size": 4020833,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "python_dateutil-4.0.0-py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/2f/a9/52b89563d154433d79b51ed1eb4842bf7334cb2696891a7fe135618853d7/python_dateutil-4.0.0-py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "a5e246f79eb80475e691bf93862cead98decd8a498cf53ba0516fcdc0f50dc1c",
+              "size": 92853,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "python_docx-1.2.0-py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/d0/00/1e03a4989fa5795da308cd774f05b704ace555a70f9bf9d3be057b680bcf/python_docx-1.2.0-py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "3fd478f3250fbbbfd3b94fe1e985955737c145627498896a8a6bf81f4baf66c7",
+              "size": 252987,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "python_pptx-1.0.2-py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/d9/4f/00be2196329ebbff56ce564aa94efb0fbc828d00de250b1980de1a34ab49/python_pptx-1.0.2-py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "160838e0b8565a8b1f67947675886e9fea18aa5e795db7ae531606d68e785cba",
+              "size": 472788,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "regex-2026.11.30-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/47/9f/3ad69a9bb8ef8304af03328d873a97a3a70dddf4d424a59846aed339452e/regex-2026.11.30-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "a8cb41f49e6fd4f086dbe29b42b8775cc74bcec798fb221d51c422f16bbdbb7f",
+              "size": 820224,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "schedula-1.6.15-py2.py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/24/96/b24b329a5a1aac05814ed9842fa37378434dab5b6ec602db8ecf939040f6/schedula-1.6.15-py2.py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "69b7c84931d484406828d7568f3d7d86c4edea319e349a021a8b08db518b8c39",
+              "size": 6371149,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "scipy-1.18.1-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/6b/89/2a844506d49651e9aa1af6ef95b6bd8031cb1d5a4375edec6155037e04cf/scipy-1.18.1-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "ac0333bdf38309aa3dcbe7e3fa7ea29e7a2c37c6ea306a757b700ded8e4596ad",
+              "size": 35329183,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "tqdm-4.70.1-py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/a7/03/921a3d3c75785aca9ebfbfcabfbc3a1be12e2ab5265deb026d55a5a3f83e/tqdm-4.70.1-py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "c293e525e6fef9c20e8728fd4612df02a0aa31bb5fe91ecd93e123b1b7bffa73",
+              "size": 80199,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "typing_extensions-4.16.0-py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/49/d3/b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80/typing_extensions-4.16.0-py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8",
+              "size": 45571,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "tzdata-2026.6-py2.py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/0a/66/9a06c2227fedfd4919f0eaaa8b94377d9730882a7e4f95823c9a331ab5e1/tzdata-2026.6-py2.py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "0a10eec6e13ef16b627fabed9a5f2ba61a62b1c67f327305f4e7e412a70b4aec",
+              "size": 348210,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "xlsxwriter-3.3.5-py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/a8/30/c896baec721610b0c594ff3660387c21227c8fa0ed05610cae036c90447e/xlsxwriter-3.3.5-py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "655bd84020f3edbff5b5b6bd188d0b9865064c999aafccdae63e44d3f9dadf7e",
+              "size": 192819,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            }
+          ],
+          "lockFile": "packs/python/linux-x64.lock",
+          "lockSha256": "09cfea551439bf7dc98221d40a1a5d555f17ffba838d84ff0a211f872d997d7f",
+          "members": [],
+          "installedBytes": 557209551,
+          "peakBytes": 736243709
+        },
+        "linux-arm64": {
+          "provider": "private",
+          "recipe": 1,
+          "commands": [
+            {
+              "name": "briglia-python",
+              "member": "python/bin/python3.14",
+              "env": {
+                "PYTHONNOUSERSITE": "1",
+                "MPLBACKEND": "Agg"
+              },
+              "envDefault": {
+                "SSL_CERT_FILE": "{gen:python}/python/lib/python3.14/site-packages/certifi/cacert.pem"
+              }
+            }
+          ],
+          "artifacts": [
+            {
+              "name": "cpython-3.14.10+20261124-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz",
+              "urls": [
+                "https://github.com/astral-sh/python-build-standalone/releases/download/20261124/cpython-3.14.10%2B20261124-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz"
+              ],
+              "kind": "tar.gz",
+              "extract": [
+                {
+                  "from": "python/",
+                  "to": "python"
+                }
+              ],
+              "sha256": "2f5df923b202f9054b665c4b4c6ee3fc08bf1ec46cc640bb68ec52aecc658d30",
+              "size": 30790703,
+              "upstreamCheck": "GitHub asset digest (astral-sh/python-build-standalone 20261124)"
+            },
+            {
+              "name": "certifi-2026.11.20-py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/6d/39/5eec3296860b94ac20bb8ed807725b88f6adfab3f343df592afd975f5f86/certifi-2026.11.20-py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f",
+              "size": 127913,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "click-8.5.1-py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/31/7d/164b7ffc8624fe9efb4221bf9af485d5c1e41b9ae118045d2b6dc5457d8b/click-8.5.1-py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "8bb5376d2006950386f8c6427613334a2acadc5f559cb80e638d00b4df957e37",
+              "size": 126163,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "contourpy-1.4.0-cp314-cp314-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/35/da/5a6562febc994b2c4bf9d01e57a50458ef8a2051bb3e7b35a00333e0fc26/contourpy-1.4.0-cp314-cp314-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "404dbcd9233513dfd1323b66ea593fef90e899f658f6b8a9ed8e93bd0ca669db",
+              "size": 357819,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "cycler-0.12.1-py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/e7/05/c19819d5e3d95294a6f5947fb9b9629efb316b96de511b418c53d245aae6/cycler-0.12.1-py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "85cef7cff222d8644161529808465972e51340599459b8ac3ccbac5a854e0d30",
+              "size": 8321,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "et_xmlfile-2.0.0-py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/c1/8b/5fe2cc11fee489817272089c4203e679c63b570a5aaeb18d852ae3cbba6a/et_xmlfile-2.0.0-py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "7a91720bc756843502c3b7504c77b8fe44217c85c537d85037f0f536151b2caa",
+              "size": 18059,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "fonttools-4.69.1-cp314-cp314-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/4a/36/09ce1d45f49b0ab691c7b29ba7e6fc95fb23f774ab5926cff12d823cac1e/fonttools-4.69.1-cp314-cp314-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "bdb61f68ab0eec23c7bfd8b21ada1f81a65f0bcb82a7140b3f5b63a293265b2f",
+              "size": 6744292,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "formulas-1.3.4-py2.py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/96/a0/4ddef4c1e4ccfa320f8780070fd6364b63a094b0ca6afd5d6fcf8c440669/formulas-1.3.4-py2.py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "ee2c9795217885158d9ce8d68a78ea0fb0a96e0814d491aa83759ef96e5645a0",
+              "size": 126489,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "kiwisolver-1.5.1-cp314-cp314-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/8a/3e/053bdc3c9abdb8f2606225eda398adca25c0c91ab90add8222a69db65ee0/kiwisolver-1.5.1-cp314-cp314-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "34ec467940442c9943016fb2d4c81d1ba84351eeca2f1a78f8bc87f1ba0d414c",
+              "size": 1282865,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "lxml-6.2.1-cp314-cp314-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/77/93/75fbf98edf91febb7a1f2d68fc8e98d8e01ceb5b1e169ed7a24a57a3db2f/lxml-6.2.1-cp314-cp314-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "669ca70d038a5a1b0733b69ec19b8fc6b56e349ae1565d0ece59aedc1b8200e9",
+              "size": 5066202,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "matplotlib-3.11.2-cp314-cp314-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/d4/42/81d5cba4bb39b41b0998efc880e129f2d7cdb94256ca49678fdcd9c21be5/matplotlib-3.11.2-cp314-cp314-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "bf3fe71fbfb8ec0e310e0bc8537c3405a01f38f25f9394ed2135e6202fed542b",
+              "size": 10674370,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "numpy-2.5.5-cp314-cp314-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/26/5b/5cd4b88a64bb57ca6d3bd6a9e057db445544a2179a2ebf985660e0454648/numpy-2.5.5-cp314-cp314-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "cc6eb7502facce90349b4097a26821af224aaa0ab36e78304711cdb544352882",
+              "size": 15300777,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "numpy_financial-1.0.0-py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/6a/be/d07585e440d58835bad8f1c9ca7823b5252ffeda4c797e653a20215fca65/numpy_financial-1.0.0-py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "bae534b357516f12258862d1f0181d911032d0467f215bfcd1c264b4da579047",
+              "size": 14025,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "openpyxl-3.1.5-py2.py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/c0/da/977ded879c29cbd04de313843e76868e6e13408a94ed6b987245dc7c8506/openpyxl-3.1.5-py2.py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "5282c12b107bffeef825f4617dc029afaf41d0ea60823bbb665ef3079dc79de2",
+              "size": 250910,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "packaging-26.4-py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/ba/7b/5504f91c9c2733f693d7759e50ede5d27119d4da7e5836c46d3b5ff81d56/packaging-26.4-py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2",
+              "size": 140049,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "pandas-3.1.2-cp314-cp314-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/bd/44/e5aeb01e0203aa6596576d6dfc7e1073fc5ce83370c31b5d130de885761e/pandas-3.1.2-cp314-cp314-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "e2ef8bcd84308f83a1e3e4f7076b1c8201fa25a17481c3725b030164afe4f7ca",
+              "size": 11555000,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "pillow-13.0.0-cp314-cp314-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/83/16/b603274617b3e6728da3a0133d4fba1ea8d7fbe0c4ea5fef9cbffa398b8b/pillow-13.0.0-cp314-cp314-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "5933fcea5a5ba64c686f55c886a115cbfd92f2900460784a1e79909fdbafd7b6",
+              "size": 6516058,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "pyparsing-3.3.3-py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/38/bb/d215ee7c73b61497b28a5503f9f53523f294fcc936762b7caf90e0c1c2b5/pyparsing-3.3.3-py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "ece8c00a69cf01b45d0b1dedabb469c90d8caf996d4fda40f147627a122849a4",
+              "size": 126420,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "pypdfium2-5.15.2-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/03/1f/7a18e64c50049dce8512239bcdb9f8469d0a0c352dd42ae85b6b01d143f8/pypdfium2-5.15.2-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "dd46e93c0c3a73f6cea8489baff6d77a5d0759dd53fbbce0aeb49c91830176fc",
+              "size": 3887212,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "python_dateutil-4.0.0-py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/2f/a9/52b89563d154433d79b51ed1eb4842bf7334cb2696891a7fe135618853d7/python_dateutil-4.0.0-py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "a5e246f79eb80475e691bf93862cead98decd8a498cf53ba0516fcdc0f50dc1c",
+              "size": 92853,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "python_docx-1.2.0-py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/d0/00/1e03a4989fa5795da308cd774f05b704ace555a70f9bf9d3be057b680bcf/python_docx-1.2.0-py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "3fd478f3250fbbbfd3b94fe1e985955737c145627498896a8a6bf81f4baf66c7",
+              "size": 252987,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "python_pptx-1.0.2-py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/d9/4f/00be2196329ebbff56ce564aa94efb0fbc828d00de250b1980de1a34ab49/python_pptx-1.0.2-py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "160838e0b8565a8b1f67947675886e9fea18aa5e795db7ae531606d68e785cba",
+              "size": 472788,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "regex-2026.11.30-cp314-cp314-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/5b/3d/779945f5245564bab41c7bc025c21c1521432138313a71bea31b14af29e2/regex-2026.11.30-cp314-cp314-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "b5cc982f25184bf1f5a7b1043482280419b3ad26da67d86207c8d89f2768b334",
+              "size": 816892,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "schedula-1.6.15-py2.py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/24/96/b24b329a5a1aac05814ed9842fa37378434dab5b6ec602db8ecf939040f6/schedula-1.6.15-py2.py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "69b7c84931d484406828d7568f3d7d86c4edea319e349a021a8b08db518b8c39",
+              "size": 6371149,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "scipy-1.18.1-cp314-cp314-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/0b/56/030af62bea3cf878e0028515dff78c123b01633606a879b63f42d2db99cc/scipy-1.18.1-cp314-cp314-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "2d3ab0e8c69a17dd3559eab8cbb88f258e285c94d572c2719033f90f83290c89",
+              "size": 34053851,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "tqdm-4.70.1-py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/a7/03/921a3d3c75785aca9ebfbfcabfbc3a1be12e2ab5265deb026d55a5a3f83e/tqdm-4.70.1-py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "c293e525e6fef9c20e8728fd4612df02a0aa31bb5fe91ecd93e123b1b7bffa73",
+              "size": 80199,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "typing_extensions-4.16.0-py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/49/d3/b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80/typing_extensions-4.16.0-py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8",
+              "size": 45571,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "tzdata-2026.6-py2.py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/0a/66/9a06c2227fedfd4919f0eaaa8b94377d9730882a7e4f95823c9a331ab5e1/tzdata-2026.6-py2.py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "0a10eec6e13ef16b627fabed9a5f2ba61a62b1c67f327305f4e7e412a70b4aec",
+              "size": 348210,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            },
+            {
+              "name": "xlsxwriter-3.3.5-py3-none-any.whl",
+              "urls": [
+                "https://files.pythonhosted.org/packages/a8/30/c896baec721610b0c594ff3660387c21227c8fa0ed05610cae036c90447e/xlsxwriter-3.3.5-py3-none-any.whl"
+              ],
+              "kind": "wheel",
+              "extract": [],
+              "sha256": "655bd84020f3edbff5b5b6bd188d0b9865064c999aafccdae63e44d3f9dadf7e",
+              "size": 192819,
+              "upstreamCheck": "PyPI published SHA-256 and size"
+            }
+          ],
+          "lockFile": "packs/python/linux-arm64.lock",
+          "lockSha256": "c713837e87883fe9b52f459cf946286988b19fa2be5eb71c816bc25d86bed9f8",
+          "members": [],
+          "installedBytes": 550390675,
+          "peakBytes": 719786073
+        }
+      }
     }
   ]
 }

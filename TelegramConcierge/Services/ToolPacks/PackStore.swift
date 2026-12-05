@@ -40,6 +40,38 @@ struct PackCompleteMarker: Codable, Equatable, Sendable {
     /// through the canonical selector.
     var dependsOn: [PackGenRef] = []
     var publishedAt: Date
+    /// Not stored: true when this copy was read without its members (the
+    /// generation listing; the python pack's marker lists ~16 000 files, and
+    /// decoding them on every launcher run cost ~25 ms each, toolchain M2).
+    var headerOnly = false
+
+    enum CodingKeys: String, CodingKey {
+        case format, pack, version, pinDigest, generation, platform, members, selfTest, dependsOn, publishedAt
+    }
+
+    static let headerOnlyKey = CodingUserInfoKey(rawValue: "briglia.pack.markerHeaderOnly")!
+
+    init(format: Int = 1, pack: String, version: String, pinDigest: String, generation: Int, platform: String,
+         members: [PackMember], selfTest: SelfTest, dependsOn: [PackGenRef] = [], publishedAt: Date) {
+        self.format = format; self.pack = pack; self.version = version; self.pinDigest = pinDigest; self.generation = generation
+        self.platform = platform; self.members = members; self.selfTest = selfTest; self.dependsOn = dependsOn; self.publishedAt = publishedAt
+    }
+
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        format = try c.decodeIfPresent(Int.self, forKey: .format) ?? 1
+        pack = try c.decode(String.self, forKey: .pack)
+        version = try c.decode(String.self, forKey: .version)
+        pinDigest = try c.decode(String.self, forKey: .pinDigest)
+        generation = try c.decode(Int.self, forKey: .generation)
+        platform = try c.decode(String.self, forKey: .platform)
+        selfTest = try c.decode(SelfTest.self, forKey: .selfTest)
+        dependsOn = try c.decodeIfPresent([PackGenRef].self, forKey: .dependsOn) ?? []
+        publishedAt = try c.decode(Date.self, forKey: .publishedAt)
+        headerOnly = (d.userInfo[Self.headerOnlyKey] as? Bool) == true
+        guard c.contains(.members) else { throw DecodingError.keyNotFound(CodingKeys.members, .init(codingPath: c.codingPath, debugDescription: "no members")) }
+        members = headerOnly ? [] : try c.decode([PackMember].self, forKey: .members)
+    }
 }
 
 /// `<gen>.removing`, written durably by an explicit removal before it
@@ -116,7 +148,7 @@ enum PackStore {
             if RuntimeFS.kind(completeURL.path) != .absent {
                 info.hasComplete = true
                 do {
-                    if let m = try RuntimeFS.readJSON(PackCompleteMarker.self, completeURL) {
+                    if let m = try readMarker(completeURL, headerOnly: true) {
                         info.marker = m
                         if m.pack != pack || m.version != p.version || m.generation != p.generation
                             || !PackPin.validDigest(m.pinDigest) || !m.pinDigest.hasPrefix(p.pin32) {
@@ -166,8 +198,44 @@ enum PackStore {
         return select(pin, platform: platform)
     }
 
+    /// The full marker (members included) of a listed, consistent generation.
     static func marker(_ g: PackGenRef) -> PackCompleteMarker? {
+        guard headerMarker(g) != nil else { return nil }
+        let url = URL(fileURLWithPath: PackStorePaths.genDir(g.pin, g.generation).path + ".complete")
+        guard let m = (try? readMarker(url, headerOnly: false)) ?? nil, m.pinDigest == g.digest, m.generation == g.generation else { return nil }
+        return m
+    }
+
+    /// The marker without its members, from the generation listing.
+    static func headerMarker(_ g: PackGenRef) -> PackCompleteMarker? {
         generations(of: g.pin).first { $0.generation == g.generation && $0.markerProblem == nil }?.marker
+    }
+
+    static func readMarker(_ url: URL, headerOnly: Bool) throws -> PackCompleteMarker? {
+        switch RuntimeFS.kind(url.path) {
+        case .absent: return nil
+        case .regular: break
+        default: throw RuntimeError("\(url.lastPathComponent) is not a regular file")
+        }
+        try PackFS.contain(url)
+        // Header reads are memoised by the file's identity (device, inode,
+        // size, modification time): a published marker is written once by
+        // rename and never changed, and any rewrite is a new identity. A
+        // launcher run reads the same marker several times (selection,
+        // readiness, admission re-validation).
+        var st = stat()
+        let identity: String? = lstat(url.path, &st) == 0 ? "\(st.st_dev):\(st.st_ino):\(st.st_size):\(PackMarkerCache.mtime(st))" : nil
+        if headerOnly, let identity, let hit = PackMarkerCache.get(url.path, identity) { return hit }
+        let data = try Data(contentsOf: url)
+        let dec = JSONDecoder()
+        dec.dateDecodingStrategy = .iso8601
+        dec.userInfo[PackCompleteMarker.headerOnlyKey] = headerOnly
+        let m: PackCompleteMarker
+        do { m = try dec.decode(PackCompleteMarker.self, from: data) } catch {
+            throw RuntimeError("\(url.lastPathComponent) is unreadable: \(error)")
+        }
+        if headerOnly, let identity { PackMarkerCache.put(url.path, identity, m) }
+        return m
     }
 
     static func isRefused(_ ref: PackPinRef) -> Bool {
@@ -231,11 +299,23 @@ extension PackStore {
         guard RuntimeFS.kind(dir.path) == .directory else { return "the version folder is not a directory" }
         guard let real = realPath(dir.path), let rootReal = realPath(PackStorePaths.root.path),
               real.hasPrefix(rootReal + "/") else { return "the version folder resolves outside the pack store" }
-        guard let m = marker(sel.gen), m.pinDigest == sel.gen.digest else {
+        guard let h = headerMarker(sel.gen), h.pinDigest == sel.gen.digest else {
             return "the .complete marker does not carry this pin's digest"
         }
-        let members = (sel.gen.digest == ownDigest && !pp.members.isEmpty) ? pp.members : m.members
-        return memberProblem(dir: dir.path, members: members)
+        return memberProblem(dir: dir.path, members: readinessMembers(sel, pp, ownDigest: ownDigest))
+    }
+
+    /// The members §6.2 item 3 checks: the compiled members of the own pin;
+    /// for the own pin of a pack whose members are recorded at install (the
+    /// python pack, §4.2), the files its launcher commands run (the full
+    /// recorded list is checked with hashes at install and by `fix`);
+    /// a previous pin's recorded members.
+    static func readinessMembers(_ sel: Selection, _ pp: PackPlatformPin, ownDigest: String) -> [PackMember] {
+        if sel.gen.digest == ownDigest {
+            if !pp.members.isEmpty { return pp.members }
+            return pp.commands.map { PackMember(path: $0.member, type: .file) }
+        }
+        return marker(sel.gen)?.members ?? [PackMember(path: ".complete members unreadable", type: .file)]
     }
 
     static func realPath(_ p: String) -> String? {
@@ -269,5 +349,31 @@ extension PackStore {
             }
         }
         return nil
+    }
+}
+
+/// Process-wide memo of marker headers, keyed by path and file identity.
+enum PackMarkerCache {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var entries: [String: (identity: String, marker: PackCompleteMarker)] = [:]
+
+    static func get(_ path: String, _ identity: String) -> PackCompleteMarker? {
+        lock.lock(); defer { lock.unlock() }
+        guard let e = entries[path], e.identity == identity else { return nil }
+        return e.marker
+    }
+
+    static func put(_ path: String, _ identity: String, _ m: PackCompleteMarker) {
+        lock.lock(); defer { lock.unlock() }
+        if entries.count > 512 { entries.removeAll() }
+        entries[path] = (identity, m)
+    }
+
+    static func mtime(_ st: stat) -> String {
+        #if os(Linux)
+        return "\(st.st_mtim.tv_sec).\(st.st_mtim.tv_nsec)"
+        #else
+        return "\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec)"
+        #endif
     }
 }

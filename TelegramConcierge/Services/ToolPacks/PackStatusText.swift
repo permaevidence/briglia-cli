@@ -104,7 +104,10 @@ enum PackStatusText {
         guard let platform = table.platform else { return ["Tool packs are not available on this platform."] }
         let pins = table.pins.filter { pack == nil || $0.id == pack }.filter { $0.platform(platform) != nil }
         if pins.isEmpty { out.append(pack == nil ? "This Briglia carries no tool packs." : "This Briglia has no pack called \(pack!).") }
-        for pin in pins { out.append(stateLine(pin, table: table, owner: owner(pin.id))) }
+        for pin in pins {
+            out.append(stateLine(pin, table: table, owner: owner(pin.id)))
+            if pin.id == PythonPack.id { out += PythonPack.legacyStatusLines(table) }
+        }
         guard RuntimeFS.kind(PackStorePaths.root.path) != .absent else { return out }
         let st = PackStore.status(table: table)
         let gens = st.generations.filter { pack == nil || $0.pack == pack }

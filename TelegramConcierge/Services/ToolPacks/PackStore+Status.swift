@@ -43,15 +43,18 @@ struct PackStoreStatus {
     var reservations: [(name: String, record: PackReservation?)]
     var refusedPins: [String]
     var parked: [PackParkedStatus] = []
+    /// Old versions kept outside the store, per pack: the retired venv of
+    /// earlier releases counts as an old python version (§4.2 "Migration").
+    var extraOld: [String: Int64] = [:]
 
-    var oldBytes: Int64 { generations.filter { $0.cls == .old }.reduce(0) { $0 + $1.bytes } }
+    var oldBytes: Int64 { generations.filter { $0.cls == .old }.reduce(0) { $0 + $1.bytes } + extraOld.values.reduce(0, +) }
     /// One `/status` note above about 2 GB of old versions (§4.1, §10).
     static let oldNoteThreshold: Int64 = 2_000_000_000
     var oldNoteNeeded: Bool { oldBytes > Self.oldNoteThreshold }
 
     /// "Remove the previous <friendly name> (frees N MB)": an offer, never an action.
     func removalOffers(table: PackPinTable) -> [(pack: String, bytes: Int64, text: String)] {
-        var byPack: [String: Int64] = [:]
+        var byPack: [String: Int64] = extraOld
         for g in generations where g.cls == .old { byPack[g.pack, default: 0] += g.bytes }
         return byPack.keys.sorted().compactMap { pack in
             let bytes = byPack[pack]!
@@ -157,6 +160,9 @@ extension PackStore {
                 if listing.listingFailed != nil { parked.append(PackParkedStatus(pin: "\(pack)/\(stem)", attemptId: "?", attachState: "unreadable")) }
             }
         }
-        return PackStoreStatus(generations: gens, reservations: reservations(), refusedPins: refused, parked: parked)
+        var st = PackStoreStatus(generations: gens, reservations: reservations(), refusedPins: refused, parked: parked)
+        let legacy = PythonPack.retiredLegacyBytes(table)
+        if legacy > 0 { st.extraOld[PythonPack.id] = legacy }
+        return st
     }
 }

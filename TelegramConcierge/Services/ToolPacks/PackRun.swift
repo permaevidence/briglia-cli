@@ -91,12 +91,16 @@ enum PackRun {
         for round in 0..<2 {
             switch PackStore.admit(inv.pack, table: table, inheritable: true) {
             case .admitted(let lease):
-                exec(inv, cmd: cmd, lease: lease)
+                exec(inv, cmd: cmd, lease: lease, pp: pp, ownDigest: pin.digest(for: platform) ?? "")
             case .failed(let rep):
                 notifyOwner(["type": "pack_invalidate", "pack": inv.pack])
                 fail(rep)
             case .notReady(let p, let r):
                 if round == 1 { break }
+                // §9 item 3: until the python pack is complete, the
+                // profile's venv of earlier releases keeps serving
+                // briglia-python; the assistant is asked to install the pack.
+                if inv.pack == PythonPack.id, sameRelease { legacyBridge(inv) }
                 // Answers that need no assistant: reported here.
                 if let rep = localReport(inv.pack, missing: p, r) { fail(rep) }
                 guard sameRelease else {
@@ -178,6 +182,18 @@ enum PackRun {
         }
     }
 
+    /// The legacy venv serves this run (pack not complete, venv not retired,
+    /// receipt verified, lease taken); the assistant is asked, in the
+    /// background, to install the pack. Returns only when the venv cannot run.
+    static func legacyBridge(_ inv: Invocation) {
+        guard PythonPack.legacyBridgeAllowed(), case .run(let python) = PythonRuntime.execDecisionLeased() else { return }
+        _ = try? OwnerSocket.request(["type": "pack_request", "pack": inv.pack, "pins": PackPinTable.compiled.digest,
+                                      "origin": "background"], timeout: 1)
+        var cargs: [UnsafeMutablePointer<CChar>?] = ([python] + inv.args).map { strdup($0) }
+        cargs.append(nil)
+        execv(python, cargs)
+    }
+
     /// Best effort, short: the assistant drops its cached readiness.
     static func notifyOwner(_ object: [String: Any]) {
         _ = try? OwnerSocket.request(object, timeout: 1)
@@ -185,21 +201,41 @@ enum PackRun {
 
     /// The member must be a listed regular file of the admitted generation;
     /// `env` is the recipe's (`{gen:<pack>}` names an admitted generation).
-    static func exec(_ inv: Invocation, cmd: PackCommand, lease: PackUseLease) -> Never {
+    static func exec(_ inv: Invocation, cmd: PackCommand, lease: PackUseLease, pp: PackPlatformPin, ownDigest: String) -> Never {
         guard let dir = lease.paths[inv.pack], let sel = lease.selections[inv.pack] else {
             fail(.make(inv.pack, step: .admission, cause: .store_error, details: ["reason": "the admitted closure does not contain the pack"]))
         }
-        let members = PackStore.marker(sel.gen)?.members ?? []
-        guard PackStore.safeRelative(cmd.member), members.contains(where: { $0.path == cmd.member && $0.type == .file }) else {
+        // The member is a listed regular file of the admitted generation; for
+        // a pack whose members are recorded at install (python) that list is
+        // the launcher commands' files, so the check never decodes ~16 000
+        // recorded members on every run (toolchain M2).
+        let members = PackStore.readinessMembers(sel, pp, ownDigest: ownDigest)
+        guard PackStore.safeRelative(cmd.member), members.contains(where: { $0.path == cmd.member && $0.type == .file }),
+              PackStore.memberProblem(dir: dir, members: [PackMember(path: cmd.member, type: .file)]) == nil else {
             fail(.make(inv.pack, ref: sel.gen.pin, step: .admission, cause: .store_error,
                        details: ["reason": "\(cmd.member) is not a file of the selected version", "generation": "g\(sel.gen.generation)"],
                        next: ["briglia-toolchain fix \(inv.pack)"]))
         }
         let path = dir + "/" + cmd.member
-        for (k, v) in cmd.env {
+        func substituted(_ v: String) -> String {
             var value = v
             for (p, d) in lease.paths { value = value.replacingOccurrences(of: "{gen:\(p)}", with: d) }
-            setenv(k, value, 1)
+            return value
+        }
+        for (k, v) in cmd.env { setenv(k, substituted(v), 1) }
+        // "Unset" includes set-but-empty (an empty SSL_CERT_FILE names no bundle).
+        for (k, v) in cmd.envDefault where getenv(k).map({ String(cString: $0).isEmpty }) ?? true { setenv(k, substituted(v), 1) }
+        // `briglia-python -m venv DIR…` (§4.2): the venv is recorded BEFORE
+        // it is made, with the generation it is based on, so that version is
+        // never classified old while the venv exists. A record whose folder
+        // never appears is ignored by the classification.
+        if inv.pack == PythonPack.id, let dirs = PythonPack.venvTargets(inv.args) {
+            for d in dirs {
+                do { try PackStore.recordDerivedEnvironment(path: PythonPack.absolute(d), base: sel.gen) } catch {
+                    fail(.make(inv.pack, ref: sel.gen.pin, step: .admission, cause: .store_error,
+                               details: ["reason": "could not record the virtual environment \(d) (\(error)); nothing was created"]))
+                }
+            }
         }
         var cargs: [UnsafeMutablePointer<CChar>?] = ([path] + inv.args).map { strdup($0) }
         cargs.append(nil)

@@ -273,7 +273,27 @@ enum ToolchainService {
     /// present/missing entries. Returns nil when the report can't be produced
     /// (python3 missing, script failed to launch, malformed output).
     static func runDoctor() -> (present: [DoctorEntry], missing: [DoctorEntry])? {
+        // The python pack (toolchain §4.2), held under its use lock while the
+        // check runs: its interpreter checks the packages, and is the stdlib
+        // launcher too when no other python3 works (a bare Mac).
+        if PythonPack.applies(), PythonPack.readySelection() != nil,
+           let report = try? PackStore.withUse(PythonPack.id, table: PackPinTable.compiled, { lease -> (present: [DoctorEntry], missing: [DoctorEntry])? in
+               guard let dir = lease.paths[PythonPack.id] else { return nil }
+               let py = dir + "/" + PackPythonRecipe.interpreter
+               return runDoctor(python: python3Path() ?? py, envPython: py)
+           }) {
+            return report
+        }
         guard let python = python3Path() else { return nil }
+        // The venv of earlier releases, unless the pack retired it.
+        var envPython = ""
+        if case .run(let venvPython) = PythonRuntime.execDecision(), !(PythonPack.applies() && PythonPack.legacyRetiredAt() != nil) {
+            envPython = venvPython
+        }
+        return runDoctor(python: python, envPython: envPython)
+    }
+
+    static func runDoctor(python: String, envPython: String) -> (present: [DoctorEntry], missing: [DoctorEntry])? {
         guard let script = Bundle.module.resourceURL?
             .appendingPathComponent("BundledSkills/pdf/skills_doctor.py").path,
               FileManager.default.fileExists(atPath: script) else { return nil }
@@ -284,11 +304,7 @@ enum ToolchainService {
         // empty when none is set up (never the shared site-packages).
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = BashTools.augmentedPath(env["PATH"])
-        if case .run(let venvPython) = PythonRuntime.execDecision() {
-            env["BRIGLIA_PYTHON_ENV"] = venvPython
-        } else {
-            env["BRIGLIA_PYTHON_ENV"] = ""
-        }
+        env["BRIGLIA_PYTHON_ENV"] = envPython
         let result = RuntimeProcess.runBlocking(python, [script], env: env, cwd: URL(fileURLWithPath: "/"), timeout: 120)
         guard result.status == 0,
               let data = result.stdout.data(using: .utf8),

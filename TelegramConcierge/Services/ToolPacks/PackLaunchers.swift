@@ -92,6 +92,18 @@ enum PackLaunchers {
         return h.hasPrefix("# briglia-launcher") || h.hasPrefix("# briglia-hint") ? h : nil
     }
 
+    /// The `briglia-python` wrapper earlier releases wrote
+    /// (`PythonRuntime.wrapperScript`): Briglia's own, replaced by the python
+    /// pack's launcher (§4.2) and never by anything else.
+    static let legacyPythonWrapperHeader = "# Installed by Briglia CLI: Briglia's private Python environment (never the shared python3)."
+    static func isLegacyPythonWrapper(_ path: String) -> Bool {
+        guard let fh = FileHandle(forReadingAtPath: path) else { return false }
+        defer { try? fh.close() }
+        let head = String(decoding: (try? fh.read(upToCount: 512)) ?? Data(), as: UTF8.self)
+        let lines = head.split(separator: "\n", maxSplits: 2, omittingEmptySubsequences: false)
+        return lines.count >= 3 && lines[0] == "#!/bin/sh" && lines[1] == legacyPythonWrapperHeader && lines[2].hasPrefix("exec ")
+    }
+
     /// A placeholder or hint script of Briglia's: never a real tool (so
     /// `PlatformBinary.find` skips it).
     static func isLineScript(_ path: String) -> Bool {
@@ -114,7 +126,9 @@ enum PackLaunchers {
         switch RuntimeFS.kind(url.path) {
         case .absent: break
         case .regular:
-            guard header(of: url.path) != nil else { return .refused("\(url.path) is not Briglia's; left alone") }
+            guard header(of: url.path) != nil || (name == PythonPack.command && isLegacyPythonWrapper(url.path)) else {
+                return .refused("\(url.path) is not Briglia's; left alone")
+            }
             if let cur = FileManager.default.contents(atPath: url.path), cur == Data(text.utf8) { return .unchanged }
         default:
             return .refused("\(url.path) is a link or not a regular file; left alone")
@@ -151,6 +165,12 @@ enum PackLaunchers {
         if c.developerToolsMissing {
             for name in PackCLT.placeholderNames {
                 out[name] = lineScript(header: placeholderHeader, line: placeholderLine(name))
+            }
+            // §6.7: on a Mac without Apple's developer tools, `python3` is the
+            // python pack itself (a real Python, not a hint).
+            if let platform = c.table.platform, let pp = c.table.pin(PythonPack.id)?.platform(platform), pp.provider == .private,
+               pp.commands.contains(where: { $0.name == PythonPack.command }) {
+                out["python3"] = packLauncher(binary: c.binary, pack: PythonPack.id, command: PythonPack.command, profile: c.profile, pins: pins)
             }
         }
         if let platform = c.table.platform {

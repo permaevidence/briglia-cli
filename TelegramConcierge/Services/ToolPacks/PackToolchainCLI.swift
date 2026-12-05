@@ -285,8 +285,32 @@ enum PackToolchainCLI {
                                             next: ["briglia-toolchain remove \(pack)", "briglia-toolchain status \(pack)"]).json)
             }
         }
+        // The python pack's old versions include the retired venv of earlier
+        // releases (§4.2 "Migration"); one that still serves is left alone.
+        var legacyRemoved = false, legacyRefused = false
+        if pack == PythonPack.id, PythonPack.applies(table) {
+            switch PythonPack.removeRetiredLegacy() {
+            case .removed(let b):
+                legacyRemoved = true
+                emit("✔ removed the Python environment of earlier releases (\(PackStatusText.mb(b)))")
+            case .busyLease:
+                legacyRefused = true
+                emit("✖ " + PackFailureReport.make(pack, step: .removal, cause: .busy_in_use,
+                                                    details: ["reason": "a running briglia-python still uses the Python environment of earlier releases"],
+                                                    next: ["briglia-toolchain remove python --old"]).json)
+            case .failed(let why):
+                legacyRefused = true
+                emit("✖ " + PackFailureReport.make(pack, step: .removal, cause: .store_error,
+                                                    details: ["reason": "the Python environment of earlier releases could not be removed: \(why)"]).json)
+            case .notRetired:
+                emit("· left the Python environment of earlier releases: it serves briglia-python until the python pack is installed")
+            case .absent:
+                break
+            }
+        }
         guard RuntimeFS.kind(PackStorePaths.packDir(pack).path) == .directory else {
-            if !pending { emit("Nothing of \(pack) is installed.") }
+            if !pending && !legacyRemoved && !legacyRefused { emit("Nothing of \(pack) is installed.") }
+            if legacyRefused { return PackRun.exitFailure }
             return pending ? PackRun.exitInstalling : 0
         }
         let res = PackStore.remove(pack, oldOnly: old, table: table)
@@ -298,11 +322,11 @@ enum PackToolchainCLI {
             case .leftInPlace(let why): emit("· left \(item.generation): \(why)")
             }
         }
-        if res.items.isEmpty { emit(old ? "No old versions of \(pack) to remove." : "Nothing of \(pack) to remove.") }
+        if res.items.isEmpty && !legacyRemoved { emit(old ? "No old versions of \(pack) to remove." : "Nothing of \(pack) to remove.") }
         if res.freedBytes > 0 { emit("Freed \(PackStatusText.mb(res.freedBytes)).") }
         for v in res.dependentVenvs { emit("note: the virtual environment \(v) was based on a removed version and stops working; recreate it with `briglia-python -m venv`.") }
         for g in res.dependentGenerations { emit("note: \(g) was built with a removed version; `briglia-toolchain fix` reinstalls it.") }
-        if res.refusedCount > 0 { return PackRun.exitFailure }
+        if res.refusedCount > 0 || legacyRefused { return PackRun.exitFailure }
         return pending ? PackRun.exitInstalling : 0
     }
 

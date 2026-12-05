@@ -127,6 +127,10 @@ struct QuickSetupEnvironment {
         env.maskSleepTargetsJob = { nil }
     }
 
+    /// Seam: the python pack exists on this platform (selftests of the
+    /// Homebrew/venv paths of earlier releases turn it off).
+    nonisolated(unsafe) static var packPythonApplies: () -> Bool = { PythonPack.applies() }
+
     /// Seam: the python3.X-venv package the menu must install (selftests).
     nonisolated(unsafe) static var venvPackageNeeded: () -> String? = { PythonRuntime.venvPackageNeededBlocking() }
     #if os(macOS)
@@ -149,8 +153,13 @@ struct QuickSetupEnvironment {
         // reviewed lock (security plan v24 §7.9.4); never the shared pip.
         let pythonEnvJob = SetupJobRunner.Spec(row: "toolchain", command: [AgentMailService.brigliaPath(), "python-env", "install"],
                                                mode: .detached, timeout: 3600, label: "briglia python-env install")
+        // The tools check could not run (no working Python 3) where the
+        // python pack exists (toolchain §4.2): installing the pack comes
+        // first, needs no Homebrew and no password, and the menu checks again
+        // afterwards (the same run, MenuWorkflow.installTools).
+        if !status.doctorRan, packPythonApplies() { jobs.append(pythonEnvJob) }
         #if os(macOS)
-        guard let brew = ToolchainService.brewPath() else { return [] }
+        guard let brew = ToolchainService.brewPath() else { return jobs }
         // The tools check could not run at all (no working Python 3 anywhere)
         // and no usable 3.11–3.<max>: Homebrew's python@3.<max> first; the
         // menu checks again and installs what it then reports, in the same
@@ -172,7 +181,7 @@ struct QuickSetupEnvironment {
             // first, as its own job, before the python-env job needs it
             // (owner, 2026-11-10). Never when one exists.
             if let formula = pythonFormulaNeeded() { jobs.append(pythonFormulaJob(brew: brew, formula: formula)) }
-            jobs.append(pythonEnvJob)
+            if !jobs.contains(where: { $0.command == pythonEnvJob.command }) { jobs.append(pythonEnvJob) }
         }
         if !status.libreOffice {
             jobs.append(.init(row: "toolchain", command: [brew, "install", "--cask", "libreoffice"], mode: .detached, timeout: 2400,
@@ -180,7 +189,7 @@ struct QuickSetupEnvironment {
         }
         #else
         guard let manager = ToolchainService.linuxPackageManager(), let sudo = PlatformBinary.find("sudo"),
-              let managerPath = PlatformBinary.find(manager.name) else { return [] }
+              let managerPath = PlatformBinary.find(manager.name) else { return jobs }
         var logical: [String] = []
         if !missing.isDisjoint(with: ["pdfinfo", "pdftotext", "pdftoppm", "pdfseparate", "pdfunite"]) { logical.append("poppler") }
         if !missing.isDisjoint(with: ["magick", "identify", "convert", "imagemagick"]) { logical.append("imagemagick") }
@@ -194,7 +203,7 @@ struct QuickSetupEnvironment {
             let packages = logical.map { LinuxPackageMap.package($0, manager: manager.name) } + (venv.map { [$0] } ?? [])
             jobs += linuxPackageJobs(manager: manager.name, managerPath: managerPath, sudo: sudo, packages: packages)
         }
-        if !pipPackages.isEmpty { jobs.append(pythonEnvJob) }
+        if !pipPackages.isEmpty, !jobs.contains(where: { $0.command == pythonEnvJob.command }) { jobs.append(pythonEnvJob) }
         #endif
         return jobs
     }

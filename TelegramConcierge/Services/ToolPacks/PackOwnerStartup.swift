@@ -48,7 +48,7 @@ enum PackOwnerStartup {
     /// Once per assistant start: launchers, placeholders and hints of this
     /// binary; refusal notices routed to the owner; the selection record.
     @MainActor
-    static func run(manager: ConversationManager, log: @Sendable (String) -> Void) {
+    static func run(manager: ConversationManager, log: @escaping @Sendable (String) -> Void) {
         guard PackPlatform.current != nil else { return }      // Ubuntu Touch: inert
         let r = PackLaunchers.sync(PackLaunchers.liveContext())
         PackOwner.shared.launcherContext = { PackLaunchers.liveContext() }
@@ -62,6 +62,37 @@ enum PackOwnerStartup {
         PackOwner.shared.refusalSink = { text in outbox.enqueue(text) }
         outbox.deliver()
         PackOwner.shared.recordSelections()
+        // §4.2: a python pack completed while this assistant was stopped
+        // (a terminal install) retires the venv here.
+        // Off the main actor: readiness reads every member of the python pack.
+        DispatchQueue.global(qos: .utility).async {
+            let retired = PythonPack.retireLegacyIfPackReady(PackOwner.shared.table)
+            if retired == .retired { log("python: the venv of earlier releases is retired (kept until `briglia-toolchain remove python --old`)") }
+            for pack in convergeSetupLayer(owner: .shared) { log("tool packs: installing \(pack) in the background") }
+        }
+    }
+
+    /// §5.3, §9 item 2: the setup-layer packs this profile is missing are
+    /// requested in the background (constrained networks wait; nothing is
+    /// waited for). Only for a profile that set the tools up before (marker
+    /// or a venv of earlier releases), and in development builds only when
+    /// `BRIGLIA_RUNTIME_STARTUP_PACKS=1` (tests never download by accident).
+    @discardableResult
+    static func convergeSetupLayer(owner: PackOwner, environment: [String: String] = ProcessInfo.processInfo.environment) -> [String] {
+        guard let platform = owner.table.platform else { return [] }
+        if PackSeams.isDev, environment["BRIGLIA_RUNTIME_STARTUP_PACKS"] != "1" { return [] }
+        guard PythonPack.setupLayerWanted() else { return [] }
+        var started: [String] = []
+        for pin in owner.table.pins where pin.layer == "setup" && pin.platform(platform)?.provider == .private {
+            switch owner.readiness(pin.id) {
+            case .ready(let sel, _) where !sel.viaPrevious: continue       // its own pin: nothing to do
+            case .ready, .notInstalled: break                              // a previous pin serves meanwhile, or none
+            default: continue                                              // refused, damaged, …: reported where used
+            }
+            let a = owner.request(pin.id, pins: owner.table.digest, origin: .background)
+            if a.state == .installing { started.append(pin.id) }
+        }
+        return started
     }
 }
 
