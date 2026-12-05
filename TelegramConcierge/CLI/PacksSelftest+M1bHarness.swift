@@ -116,6 +116,13 @@ extension PacksHarness {
 }
 
 extension PacksSelftestOps {
+    /// `--op zip-list --pack <file>`: the zip reader in a child process.
+    static func zipList(_ path: String) {
+        do { let e = try PackZipReader.list(URL(fileURLWithPath: path)); print("RESULT \(e.count) entries") }
+        catch { print("VIOLATION \(error)") }
+        fflush(stdout)
+    }
+
     /// `--op install --pack X`: a coordinator in a child process.
     static func install(_ pack: String) {
         let r = PackInstaller.install(pack, table: PackPinTable.compiled)

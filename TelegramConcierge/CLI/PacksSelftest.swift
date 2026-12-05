@@ -46,17 +46,40 @@ struct PacksSelftest: ParsableCommand {
         print("\nAll \(h.total) pack-store checks passed")
     }
 
+    /// Every `BRIGLIA_PACK_TEST_*` seam the pack code reads.
+    /// `scripts/pack_seams_scan.py` fails when the source reads one that is
+    /// not listed here, so a new seam cannot escape the release check.
+    static let seamKeys = ["BRIGLIA_PACK_TEST_BACKOFF_MS", "BRIGLIA_PACK_TEST_CRASH", "BRIGLIA_PACK_TEST_FREE_BYTES",
+                           "BRIGLIA_PACK_TEST_KILL_WINDOWS", "BRIGLIA_PACK_TEST_MISSING_TOOL", "BRIGLIA_PACK_TEST_NO_CANCEL_WATCHER",
+                           "BRIGLIA_PACK_TEST_NOKILL", "BRIGLIA_PACK_TEST_PAUSE", "BRIGLIA_PACK_TEST_PINS", "BRIGLIA_PACK_TEST_WORKER_WRAP"]
+
+    /// Seams that are honoured for `version`, given each one set to "1".
+    static func honouredSeams(version: String) -> [String] {
+        seamKeys.filter { PackSeams.env($0, environment: [$0: "1"], version: version) != nil }
+    }
+
     /// In a shipped (non-`-dev`) build every `BRIGLIA_PACK_TEST_*` seam must
-    /// be ignored and the compiled table used.
+    /// be ignored (each one is offered set, so an unset variable proves
+    /// nothing), the in-process test overrides must be inert, and the
+    /// compiled table used.
     static func releaseConfigCheck() throws {
         let env = ProcessInfo.processInfo.environment
         var bad: [String] = []
         if PackSeams.isDev { bad.append("this is a -dev build") }
-        for key in ["BRIGLIA_PACK_TEST_PINS", "BRIGLIA_PACK_TEST_CRASH", "BRIGLIA_PACK_TEST_FREE_BYTES"] where PackSeams.env(key) != nil {
-            bad.append("\(key) is honoured")
-        }
+        for key in honouredSeams(version: adaCLIVersion) { bad.append("\(key) is honoured") }
         if env["BRIGLIA_PACK_TEST_PINS"] != nil, !PackPinTable.compiled.pins.isEmpty { bad.append("an injected pin table was used") }
-        if bad.isEmpty { print("✔ release configuration: pack seams inert, compiled pins used") } else {
+        PackProcessTable.overrideTable = { nil }
+        if PackProcessTable.all() == nil { bad.append("the process-table override is honoured") }
+        PackProcessTable.overrideTable = nil
+        PackDiskImage.listingOverride = { [PackMountEntry(imagePath: "/override", devices: [], mountpoints: [])] }
+        if PackDiskImage.listing()?.contains(where: { $0.imagePath == "/override" }) == true { bad.append("the disk-image listing override is honoured") }
+        PackDiskImage.listingOverride = nil
+        #if os(macOS)
+        PackProcessTable.forceNonAtomicForTests = true
+        if !PackProcessTable.snapshotIsAtomic { bad.append("the non-atomic table switch is honoured") }
+        PackProcessTable.forceNonAtomicForTests = false
+        #endif
+        if bad.isEmpty { print("✔ release configuration: all \(seamKeys.count) pack seams and the in-process overrides inert, compiled pins used") } else {
             for b in bad { print("✖ release configuration: \(b)") }
             throw ExitCode(1)
         }
@@ -322,6 +345,8 @@ enum PacksSelftestOps {
             lock.release()
         case "install":
             install(pack ?? "")
+        case "zip-list":
+            zipList(pack ?? "")
         case "hold-use":
             guard case .admitted(let lease) = PackStore.admit(pack ?? "", table: table) else { print("NOT-ADMITTED"); throw ExitCode(5) }
             print("READY"); fflush(stdout)

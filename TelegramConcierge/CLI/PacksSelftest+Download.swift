@@ -20,8 +20,9 @@ extension PacksHarness {
             try withServer { s in
                 let pin = try toolPin("rg", server: s)
                 use([pin])
-                let body = (try? PacksTar.tgz([.file("x", "y")])) ?? Data()
-                s.set("/rg.tar.gz", .init(body: body, contentType: "text/html; charset=utf-8"))
+                // Exactly the pinned size: only the content type can refuse it.
+                let size0 = Int(pin.platform(PacksFixture.platform)!.artifacts[0].size)
+                s.set("/rg.tar.gz", .init(body: Data(count: size0), contentType: "text/html; charset=utf-8"))
                 let html = try install("rg")
                 check("TB37", "size first: a text/html answer is network_blocked, not tampering",
                       html.report?.cause == .network_blocked && !PackStore.isRefused(ref("rg")), outcome(html))

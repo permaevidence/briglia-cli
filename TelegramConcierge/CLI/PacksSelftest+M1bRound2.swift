@@ -60,7 +60,9 @@ extension PacksHarness {
                 use([try toolPin("lt", server: s, script: "#!/bin/sh\nexec sleep 300\n",
                                  selfTest: PackSelfTestSpec(timeoutSeconds: 1, steps: [.init(argv: ["bin/lt"])]))])
                 let gate = group.appendingPathComponent("go-final")
+                // The watcher is off: only the durable final answer can reply.
                 let (p, out) = try startInstallChild("lt", env: ["BRIGLIA_PACK_TEST_NOKILL": "1", "BRIGLIA_PACK_TEST_KILL_WINDOWS": "0.5,1",
+                                                                 "BRIGLIA_PACK_TEST_NO_CANCEL_WATCHER": "1",
                                                                  "BRIGLIA_PACK_TEST_PAUSE": "after-final-acks:\(gate.path)"])
                 _ = waitFor(60) { FileManager.default.fileExists(atPath: gate.path + ".reached") }
                 let t0 = Date()

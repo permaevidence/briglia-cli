@@ -120,12 +120,14 @@ extension PacksHarness {
             #if os(macOS)
             let tmp = PackStorePaths.tmpDir.appendingPathComponent("mounted-test")
             try PackFS.ensureDir(PackDiskImage.mountURL(tmp))
+            try PackFS.write(Data("k".utf8), to: tmp.appendingPathComponent("a-keep"))
             let img = group.appendingPathComponent("m.dmg")
             try makeDMG("m").write(to: img)
             let mounted = attach(img.path, at: PackDiskImage.mountURL(tmp).path)
             let refused = (try? PackRecovery.removeScratch(tmp)) == nil
             check("TB116", "dmg rules: a scratch folder is never deleted while its mount/ is a mount point",
-                  mounted && refused && RuntimeFS.kind(tmp.path) == .directory)
+                  mounted && refused && RuntimeFS.kind(tmp.path) == .directory
+                  && RuntimeFS.kind(tmp.appendingPathComponent("a-keep").path) == .regular)
             detachAll(under: tmp.path)
             #endif
         }

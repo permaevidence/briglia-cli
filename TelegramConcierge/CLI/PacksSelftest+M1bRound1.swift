@@ -43,8 +43,10 @@ extension PacksHarness {
             let zip = ([cd, le32(0x0605_4b50), le16(0), le16(0), le16(1), le16(1), le32(UInt32(cd.count)), le32(0), le16(0)] as [[UInt8]]).flatMap { $0 }
             let url = group.appendingPathComponent("z64.zip")
             try Data(zip).write(to: url)
-            let r = violation { _ = try PackZipReader.list(url) }
-            check("TB119z", "zip: a zip64 extra field longer than its record is refused, not a crash", r?.contains("extra field") == true, r ?? "accepted")
+            // In a child, so a crash is seen as a crash.
+            let child = try runChild(["--op", "zip-list", "--pack", url.path])
+            check("TB119z", "zip: a zip64 extra field longer than its record is refused, not a crash",
+                  child.status == 0 && !child.killed && child.out.contains("VIOLATION") && child.out.contains("extra field"), child.out)
         }
     }
 
@@ -76,7 +78,8 @@ extension PacksHarness {
             let rec2 = PackRecovery.recover(lock)
             var older = false
             if case .survivors(let l) = rec2.kind { older = l.contains { $0.pid == 999_999 } }
-            check("TB128", "recovery: a group holding a member older than its recorded leader is never signalled", older && kill(leader, 0) == 0, "\(rec2)")
+            check("TB128", "recovery: a group holding a member older than its recorded leader is never signalled",
+                  older && kill(leader, 0) == 0 && !PackProcessTable.isZombie(leader), "\(rec2)")
             PackProcessTable.overrideTable = nil
             a.bootId = "another-boot"
             try PackFS.writeJSON(a, PackStorePaths.pinFile(fake, "attempt.json"))

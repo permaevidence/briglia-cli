@@ -10,8 +10,13 @@ import Darwin
 extension PacksHarness {
     /// A pack whose download trickles (≈ 64 KiB every 0.2 s): time to act.
     func slowPin(_ id: String, server s: PacksHTTPServer) throws -> PackPin {
+        // Incompressible (a fixed xorshift stream), so the download really
+        // takes ≈ 50 s at 8 KiB every 0.2 s.
         var blob = Data(count: 2 << 20)
-        for i in stride(from: 0, to: blob.count, by: 4096) { blob[i] = UInt8(truncatingIfNeeded: i >> 12) }
+        var x: UInt64 = 0x9E37_79B9_7F4A_7C15
+        blob.withUnsafeMutableBytes { p in
+            for i in 0..<p.count { x ^= x << 13; x ^= x >> 7; x ^= x << 17; p[i] = UInt8(truncatingIfNeeded: x) }
+        }
         let tgz = try PacksTar.tgz([.dir("p"), PacksTar.Member(name: "p/blob", data: blob)])
         let pin = servedPin(id, [PacksServed(path: "/\(id).tgz", data: tgz, kind: "tar.gz", extract: [PackExtract(from: "p/", to: "")])], server: s,
                             installed: 4 << 20, peak: 16 << 20)

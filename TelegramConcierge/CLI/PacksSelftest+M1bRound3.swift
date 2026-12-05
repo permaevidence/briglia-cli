@@ -46,6 +46,13 @@ extension PacksHarness {
             check("TB135", "parking a recovery detach: macOS only (skipped)", true)
             #endif
         }
+        run("m1b r3 seams") {
+            let release = PacksSelftest.honouredSeams(version: "0.2.75")
+            let dev = PacksSelftest.honouredSeams(version: "0.2.75-dev")
+            check("TB137", "seams: every pack test seam (incl. the cancel-watcher switch) is ignored by a release version and honoured only by -dev",
+                  release.isEmpty && dev.count == PacksSelftest.seamKeys.count && PacksSelftest.seamKeys.contains("BRIGLIA_PACK_TEST_NO_CANCEL_WATCHER"),
+                  "release honours \(release)")
+        }
         run("m1b r3 retained stop") {
             let fake = PackPinRef(pack: "rs3", version: "1.0", digest: String(repeating: "b", count: 64))
             try PackFS.ensureDir(PackCancel.dir(fake))

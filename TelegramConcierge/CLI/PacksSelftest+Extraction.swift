@@ -64,6 +64,15 @@ extension PacksHarness {
                 check("TB62", "quarantine: a member that arrives quarantined is published without it (and its self-test ran)",
                       r.outcome == .installed && (try? PackQuarantine.remaining(dir)) == .some(nil), outcome(r))
             }
+            let tree = group.appendingPathComponent("qtree")
+            try FileManager.default.createDirectory(at: tree.appendingPathComponent("bin"), withIntermediateDirectories: true)
+            let f = tree.appendingPathComponent("bin/tool")
+            try Data("x".utf8).write(to: f)
+            _ = setxattr(f.path, "com.apple.quarantine", "0081;00000000;Safari;", 21, 0, XATTR_NOFOLLOW)
+            let had = ((try? PackQuarantine.remaining(tree)) ?? nil) != nil
+            let stripped = (try? PackQuarantine.strip(tree)) != nil
+            check("TB62b", "quarantine: the payload strip removes the attribute everywhere and verifies none is left",
+                  had && stripped && (try? PackQuarantine.remaining(tree)) == .some(nil))
             #else
             check("TB62", "quarantine: macOS only (skipped)", true)
             #endif
