@@ -369,9 +369,7 @@ MUTATIONS = [
     ("P133", "status ignores release binding", "TU79c", "m1c r1 records", OST,
      [("            if let pins = o[\"pins\"] as? String, pins != owner.table.digest {", "            if let pins = o[\"pins\"] as? String, pins != owner.table.digest, false {")]),
     ("P134", "remove does not cancel the assistant's job", "TU74b", "m1c r1 remove cancels", TCL,
-     [("        if !old, let r = try? OwnerSocket.request([\"type\": \"pack_cancel\", \"pack\": pack], timeout: 30),",
-       "        if false, let r = try? OwnerSocket.request([\"type\": \"pack_cancel\", \"pack\": pack], timeout: 30),")]),
-    # --- M1c round 2 ---
+     [("        if !old {\n            let c = cancelOwnerJobs(pack)", "        if false {\n            let c = cancelOwnerJobs(pack)")]),
     ("P135", "a supervisor launched after a late cancellation keeps running", "TU86", "m1c r2 cancel at launch", OWN,
      [("            if cancelled { stop() }\n", "")]),
     ("P136", "pack_cancel answers before the job ended", "TU86", "m1c r2 cancel at launch", OWN,
@@ -384,6 +382,15 @@ MUTATIONS = [
      [("        defer { recordSelections() }\n", "")]),
     ("P140", "overlapping refreshes not serialised", "TU90", "m1c r2 records", OWN,
      [("        recordLock.lock(); defer { recordLock.unlock() }\n        var sels", "        var sels")]),
+    # --- M1c round 3 ---
+    ("P141", "the stop closure sends a signal a starting supervisor can lose", "TU86b", "m1c r3 cancel at supervisor start", INS,
+     [("        launched? { stdinEnd.close() }", "        launched? { if p.isRunning { p.terminate() } }")]),
+    ("P142", "an unfinished cancellation reported as a successful removal", "TU86c", "m1c r3 remove pending", TCL,
+     [("            return pending ? PackRun.exitInstalling : 0\n        }", "            return 0\n        }")]),
+    ("P143", "public status ignores a missing dependency", "TU91", "m1c r3 renderers", STX,
+     [("        if let missing = missingDependency(pin.id, table: table) {", "        if let missing = missingDependency(pin.id, table: table), false {")]),
+    ("P144", "/status classifies before refreshing the record", "TU92", "m1c r3 status record", STX,
+     [("        owner.recordSelections()\n        var out: [String] = []", "        var out: [String] = []")]),
 ]
 
 
