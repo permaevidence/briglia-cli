@@ -188,6 +188,9 @@ MUTATIONS = [
        "        guard PackCancel.liveAttempt(MacAppInstallRef.ref(app)) != nil || true else { return nil }")]),
     ("Q100", "the last HTML→PDF line drops WebKit's reason", "MI96", "install status", STATUS,
      [('        let why = r.reason.map { " (\\($0))" } ?? ""', '        let why = ""')]),
+    ("Q102", "a failed render of a known engine drops the fallback reason (review note)", "MI97", "install status", STATUS,
+     [('        if let engine { return "\\(engine) failed: \\(r.error ?? \"render_failed\")" + why }',
+       '        if let engine { return "\\(engine) failed: \\(r.error ?? \"render_failed\")" }')]),
     ("Q101", "a second registration adds a duplicate status hook", "MI95", "install status", HOOKS,
      [("        providers.removeAll { $0.id == p.id }\n        providers.append(p)", "        providers.append(p)")]),
     # B2b: the local WebKit matrix (§27.3, §29)

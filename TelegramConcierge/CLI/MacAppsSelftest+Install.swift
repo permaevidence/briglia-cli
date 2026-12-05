@@ -543,8 +543,13 @@ extension MacAppsHarness {
                   st.contains("🖨️ Last HTML→PDF: Apple WebKit 22625.1 (Chrome not installed yet)")
                     && dr.contains("· last HTML→PDF: Apple WebKit 22625.1 (Chrome not installed yet)"), "\(st) \(dr)")
             try PackFS.writeJSON(HTMLPDFResult(ok: false, reason: "no engine proven", error: "render_isolation_unavailable"), MacAppRecords.lastRender)
-            check("MI97", "status: a refusal is shown as such", MacAppStatus.lastEngine() == "refused: render_isolation_unavailable (no engine proven)",
-                  MacAppStatus.lastEngine() ?? "nil")
+            let refused = MacAppStatus.lastEngine()
+            try PackFS.writeJSON(HTMLPDFResult(ok: false, engine: "webkit", engineVersion: "22625.1", reason: "Chrome not installed yet", error: "timeout"),
+                                 MacAppRecords.lastRender)
+            let failed = MacAppStatus.lastEngine()
+            check("MI97", "status: a refusal, and a failed render of a known engine, are shown as such with the fallback reason",
+                  refused == "refused: render_isolation_unavailable (no engine proven)"
+                    && failed == "Apple WebKit 22625.1 failed: timeout (Chrome not installed yet)", "\(refused ?? "nil") | \(failed ?? "nil")")
             let ref = MacAppInstallRef.ref(.chrome)
             try PackFS.writeJSON(PackProgressRecord(phase: "download", bytes: 50, total: 200, updatedAt: Date()), MacAppInstallRef.progress(.chrome))
             let dead = MacAppStatus.installing(.chrome)
