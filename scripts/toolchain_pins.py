@@ -176,7 +176,7 @@ def validate(src, need_recorded):
                     problems.append(f"{pid}/{p}: artifact addresses must be https")
                 if not a.get("extract"):
                     problems.append(f"{pid}/{p}: artifact {a.get('name')} has no extract map")
-                if need_recorded and (len(a.get("sha256", "")) != 64 or not a.get("size")):
+                if need_recorded and (len(a.get("sha256", "")) != 64 or not a.get("size") or not a.get("upstreamCheck")):
                     problems.append(f"{pid}/{p}: artifact {a.get('name')} is not recorded (run --bump {pid})")
             if need_recorded:
                 if not pp.get("installedBytes") or not pp.get("peakBytes"):
@@ -295,6 +295,21 @@ def upstream_value(pack, artifact, cache):
     die(f"{pack['id']}: unknown upstream type {kind!r}")
 
 
+def upstream_decision(kind, expected, digest, how, allow_tofu):
+    """(accepted, what was checked). A declared independent value must be
+    found and match; trust on first fetch only for `upstream: none` with
+    --allow-tofu, and then it says so (never as a verified upstream value)."""
+    if kind != "none":
+        if expected is None:
+            return False, f"no upstream value found ({how}); --allow-tofu does not cover a missing declared value"
+        if expected.lower() != digest:
+            return False, f"SHA-256 {digest} does not match the upstream value {expected} ({how})"
+        return True, how
+    if not allow_tofu:
+        return False, "no upstream value is published; rerun with --allow-tofu after a second network agreed (§5.2)"
+    return True, "TRUST ON FIRST FETCH: no upstream value is published (needs a second network's agreement)"
+
+
 class Entry:
     def __init__(self, path, kind, size=0, data=None, link=None):
         self.path, self.kind, self.size, self.data, self.link = path, kind, size, data, link
@@ -402,12 +417,12 @@ def bump(src, pack_id, cache_dir, allow_tofu):
             blob = path.read_bytes()
             digest = sha256_hex(blob)
             expected, how = upstream_value(pack, a, ucache)
-            if expected is not None and expected.lower() != digest:
-                die(f"{a['name']}: SHA-256 {digest} does not match the upstream value {expected} ({how})")
-            if expected is None and not allow_tofu:
-                die(f"{a['name']}: no upstream value found ({how})")
+            ok, how = upstream_decision(pack.get("upstream", {}).get("type"), expected, digest, how, allow_tofu)
+            if not ok:
+                die(f"{a['name']}: {how}")
             print(f"  {a['name']}: {digest} ({len(blob)} B) — {how}")
             a["sha256"], a["size"] = digest, len(blob)
+            a["upstreamCheck"] = how
             entries = list_archive(a["kind"], blob)
             total_uncompressed += sum(e.size for e in entries)
             downloaded += len(blob)
@@ -461,6 +476,12 @@ def self_test():
     probs = validate(bad2, False)
     check("plain-http addresses refused", any("https" in p for p in probs))
     check("hostile command names refused", any("command name" in p for p in probs))
+    check("a declared upstream value that is missing is refused even with --allow-tofu",
+          upstream_decision("github-digest", None, "a" * 64, "GitHub asset digest", True)[0] is False)
+    check("a mismatching upstream value is refused", upstream_decision("sha256-file", "b" * 64, "a" * 64, "x", True)[0] is False)
+    ok, how = upstream_decision("none", None, "a" * 64, "none", True)
+    check("trust on first fetch only for upstream none, and disclosed", ok and "TRUST ON FIRST FETCH" in how
+          and upstream_decision("none", None, "a" * 64, "none", False)[0] is False)
     src = json.loads(SOURCE.read_text())
     check("packs.json validates and is fully recorded", validate(src, True) == [])
     print(f"\n{'all' if fails == 0 else fails} self-test check(s) {'passed' if fails == 0 else 'FAILED'}")

@@ -81,7 +81,8 @@
                 }
               ],
               "sha256": "5a145656d5067144001bfce6648767fd3254599aa736f1ffdb7fb907760b8ca1",
-              "size": 1750703
+              "size": 1750703,
+              "upstreamCheck": "GitHub asset digest (BurntSushi/ripgrep 16.0.0)"
             }
           ],
           "members": [
@@ -148,7 +149,8 @@
                 }
               ],
               "sha256": "374f1886be881e8e8683d7107278f7af1b6017fda75eb97de71f5783f42b0110",
-              "size": 1988157
+              "size": 1988157,
+              "upstreamCheck": "GitHub asset digest (BurntSushi/ripgrep 16.0.0)"
             }
           ],
           "members": [
@@ -215,7 +217,8 @@
                 }
               ],
               "sha256": "54268ab4643c00a290a29b0086066d64b3f56236dd805ec64629a86f9bd29fd0",
-              "size": 2230229
+              "size": 2230229,
+              "upstreamCheck": "GitHub asset digest (BurntSushi/ripgrep 16.0.0)"
             }
           ],
           "members": [

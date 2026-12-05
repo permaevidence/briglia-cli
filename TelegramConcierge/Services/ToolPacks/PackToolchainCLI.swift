@@ -96,15 +96,26 @@ enum PackToolchainCLI {
     /// its supervisor works (no socket traffic); the assistant is asked only
     /// when nothing runs here (between dependencies, or for the outcome).
     static func observe(_ pack: String, table: PackPinTable) -> PackOwner.Answer? {
-        switch PackStore.isReady(pack, table: table) {
-        case .ready(let sel, _) where !sel.viaPrevious: return PackOwner.Answer(state: .ready, pack: pack, generation: sel.gen.generation)
-        case .distroReady: return PackOwner.Answer(state: .ready, pack: pack)
-        default: break
+        if closureReady(pack, table: table) {
+            if case .ready(let sel, _) = PackStore.isReady(pack, table: table), !sel.viaPrevious {
+                return PackOwner.Answer(state: .ready, pack: pack, generation: sel.gen.generation)
+            }
+            if case .distroReady = PackStore.isReady(pack, table: table) { return PackOwner.Answer(state: .ready, pack: pack) }
         }
-        if let p = PackStatusText.localProgress(pack, table: table) {
-            return PackOwner.Answer(state: .installing, pack: pack, phase: p.phase, percent: p.percent)
+        for p in [pack] + PackOwner(table: table).closure(of: pack).subtracting([pack]).sorted() {
+            if let lp = PackStatusText.localProgress(p, table: table) {
+                return PackOwner.Answer(state: .installing, pack: pack, phase: p == pack ? lp.phase : "\(lp.phase) \(p)", percent: lp.percent)
+            }
         }
         return ownerStatus(pack, table: table)
+    }
+
+    /// The pack and its whole dependsOn closure are ready (round-1 review,
+    /// R3): what "installed" means for every completion answer.
+    static func closureReady(_ pack: String, table: PackPinTable) -> Bool {
+        guard PackStore.isReady(pack, table: table).isReady else { return false }
+        if case .ok = PackStore.resolveClosure(pack, table: table) { return true }
+        return false
     }
 
     static func ownerStatus(_ pack: String, table: PackPinTable) -> PackOwner.Answer? {
@@ -116,6 +127,7 @@ enum PackToolchainCLI {
         let name = PackStatusText.name(a.pack, table)
         switch a.state {
         case .ready: return "✔ \(name) is ready."
+        case .notInstalled: return "✖ \(name) is not installed and nothing is installing it: `briglia-toolchain install \(a.pack)`."
         case .installing:
             if a.phase == "waiting_for_network" { return "… \(name): waiting for a network that is not metered" }
             return "… installing \(name): \(a.percent ?? 0) % (\(a.phase ?? "starting"))\(a.etaSeconds.map { ", about \($0) s left" } ?? "")"
@@ -180,14 +192,21 @@ enum PackToolchainCLI {
         var last = ""
         while true {
             switch PackStore.isReady(pack, table: table) {
-            case .ready, .distroReady: emit("✔ \(pin.names["en"] ?? pack) is ready."); return 0
+            case .ready, .distroReady:
+                if closureReady(pack, table: table) { emit("✔ \(pin.names["en"] ?? pack) is ready."); return 0 }
+                if case .notReady(let dep, let dr) = PackStore.resolveClosure(pack, table: table),
+                   let rep = PackRun.localReport(pack, missing: dep, dr) {
+                    emit(rep.json); return PackRun.exitFailure
+                }
+                if case .failed(let rep) = PackStore.resolveClosure(pack, table: table) { emit(rep.json); return PackRun.exitFailure }
             case .notInstalled: break
             case .unsupported, .unknownPack, .distroMissing, .refused, .damaged:
                 emit(PackStatusText.stateLine(pin, table: table)); return PackRun.exitFailure
             }
-            if let p = PackStatusText.localProgress(pack, table: table) {
+            if PackOwner(table: table).closure(of: pack).contains(where: { PackStatusText.localProgress($0, table: table) != nil }),
+               let a = observe(pack, table: table), a.state == .installing {
                 idle = 0
-                let l = describe(PackOwner.Answer(state: .installing, pack: pack, phase: p.phase, percent: p.percent), table: table)
+                let l = describe(a, table: table)
                 if l != last { emit(l); last = l }
             } else if installRunning(pack, table: table) {
                 idle = 0
@@ -251,6 +270,13 @@ enum PackToolchainCLI {
     }
 
     static func remove(_ pack: String, old: Bool, table: PackPinTable, emit: (String) -> Void) -> Int32 {
+        // The assistant's jobs for this pack (or for packs that need it) are
+        // cancelled first, also while they still wait (for a network, for a
+        // dependency) and nothing is on disk yet (round-1 review, R2).
+        if !old, let r = try? OwnerSocket.request(["type": "pack_cancel", "pack": pack], timeout: 5),
+           let c = r["cancelled"] as? [String], !c.isEmpty {
+            emit("· cancelled the running Briglia's install of \(c.joined(separator: ", "))")
+        }
         guard RuntimeFS.kind(PackStorePaths.packDir(pack).path) == .directory else {
             emit("Nothing of \(pack) is installed."); return 0
         }

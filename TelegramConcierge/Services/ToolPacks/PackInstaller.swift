@@ -20,44 +20,61 @@ enum PackInstaller {
         (Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])).resolvingSymlinksInPath().path
     }
 
-    /// Dependencies (depth-first, each once), then the pack itself.
+    /// Dependencies (depth-first, each once, transitively: a ready
+    /// dependency's own dependencies are ensured too), then the pack itself.
+    /// `shouldStop` is asked before every supervisor starts (an owner job
+    /// cancelled by `remove`, round-1 review R2).
     static func ensure(_ id: String, table: PackPinTable, hints: [PackAddressHint] = [], retryRefusal: Bool = false,
-                       binary: String? = nil, environment: [String: String]? = nil,
+                       binary: String? = nil, environment: [String: String]? = nil, shouldStop: () -> Bool = { false },
                        onProgress: ((String, PackProgressRecord) -> Void)? = nil) -> PackInstallResult {
-        var visiting = Set<String>()
+        var path = Set<String>(), done = Set<String>()
         return ensure(id, table: table, hints: hints, retryRefusal: retryRefusal, binary: binary, environment: environment,
-                      onProgress: onProgress, visiting: &visiting)
+                      shouldStop: shouldStop, onProgress: onProgress, path: &path, done: &done)
     }
 
     // swiftlint:disable:next function_parameter_count
     private static func ensure(_ id: String, table: PackPinTable, hints: [PackAddressHint], retryRefusal: Bool, binary: String?,
-                               environment: [String: String]?,
-                               onProgress: ((String, PackProgressRecord) -> Void)?, visiting: inout Set<String>) -> PackInstallResult {
+                               environment: [String: String]?, shouldStop: () -> Bool,
+                               onProgress: ((String, PackProgressRecord) -> Void)?,
+                               path: inout Set<String>, done: inout Set<String>) -> PackInstallResult {
         guard let pin = table.pin(id) else {
             return PackInstallResult(outcome: .failed, pack: id, report: .make(id, step: .dependency, cause: .store_error, details: ["reason": "unknown pack"]))
         }
-        guard visiting.insert(id).inserted else {
+        guard path.insert(id).inserted else {
             return PackInstallResult(outcome: .failed, pack: id, report: .make(id, step: .dependency, cause: .dependency_failed, details: ["reason": "dependency cycle"]))
         }
-        for dep in pin.dependsOn {
-            if PackStore.isReady(dep, table: table).isReady { continue }
+        defer { path.remove(id) }
+        for dep in pin.dependsOn where !done.contains(dep) {
             let r = ensure(dep, table: table, hints: hints, retryRefusal: false, binary: binary, environment: environment,
-                           onProgress: onProgress, visiting: &visiting)
+                           shouldStop: shouldStop, onProgress: onProgress, path: &path, done: &done)
             guard r.outcome == .installed || r.outcome == .alreadyComplete else {
-                var rep = PackFailureReport.make(id, step: .dependency, cause: .dependency_failed,
+                var rep = PackFailureReport.make(id, step: .dependency, cause: r.outcome == .cancelled ? .cancelled : .dependency_failed,
                                                  details: ["dependency": dep, "dependency_cause": r.report?.cause.rawValue ?? r.outcome.rawValue])
                 rep.nextActions = ["briglia-toolchain status \(dep)", "briglia-toolchain fix \(dep)"]
                 // A dependency's refusal notice still reaches the owner (§7.3).
                 return PackInstallResult(outcome: r.outcome == .cancelled ? .cancelled : .failed, pack: id, report: rep,
                                          refusalNotice: r.refusalNotice)
             }
+            done.insert(dep)
         }
-        if case .ready(let sel, _) = PackStore.isReady(id, table: table), !sel.viaPrevious {
+        switch PackStore.isReady(id, table: table) {
+        case .ready(let sel, _) where !sel.viaPrevious:
             return PackInstallResult(outcome: .alreadyComplete, pack: id, generation: sel.gen.generation)
+        case .distroReady:
+            return PackInstallResult(outcome: .alreadyComplete, pack: id)
+        case .distroMissing(let tools):
+            return PackInstallResult(outcome: .failed, pack: id, report: .make(id, step: .dependency, cause: .missing_system_tool,
+                                                                               details: ["missing": tools.joined(separator: " ")],
+                                                                               userAction: "Install \(tools.joined(separator: ", ")) with this computer's package manager (sudo)."))
+        default: break
         }
         guard let platform = table.platform, pin.platform(platform)?.provider == .private else {
             return PackInstallResult(outcome: .failed, pack: id, report: .make(id, step: .dependency, cause: .store_error,
                                                                                details: ["reason": "not a private pack on this platform"]))
+        }
+        if shouldStop() {
+            return PackInstallResult(outcome: .cancelled, pack: id, report: .make(id, step: .download, cause: .cancelled,
+                                                                                  details: ["reason": "the install was cancelled before it started"]))
         }
         return install(id, table: table, hints: hints, retryRefusal: retryRefusal, binary: binary, environment: environment,
                        onProgress: onProgress.map { cb in { cb(id, $0) } })

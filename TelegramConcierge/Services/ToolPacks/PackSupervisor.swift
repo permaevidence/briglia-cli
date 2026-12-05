@@ -194,8 +194,14 @@ final class PackSupervisorRun {
             break
         }
         defer { lock.release() }
+        let refused: Bool
+        do { refused = try PackStore.refusalUnderLock(lock) != nil } catch { return fail(.refused, .store_error, ["reason": "\(error)"]) }
+        // `retry` of a refusal that a failed repair left beside a complete
+        // generation (round-1 review, R1) is a repair too: the old
+        // generation is checked, and rebuilt when damaged.
+        let retrying = refused && request.retryRefusal
         if let g = PackStore.highestSelectable(ref) {
-            guard request.repair else { return PackInstallResult(outcome: .alreadyComplete, pack: pin.id, generation: g) }
+            guard request.repair || retrying else { return PackInstallResult(outcome: .alreadyComplete, pack: pin.id, generation: g) }
             // `fix`: recovery first (it clears orphaned installer workers),
             // then the full hash check; a clean generation is left as it is.
             let rec = PackRecovery.recover(lock)
@@ -204,6 +210,9 @@ final class PackSupervisorRun {
                 return PackInstallResult(outcome: .failed, pack: pin.id, report: rep)
             }
             guard let damage = PackRepair.damage(ref, generation: g, pinned: pp.members) else {
+                if retrying {
+                    do { try PackStore.clearRefusalForRetry(lock) } catch { return fail(.refused, .store_error, ["reason": "\(error)"]) }
+                }
                 return PackInstallResult(outcome: .alreadyComplete, pack: pin.id, generation: g)
             }
             repairing = (g, damage)
@@ -211,7 +220,7 @@ final class PackSupervisorRun {
         }
         var strict = false
         do {
-            if try PackStore.refusalUnderLock(lock) != nil {
+            if refused {
                 guard request.retryRefusal else {
                     return fail(.refused, .hash_mismatch_repeated, ["reason": "an earlier download did not match its fingerprint twice"],
                                 userAction: "Briglia refused this download twice. Check the network, then run `briglia-toolchain retry \(pin.id)`.",

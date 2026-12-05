@@ -36,7 +36,7 @@ final class PackOwner: @unchecked Sendable {
     }
 
     struct Answer: Equatable {
-        enum State: String { case ready, installing, failed, releaseMismatch = "release_mismatch", unsupported }
+        enum State: String { case ready, installing, failed, releaseMismatch = "release_mismatch", unsupported, notInstalled = "not_installed" }
         var state: State
         var pack: String
         var phase: String?
@@ -80,6 +80,9 @@ final class PackOwner: @unchecked Sendable {
         var total: Int64 = 0
         var rateStart: (Date, Int64)?
         var result: PackInstallResult?
+        /// Set by `cancel` (an explicit removal of the pack or of a pack in
+        /// its closure): the job starts no further supervisor.
+        var cancelled = false
         init(pack: String, origin: Origin, retryRefusal: Bool) { self.pack = pack; self.origin = origin; self.retryRefusal = retryRefusal }
     }
 
@@ -205,15 +208,26 @@ final class PackOwner: @unchecked Sendable {
         let f = lastFailure[pack]
         lock.unlock()
         invalidate(pack)
-        switch readiness(pack) {
+        let r = readiness(pack)
+        // Ready means the whole dependsOn closure is (round-1 review, R3):
+        // a failed dependency is not masked by the pack's own generation.
+        if r.isReady {
+            switch PackStore.resolveClosure(pack, table: table) {
+            case .ok: break
+            case .failed(let rep): return Answer(state: .failed, pack: pack, report: rep)
+            case .notReady(let dep, let dr):
+                if let f { return Answer(state: .failed, pack: pack, report: f.report) }
+                if let rep = PackRun.localReport(pack, missing: dep, dr) { return Answer(state: .failed, pack: pack, report: rep) }
+                return Answer(state: .notInstalled, pack: pack)
+            }
+        }
+        switch r {
         case .ready(let sel, _): return Answer(state: .ready, pack: pack, generation: sel.gen.generation)
         case .distroReady: return Answer(state: .ready, pack: pack)
         case .unsupported: return Answer(state: .unsupported, pack: pack)
         default:
             if let f { return Answer(state: .failed, pack: pack, report: f.report) }
-            return Answer(state: .failed, pack: pack, report: .make(pack, step: .download, cause: .store_error,
-                                                                     details: ["reason": "\(pack) is not installed and no install is running"],
-                                                                     next: ["briglia-toolchain install \(pack)"]))
+            return Answer(state: .notInstalled, pack: pack)
         }
     }
 
@@ -303,16 +317,42 @@ final class PackOwner: @unchecked Sendable {
         return pp.artifacts.reduce(0) { $0 + $1.size }
     }
 
+    /// Cancels every job whose pack is `pack` or needs it (its dependsOn
+    /// closure): they start no further supervisor (round-1 review, R2). A
+    /// supervisor already running for `pack` is stopped by `remove`'s own
+    /// cancel handshake. Returns the cancelled jobs' packs.
+    @discardableResult
+    func cancel(_ pack: String) -> [String] {
+        lock.lock(); defer { lock.unlock() }
+        var out: [String] = []
+        for (p, job) in jobs where p == pack || closure(of: p).contains(pack) {
+            job.cancelled = true
+            out.append(p)
+        }
+        return out.sorted()
+    }
+
+    func closure(of pack: String) -> Set<String> {
+        var seen = Set<String>(), todo = [pack]
+        while let p = todo.popLast() {
+            guard seen.insert(p).inserted, let pin = table.pin(p) else { continue }
+            todo += pin.dependsOn
+        }
+        return seen
+    }
+
+    private func isCancelled(_ job: Job) -> Bool { lock.lock(); defer { lock.unlock() }; return job.cancelled }
+
     private func run(_ job: Job) {
         // Background prefetch and lazy updates wait for an ordinary network
         // (§6.4); an explicit need lifts the wait (`request` upgrades origin).
-        while true {
+        while !isCancelled(job) {
             lock.lock(); let waits = job.origin.waitsForCheapNetwork; lock.unlock()
             guard waits, networkIsConstrained() else { break }
             lock.lock(); job.phase = "waiting_for_network"; lock.unlock()
             for _ in 0..<30 {
                 usleep(1_000_000)
-                lock.lock(); let still = job.origin.waitsForCheapNetwork; lock.unlock()
+                lock.lock(); let still = job.origin.waitsForCheapNetwork && !job.cancelled; lock.unlock()
                 if !still { break }
             }
         }
@@ -325,6 +365,7 @@ final class PackOwner: @unchecked Sendable {
         #endif
         lock.lock(); job.phase = "download"; lock.unlock()
         let r = PackInstaller.ensure(job.pack, table: table, retryRefusal: job.retryRefusal, binary: binary, environment: environment,
+                                     shouldStop: { [weak self] in self?.isCancelled(job) ?? true },
                                      onProgress: { [weak self] _, p in self?.progress(job, p) })
         #if os(macOS)
         if let activity { ProcessInfo.processInfo.endActivity(activity) }
@@ -363,38 +404,80 @@ final class PackOwner: @unchecked Sendable {
         guard let platform = table.platform, RuntimeFS.kind(PackStorePaths.root.path) != .absent else { return }
         var sels: [String: PackStore.Selection] = [:]
         for pin in table.pins { if let s = PackStore.select(pin, platform: platform) { sels[pin.id] = s } }
-        guard !sels.isEmpty else { return }
+        let now = sels.mapValues(\.gen)
+        lock.lock()
+        let same = recorded == now
+        recorded = now
+        lock.unlock()
+        guard !same else { return }
+        // Nothing selected any more (everything removed): the old record
+        // must not keep naming what this process no longer uses (R4).
+        if sels.isEmpty { PackStore.removeOwnPinnedRecord(); return }
         try? PackStore.writePinnedRecord(table: table, selections: sels)
     }
+
+    /// What this process last wrote to `pinned/` (nil: nothing yet).
+    private var recorded: [String: PackGenRef]?
 }
 
 // MARK: - Network cost (macOS): background work waits while it is constrained
 
 final class PackNetwork: @unchecked Sendable {
-    static let shared = PackNetwork()
-    private let lock = NSLock()
-    private var constrained = false
-    #if canImport(Network)
-    private var monitor: NWPathMonitor?
-    #endif
+    /// Starts observing and returns the object to keep alive; each
+    /// observation reports "constrained or expensive".
+    typealias Source = (@escaping @Sendable (Bool) -> Void) -> AnyObject
 
-    /// Low Data Mode or an expensive (hotspot, cellular) path.
+    static let shared = PackNetwork(source: systemSource)
+    private let lock = NSLock()
+    /// nil until the first observation (round-1 review, R5: unknown is not
+    /// "unmetered").
+    private var observed: Bool?
+    private var keeper: AnyObject?
+    private var started = false
+    private let source: Source?
+    /// How long a caller waits for the first observation.
+    var firstObservationWait: TimeInterval = 2
+
+    init(source: Source?) { self.source = source }
+
+    /// Low Data Mode or an expensive (hotspot, cellular) path. Until the
+    /// monitor has reported once (it usually does within milliseconds) the
+    /// answer is "constrained": background work waits, explicit work never
+    /// asks. Without a monitor (Linux) the network is never constrained.
     var isConstrained: Bool {
         if PackSeams.env("BRIGLIA_PACK_TEST_CONSTRAINED") != nil { return true }
-        #if canImport(Network)
-        lock.lock(); defer { lock.unlock() }
-        if monitor == nil {
-            let m = NWPathMonitor()
-            m.pathUpdateHandler = { [weak self] path in
+        guard let source else { return false }
+        lock.lock()
+        let start = !started
+        started = true
+        lock.unlock()
+        // Started outside the lock: a source may report synchronously.
+        if start {
+            let k = source { [weak self] v in
                 guard let self else { return }
-                self.lock.lock(); self.constrained = path.isConstrained || path.isExpensive; self.lock.unlock()
+                self.lock.lock(); self.observed = v; self.lock.unlock()
             }
-            m.start(queue: DispatchQueue.global(qos: .utility))
-            monitor = m
+            lock.lock(); keeper = k; lock.unlock()
         }
-        return constrained
+        let end = Date().addingTimeInterval(firstObservationWait)
+        while true {
+            lock.lock(); let o = observed; lock.unlock()
+            if let o { return o }
+            if Date() >= end { return true }
+            usleep(20_000)
+        }
+    }
+
+    static var systemSource: Source? {
+        #if canImport(Network)
+        return { report in
+            let m = NWPathMonitor()
+            m.pathUpdateHandler = { path in report(path.isConstrained || path.isExpensive) }
+            m.start(queue: DispatchQueue.global(qos: .utility))
+            return m
+        }
         #else
-        return false
+        return nil
         #endif
     }
 }

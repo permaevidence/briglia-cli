@@ -7,16 +7,30 @@ import Foundation
 enum PackOwnerSocket {
     static func handle(_ type: String, _ o: [String: Any], owner: PackOwner = .shared) -> [String: Any] {
         let pack = (o["pack"] as? String) ?? ""
-        if type == "pack_invalidate" {
+        if type == "pack_invalidate" || type == "pack_cancel" {
             guard pack.isEmpty || PackPin.validID(pack) else { return ["state": "failed", "pack": pack, "error": "pack IDs only"] }
+            var out: [String: Any] = ["state": "ok", "pack": pack]
+            // `remove` first cancels the owner's jobs for the pack (and for
+            // packs that need it), so none starts a supervisor afterwards.
+            if type == "pack_cancel", !pack.isEmpty { out["cancelled"] = owner.cancel(pack) }
             owner.invalidate(pack.isEmpty ? nil : pack)
-            return ["state": "ok", "pack": pack]
+            // A repair or removal elsewhere changes what this process
+            // selects: its pinned/ record follows (round-1 review, R4).
+            owner.recordSelections()
+            return out
         }
         guard PackPin.validID(pack) else {
             return PackOwner.Answer(state: .failed, pack: pack,
                                     report: .make(pack, step: .dependency, cause: .store_error, details: ["reason": "pack IDs only"])).json
         }
-        if type == "pack_status" { return owner.status(pack).json }
+        if type == "pack_status" {
+            // Release binding applies to status too (R6): another release's
+            // `ready` is not this asker's install.
+            if let pins = o["pins"] as? String, pins != owner.table.digest {
+                return owner.request(pack, pins: pins, origin: .explicit).json      // answers release_mismatch, starts nothing
+            }
+            return owner.status(pack).json
+        }
         let origin = PackOwner.Origin(rawValue: (o["origin"] as? String) ?? "explicit") ?? .explicit
         return owner.request(pack, pins: (o["pins"] as? String) ?? "", origin: origin,
                              retryRefusal: (o["retry_refusal"] as? Bool) == true).json

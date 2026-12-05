@@ -164,7 +164,7 @@ enum PackRun {
         case .installing:
             printStatus(a)
             exit(exitInstalling)
-        case .failed, .releaseMismatch, .unsupported:
+        case .failed, .releaseMismatch, .unsupported, .notInstalled:
             fail(a.report ?? .make(inv.pack, step: .download, cause: .store_error, details: ["reason": a.state.rawValue]))
         }
     }
