@@ -401,6 +401,13 @@ extension PacksHarness {
                 let keptAfterAgain = PackStore.classify(table: table).first { $0.info.generation == g1.generation && $0.pack == PythonPack.id }
                 check("TP42d", "venv: a recreation without --clear (pyvenv.cfg on the new base, the interpreter link still on the old) keeps the old base",
                       again.status == 0 && keptAfterAgain?.cls == .kept, "\(again.status) \(String(describing: keptAfterAgain?.cls))")
+                // Round 3: evidence that cannot be read (the bin folder not listable) keeps everything.
+                let venvBin = venv + "/bin"
+                chmod(venvBin, 0o111)
+                let keptUnreadable = PackStore.classify(table: table).first { $0.info.generation == g1.generation && $0.pack == PythonPack.id }
+                chmod(venvBin, 0o755)
+                check("TP42e", "venv: an interpreter folder that cannot be listed is unknown evidence; the old base stays kept",
+                      keptUnreadable?.cls == .kept, "\(String(describing: keptUnreadable?.cls))")
                 let good = try runTool(l, ["-m", "venv", "--clear", venv])
                 let afterGood = PackStore.classify(table: table).first { $0.info.generation == g1.generation && $0.pack == PythonPack.id }
                 check("TP42c", "venv: once the venv really is on the new base (pyvenv.cfg), the old base is no longer kept for it",
