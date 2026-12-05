@@ -51,6 +51,14 @@ enum PackStatusText {
             let phase = owner.phase == "waiting_for_network" ? "waiting for a network that is not metered" : (owner.phase ?? "starting")
             return "\(head): installing \(owner.percent ?? 0) % (\(phase))"
         }
+        // The assistant's answer is closure-aware (a dependency's failure);
+        // so is the local reading below (round-3 review, R3).
+        if let owner, owner.state == .failed, let rep = owner.report {
+            return "\(head): FAILED (\(rep.step.rawValue): \(rep.details["dependency"].map { "dependency \($0), " } ?? "")\(rep.cause.rawValue)); \(rep.nextActions.first.map { "`\($0)`" } ?? "`briglia-toolchain status \(pin.id)`")"
+        }
+        if let missing = missingDependency(pin.id, table: table) {
+            return "\(head): installed, but its dependency \(missing.dep) is \(missing.why)"
+        }
         switch PackStore.isReady(pin.id, table: table) {
         case .ready(let sel, let path):
             let size = mb(PackFS.diskBytes(URL(fileURLWithPath: path)))
@@ -69,6 +77,24 @@ enum PackStatusText {
             return "\(head): not available on this platform"
         case .unknownPack:
             return "\(head): unknown"
+        }
+    }
+
+    /// The pack is ready but its dependsOn closure is not: which pack, and
+    /// in words why. nil when the pack itself is not ready or the closure is.
+    static func missingDependency(_ pack: String, table: PackPinTable) -> (dep: String, why: String, report: PackFailureReport?)? {
+        guard PackStore.isReady(pack, table: table).isReady else { return nil }
+        switch PackStore.resolveClosure(pack, table: table) {
+        case .ok: return nil
+        case .failed(let rep): return (rep.details["dependency"] ?? "?", "in conflict (\(rep.details["reason"] ?? rep.cause.rawValue))", rep)
+        case .notReady(let dep, let dr):
+            let rep = PackRun.localReport(pack, missing: dep, dr)
+            switch dr {
+            case .notInstalled: return (dep, "not installed (`briglia-toolchain install \(pack)` installs it)", rep)
+            case .refused: return (dep, "refused (`briglia-toolchain retry \(dep)`)", rep)
+            case .damaged: return (dep, "damaged (`briglia-toolchain fix \(dep)`)", rep)
+            default: return (dep, "not available", rep)
+            }
         }
     }
 
@@ -102,6 +128,9 @@ enum PackStatusText {
     /// installing, refused, interrupted or above the old-version note).
     static func statusLines(table: PackPinTable, owner: PackOwner) -> [String] {
         owner.refreshLaunchersIfDue()
+        // This process's pinned/ record first, so the old-version figures
+        // below never keep what another profile's repair replaced (R4).
+        owner.recordSelections()
         var out: [String] = []
         for pack in owner.activePacks {
             let a = owner.status(pack)
@@ -179,6 +208,10 @@ enum PackStatusText {
                 o["state"] = "installing"; o["percent"] = a.percent ?? 0; o["phase"] = a.phase ?? "starting"
             } else if let p = localProgress(pin.id, table: table) {
                 o["state"] = "installing"; o["percent"] = p.percent; o["phase"] = p.phase
+            } else if let m = missingDependency(pin.id, table: table) {
+                // Ready only with the whole closure (round-3 review, R3).
+                o["state"] = "dependency_missing"; o["dependency"] = m.dep; o["reason"] = m.why
+                if let rep = m.report, let d = try? JSONEncoder().encode(rep), let j = try? JSONSerialization.jsonObject(with: d) { o["report"] = j }
             } else {
                 switch PackStore.isReady(pin.id, table: table) {
                 case .ready(let sel, _): o["state"] = "ready"; o["generation"] = sel.gen.generation; o["via_previous"] = sel.viaPrevious

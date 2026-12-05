@@ -115,7 +115,12 @@ enum PackInstaller {
         p.standardError = FileHandle.nullDevice
         do { try p.run() } catch { return failed("could not start the installer: \(error.localizedDescription)") }
         try? input.fileHandleForWriting.write(contentsOf: line)
-        launched? { if p.isRunning { p.terminate() } }
+        // The stop closes this end of the supervisor's stdin: EOF is its
+        // durable cancel (read whenever its parent watcher starts, however
+        // early or late that is; a signal could be lost while it starts up,
+        // round-3 review R2). Closed once, by whichever path comes first.
+        let stdinEnd = PackOnceCloser(input.fileHandleForWriting)
+        launched? { stdinEnd.close() }
         var result: PackInstallResult?
         var pending = Data()
         let dec = JSONDecoder()
@@ -135,7 +140,18 @@ enum PackInstaller {
             }
         }
         p.waitUntilExit()
-        try? input.fileHandleForWriting.close()
+        stdinEnd.close()
         return result ?? failed("the installer ended without a result (exit \(p.terminationStatus)); the next install recovers its leftovers")
+    }
+}
+
+/// Closes a pipe end exactly once, from any thread.
+final class PackOnceCloser: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handle: FileHandle?
+    init(_ h: FileHandle) { handle = h }
+    func close() {
+        lock.lock(); let h = handle; handle = nil; lock.unlock()
+        try? h?.close()
     }
 }

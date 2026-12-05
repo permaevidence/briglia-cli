@@ -273,13 +273,21 @@ enum PackToolchainCLI {
         // The assistant's jobs for this pack (or for packs that need it) are
         // cancelled first, also while they still wait (for a network, for a
         // dependency) and nothing is on disk yet (round-1 review, R2).
-        if !old, let r = try? OwnerSocket.request(["type": "pack_cancel", "pack": pack], timeout: 30),
-           let c = r["cancelled"] as? [String], !c.isEmpty {
-            emit("· cancelled the running Briglia's install of \(c.joined(separator: ", "))"
-                 + ((r["ended"] as? Bool) == false ? " (it is still stopping; `briglia-toolchain status \(pack)` shows what is left)" : ""))
+        var pending = false
+        if !old {
+            let c = cancelOwnerJobs(pack)
+            if !c.cancelled.isEmpty { emit("· cancelled the running Briglia's install of \(c.cancelled.joined(separator: ", "))") }
+            if !c.ended {
+                // Not finished: never reported as a successful removal.
+                pending = true
+                emit(PackFailureReport.make(pack, step: .removal, cause: .cancel_pending,
+                                            details: ["reason": "the running Briglia's install of \(c.cancelled.joined(separator: ", ")) has not stopped yet"],
+                                            next: ["briglia-toolchain remove \(pack)", "briglia-toolchain status \(pack)"]).json)
+            }
         }
         guard RuntimeFS.kind(PackStorePaths.packDir(pack).path) == .directory else {
-            emit("Nothing of \(pack) is installed."); return 0
+            if !pending { emit("Nothing of \(pack) is installed.") }
+            return pending ? PackRun.exitInstalling : 0
         }
         let res = PackStore.remove(pack, oldOnly: old, table: table)
         PackRun.notifyOwner(["type": "pack_invalidate", "pack": pack])
@@ -294,6 +302,14 @@ enum PackToolchainCLI {
         if res.freedBytes > 0 { emit("Freed \(PackStatusText.mb(res.freedBytes)).") }
         for v in res.dependentVenvs { emit("note: the virtual environment \(v) was based on a removed version and stops working; recreate it with `briglia-python -m venv`.") }
         for g in res.dependentGenerations { emit("note: \(g) was built with a removed version; `briglia-toolchain fix` reinstalls it.") }
-        return res.refusedCount == 0 ? 0 : PackRun.exitFailure
+        if res.refusedCount > 0 { return PackRun.exitFailure }
+        return pending ? PackRun.exitInstalling : 0
+    }
+
+    /// `pack_cancel` to the profile's assistant; with no assistant there is
+    /// nothing of its to cancel.
+    static func cancelOwnerJobs(_ pack: String) -> (cancelled: [String], ended: Bool) {
+        guard let r = try? OwnerSocket.request(["type": "pack_cancel", "pack": pack], timeout: 30) else { return ([], true) }
+        return ((r["cancelled"] as? [String]) ?? [], (r["ended"] as? Bool) ?? true)
     }
 }

@@ -16,7 +16,9 @@ enum PackSetupAPI {
             return SetupAPICore.errorResponse(code: "bad_pack", message: "`pack` must be a pack ID (for example \"ripgrep\")")
         }
         if verb == "packs.remove" {
-            let res = PackStore.remove(pack, oldOnly: (o["old"] as? Bool) == true, table: table)
+            let old = (o["old"] as? Bool) == true
+            let c: (cancelled: [String], ended: Bool) = old ? ([], true) : PackToolchainCLI.cancelOwnerJobs(pack)
+            let res = PackStore.remove(pack, oldOnly: old, table: table)
             PackRun.notifyOwner(["type": "pack_invalidate", "pack": pack])
             var items: [[String: Any]] = []
             for it in res.items {
@@ -28,7 +30,8 @@ enum PackSetupAPI {
                 }
                 items.append(e)
             }
-            return ["schema": 1, "ok": res.refusedCount == 0, "pack": pack, "items": items, "freed_bytes": res.freedBytes,
+            return ["schema": 1, "ok": res.refusedCount == 0 && c.ended, "pack": pack, "items": items, "freed_bytes": res.freedBytes,
+                    "cancelled": c.cancelled, "cancel_pending": !c.ended,
                     "dependent_venvs": res.dependentVenvs, "dependent_generations": res.dependentGenerations]
         }
         var last = ""

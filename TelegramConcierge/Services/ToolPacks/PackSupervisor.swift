@@ -131,6 +131,7 @@ enum PackSupervisor {
         let termSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
         termSource.setEventHandler { flags.term = true }
         termSource.resume()
+        PackSeams.pause("supervisor-before-request")
         guard let req = readRequest() else {
             finish(PackInstallResult(outcome: .failed, pack: "", report: .make("", step: .download, cause: .store_error,
                                                                               details: ["reason": "no install request on stdin"])))

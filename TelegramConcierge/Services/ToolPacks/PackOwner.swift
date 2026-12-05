@@ -356,7 +356,11 @@ final class PackOwner: @unchecked Sendable {
 
     /// Cancels, then waits (bounded) until those jobs ended, so a removal
     /// that follows finds no attempt still starting.
-    func cancelAndWait(_ pack: String, timeout: TimeInterval = 20) -> (cancelled: [String], ended: Bool) {
+    /// How long `pack_cancel` waits for cancelled jobs (selftests shorten it).
+    var cancelWaitSeconds: TimeInterval = 20
+
+    func cancelAndWait(_ pack: String, timeout: TimeInterval? = nil) -> (cancelled: [String], ended: Bool) {
+        let timeout = timeout ?? cancelWaitSeconds
         let c = cancel(pack)
         let end = Date().addingTimeInterval(timeout)
         var ended = true
