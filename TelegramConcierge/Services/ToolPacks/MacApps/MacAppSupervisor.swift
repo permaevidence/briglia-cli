@@ -485,20 +485,31 @@ final class MacAppSupervisorRun {
             cl.release()
             return abandon(scratch: scratch, staging: staging, failure: PackRecipeFailure(step: .install, cause: .cancelled, details: [:]))
         }
+        // The commit marker is published BEFORE the rename, in the same
+        // critical section: once the app is in place, a cancel request always
+        // reads `already_complete`. If the marker cannot be written nothing is
+        // moved; if the rename fails the marker is withdrawn (or, failing
+        // that, the attempt keeps it and its record for recovery).
+        let marker = MacAppInstallRef.committed(app)
         do {
             try MacAppStaging.ensureApplicationsDir(appsDir)
+            do { try PackFS.write(Data("{}".utf8), to: marker) } catch {
+                throw PackRecipeFailure(step: .install, cause: .store_error,
+                                        details: ["reason": "the commit marker cannot be written: \(error)"])
+            }
             PackSeams.crash("macapp-before-rename")
-            try MacAppStaging.exclusiveRename(staged.path, to: target)
+            do { try MacAppStaging.exclusiveRename(staged.path, to: target) } catch {
+                try PackFS.unlinkFile(marker)
+                throw error
+            }
         } catch {
             cl.release()
             throw error
         }
         // The commit point. The attempt record stays until its scratch,
         // staging folder and reservation are gone (after a crash the next
-        // installer's recovery finishes them); a cancel request from now on
-        // reads `already_complete` from the commit marker.
+        // installer's recovery finishes them).
         PackSeams.crash("macapp-after-rename")
-        try? PackFS.write(Data("{}".utf8), to: MacAppInstallRef.committed(app))
         cl.release()
         PackSeams.crash("macapp-after-commit")
         PackSeams.pause("macapp-after-commit")
@@ -553,6 +564,7 @@ final class MacAppSupervisorRun {
         }
         PackSeams.crash("macapp-abandon-start")
         do {
+            try PackFS.unlinkFile(MacAppInstallRef.committed(app))
             try MacAppStaging.remove(staging, root: staging.deletingLastPathComponent())
             try PackRecovery.removeScratch(scratch)
             try PackStore.releaseReservation(lock, attemptId: attemptId!)

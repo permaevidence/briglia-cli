@@ -271,12 +271,23 @@ actor MCPRegistry {
         draining[ObjectIdentifier(old.client)] = old.client
         await old.client.shutdown()
         releaseDrained(old.client)
-        let (_, fresh) = await spawnOne(config: old.config)
-        inFlight.removeValue(forKey: ObjectIdentifier(fresh.client))
+        // A reload or shutdown meanwhile: its configuration wins, nothing
+        // is spawned from the old one.
         guard startedIn == generation, !isShuttingDown else {
-            await fresh.client.shutdown()
             return "the MCP servers were reloaded meanwhile; try again"
         }
+        let (_, fresh) = await spawnOne(config: old.config)
+        let id = ObjectIdentifier(fresh.client)
+        guard startedIn == generation, !isShuttingDown else {
+            // Owned throughout: from `inFlight` straight into `draining`
+            // (unless a shutdown already took it), so an exit during this
+            // await still waits for it.
+            if inFlight.removeValue(forKey: id) != nil { draining[id] = fresh.client }
+            await fresh.client.shutdown()
+            releaseDrained(fresh.client)
+            return "the MCP servers were reloaded meanwhile; try again"
+        }
+        inFlight.removeValue(forKey: id)
         entries[name] = fresh
         await rebuildSurface()
         if fresh.failed { return "MCP server '\(name)' could not restart (\(fresh.failureReason ?? "unknown"))" }
