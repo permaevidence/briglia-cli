@@ -42,7 +42,11 @@ extension PacksHarness {
                 for p in PackPlatform.allCases {
                     guard let pp = pin.platform(p), pp.provider == .private else { continue }
                     if pp.installedBytes <= 0 || pp.peakBytes <= 0 || pp.artifacts.isEmpty { bad.append("\(pin.id)/\(p.rawValue) sizes") }
-                    for c in pp.commands where !PackCommand.validName(c.name) || !pp.members.contains(where: { $0.path == c.member && $0.type == .file }) {
+                    // The python pack's members are recorded at install (§4.2):
+                    // its commands name a safe path its lock-bound payload has.
+                    for c in pp.commands where !PackCommand.validName(c.name)
+                        || (pp.lockSha256 == nil ? !pp.members.contains(where: { $0.path == c.member && $0.type == .file })
+                                                 : !(PackStore.safeRelative(c.member) && pp.members.isEmpty)) {
                         bad.append("\(pin.id)/\(p.rawValue) command \(c.name)")
                     }
                     for a in pp.artifacts where !a.urls.allSatisfy({ $0.hasPrefix("https://") }) || !PackPin.validDigest(a.sha256) { bad.append("\(pin.id) \(a.name)") }

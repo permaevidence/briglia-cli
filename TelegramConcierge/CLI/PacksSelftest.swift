@@ -180,6 +180,7 @@ final class PacksHarness {
         runRoundOne()
         runM1b()
         runM1c()
+        runM2()
     }
 
     // MARK: Children (cross-process and crash cases)

@@ -164,7 +164,11 @@ extension SelftestContext {
     func brewPythonJob() async throws {
         guard ToolchainService.brewPath() != nil else { check("Homebrew on this runner (rows skipped otherwise)", true); return }
         let saved = QuickSetupEnvironment.pythonFormulaNeeded
-        defer { QuickSetupEnvironment.pythonFormulaNeeded = saved }
+        // These rows describe a platform without the python pack (toolchain
+        // M2: with it, Briglia's own Python replaces Homebrew's; packs TP61).
+        let savedPack = QuickSetupEnvironment.packPythonApplies
+        QuickSetupEnvironment.packPythonApplies = { false }
+        defer { QuickSetupEnvironment.pythonFormulaNeeded = saved; QuickSetupEnvironment.packPythonApplies = savedPack }
         var asked = 0
         let formula = PythonRuntime.homebrewPythonFormula
         QuickSetupEnvironment.pythonFormulaNeeded = { asked += 1; return formula }

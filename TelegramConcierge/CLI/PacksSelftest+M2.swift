@@ -1,0 +1,532 @@
+import Foundation
+#if canImport(Glibc)
+import Glibc
+#else
+import Darwin
+#endif
+
+// MARK: - M2: the python pack (plan §4.2, §6.5, §6.7, §9 item 3)
+//
+// A fake interpreter archive (`python/bin/python3.14` is a shell script that
+// logs how pip and compileall were run and answers the self-test) and fake
+// wheels, served over loopback: the real supervisor, downloader, recipe,
+// launcher and `__pack-run` run against them. No network, no real Python.
+
+extension PacksHarness {
+    /// The fake interpreter. pip mode checks every lock hash against the
+    /// staged wheels like `--require-hashes` would, and records its argv,
+    /// environment, lock and wheel folder inside the payload.
+    static let fakePython = """
+    #!/bin/sh
+    here=$(cd "$(dirname "$0")/.." && pwd)
+    case "$1 $2 $3" in
+      "-I -m pip")
+        shift 3
+        if [ "$1" = "install" ]; then
+          printf '%s\\n' "$@" > "$here/pip-argv.txt"
+          env | grep -E '^(PIP_|PYTHONNOUSERSITE=|HOME=)' | sort > "$here/pip-env.txt"
+          lock=""; links=""; prev=""
+          for a in "$@"; do
+            [ "$prev" = "-r" ] && lock="$a"
+            [ "$prev" = "--find-links" ] && links="$a"
+            prev="$a"
+          done
+          cp "$lock" "$here/pip-lock.txt"
+          ls "$links" > "$here/pip-wheels.txt"
+          if grep -q '^fail-me==' "$lock"; then echo "ERROR: fail_me-1.0-py3-none-any.whl is not a supported wheel on this platform." >&2; exit 1; fi
+          while read -r line; do
+            case "$line" in "#"*|"") continue;; esac
+            h=${line##*sha256:}
+            found=0
+            for w in "$links"/*.whl; do
+              s=$( (sha256sum "$w" 2>/dev/null || shasum -a 256 "$w") | cut -d' ' -f1)
+              [ "$s" = "$h" ] && found=1
+            done
+            [ $found = 1 ] || { echo "ERROR: THESE PACKAGES DO NOT MATCH THE HASHES" >&2; exit 1; }
+          done < "$lock"
+          mkdir -p "$here/lib/python3.14/site-packages"
+          for w in "$links"/*.whl; do : > "$here/lib/python3.14/site-packages/$(basename "$w").installed"; done
+          exit 0
+        fi
+        echo "No broken requirements found."
+        exit 0 ;;
+      "-I -m compileall")
+        [ -f "$here/compile-fails" ] && { echo "compile error" >&2; exit 1; }
+        mkdir -p "$here/lib/python3.14/__pycache__"
+        : > "$here/lib/python3.14/__pycache__/os.cpython-314.pyc"
+        exit 0 ;;
+      "-I -c"*)
+        echo "briglia-python 3.14.10"; echo briglia-stdlib-ok; echo briglia-probe-ok
+        exit 0 ;;
+    esac
+    echo "fakepy $*"
+    echo "PYTHONNOUSERSITE=${PYTHONNOUSERSITE-}"
+    echo "MPLBACKEND=${MPLBACKEND-}"
+    echo "SSL_CERT_FILE=${SSL_CERT_FILE-}"
+    if [ "$1" = "-m" ] && [ "$2" = "venv" ]; then mkdir -p "$3"; fi
+    exit 0
+
+    """
+
+    struct PyFixture { var pin: PackPin; var wheels: [String: Data]; var interp: Data }
+
+    /// A python pin: the fake interpreter archive plus `wheels` (name →
+    /// body), with a lock binding them. `lockEdit` changes the compiled lock
+    /// text after its hash was taken (a tampered lock); `extraLock` adds lock
+    /// lines (a lock that names a wheel the pin does not carry).
+    func pythonPin(server: PacksHTTPServer, wheels: [String: Data]? = nil, extraInterp: [PacksTar.Member] = [],
+                   lockEdit: ((String) -> String)? = nil, extraLock: [String] = [], wheelNameOverride: String? = nil) throws -> PyFixture {
+        let ws = wheels ?? ["alpha-1.0-py3-none-any.whl": Data("alpha wheel".utf8), "beta_pkg-2.0-py3-none-any.whl": Data("beta wheel".utf8)]
+        let tgz = try PacksTar.tgz([.dir("python"), .dir("python/bin"), .dir("python/lib"), .dir("python/lib/python3.14"),
+                                    .dir("python/lib/python3.14/site-packages"),
+                                    .file("python/bin/python3.14", Self.fakePython, mode: 0o755),
+                                    .file("python/lib/python3.14/os.py", "# os\n")] + extraInterp)
+        var arts = [PacksServed(path: "/cpython.tar.gz", data: tgz, kind: "tar.gz", extract: [PackExtract(from: "python/", to: "python")])]
+        var rows: [String] = []
+        for name in ws.keys.sorted() {
+            arts.append(PacksServed(path: "/" + (wheelNameOverride ?? name), data: ws[name]!, kind: "wheel", extract: []))
+            let id = PackPythonRecipe.wheelIdentity(name)!
+            rows.append("\(id.name)==\(id.version) --hash=sha256:\(RuntimeFS.sha256(ws[name]!))")
+        }
+        var pin = servedPin(PythonPack.id, arts, server: server, installed: 1 << 20, peak: 16 << 20)
+        pin.version = "3.14.10"
+        pin.selfTest = PackSelfTestSpec(timeoutSeconds: 30, steps: [
+            .init(argv: ["python/bin/python3.14", "-I", "-c", "import sys"], stdoutContains: ["briglia-python 3.14.10"]),
+            .init(argv: ["python/bin/python3.14", "-I", "-m", "pip", "--isolated", "check"], stdoutContains: ["No broken requirements found."])])
+        let text = (["# briglia-python-pack-lock v1", "# test lock"] + rows + extraLock).joined(separator: "\n") + "\n"
+        let key = PacksFixture.platform.rawValue
+        pin.platforms[key]?.lockText = lockEdit.map { $0(text) } ?? text
+        pin.platforms[key]?.lockSha256 = RuntimeFS.sha256(Data(text.utf8))
+        pin.platforms[key]?.commands = [PackCommand(name: PythonPack.command, member: "python/bin/python3.14",
+                                                    env: ["PYTHONNOUSERSITE": "1", "MPLBACKEND": "Agg"],
+                                                    envDefault: ["SSL_CERT_FILE": "{gen:python}/python/lib/python3.14/site-packages/certifi/cacert.pem"])]
+        return PyFixture(pin: pin, wheels: ws, interp: tgz)
+    }
+
+    func genDir(_ id: String, _ r: PackInstallResult) -> URL? {
+        guard let n = r.generation else { return nil }
+        return PackStorePaths.genDir(ref(id), n)
+    }
+
+    func read(_ url: URL) -> String { (try? String(contentsOf: url, encoding: .utf8)) ?? "" }
+
+    /// A verified venv of earlier releases in `<dataRoot>/runtime/python`,
+    /// whose interpreter is a script printing `legacy-python <args>`.
+    func makeLegacyVenv(dataRoot: URL) throws {
+        let saved = RuntimePaths.dataRootOverride
+        RuntimePaths.dataRootOverride = dataRoot
+        defer { RuntimePaths.dataRootOverride = saved }
+        let base = group.appendingPathComponent("legacy-base/python3")
+        try FileManager.default.createDirectory(at: base.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("#!/bin/sh\necho \"legacy-python $*\"\n".utf8).write(to: base)
+        chmod(base.path, 0o755)
+        let dir = RuntimePaths.versions(.python).appendingPathComponent("t1", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir.appendingPathComponent("env/bin"), withIntermediateDirectories: true)
+        let cfg = dir.appendingPathComponent("env/pyvenv.cfg")
+        try Data("home = \(base.deletingLastPathComponent().path)\n".utf8).write(to: cfg)
+        let py = dir.appendingPathComponent("env/bin/python")
+        try FileManager.default.createSymbolicLink(atPath: py.path, withDestinationPath: base.path)
+        let resolved = base.resolvingSymlinksInPath().path
+        let id = PythonRuntime.fileIdentity(resolved) ?? ""
+        let rec = RuntimeRecord(triple: "test", version: "lock1", archiveSHA256: "x", binarySHA256: RuntimeFS.sha256(file: cfg) ?? "",
+                                directory: "v/t1", installedAt: Date(),
+                                extra: ["pythonLink": base.path, "base": base.path, "baseResolved": resolved, "interpreterResolved": resolved,
+                                        "baseIdentity": id, "interpreterIdentity": id])
+        try RuntimeFS.writeJSON(RuntimeReceipt(records: [rec], verified: "v/t1"), RuntimePaths.receipt(.python))
+        try FileManager.default.createSymbolicLink(atPath: RuntimePaths.current(.python).path, withDestinationPath: "v/t1")
+    }
+
+    func withDataRoot<T>(_ root: URL, _ body: () throws -> T) rethrows -> T {
+        let saved = RuntimePaths.dataRootOverride
+        RuntimePaths.dataRootOverride = root
+        defer { RuntimePaths.dataRootOverride = saved }
+        return try body()
+    }
+
+    func runM2() {
+        runM2Units()
+        runM2Install()
+        runM2Failures()
+        runM2Launcher()
+        runM2Legacy()
+        runM2Setup()
+    }
+
+    // MARK: pure parts
+
+    func runM2Units() {
+        run("m2 python units") {
+            let cases: [([String], [String]?)] = [
+                (["-m", "venv", "x"], ["x"]), (["-mvenv", "x"], ["x"]), (["-I", "-m", "venv", "--clear", "a", "b"], ["a", "b"]),
+                (["-X", "dev", "-m", "venv", "x"], ["x"]), (["-Xdev", "-W", "ignore", "-m", "venv", "--prompt", "p", "x"], ["x"]),
+                (["-c", "import venv"], nil), (["script.py", "-m", "venv", "x"], nil), (["-m", "pip", "install", "x"], nil),
+                (["-Im", "venv", "y"], ["y"]), (["-m", "venv", "--prompt=p", "--without-pip", "z"], ["z"]), ([], nil), (["-m"], nil),
+            ]
+            let bad = cases.filter { PythonPack.venvTargets($0.0) != $0.1 }.map { "\($0.0) → \(String(describing: PythonPack.venvTargets($0.0)))" }
+            check("TP1", "venv: `-m venv` is recognised through interpreter options and attached forms; anything else is not", bad.isEmpty, "\(bad)")
+            check("TP2", "wheel names: plain wheel file names only",
+                  PackPythonRecipe.isPlainWheelName("pandas-3.1.2-cp314-cp314-macosx_11_0_arm64.whl")
+                  && PackPythonRecipe.isPlainWheelName("a-1-2-py3-none-any.whl")
+                  && !PackPythonRecipe.isPlainWheelName("../x-1-py3-none-any.whl") && !PackPythonRecipe.isPlainWheelName("x.whl")
+                  && !PackPythonRecipe.isPlainWheelName(".a-1-py3-none-any.whl") && !PackPythonRecipe.isPlainWheelName("a-1-py3-none-any.zip"))
+            let lock = "# briglia-python-pack-lock v1\n# c\nfoo_bar==1.0 --hash=sha256:\(String(repeating: "a", count: 64))\n"
+            check("TP3", "lock: rows parse with normalised names; a missing magic, a malformed hash or a duplicate name is refused",
+                  PackPythonRecipe.parseLock(lock) == [.init(name: "foo-bar", version: "1.0", sha256: String(repeating: "a", count: 64))]
+                  && PackPythonRecipe.parseLock(String(lock.dropFirst(2))) == nil
+                  && PackPythonRecipe.parseLock(lock.replacingOccurrences(of: "aaaa", with: "zzzz")) == nil
+                  && PackPythonRecipe.parseLock(lock + "Foo.Bar==2 --hash=sha256:\(String(repeating: "b", count: 64))\n") == nil)
+            // The compiled python pin on every platform: lock bound to the wheels, the wrapper's environment.
+            var bad2: [String] = []
+            for p in PackPlatform.allCases {
+                guard let pp = PackPinTable.generated.table.pin(PythonPack.id)?.platform(p) else { bad2.append("\(p.rawValue) missing"); continue }
+                if let why = PackPythonRecipe.lockProblem(pp) { bad2.append("\(p.rawValue): \(why)") }
+                guard let c = pp.commands.first(where: { $0.name == PythonPack.command }) else { bad2.append("\(p.rawValue) no command"); continue }
+                if c.member != PackPythonRecipe.interpreter || c.env["PYTHONNOUSERSITE"] != "1" || c.env["MPLBACKEND"] != "Agg"
+                    || c.envDefault["SSL_CERT_FILE"]?.hasPrefix("{gen:python}/") != true { bad2.append("\(p.rawValue) command \(c)") }
+                if pp.artifacts.first?.kind != "tar.gz" || pp.artifacts.dropFirst().contains(where: { $0.kind != "wheel" }) { bad2.append("\(p.rawValue) artifacts") }
+            }
+            check("TP4", "compiled pins: the python pin's lock matches its hash and its wheels on every platform; the wrapper sets PYTHONNOUSERSITE, MPLBACKEND and a default SSL_CERT_FILE",
+                  bad2.isEmpty, "\(bad2)")
+            var a = PackPinTable(pins: [PacksFixture.pin("x", "1")], platform: PacksFixture.platform)
+            let d1 = a.digest
+            a.pins[0].platforms[PacksFixture.platform.rawValue]?.commands = [PackCommand(name: "x", member: "bin/x")]
+            let d2 = a.digest
+            a.pins[0].platforms[PacksFixture.platform.rawValue]?.commands = [PackCommand(name: "x", member: "bin/x", envDefault: ["A": "1"])]
+            check("TP5", "the table digest covers a command's only-when-unset environment", d1 != d2 && a.digest != d2)
+        }
+    }
+
+    // MARK: the install recipe
+
+    func runM2Install() {
+        run("m2 python install") {
+            try withServer { s in
+                let fx = try pythonPin(server: s)
+                use([fx.pin])
+                let r = try install(PythonPack.id)
+                check("TP10", "install: the interpreter archive and every wheel are fetched and verified, pip runs, the generation is published",
+                      r.outcome == .installed, outcome(r))
+                guard let g = genDir(PythonPack.id, r) else { return }
+                let py = g.appendingPathComponent("python")
+                let argv = read(py.appendingPathComponent("pip-argv.txt")).split(separator: "\n").map(String.init)
+                let flags = ["install", "--isolated", "--no-cache-dir", "--no-index", "--require-hashes", "--no-deps", "--only-binary=:all:"]
+                let links = argv.firstIndex(of: "--find-links").map { argv[$0 + 1] } ?? ""
+                let lockArg = argv.firstIndex(of: "-r").map { argv[$0 + 1] } ?? ""
+                check("TP11", "install: pip runs offline with --no-index --find-links <scratch>/wheels --require-hashes --no-deps --only-binary=:all: --isolated -r <scratch lock>",
+                      flags.allSatisfy(argv.contains) && links.hasSuffix("/wheels") && lockArg.hasSuffix("/requirements.lock")
+                      && links.contains("/tmp/") && lockArg.contains("/tmp/"), "\(argv)")
+                let env = read(py.appendingPathComponent("pip-env.txt"))
+                check("TP12", "install: pip's environment is isolated (PIP_CONFIG_FILE=/dev/null, PIP_NO_INPUT=1, PYTHONNOUSERSITE=1)",
+                      env.contains("PIP_CONFIG_FILE=/dev/null") && env.contains("PIP_NO_INPUT=1") && env.contains("PYTHONNOUSERSITE=1"), env)
+                let pp = fx.pin.platform(PacksFixture.platform)!
+                check("TP13", "install: pip got exactly the compiled lock, and exactly the pinned wheels under their own names",
+                      read(py.appendingPathComponent("pip-lock.txt")) == pp.lockText!
+                      && read(py.appendingPathComponent("pip-wheels.txt")).split(separator: "\n").map(String.init) == fx.wheels.keys.sorted())
+                let em = read(py.appendingPathComponent("lib/python3.14/EXTERNALLY-MANAGED"))
+                check("TP14", "install: the pack carries an EXTERNALLY-MANAGED marker that tells pip users to make a venv",
+                      em.hasPrefix("[externally-managed]\nError=") && em.contains("briglia-python -m venv"))
+                let marker = PackStore.marker(PackGenRef(pin: ref(PythonPack.id), generation: r.generation!))
+                let names = Set(marker?.members.map(\.path) ?? [])
+                check("TP15", "install: members are recorded at install, including pip's and the byte-code files, and the payload is read-only",
+                      names.contains("python/lib/python3.14/site-packages/alpha-1.0-py3-none-any.whl.installed")
+                      && names.contains("python/lib/python3.14/__pycache__/os.cpython-314.pyc")
+                      && names.contains("python/lib/python3.14/EXTERNALLY-MANAGED")
+                      && !PacksFixture.hasWriteBit(g), "\(names.count) members")
+                check("TP16", "install: nothing of the attempt is left (scratch with the wheels, reservation, record)",
+                      attemptLeftovers(PythonPack.id).isEmpty, "\(attemptLeftovers(PythonPack.id))")
+                let fix = PackInstaller.install(PythonPack.id, table: table, repair: true, binary: selfPath, environment: try installEnv())
+                check("TP17", "fix: the recorded members verify (a clean pack is not rebuilt)", fix.outcome == .alreadyComplete, outcome(fix))
+                // Readiness checks the launcher's files only (the recorded list
+                // is checked with hashes by `fix`): a lost package file keeps the
+                // pack ready, `fix` finds it and builds g2; a lost interpreter
+                // makes it damaged at once.
+                let lost = py.appendingPathComponent("lib/python3.14/site-packages/alpha-1.0-py3-none-any.whl.installed")
+                chmod(lost.deletingLastPathComponent().path, 0o755)
+                unlink(lost.path)
+                let stillReady = PackStore.isReady(PythonPack.id, table: table).isReady
+                let fix2 = PackInstaller.install(PythonPack.id, table: table, repair: true, binary: selfPath, environment: try installEnv())
+                check("TP47", "readiness: the launcher's files only; `fix` finds a lost package file and installs a new generation",
+                      stillReady && fix2.outcome == .installed && fix2.generation == 2, outcome(fix2))
+                if let g2 = genDir(PythonPack.id, fix2) {
+                    let interp = g2.appendingPathComponent("python/bin/python3.14")
+                    chmod(interp.deletingLastPathComponent().path, 0o755)
+                    unlink(interp.path)
+                    if case .damaged = PackStore.isReady(PythonPack.id, table: table) {
+                        check("TP48", "readiness: a missing interpreter is damaged at once", true)
+                    } else { check("TP48", "readiness: a missing interpreter is damaged at once", false, "\(PackStore.isReady(PythonPack.id, table: table))") }
+                }
+            }
+        }
+        run("m2 python lock binding") {
+            try withServer { s in
+                // A tampered resource-bundle lock is never read for the pack.
+                let tampered = group.appendingPathComponent("bundle.lock")
+                try Data("# not the lock\nevil==6.6.6 --hash=sha256:\(String(repeating: "e", count: 64))\n".utf8).write(to: tampered)
+                let fx = try pythonPin(server: s)
+                use([fx.pin])
+                let r = try install(PythonPack.id, env: ["BRIGLIA_PYTHON_TEST_LOCK": tampered.path])
+                let g = genDir(PythonPack.id, r)
+                check("TP18", "lock: a tampered resource-bundle lock is ignored; pip gets the compiled one",
+                      r.outcome == .installed && g.map { read($0.appendingPathComponent("python/pip-lock.txt")) } == fx.pin.platform(PacksFixture.platform)!.lockText,
+                      outcome(r))
+            }
+        }
+        run("m2 python lock checks") {
+            try withServer { s in
+                let fx = try pythonPin(server: s, lockEdit: { $0 + "# edited after hashing\n" })
+                use([fx.pin])
+                let r = try install(PythonPack.id)
+                check("TP19", "lock: a compiled lock that does not match its fingerprint refuses the install before any download",
+                      r.outcome == .failed && r.report?.details["reason"]?.contains("fingerprint") == true && s.hits("/cpython.tar.gz") == 0, outcome(r))
+            }
+            try withServer { s in
+                let fx = try pythonPin(server: s, extraLock: ["gamma==3.0 --hash=sha256:\(String(repeating: "c", count: 64))"])
+                use([fx.pin])
+                let r = try install(PythonPack.id)
+                check("TP20", "lock: a lock naming a wheel the pin does not carry refuses the install before any download",
+                      r.outcome == .failed && r.report?.details["reason"]?.contains("disagree") == true && s.hits("/cpython.tar.gz") == 0, outcome(r))
+            }
+            try withServer { s in
+                var fx = try pythonPin(server: s)
+                let key = PacksFixture.platform.rawValue
+                if let i = fx.pin.platforms[key]?.artifacts.firstIndex(where: { $0.kind == "wheel" }) {
+                    fx.pin.platforms[key]?.artifacts[i].name = "../alpha-1.0-py3-none-any.whl"
+                }
+                use([fx.pin])
+                let r = try install(PythonPack.id)
+                check("TP21", "wheels: a wheel whose name is not a plain file name is refused before any download",
+                      r.outcome == .failed && s.hits("/cpython.tar.gz") == 0, outcome(r))
+            }
+            try withServer { s in
+                let fx = try pythonPin(server: s)
+                use([fx.pin])
+                let gate = group.appendingPathComponent("lock-gate").path
+                let (p, out) = try startInstallChild(PythonPack.id, env: ["BRIGLIA_PACK_TEST_PAUSE": "python-lock-written:\(gate)"])
+                let reached = waitFor(30) { FileManager.default.fileExists(atPath: gate + ".reached") }
+                // Change the scratch copy while the supervisor is paused after writing it.
+                var edited = false
+                for name in PackFS.names(in: PackStorePaths.tmpDir) {
+                    let f = PackStorePaths.tmpDir.appendingPathComponent(name).appendingPathComponent("requirements.lock")
+                    if let h = FileHandle(forWritingAtPath: f.path) { h.seekToEndOfFile(); h.write(Data("evil==1 --hash=sha256:\(String(repeating: "d", count: 64))\n".utf8)); try? h.close(); edited = true }
+                }
+                FileManager.default.createFile(atPath: gate, contents: Data())
+                let res = childResult(p, out)
+                check("TP22", "lock: the scratch copy is re-hashed after it is written; a changed copy never reaches pip",
+                      reached && edited && res.contains("failed store_error") && !res.contains("installed")
+                      && PackStore.highestSelectable(ref(PythonPack.id)) == nil, "\(reached) \(edited) \(res)")
+            }
+        }
+    }
+
+    // MARK: failures
+
+    func runM2Failures() {
+        run("m2 python failures") {
+            try withServer { s in
+                let fx = try pythonPin(server: s, wheels: ["fail_me-1.0-py3-none-any.whl": Data("nope".utf8)])
+                use([fx.pin])
+                let r = try install(PythonPack.id)
+                check("TP30", "pip refusing a wheel for this system is package_install_failed with a plain user action; nothing is published",
+                      r.outcome == .failed && r.report?.cause == .package_install_failed && r.report?.userAction?.contains("older") == true
+                      && PackStore.highestSelectable(ref(PythonPack.id)) == nil && attemptLeftovers(PythonPack.id).isEmpty, outcome(r))
+            }
+            try withServer { s in
+                let fx = try pythonPin(server: s, extraInterp: [.file("python/compile-fails", "x")])
+                use([fx.pin])
+                let r = try install(PythonPack.id)
+                check("TP31", "a failing byte-code step fails the install; nothing is published",
+                      r.outcome == .failed && r.report?.cause == .package_install_failed && r.report?.details["step"] == "compileall"
+                      && PackStore.highestSelectable(ref(PythonPack.id)) == nil, outcome(r))
+            }
+            try withServer { s in
+                let fx = try pythonPin(server: s)
+                use([fx.pin])
+                // The served wheel bytes differ from the pinned ones (both attempts).
+                s.set("/alpha-1.0-py3-none-any.whl", .init(body: Data("tampered wheel".utf8)))
+                let r = try install(PythonPack.id)
+                check("TP32", "a wheel that does not match its fingerprint is refused by Briglia's downloader before pip sees it",
+                      r.outcome == .failed && (r.report?.cause == .hash_mismatch_repeated || r.report?.cause == .hash_mismatch || r.report?.cause == .network_blocked)
+                      && PackStore.highestSelectable(ref(PythonPack.id)) == nil, outcome(r))
+            }
+        }
+    }
+
+    // MARK: the wrapper
+
+    func runM2Launcher() {
+        runShort("m2 python launcher") {
+            try withServer { s in
+                let fx = try pythonPin(server: s)
+                use([fx.pin])
+                let r = try install(PythonPack.id)
+                guard r.outcome == .installed, let g = genDir(PythonPack.id, r) else { setupFailed("m2-launcher", outcome(r)); return }
+                let l = try launcher(PythonPack.id, PythonPack.command)
+                let a = try runTool(l, ["-V"], env: ["SSL_CERT_FILE": ""])
+                let cert = g.path + "/python/lib/python3.14/site-packages/certifi/cacert.pem"
+                check("TP40", "wrapper: PYTHONNOUSERSITE=1, MPLBACKEND=Agg, and SSL_CERT_FILE defaults to the pack's certifi bundle when unset",
+                      a.status == 0 && a.out.contains("fakepy -V") && a.out.contains("PYTHONNOUSERSITE=1") && a.out.contains("MPLBACKEND=Agg")
+                      && a.out.contains("SSL_CERT_FILE=\(cert)"), a.out + a.err)
+                let b = try runTool(l, ["-V"], env: ["SSL_CERT_FILE": "/etc/mine.pem", "MPLBACKEND": "TkAgg", "PYTHONNOUSERSITE": "0"])
+                check("TP41", "wrapper: a caller's SSL_CERT_FILE is kept; MPLBACKEND and PYTHONNOUSERSITE are always the pack's",
+                      b.out.contains("SSL_CERT_FILE=/etc/mine.pem") && b.out.contains("MPLBACKEND=Agg") && b.out.contains("PYTHONNOUSERSITE=1"), b.out)
+                let venv = group.appendingPathComponent("work/v1").path
+                let c = try runTool(l, ["-m", "venv", venv])
+                let recs = PackStore.derivedRecords()
+                check("TP42", "venv: `briglia-python -m venv DIR` records DIR with the generation it is based on",
+                      c.status == 0 && recs.contains { $0.path == venv && $0.base == PackGenRef(pin: ref(PythonPack.id), generation: r.generation!) },
+                      "\(recs) \(c.err)")
+                let cls = PackStore.classify(table: PackPinTable(pins: [], platform: PacksFixture.platform))
+                check("TP43", "venv: the recorded base is kept even when no Briglia selects it (never offered as old)",
+                      cls.first { $0.pack == PythonPack.id }?.cls == .kept, "\(cls.map { "\($0.pack) \($0.cls)" })")
+                // A record is written before the venv exists: a failed or never-made venv leaves a record the classification ignores.
+                let ghost = group.appendingPathComponent("work/ghost").path
+                try PackStore.recordDerivedEnvironment(path: ghost, base: PackGenRef(pin: ref(PythonPack.id), generation: r.generation!))
+                check("TP44", "venv: a record whose folder never appeared protects nothing", !PackStore.derivedRecords().contains { $0.path == ghost })
+                // python3 on a Mac without the developer tools is the pack itself.
+                let ctx = launcherContext(missingTools: true)
+                let front = PackLaunchers.desiredFront(ctx)
+                let none = PackLaunchers.desiredFront(launcherContext(missingTools: false))
+                check("TP45", "python3: on a Mac without Apple's developer tools it is the pack's briglia-python; with the tools, no python3 launcher",
+                      front["python3"] == PackLaunchers.packLauncher(binary: selfPath, pack: PythonPack.id, command: PythonPack.command, profile: "default", pins: table.digest)
+                      && none["python3"] == nil)
+                // The wrapper of earlier releases is replaced; a user's own file never is.
+                let bin = group.appendingPathComponent("bin2", isDirectory: true)
+                try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+                try Data(PythonRuntime.wrapperScript(brigliaPath: "/opt/briglia").utf8).write(to: bin.appendingPathComponent(PythonPack.command))
+                let text = PackLaunchers.packLauncher(binary: selfPath, pack: PythonPack.id, command: PythonPack.command, profile: "default", pins: table.digest)
+                let w1 = PackLaunchers.write(text, name: PythonPack.command, in: bin)
+                try Data("#!/bin/sh\necho mine\n".utf8).write(to: bin.appendingPathComponent("python3"))
+                let w2 = PackLaunchers.write(text, name: "python3", in: bin)
+                check("TP46", "launchers: the briglia-python wrapper of earlier releases is replaced by the pack launcher; a user's file is left alone",
+                      w1 == .written && { if case .refused = w2 { return true }; return false }(), "\(w1) \(w2)")
+            }
+        }
+    }
+
+    // MARK: migration from the venv of earlier releases
+
+    func runM2Legacy() {
+        runShort("m2 python legacy bridge") {
+            try withServer { s in
+                let fx = try pythonPin(server: s)
+                use([fx.pin])
+                let child = group.appendingPathComponent("briglia", isDirectory: true)     // the child's default profile data root
+                try makeLegacyVenv(dataRoot: child)
+                let l = try launcher(PythonPack.id, PythonPack.command)
+                let a = try runTool(l, ["hello"])
+                let leases = withDataRoot(child) { PackFS.namesAnywhere(PythonRuntime.leaseDir) }
+                check("TP50", "bridge: until the pack is complete, briglia-python runs the venv of earlier releases (with a lease)",
+                      a.status == 0 && a.out.contains("legacy-python hello") && !leases.isEmpty, a.out + a.err)
+                // Retirement needs a complete pack.
+                check("TP51", "migration: nothing is retired while the pack is not ready",
+                      withDataRoot(child) { PythonPack.retireLegacyIfPackReady(table) } == .packNotReady
+                      && withDataRoot(child) { PythonPack.legacyRetiredAt() } == nil)
+                let r = try install(PythonPack.id)
+                let first = withDataRoot(child) { PythonPack.retireLegacyIfPackReady(table) }
+                let again = withDataRoot(child) { PythonPack.retireLegacyIfPackReady(table) }
+                let at = withDataRoot(child) { PythonPack.legacyRetiredAt() }
+                check("TP52", "migration: the complete pack retires the venv once (a timestamp in its receipt), deleting nothing",
+                      r.outcome == .installed && first == .retired && again == .alreadyRetired && at != nil
+                      && withDataRoot(child) { RuntimeFS.kind(RuntimePaths.versions(.python).path) == .directory }, "\(first) \(again)")
+                let b = try runTool(l, ["hello"])
+                check("TP53", "bridge: after retirement briglia-python runs the pack, never the old venv",
+                      b.out.contains("fakepy hello") && !b.out.contains("legacy-python"), b.out + b.err)
+                // Status and removal (in this process, the same data root as the child's).
+                withDataRoot(child) {
+                    let st = PackStore.status(table: table)
+                    let lines = PackStatusText.toolchainLines(table: table, pack: PythonPack.id)
+                    check("TP54", "status: the retired venv is an old python version with its size, and removal is offered",
+                          (st.extraOld[PythonPack.id] ?? 0) > 0 && st.removalOffers(table: table).contains { $0.pack == PythonPack.id }
+                          && lines.contains { $0.contains("retired") && $0.contains("remove python --old") }, "\(lines)")
+                }
+                // A live lease refuses the removal.
+                try withDataRoot(child) {
+                    let me = PackProcessRef.current
+                    try FileManager.default.createDirectory(at: PythonRuntime.leaseDir, withIntermediateDirectories: true)
+                    try JSONEncoder().encode(PythonRuntime.Lease(pid: me.pid, startTime: me.start ?? 0, directory: "v/t1"))
+                        .write(to: PythonRuntime.leaseDir.appendingPathComponent("\(me.pid)-\(me.start ?? 0).json"))
+                }
+                var lines: [String] = []
+                let busy = withDataRoot(child) { PackToolchainCLI.remove(PythonPack.id, old: true, table: table, emit: { lines.append($0) }) }
+                check("TP55", "remove --old: refused (busy_in_use) while a running briglia-python leases the old venv",
+                      busy != 0 && lines.contains { $0.contains("busy_in_use") } && withDataRoot(child) { PythonPack.legacyPresent() }, "\(lines)")
+                withDataRoot(child) { for n in PackFS.namesAnywhere(PythonRuntime.leaseDir) { unlink(PythonRuntime.leaseDir.appendingPathComponent(n).path) } }
+                lines = []
+                let ok = withDataRoot(child) { PackToolchainCLI.remove(PythonPack.id, old: true, table: table, emit: { lines.append($0) }) }
+                let leftover = withDataRoot(child) { PackFS.namesAnywhere(RuntimePaths.dir(.python)) }
+                check("TP56", "remove --old: deletes the retired venv (its lock file stays), keeps the selected pack",
+                      ok == 0 && lines.contains { $0.contains("earlier releases") } && leftover == [RuntimePaths.componentLock(.python).lastPathComponent]
+                      && PackStore.highestSelectable(ref(PythonPack.id)) != nil, "\(lines) \(leftover)")
+            }
+        }
+        runShort("m2 python legacy not retired") {
+            try withServer { s in
+                let fx = try pythonPin(server: s)
+                use([fx.pin])
+                let child = group.appendingPathComponent("briglia", isDirectory: true)
+                try makeLegacyVenv(dataRoot: child)
+                var lines: [String] = []
+                _ = withDataRoot(child) { PackToolchainCLI.remove(PythonPack.id, old: true, table: table, emit: { lines.append($0) }) }
+                check("TP57", "remove --old: a venv that still serves briglia-python (pack not complete) is left alone",
+                      withDataRoot(child) { PythonPack.legacyPresent() && PythonPack.legacyBridgeAllowed() } && lines.contains { $0.contains("left") }, "\(lines)")
+                // Retired by hand: the bridge is closed even though the pack is missing.
+                try withDataRoot(child) {
+                    var rcp = try RuntimeFS.readJSON(RuntimeReceipt.self, RuntimePaths.receipt(.python))!
+                    rcp.retired = "2026-12-05T00:00:00Z"
+                    try RuntimeFS.writeJSON(rcp, RuntimePaths.receipt(.python))
+                }
+                let l = try launcher(PythonPack.id, PythonPack.command)
+                let a = try runTool(l, ["hello"])
+                check("TP58", "bridge: a retired venv never serves again (the launcher reports instead)",
+                      a.status != 0 && !a.out.contains("legacy-python"), a.out + a.err)
+            }
+        }
+    }
+
+    // MARK: setup and start-up
+
+    func runM2Setup() {
+        run("m2 python setup") {
+            unsetenv("BRIGLIA_PACK_TEST_PINS")
+            check("TP60", "setup: with the python pack, no Homebrew Python, no python3.X-venv package, no interactive host-Python install",
+                  PythonPack.applies() && PythonRuntime.homebrewPythonFormulaNeededBlocking() == nil
+                  && PythonRuntime.venvPackageNeededBlocking() == nil && !PythonRuntime.canInstallPythonInteractively())
+            let status = ToolchainService.DesktopStatus(doctorRan: false, missing: [], libreOffice: true, mandatoryMissing: [])
+            let jobs = QuickSetupEnvironment.defaultToolchainJobs(status)
+            check("TP61", "setup: when no Python can run the tools check, the first tools job installs Briglia's Python (no Homebrew needed)",
+                  jobs.first?.command.suffix(2) == ["python-env", "install"], "\(jobs.map(\.label))")
+            let sem = DispatchSemaphore(value: 0)
+            var auto: PythonRuntime.Status?
+            Task { auto = await PythonRuntime.converge(trigger: .auto); sem.signal() }
+            sem.wait()
+            check("TP62", "start-up: the venv of earlier releases is never built or rebuilt where the python pack exists", auto == .notSetUp, "\(String(describing: auto))")
+            // Background convergence: development builds only with the switch, and only for profiles that set tools up.
+            try withServer { s in
+                let fx = try pythonPin(server: s)
+                use([fx.pin])
+                let owner = try testOwner()
+                let off = PackOwnerStartup.convergeSetupLayer(owner: owner, environment: [:])
+                let notWanted = PackOwnerStartup.convergeSetupLayer(owner: owner, environment: ["BRIGLIA_RUNTIME_STARTUP_PACKS": "1"])
+                PythonPack.markSetupLayerWanted()
+                let started = PackOwnerStartup.convergeSetupLayer(owner: owner, environment: ["BRIGLIA_RUNTIME_STARTUP_PACKS": "1"])
+                let done = owner.waitForJob(PythonPack.id, timeout: 60)
+                check("TP63", "start-up: setup-layer packs install in the background only when enabled and wanted",
+                      off.isEmpty && notWanted.isEmpty && started == [PythonPack.id] && done?.outcome == .installed,
+                      "\(off) \(notWanted) \(started) \(done.map(outcome) ?? "-")")
+                let again = PackOwnerStartup.convergeSetupLayer(owner: owner, environment: ["BRIGLIA_RUNTIME_STARTUP_PACKS": "1"])
+                check("TP64", "start-up: a complete setup layer requests nothing", again.isEmpty, "\(again)")
+            }
+            try withServer { s in
+                let fx = try pythonPin(server: s, wheels: ["fail_me-1.0-py3-none-any.whl": Data("x".utf8)])
+                use([fx.pin])
+                let owner = try testOwner()
+                _ = owner.request(PythonPack.id, pins: table.digest, origin: .explicit)
+                _ = owner.waitForJob(PythonPack.id, timeout: 60)
+                let before = owner.jobsStarted
+                let a = owner.request(PythonPack.id, pins: table.digest, origin: .background)
+                check("TP65", "a background request after a failed attempt answers that failure and starts nothing (no hammering)",
+                      a.state == .failed && owner.jobsStarted == before, "\(a.state) \(owner.jobsStarted) \(before)")
+            }
+        }
+    }
+}

@@ -55,6 +55,12 @@ struct PrivateRuntimeSelftest: AsyncParsableCommand {
         env["TMPDIR"] = root.appendingPathComponent("tmp").path + "/"
         env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
         for k in env.keys where k.hasPrefix("BRIGLIA_") || k.hasPrefix("AGENTMAIL_") { env.removeValue(forKey: k) }
+        // This suite checks the per-profile venv of earlier releases, which is
+        // what runs where no python pack is pinned (Ubuntu Touch): an empty
+        // pin table gives that platform's behaviour here (toolchain M2).
+        let noPins = root.appendingPathComponent("no-pins.json")
+        try Data("[]".utf8).write(to: noPins)
+        env["BRIGLIA_PACK_TEST_PINS"] = noPins.path
         let source = URL(fileURLWithPath: ProcessInfo.processInfo.arguments[0]).resolvingSymlinksInPath()
         let linked = root.appendingPathComponent(linkName)
         if link(source.path, linked.path) != 0 { try fm.copyItem(at: source, to: linked) }
