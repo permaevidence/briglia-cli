@@ -65,7 +65,7 @@ enum MacAppStatus {
         }
         let why = r.reason.map { " (\($0))" } ?? ""
         if r.ok, let engine { return engine + why }
-        if let engine { return "\(engine) failed: \(r.error ?? "render_failed")" }
+        if let engine { return "\(engine) failed: \(r.error ?? "render_failed")" + why }
         return "refused: \(r.error ?? "render_failed")" + why
     }
 
