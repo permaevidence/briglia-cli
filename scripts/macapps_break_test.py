@@ -106,6 +106,10 @@ MUTATIONS = [
     ("Q41", "a linked destination folder is rejected", "MD6", "render request", RENDER,
      [("guard let folder = MacAppDetector.realPath(output.deletingLastPathComponent().path), isDirectory(folder) else {",
        "guard RuntimeFS.kind(output.deletingLastPathComponent().path) == .directory, let folder = MacAppDetector.realPath(output.deletingLastPathComponent().path) else {")]),
+    # Round-2 correction
+    ("Q42", "detection takes the version from the separate file read, not the validated code", "MA32", "swap during detection", DET,
+     [("guard let cdhash = check.cdhash, check.bundleId == spec.bundleId, check.version == version,",
+       "guard let cdhash = check.cdhash, check.bundleId == spec.bundleId,")]),
 ]
 
 
