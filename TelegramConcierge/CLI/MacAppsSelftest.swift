@@ -163,6 +163,7 @@ final class MacAppsHarness {
         runCacheAndSeams()
         runBrowse()
         runHTMLPDF()
+        runMatrix()
     }
 }
 
