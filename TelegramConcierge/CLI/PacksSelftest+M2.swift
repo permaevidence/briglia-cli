@@ -551,9 +551,13 @@ extension PacksHarness {
     func runM2Setup() {
         run("m2 python setup") {
             unsetenv("BRIGLIA_PACK_TEST_PINS")
+            #if os(macOS)
+            let noHomebrew = PythonRuntime.homebrewPythonFormulaNeededBlocking() == nil && !PythonRuntime.canInstallPythonInteractively()
+            #else
+            let noHomebrew = true          // Homebrew Python exists on macOS only
+            #endif
             check("TP60", "setup: with the python pack, no Homebrew Python, no python3.X-venv package, no interactive host-Python install",
-                  PythonPack.applies() && PythonRuntime.homebrewPythonFormulaNeededBlocking() == nil
-                  && PythonRuntime.venvPackageNeededBlocking() == nil && !PythonRuntime.canInstallPythonInteractively())
+                  PythonPack.applies() && noHomebrew && PythonRuntime.venvPackageNeededBlocking() == nil)
             let status = ToolchainService.DesktopStatus(doctorRan: false, missing: [], libreOffice: true, mandatoryMissing: [])
             let jobs = QuickSetupEnvironment.defaultToolchainJobs(status)
             check("TP61", "setup: when no Python can run the tools check, the first tools job installs Briglia's Python (no Homebrew needed)",
