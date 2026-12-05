@@ -352,8 +352,11 @@ MUTATIONS = [
        "            guard request.repair else { return PackInstallResult(outcome: .alreadyComplete, pack: pin.id, generation: g) }")]),
     ("P125", "pack_cancel does not cancel the owner's job", "TU74", "m1c r1 cancel", OWN,
      [("            job.cancelled = true\n", "")]),
-    ("P126", "ensure ignores a cancelled job", "TU75", "m1c r1 cancel", INS,
-     [("        if shouldStop() {\n", "        if false && shouldStop() {\n")]),
+    # P126 (ensure ignores a cancelled job) is RETIRED, masked by design (precedent PB34): cancelling a job also
+    # stops the supervisor it is running (the launch backstop: cancel()'s stop closures and the check in
+    # `launched`), so a job cancelled while a dependency installs never reaches the target's stop check; reaching
+    # it exactly would need another product seam. The inner check stays in the code as defence in depth; P146
+    # (no backstop) and P147 (no backstop and no inner check) are the planted bugs that must be caught instead.
     ("P127", "ensure skips a ready dependency's own dependencies", "TU76", "m1c r1 closure", INS,
      [("        for dep in pin.dependsOn where !done.contains(dep) {", "        for dep in pin.dependsOn where !done.contains(dep) && !PackStore.isReady(dep, table: table).isReady {")]),
     ("P128", "owner status not closure-aware", "TU77", "m1c r1 closure", OWN,
@@ -395,6 +398,14 @@ MUTATIONS = [
     # --- M1c round 4 ---
     ("P145", "a lost cancel answer counted as a finished cancellation", "TU86d", "m1c r4 lost cancel reply", TCL,
      [("            return ([\"(the running Briglia's answer was lost)\"], false)", "            return ([], true)")]),
+    # --- M1c targeted gate: the cancel backstop (replaces the retired P126) ---
+    ("P146", "cancel never stops an already launched supervisor (the launch backstop removed)", "TU86b", "m1c r3 cancel at supervisor start", OWN,
+     [("        for s in stops { s() }\n", "")]),
+    ("P147", "no launch backstop and no inner stop check: a cancelled job still installs its pack", "TU75", "m1c r1 cancel", OWN,
+     [("        for s in stops { s() }\n", ""),
+      ("            if cancelled { stop() }\n", "            _ = cancelled\n"),
+      ("                                     shouldStop: { [weak self] in self?.isCancelled(job) ?? true }, hooks: hooks,",
+       "                                     shouldStop: { false }, hooks: hooks,")]),
 ]
 
 
