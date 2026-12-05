@@ -51,6 +51,7 @@ struct MCPLifecycleSelftest: AsyncParsableCommand {
     var execIntoChat = false
 
     func run() async throws {
+        SelftestPrivateName.ensure("mcp-lifecycle")
         let tempRoot = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("briglia-mcp-lifecycle-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
