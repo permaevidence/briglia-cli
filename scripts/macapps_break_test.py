@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Planted bugs for the macOS official-app track (toolchain plan v7.4 §26–§28: B1 detection and Browse, B2 HTML→PDF).
+"""Planted bugs for the macOS official-app track (toolchain plan v7.4 §26–§28: B1 detection and Browse, B2 HTML→PDF,
+B3 unattended install).
 
 Each mutation edits ONE source location, rebuilds incrementally, runs
 `briglia __macapps-selftest --only <group>` and requires the witness check to
@@ -24,6 +25,8 @@ ROOT = Path(__file__).resolve().parent.parent
 BIN = ROOT / ".build" / "debug" / "briglia"
 T = "TelegramConcierge/Services/ToolPacks/MacApps/"
 SPEC, DET, BROWSE, REG = T + "MacAppSpec.swift", T + "MacAppDetection.swift", T + "MacAppBrowse.swift", "TelegramConcierge/Services/MCPRegistry.swift"
+SUP, SUPPORT, INST, SRC = T + "MacAppSupervisor.swift", T + "MacAppInstallSupport.swift", T + "MacAppInstaller.swift", T + "MacAppSource.swift"
+DL = "TelegramConcierge/Services/ToolPacks/PackDownload.swift"
 CHROME, ADMIT, RENDER, WK, GROUP = (T + "ChromeHTMLPDF.swift", T + "HTMLPDFAdmission.swift", T + "HTMLPDFRender.swift",
                                     T + "WebKitPDF.swift", T + "GroupProcess.swift")
 
@@ -110,6 +113,49 @@ MUTATIONS = [
     ("Q42", "detection takes the version from the separate file read, not the validated code", "MA32", "swap during detection", DET,
      [("guard let cdhash = check.cdhash, check.bundleId == spec.bundleId, check.version == version,",
        "guard let cdhash = check.cdhash, check.bundleId == spec.bundleId,")]),
+    # B3: unattended install (§26.3)
+    ("Q70", "a declared length outside the range is accepted", "MI21", "install size", DL,
+     [("if declaredLength >= 0 && !size.admits(declaredLength) {", "if declaredLength >= 0 && size.isExact && !size.admits(declaredLength) {")]),
+    ("Q71", "bytes beyond the range do not abort", "MI22", "install size", DL,
+     [("if received > size.upper || (declared >= 0 && received > declared) {", "if size.isExact && received > size.upper {")]),
+    ("Q72", "a close-delimited body below the range counts as complete", "MI26", "install size", DL,
+     [("received == declared : received >= r.lowerBound", "received == declared : received > 0")]),
+    ("Q73", "an existing app at the target is not checked before the download", "MI10", "install conflict", SUP,
+     [("        if RuntimeFS.kind(target) != .absent {", "        if false {")]),
+    ("Q74", "the commit replaces what is at the target", "MI14", "install conflict", SUPPORT,
+     [("guard renamex_np(from, to, UInt32(RENAME_EXCL)) == 0 else {", "guard rename(from, to) == 0 else {")]),
+    ("Q75", "the disk image's signature is not checked", "MI30", "install image signature", SUP,
+     [("            if check.ok {\n                imageIdentifier = check.identifier", "            if check.ok || true {\n                imageIdentifier = check.identifier")]),
+    ("Q76", "a refusal is not recorded", "MI30", "install image signature", SUP,
+     [("            if let refusal {", "            if let refusal, false {")]),
+    ("Q77", "the strict check does not use the publisher requirement", "MI40", "install verify", SUP,
+     [("MacCodeCheck.validate(staged.path, requirement: spec.requirement, depth: .strict)",
+       'MacCodeCheck.validate(staged.path, requirement: "always", depth: .strict)')]),
+    ("Q78", "notarization is not confirmed", "MI41", "install verify", SUP,
+     [("        guard notarized.ok, notarized.cdhash == cdhash else {", "        guard notarized.cdhash != nil || true else {")]),
+    ("Q79", "a download below the security floor is installed", "MI42", "install verify", SUP,
+     [("if let floor = MacAppFloors.floor(app), MacAppVersion.compare(version, floor) == .orderedAscending {",
+       "if let floor = MacAppFloors.floor(app), MacAppVersion.compare(version, floor) == .orderedDescending {")]),
+    ("Q80", "a LibreOffice pin below the floor is downloaded", "MI54", "install libreoffice", SUP,
+     [("if let pinned = source.version, let floor = MacAppFloors.floor(id), MacAppVersion.compare(pinned, floor) == .orderedAscending {",
+       "if let pinned = source.version, let floor = MacAppFloors.floor(id), MacAppVersion.compare(pinned, floor) == .orderedDescending {")]),
+    ("Q81", "an older pin's refusal blocks a new pin", "MI53", "install libreoffice", SUP,
+     [("        if r.pinDigest != source.digest {", "        if false {")]),
+    ("Q82", "recovery leaves the dead attempt's staging folder", "MI60", "install crash", SUP,
+     [("        MacAppStaging.sweep(app: id, root: stagingRoot, keep: PackRecovery.parkedListing(ref).keepIds)\n", "")]),
+    ("Q83", "the installer does not re-detect under its lock", "MI7", "install chrome", SUP,
+     [("        if let sel = MacAppDetector.detect(id).selected {", "        if let sel = MacAppDetector.detect(id).selected, false {")]),
+    ("Q84", "concurrent needs in one assistant do not join", "MI71", "install concurrency", INST,
+     [("        if let running = inFlight[app] { return await running.value }\n", "")]),
+    ("Q85", "stale install requests are acted on", "MI81", "install requests", INST,
+     [("now.timeIntervalSince(w.at) < maxAge", "now.timeIntervalSince(w.at) < maxAge * 1000")]),
+    ("Q86", "HTML→PDF without Chrome does not ask for the install", "MI82", "install requests", RENDER,
+     [('        if requested { MacAppInstallRequests.post(.chrome, reason: "html-pdf") }\n', "")]),
+    ("Q87", "the pinned architecture is ignored", "MI55", "install libreoffice", SUP,
+     [("if let archs = source.architectures, !archs.contains(MacAppInstallPaths.architecture) {",
+       "if let archs = source.architectures, false, !archs.contains(MacAppInstallPaths.architecture) {")]),
+    ("Q88", "the chat line is announced for every ANNOUNCE line", "MI3", "install chrome", INST,
+     [("                    if !announced { announced = true; onAnnounce?() }", "                    announced = true; onAnnounce?(); onAnnounce?()")]),
 ]
 
 
