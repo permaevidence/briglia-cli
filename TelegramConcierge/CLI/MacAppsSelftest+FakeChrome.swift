@@ -217,7 +217,7 @@ extension MacAppsHarness {
             let page = group.appendingPathComponent("p.html")
             try Data("<p>hi</p>".utf8).write(to: page)
             let t0 = Date()
-            let first = ChromeHTMLPDF.render(c, input: page, output: group.appendingPathComponent("a.pdf"), deadlines: (first: 2, normal: 4))
+            let first = ChromeHTMLPDF.render(c, input: page, output: group.appendingPathComponent("a.pdf"), deadlines: (first: 2, normal: 30))
             let firstSecs = Date().timeIntervalSince(t0)
             check("MC6", "a first launch that hangs is stopped at the first-launch deadline and reported as needing a first open",
                   first == .needsFirstOpen && firstSecs < 9, "\(first) after \(firstSecs) s")
