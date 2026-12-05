@@ -59,3 +59,33 @@ struct HTMLPDFCommand: ParsableCommand {
         #endif
     }
 }
+
+/// `briglia __webkit-matrix [--fresh]`: the local WebKit isolation matrix
+/// for this machine (§27.3, §29) as JSON; `--fresh` ignores a cached record.
+/// Needs a GUI login session. Also what the proven-list CI job runs.
+struct WebKitMatrixCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "__webkit-matrix",
+        abstract: "Internal: run the WebKit network-off matrix (macOS).",
+        shouldDisplay: false
+    )
+
+    @Flag(name: .long) var fresh = false
+
+    func run() throws {
+        #if os(macOS)
+        if fresh { try? PackFS.unlinkFile(WebKitMatrix.recordURL) }
+        let r = WebKitMatrix.localAdmission(build: WebKitIsolation.build, helper: HTMLPDFRender.selfExecutable)
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.sortedKeys, .prettyPrinted, .withoutEscapingSlashes]
+        enc.dateEncodingStrategy = .iso8601
+        if let rec = try? PackFS.readJSON(WebKitMatrixRecord.self, WebKitMatrix.recordURL) {
+            print(String(decoding: try enc.encode(rec), as: UTF8.self))
+        }
+        print(r.admitted ? "ADMITTED: \(r.why)" : "NOT ADMITTED: \(r.why)")
+        if !r.admitted { throw ExitCode(1) }
+        #else
+        print("macOS only"); throw ExitCode(1)
+        #endif
+    }
+}

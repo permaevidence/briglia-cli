@@ -5,7 +5,7 @@ import Glibc
 import Darwin
 #endif
 
-/// A loopback TCP (minimal HTTP) and UDP listener that counts every
+/// A TCP (minimal HTTP) and UDP listener that counts every
 /// connection and datagram it receives. Used by the local isolation
 /// self-tests (§26.4 item 2) and their positive controls, and by selftests.
 /// Binds 127.0.0.1 only, on ports the kernel picks; never a public address.
@@ -26,27 +26,49 @@ final class LoopbackCanary {
 
     struct Counts: Equatable { var tcpAccepts: Int; var udpPackets: Int; var requests: [String] }
 
-    init() throws {
+    /// The address it listens on (`127.0.0.1` by default; `::1` or one of
+    /// the machine's own addresses for the WebKit matrix, §27.3).
+    let host: String
+
+    init(host: String = "127.0.0.1") throws {
+        self.host = host
+        let v6 = host.contains(":")
         func bound(_ type: Int32) throws -> (Int32, UInt16) {
-            let fd = socket(AF_INET, type, 0)
+            let fd = socket(v6 ? AF_INET6 : AF_INET, type, 0)
             guard fd >= 0 else { throw PackStoreError("canary socket: \(String(cString: strerror(errno)))") }
             _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+            var ok: Int32 = -1
+            if v6 {
+                var one: Int32 = 1
+                setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, socklen_t(MemoryLayout<Int32>.size))
+                var addr = sockaddr_in6()
+                #if os(macOS)
+                addr.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+                #endif
+                addr.sin6_family = sa_family_t(AF_INET6)
+                guard inet_pton(AF_INET6, host, &addr.sin6_addr) == 1 else { close(fd); throw PackStoreError("canary address \(host)") }
+                ok = withUnsafePointer(to: &addr) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size)) }
+                }
+                guard ok == 0 else { close(fd); throw PackStoreError("canary bind \(host): \(String(cString: strerror(errno)))") }
+                var out = sockaddr_in6()
+                var len = socklen_t(MemoryLayout<sockaddr_in6>.size)
+                _ = withUnsafeMutablePointer(to: &out) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &len) } }
+                return (fd, UInt16(bigEndian: out.sin6_port))
+            }
             var addr = sockaddr_in()
             #if os(macOS)
             addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
             #endif
             addr.sin_family = sa_family_t(AF_INET)
-            addr.sin_port = 0
-            addr.sin_addr.s_addr = inet_addr("127.0.0.1")
-            let ok = withUnsafePointer(to: &addr) {
+            guard inet_pton(AF_INET, host, &addr.sin_addr) == 1 else { close(fd); throw PackStoreError("canary address \(host)") }
+            ok = withUnsafePointer(to: &addr) {
                 $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
             }
-            guard ok == 0 else { close(fd); throw PackStoreError("canary bind: \(String(cString: strerror(errno)))") }
+            guard ok == 0 else { close(fd); throw PackStoreError("canary bind \(host): \(String(cString: strerror(errno)))") }
             var out = sockaddr_in()
             var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-            _ = withUnsafeMutablePointer(to: &out) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &len) }
-            }
+            _ = withUnsafeMutablePointer(to: &out) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &len) } }
             return (fd, UInt16(bigEndian: out.sin_port))
         }
         (tcpFd, tcpPort) = try bound(SOCK_STREAM)
@@ -54,6 +76,9 @@ final class LoopbackCanary {
         guard listen(tcpFd, 64) == 0 else { close(tcpFd); close(udpFd); throw PackStoreError("canary listen failed") }
         start()
     }
+
+    /// `http://host:port` with IPv6 brackets.
+    var origin: String { host.contains(":") ? "http://[\(host)]:\(tcpPort)" : "http://\(host):\(tcpPort)" }
 
     private func start() {
         let t = Thread { [weak self] in self?.acceptLoop() }
@@ -88,6 +113,12 @@ final class LoopbackCanary {
         let text = String(decoding: buf[0..<got], as: UTF8.self)
         if let line = text.components(separatedBy: "\r\n").first, !line.isEmpty {
             lock.lock(); requestLines.append(line); lock.unlock()
+        }
+        let path = text.split(separator: " ").dropFirst().first.map(String.init) ?? "/"
+        if path.hasPrefix("/redir"), !path.hasPrefix("/redirected") {
+            let r = "HTTP/1.1 302 Found\r\nLocation: /redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            _ = r.withCString { send(c, $0, strlen($0), 0) }
+            return
         }
         let header = "HTTP/1.1 200 OK\r\nContent-Type: \(contentType)\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
         let reply = Data(header.utf8) + body
