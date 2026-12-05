@@ -168,6 +168,34 @@ extension MenuSelftestContext {
               ok(a1) && calls(d1) == ["update", "install -y pandoc"] && tools(m1)["complete"] as? Bool == true && tools(m1)["error"] == nil,
               "\(calls(d1)) \(tools(m1))")
 
+        // Toolchain M3 (round 1, R1): Layer 1 the doctor never reports keeps the
+        // tools step open and is installed by the one sudo step, end to end.
+        do {
+            let d = fakeDir(update: 0, install: 0)
+            let w = world()
+            var e = env(w, linux: true)
+            let installed = d.appendingPathComponent("installed").path
+            e.toolchainStatus = {
+                var s = ToolchainService.DesktopStatus(doctorRan: true, missing: [], libreOffice: true, mandatoryMissing: [])
+                if !FileManager.default.fileExists(atPath: installed) { s.layerOneMissing = ["zip", "xz"] }
+                return s
+            }
+            e.quick.toolchainJobs = { st in
+                QuickSetupEnvironment.linuxSystemJobs(st, manager: "apt-get", managerPath: d.appendingPathComponent("apt-get").path,
+                                                      sudo: d.appendingPathComponent("sudo").path, venv: nil)
+                    .map { var j = $0; j.mode = .detached; return j }
+            }
+            let m = MenuWorkflow(env: e, runner: SetupJobRunner(secrets: [:]))
+            m.now = { w.clock }
+            await m.start(); await m.settle()
+            let before = tools(m)
+            let a = await act(m, ["action": "tools_install"])
+            check("Layer 1 (menu, M3): zip and xz missing with the doctor content → not complete, listed, installed by the one sudo step, then complete",
+                  before["complete"] as? Bool == false && (before["missing"] as? [String]) == ["zip", "xz"]
+                  && ok(a) && calls(d) == ["update", "install -y zip xz-utils"] && tools(m)["complete"] as? Bool == true,
+                  "\(before) \(calls(d)) \(tools(m))")
+        }
+
         let d2 = fakeDir(update: 100, install: 0)
         let m2 = await workflow(d2)
         _ = await act(m2, ["action": "tools_install"])
@@ -324,11 +352,10 @@ extension MenuSelftestContext {
         #if os(Linux)
         if let manager = ToolchainService.linuxPackageManager(), let sudo = PlatformBinary.find("sudo"),
            let path = PlatformBinary.find(manager.name) {
-            let saved = QuickSetupEnvironment.venvPackageNeeded, savedLayer = QuickSetupEnvironment.linuxLayerOneMissing
+            let saved = QuickSetupEnvironment.venvPackageNeeded
             QuickSetupEnvironment.venvPackageNeeded = { nil }
-            QuickSetupEnvironment.linuxLayerOneMissing = { [] }      // Layer 1 complete on this row (toolchain M3)
             let jobs = QuickSetupEnvironment.defaultToolchainJobs(.init(doctorRan: true, missing: ["pandoc"], libreOffice: true, mandatoryMissing: ["pandoc"]))
-            QuickSetupEnvironment.venvPackageNeeded = saved; QuickSetupEnvironment.linuxLayerOneMissing = savedLayer
+            QuickSetupEnvironment.venvPackageNeeded = saved
             let pandoc = LinuxPackageMap.package("pandoc", manager: manager.name)
             var expected: [[String]] = []
             if manager.name == "apt-get" { expected.append([sudo, path, "update"]) }
@@ -340,9 +367,6 @@ extension MenuSelftestContext {
         }
         #else
         if ToolchainService.brewPath() != nil {
-            let savedSetup = QuickSetupEnvironment.setupPacksMissing
-            QuickSetupEnvironment.setupPacksMissing = { [] }         // Briglia's packs ready on this row (toolchain M3)
-            defer { QuickSetupEnvironment.setupPacksMissing = savedSetup }
             let jobs = QuickSetupEnvironment.defaultToolchainJobs(.init(doctorRan: true, missing: ["pandoc"], libreOffice: false, mandatoryMissing: ["pandoc"]))
             check("apt refresh: macOS unchanged — brew jobs only, nothing best effort, no update step",
                   jobs.map(\.label) == ["brew install pandoc", "brew install --cask libreoffice"] && !jobs.contains { $0.bestEffort }, "\(jobs.map(\.label))")

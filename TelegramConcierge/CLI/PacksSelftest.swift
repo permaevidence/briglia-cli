@@ -59,6 +59,17 @@ struct PacksSelftest: ParsableCommand {
                            "BRIGLIA_PACK_TEST_MACAPPS", "BRIGLIA_PACK_TEST_NO_GUI", "BRIGLIA_PACK_TEST_WEBKIT_HANG",
                            "BRIGLIA_PACK_TEST_WEBKIT_WATCHDOG"]
 
+    #if os(macOS)
+    /// A stall hook that is installed runs only in development builds.
+    static func stallHooksHonoured() -> Bool {
+        let flag = AVAudioExtractor.SendableBox(NSLock())
+        nonisolated(unsafe) var ran = false
+        AVAudioExtractor.testStallSync = { _ in flag.value.lock(); ran = true; flag.value.unlock() }
+        AVAudioExtractor.stallSync("read")
+        return ran
+    }
+    #endif
+
     /// Seams that are honoured for `version`, given each one set to "1".
     static func honouredSeams(version: String) -> [String] {
         seamKeys.filter { PackSeams.env($0, environment: [$0: "1"], version: version) != nil }
@@ -87,6 +98,12 @@ struct PacksSelftest: ParsableCommand {
         GitCheckpointTracker.cltProbe = PackCLT.Probe(developerDir: "/nonexistent-briglia-dev", readLink: { _ in nil }, isRegularExecutable: { _ in true })
         if GitCheckpointTracker.gitExecutable() != PackCLT.developerGit(.live) { bad.append("the git checkpoints' developer-tools probe override is honoured") }
         GitCheckpointTracker.cltProbe = nil
+        // M3: the AVFoundation extraction's stall hooks.
+        AVAudioExtractor.testStallSync = { _ in }
+        AVAudioExtractor.testStall = { _ in }
+        let hooked = Self.stallHooksHonoured()
+        AVAudioExtractor.testStallSync = nil; AVAudioExtractor.testStall = nil
+        if hooked { bad.append("the AVFoundation extraction's stall hooks are honoured") }
         PackProcessTable.forceNonAtomicForTests = true
         if !PackProcessTable.snapshotIsAtomic { bad.append("the non-atomic table switch is honoured") }
         PackProcessTable.forceNonAtomicForTests = false

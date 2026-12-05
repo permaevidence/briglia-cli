@@ -257,6 +257,31 @@ extension PacksHarness {
         var timedOut = false
         if case .failure(let e) = run(caf, .wav, timeout: 0) { timedOut = e.fields["error"]?.contains("did not finish") == true }
         check("TM17", "AVFoundation: an extraction past its deadline stops and reports it", timedOut)
+        // One deadline from track loading to the writer's finalisation (round 1, R4): a stalled stage ends at the deadline.
+        defer { AVAudioExtractor.testStall = nil; AVAudioExtractor.testStallSync = nil }
+        var rows: [String] = []
+        var allOK = true
+        for stage in ["load", "read", "finish"] {
+            if stage == "read" {
+                AVAudioExtractor.testStall = nil
+                AVAudioExtractor.testStallSync = { s in if s == "read" { usleep(4_000_000) } }
+            } else {
+                AVAudioExtractor.testStallSync = nil
+                AVAudioExtractor.testStall = { s in if s == stage { try? await Task.sleep(nanoseconds: 6_000_000_000) } }
+            }
+            let t0 = Date()
+            let r = run(caf, .m4a, timeout: 1)
+            let secs = Date().timeIntervalSince(t0)
+            var late = false
+            if case .failure(let e) = r { late = e.fields["error"]?.contains("did not finish within 1 s") == true }
+            if !late || secs > 2.5 { allOK = false }
+            rows.append("\(stage): late \(late) \(String(format: "%.1f", secs)) s")
+        }
+        AVAudioExtractor.testStall = nil; AVAudioExtractor.testStallSync = nil
+        usleep(4_500_000)          // the stalled read finishes; nothing may be written after the deadline
+        let after = ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []).filter { $0.hasPrefix("out-") }.count
+        check("TM39", "AVFoundation: a stalled track load, sample read or finalisation ends at the deadline with no output left",
+              allOK && after == 4, rows.joined(separator: "; ") + " outputs \(after)")
     }
     #endif
 
@@ -366,51 +391,84 @@ extension PacksHarness {
         check("TM25", "Layer 1: a missing distribution tool's report carries the exact command for the user",
               rep.cause == .missing_system_tool && rep.userMustAct && rep.userAction?.contains("`sudo apt-get install -y ffmpeg`") == true
               && none.userAction?.contains("package manager") == true, "\(String(describing: rep.userAction))")
-        #if os(Linux)
-        if let manager = ToolchainService.linuxPackageManager(), let sudo = PlatformBinary.find("sudo"), let path = PlatformBinary.find(manager.name) {
-            let saved = QuickSetupEnvironment.linuxLayerOneMissing, savedVenv = QuickSetupEnvironment.venvPackageNeeded
-            QuickSetupEnvironment.linuxLayerOneMissing = { ["imagemagick", "zip", "xz"] }
-            QuickSetupEnvironment.venvPackageNeeded = { nil }
-            defer { QuickSetupEnvironment.linuxLayerOneMissing = saved; QuickSetupEnvironment.venvPackageNeeded = savedVenv }
-            let jobs = QuickSetupEnvironment.defaultToolchainJobs(.init(doctorRan: true, missing: [], libreOffice: true, mandatoryMissing: []))
-            let install = jobs.last
-            let want = [sudo] + M.installCommand(manager: manager.name, managerPath: path,
-                                                 packages: ["imagemagick", "zip", "xz"].map { M.package($0, manager: manager.name) })
-            check("TM26", "Layer 1 (Linux setup): ImageMagick, zip and xz the doctor never reported go into the one sudo step",
-                  install?.command == want && install?.mode == .terminalHandoff, "\(jobs.map(\.command))")
-        } else {
-            check("TM26", "Layer 1 (Linux setup): no package manager and sudo on this host (row skipped)", true)
+        // The one sudo step from the status (pure, every platform; the menu's end-to-end case is in the menu suite).
+        var st = ToolchainService.DesktopStatus(doctorRan: true, missing: ["pdftoppm"], libreOffice: true, mandatoryMissing: ["pdftoppm"])
+        st.layerOneMissing = ["imagemagick", "zip", "xz"]
+        let jobs = QuickSetupEnvironment.linuxSystemJobs(st, manager: "apt-get", managerPath: "/usr/bin/apt-get", sudo: "/usr/bin/sudo", venv: nil)
+        check("TM26", "Layer 1 (Linux setup): ImageMagick, zip and xz the doctor never reported join poppler in the one sudo step",
+              jobs.last?.command == ["/usr/bin/sudo", "/usr/bin/apt-get", "install", "-y", "imagemagick", "zip", "xz-utils", "poppler-utils"]
+              && jobs.last?.mode == .terminalHandoff, "\(jobs.map(\.command))")
+        var full = ToolchainService.DesktopStatus(doctorRan: true, missing: [], libreOffice: true, mandatoryMissing: [])
+        let completeBefore = full.complete
+        full.layerOneMissing = ["zip"]
+        let layerOpen = full.complete
+        full.layerOneMissing = []; full.packsMissing = ["ffmpeg"]
+        check("TM34", "setup status: Layer 1 or a Briglia pack still missing keeps the tools step open and is listed",
+              completeBefore && !layerOpen && !full.complete && full.allMissing == ["ffmpeg"])
+        // An archive tool missing while a pack installs (round 1, R5): this manager's line, and installing that pack again.
+        try withServer { s in
+            use([try toolPin("needs-tar", server: s)])
+            let r = try install("needs-tar", env: ["BRIGLIA_PACK_TEST_MISSING_TOOL": "tar,unzip,ditto,gzip"])
+            let rep = r.report
+            #if os(Linux)
+            let manager = LinuxPackageMap.detectManager()
+            let lineOK = manager == nil ? rep?.userAction?.contains("package manager") == true
+                : rep?.userAction?.contains("`sudo \(manager!) ") == true && rep?.userAction?.contains("tar") == true
+            let actionOK = lineOK && rep?.userAction?.contains("briglia-toolchain install needs-tar") == true
+                && rep?.nextActions == ["briglia-toolchain install needs-tar"] && rep?.userMustAct == true
+                && PackRecipeFailure.missingToolAction("xz", pack: "fonts", manager: "dnf")?.contains("`sudo dnf install -y xz`") == true
+                && PackRecipeFailure.missingToolAction("xz", pack: "fonts", manager: "apt-get")?.contains("`sudo apt-get install -y xz-utils`") == true
+            #else
+            let actionOK = rep?.userAction == nil && rep?.nextActions == ["briglia-toolchain status needs-tar"]
+                && PackRecipeFailure.missingToolAction("xz", pack: "fonts", manager: "dnf") == nil
+            #endif
+            check("TM36", "a missing archive tool: Linux reports this computer's install line and `briglia-toolchain install <pack>` (never an apt line on dnf/pacman)",
+                  r.outcome == .failed && rep?.cause == .missing_system_tool && actionOK, outcome(r) + " \(String(describing: rep?.userAction)) \(rep?.nextActions ?? [])")
         }
-        #else
-        check("TM26", "Layer 1 (Linux setup): Linux only", true)
-        #endif
     }
 
     // MARK: setup and start-up: Layer 1 and the setup layer from packs
 
     private func runM3Setup() throws {
         #if os(macOS)
-        let saved = QuickSetupEnvironment.setupPacksMissing
-        let real = saved()
-        QuickSetupEnvironment.setupPacksMissing = { ["ffmpeg", "ripgrep"] }
-        let jobs = QuickSetupEnvironment.setupPackJobs()
-        QuickSetupEnvironment.setupPacksMissing = saved
+        let jobs = QuickSetupEnvironment.setupPackJobs(["ffmpeg", "ripgrep"])
         check("TM27", "setup (macOS): each missing setup-layer pack is one detached `briglia toolchain install <pack>` (no Homebrew, no password)",
               jobs.map { Array($0.command.suffix(3)) } == [["toolchain", "install", "ffmpeg"], ["toolchain", "install", "ripgrep"]]
               && jobs.allSatisfy { $0.mode == .detached }, "\(jobs.map(\.command))")
+        let real = ToolchainService.setupPacksMissing()
         check("TM28", "setup (macOS): on an empty store ffmpeg and ripgrep are missing; fonts comes with ffmpeg and python has its own job",
               Set(real) == ["ffmpeg", "ripgrep"], "\(real)")
         let savedApplies = QuickSetupEnvironment.packApplies, savedPy = QuickSetupEnvironment.packPythonApplies
-        QuickSetupEnvironment.setupPacksMissing = { [] }
         QuickSetupEnvironment.packPythonApplies = { false }
-        defer { QuickSetupEnvironment.setupPacksMissing = saved; QuickSetupEnvironment.packApplies = savedApplies; QuickSetupEnvironment.packPythonApplies = savedPy }
-        let status = ToolchainService.DesktopStatus(doctorRan: true, missing: ["ffmpeg"], libreOffice: true, mandatoryMissing: ["ffmpeg"])
+        defer { QuickSetupEnvironment.packApplies = savedApplies; QuickSetupEnvironment.packPythonApplies = savedPy }
+        var status = ToolchainService.DesktopStatus(doctorRan: true, missing: ["ffmpeg"], libreOffice: true, mandatoryMissing: ["ffmpeg"])
+        status.packsMissing = ["ffmpeg"]
         let withPack = QuickSetupEnvironment.defaultToolchainJobs(status).map(\.label)
         QuickSetupEnvironment.packApplies = { _ in false }
+        status.packsMissing = []
         let withoutPack = QuickSetupEnvironment.defaultToolchainJobs(status).map(\.label)
         let brew = ToolchainService.brewPath() != nil
-        check("TM29", "setup (macOS): no `brew install ffmpeg` where Briglia's ffmpeg pack exists",
-              !withPack.contains("brew install ffmpeg") && (!brew || withoutPack.contains("brew install ffmpeg")), "\(withPack) \(withoutPack)")
+        check("TM29", "setup (macOS): Briglia's ffmpeg pack is installed instead of `brew install ffmpeg` where the pack exists",
+              withPack.first == "briglia toolchain install ffmpeg" && !withPack.contains("brew install ffmpeg")
+              && (!brew || withoutPack.contains("brew install ffmpeg")), "\(withPack) \(withoutPack)")
+        // The full wizard and the menu's per-entry install (round 1, R2): ffmpeg/ffprobe go to the pack, never Homebrew.
+        let savedInstaller = ToolchainService.packInstaller
+        let asked = PacksStatusBox2<[String]>(); asked.value = []
+        ToolchainService.packInstaller = { pack in asked.value?.append(pack); return 0 }
+        defer { ToolchainService.packInstaller = savedInstaller }
+        let sem = DispatchSemaphore(value: 0)
+        let res = PacksStatusBox2<[String?]>()
+        Task {
+            var r: [String?] = []
+            for name in ["ffprobe", "ffmpeg"] {
+                r.append(await ToolchainService.install(.init(name: name, kind: "binary", install: "brew install ffmpeg", impact: ""), pipBreakSystemPackages: false))
+            }
+            res.value = r; sem.signal()
+        }
+        sem.wait()
+        check("TM35", "setup (macOS): a doctor entry for ffmpeg or ffprobe installs Briglia's ffmpeg pack (never Homebrew's)",
+              asked.value == ["ffmpeg", "ffmpeg"] && res.value?.allSatisfy { $0 == nil } == true
+              && ToolchainService.privatePack(for: "pandoc") == nil, "\(String(describing: asked.value)) \(String(describing: res.value))")
         #else
         check("TM27", "setup (macOS): macOS only", true)
         #endif
@@ -438,11 +496,11 @@ extension PacksHarness {
         check("TM31", "selftest child: its exit status, or 128 + the signal that ended it",
               SelftestChild.run("/bin/sh", ["-c", "exit 7"], env: [:]) == 7 && SelftestChild.run("/bin/sh", ["-c", "kill -9 $$"], env: [:]) == 137)
         let pidFile = group.appendingPathComponent("child.pid").path
-        func scenario(_ sig: Int32) throws -> (parentStatus: Int32, childGone: Bool, groupLeader: Bool) {
+        func scenario(_ sig: Int32, mode: String = "plain") throws -> (parentStatus: Int32, childGone: Bool, groupLeader: Bool) {
             unlink(pidFile)
             let p = Process()
             p.executableURL = URL(fileURLWithPath: selfPath)
-            p.arguments = ["__packs-selftest", "--op", "m3-parent", "--pack", pidFile]
+            p.arguments = ["__packs-selftest", "--op", "m3-parent", "--pack", "\(mode):\(pidFile)"]
             var env = try childEnv()
             env.removeValue(forKey: SelftestChild.parentKey)
             p.environment = env
@@ -467,6 +525,16 @@ extension PacksHarness {
         let termed = try scenario(SIGTERM)
         check("TM33", "selftest child: a SIGTERM to the parent stops the child's group first; the parent then exits 143",
               termed.childGone && termed.parentStatus == 143, "\(termed)")
+        let late = try scenario(SIGKILL, mode: "late")
+        check("TM37", "selftest child: a parent that dies before the child starts watching still stops the child",
+              late.childGone, "\(late)")
+        unlink(pidFile + ".desc")
+        let trap = try scenario(SIGKILL, mode: "trap")
+        let desc = Int32((try? String(contentsOfFile: pidFile + ".desc", encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") ?? 0
+        let descGone = desc > 0 && waitFor(8) { kill(desc, 0) != 0 && errno == ESRCH }
+        if !descGone && desc > 0 { kill(desc, SIGKILL) }
+        check("TM38", "selftest child: a same-group descendant that ignores TERM is stopped too (the child survives its own TERM to send the KILL)",
+              trap.childGone && descGone, "\(trap) desc \(desc) gone \(descGone)")
     }
 }
 
@@ -474,16 +542,35 @@ extension PacksHarness {
 final class PacksStatusBox2<T>: @unchecked Sendable { var value: T? }
 
 extension PacksSelftestOps {
-    /// `--op m3-parent --pack <pidfile>`: runs `m3-child` through SelftestChild.
-    static func m3Parent(_ pidFile: String) -> Never {
+    /// `--op m3-parent --pack <mode>:<pidfile>`: runs `m3-child` (mode
+    /// `plain`, `late` or `trap`) through SelftestChild.
+    static func m3Parent(_ arg: String) -> Never {
         let me = URL(fileURLWithPath: ProcessInfo.processInfo.arguments[0]).path
-        exit(SelftestChild.run(me, ["__packs-selftest", "--op", "m3-child", "--pack", pidFile], env: ProcessInfo.processInfo.environment))
+        exit(SelftestChild.run(me, ["__packs-selftest", "--op", "m3-child", "--pack", arg], env: ProcessInfo.processInfo.environment))
     }
 
-    /// `--op m3-child --pack <pidfile>`: watches its parent, records its pid, waits.
-    static func m3Child(_ pidFile: String) -> Never {
-        SelftestChild.watchParent()
-        try? Data("\(getpid())\n".utf8).write(to: URL(fileURLWithPath: pidFile))
+    /// `--op m3-child --pack <mode>:<pidfile>`: records its pid, watches its
+    /// parent (mode `late`: only 2 s later, after the parent may be gone;
+    /// mode `trap`: also starts a same-group descendant that ignores TERM,
+    /// whose pid goes to `<pidfile>.desc`), then waits.
+    static func m3Child(_ arg: String) -> Never {
+        let mode = arg.split(separator: ":", maxSplits: 1).first.map(String.init) ?? "plain"
+        let pidFile = String(arg.dropFirst(mode.count + 1))
+        if mode == "late" {
+            try? Data("\(getpid())\n".utf8).write(to: URL(fileURLWithPath: pidFile))
+            usleep(2_000_000)
+            SelftestChild.watchParent()
+        } else {
+            SelftestChild.watchParent()
+            if mode == "trap" {
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: "/bin/sh")
+                p.arguments = ["-c", "trap '' TERM; echo $$ > '\(pidFile).desc'; while :; do sleep 1; done"]
+                try? p.run()
+                for _ in 0..<50 where !FileManager.default.fileExists(atPath: pidFile + ".desc") { usleep(100_000) }
+            }
+            try? Data("\(getpid())\n".utf8).write(to: URL(fileURLWithPath: pidFile))
+        }
         for _ in 0..<600 { usleep(100_000) }
         exit(0)
     }
