@@ -515,7 +515,7 @@ BREAKS = [
 ]
 if sys.platform.startswith("linux"):
     BREAKS.append(("M154 the menu's apt job leaves out python3.X-venv", "qs:18.", T + "CLI/QuickSetup/QuickSetupEnvironment.swift",
-                   "+ (venv.map { [$0] } ?? [])", "+ []"))
+                   "        if let venv { packages.append(venv) }\n", "\n"))
 
 
 def run(cmd, cwd, timeout=None, env=None):
