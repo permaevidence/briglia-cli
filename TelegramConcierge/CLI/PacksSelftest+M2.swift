@@ -167,6 +167,7 @@ extension PacksHarness {
                 (["-m", "venv", "x"], ["x"]), (["-mvenv", "x"], ["x"]), (["-I", "-m", "venv", "--clear", "a", "b"], ["a", "b"]),
                 (["-X", "dev", "-m", "venv", "x"], ["x"]), (["-Xdev", "-W", "ignore", "-m", "venv", "--prompt", "p", "x"], ["x"]),
                 (["-c", "import venv"], nil), (["script.py", "-m", "venv", "x"], nil), (["-m", "pip", "install", "x"], nil),
+                (["-c", "pass", "-m", "venv", "x"], nil), (["-cpass", "-m", "venv", "x"], nil),
                 (["-Im", "venv", "y"], ["y"]), (["-m", "venv", "--prompt=p", "--without-pip", "z"], ["z"]), ([], nil), (["-m"], nil),
             ]
             let bad = cases.filter { PythonPack.venvTargets($0.0) != $0.1 }.map { "\($0.0) → \(String(describing: PythonPack.venvTargets($0.0)))" }
@@ -301,8 +302,9 @@ extension PacksHarness {
                 }
                 use([fx.pin])
                 let r = try install(PythonPack.id)
-                check("TP21", "wheels: a wheel whose name is not a plain file name is refused before any download",
-                      r.outcome == .failed && s.hits("/cpython.tar.gz") == 0, outcome(r))
+                check("TP21", "wheels: a wheel whose name is not a plain file name is refused as such, before any download",
+                      r.outcome == .failed && r.report?.details["reason"]?.contains("not a plain wheel file name") == true
+                      && s.hits("/cpython.tar.gz") == 0, outcome(r))
             }
             try withServer { s in
                 let fx = try pythonPin(server: s)
@@ -457,13 +459,14 @@ extension PacksHarness {
                       && withDataRoot(child) { PythonPack.legacyRetiredAt() } == nil)
                 let r = try install(PythonPack.id)
                 let first = withDataRoot(child) { PythonPack.retireLegacyIfPackReady(table) }
+                let markedByFirst = withDataRoot(child) { RuntimeFS.kind(PythonPack.setupLayerMarker.path) != .absent }
                 let again = withDataRoot(child) { PythonPack.retireLegacyIfPackReady(table) }
                 let at = withDataRoot(child) { PythonPack.legacyRetiredAt() }
                 check("TP52", "migration: the complete pack retires the venv once (a timestamp in its receipt), deleting nothing",
                       r.outcome == .installed && first == .retired && again == .alreadyRetired && at != nil
                       && withDataRoot(child) { RuntimeFS.kind(RuntimePaths.versions(.python).path) == .directory }, "\(first) \(again)")
                 check("TP52b", "migration: retirement records the setup intent, so removing the venv later never stops setup-layer convergence",
-                      withDataRoot(child) { RuntimeFS.kind(PythonPack.setupLayerMarker.path) != .absent })
+                      markedByFirst && withDataRoot(child) { RuntimeFS.kind(PythonPack.setupLayerMarker.path) != .absent })
                 if case .refuse = withDataRoot(child, { PythonRuntime.execDecision() }) {
                     check("TP52c", "migration: the leased venv decision refuses a retired venv", true)
                 } else { check("TP52c", "migration: the leased venv decision refuses a retired venv", false) }
@@ -542,6 +545,8 @@ extension PacksHarness {
                 let a = try runTool(l, ["hello"])
                 check("TP58", "bridge: a retired venv never serves again (the launcher reports instead)",
                       a.status != 0 && !a.out.contains("legacy-python"), a.out + a.err)
+                check("TP58b", "bridge: a retired venv is no longer offered as the bridge (the decision the launcher and status share)",
+                      withDataRoot(child) { !PythonPack.legacyBridgeAllowed() && PythonPack.legacyPresent() })
             }
         }
     }
