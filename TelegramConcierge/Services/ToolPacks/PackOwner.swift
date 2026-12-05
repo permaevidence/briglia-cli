@@ -317,14 +317,18 @@ final class PackOwner: @unchecked Sendable {
             }
         }
         var activity: NSObjectProtocol?
+        #if os(macOS)
         if artifactBytes(job.pack) >= Self.keepAwakeBytes {
             activity = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled, .userInitiated],
                                                              reason: "Briglia is downloading \(table.pin(job.pack)?.names["en"] ?? job.pack)")
         }
+        #endif
         lock.lock(); job.phase = "download"; lock.unlock()
         let r = PackInstaller.ensure(job.pack, table: table, retryRefusal: job.retryRefusal, binary: binary, environment: environment,
                                      onProgress: { [weak self] _, p in self?.progress(job, p) })
+        #if os(macOS)
         if let activity { ProcessInfo.processInfo.endActivity(activity) }
+        #endif
         finish(job, r)
     }
 
