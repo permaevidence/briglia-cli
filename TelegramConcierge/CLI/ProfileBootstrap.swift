@@ -76,6 +76,10 @@ enum ProfileBootstrap {
         case "upgrade", "update":
             return "Updates are installed for the whole computer from the default assistant: run `briglia upgrade` without --profile."
         case "toolchain":
+            // Tool packs live in one store shared by every assistant (toolchain
+            // plan §4.1): `toolchain <verb> <pack>` is fine from any profile.
+            if arguments.count >= 3 || (arguments.count == 2 && ["fix", "wait", "retry"].contains(arguments[1])) { return nil }
+            if arguments.count >= 2, arguments.dropFirst().contains(where: { $0 == "--packs" || $0 == "--json" }) { return nil }
             return "The phone toolchain belongs to the default assistant; run `briglia toolchain …` without --profile."
         case "migrate", "__migrate-run", "__migrate-probe", "__migrate-gate":
             return "Migrations run only for the default assistant; run the command without --profile."

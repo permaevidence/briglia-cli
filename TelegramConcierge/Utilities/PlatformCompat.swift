@@ -67,7 +67,9 @@ enum PlatformBinary {
             "/usr/bin/\(name)",
             "\(NSHomeDirectory())/.local/bin/\(name)",
         ]
-        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+        // Briglia's own placeholder and hint scripts (toolchain plan §6.6,
+        // §6.7) only print a line: they are never the tool.
+        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) && !PackLaunchers.isLineScript($0) }
     }
 
     /// Run a binary synchronously, capturing stdout. Returns nil on launch

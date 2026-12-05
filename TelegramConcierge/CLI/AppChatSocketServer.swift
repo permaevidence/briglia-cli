@@ -638,6 +638,15 @@ final class AppChatSocketServer {
             if let ref { event["ref"] = ref }
             client.send(event)
 
+        // Tool packs (toolchain plan §6.4): launchers, `briglia-toolchain`
+        // and the terminal install ask this assistant's pack owner. Answered
+        // at once; the install runs on its own thread.
+        case "pack_request", "pack_status", "pack_invalidate":
+            var event = PackOwnerSocket.handle(type, object)
+            event["type"] = "pack_result"
+            if let ref { event["ref"] = ref }
+            client.send(event)
+
         case "ping":
             var event: [String: Any] = ["type": "pong"]
             if let ref { event["ref"] = ref }

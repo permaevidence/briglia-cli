@@ -31,6 +31,9 @@ struct AdaCLI: AsyncParsableCommand {
             switch CommandLine.arguments[1] {
             case "__pack-supervise": PackSupervisor.main(Array(CommandLine.arguments.dropFirst(2)))
             case "__pack-gate": PackGate.main(Array(CommandLine.arguments.dropFirst(2)))
+            // Launchers (§6.5): pack commands and `briglia-toolchain`.
+            case "__pack-run": PackRun.main(Array(CommandLine.arguments.dropFirst(2)))
+            case "__pack-toolchain": PackToolchainCLI.launcherMain(Array(CommandLine.arguments.dropFirst(2)))
             default: break
             }
         }

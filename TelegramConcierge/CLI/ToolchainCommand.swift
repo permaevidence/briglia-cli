@@ -9,14 +9,56 @@ struct ToolchainCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "toolchain",
         abstract: "Media/document tools on the userdata partition (no root, OTA-safe).",
-        subcommands: [Status.self, Install.self, Upgrade.self, Remove.self],
+        subcommands: [Status.self, Install.self, Upgrade.self, Remove.self, Fix.self, Wait.self, Retry.self],
         defaultSubcommand: Status.self)
+
+    /// Tool packs (private toolchain plan §7.2): `briglia toolchain <verb>
+    /// <pack>`, the same verbs as the `briglia-toolchain` launcher. Without
+    /// a pack argument the older userdata toolchain commands run as before.
+    static func runPacks(_ args: [String]) throws {
+        guard PackPlatform.current != nil else {
+            print("Tool packs are not available on this platform; `briglia toolchain status|install|upgrade|remove` without a pack works as before.")
+            throw ExitCode(PackRun.exitFailure)
+        }
+        let code = PackToolchainCLI.run(args, table: PackPinTable.compiled, emit: { print($0) })
+        if code != 0 { throw ExitCode(code) }
+    }
+
+    struct Fix: ParsableCommand {
+        static let configuration = CommandConfiguration(
+            commandName: "fix", abstract: "Check every file of a tool pack against its fingerprint; reinstall a damaged one.")
+        @Argument(help: "Pack ID, e.g. ripgrep") var pack: String
+        func run() throws { try ToolchainCommand.runPacks(["fix", pack]) }
+    }
+
+    struct Wait: ParsableCommand {
+        static let configuration = CommandConfiguration(
+            commandName: "wait", abstract: "Wait until a tool pack that is installing is ready (never downloads).")
+        @Argument(help: "Pack ID") var pack: String
+        @Option(name: .long, help: "Seconds to wait (default 100).") var timeout: Int = 100
+        func run() throws { try ToolchainCommand.runPacks(["wait", pack, "--timeout", "\(timeout)"]) }
+    }
+
+    struct Retry: ParsableCommand {
+        static let configuration = CommandConfiguration(
+            commandName: "retry", abstract: "Clear a refused download of a tool pack and make one verified attempt.")
+        @Argument(help: "Pack ID") var pack: String
+        func run() throws { try ToolchainCommand.runPacks(["retry", pack]) }
+    }
 
     struct Status: ParsableCommand {
         static let configuration = CommandConfiguration(
             commandName: "status", abstract: "Show which tools are available and from where.")
 
+        @Argument(help: "A tool pack ID (tool packs: `briglia toolchain status --packs`).") var pack: String?
+        @Flag(name: .long, help: "Show Briglia's tool packs.") var packs = false
+        @Flag(name: .long, help: "Tool packs as JSON.") var json = false
+
         func run() throws {
+            if pack != nil || packs || json {
+                try ToolchainCommand.runPacks(["status"] + (pack.map { [$0] } ?? []) + (json ? ["--json"] : []))
+                return
+            }
             try AssistantProfile.requireDefault(AssistantProfile.toolchainMessage)
             let rows = UserdataToolchain.status()
             print("Media toolchain:")
@@ -48,7 +90,9 @@ struct ToolchainCommand: AsyncParsableCommand {
     struct Install: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
             commandName: "install",
-            abstract: "Install the missing tools into a userdata prefix (no sudo).")
+            abstract: "Install the missing tools into a userdata prefix (no sudo), or one tool pack.")
+
+        @Argument(help: "A tool pack ID: install it (the running Briglia downloads it, or this window does).") var pack: String?
 
         @Flag(name: .customLong("pandoc"),
               help: "Also install pandoc (document generation, ~150 MB).")
@@ -59,6 +103,10 @@ struct ToolchainCommand: AsyncParsableCommand {
         var includeLibreOffice = false
 
         func run() async throws {
+            if let pack {
+                try ToolchainCommand.runPacks(["install", pack])
+                return
+            }
             try AssistantProfile.requireDefault(AssistantProfile.toolchainMessage)
             try IdentityMigration.gateMutatingEntry()
             let report = await Task.detached(priority: .userInitiated) {
@@ -112,9 +160,16 @@ struct ToolchainCommand: AsyncParsableCommand {
     struct Remove: ParsableCommand {
         static let configuration = CommandConfiguration(
             commandName: "remove",
-            abstract: "Remove the userdata prefix and every wrapper Briglia created.")
+            abstract: "Remove the userdata prefix and every wrapper Briglia created, or a tool pack's versions.")
+
+        @Argument(help: "A tool pack ID: remove its versions (all, or only old ones with --old).") var pack: String?
+        @Flag(name: .long, help: "With a pack: only versions nothing uses any more.") var old = false
 
         func run() throws {
+            if let pack {
+                try ToolchainCommand.runPacks(["remove", pack] + (old ? ["--old"] : []))
+                return
+            }
             try AssistantProfile.requireDefault(AssistantProfile.toolchainMessage)
             try IdentityMigration.gateMutatingEntry()
             let result = UserdataToolchain.removeAll()

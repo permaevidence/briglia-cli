@@ -1,0 +1,253 @@
+{
+  "format": 1,
+  "comment": "Source of truth for the private toolchain pins (plan §5.1). Edit the hand-kept fields, then run `scripts/toolchain_pins.py --bump <pack>` (downloads, cross-checks upstream, records sizes and members) and `--generate`. CI runs `--check`.",
+  "packs": [
+    {
+      "id": "ripgrep",
+      "version": "16.0.0",
+      "names": {
+        "en": "Fast text search (ripgrep)",
+        "it": "Ricerca veloce nel testo (ripgrep)"
+      },
+      "licence": "MIT OR Unlicense",
+      "layer": "setup",
+      "scope": "load",
+      "exposure": "untrusted-input",
+      "dependsOn": [],
+      "selfTest": {
+        "timeoutSeconds": 10,
+        "steps": [
+          {
+            "argv": [
+              "rg",
+              "--version"
+            ],
+            "stdoutContains": [
+              "ripgrep 16.0.0"
+            ]
+          },
+          {
+            "argv": [
+              "rg",
+              "--no-config",
+              "-o",
+              "unencumbered",
+              "{gen}/UNLICENSE"
+            ],
+            "stdoutContains": [
+              "unencumbered"
+            ]
+          }
+        ]
+      },
+      "upstream": {
+        "type": "github-digest",
+        "repo": "BurntSushi/ripgrep",
+        "tag": "16.0.0"
+      },
+      "platforms": {
+        "macos-arm64": {
+          "provider": "private",
+          "recipe": 1,
+          "commands": [
+            {
+              "name": "rg",
+              "member": "rg"
+            }
+          ],
+          "artifacts": [
+            {
+              "name": "ripgrep-16.0.0-aarch64-apple-darwin.tar.gz",
+              "urls": [
+                "https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-16.0.0-aarch64-apple-darwin.tar.gz"
+              ],
+              "kind": "tar.gz",
+              "extract": [
+                {
+                  "from": "ripgrep-16.0.0-aarch64-apple-darwin/rg",
+                  "to": "rg"
+                },
+                {
+                  "from": "ripgrep-16.0.0-aarch64-apple-darwin/COPYING",
+                  "to": "COPYING"
+                },
+                {
+                  "from": "ripgrep-16.0.0-aarch64-apple-darwin/LICENSE-MIT",
+                  "to": "LICENSE-MIT"
+                },
+                {
+                  "from": "ripgrep-16.0.0-aarch64-apple-darwin/UNLICENSE",
+                  "to": "UNLICENSE"
+                }
+              ],
+              "sha256": "5a145656d5067144001bfce6648767fd3254599aa736f1ffdb7fb907760b8ca1",
+              "size": 1750703
+            }
+          ],
+          "members": [
+            {
+              "path": "COPYING",
+              "type": "file",
+              "size": 126,
+              "sha256": "01c266bced4a434da0051174d6bee16a4c82cf634e2679b6155d40d75012390f"
+            },
+            {
+              "path": "LICENSE-MIT",
+              "type": "file",
+              "size": 1081,
+              "sha256": "0f96a83840e146e43c0ec96a22ec1f392e0680e6c1226e6f3ba87e0740af850f"
+            },
+            {
+              "path": "UNLICENSE",
+              "type": "file",
+              "size": 1211,
+              "sha256": "7e12e5df4bae12cb21581ba157ced20e1986a0508dd10d0e8a4ab9a4cf94e85c"
+            },
+            {
+              "path": "rg",
+              "type": "file",
+              "size": 3833536,
+              "sha256": "de3a7aa933fb5f2ddfcbf6043b4276fe59d0df08bc91d9003e64050e834e4b24"
+            }
+          ],
+          "installedBytes": 3835954,
+          "peakBytes": 7032715
+        },
+        "linux-arm64": {
+          "provider": "private",
+          "recipe": 1,
+          "commands": [
+            {
+              "name": "rg",
+              "member": "rg"
+            }
+          ],
+          "artifacts": [
+            {
+              "name": "ripgrep-16.0.0-aarch64-unknown-linux-musl.tar.gz",
+              "urls": [
+                "https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-16.0.0-aarch64-unknown-linux-musl.tar.gz"
+              ],
+              "kind": "tar.gz",
+              "extract": [
+                {
+                  "from": "ripgrep-16.0.0-aarch64-unknown-linux-musl/rg",
+                  "to": "rg"
+                },
+                {
+                  "from": "ripgrep-16.0.0-aarch64-unknown-linux-musl/COPYING",
+                  "to": "COPYING"
+                },
+                {
+                  "from": "ripgrep-16.0.0-aarch64-unknown-linux-musl/LICENSE-MIT",
+                  "to": "LICENSE-MIT"
+                },
+                {
+                  "from": "ripgrep-16.0.0-aarch64-unknown-linux-musl/UNLICENSE",
+                  "to": "UNLICENSE"
+                }
+              ],
+              "sha256": "374f1886be881e8e8683d7107278f7af1b6017fda75eb97de71f5783f42b0110",
+              "size": 1988157
+            }
+          ],
+          "members": [
+            {
+              "path": "COPYING",
+              "type": "file",
+              "size": 126,
+              "sha256": "01c266bced4a434da0051174d6bee16a4c82cf634e2679b6155d40d75012390f"
+            },
+            {
+              "path": "LICENSE-MIT",
+              "type": "file",
+              "size": 1081,
+              "sha256": "0f96a83840e146e43c0ec96a22ec1f392e0680e6c1226e6f3ba87e0740af850f"
+            },
+            {
+              "path": "UNLICENSE",
+              "type": "file",
+              "size": 1211,
+              "sha256": "7e12e5df4bae12cb21581ba157ced20e1986a0508dd10d0e8a4ab9a4cf94e85c"
+            },
+            {
+              "path": "rg",
+              "type": "file",
+              "size": 4371944,
+              "sha256": "f2d163ba909715818890c754b4faef6cff0d67025b503577a4700f8177b8dc12"
+            }
+          ],
+          "installedBytes": 4374362,
+          "peakBytes": 7808577
+        },
+        "linux-x64": {
+          "provider": "private",
+          "recipe": 1,
+          "commands": [
+            {
+              "name": "rg",
+              "member": "rg"
+            }
+          ],
+          "artifacts": [
+            {
+              "name": "ripgrep-16.0.0-x86_64-unknown-linux-musl.tar.gz",
+              "urls": [
+                "https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-16.0.0-x86_64-unknown-linux-musl.tar.gz"
+              ],
+              "kind": "tar.gz",
+              "extract": [
+                {
+                  "from": "ripgrep-16.0.0-x86_64-unknown-linux-musl/rg",
+                  "to": "rg"
+                },
+                {
+                  "from": "ripgrep-16.0.0-x86_64-unknown-linux-musl/COPYING",
+                  "to": "COPYING"
+                },
+                {
+                  "from": "ripgrep-16.0.0-x86_64-unknown-linux-musl/LICENSE-MIT",
+                  "to": "LICENSE-MIT"
+                },
+                {
+                  "from": "ripgrep-16.0.0-x86_64-unknown-linux-musl/UNLICENSE",
+                  "to": "UNLICENSE"
+                }
+              ],
+              "sha256": "54268ab4643c00a290a29b0086066d64b3f56236dd805ec64629a86f9bd29fd0",
+              "size": 2230229
+            }
+          ],
+          "members": [
+            {
+              "path": "COPYING",
+              "type": "file",
+              "size": 126,
+              "sha256": "01c266bced4a434da0051174d6bee16a4c82cf634e2679b6155d40d75012390f"
+            },
+            {
+              "path": "LICENSE-MIT",
+              "type": "file",
+              "size": 1081,
+              "sha256": "0f96a83840e146e43c0ec96a22ec1f392e0680e6c1226e6f3ba87e0740af850f"
+            },
+            {
+              "path": "UNLICENSE",
+              "type": "file",
+              "size": 1211,
+              "sha256": "7e12e5df4bae12cb21581ba157ced20e1986a0508dd10d0e8a4ab9a4cf94e85c"
+            },
+            {
+              "path": "rg",
+              "type": "file",
+              "size": 5220648,
+              "sha256": "a60f4ad2206cb0234c077d9789231fd8a0f9895ff2e2dbbb3d2c944dc14b2613"
+            }
+          ],
+          "installedBytes": 5223066,
+          "peakBytes": 8899353
+        }
+      }
+    }
+  ]
+}

@@ -16,18 +16,22 @@ enum PackPlatform: String, Codable, CaseIterable, Sendable {
     case linuxX64 = "linux-x64"
     case linuxArm64 = "linux-arm64"
 
-    /// nil on a platform the toolchain does not cover.
-    static var current: PackPlatform? {
+    /// nil on a platform the toolchain does not cover, Ubuntu Touch
+    /// included (owner decision 2026-12-04: the requirement layer is inert
+    /// there; no launchers, no packs).
+    static var current: PackPlatform? { detected }
+
+    private static let detected: PackPlatform? = {
         #if os(macOS) && arch(arm64)
         return .macosArm64
         #elseif os(Linux) && arch(x86_64)
-        return .linuxX64
+        return AgentServiceSupport.isUbuntuTouch() ? nil : .linuxX64
         #elseif os(Linux) && arch(arm64)
-        return .linuxArm64
+        return AgentServiceSupport.isUbuntuTouch() ? nil : .linuxArm64
         #else
         return nil
         #endif
-    }
+    }()
 }
 
 enum PackProvider: String, Codable, Sendable {
@@ -58,6 +62,33 @@ struct PackArtifact: Codable, Equatable, Sendable {
     var extract: [PackExtract]
 }
 
+/// A command a launcher exposes (§6.5): `binDir/<name>` runs `<member>` of
+/// the selected generation through `__pack-run`, with `env` added (recipe
+/// settings such as `FONTCONFIG_FILE`; `{gen:<pack>}` names a generation).
+struct PackCommand: Codable, Equatable, Sendable {
+    var name: String
+    var member: String
+    var env: [String: String] = [:]
+
+    init(name: String, member: String, env: [String: String] = [:]) {
+        self.name = name; self.member = member; self.env = env
+    }
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        name = try c.decode(String.self, forKey: .name)
+        member = try c.decode(String.self, forKey: .member)
+        env = try c.decodeIfPresent([String: String].self, forKey: .env) ?? [:]
+    }
+
+    /// Launcher file names: plain, never a path or a dot file.
+    static func validName(_ s: String) -> Bool {
+        guard let first = s.unicodeScalars.first, first != ".", s.count <= 64 else { return false }
+        return s.unicodeScalars.allSatisfy {
+            ("a"..."z").contains($0) || ("A"..."Z").contains($0) || ("0"..."9").contains($0) || $0 == "-" || $0 == "_" || $0 == "." || $0 == "+"
+        }
+    }
+}
+
 /// A previous pin this release accepts while its own pin downloads (§5.3).
 struct PackPreviousPin: Codable, Equatable, Sendable {
     var version: String
@@ -78,6 +109,25 @@ struct PackPlatformPin: Codable, Equatable, Sendable {
     /// `distro` providers: every tool `PlatformBinary.find` must resolve (§6.2 item 5).
     var distroBinaries: [String] = []
     var acceptsPrevious: [PackPreviousPin] = []
+    /// Launcher commands (§6.5); not part of the pin identity (they name
+    /// members, they do not shape the payload), but part of the table digest.
+    var commands: [PackCommand] = []
+
+    init(provider: PackProvider) { self.provider = provider }
+
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        provider = try c.decode(PackProvider.self, forKey: .provider)
+        installedBytes = try c.decodeIfPresent(Int64.self, forKey: .installedBytes) ?? 0
+        peakBytes = try c.decodeIfPresent(Int64.self, forKey: .peakBytes) ?? 0
+        recipe = try c.decodeIfPresent(Int.self, forKey: .recipe) ?? 1
+        artifacts = try c.decodeIfPresent([PackArtifact].self, forKey: .artifacts) ?? []
+        members = try c.decodeIfPresent([PackMember].self, forKey: .members) ?? []
+        lockSha256 = try c.decodeIfPresent(String.self, forKey: .lockSha256)
+        distroBinaries = try c.decodeIfPresent([String].self, forKey: .distroBinaries) ?? []
+        acceptsPrevious = try c.decodeIfPresent([PackPreviousPin].self, forKey: .acceptsPrevious) ?? []
+        commands = try c.decodeIfPresent([PackCommand].self, forKey: .commands) ?? []
+    }
 }
 
 struct PackPin: Codable, Equatable, Sendable {
@@ -126,7 +176,7 @@ struct PackPin: Codable, Equatable, Sendable {
 
     /// Pack IDs are folder names directly under the store root: lower-case
     /// letters, digits and `-`, and never one of the store's own entries.
-    static let reservedIDs: Set<String> = ["pinned", "derived", "reservations", "tmp"]
+    static let reservedIDs: Set<String> = ["pinned", "derived", "reservations", "tmp", "macapps"]
     static func validID(_ s: String) -> Bool {
         guard let first = s.unicodeScalars.first, ("a"..."z").contains(first), s.count <= 40,
               !reservedIDs.contains(s) else { return false }
@@ -174,6 +224,11 @@ struct PackPinTable: Sendable {
                     .object(["version": .string($0.version), "digest": .string($0.digest)])
                 })
                 if !pp.distroBinaries.isEmpty { o["distroBinaries"] = .array(pp.distroBinaries.map { .string($0) }) }
+                if !pp.commands.isEmpty {
+                    o["commands"] = .array(pp.commands.map {
+                        .object(["name": .string($0.name), "member": .string($0.member), "env": .object($0.env.mapValues { .string($0) })])
+                    })
+                }
                 plats[p.rawValue] = .object(o)
             }
             return .object(["id": .string(pin.id), "version": .string(pin.version),
@@ -182,15 +237,39 @@ struct PackPinTable: Sendable {
         return PackCanonicalJSON.sha256Hex(.object(["format": .int(1), "pins": .array(entries)]))
     }
 
-    /// The compiled table of this binary. Empty until M1c; development builds
-    /// may inject a table for tests (`BRIGLIA_PACK_TEST_PINS`, §11.2).
+    /// The compiled table of this binary (`PackPins.generated.swift`, written
+    /// by `scripts/toolchain_pins.py` from `packs/packs.json`); development
+    /// builds may inject a table for tests (`BRIGLIA_PACK_TEST_PINS`, §11.2).
     static var compiled: PackPinTable {
         if let path = PackSeams.env("BRIGLIA_PACK_TEST_PINS"),
            let data = FileManager.default.contents(atPath: path),
            let pins = try? JSONDecoder().decode([PackPin].self, from: data) {
             return PackPinTable(pins: pins)
         }
-        return PackPinTable(pins: [])
+        return generated.table
+    }
+
+    /// The generated table, decoded once. A table that does not decode, or
+    /// whose digest differs from the one the generator computed, is never
+    /// used: the binary then has no pins (and `briglia doctor` says why).
+    static let generated: (table: PackPinTable, problem: String?) = decodeGenerated(
+        json: PackPinsGenerated.pinsJSON, sha256: PackPinsGenerated.pinsSha256, tableDigest: PackPinsGenerated.tableDigest)
+
+    static func decodeGenerated(json: String, sha256: String, tableDigest: String,
+                                platform: PackPlatform? = PackPlatform.current) -> (table: PackPinTable, problem: String?) {
+        let data = Data(json.utf8)
+        guard RuntimeFS.sha256(data) == sha256 else {
+            return (PackPinTable(pins: [], platform: platform), "the compiled pin table does not match its recorded SHA-256")
+        }
+        let pins: [PackPin]
+        do { pins = try JSONDecoder().decode([PackPin].self, from: data) } catch {
+            return (PackPinTable(pins: [], platform: platform), "the compiled pin table does not decode: \(error)")
+        }
+        let table = PackPinTable(pins: pins, platform: platform)
+        guard table.digest == tableDigest else {
+            return (PackPinTable(pins: [], platform: platform), "the compiled pin table's digest differs from the generator's")
+        }
+        return (table, nil)
     }
 }
 

@@ -27,8 +27,13 @@ struct PackCancelAck: Codable, Equatable, Sendable {
     /// `stopped_retained`: the supervisor stopped but kept the attempt (an
     /// unresolved disk-image attach or a failed cleanup): nothing was removed.
     enum State: String, Codable, Sendable { case accepted, stopped, stoppedRetained = "stopped_retained", survivorsUnconfirmed = "survivors_unconfirmed" }
+    /// Why a `stopped_retained` attempt was kept (M1b Codex note 3): an
+    /// unresolved disk-image attach, or a cleanup that failed.
+    enum RetainedReason: String, Codable, Sendable { case attachUnresolved = "attach_unresolved", cleanupFailed = "cleanup_failed" }
     var state: State
     var pids: [Int32] = []
+    var reason: RetainedReason?
+    var detail: String?
     var at: Date
 }
 
@@ -78,15 +83,16 @@ enum PackCancel {
         // The attempt already reached its final state: answer now, under the
         // same lock its supervisor wrote that state with.
         if let final = try? PackFS.readJSON(PackCancelAck.self, finalURL(ref, attemptId: a.attemptId)) {
-            ack(ref, requestId: req.requestId, final.state, pids: final.pids, holdingCancelLock: true)
+            ack(ref, requestId: req.requestId, final.state, pids: final.pids, reason: final.reason, detail: final.detail, holdingCancelLock: true)
         }
         return .requested(requestId: req.requestId, attemptId: a.attemptId)
     }
 
     enum WaitOutcome: Equatable {
         case stopped
-        /// Stopped, but its attempt was kept (nothing removed).
-        case stoppedRetained
+        /// Stopped, but its attempt was kept (nothing removed), with the
+        /// supervisor's reason when it gave one.
+        case stoppedRetained(PackCancelAck.RetainedReason?, String?)
         case survivorsUnconfirmed([Int32])
         /// No `stopped` within the timeout; the last acknowledgement seen.
         case pending(String)
@@ -107,7 +113,7 @@ enum PackCancel {
                 last = ack.state.rawValue
                 switch ack.state {
                 case .stopped: return done(.stopped)
-                case .stoppedRetained: return done(.stoppedRetained)
+                case .stoppedRetained: return done(.stoppedRetained(ack.reason, ack.detail))
                 case .survivorsUnconfirmed: return done(.survivorsUnconfirmed(ack.pids))
                 case .accepted: break
                 }
@@ -154,7 +160,7 @@ enum PackCancel {
     /// `stopped`/`survivors_unconfirmed` is never replaced. Every write
     /// happens under `cancel.lock` (`holdingCancelLock`: the caller has it).
     static func ack(_ ref: PackPinRef, requestId: String, _ state: PackCancelAck.State, pids: [Int32] = [],
-                    holdingCancelLock: Bool = false) {
+                    reason: PackCancelAck.RetainedReason? = nil, detail: String? = nil, holdingCancelLock: Bool = false) {
         var lock: PackFlock?
         if !holdingCancelLock {
             guard let l = try? takeCancelLock(ref) else { return }
@@ -163,7 +169,7 @@ enum PackCancel {
         defer { lock?.release() }
         let url = dir(ref).appendingPathComponent("\(requestId).ack")
         if let old = try? PackFS.readJSON(PackCancelAck.self, url), old.state != .accepted { return }
-        try? PackFS.writeJSON(PackCancelAck(state: state, pids: pids, at: Date()), url)
+        try? PackFS.writeJSON(PackCancelAck(state: state, pids: pids, reason: reason, detail: detail, at: Date()), url)
     }
 
     /// Under the install lock: requests and acks that name another attempt

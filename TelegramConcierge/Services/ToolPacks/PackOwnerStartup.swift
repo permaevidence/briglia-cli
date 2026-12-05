@@ -1,0 +1,121 @@
+import Foundation
+
+// MARK: - The running assistant's side of the pack owner (plan §6.4–§6.7, §7.3)
+
+/// Socket requests (`pack_request`, `pack_status`, `pack_invalidate`) from
+/// launchers, `briglia-toolchain`, the terminal install and setup-api.
+enum PackOwnerSocket {
+    static func handle(_ type: String, _ o: [String: Any], owner: PackOwner = .shared) -> [String: Any] {
+        let pack = (o["pack"] as? String) ?? ""
+        if type == "pack_invalidate" {
+            guard pack.isEmpty || PackPin.validID(pack) else { return ["state": "failed", "pack": pack, "error": "pack IDs only"] }
+            owner.invalidate(pack.isEmpty ? nil : pack)
+            return ["state": "ok", "pack": pack]
+        }
+        guard PackPin.validID(pack) else {
+            return PackOwner.Answer(state: .failed, pack: pack,
+                                    report: .make(pack, step: .dependency, cause: .store_error, details: ["reason": "pack IDs only"])).json
+        }
+        if type == "pack_status" { return owner.status(pack).json }
+        let origin = PackOwner.Origin(rawValue: (o["origin"] as? String) ?? "explicit") ?? .explicit
+        return owner.request(pack, pins: (o["pins"] as? String) ?? "", origin: origin,
+                             retryRefusal: (o["retry_refusal"] as? Bool) == true).json
+    }
+}
+
+enum PackOwnerStartup {
+    /// Once per assistant start: launchers, placeholders and hints of this
+    /// binary; refusal notices routed to the owner; the selection record.
+    @MainActor
+    static func run(manager: ConversationManager, log: @Sendable (String) -> Void) {
+        guard PackPlatform.current != nil else { return }      // Ubuntu Touch: inert
+        let r = PackLaunchers.sync(PackLaunchers.liveContext())
+        PackOwner.shared.launcherContext = { PackLaunchers.liveContext() }
+        if !r.written.isEmpty || !r.removed.isEmpty {
+            log("tool launchers: \(r.written.count) written, \(r.removed.count) removed")
+        }
+        for why in r.refused { log("tool launcher left alone: \(why)") }
+        PackOwner.shared.invalidate()
+        let outbox = PackNoticeOutbox.shared
+        outbox.sender = { [weak manager] text in await manager?.sendAmbientOnce(text) ?? false }
+        PackOwner.shared.refusalSink = { text in outbox.enqueue(text) }
+        outbox.deliver()
+        PackOwner.shared.recordSelections()
+    }
+}
+
+// MARK: - Owner notices (§7.3): ordered, persisted until a channel took them
+
+/// One FIFO of notices to the owner on the latest active channel, one send
+/// in flight, kept in this profile's data root until delivered (a restart
+/// does not lose a refusal notice). Each notice is sent once it is taken.
+final class PackNoticeOutbox: @unchecked Sendable {
+    static let shared = PackNoticeOutbox()
+
+    struct Item: Codable, Equatable { var id: String; var text: String; var at: Date }
+
+    nonisolated(unsafe) static var fileOverride: URL?
+    static var file: URL { fileOverride ?? StoragePaths.dataRoot.appendingPathComponent("pack-notices.json") }
+
+    var sender: (@Sendable (String) async -> Bool)?
+    private let lock = NSLock()
+    private var sending = false
+    private var retryTask: Task<Void, Never>?
+    /// Seconds between attempts while no channel takes a notice.
+    var retrySeconds: UInt64 = 60
+
+    func load() -> [Item] {
+        guard let data = FileManager.default.contents(atPath: Self.file.path) else { return [] }
+        return (try? PackNoticeCoding.decoder.decode([Item].self, from: data)) ?? []
+    }
+
+    func save(_ items: [Item]) {
+        if items.isEmpty { try? FileManager.default.removeItem(at: Self.file); return }
+        if let data = try? PackNoticeCoding.encoder.encode(items) { try? PrivateStorage.writeAtomically(data, to: Self.file, mode: 0o600) }
+    }
+
+    func enqueue(_ text: String) {
+        lock.lock()
+        save(load() + [Item(id: RuntimeFS.randomHex(8), text: text, at: Date())])
+        lock.unlock()
+        deliver()
+    }
+
+    /// One delivery pass in a task: oldest first; on the first refusal it
+    /// stops and tries again after `retrySeconds`.
+    func deliver() {
+        lock.lock()
+        guard !sending, let sender else { lock.unlock(); return }
+        sending = true
+        lock.unlock()
+        Task { [self] in
+            while true {
+                // The empty check and the end of the pass are one step, so a
+                // notice enqueued meanwhile starts a new pass.
+                lock.lock()
+                let first = load().first
+                if first == nil { sending = false }
+                lock.unlock()
+                guard let first else { return }
+                guard await sender(first.text) else {
+                    let wait = retrySeconds
+                    lock.lock()
+                    sending = false
+                    retryTask?.cancel()
+                    retryTask = Task { [weak self] in
+                        try? await Task.sleep(nanoseconds: wait * 1_000_000_000)
+                        self?.deliver()
+                    }
+                    lock.unlock()
+                    return
+                }
+                lock.lock(); save(load().filter { $0.id != first.id }); lock.unlock()
+            }
+        }
+    }
+}
+
+private enum PackNoticeCoding {
+    static var decoder: JSONDecoder { let d = JSONDecoder(); d.dateDecodingStrategy = .iso8601; return d }
+    static var encoder: JSONEncoder { let e = JSONEncoder(); e.dateEncodingStrategy = .iso8601; e.outputFormatting = [.sortedKeys]; return e }
+}

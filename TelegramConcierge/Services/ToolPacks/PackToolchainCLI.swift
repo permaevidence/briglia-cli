@@ -1,0 +1,272 @@
+import Foundation
+#if canImport(Glibc)
+import Glibc
+#else
+import Darwin
+#endif
+
+// MARK: - `briglia-toolchain` and `briglia toolchain <verb> <pack>` (plan §7.2)
+//
+//   status [pack] [--json] | install <pack> | wait <pack> [--timeout N]
+//   | fix <pack> | retry <pack> | remove <pack> [--old]
+//
+// Pack IDs only: never a URL, a hash or a file. `install` and `retry` ask
+// the profile's running assistant first and create a foreground owner with
+// this program's own pins when none answers (§6.4). `wait` never downloads.
+// `fix`, `remove` and the status run in this process against the shared
+// store (its locks serialise them with every installer).
+
+enum PackToolchainCLI {
+    static let verbs: Set<String> = ["status", "install", "wait", "fix", "retry", "remove"]
+    static let defaultWait: TimeInterval = 100
+
+    struct Output {
+        var lines: [String] = []
+        var code: Int32 = 0
+    }
+
+    /// `__pack-toolchain --profile <id> --pins <digest> -- <verb> …`, the
+    /// `briglia-toolchain` launcher's entry (dispatched first in `main`).
+    static func launcherMain(_ argv: [String]) -> Never {
+        signal(SIGPIPE, SIG_IGN)
+        setvbuf(stdout, nil, _IOLBF, 0)
+        var profile: String?
+        var i = 0
+        while i < argv.count, argv[i] != "--" {
+            guard i + 1 < argv.count else { break }
+            if argv[i] == "--profile" { profile = argv[i + 1] }
+            i += 2
+        }
+        guard i < argv.count, let profile, PackRun.selectProfile(profile) else {
+            PackRun.printErr("briglia __pack-toolchain: usage: --profile <id> --pins <digest> -- <verb> [pack]")
+            exit(PackRun.exitUsage)
+        }
+        exit(run(Array(argv[(i + 1)...]), table: PackPinTable.compiled, emit: { print($0) }))
+    }
+
+    static func usage() -> String {
+        "usage: briglia-toolchain status [pack] [--json] | install <pack> | wait <pack> [--timeout N] | fix <pack> | retry <pack> | remove <pack> [--old]"
+    }
+
+    /// Runs one verb; lines go to `emit` as they come (install progress).
+    static func run(_ args: [String], table: PackPinTable, emit: @escaping (String) -> Void) -> Int32 {
+        guard let verb = args.first, verbs.contains(verb) else { emit(usage()); return PackRun.exitUsage }
+        var pack: String?
+        var json = false, old = false
+        var timeout = defaultWait
+        var i = 1
+        while i < args.count {
+            switch args[i] {
+            case "--json": json = true
+            case "--old": old = true
+            case "--timeout":
+                guard i + 1 < args.count, let t = TimeInterval(args[i + 1]), t >= 0, t <= 3600 else { emit(usage()); return PackRun.exitUsage }
+                timeout = t; i += 1
+            default:
+                guard pack == nil, !args[i].hasPrefix("-") else { emit(usage()); return PackRun.exitUsage }
+                pack = args[i]
+            }
+            i += 1
+        }
+        if let p = pack, !PackPin.validID(p) {
+            emit("briglia-toolchain takes pack IDs only (for example `ripgrep`); \(p) is not one.")
+            return PackRun.exitUsage
+        }
+        if verb != "status", pack == nil { emit(usage()); return PackRun.exitUsage }
+        switch verb {
+        case "status":
+            if json {
+                if let d = try? JSONSerialization.data(withJSONObject: PackStatusText.json(table: table, owner: nil), options: [.sortedKeys]) {
+                    emit(String(decoding: d, as: UTF8.self))
+                }
+                return 0
+            }
+            for l in PackStatusText.toolchainLines(table: table, pack: pack, owner: { ownerStatus($0, table: table) }) { emit(l) }
+            return 0
+        case "install", "retry": return install(pack!, retry: verb == "retry", table: table, emit: emit)
+        case "wait": return wait(pack!, timeout: timeout, table: table, emit: emit)
+        case "fix": return fix(pack!, table: table, emit: emit)
+        default: return remove(pack!, old: old, table: table, emit: emit)
+        }
+    }
+
+    // MARK: talking to the assistant
+
+    /// Progress of an install the assistant runs, read from the store while
+    /// its supervisor works (no socket traffic); the assistant is asked only
+    /// when nothing runs here (between dependencies, or for the outcome).
+    static func observe(_ pack: String, table: PackPinTable) -> PackOwner.Answer? {
+        switch PackStore.isReady(pack, table: table) {
+        case .ready(let sel, _) where !sel.viaPrevious: return PackOwner.Answer(state: .ready, pack: pack, generation: sel.gen.generation)
+        case .distroReady: return PackOwner.Answer(state: .ready, pack: pack)
+        default: break
+        }
+        if let p = PackStatusText.localProgress(pack, table: table) {
+            return PackOwner.Answer(state: .installing, pack: pack, phase: p.phase, percent: p.percent)
+        }
+        return ownerStatus(pack, table: table)
+    }
+
+    static func ownerStatus(_ pack: String, table: PackPinTable) -> PackOwner.Answer? {
+        guard let r = try? OwnerSocket.request(["type": "pack_status", "pack": pack, "pins": table.digest], timeout: 3) else { return nil }
+        return PackOwner.Answer.decode(r)
+    }
+
+    static func describe(_ a: PackOwner.Answer, table: PackPinTable) -> String {
+        let name = PackStatusText.name(a.pack, table)
+        switch a.state {
+        case .ready: return "✔ \(name) is ready."
+        case .installing:
+            if a.phase == "waiting_for_network" { return "… \(name): waiting for a network that is not metered" }
+            return "… installing \(name): \(a.percent ?? 0) % (\(a.phase ?? "starting"))\(a.etaSeconds.map { ", about \($0) s left" } ?? "")"
+        default: return a.report?.json ?? "✖ \(name): \(a.state.rawValue)"
+        }
+    }
+
+    // MARK: verbs
+
+    static func install(_ pack: String, retry: Bool, table: PackPinTable, emit: @escaping (String) -> Void) -> Int32 {
+        guard table.pin(pack) != nil else { emit("This Briglia has no pack called \(pack)."); return PackRun.exitFailure }
+        var req: [String: Any] = ["type": "pack_request", "pack": pack, "pins": table.digest, "origin": "explicit"]
+        if retry { req["retry_refusal"] = true }
+        do {
+            let reply = try OwnerSocket.request(req, timeout: 10)
+            if let a = PackOwner.Answer.decode(reply), a.state != .releaseMismatch {
+                return follow(a, table: table, emit: emit, next: { observe(pack, table: table) })
+            }
+            emit("note: the running Briglia is another release; installing here, with this program's own pins.")
+        } catch OwnerSocket.Failure.lost {
+            emit("The running Briglia took the request but the answer was lost; `briglia-toolchain status \(pack)` shows its progress.")
+            return PackRun.exitInstalling
+        } catch {
+            emit("note: no running Briglia answered; installing here (this window must stay open until it finishes).")
+        }
+        // The foreground owner (§6.4 path b): this program's own pins.
+        let owner = PackOwner(table: table)
+        owner.refusalSink = { emit("⚠️ \($0)") }
+        let first = owner.request(pack, pins: table.digest, origin: .explicit, retryRefusal: retry)
+        return follow(first, table: table, emit: emit, next: {
+            _ = owner.waitForJob(pack, timeout: 2)
+            return owner.status(pack)
+        })
+    }
+
+    /// Prints progress until a final answer.
+    static func follow(_ first: PackOwner.Answer, table: PackPinTable, emit: (String) -> Void,
+                       next: () -> PackOwner.Answer?) -> Int32 {
+        var a = first
+        var last = ""
+        var misses = 0
+        while a.state == .installing {
+            let line = describe(a, table: table)
+            if line != last { emit(line); last = line }
+            usleep(2_000_000)
+            guard let n = next() else {
+                misses += 1
+                if misses >= 5 { emit("Lost contact with the running Briglia; `briglia-toolchain status \(a.pack)` shows its progress."); return PackRun.exitInstalling }
+                continue
+            }
+            misses = 0
+            a = n
+        }
+        emit(describe(a, table: table))
+        return a.state == .ready ? 0 : PackRun.exitFailure
+    }
+
+    static func wait(_ pack: String, timeout: TimeInterval, table: PackPinTable, emit: (String) -> Void) -> Int32 {
+        guard let pin = table.pin(pack) else { emit("This Briglia has no pack called \(pack)."); return PackRun.exitFailure }
+        let end = Date().addingTimeInterval(timeout)
+        var idle = 0
+        var last = ""
+        while true {
+            switch PackStore.isReady(pack, table: table) {
+            case .ready, .distroReady: emit("✔ \(pin.names["en"] ?? pack) is ready."); return 0
+            case .notInstalled: break
+            case .unsupported, .unknownPack, .distroMissing, .refused, .damaged:
+                emit(PackStatusText.stateLine(pin, table: table)); return PackRun.exitFailure
+            }
+            if let p = PackStatusText.localProgress(pack, table: table) {
+                idle = 0
+                let l = describe(PackOwner.Answer(state: .installing, pack: pack, phase: p.phase, percent: p.percent), table: table)
+                if l != last { emit(l); last = l }
+            } else if installRunning(pack, table: table) {
+                idle = 0
+            } else if let a = ownerStatus(pack, table: table) {
+                if a.state == .failed { emit(describe(a, table: table)); return PackRun.exitFailure }
+                if a.state == .installing { idle = 0; let l = describe(a, table: table); if l != last { emit(l); last = l } } else { idle += 1 }
+            } else {
+                idle += 1
+            }
+            // Nothing is installing it: waiting would never end.
+            if idle >= 5 {
+                emit("\(pin.names["en"] ?? pack) is not installed and nothing is installing it: `briglia-toolchain install \(pack)`.")
+                return PackRun.exitInstalling
+            }
+            if Date() >= end {
+                emit("Still installing after \(Int(timeout)) s: run `briglia-toolchain wait \(pack)` again.")
+                return PackRun.exitInstalling
+            }
+            usleep(1_000_000)
+        }
+    }
+
+    /// A live supervisor for the pack or any pack of its dependsOn closure.
+    static func installRunning(_ pack: String, table: PackPinTable) -> Bool {
+        guard let platform = table.platform else { return false }
+        var seen = Set<String>(), todo = [pack]
+        while let p = todo.popLast() {
+            guard seen.insert(p).inserted, let pin = table.pin(p) else { continue }
+            if let d = pin.digest(for: platform), PackCancel.liveAttempt(PackPinRef(pack: p, version: pin.version, digest: d)) != nil { return true }
+            todo += pin.dependsOn
+        }
+        return false
+    }
+
+    static func fix(_ pack: String, table: PackPinTable, emit: @escaping (String) -> Void) -> Int32 {
+        guard let pin = table.pin(pack), let platform = table.platform, pin.platform(platform)?.provider == .private else {
+            emit("\(pack) is not a pack Briglia installs on this computer."); return PackRun.exitFailure
+        }
+        let before = PackStore.select(pin, platform: platform)
+        emit("Checking every file of \(pin.names["en"] ?? pack) against its pinned fingerprint…")
+        let r = PackInstaller.install(pack, table: table, repair: true, onProgress: { p in
+            if p.phase == "download" { emit("… downloading: \(p.total > 0 ? Int(Double(p.bytes) / Double(p.total) * 100) : 0) %") }
+        })
+        PackRun.notifyOwner(["type": "pack_invalidate", "pack": pack])
+        switch r.outcome {
+        case .alreadyComplete:
+            emit("✔ every file of g\(r.generation ?? 0) matches its pinned fingerprint; nothing to repair.")
+            return 0
+        case .installed:
+            if let b = before, b.gen.generation != r.generation {
+                emit("✔ repaired: installed g\(r.generation ?? 0); g\(b.gen.generation) is retired (it stays until `briglia-toolchain remove \(pack) --old`).")
+            } else {
+                emit("✔ installed g\(r.generation ?? 0).")
+            }
+            return 0
+        case .failed, .cancelled:
+            if let n = r.refusalNotice { emit("⚠️ \(n)") }
+            emit(r.report?.json ?? "✖ the repair failed")
+            return PackRun.exitFailure
+        }
+    }
+
+    static func remove(_ pack: String, old: Bool, table: PackPinTable, emit: (String) -> Void) -> Int32 {
+        guard RuntimeFS.kind(PackStorePaths.packDir(pack).path) == .directory else {
+            emit("Nothing of \(pack) is installed."); return 0
+        }
+        let res = PackStore.remove(pack, oldOnly: old, table: table)
+        PackRun.notifyOwner(["type": "pack_invalidate", "pack": pack])
+        for item in res.items {
+            switch item.outcome {
+            case .removed(let b): emit("✔ removed \(item.generation)\(b > 0 ? " (\(PackStatusText.mb(b)))" : "")")
+            case .refused(let rep): emit("✖ \(item.generation): \(rep.json)")
+            case .leftInPlace(let why): emit("· left \(item.generation): \(why)")
+            }
+        }
+        if res.items.isEmpty { emit(old ? "No old versions of \(pack) to remove." : "Nothing of \(pack) to remove.") }
+        if res.freedBytes > 0 { emit("Freed \(PackStatusText.mb(res.freedBytes)).") }
+        for v in res.dependentVenvs { emit("note: the virtual environment \(v) was based on a removed version and stops working; recreate it with `briglia-python -m venv`.") }
+        for g in res.dependentGenerations { emit("note: \(g) was built with a removed version; `briglia-toolchain fix` reinstalls it.") }
+        return res.refusedCount == 0 ? 0 : PackRun.exitFailure
+    }
+}

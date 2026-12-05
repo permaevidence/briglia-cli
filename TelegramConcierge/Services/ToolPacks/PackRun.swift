@@ -1,0 +1,210 @@
+import Foundation
+#if canImport(Glibc)
+import Glibc
+#else
+import Darwin
+#endif
+
+// MARK: - `briglia __pack-run` (plan §4.1 "Admission", §6.4, §6.5)
+//
+//   <binary> __pack-run <pack> <command> --profile <id> --pins <digest> -- args…
+//
+// Dispatched first in `main` (no profile bootstrap, no settings, no
+// assistant start-up). It resolves the selection at each run, takes the
+// `.use` admission locks of the pack and its dependsOn closure (inherited
+// across exec), re-validates, and execs the member. When the pack is not
+// ready it never downloads: it asks the profile's running assistant over its
+// socket and exits 75 with the status JSON (`installing NN %`), or 69 with a
+// failure report.
+
+enum PackRun {
+    static let exitInstalling: Int32 = 75     // EX_TEMPFAIL
+    static let exitFailure: Int32 = 69        // EX_UNAVAILABLE
+    static let exitUsage: Int32 = 64
+
+    struct Invocation: Equatable {
+        var pack: String
+        var command: String
+        var profile: String
+        var pins: String
+        var args: [String]
+    }
+
+    /// `<pack> <command> --profile <id> --pins <digest> -- args…`
+    static func parse(_ argv: [String]) -> Invocation? {
+        guard argv.count >= 2 else { return nil }
+        var profile: String?, pins: String?
+        var i = 2
+        while i < argv.count, argv[i] != "--" {
+            guard i + 1 < argv.count else { return nil }
+            switch argv[i] {
+            case "--profile": profile = argv[i + 1]
+            case "--pins": pins = argv[i + 1]
+            default: return nil
+            }
+            i += 2
+        }
+        guard i < argv.count, let profile, let pins else { return nil }
+        return Invocation(pack: argv[0], command: argv[1], profile: profile, pins: pins, args: Array(argv[(i + 1)...]))
+    }
+
+    /// Selects the launcher's profile before anything reads a storage path
+    /// (the socket path and the store root follow the profile).
+    static func selectProfile(_ name: String) -> Bool {
+        guard name == AssistantProfile.defaultName || (AssistantProfile.isValidName(name) && !AssistantProfile.reservedNames.contains(name)) else {
+            return false
+        }
+        AssistantProfile.select(name)
+        return true
+    }
+
+    static func printErr(_ s: String) {
+        FileHandle.standardError.write(Data((s.hasSuffix("\n") ? s : s + "\n").utf8))
+    }
+
+    static func fail(_ r: PackFailureReport) -> Never {
+        printErr(r.json)
+        exit(exitFailure)
+    }
+
+    static func main(_ argv: [String]) -> Never {
+        signal(SIGPIPE, SIG_IGN)
+        guard let inv = parse(argv) else {
+            printErr("briglia __pack-run: usage: <pack> <command> --profile <id> --pins <digest> -- args")
+            exit(exitUsage)
+        }
+        guard selectProfile(inv.profile) else {
+            fail(.make(inv.pack, step: .admission, cause: .store_error, details: ["reason": "the launcher names an invalid profile \(inv.profile)"]))
+        }
+        let table = PackPinTable.compiled
+        // A launcher written by another release of the binary at this path:
+        // this binary still runs only its own pins (it is what a fresh
+        // launcher would run), but never asks for an install on the old
+        // release's behalf.
+        let sameRelease = inv.pins == table.digest
+        guard let platform = table.platform, let pin = table.pin(inv.pack), let pp = pin.platform(platform),
+              let cmd = pp.commands.first(where: { $0.name == inv.command }) else {
+            fail(.make(inv.pack, step: .admission, cause: sameRelease ? .store_error : .release_mismatch,
+                       details: ["reason": "this Briglia has no command \(inv.command) in pack \(inv.pack)"],
+                       next: ["restart Briglia (it rewrites its launchers)", "briglia-toolchain status"]))
+        }
+        for round in 0..<2 {
+            switch PackStore.admit(inv.pack, table: table, inheritable: true) {
+            case .admitted(let lease):
+                exec(inv, cmd: cmd, lease: lease)
+            case .failed(let rep):
+                notifyOwner(["type": "pack_invalidate", "pack": inv.pack])
+                fail(rep)
+            case .notReady(let p, let r):
+                if round == 1 { break }
+                // Answers that need no assistant: reported here.
+                if let rep = localReport(inv.pack, missing: p, r) { fail(rep) }
+                guard sameRelease else {
+                    fail(.make(inv.pack, step: .download, cause: .release_mismatch,
+                               details: ["reason": "this launcher was written by another Briglia release than the one now installed"],
+                               next: ["restart Briglia (send /restart)", "briglia toolchain install \(inv.pack)"]))
+                }
+                if askOwner(inv, table: table) { continue }     // ready meanwhile: admit again
+            }
+        }
+        printStatus(PackOwner.Answer(state: .installing, pack: inv.pack, phase: "starting"))
+        exit(exitInstalling)
+    }
+
+    /// A not-ready state the launcher reports itself (an install would not
+    /// help, or it needs a person): nil when the assistant should install.
+    static func localReport(_ pack: String, missing p: String, _ r: PackReadiness) -> PackFailureReport? {
+        switch r {
+        case .notInstalled:
+            return nil
+        case .ready, .distroReady:
+            return nil                // raced with a publication: admit again
+        case .unsupported, .unknownPack:
+            return .make(pack, step: .dependency, cause: .store_error, details: ["reason": "\(p) is not available on this platform"])
+        case .distroMissing(let tools):
+            return .make(pack, step: .dependency, cause: .missing_system_tool, details: ["missing": tools.joined(separator: " ")],
+                         userAction: "Install \(tools.joined(separator: ", ")) with this computer's package manager (sudo).",
+                         next: ["briglia-toolchain status \(p)"])
+        case .refused(let ref):
+            return .make(pack, ref: ref, step: .refused, cause: .hash_mismatch_repeated,
+                         details: ["reason": "a download of \(p) did not match its fingerprint twice"],
+                         userAction: "Briglia refused this download twice. Check the network, then run `briglia-toolchain retry \(p)`.",
+                         next: ["briglia-toolchain retry \(p)"])
+        case .damaged(let sel, let why):
+            return .make(pack, ref: sel.gen.pin, step: .unpack, cause: .store_error,
+                         details: ["reason": "the installed version of \(p) is damaged: \(why)", "generation": "g\(sel.gen.generation)"],
+                         next: ["briglia-toolchain fix \(p)"])
+        }
+    }
+
+    /// Asks the profile's assistant; returns true when it says the pack is
+    /// ready (the caller admits again), otherwise exits.
+    static func askOwner(_ inv: Invocation, table: PackPinTable) -> Bool {
+        let reply: [String: Any]
+        do {
+            reply = try OwnerSocket.request(["type": "pack_request", "pack": inv.pack, "pins": table.digest, "origin": "launcher"], timeout: 5)
+        } catch OwnerSocket.Failure.unavailable {
+            fail(.make(inv.pack, step: .download, cause: .assistant_not_running,
+                       details: ["reason": "no running Briglia answered on this profile's socket, and launchers never download"],
+                       next: ["start Briglia", "briglia toolchain install \(inv.pack)"]))
+        } catch OwnerSocket.Failure.nack(_) {
+            // An assistant from before tool packs: it cannot install them.
+            fail(.make(inv.pack, step: .download, cause: .release_mismatch,
+                       details: ["reason": "the running Briglia does not know tool packs (it was updated and not restarted)"],
+                       next: ["restart Briglia (send /restart)", "briglia toolchain install \(inv.pack)"]))
+        } catch {
+            printStatus(PackOwner.Answer(state: .installing, pack: inv.pack, phase: "unknown"))
+            exit(exitInstalling)
+        }
+        guard let a = PackOwner.Answer.decode(reply) else {
+            fail(.make(inv.pack, step: .download, cause: .store_error, details: ["reason": "the running Briglia gave an unreadable answer"]))
+        }
+        switch a.state {
+        case .ready: return true
+        case .installing:
+            printStatus(a)
+            exit(exitInstalling)
+        case .failed, .releaseMismatch, .unsupported:
+            fail(a.report ?? .make(inv.pack, step: .download, cause: .store_error, details: ["reason": a.state.rawValue]))
+        }
+    }
+
+    static func printStatus(_ a: PackOwner.Answer) {
+        var body = a.json
+        body["name"] = PackPinTable.compiled.pin(a.pack)?.names["en"] ?? a.pack
+        let o: [String: Any] = ["briglia_pack_status": body]
+        if let d = try? JSONSerialization.data(withJSONObject: o, options: [.sortedKeys, .withoutEscapingSlashes]) {
+            printErr(String(decoding: d, as: UTF8.self))
+        }
+    }
+
+    /// Best effort, short: the assistant drops its cached readiness.
+    static func notifyOwner(_ object: [String: Any]) {
+        _ = try? OwnerSocket.request(object, timeout: 1)
+    }
+
+    /// The member must be a listed regular file of the admitted generation;
+    /// `env` is the recipe's (`{gen:<pack>}` names an admitted generation).
+    static func exec(_ inv: Invocation, cmd: PackCommand, lease: PackUseLease) -> Never {
+        guard let dir = lease.paths[inv.pack], let sel = lease.selections[inv.pack] else {
+            fail(.make(inv.pack, step: .admission, cause: .store_error, details: ["reason": "the admitted closure does not contain the pack"]))
+        }
+        let members = PackStore.marker(sel.gen)?.members ?? []
+        guard PackStore.safeRelative(cmd.member), members.contains(where: { $0.path == cmd.member && $0.type == .file }) else {
+            fail(.make(inv.pack, ref: sel.gen.pin, step: .admission, cause: .store_error,
+                       details: ["reason": "\(cmd.member) is not a file of the selected version", "generation": "g\(sel.gen.generation)"],
+                       next: ["briglia-toolchain fix \(inv.pack)"]))
+        }
+        let path = dir + "/" + cmd.member
+        for (k, v) in cmd.env {
+            var value = v
+            for (p, d) in lease.paths { value = value.replacingOccurrences(of: "{gen:\(p)}", with: d) }
+            setenv(k, value, 1)
+        }
+        var cargs: [UnsafeMutablePointer<CChar>?] = ([path] + inv.args).map { strdup($0) }
+        cargs.append(nil)
+        execv(path, cargs)
+        let e = String(cString: strerror(errno))
+        fail(.make(inv.pack, ref: sel.gen.pin, step: .admission, cause: .store_error, details: ["reason": "could not start \(cmd.member): \(e)"]))
+    }
+}

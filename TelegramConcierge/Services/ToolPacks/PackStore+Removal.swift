@@ -163,9 +163,19 @@ extension PackStore {
             case .stopped?, .alreadyComplete?:
                 if outcome == .stopped { items.append(.init(pack: pack, generation: label, outcome: .removed(freedBytes: 0))) }
                 continue
-            case .stoppedRetained?:
-                items.append(refused(.attach_unresolved, ["reason": "the install stopped but its attempt was kept (an unresolved disk-image attach or a failed cleanup)"],
-                                     "An interrupted disk-image install may still be completing. Restarting the Mac resolves it."))
+            case .stoppedRetained(let why, let detail)?:
+                // The supervisor says why it kept the attempt (M1b Codex
+                // note 3): only an unresolved disk-image attach gets the
+                // restart advice; an ordinary cleanup failure does not.
+                if why == .attachUnresolved {
+                    var d = ["reason": "the install stopped but kept its attempt: a disk-image attach is unresolved"]
+                    if let detail { d["attach"] = detail }
+                    items.append(refused(.attach_unresolved, d,
+                                         "An interrupted disk-image install may still be completing. Restarting the Mac resolves it."))
+                } else {
+                    items.append(refused(.store_error, ["reason": "the install stopped, but cleaning up after it failed: \(detail ?? "no reason given")",
+                                                        "next": "its files stay in place; the next install or `briglia-toolchain remove \(pack)` retries the cleanup"]))
+                }
                 continue
             case .survivorsUnconfirmed(let pids)?:
                 items.append(refused(.survivors_unconfirmed, ["pids": pids.map(String.init).joined(separator: " ")])); continue

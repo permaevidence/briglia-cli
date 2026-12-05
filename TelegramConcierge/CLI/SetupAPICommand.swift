@@ -131,9 +131,20 @@ struct SetupAPI: AsyncParsableCommand {
             case "probe": respond(await SetupAPICore.probe(object))
             default: respond(await SetupAPICore.service(object))
             }
+        // Tool packs (toolchain plan §4.4): the Mac app's contract. `ensure`
+        // streams progress as JSON lines on stderr; stdout carries the one
+        // response object.
+        case "packs.status":
+            respond(PackStatusText.json(table: PackPinTable.compiled, owner: nil))
+        case "packs.ensure", "packs.remove":
+            let data = FileHandle.standardInput.readDataToEndOfFile()
+            guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+                respond(SetupAPICore.transportError("stdin must carry exactly one JSON request object"), exitCode: 64)
+            }
+            respond(PackSetupAPI.perform(verb, object))
         default:
             respond(SetupAPICore.transportError(
-                "unknown verb '\(verb)' — expected status | probe | apply | service | migrate"), exitCode: 64)
+                "unknown verb '\(verb)' — expected status | probe | apply | service | migrate | packs.status | packs.ensure | packs.remove"), exitCode: 64)
         }
     }
 }

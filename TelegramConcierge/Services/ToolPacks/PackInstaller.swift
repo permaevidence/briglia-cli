@@ -22,13 +22,16 @@ enum PackInstaller {
 
     /// Dependencies (depth-first, each once), then the pack itself.
     static func ensure(_ id: String, table: PackPinTable, hints: [PackAddressHint] = [], retryRefusal: Bool = false,
-                       binary: String? = nil, onProgress: ((String, PackProgressRecord) -> Void)? = nil) -> PackInstallResult {
+                       binary: String? = nil, environment: [String: String]? = nil,
+                       onProgress: ((String, PackProgressRecord) -> Void)? = nil) -> PackInstallResult {
         var visiting = Set<String>()
-        return ensure(id, table: table, hints: hints, retryRefusal: retryRefusal, binary: binary, onProgress: onProgress, visiting: &visiting)
+        return ensure(id, table: table, hints: hints, retryRefusal: retryRefusal, binary: binary, environment: environment,
+                      onProgress: onProgress, visiting: &visiting)
     }
 
     // swiftlint:disable:next function_parameter_count
     private static func ensure(_ id: String, table: PackPinTable, hints: [PackAddressHint], retryRefusal: Bool, binary: String?,
+                               environment: [String: String]?,
                                onProgress: ((String, PackProgressRecord) -> Void)?, visiting: inout Set<String>) -> PackInstallResult {
         guard let pin = table.pin(id) else {
             return PackInstallResult(outcome: .failed, pack: id, report: .make(id, step: .dependency, cause: .store_error, details: ["reason": "unknown pack"]))
@@ -38,12 +41,15 @@ enum PackInstaller {
         }
         for dep in pin.dependsOn {
             if PackStore.isReady(dep, table: table).isReady { continue }
-            let r = ensure(dep, table: table, hints: hints, retryRefusal: false, binary: binary, onProgress: onProgress, visiting: &visiting)
+            let r = ensure(dep, table: table, hints: hints, retryRefusal: false, binary: binary, environment: environment,
+                           onProgress: onProgress, visiting: &visiting)
             guard r.outcome == .installed || r.outcome == .alreadyComplete else {
                 var rep = PackFailureReport.make(id, step: .dependency, cause: .dependency_failed,
                                                  details: ["dependency": dep, "dependency_cause": r.report?.cause.rawValue ?? r.outcome.rawValue])
                 rep.nextActions = ["briglia-toolchain status \(dep)", "briglia-toolchain fix \(dep)"]
-                return PackInstallResult(outcome: r.outcome == .cancelled ? .cancelled : .failed, pack: id, report: rep)
+                // A dependency's refusal notice still reaches the owner (§7.3).
+                return PackInstallResult(outcome: r.outcome == .cancelled ? .cancelled : .failed, pack: id, report: rep,
+                                         refusalNotice: r.refusalNotice)
             }
         }
         if case .ready(let sel, _) = PackStore.isReady(id, table: table), !sel.viaPrevious {
@@ -53,18 +59,18 @@ enum PackInstaller {
             return PackInstallResult(outcome: .failed, pack: id, report: .make(id, step: .dependency, cause: .store_error,
                                                                                details: ["reason": "not a private pack on this platform"]))
         }
-        return install(id, table: table, hints: hints, retryRefusal: retryRefusal, binary: binary,
+        return install(id, table: table, hints: hints, retryRefusal: retryRefusal, binary: binary, environment: environment,
                        onProgress: onProgress.map { cb in { cb(id, $0) } })
     }
 
     /// One supervisor child for one pack; blocks until it reports.
     static func install(_ id: String, table: PackPinTable, hints: [PackAddressHint] = [], retryRefusal: Bool = false,
-                        binary: String? = nil, environment: [String: String]? = nil,
+                        repair: Bool = false, binary: String? = nil, environment: [String: String]? = nil,
                         onProgress: ((PackProgressRecord) -> Void)? = nil) -> PackInstallResult {
         func failed(_ why: String) -> PackInstallResult {
             PackInstallResult(outcome: .failed, pack: id, report: .make(id, step: .download, cause: .store_error, details: ["reason": why]))
         }
-        let req = PackInstallRequest(pack: id, pinsDigest: table.digest, hints: hints, retryRefusal: retryRefusal)
+        let req = PackInstallRequest(pack: id, pinsDigest: table.digest, hints: hints, retryRefusal: retryRefusal, repair: repair)
         guard var line = try? JSONEncoder().encode(req) else { return failed("could not encode the request") }
         line.append(0x0a)
         let p = Process()

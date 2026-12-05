@@ -1231,6 +1231,9 @@ extension ConversationManager {
         for line in settingsPendingStatusLines() { contextLine += "\n" + line }
         // Experimental phone channel (plan §12): empty with the switch
         // off, with no phone link and with nothing paired.
+        // Tool packs (toolchain plan §4.1, §6.4): installing, refused,
+        // interrupted, old versions above the note. Empty otherwise.
+        for line in PackStatusText.statusLines(table: PackOwner.shared.table, owner: PackOwner.shared) { contextLine += "\n" + line }
         for line in phoneSwitchStatusLines() { contextLine += "\n" + line }
         for line in phoneStatusLines() { contextLine += "\n" + line }
         // BGPRUNE{ A-STATUS

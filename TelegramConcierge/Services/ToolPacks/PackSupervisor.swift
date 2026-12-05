@@ -29,6 +29,21 @@ struct PackInstallRequest: Codable, Equatable, Sendable {
     var pinsDigest: String
     var hints: [PackAddressHint] = []
     var retryRefusal: Bool = false
+    /// `fix` (§7.2): re-validate every member hash of the newest complete
+    /// generation; on a mismatch build g<N+1> and retire the old one.
+    var repair: Bool = false
+
+    init(pack: String, pinsDigest: String, hints: [PackAddressHint] = [], retryRefusal: Bool = false, repair: Bool = false) {
+        self.pack = pack; self.pinsDigest = pinsDigest; self.hints = hints; self.retryRefusal = retryRefusal; self.repair = repair
+    }
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        pack = try c.decode(String.self, forKey: .pack)
+        pinsDigest = try c.decode(String.self, forKey: .pinsDigest)
+        hints = try c.decodeIfPresent([PackAddressHint].self, forKey: .hints) ?? []
+        retryRefusal = try c.decodeIfPresent(Bool.self, forKey: .retryRefusal) ?? false
+        repair = try c.decodeIfPresent(Bool.self, forKey: .repair) ?? false
+    }
 }
 
 struct PackInstallResult: Codable, Equatable, Sendable {
@@ -142,7 +157,7 @@ final class PackSupervisorRun {
     var runner: PackWorkerRunner?
     /// Set with the final acknowledgements: requests that arrive later get
     /// that answer, not `accepted` (round-1 review, Q5).
-    var finalState: (PackCancelAck.State, [Int32])?
+    var finalState: (PackCancelAck.State, [Int32], PackCancelAck.RetainedReason?, String?)?
 
     init(request: PackInstallRequest) { self.request = request }
 
@@ -180,7 +195,19 @@ final class PackSupervisorRun {
         }
         defer { lock.release() }
         if let g = PackStore.highestSelectable(ref) {
-            return PackInstallResult(outcome: .alreadyComplete, pack: pin.id, generation: g)
+            guard request.repair else { return PackInstallResult(outcome: .alreadyComplete, pack: pin.id, generation: g) }
+            // `fix`: recovery first (it clears orphaned installer workers),
+            // then the full hash check; a clean generation is left as it is.
+            let rec = PackRecovery.recover(lock)
+            if var rep = rec.report {
+                rep.pack = pin.id
+                return PackInstallResult(outcome: .failed, pack: pin.id, report: rep)
+            }
+            guard let damage = PackRepair.damage(ref, generation: g, pinned: pp.members) else {
+                return PackInstallResult(outcome: .alreadyComplete, pack: pin.id, generation: g)
+            }
+            repairing = (g, damage)
+            progress("repair", 0, 1)
         }
         var strict = false
         do {
@@ -277,6 +304,8 @@ final class PackSupervisorRun {
     }
 
     var selfTestSeconds: Double = 0
+    /// `fix` found this generation damaged; the new one replaces it.
+    var repairing: (generation: Int, damage: String)?
 
     // MARK: publication (serialised with cancel requests, §6.4)
 
@@ -302,6 +331,13 @@ final class PackSupervisorRun {
             throw error
         }
         cl.release()
+        // A repair retires every older selectable generation of this pin
+        // (never moved, never deleted: §7.2 `fix`).
+        if repairing != nil {
+            for g in PackStore.generations(of: ref) where g.generation < gen.generation && g.selectable {
+                try? PackStore.retire(lock, generation: g.generation, replacedBy: gen.generation)
+            }
+        }
         PackSeams.crash("after-publish")
         PackSeams.pause("after-publish")
         try? PackRecovery.removeScratch(scratch)
@@ -331,7 +367,7 @@ final class PackSupervisorRun {
             return result
         }
         if let unresolved = PackRecovery.resolveDiskImage(scratch, lock: lock, record: PackStorePaths.pinFile(ref, "attempt.json")) {
-            finalAcks(.stoppedRetained, clear: false)
+            finalAcks(.stoppedRetained, clear: false, reason: .attachUnresolved, detail: unresolved)
             return fail(.unpack, .attach_unresolved, ["reason": unresolved],
                         userAction: "An interrupted disk-image install may still be completing. Restarting the Mac resolves it.")
         }
@@ -347,7 +383,7 @@ final class PackSupervisorRun {
                 result.refusalNotice = "Briglia refused a download of \(name): the file did not match its fingerprint twice. This can mean tampering or a network problem. Nothing was installed."
             }
         } catch {
-            finalAcks(.stoppedRetained, clear: false)
+            finalAcks(.stoppedRetained, clear: false, reason: .cleanupFailed, detail: "\(error)")
             return fail(.unpack, .store_error, ["reason": "cleanup after \(failure.cause.rawValue) failed: \(error)"])
         }
         finalAcks(.stopped, clear: true)
@@ -357,15 +393,16 @@ final class PackSupervisorRun {
     /// Final acknowledgements under `cancel.lock`; with `clear`, the attempt
     /// record ends in the same critical section, so a late requester reads
     /// `not_running`.
-    func finalAcks(_ state: PackCancelAck.State, pids: [Int32] = [], clear: Bool) {
+    func finalAcks(_ state: PackCancelAck.State, pids: [Int32] = [], clear: Bool,
+                   reason: PackCancelAck.RetainedReason? = nil, detail: String? = nil) {
         guard let aid = attemptId, let cl = try? PackCancel.takeCancelLock(ref) else { return }
         defer { cl.release() }
-        seenLock.lock(); finalState = (state, pids); seenLock.unlock()
+        seenLock.lock(); finalState = (state, pids, reason, detail); seenLock.unlock()
         // A retained attempt stays "live" until this process exits: requests
         // admitted after this pass get this answer at once (round-2, C2).
-        if !clear { PackCancel.writeFinal(ref, attemptId: aid, PackCancelAck(state: state, pids: pids, at: Date())) }
+        if !clear { PackCancel.writeFinal(ref, attemptId: aid, PackCancelAck(state: state, pids: pids, reason: reason, detail: detail, at: Date())) }
         for r in PackCancel.requests(ref, attemptId: aid) {
-            PackCancel.ack(ref, requestId: r.requestId, state, pids: pids, holdingCancelLock: true)
+            PackCancel.ack(ref, requestId: r.requestId, state, pids: pids, reason: reason, detail: detail, holdingCancelLock: true)
         }
         if clear { try? PackStore.clearAttempt(lock) }
     }
@@ -382,7 +419,7 @@ final class PackSupervisorRun {
                     let fresh = self.seenRequests.insert(r.requestId).inserted
                     let final = self.finalState
                     self.seenLock.unlock()
-                    if let final { PackCancel.ack(ref, requestId: r.requestId, final.0, pids: final.1) }
+                    if let final { PackCancel.ack(ref, requestId: r.requestId, final.0, pids: final.1, reason: final.2, detail: final.3) }
                     else if fresh { PackCancel.ack(ref, requestId: r.requestId, .accepted) }
                     PackSupervisor.flags.requested = true
                 }
@@ -412,5 +449,25 @@ struct PackRefusalRaised: Error {
                           details: ["artifact": artifact.name, "sha256_expected": artifact.sha256,
                                     "sha256_actual": actual.joined(separator: ","), "url": urls.joined(separator: " ")],
                           userAction: "Briglia refused this download: it did not match its fingerprint twice. This can mean tampering or a network problem. Check the network, then run `briglia-toolchain retry`.")
+    }
+}
+
+// MARK: - `fix`: the full hash check of a published generation (§6.2, §7.2)
+
+enum PackRepair {
+    /// nil when every member of `g<generation>` matches its pinned type,
+    /// size, SHA-256 and link target, and nothing else is present; otherwise
+    /// the first difference. Pinned members are the compiled ones, or the
+    /// marker's for a pin whose members are recorded at install (python).
+    static func damage(_ ref: PackPinRef, generation: Int, pinned: [PackMember]) -> String? {
+        let dir = PackStorePaths.genDir(ref, generation)
+        guard RuntimeFS.kind(dir.path) == .directory else { return "the version folder is missing" }
+        let want: [PackMember]
+        if !pinned.isEmpty { want = pinned } else if let m = PackStore.marker(PackGenRef(pin: ref, generation: generation)) {
+            want = m.members
+        } else { return "the .complete marker cannot be read" }
+        let actual: [PackMember]
+        do { actual = try PackPayload.members(dir) } catch { return "the payload cannot be read: \(error)" }
+        return PackPayload.compare(actual, pinned: want)
     }
 }

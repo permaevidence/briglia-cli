@@ -474,6 +474,11 @@ struct Doctor: AsyncParsableCommand {
         }
         for line in RetiredIntegrations.doctorLines() { note(line) }
 
+        print("\nTool packs")
+        for line in PackStatusText.doctorLines(table: PackPinTable.compiled, context: PackLaunchers.liveContext()) {
+            if line.hasPrefix("✖ ") { check(String(line.dropFirst(2)), ok: false) } else { print("  \(line)") }
+        }
+
         // Security (auto-update plan, Phase 0): read-only, never a failing
         // check — Briglia's own pins and the host's pending OS updates.
         print("\nSecurity")
