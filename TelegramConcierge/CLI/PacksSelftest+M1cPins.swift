@@ -18,6 +18,7 @@ extension PacksHarness {
         runM1cRetained()
         runM1cStatus()
         runM1cRoundOne()
+        runM1cRoundTwo()
     }
 
     func runM1cPins() {
