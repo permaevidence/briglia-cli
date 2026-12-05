@@ -137,6 +137,45 @@ final class GitCheckpointTracker: @unchecked Sendable {
 
     // MARK: - Git plumbing
 
+    /// The git checkpoints run: on macOS the validated git of the active
+    /// developer directory (`PackCLT.developerGit`, path logic only, nothing
+    /// executed), nil when the Mac has none; elsewhere `/usr/bin/git`.
+    nonisolated(unsafe) static var cltProbe: PackCLT.Probe? = nil     // selftests: fake roots
+    static func gitExecutable() -> String? {
+        #if os(macOS)
+        // The fake-root probe is a test seam: development builds only (§11.2).
+        return PackCLT.developerGit(PackSeams.isDev ? (cltProbe ?? .live) : .live)
+        #else
+        return "/usr/bin/git"
+        #endif
+    }
+
+    private static let skipLock = NSLock()
+    nonisolated(unsafe) private static var skippedAt: Date?
+
+    /// The first skipped checkpoint of this process (nil when none was).
+    static var checkpointsSkippedAt: Date? {
+        skipLock.lock(); defer { skipLock.unlock() }
+        return skippedAt
+    }
+
+    static func noteSkippedWithoutDeveloperTools() {
+        skipLock.lock(); defer { skipLock.unlock() }
+        if skippedAt == nil { skippedAt = Date() }
+    }
+
+    /// Selftests only.
+    static func resetSkippedNote() {
+        skipLock.lock(); defer { skipLock.unlock() }
+        skippedAt = nil
+    }
+
+    /// The one /status line while checkpoints are skipped (§6.7).
+    static func statusLines() -> [String] {
+        guard checkpointsSkippedAt != nil, gitExecutable() == nil else { return [] }
+        return ["Git checkpoints: skipped — Apple's Command Line Tools are not installed on this Mac (nothing was opened). Install them from Briglia → Tools to get pre-edit checkpoints."]
+    }
+
     /// Walks up from a touched path to the directory containing `.git`
     /// (a directory for normal repos, a file for linked worktrees/submodules).
     static func repoRoot(forTouchedPath path: String) -> URL? {
@@ -189,7 +228,16 @@ final class GitCheckpointTracker: @unchecked Sendable {
     /// checkpoint is silently skipped. stdin is nulled so git can never sit
     /// waiting for input.
     static func runGit(_ args: [String], in workdir: String, timeoutSeconds: Double = 15,
-                       executable: String = "/usr/bin/git") -> String? {
+                       executable: String? = nil) -> String? {
+        // R8 (toolchain §6.7, M3): never `/usr/bin/git` on a Mac. Without the
+        // developer tools it is Apple's placeholder, which opens the "install
+        // developer tools" dialog; the checkpoint is skipped and /status says
+        // so once. With them, the validated git of the active developer
+        // directory runs directly.
+        guard let executable = executable ?? gitExecutable() else {
+            noteSkippedWithoutDeveloperTools()
+            return nil
+        }
         // Diagnostics: the subcommand name only (never paths or messages).
         let label = args.first ?? "?"
         let runToken = StageMarkers.enter("git.run", detail: label)

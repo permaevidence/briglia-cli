@@ -58,6 +58,9 @@ enum PackOwnerStartup {
         #if os(macOS)
         MacAppStatus.register()
         #endif
+        // §6.7 (M3): a skipped git checkpoint (no Apple developer tools) is
+        // noted once in /status.
+        PackStatusHooks.register(.init(id: "git-checkpoints", statusLines: { GitCheckpointTracker.statusLines() }, doctorLines: { [] }))
         guard PackPlatform.current != nil else { return }      // Ubuntu Touch: inert
         let r = PackLaunchers.sync(PackLaunchers.liveContext())
         PackOwner.shared.launcherContext = { PackLaunchers.liveContext() }
@@ -92,7 +95,8 @@ enum PackOwnerStartup {
         // the layer after that venv is removed (M2 round 1, R4).
         PythonPack.markSetupLayerWanted()
         var started: [String] = []
-        for pin in owner.table.pins where pin.layer == "setup" && pin.platform(platform)?.provider == .private {
+        // Layer 1 (`infra`, the Mac ffmpeg pack, M3) converges like the setup layer.
+        for pin in owner.table.pins where (pin.layer == "setup" || pin.layer == "infra") && pin.platform(platform)?.provider == .private {
             switch owner.readiness(pin.id) {
             case .ready(let sel, _) where !sel.viaPrevious: continue       // its own pin: nothing to do
             case .ready, .notInstalled: break                              // a previous pin serves meanwhile, or none

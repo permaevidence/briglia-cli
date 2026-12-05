@@ -30,8 +30,60 @@ enum LinuxPackageMap {
         case ("libreoffice", _): return "libreoffice"
         case ("pip", "pacman"): return "python-pip"
         case ("pip", _): return "python3-pip"
+        case ("xz", "apt-get"): return "xz-utils"
+        case ("xz", _): return "xz"
         default: return logical
         }
+    }
+
+    // MARK: Layer 1 (private toolchain plan §3, §4.4; M3)
+
+    /// Linux Layer 1: what Briglia's own features and the pack installer use
+    /// from the distribution (one sudo step). zip/unzip/xz: the installer's
+    /// archives (M0: absent from every tested base image).
+    static let layerOne = ["poppler", "imagemagick", "ffmpeg", "zip", "unzip", "xz"]
+
+    /// The programs each Layer-1 entry must provide; an inner list means
+    /// "any one of these" (ImageMagick 7 is `magick`, 6 is `convert`).
+    static let layerOneTools: [String: [[String]]] = [
+        "poppler": [["pdftoppm"], ["pdftotext"], ["pdfinfo"]],
+        "imagemagick": [["magick", "convert"]],
+        "ffmpeg": [["ffmpeg"], ["ffprobe"]],
+        "zip": [["zip"]],
+        "unzip": [["unzip"]],
+        "xz": [["xz"]],
+    ]
+
+    /// The Layer-1 entries `find` cannot resolve, in `layerOne` order.
+    /// Pure: `find` is `PlatformBinary.find` in production.
+    static func missingLayerOne(find: (String) -> String?) -> [String] {
+        layerOne.filter { logical in
+            (layerOneTools[logical] ?? []).contains { alternatives in alternatives.allSatisfy { find($0) == nil } }
+        }
+    }
+
+    /// The Layer-1 entry a program belongs to (reports name the package).
+    static func logical(forTool tool: String) -> String? {
+        layerOneTools.first { $0.value.contains { $0.contains(tool) } }?.key
+    }
+
+    /// The distribution's package manager, by the programs `find` resolves.
+    static func detectManager(find: (String) -> String? = { PlatformBinary.find($0) }) -> String? {
+        managers.first { find($0) != nil }
+    }
+
+    /// The exact command a person runs to install `tools` (programs, mapped
+    /// to their packages): `sudo apt-get install -y ffmpeg`. nil without a
+    /// known package manager.
+    static func installLine(tools: [String], manager: String? = detectManager()) -> String? {
+        guard let manager else { return nil }
+        var packages: [String] = []
+        for t in tools {
+            let p = package(logical(forTool: t) ?? t, manager: manager)
+            if !packages.contains(p) { packages.append(p) }
+        }
+        guard !packages.isEmpty else { return nil }
+        return (["sudo", manager] + installArgs(for: manager) + packages).joined(separator: " ")
     }
 
     /// The quick setup's full mandatory install for one manager, in order.

@@ -73,9 +73,7 @@ enum PackInstaller {
         case .distroReady:
             return PackInstallResult(outcome: .alreadyComplete, pack: id)
         case .distroMissing(let tools):
-            return PackInstallResult(outcome: .failed, pack: id, report: .make(id, step: .dependency, cause: .missing_system_tool,
-                                                                               details: ["missing": tools.joined(separator: " ")],
-                                                                               userAction: "Install \(tools.joined(separator: ", ")) with this computer's package manager (sudo)."))
+            return PackInstallResult(outcome: .failed, pack: id, report: .distroMissing(id, tools: tools))
         default: break
         }
         guard let platform = table.platform, pin.platform(platform)?.provider == .private else {

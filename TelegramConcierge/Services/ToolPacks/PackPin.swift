@@ -93,6 +93,19 @@ struct PackCommand: Codable, Equatable, Sendable {
     }
 }
 
+/// A file Briglia writes into the payload itself (toolchain M3: the fonts
+/// pack's `fonts.conf`, §4.8). Its text is compiled in, its SHA-256 is part
+/// of the pin identity, and it is a recorded member like any extracted file.
+/// Only plain top-level names; the installer refuses to overwrite anything.
+struct PackGeneratedFile: Codable, Equatable, Sendable {
+    var path: String
+    var text: String
+
+    static func validPath(_ s: String) -> Bool {
+        PackCommand.validName(s) && s != "." && s != ".."
+    }
+}
+
 /// A previous pin this release accepts while its own pin downloads (§5.3).
 struct PackPreviousPin: Codable, Equatable, Sendable {
     var version: String
@@ -120,6 +133,9 @@ struct PackPlatformPin: Codable, Equatable, Sendable {
     /// Launcher commands (§6.5); not part of the pin identity (they name
     /// members, they do not shape the payload), but part of the table digest.
     var commands: [PackCommand] = []
+    /// Files the installer writes into the payload (toolchain M3); part of
+    /// the pin identity (path and SHA-256 of the text).
+    var generated: [PackGeneratedFile] = []
 
     init(provider: PackProvider) { self.provider = provider }
 
@@ -136,6 +152,7 @@ struct PackPlatformPin: Codable, Equatable, Sendable {
         distroBinaries = try c.decodeIfPresent([String].self, forKey: .distroBinaries) ?? []
         acceptsPrevious = try c.decodeIfPresent([PackPreviousPin].self, forKey: .acceptsPrevious) ?? []
         commands = try c.decodeIfPresent([PackCommand].self, forKey: .commands) ?? []
+        generated = try c.decodeIfPresent([PackGeneratedFile].self, forKey: .generated) ?? []
     }
 }
 
@@ -157,15 +174,17 @@ struct PackPin: Codable, Equatable, Sendable {
 
     /// The pin identity (§4.1 "Pin identity"): SHA-256 of the canonical JSON
     /// `{pack, version, triple, recipe, artifacts:[{sha256, kind, extract}],
-    /// lockSha256 (python only)}`. nil when the platform has no private pin.
+    /// lockSha256 (python only), generated:[{path, sha256}] (only when the
+    /// pin writes files, M3)}`. nil when the platform has no private pin.
     func digest(for p: PackPlatform) -> String? {
         guard let pp = platform(p), pp.provider == .private else { return nil }
         return PackPin.identityDigest(pack: id, version: version, triple: p.rawValue,
-                                      recipe: pp.recipe, artifacts: pp.artifacts, lockSha256: pp.lockSha256)
+                                      recipe: pp.recipe, artifacts: pp.artifacts, lockSha256: pp.lockSha256,
+                                      generated: pp.generated)
     }
 
     static func identityDigest(pack: String, version: String, triple: String, recipe: Int,
-                               artifacts: [PackArtifact], lockSha256: String?) -> String {
+                               artifacts: [PackArtifact], lockSha256: String?, generated: [PackGeneratedFile] = []) -> String {
         var obj: [String: PackJSONValue] = [
             "pack": .string(pack),
             "version": .string(version),
@@ -180,6 +199,11 @@ struct PackPin: Codable, Equatable, Sendable {
             }),
         ]
         if let lockSha256 { obj["lockSha256"] = .string(lockSha256) }
+        if !generated.isEmpty {
+            obj["generated"] = .array(generated.map {
+                .object(["path": .string($0.path), "sha256": .string(RuntimeFS.sha256(Data($0.text.utf8)))])
+            })
+        }
         return PackCanonicalJSON.sha256Hex(.object(obj))
     }
 

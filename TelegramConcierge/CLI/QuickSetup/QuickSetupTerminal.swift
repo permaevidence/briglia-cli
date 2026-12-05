@@ -738,7 +738,7 @@ final class QuickSetupFlow {
         keepAwake = computer()["keep_awake_ok"] as? Bool == true
         io.say(keepAwake ? "✔ Keep awake: this Mac won't sleep while Briglia is running"
                          : "⚠ Keep awake: this Mac may go to sleep while Briglia runs.")
-        await installTools(intro: "Installing media tools (ffmpeg, ImageMagick, poppler, LibreOffice, Python packages). This can take 5–15 minutes…")
+        await installTools(intro: "Installing media tools (Briglia's ffmpeg and fonts, poppler, LibreOffice, Python). This can take 5–15 minutes…")
         return true
     }
 
@@ -801,7 +801,7 @@ final class QuickSetupFlow {
         let after = await toolsStatus()
         if after["complete"] as? Bool == true {
             toolsInstalled = true
-            io.say(isLinux ? "✔ media tools ✔ python3-venv" : "✔ ffmpeg ✔ ImageMagick ✔ poppler ✔ LibreOffice ✔ Python")
+            io.say(isLinux ? "✔ media tools ✔ python3-venv" : "✔ ffmpeg ✔ poppler ✔ LibreOffice ✔ Python")
         } else {
             let why = after["error"] as? String ?? ("Still missing: " + ((after["missing"] as? [String]) ?? []).joined(separator: ", ") + ".")
             io.say("✖ \(why) Continuing; install them later in briglia menu (Document & media tools).")

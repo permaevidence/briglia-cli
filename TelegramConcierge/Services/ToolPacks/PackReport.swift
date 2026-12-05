@@ -49,6 +49,20 @@ struct PackFailureReport: Codable, Equatable, Sendable {
         return s
     }
 
+    /// A distro-provided pack whose programs are missing (§7.1): the exact
+    /// install line when the package manager is known (Layer 1, M3).
+    static func distroMissing(_ pack: String, tools: [String], statusOf: String? = nil,
+                              manager: String? = LinuxPackageMap.detectManager()) -> PackFailureReport {
+        let action: String
+        if let line = LinuxPackageMap.installLine(tools: tools, manager: manager) {
+            action = "Install \(tools.joined(separator: ", ")) with `\(line)` (it needs this computer's password)."
+        } else {
+            action = "Install \(tools.joined(separator: ", ")) with this computer's package manager (sudo)."
+        }
+        return .make(pack, step: .dependency, cause: .missing_system_tool, details: ["missing": tools.joined(separator: " ")],
+                     userAction: action, next: ["briglia-toolchain status \(statusOf ?? pack)"])
+    }
+
     static func make(_ pack: String, ref: PackPinRef? = nil, step: Step, cause: Cause,
                      details: [String: String] = [:], userAction: String? = nil, next: [String] = []) -> PackFailureReport {
         let pin = ref.flatMap { PackPinTable.compiled.pin($0.pack) }

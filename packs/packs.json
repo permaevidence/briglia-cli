@@ -1371,6 +1371,954 @@
           "peakBytes": 719786073
         }
       }
+    },
+    {
+      "id": "fonts",
+      "version": "4.1+4.005R+2.37",
+      "names": {
+        "en": "Document fonts (Inter, Source Serif 4, DejaVu)",
+        "it": "Caratteri per i documenti (Inter, Source Serif 4, DejaVu)"
+      },
+      "licence": "OFL-1.1 (Inter, Source Serif 4); Bitstream Vera and DejaVu licence (DejaVu)",
+      "layer": "setup",
+      "scope": "load",
+      "exposure": "briglia-output",
+      "dependsOn": [],
+      "upstream": {
+        "type": "none",
+        "note": "the three font releases publish no digest: trust on first fetch, to be confirmed from a second network (plan §5.2, M0 report §1)"
+      },
+      "platforms": {
+        "macos-arm64": {
+          "provider": "private",
+          "recipe": 1,
+          "artifacts": [
+            {
+              "name": "Inter-4.1.zip",
+              "urls": [
+                "https://github.com/rsms/inter/releases/download/v4.1/Inter-4.1.zip"
+              ],
+              "kind": "zip",
+              "extract": [
+                {
+                  "from": "extras/ttf/Inter-Regular.ttf",
+                  "to": "Inter-Regular.ttf"
+                },
+                {
+                  "from": "extras/ttf/Inter-Bold.ttf",
+                  "to": "Inter-Bold.ttf"
+                },
+                {
+                  "from": "extras/ttf/Inter-Italic.ttf",
+                  "to": "Inter-Italic.ttf"
+                },
+                {
+                  "from": "extras/ttf/Inter-BoldItalic.ttf",
+                  "to": "Inter-BoldItalic.ttf"
+                },
+                {
+                  "from": "LICENSE.txt",
+                  "to": "Inter-LICENSE.txt"
+                }
+              ],
+              "sha256": "9883fdd4a49d4fb66bd8177ba6625ef9a64aa45899767dde3d36aa425756b11e",
+              "size": 33707794,
+              "upstreamCheck": "TRUST ON FIRST FETCH: no upstream value is published (needs a second network's agreement)"
+            },
+            {
+              "name": "source-serif-4.005_Desktop.zip",
+              "urls": [
+                "https://github.com/adobe-fonts/source-serif/releases/download/4.005R/source-serif-4.005_Desktop.zip"
+              ],
+              "kind": "zip",
+              "extract": [
+                {
+                  "from": "source-serif-4.005_Desktop/TTF/SourceSerif4-Regular.ttf",
+                  "to": "SourceSerif4-Regular.ttf"
+                },
+                {
+                  "from": "source-serif-4.005_Desktop/TTF/SourceSerif4-Bold.ttf",
+                  "to": "SourceSerif4-Bold.ttf"
+                },
+                {
+                  "from": "source-serif-4.005_Desktop/TTF/SourceSerif4-It.ttf",
+                  "to": "SourceSerif4-It.ttf"
+                },
+                {
+                  "from": "source-serif-4.005_Desktop/TTF/SourceSerif4-BoldIt.ttf",
+                  "to": "SourceSerif4-BoldIt.ttf"
+                },
+                {
+                  "from": "source-serif-4.005_Desktop/LICENSE.md",
+                  "to": "SourceSerif4-LICENSE.md"
+                }
+              ],
+              "sha256": "549fdb8f9a682bd06944298621404969f6de77c2e422ff3b8244a1dcd6a0c425",
+              "size": 17634695,
+              "upstreamCheck": "TRUST ON FIRST FETCH: no upstream value is published (needs a second network's agreement)"
+            },
+            {
+              "name": "dejavu-fonts-ttf-2.37.zip",
+              "urls": [
+                "https://github.com/dejavu-fonts/dejavu-fonts/releases/download/version_2_37/dejavu-fonts-ttf-2.37.zip"
+              ],
+              "kind": "zip",
+              "extract": [
+                {
+                  "from": "dejavu-fonts-ttf-2.37/ttf/DejaVuSans.ttf",
+                  "to": "DejaVuSans.ttf"
+                },
+                {
+                  "from": "dejavu-fonts-ttf-2.37/ttf/DejaVuSans-Bold.ttf",
+                  "to": "DejaVuSans-Bold.ttf"
+                },
+                {
+                  "from": "dejavu-fonts-ttf-2.37/ttf/DejaVuSans-Oblique.ttf",
+                  "to": "DejaVuSans-Oblique.ttf"
+                },
+                {
+                  "from": "dejavu-fonts-ttf-2.37/ttf/DejaVuSans-BoldOblique.ttf",
+                  "to": "DejaVuSans-BoldOblique.ttf"
+                },
+                {
+                  "from": "dejavu-fonts-ttf-2.37/ttf/DejaVuSansMono.ttf",
+                  "to": "DejaVuSansMono.ttf"
+                },
+                {
+                  "from": "dejavu-fonts-ttf-2.37/ttf/DejaVuSansMono-Bold.ttf",
+                  "to": "DejaVuSansMono-Bold.ttf"
+                },
+                {
+                  "from": "dejavu-fonts-ttf-2.37/ttf/DejaVuSerif.ttf",
+                  "to": "DejaVuSerif.ttf"
+                },
+                {
+                  "from": "dejavu-fonts-ttf-2.37/ttf/DejaVuSerif-Bold.ttf",
+                  "to": "DejaVuSerif-Bold.ttf"
+                },
+                {
+                  "from": "dejavu-fonts-ttf-2.37/LICENSE",
+                  "to": "DejaVu-LICENSE"
+                }
+              ],
+              "sha256": "7576310b219e04159d35ff61dd4a4ec4cdba4f35c00e002a136f00e96a908b0a",
+              "size": 5522795,
+              "upstreamCheck": "TRUST ON FIRST FETCH: no upstream value is published (needs a second network's agreement)"
+            }
+          ],
+          "generated": [
+            {
+              "path": "fonts.conf",
+              "file": "packs/fonts/fonts-macos.conf"
+            }
+          ],
+          "members": [
+            {
+              "path": "DejaVu-LICENSE",
+              "type": "file",
+              "size": 8816,
+              "sha256": "7a083b136e64d064794c3419751e5c7dd10d2f64c108fe5ba161eae5e5958a93"
+            },
+            {
+              "path": "DejaVuSans-Bold.ttf",
+              "type": "file",
+              "size": 705684,
+              "sha256": "e6476c1b80502924294eed40894c5b18e06c181444ca953e5334262df9c27724"
+            },
+            {
+              "path": "DejaVuSans-BoldOblique.ttf",
+              "type": "file",
+              "size": 643292,
+              "sha256": "eb436dca0c2594b73d8b603b892e374fdfd8d885d25ffb4f18df4c4c0b49e50f"
+            },
+            {
+              "path": "DejaVuSans-Oblique.ttf",
+              "type": "file",
+              "size": 635416,
+              "sha256": "4af75fa16ee6d3ad43e1ecec41862c24954af26a55c6bb1ebb27bd486a50f5f4"
+            },
+            {
+              "path": "DejaVuSans.ttf",
+              "type": "file",
+              "size": 757076,
+              "sha256": "7da195a74c55bef988d0d48f9508bd5d849425c1770dba5d7bfc6ce9ed848954"
+            },
+            {
+              "path": "DejaVuSansMono-Bold.ttf",
+              "type": "file",
+              "size": 331992,
+              "sha256": "bce60f1b4421acd9ea51ba6623d7024ecbe6817a953e3654df62a5e6bdf8f769"
+            },
+            {
+              "path": "DejaVuSansMono.ttf",
+              "type": "file",
+              "size": 340712,
+              "sha256": "b4a6c3e4faab8773f4ff761d56451646409f29abedd68f05d38c2df667d3c582"
+            },
+            {
+              "path": "DejaVuSerif-Bold.ttf",
+              "type": "file",
+              "size": 356088,
+              "sha256": "c47b5527bcdc8dcf9ea8c77054454c5a884beaca2f44851a2a823ee639cbf07f"
+            },
+            {
+              "path": "DejaVuSerif.ttf",
+              "type": "file",
+              "size": 380132,
+              "sha256": "42d1edeb7952f31b1f96d767ed7030b08a39e0c372b0071641518864e2bffb51"
+            },
+            {
+              "path": "Inter-Bold.ttf",
+              "type": "file",
+              "size": 420428,
+              "sha256": "288316099b1e0a47a4716d159098005eef7c0066921f34e3200393dbdb01947f"
+            },
+            {
+              "path": "Inter-BoldItalic.ttf",
+              "type": "file",
+              "size": 425296,
+              "sha256": "948405a16cdc62701da5f4005ed068ca5f4d27061d98f7974ccfc37831d9581d"
+            },
+            {
+              "path": "Inter-Italic.ttf",
+              "type": "file",
+              "size": 417388,
+              "sha256": "bbc051dd204b5019a1aa0bc0ae2aa8a05ab13e7a3f979fa357631dc7feb6833a"
+            },
+            {
+              "path": "Inter-LICENSE.txt",
+              "type": "file",
+              "size": 4380,
+              "sha256": "262481e844521b326f5ecd053e59b98c8b2da78c8ee1bdbb6e8174305e54935a"
+            },
+            {
+              "path": "Inter-Regular.ttf",
+              "type": "file",
+              "size": 411640,
+              "sha256": "40d692fce188e4471e2b3cba937be967878f631ad3ebbbdcd587687c7ebe0c82"
+            },
+            {
+              "path": "SourceSerif4-Bold.ttf",
+              "type": "file",
+              "size": 271568,
+              "sha256": "7cf4f4e1ad74f45058d5bc61716b82560442fbdcd9d3654d2dea96bf6c683d86"
+            },
+            {
+              "path": "SourceSerif4-BoldIt.ttf",
+              "type": "file",
+              "size": 191832,
+              "sha256": "7b215b37f8873f5579f3f8d2ded3ca7c588e2f435cd996605ebfc5befe2cd5eb"
+            },
+            {
+              "path": "SourceSerif4-It.ttf",
+              "type": "file",
+              "size": 187808,
+              "sha256": "9d2950a8f1da66e21502c35d646a1d2148e79f9ea43fd2158cf02f5232e7f430"
+            },
+            {
+              "path": "SourceSerif4-LICENSE.md",
+              "type": "file",
+              "size": 4492,
+              "sha256": "75784a295293a8992f5a8d99210566e0064a012e6dab6731305e3787f15896c7"
+            },
+            {
+              "path": "SourceSerif4-Regular.ttf",
+              "type": "file",
+              "size": 261868,
+              "sha256": "e5a4ee6a3d87bb9024796be390c6771e2a0eb1883dae25effaf57ca01668e24b"
+            },
+            {
+              "path": "fonts.conf",
+              "type": "file",
+              "size": 1122,
+              "sha256": "e4652c757b7117a62a95f90ffcd3400647e072b99e2d3afbbab12a8aef01e132"
+            }
+          ],
+          "installedBytes": 6757030,
+          "peakBytes": 166072277
+        },
+        "linux-x64": {
+          "provider": "private",
+          "recipe": 1,
+          "artifacts": [
+            {
+              "name": "Inter-4.1.zip",
+              "urls": [
+                "https://github.com/rsms/inter/releases/download/v4.1/Inter-4.1.zip"
+              ],
+              "kind": "zip",
+              "extract": [
+                {
+                  "from": "extras/ttf/Inter-Regular.ttf",
+                  "to": "Inter-Regular.ttf"
+                },
+                {
+                  "from": "extras/ttf/Inter-Bold.ttf",
+                  "to": "Inter-Bold.ttf"
+                },
+                {
+                  "from": "extras/ttf/Inter-Italic.ttf",
+                  "to": "Inter-Italic.ttf"
+                },
+                {
+                  "from": "extras/ttf/Inter-BoldItalic.ttf",
+                  "to": "Inter-BoldItalic.ttf"
+                },
+                {
+                  "from": "LICENSE.txt",
+                  "to": "Inter-LICENSE.txt"
+                }
+              ],
+              "sha256": "9883fdd4a49d4fb66bd8177ba6625ef9a64aa45899767dde3d36aa425756b11e",
+              "size": 33707794,
+              "upstreamCheck": "TRUST ON FIRST FETCH: no upstream value is published (needs a second network's agreement)"
+            },
+            {
+              "name": "source-serif-4.005_Desktop.zip",
+              "urls": [
+                "https://github.com/adobe-fonts/source-serif/releases/download/4.005R/source-serif-4.005_Desktop.zip"
+              ],
+              "kind": "zip",
+              "extract": [
+                {
+                  "from": "source-serif-4.005_Desktop/TTF/SourceSerif4-Regular.ttf",
+                  "to": "SourceSerif4-Regular.ttf"
+                },
+                {
+                  "from": "source-serif-4.005_Desktop/TTF/SourceSerif4-Bold.ttf",
+                  "to": "SourceSerif4-Bold.ttf"
+                },
+                {
+                  "from": "source-serif-4.005_Desktop/TTF/SourceSerif4-It.ttf",
+                  "to": "SourceSerif4-It.ttf"
+                },
+                {
+                  "from": "source-serif-4.005_Desktop/TTF/SourceSerif4-BoldIt.ttf",
+                  "to": "SourceSerif4-BoldIt.ttf"
+                },
+                {
+                  "from": "source-serif-4.005_Desktop/LICENSE.md",
+                  "to": "SourceSerif4-LICENSE.md"
+                }
+              ],
+              "sha256": "549fdb8f9a682bd06944298621404969f6de77c2e422ff3b8244a1dcd6a0c425",
+              "size": 17634695,
+              "upstreamCheck": "TRUST ON FIRST FETCH: no upstream value is published (needs a second network's agreement)"
+            },
+            {
+              "name": "dejavu-fonts-ttf-2.37.zip",
+              "urls": [
+                "https://github.com/dejavu-fonts/dejavu-fonts/releases/download/version_2_37/dejavu-fonts-ttf-2.37.zip"
+              ],
+              "kind": "zip",
+              "extract": [
+                {
+                  "from": "dejavu-fonts-ttf-2.37/ttf/DejaVuSans.ttf",
+                  "to": "DejaVuSans.ttf"
+                },
+                {
+                  "from": "dejavu-fonts-ttf-2.37/ttf/DejaVuSans-Bold.ttf",
+                  "to": "DejaVuSans-Bold.ttf"
+                },
+                {
+                  "from": "dejavu-fonts-ttf-2.37/ttf/DejaVuSans-Oblique.ttf",
+                  "to": "DejaVuSans-Oblique.ttf"
+                },
+                {
+                  "from": "dejavu-fonts-ttf-2.37/ttf/DejaVuSans-BoldOblique.ttf",
+                  "to": "DejaVuSans-BoldOblique.ttf"
+                },
+                {
+                  "from": "dejavu-fonts-ttf-2.37/ttf/DejaVuSansMono.ttf",
+                  "to": "DejaVuSansMono.ttf"
+                },
+                {
+                  "from": "dejavu-fonts-ttf-2.37/ttf/DejaVuSansMono-Bold.ttf",
+                  "to": "DejaVuSansMono-Bold.ttf"
+                },
+                {
+                  "from": "dejavu-fonts-ttf-2.37/ttf/DejaVuSerif.ttf",
+                  "to": "DejaVuSerif.ttf"
+                },
+                {
+                  "from": "dejavu-fonts-ttf-2.37/ttf/DejaVuSerif-Bold.ttf",
+                  "to": "DejaVuSerif-Bold.ttf"
+                },
+                {
+                  "from": "dejavu-fonts-ttf-2.37/LICENSE",
+                  "to": "DejaVu-LICENSE"
+                }
+              ],
+              "sha256": "7576310b219e04159d35ff61dd4a4ec4cdba4f35c00e002a136f00e96a908b0a",
+              "size": 5522795,
+              "upstreamCheck": "TRUST ON FIRST FETCH: no upstream value is published (needs a second network's agreement)"
+            }
+          ],
+          "generated": [
+            {
+              "path": "fonts.conf",
+              "file": "packs/fonts/fonts-linux.conf"
+            }
+          ],
+          "members": [
+            {
+              "path": "DejaVu-LICENSE",
+              "type": "file",
+              "size": 8816,
+              "sha256": "7a083b136e64d064794c3419751e5c7dd10d2f64c108fe5ba161eae5e5958a93"
+            },
+            {
+              "path": "DejaVuSans-Bold.ttf",
+              "type": "file",
+              "size": 705684,
+              "sha256": "e6476c1b80502924294eed40894c5b18e06c181444ca953e5334262df9c27724"
+            },
+            {
+              "path": "DejaVuSans-BoldOblique.ttf",
+              "type": "file",
+              "size": 643292,
+              "sha256": "eb436dca0c2594b73d8b603b892e374fdfd8d885d25ffb4f18df4c4c0b49e50f"
+            },
+            {
+              "path": "DejaVuSans-Oblique.ttf",
+              "type": "file",
+              "size": 635416,
+              "sha256": "4af75fa16ee6d3ad43e1ecec41862c24954af26a55c6bb1ebb27bd486a50f5f4"
+            },
+            {
+              "path": "DejaVuSans.ttf",
+              "type": "file",
+              "size": 757076,
+              "sha256": "7da195a74c55bef988d0d48f9508bd5d849425c1770dba5d7bfc6ce9ed848954"
+            },
+            {
+              "path": "DejaVuSansMono-Bold.ttf",
+              "type": "file",
+              "size": 331992,
+              "sha256": "bce60f1b4421acd9ea51ba6623d7024ecbe6817a953e3654df62a5e6bdf8f769"
+            },
+            {
+              "path": "DejaVuSansMono.ttf",
+              "type": "file",
+              "size": 340712,
+              "sha256": "b4a6c3e4faab8773f4ff761d56451646409f29abedd68f05d38c2df667d3c582"
+            },
+            {
+              "path": "DejaVuSerif-Bold.ttf",
+              "type": "file",
+              "size": 356088,
+              "sha256": "c47b5527bcdc8dcf9ea8c77054454c5a884beaca2f44851a2a823ee639cbf07f"
+            },
+            {
+              "path": "DejaVuSerif.ttf",
+              "type": "file",
+              "size": 380132,
+              "sha256": "42d1edeb7952f31b1f96d767ed7030b08a39e0c372b0071641518864e2bffb51"
+            },
+            {
+              "path": "Inter-Bold.ttf",
+              "type": "file",
+              "size": 420428,
+              "sha256": "288316099b1e0a47a4716d159098005eef7c0066921f34e3200393dbdb01947f"
+            },
+            {
+              "path": "Inter-BoldItalic.ttf",
+              "type": "file",
+              "size": 425296,
+              "sha256": "948405a16cdc62701da5f4005ed068ca5f4d27061d98f7974ccfc37831d9581d"
+            },
+            {
+              "path": "Inter-Italic.ttf",
+              "type": "file",
+              "size": 417388,
+              "sha256": "bbc051dd204b5019a1aa0bc0ae2aa8a05ab13e7a3f979fa357631dc7feb6833a"
+            },
+            {
+              "path": "Inter-LICENSE.txt",
+              "type": "file",
+              "size": 4380,
+              "sha256": "262481e844521b326f5ecd053e59b98c8b2da78c8ee1bdbb6e8174305e54935a"
+            },
+            {
+              "path": "Inter-Regular.ttf",
+              "type": "file",
+              "size": 411640,
+              "sha256": "40d692fce188e4471e2b3cba937be967878f631ad3ebbbdcd587687c7ebe0c82"
+            },
+            {
+              "path": "SourceSerif4-Bold.ttf",
+              "type": "file",
+              "size": 271568,
+              "sha256": "7cf4f4e1ad74f45058d5bc61716b82560442fbdcd9d3654d2dea96bf6c683d86"
+            },
+            {
+              "path": "SourceSerif4-BoldIt.ttf",
+              "type": "file",
+              "size": 191832,
+              "sha256": "7b215b37f8873f5579f3f8d2ded3ca7c588e2f435cd996605ebfc5befe2cd5eb"
+            },
+            {
+              "path": "SourceSerif4-It.ttf",
+              "type": "file",
+              "size": 187808,
+              "sha256": "9d2950a8f1da66e21502c35d646a1d2148e79f9ea43fd2158cf02f5232e7f430"
+            },
+            {
+              "path": "SourceSerif4-LICENSE.md",
+              "type": "file",
+              "size": 4492,
+              "sha256": "75784a295293a8992f5a8d99210566e0064a012e6dab6731305e3787f15896c7"
+            },
+            {
+              "path": "SourceSerif4-Regular.ttf",
+              "type": "file",
+              "size": 261868,
+              "sha256": "e5a4ee6a3d87bb9024796be390c6771e2a0eb1883dae25effaf57ca01668e24b"
+            },
+            {
+              "path": "fonts.conf",
+              "type": "file",
+              "size": 1128,
+              "sha256": "5cfd2ec918ea6dd2fe110bb90cf5650958d2a9a53c5d2efc8aca85188972e843"
+            }
+          ],
+          "installedBytes": 6757036,
+          "peakBytes": 166072277
+        },
+        "linux-arm64": {
+          "provider": "private",
+          "recipe": 1,
+          "artifacts": [
+            {
+              "name": "Inter-4.1.zip",
+              "urls": [
+                "https://github.com/rsms/inter/releases/download/v4.1/Inter-4.1.zip"
+              ],
+              "kind": "zip",
+              "extract": [
+                {
+                  "from": "extras/ttf/Inter-Regular.ttf",
+                  "to": "Inter-Regular.ttf"
+                },
+                {
+                  "from": "extras/ttf/Inter-Bold.ttf",
+                  "to": "Inter-Bold.ttf"
+                },
+                {
+                  "from": "extras/ttf/Inter-Italic.ttf",
+                  "to": "Inter-Italic.ttf"
+                },
+                {
+                  "from": "extras/ttf/Inter-BoldItalic.ttf",
+                  "to": "Inter-BoldItalic.ttf"
+                },
+                {
+                  "from": "LICENSE.txt",
+                  "to": "Inter-LICENSE.txt"
+                }
+              ],
+              "sha256": "9883fdd4a49d4fb66bd8177ba6625ef9a64aa45899767dde3d36aa425756b11e",
+              "size": 33707794,
+              "upstreamCheck": "TRUST ON FIRST FETCH: no upstream value is published (needs a second network's agreement)"
+            },
+            {
+              "name": "source-serif-4.005_Desktop.zip",
+              "urls": [
+                "https://github.com/adobe-fonts/source-serif/releases/download/4.005R/source-serif-4.005_Desktop.zip"
+              ],
+              "kind": "zip",
+              "extract": [
+                {
+                  "from": "source-serif-4.005_Desktop/TTF/SourceSerif4-Regular.ttf",
+                  "to": "SourceSerif4-Regular.ttf"
+                },
+                {
+                  "from": "source-serif-4.005_Desktop/TTF/SourceSerif4-Bold.ttf",
+                  "to": "SourceSerif4-Bold.ttf"
+                },
+                {
+                  "from": "source-serif-4.005_Desktop/TTF/SourceSerif4-It.ttf",
+                  "to": "SourceSerif4-It.ttf"
+                },
+                {
+                  "from": "source-serif-4.005_Desktop/TTF/SourceSerif4-BoldIt.ttf",
+                  "to": "SourceSerif4-BoldIt.ttf"
+                },
+                {
+                  "from": "source-serif-4.005_Desktop/LICENSE.md",
+                  "to": "SourceSerif4-LICENSE.md"
+                }
+              ],
+              "sha256": "549fdb8f9a682bd06944298621404969f6de77c2e422ff3b8244a1dcd6a0c425",
+              "size": 17634695,
+              "upstreamCheck": "TRUST ON FIRST FETCH: no upstream value is published (needs a second network's agreement)"
+            },
+            {
+              "name": "dejavu-fonts-ttf-2.37.zip",
+              "urls": [
+                "https://github.com/dejavu-fonts/dejavu-fonts/releases/download/version_2_37/dejavu-fonts-ttf-2.37.zip"
+              ],
+              "kind": "zip",
+              "extract": [
+                {
+                  "from": "dejavu-fonts-ttf-2.37/ttf/DejaVuSans.ttf",
+                  "to": "DejaVuSans.ttf"
+                },
+                {
+                  "from": "dejavu-fonts-ttf-2.37/ttf/DejaVuSans-Bold.ttf",
+                  "to": "DejaVuSans-Bold.ttf"
+                },
+                {
+                  "from": "dejavu-fonts-ttf-2.37/ttf/DejaVuSans-Oblique.ttf",
+                  "to": "DejaVuSans-Oblique.ttf"
+                },
+                {
+                  "from": "dejavu-fonts-ttf-2.37/ttf/DejaVuSans-BoldOblique.ttf",
+                  "to": "DejaVuSans-BoldOblique.ttf"
+                },
+                {
+                  "from": "dejavu-fonts-ttf-2.37/ttf/DejaVuSansMono.ttf",
+                  "to": "DejaVuSansMono.ttf"
+                },
+                {
+                  "from": "dejavu-fonts-ttf-2.37/ttf/DejaVuSansMono-Bold.ttf",
+                  "to": "DejaVuSansMono-Bold.ttf"
+                },
+                {
+                  "from": "dejavu-fonts-ttf-2.37/ttf/DejaVuSerif.ttf",
+                  "to": "DejaVuSerif.ttf"
+                },
+                {
+                  "from": "dejavu-fonts-ttf-2.37/ttf/DejaVuSerif-Bold.ttf",
+                  "to": "DejaVuSerif-Bold.ttf"
+                },
+                {
+                  "from": "dejavu-fonts-ttf-2.37/LICENSE",
+                  "to": "DejaVu-LICENSE"
+                }
+              ],
+              "sha256": "7576310b219e04159d35ff61dd4a4ec4cdba4f35c00e002a136f00e96a908b0a",
+              "size": 5522795,
+              "upstreamCheck": "TRUST ON FIRST FETCH: no upstream value is published (needs a second network's agreement)"
+            }
+          ],
+          "generated": [
+            {
+              "path": "fonts.conf",
+              "file": "packs/fonts/fonts-linux.conf"
+            }
+          ],
+          "members": [
+            {
+              "path": "DejaVu-LICENSE",
+              "type": "file",
+              "size": 8816,
+              "sha256": "7a083b136e64d064794c3419751e5c7dd10d2f64c108fe5ba161eae5e5958a93"
+            },
+            {
+              "path": "DejaVuSans-Bold.ttf",
+              "type": "file",
+              "size": 705684,
+              "sha256": "e6476c1b80502924294eed40894c5b18e06c181444ca953e5334262df9c27724"
+            },
+            {
+              "path": "DejaVuSans-BoldOblique.ttf",
+              "type": "file",
+              "size": 643292,
+              "sha256": "eb436dca0c2594b73d8b603b892e374fdfd8d885d25ffb4f18df4c4c0b49e50f"
+            },
+            {
+              "path": "DejaVuSans-Oblique.ttf",
+              "type": "file",
+              "size": 635416,
+              "sha256": "4af75fa16ee6d3ad43e1ecec41862c24954af26a55c6bb1ebb27bd486a50f5f4"
+            },
+            {
+              "path": "DejaVuSans.ttf",
+              "type": "file",
+              "size": 757076,
+              "sha256": "7da195a74c55bef988d0d48f9508bd5d849425c1770dba5d7bfc6ce9ed848954"
+            },
+            {
+              "path": "DejaVuSansMono-Bold.ttf",
+              "type": "file",
+              "size": 331992,
+              "sha256": "bce60f1b4421acd9ea51ba6623d7024ecbe6817a953e3654df62a5e6bdf8f769"
+            },
+            {
+              "path": "DejaVuSansMono.ttf",
+              "type": "file",
+              "size": 340712,
+              "sha256": "b4a6c3e4faab8773f4ff761d56451646409f29abedd68f05d38c2df667d3c582"
+            },
+            {
+              "path": "DejaVuSerif-Bold.ttf",
+              "type": "file",
+              "size": 356088,
+              "sha256": "c47b5527bcdc8dcf9ea8c77054454c5a884beaca2f44851a2a823ee639cbf07f"
+            },
+            {
+              "path": "DejaVuSerif.ttf",
+              "type": "file",
+              "size": 380132,
+              "sha256": "42d1edeb7952f31b1f96d767ed7030b08a39e0c372b0071641518864e2bffb51"
+            },
+            {
+              "path": "Inter-Bold.ttf",
+              "type": "file",
+              "size": 420428,
+              "sha256": "288316099b1e0a47a4716d159098005eef7c0066921f34e3200393dbdb01947f"
+            },
+            {
+              "path": "Inter-BoldItalic.ttf",
+              "type": "file",
+              "size": 425296,
+              "sha256": "948405a16cdc62701da5f4005ed068ca5f4d27061d98f7974ccfc37831d9581d"
+            },
+            {
+              "path": "Inter-Italic.ttf",
+              "type": "file",
+              "size": 417388,
+              "sha256": "bbc051dd204b5019a1aa0bc0ae2aa8a05ab13e7a3f979fa357631dc7feb6833a"
+            },
+            {
+              "path": "Inter-LICENSE.txt",
+              "type": "file",
+              "size": 4380,
+              "sha256": "262481e844521b326f5ecd053e59b98c8b2da78c8ee1bdbb6e8174305e54935a"
+            },
+            {
+              "path": "Inter-Regular.ttf",
+              "type": "file",
+              "size": 411640,
+              "sha256": "40d692fce188e4471e2b3cba937be967878f631ad3ebbbdcd587687c7ebe0c82"
+            },
+            {
+              "path": "SourceSerif4-Bold.ttf",
+              "type": "file",
+              "size": 271568,
+              "sha256": "7cf4f4e1ad74f45058d5bc61716b82560442fbdcd9d3654d2dea96bf6c683d86"
+            },
+            {
+              "path": "SourceSerif4-BoldIt.ttf",
+              "type": "file",
+              "size": 191832,
+              "sha256": "7b215b37f8873f5579f3f8d2ded3ca7c588e2f435cd996605ebfc5befe2cd5eb"
+            },
+            {
+              "path": "SourceSerif4-It.ttf",
+              "type": "file",
+              "size": 187808,
+              "sha256": "9d2950a8f1da66e21502c35d646a1d2148e79f9ea43fd2158cf02f5232e7f430"
+            },
+            {
+              "path": "SourceSerif4-LICENSE.md",
+              "type": "file",
+              "size": 4492,
+              "sha256": "75784a295293a8992f5a8d99210566e0064a012e6dab6731305e3787f15896c7"
+            },
+            {
+              "path": "SourceSerif4-Regular.ttf",
+              "type": "file",
+              "size": 261868,
+              "sha256": "e5a4ee6a3d87bb9024796be390c6771e2a0eb1883dae25effaf57ca01668e24b"
+            },
+            {
+              "path": "fonts.conf",
+              "type": "file",
+              "size": 1128,
+              "sha256": "5cfd2ec918ea6dd2fe110bb90cf5650958d2a9a53c5d2efc8aca85188972e843"
+            }
+          ],
+          "installedBytes": 6757036,
+          "peakBytes": 166072277
+        }
+      }
+    },
+    {
+      "id": "ffmpeg",
+      "version": "9.1",
+      "names": {
+        "en": "Audio and video tools (ffmpeg)",
+        "it": "Strumenti audio e video (ffmpeg)"
+      },
+      "licence": "GPL-3.0 (macOS: Martin Riedl's static build; Linux: the distribution's package)",
+      "layer": "infra",
+      "scope": "load",
+      "exposure": "untrusted-input",
+      "dependsOn": [
+        "fonts"
+      ],
+      "selfTest": {
+        "timeoutSeconds": 60,
+        "steps": [
+          {
+            "argv": [
+              "ffmpeg",
+              "-hide_banner",
+              "-version"
+            ],
+            "stdoutContains": [
+              "ffmpeg version 9.1"
+            ]
+          },
+          {
+            "argv": [
+              "ffprobe",
+              "-hide_banner",
+              "-version"
+            ],
+            "stdoutContains": [
+              "ffprobe version 9.1"
+            ]
+          },
+          {
+            "argv": [
+              "ffmpeg",
+              "-hide_banner",
+              "-nostdin",
+              "-v",
+              "error",
+              "-f",
+              "lavfi",
+              "-i",
+              "sine=frequency=440:duration=0.5",
+              "-ac",
+              "1",
+              "-ar",
+              "16000",
+              "-c:a",
+              "aac",
+              "-b:a",
+              "64k",
+              "{scratch}/tone.m4a"
+            ]
+          },
+          {
+            "argv": [
+              "ffprobe",
+              "-v",
+              "error",
+              "-show_entries",
+              "stream=codec_name,sample_rate,channels",
+              "-of",
+              "csv=p=0",
+              "{scratch}/tone.m4a"
+            ],
+            "stdoutContains": [
+              "aac,16000,1"
+            ]
+          }
+        ]
+      },
+      "upstream": {
+        "type": "sha256-file"
+      },
+      "signature": {
+        "teamId": "KU3N25YGLU",
+        "platforms": [
+          "macos-arm64"
+        ]
+      },
+      "buildConfiguration": {
+        "require": [
+          "--enable-gpl",
+          "--enable-version3"
+        ],
+        "forbid": [
+          "--enable-nonfree"
+        ]
+      },
+      "platforms": {
+        "macos-arm64": {
+          "provider": "private",
+          "recipe": 1,
+          "commands": [
+            {
+              "name": "ffmpeg",
+              "member": "ffmpeg",
+              "env": {
+                "FONTCONFIG_FILE": "{gen:fonts}/fonts.conf"
+              }
+            },
+            {
+              "name": "ffprobe",
+              "member": "ffprobe",
+              "env": {
+                "FONTCONFIG_FILE": "{gen:fonts}/fonts.conf"
+              }
+            }
+          ],
+          "artifacts": [
+            {
+              "name": "ffmpeg.zip",
+              "urls": [
+                "https://ffmpeg.martin-riedl.de/download/macos/arm64/1795207104_9.1/ffmpeg.zip"
+              ],
+              "kind": "zip",
+              "extract": [
+                {
+                  "from": "ffmpeg",
+                  "to": "ffmpeg"
+                }
+              ],
+              "sha256": "1f66e9a690a7f1c9e60b012379f8869c11818d1797f45b21dbb2f2564ba61ae1",
+              "size": 28623086,
+              "upstreamCheck": "published .sha256",
+              "signatureCheck": "Developer ID KU3N25YGLU: codesign --verify --strict --deep -R passed, wrong-team control refused (ffmpeg)",
+              "buildConfigurationCheck": "configure line read from the binaries: --enable-gpl, --enable-version3 present; --enable-nonfree absent (ffmpeg)"
+            },
+            {
+              "name": "ffprobe.zip",
+              "urls": [
+                "https://ffmpeg.martin-riedl.de/download/macos/arm64/1795207104_9.1/ffprobe.zip"
+              ],
+              "kind": "zip",
+              "extract": [
+                {
+                  "from": "ffprobe",
+                  "to": "ffprobe"
+                }
+              ],
+              "sha256": "6ef2df5f575042923a28537ab37adf936f28bf3e7b85de23a1447ed447ec1dbd",
+              "size": 28541295,
+              "upstreamCheck": "published .sha256",
+              "signatureCheck": "Developer ID KU3N25YGLU: codesign --verify --strict --deep -R passed, wrong-team control refused (ffprobe)",
+              "buildConfigurationCheck": "configure line read from the binaries: --enable-gpl, --enable-version3 present; --enable-nonfree absent (ffprobe)"
+            }
+          ],
+          "members": [
+            {
+              "path": "ffmpeg",
+              "type": "file",
+              "size": 66848272,
+              "sha256": "bc18dd239c4e699e080f0d92d3707004a160da54e12f8d4946e4145080143d40"
+            },
+            {
+              "path": "ffprobe",
+              "type": "file",
+              "size": 66656944,
+              "sha256": "9f0f5582b5d59c26279309b71fa8d7e2cec23910a2dfb0212e6724f2e18a521d"
+            }
+          ],
+          "installedBytes": 133505216,
+          "peakBytes": 191718173
+        },
+        "linux-x64": {
+          "provider": "distro",
+          "distroBinaries": [
+            "ffmpeg",
+            "ffprobe"
+          ]
+        },
+        "linux-arm64": {
+          "provider": "distro",
+          "distroBinaries": [
+            "ffmpeg",
+            "ffprobe"
+          ]
+        }
+      }
     }
   ]
 }

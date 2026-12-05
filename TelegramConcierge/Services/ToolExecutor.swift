@@ -1227,25 +1227,16 @@ actor ToolExecutor {
         defer { if let tempAudioURL { try? FileManager.default.removeItem(at: tempAudioURL) } }
 
         if !Self.directAudioExtensions.contains(inputURL.pathExtension.lowercased()) {
-            guard let ffmpeg = Self.locateTranscodeExecutable("ffmpeg") else {
-                return fail("'\(inputURL.lastPathComponent)' is not a plain audio file and ffmpeg is not installed, so the audio track cannot be extracted. Install ffmpeg (brew install ffmpeg) or provide an audio file.")
+            // 16 kHz mono is what Whisper consumes; AAC/m4a keeps OpenAI
+            // uploads small. Briglia's ffmpeg pack, AVFoundation or the
+            // distribution's ffmpeg (toolchain §4.3; never Homebrew's on a Mac).
+            switch await MediaAudioExtraction.extract(inputURL, target: provider == .openAI ? .m4a : .wav) {
+            case .success(let temp):
+                workURL = temp
+                tempAudioURL = temp
+            case .failure(let e):
+                return ToolResultMessage(toolCallId: call.id, content: jsonObjectString(e.fields))
             }
-            // 16 kHz mono is what Whisper consumes; AAC/m4a keeps OpenAI uploads small.
-            let ext = provider == .openAI ? "m4a" : "wav"
-            let temp = FileManager.default.temporaryDirectory
-                .appendingPathComponent("transcribe-\(UUID().uuidString).\(ext)")
-            var extractArgs = ["-y", "-v", "error", "-i", inputURL.path, "-vn", "-ac", "1", "-ar", "16000"]
-            if provider == .openAI {
-                extractArgs += ["-c:a", "aac", "-b:a", "64k"]
-            }
-            extractArgs.append(temp.path)
-            let extraction = await Self.runTranscodeProcess(executable: ffmpeg, args: extractArgs, timeoutSeconds: 600)
-            guard extraction.status == 0, FileManager.default.fileExists(atPath: temp.path) else {
-                let detail = extraction.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                return fail("ffmpeg could not extract an audio track from \(inputURL.lastPathComponent)\(detail.isEmpty ? "" : ": \(detail.prefix(300))"). Does the file contain audio?")
-            }
-            workURL = temp
-            tempAudioURL = temp
         }
 
         switch provider {
@@ -1363,50 +1354,6 @@ actor ToolExecutor {
             cues.append("\(index + 1)\n\(timestamp(segment.start)) --> \(timestamp(end))\n\(segment.text)")
         }
         return cues.joined(separator: "\n\n") + "\n"
-    }
-
-    private static func locateTranscodeExecutable(_ name: String) -> String? {
-        for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
-            let path = "\(dir)/\(name)"
-            if FileManager.default.isExecutableFile(atPath: path) { return path }
-        }
-        return nil
-    }
-
-    private static func runTranscodeProcess(executable: String, args: [String], timeoutSeconds: Double) async -> (stdout: String, stderr: String, status: Int32) {
-        await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let process = Process()
-                process.executableURL = URL(fileURLWithPath: executable)
-                process.arguments = args
-
-                let stdoutPipe = Pipe()
-                let stderrPipe = Pipe()
-                process.standardOutput = stdoutPipe
-                process.standardError = stderrPipe
-
-                do {
-                    try process.run()
-                } catch {
-                    continuation.resume(returning: ("", "failed to launch \(executable): \(error.localizedDescription)", -1))
-                    return
-                }
-
-                let deadline = Date().addingTimeInterval(timeoutSeconds)
-                while process.isRunning && Date() < deadline {
-                    Thread.sleep(forTimeInterval: 0.1)
-                }
-                if process.isRunning {
-                    process.terminate()
-                    continuation.resume(returning: ("", "timed out after \(Int(timeoutSeconds))s", -1))
-                    return
-                }
-
-                let stdout = String(data: stdoutPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-                let stderr = String(data: stderrPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-                continuation.resume(returning: (stdout, stderr, process.terminationStatus))
-            }
-        }
     }
 
     private func parseJSONArguments(_ json: String) -> [String: Any]? {

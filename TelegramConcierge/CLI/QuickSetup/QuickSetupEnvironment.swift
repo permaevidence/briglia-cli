@@ -145,6 +145,42 @@ struct QuickSetupEnvironment {
     }
     #endif
 
+    /// Seam: the Linux Layer-1 entries missing on this computer (selftests).
+    nonisolated(unsafe) static var linuxLayerOneMissing: () -> [String] = {
+        LinuxPackageMap.missingLayerOne(find: { PlatformBinary.find($0) })
+    }
+
+    /// Seam: a pack is Briglia's own (private) on this platform (selftests).
+    nonisolated(unsafe) static var packApplies: (String) -> Bool = { id in
+        let t = PackPinTable.compiled
+        guard let p = t.platform else { return false }
+        return t.pin(id)?.platform(p)?.provider == .private
+    }
+
+    /// Seam: the setup-layer packs (python aside: its own job) that are not
+    /// ready with their dependencies on this platform (selftests).
+    nonisolated(unsafe) static var setupPacksMissing: () -> [String] = {
+        let t = PackPinTable.compiled
+        guard let p = t.platform else { return [] }
+        let deps = Set(t.pins.flatMap(\.dependsOn))
+        return t.pins.filter { pin in
+            (pin.layer == "setup" || pin.layer == "infra") && pin.id != PythonPack.id && !deps.contains(pin.id)
+                && pin.platform(p)?.provider == .private
+        }.filter { pin in
+            if case .ok = PackStore.resolveClosure(pin.id, table: t) { return false }
+            return true
+        }.map(\.id)
+    }
+
+    /// `briglia toolchain install <pack>` for each missing setup-layer pack
+    /// (a pack that is only another pack's dependency comes with it).
+    static func setupPackJobs() -> [SetupJobRunner.Spec] {
+        setupPacksMissing().map { id in
+            .init(row: "toolchain", command: [AgentMailService.brigliaPath(), "toolchain", "install", id], mode: .detached,
+                  timeout: 1800, label: "briglia toolchain install \(id)")
+        }
+    }
+
     static func defaultToolchainJobs(_ status: ToolchainService.DesktopStatus) -> [SetupJobRunner.Spec] {
         var jobs: [SetupJobRunner.Spec] = []
         let missing = Set(status.mandatoryMissing)
@@ -159,6 +195,10 @@ struct QuickSetupEnvironment {
         // afterwards (the same run, MenuWorkflow.installTools).
         if !status.doctorRan, packPythonApplies() { jobs.append(pythonEnvJob) }
         #if os(macOS)
+        // Layer 1 and the rest of the setup layer from Briglia's own packs
+        // (toolchain §4.4, M3): no Homebrew, no password. The fonts pack
+        // comes with ffmpeg (its dependency).
+        jobs += setupPackJobs()
         guard let brew = ToolchainService.brewPath() else { return jobs }
         // The tools check could not run at all (no working Python 3 anywhere)
         // and no usable 3.11–3.<max>: Homebrew's python@3.<max> first; the
@@ -169,7 +209,7 @@ struct QuickSetupEnvironment {
         }
         var formulas: [String] = []
         if !missing.isDisjoint(with: ["pdfinfo", "pdftotext", "pdftoppm", "pdfseparate", "pdfunite"]) { formulas.append("poppler") }
-        if !missing.isDisjoint(with: ["ffmpeg", "ffprobe"]) { formulas.append("ffmpeg") }
+        if !missing.isDisjoint(with: ["ffmpeg", "ffprobe"]), !packApplies("ffmpeg") { formulas.append("ffmpeg") }
         if missing.contains("pandoc") { formulas.append("pandoc") }
         for f in formulas {
             jobs.append(.init(row: "toolchain", command: [brew, "install", f], mode: .detached, timeout: 900,
@@ -190,10 +230,10 @@ struct QuickSetupEnvironment {
         #else
         guard let manager = ToolchainService.linuxPackageManager(), let sudo = PlatformBinary.find("sudo"),
               let managerPath = PlatformBinary.find(manager.name) else { return jobs }
-        var logical: [String] = []
-        if !missing.isDisjoint(with: ["pdfinfo", "pdftotext", "pdftoppm", "pdfseparate", "pdfunite"]) { logical.append("poppler") }
-        if !missing.isDisjoint(with: ["magick", "identify", "convert", "imagemagick"]) { logical.append("imagemagick") }
-        if !missing.isDisjoint(with: ["ffmpeg", "ffprobe"]) { logical.append("ffmpeg") }
+        // Linux Layer 1 (toolchain §4.4, M3): every entry the system cannot
+        // resolve, found by the programs themselves (the skills' doctor never
+        // reported ImageMagick, zip, unzip or xz), in the one sudo step.
+        var logical = linuxLayerOneMissing()
         if missing.contains("pandoc") { logical.append("pandoc") }
         if !status.libreOffice { logical.append("libreoffice") }
         // Debian/Ubuntu python without python3.X-venv: install it in this

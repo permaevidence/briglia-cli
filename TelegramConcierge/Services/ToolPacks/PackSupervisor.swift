@@ -314,6 +314,7 @@ final class PackSupervisorRun {
             if PackSupervisor.flags.cancel { throw PackRecipeFailure(step: .unpack, cause: .cancelled, details: [:]) }
             try PackPythonRecipe.install(pp, gen: gen.dir, scratch: scratch, runner: runner)
         }
+        try PackGeneratedFiles.write(pp.generated, into: gen.dir)
         try PackPayload.validate(gen.dir, bound: pp.installedBytes * 5 / 4)
         try PackQuarantine.strip(gen.dir)
         if !pp.members.isEmpty {

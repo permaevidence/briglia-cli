@@ -126,9 +126,7 @@ enum PackRun {
         case .unsupported, .unknownPack:
             return .make(pack, step: .dependency, cause: .store_error, details: ["reason": "\(p) is not available on this platform"])
         case .distroMissing(let tools):
-            return .make(pack, step: .dependency, cause: .missing_system_tool, details: ["missing": tools.joined(separator: " ")],
-                         userAction: "Install \(tools.joined(separator: ", ")) with this computer's package manager (sudo).",
-                         next: ["briglia-toolchain status \(p)"])
+            return .distroMissing(pack, tools: tools, statusOf: p)
         case .refused(let ref):
             return .make(pack, ref: ref, step: .refused, cause: .hash_mismatch_repeated,
                          details: ["reason": "a download of \(p) did not match its fingerprint twice"],

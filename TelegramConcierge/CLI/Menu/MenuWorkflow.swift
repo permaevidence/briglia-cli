@@ -2454,7 +2454,7 @@ final class MenuWorkflow {
         guard let status = toolchain else { return (false, L("Still checking what\u{2019}s installed \u{2014} try again in a moment.", "Sto ancora controllando cosa è installato: riprova tra un attimo.")) }
         let jobs = env.quick.toolchainJobs(status)
         if jobs.isEmpty {
-            if !status.doctorRan { return (false, L("Python 3 is needed first. On a Mac, run xcode-select --install in the terminal, then choose Check again.", "Serve prima Python 3. Su un Mac esegui xcode-select --install nel terminale, poi scegli Ricontrolla.")) }
+            if !status.doctorRan { return (false, L("Python 3 is needed first, and Briglia cannot install its own Python on this computer. Install Python 3, then choose Check again.", "Serve prima Python 3, e Briglia non può installare il suo Python su questo computer. Installa Python 3, poi scegli Ricontrolla.")) }
             if !env.isLinux { return (false, L("Homebrew is needed to install these tools. Install it from https://brew.sh, then choose Check again.", "Per installare questi strumenti serve Homebrew. Installalo da https://brew.sh, poi scegli Ricontrolla.")) }
             return (false, L("No package installer was found on this system for: ", "Su questo sistema non c\u{2019}è un gestore di pacchetti per: ") + status.mandatoryMissing.joined(separator: ", ") + ".")
         }

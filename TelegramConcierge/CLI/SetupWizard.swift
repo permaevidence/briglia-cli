@@ -880,28 +880,32 @@ struct SetupWizard {
                     print("  Retry any time with: briglia toolchain install")
                 }
             }
-        } else if popplerOK && magickOK {
-            print("  ✔ Media pipeline ready (poppler-utils + ImageMagick)")
         } else {
-            var needed: [String] = []
-            if !popplerOK { needed.append("poppler-utils") }
-            if !magickOK { needed.append("imagemagick") }
-            print("""
-            ⚠ Briglia needs \(needed.joined(separator: " and ")) on Linux — without them
-              it cannot read PDFs or handle images.
-            """)
-            if let manager = ToolchainService.linuxPackageManager(),
-                      WizardIO.askYesNo("Install now via \(manager.name) (asks for sudo)?", default: true) {
-                for pkg in needed {
-                    print("  installing \(pkg)…")
-                    if let failure = await ToolchainService.installLinuxPackage(pkg) {
-                        print("  ✖ \(pkg): \(failure)")
-                    } else {
-                        print("  ✔ \(pkg)")
-                    }
-                }
+            // Linux Layer 1 (toolchain §3, §4.4; M3): poppler, ImageMagick,
+            // ffmpeg, zip, unzip and xz, found by their programs, in one step.
+            let missing = LinuxPackageMap.missingLayerOne(find: { PlatformBinary.find($0) })
+            if missing.isEmpty {
+                print("  ✔ Media pipeline ready (poppler-utils + ImageMagick + ffmpeg + zip/unzip/xz)")
             } else {
-                print("  ⚠ Skipped — install manually, e.g. sudo apt install \(needed.joined(separator: " "))")
+                let manager = ToolchainService.linuxPackageManager()
+                let needed = missing.map { LinuxPackageMap.package($0, manager: manager?.name ?? "apt-get") }
+                print("""
+                ⚠ Briglia needs \(needed.joined(separator: ", ")) on Linux — without them
+                  it cannot read PDFs, handle images, extract audio for transcription
+                  or unpack its own tools.
+                """)
+                if let manager, WizardIO.askYesNo("Install now via \(manager.name) (asks for sudo)?", default: true) {
+                    for pkg in needed {
+                        print("  installing \(pkg)…")
+                        if let failure = await ToolchainService.installLinuxPackage(pkg) {
+                            print("  ✖ \(pkg): \(failure)")
+                        } else {
+                            print("  ✔ \(pkg)")
+                        }
+                    }
+                } else {
+                    print("  ⚠ Skipped — install manually: \(LinuxPackageMap.installLine(tools: missing.flatMap { LinuxPackageMap.layerOneTools[$0]?.first ?? [] }) ?? "sudo apt install " + needed.joined(separator: " "))")
+                }
             }
         }
         #endif

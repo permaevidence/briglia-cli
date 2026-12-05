@@ -184,10 +184,7 @@ final class PackOwner: @unchecked Sendable {
             return Answer(state: .unsupported, pack: pack, report: .make(pack, step: .dependency, cause: .store_error,
                                                                           details: ["reason": "\(pack) is not available on this platform"]))
         case .distroMissing(let tools):
-            return Answer(state: .failed, pack: pack, report: .make(pack, step: .dependency, cause: .missing_system_tool,
-                                                                     details: ["missing": tools.joined(separator: " ")],
-                                                                     userAction: "Install \(tools.joined(separator: ", ")) with this computer's package manager (sudo).",
-                                                                     next: ["briglia-toolchain status \(pack)"]))
+            return Answer(state: .failed, pack: pack, report: .distroMissing(pack, tools: tools))
         case .refused(let ref) where !retryRefusal:
             return Answer(state: .failed, pack: pack, report: .make(pack, ref: ref, step: .refused, cause: .hash_mismatch_repeated,
                                                                      details: ["reason": "an earlier download did not match its fingerprint twice"],

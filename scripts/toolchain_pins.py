@@ -98,7 +98,15 @@ def pin_digest(pack, platform):
     }
     if pp.get("lockSha256"):
         obj["lockSha256"] = pp["lockSha256"]
+    if pp.get("generated"):
+        obj["generated"] = [{"path": g["path"], "sha256": sha256_hex(generated_text(g).encode("utf-8"))} for g in pp["generated"]]
     return sha256_hex(canonical(obj).encode("utf-8"))
+
+
+def generated_text(g):
+    """The text of a Briglia-written payload file (M3: fonts.conf): kept in
+    the repository beside packs.json, compiled into the pin."""
+    return (ROOT / g["file"]).read_text(encoding="utf-8")
 
 
 def table_digest(packs):
@@ -159,8 +167,15 @@ def validate(src, need_recorded):
             problems.append(f"{pid}: scope must be load or render")
         if pack.get("exposure") not in ("untrusted-input", "briglia-output"):
             problems.append(f"{pid}: exposure must be untrusted-input or briglia-output")
-        if "signature" in pack:
-            problems.append(f"{pid}: Developer ID verification at pin time is not implemented yet (it arrives with the first signed pack)")
+        sig = pack.get("signature")
+        if sig is not None:
+            if not isinstance(sig, dict) or not valid_team_id(sig.get("teamId")) or not sig.get("platforms") \
+                    or any(p != "macos-arm64" for p in sig.get("platforms", [])):
+                problems.append(f"{pid}: signature needs a 10-character teamId and macos-arm64 as its only platform")
+        bc = pack.get("buildConfiguration")
+        if bc is not None:
+            if not isinstance(bc, dict) or not bc.get("forbid") or not all(isinstance(x, str) and x.startswith("--") for x in bc.get("forbid", []) + bc.get("require", [])):
+                problems.append(f"{pid}: buildConfiguration needs forbid (and optional require) lists of configure flags")
         plats = pack.get("platforms", {})
         if set(plats) - set(PLATFORMS):
             problems.append(f"{pid}: unknown platform {sorted(set(plats) - set(PLATFORMS))}")
@@ -191,6 +206,26 @@ def validate(src, need_recorded):
             arts = pp.get("artifacts", [])
             if not arts:
                 problems.append(f"{pid}/{p}: a private pin needs artifacts")
+            gen_paths = set()
+            for g in pp.get("generated", []):
+                gp = g.get("path", "")
+                if not gp or "/" in gp or gp.startswith(".") or not all(ch.isalnum() or ch in "-_.+" for ch in gp) or gp in gen_paths:
+                    problems.append(f"{pid}/{p}: generated file {gp!r} must be one plain top-level name")
+                gen_paths.add(gp)
+                gf = g.get("file", "")
+                if not safe_relative(gf) or not (ROOT / gf).is_file():
+                    problems.append(f"{pid}/{p}: generated file source {gf!r} is missing")
+                elif need_recorded:
+                    m = next((x for x in pp.get("members", []) if x["path"] == gp), None)
+                    data = (ROOT / gf).read_bytes()
+                    if m is None or m.get("type") != "file" or m.get("sha256") != sha256_hex(data) or m.get("size") != len(data):
+                        problems.append(f"{pid}/{p}: generated file {gp} differs from its recorded member (run --bump {pid})")
+            if sig is not None and p in sig.get("platforms", []) and need_recorded:
+                for a in arts:
+                    if sig.get("teamId", "?") not in (a.get("signatureCheck") or ""):
+                        problems.append(f"{pid}/{p}: artifact {a.get('name')} has no recorded Developer ID check (run --bump {pid} on a Mac)")
+            if bc is not None and need_recorded and any(not a.get("buildConfigurationCheck") for a in arts):
+                problems.append(f"{pid}/{p}: the build configuration was not checked (run --bump {pid})")
             for a in arts:
                 if a.get("kind") not in KINDS:
                     problems.append(f"{pid}/{p}: artifact kind {a.get('kind')!r}")
@@ -222,6 +257,10 @@ def validate(src, need_recorded):
                     if pid != "python" and (m is None or m["type"] != "file"):
                         problems.append(f"{pid}/{p}: command {c['name']} names {c['member']}, which is not a file member")
     return problems
+
+
+def valid_team_id(t):
+    return isinstance(t, str) and len(t) == 10 and all(c.isascii() and (c.isupper() or c.isdigit()) for c in t)
 
 
 def wheel_name_ok(name):
@@ -318,6 +357,8 @@ def swift_pin(pack):
         }
         if pp.get("lockSha256"):
             o["lockSha256"] = pp["lockSha256"]
+        if pp.get("generated"):
+            o["generated"] = [{"path": g["path"], "text": generated_text(g)} for g in pp["generated"]]
         if pp.get("lockFile"):
             # The lock itself is compiled in (§4.2): the installer re-hashes
             # this text against lockSha256 and passes only that copy to pip.
@@ -504,7 +545,116 @@ def members_of(artifact, entries):
     return members
 
 
-def bump(src, pack_id, cache_dir, allow_tofu):
+# MARK: pin-time checks of signed binaries (§4.6) and of ffmpeg's build (licensing review)
+
+MACHO_MAGIC = (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xfe\xed\xfa\xcf", b"\xbe\xba\xfe\xca")
+
+
+def is_binary(data):
+    return data[:4] in MACHO_MAGIC or data[:4] == b"\x7fELF"
+
+
+def team_requirement(team):
+    return f'anchor apple generic and certificate leaf[subject.OU] = "{team}"'
+
+
+def codesign_run(path, team):
+    import subprocess
+    r = subprocess.run(["/usr/bin/codesign", "--verify", "--strict", "--deep", f"-R={team_requirement(team)}", path],
+                       capture_output=True, text=True)
+    return r.returncode, (r.stderr or r.stdout).strip()
+
+
+def check_signatures(artifact, entries, team, run=None):
+    """Every Mach-O member this artifact places must satisfy the Developer
+    ID requirement for `team` (codesign --verify --strict --deep -R), and the
+    same file must FAIL for a wrong team (a requirement that is not evaluated
+    proves nothing). Returns the record string; dies otherwise."""
+    run = run or codesign_run
+    placed = [(d, e) for d, e in placed_entries(artifact, entries) if e.kind == "file" and is_binary(e.data)]
+    if not placed:
+        die(f"{artifact['name']}: no executable member to verify for Developer ID {team}")
+    names = []
+    with tempfile.TemporaryDirectory(prefix="toolchain-sig-") as tmp:
+        for dest, e in placed:
+            path = os.path.join(tmp, dest.replace("/", "_"))
+            with open(path, "wb") as f:
+                f.write(e.data)
+            os.chmod(path, 0o755)
+            rc, out = run(path, team)
+            if rc != 0:
+                die(f"{artifact['name']}: {dest} is not signed by Developer ID {team}: {out}")
+            rc_bad, _ = run(path, "AAAAAAAAAA")
+            if rc_bad == 0:
+                die(f"{artifact['name']}: codesign accepted {dest} for a wrong team too; the check proves nothing")
+            names.append(dest)
+    return f"Developer ID {team}: codesign --verify --strict --deep -R passed, wrong-team control refused ({', '.join(names)})"
+
+
+def build_configuration(data):
+    """The one configure line a binary embeds (FFmpeg's FFMPEG_CONFIGURATION,
+    read from the bytes; nothing is executed): printable runs starting with
+    `--` that carry at least three `--enable-`/`--disable-` options. None
+    when there is none; a ValueError when two different ones disagree."""
+    import re
+    found = set()
+    for m in re.finditer(rb"[\x20-\x7e]{20,}", data):
+        t = m.group(0)
+        if t.startswith(b"--") and len(re.findall(rb"(?:^| )--(?:enable|disable)-", t)) >= 3:
+            found.add(t.decode("ascii"))
+    if len(found) > 1:
+        raise ValueError(f"{len(found)} different configure lines")
+    return found.pop() if found else None
+
+
+def check_build_configuration(artifact, entries, rule):
+    """Licensing review follow-up: the pinned ffmpeg is a GPL build and never
+    `--enable-nonfree` (such a build may not be redistributed or used under
+    the GPL). Every executable member must carry its configure line, with
+    every `require` flag present and no `forbid` flag (nor a longer flag
+    that starts with one) anywhere. Returns the record string; dies otherwise."""
+    placed = [(d, e) for d, e in placed_entries(artifact, entries) if e.kind == "file" and is_binary(e.data)]
+    if not placed:
+        die(f"{artifact['name']}: no executable member whose build configuration could be checked")
+    for dest, e in placed:
+        try:
+            line = build_configuration(e.data)
+        except ValueError as err:
+            die(f"{artifact['name']}: {dest}: the build configuration is ambiguous ({err})")
+        if line is None:
+            die(f"{artifact['name']}: {dest}: no build configuration found in the binary; refusing the pin")
+        tokens = line.split()
+        for f in rule.get("forbid", []):
+            if any(t == f or t.startswith(f + "=") or t.startswith(f) for t in tokens):
+                die(f"{artifact['name']}: {dest} was configured with {f}; refusing the pin")
+        for f in rule.get("require", []):
+            if f not in tokens:
+                die(f"{artifact['name']}: {dest} was not configured with {f}; refusing the pin")
+    return (f"configure line read from the binaries: {', '.join(rule.get('require', [])) or 'nothing'} present; "
+            f"{', '.join(rule['forbid'])} absent ({', '.join(d for d, _ in placed)})")
+
+
+def placed_entries(artifact, entries):
+    """(destination, entry) for every archive member the extract map places."""
+    out = []
+    for e in entries:
+        for rule in artifact["extract"]:
+            d = destination(rule, e.path)
+            if d:
+                out.append((d, e))
+                break
+    return out
+
+
+def generated_members(pp):
+    out = {}
+    for g in pp.get("generated", []):
+        data = generated_text(g).encode("utf-8")
+        out[g["path"]] = {"path": g["path"], "type": "file", "size": len(data), "sha256": sha256_hex(data)}
+    return out
+
+
+def bump(src, pack_id, cache_dir, allow_tofu, codesign=None):
     pack = next((p for p in src["packs"] if p["id"] == pack_id), None)
     if pack is None:
         die(f"no pack {pack_id}")
@@ -533,12 +683,25 @@ def bump(src, pack_id, cache_dir, allow_tofu):
             a["sha256"], a["size"] = digest, len(blob)
             a["upstreamCheck"] = how
             entries = list_archive(a["kind"], blob)
+            sig = pack.get("signature")
+            if sig and p in sig["platforms"]:
+                if sys.platform != "darwin" and codesign is None:
+                    die(f"{pack_id}/{p}: Developer ID signatures are verified with codesign: run --bump {pack_id} on a Mac")
+                a["signatureCheck"] = check_signatures(a, entries, sig["teamId"], codesign)
+                print(f"    {a['signatureCheck']}")
+            if pack.get("buildConfiguration"):
+                a["buildConfigurationCheck"] = check_build_configuration(a, entries, pack["buildConfiguration"])
+                print(f"    {a['buildConfigurationCheck']}")
             total_uncompressed += sum(e.size for e in entries)
             downloaded += len(blob)
             for k, v in members_of(a, entries).items():
                 if k in members and members[k] != v:
                     die(f"{k} differs between two artifacts")
                 members[k] = v
+        for k, v in generated_members(pp).items():
+            if k in members:
+                die(f"{k}: an archive already places the file Briglia writes itself")
+            members[k] = v
         pp["members"] = [members[k] for k in sorted(members)]
         pp["installedBytes"] = sum(m.get("size", 0) for m in pp["members"])
         pp["peakBytes"] = downloaded + total_uncompressed + (1 << 20)
@@ -817,8 +980,78 @@ def self_test():
           choose_wheel("linux-x64", builds, "2026-12-01T00:00:00Z")["filename"] == "foo-1.0-2-py3-none-any.whl")
     check("wheel names: plain only", wheel_name_ok("a-1-py3-none-any.whl") and not wheel_name_ok("../a-1-py3-none-any.whl")
           and not wheel_name_ok("a-1-any.whl"))
+    # M3: ffmpeg's build configuration, Developer ID checks at pin time, generated files.
+    def refuses(fn):
+        import contextlib
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                fn()
+            return False
+        except SystemExit:
+            return True
+    gpl = b"\x00--prefix=/x --enable-gpl --enable-version3 --enable-libx264 --disable-doc\x00"
+    check("build configuration: the configure line is read from the bytes", build_configuration(b"junk" + gpl) ==
+          "--prefix=/x --enable-gpl --enable-version3 --enable-libx264 --disable-doc"
+          and build_configuration(b"--deltaq-mode=1 requires --enable-tpl-model=1\x00") is None)
+    try:
+        build_configuration(gpl + b"--prefix=/y --enable-gpl --enable-a --enable-b\x00")
+        two = False
+    except ValueError:
+        two = True
+    check("build configuration: two different configure lines are ambiguous", two)
+    rule = {"require": ["--enable-gpl", "--enable-version3"], "forbid": ["--enable-nonfree"]}
+    macho = b"\xcf\xfa\xed\xfe" + b"\x00" * 60
+    art = {"name": "ffmpeg.zip", "extract": [{"from": "ffmpeg", "to": "ffmpeg"}]}
+    ok_line = check_build_configuration(art, [Entry("ffmpeg", "file", 1, macho + gpl)], rule)
+    check("build configuration: a GPL build without nonfree is recorded", "--enable-nonfree absent" in ok_line)
+    nonfree = macho + b"\x00--prefix=/x --enable-gpl --enable-version3 --enable-nonfree --enable-libfdk-aac\x00"
+    check("build configuration: --enable-nonfree refuses the pin",
+          refuses(lambda: check_build_configuration(art, [Entry("ffmpeg", "file", 1, nonfree)], rule)))
+    check("build configuration: a missing --enable-gpl refuses the pin",
+          refuses(lambda: check_build_configuration(art, [Entry("ffmpeg", "file", 1, macho + b"\x00--prefix=/x --enable-version3 --enable-a --enable-b\x00")], rule)))
+    check("build configuration: a binary without a configure line refuses the pin",
+          refuses(lambda: check_build_configuration(art, [Entry("ffmpeg", "file", 1, macho)], rule)))
+    check("build configuration: an artifact without an executable member refuses the pin",
+          refuses(lambda: check_build_configuration(art, [Entry("ffmpeg", "file", 1, b"text" + gpl)], rule)))
+    calls = []
+
+    def fake(team_ok, wrong_ok):
+        def run(path, team):
+            calls.append(team)
+            return (0 if (team_ok if team != "AAAAAAAAAA" else wrong_ok) else 3), "fake"
+        return run
+    rec = check_signatures(art, [Entry("ffmpeg", "file", 1, macho)], "KU3N25YGLU", fake(True, False))
+    check("Developer ID: the right team passes and a wrong team is refused, and both are asked",
+          "KU3N25YGLU" in rec and calls == ["KU3N25YGLU", "AAAAAAAAAA"])
+    check("Developer ID: a failed requirement refuses the pin",
+          refuses(lambda: check_signatures(art, [Entry("ffmpeg", "file", 1, macho)], "KU3N25YGLU", fake(False, False))))
+    check("Developer ID: a codesign that also accepts a wrong team refuses the pin (the check would prove nothing)",
+          refuses(lambda: check_signatures(art, [Entry("ffmpeg", "file", 1, macho)], "KU3N25YGLU", fake(True, True))))
+    gpack = {"id": "g", "version": "1", "platforms": {"macos-arm64": {"provider": "private", "recipe": 1,
+             "artifacts": [{"sha256": "a" * 64, "kind": "zip", "extract": [{"from": "x", "to": "x"}]}],
+             "generated": [{"path": "fonts.conf", "file": "packs/fonts/fonts-macos.conf"}]}}}
+    d1 = pin_digest(gpack, "macos-arm64")
+    gpack2 = json.loads(json.dumps(gpack))
+    gpack2["platforms"]["macos-arm64"]["generated"][0]["file"] = "packs/fonts/fonts-linux.conf"
+    gpack3 = json.loads(json.dumps(gpack))
+    del gpack3["platforms"]["macos-arm64"]["generated"]
+    check("generated files: their text is part of the pin identity", d1 != pin_digest(gpack2, "macos-arm64") != pin_digest(gpack3, "macos-arm64"))
     src = json.loads(SOURCE.read_text())
     check("packs.json validates and is fully recorded", validate(src, True) == [])
+    edited = json.loads(json.dumps(src))
+    fp = next(x for x in edited["packs"] if x["id"] == "fonts")["platforms"]["macos-arm64"]
+    next(m for m in fp["members"] if m["path"] == "fonts.conf")["sha256"] = "0" * 64
+    check("generated files: a fonts.conf that differs from its recorded member fails validation",
+          any("generated file fonts.conf" in p for p in validate(edited, True)))
+    unsigned = json.loads(json.dumps(src))
+    for a in next(x for x in unsigned["packs"] if x["id"] == "ffmpeg")["platforms"]["macos-arm64"]["artifacts"]:
+        a.pop("signatureCheck", None)
+    check("Developer ID: an ffmpeg pin without its recorded check fails validation",
+          any("Developer ID check" in p for p in validate(unsigned, True)))
+    unbuilt = json.loads(json.dumps(src))
+    next(x for x in unbuilt["packs"] if x["id"] == "ffmpeg")["platforms"]["macos-arm64"]["artifacts"][0].pop("buildConfigurationCheck", None)
+    check("build configuration: an ffmpeg pin without its recorded check fails validation",
+          any("build configuration was not checked" in p for p in validate(unbuilt, True)))
     tampered = json.loads(json.dumps(src))
     for pack in tampered["packs"]:
         for pp in pack["platforms"].values():
