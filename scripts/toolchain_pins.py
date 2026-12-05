@@ -207,10 +207,10 @@ def validate(src, need_recorded):
                         problems.append(f"{pid}/{p}: wheels need a lock (lockFile)")
                 elif not a.get("extract"):
                     problems.append(f"{pid}/{p}: artifact {a.get('name')} has no extract map")
-            if pp.get("lockFile") or pp.get("lockSha256"):
-                problems += lock_problems(pid, p, pp, need_recorded)
                 if need_recorded and (len(a.get("sha256", "")) != 64 or not a.get("size") or not a.get("upstreamCheck")):
                     problems.append(f"{pid}/{p}: artifact {a.get('name')} is not recorded (run --bump {pid})")
+            if pp.get("lockFile") or pp.get("lockSha256"):
+                problems += lock_problems(pid, p, pp, need_recorded)
             if need_recorded:
                 if not pp.get("installedBytes") or not pp.get("peakBytes"):
                     problems.append(f"{pid}/{p}: sizes not recorded (run --bump {pid})")
@@ -594,6 +594,44 @@ def wheel_rank(platform, filename, _cache={}):
     return min(ranks) if ranks else None
 
 
+def build_key(filename):
+    """pip's build-tag ordering: no build tag sorts lowest; otherwise
+    (leading number, rest) compared, higher preferred."""
+    import re
+    parts = filename[:-4].split("-")
+    if len(parts) != 6:
+        return ()
+    m = re.match(r"^(\d+)(.*)$", parts[2])
+    return (int(m.group(1)), m.group(2)) if m else ()
+
+
+def uploaded_before(f, cutoff):
+    """The file's PyPI upload time is strictly before the cutoff (both ISO 8601, UTC)."""
+    from datetime import datetime
+    t = f.get("upload_time_iso_8601")
+    if not t:
+        return False
+    parse = lambda x: datetime.fromisoformat(x.replace("Z", "+00:00"))
+    return parse(t) < parse(cutoff)
+
+
+def choose_wheel(platform, files, cutoff):
+    """The wheel pip on `platform` would install among files uploaded before
+    the cutoff: best tag rank, then the highest build tag, then the name."""
+    cands = []
+    for f in files:
+        if f.get("packagetype") != "bdist_wheel" or f.get("yanked") or not uploaded_before(f, cutoff):
+            continue
+        r = wheel_rank(platform, f["filename"])
+        if r is not None:
+            cands.append((r, f))
+    if not cands:
+        return None
+    best = min(r for r, _ in cands)
+    top = [f for r, f in cands if r == best]
+    return sorted(top, key=lambda f: (build_key(f["filename"]), f["filename"]), reverse=True)[0]
+
+
 def bump_python(pack, cache_dir, run=None, pypi=None):
     """Resolves the lock per platform with uv, picks each platform's wheel
     exactly as pip there would, downloads it and checks it against PyPI's
@@ -652,16 +690,9 @@ def bump_python(pack, cache_dir, run=None, pypi=None):
         wheel_unc = wheel_py = 0
         for n, v in sorted(resolved):
             meta = pypi(n, v)
-            cands = []
-            for f in meta.get("urls", []):
-                if f.get("packagetype") != "bdist_wheel" or f.get("yanked"):
-                    continue
-                r = wheel_rank(p, f["filename"])
-                if r is not None:
-                    cands.append((r, f["filename"], f))
-            if not cands:
-                die(f"python/{p}: {n}=={v} has no wheel pip on {p} would install")
-            f = min(cands, key=lambda c: (c[0], c[1]))[2]
+            f = choose_wheel(p, meta.get("urls", []), cfg["excludeNewer"])
+            if f is None:
+                die(f"python/{p}: {n}=={v} has no wheel uploaded before {cfg['excludeNewer']} that pip on {p} would install")
             wpath = Path(cache_dir) / f["filename"]
             if not wpath.exists():
                 fetch(f["url"], wpath)
@@ -774,6 +805,16 @@ def self_test():
         except ValueError:
             ok = True
         check("lock: a missing magic line, a duplicate name or a malformed hash is refused", ok)
+    old_ok = {"packagetype": "bdist_wheel", "upload_time_iso_8601": "2026-11-30T10:00:00.000000Z"}
+    files = [dict(old_ok, filename="foo-1.0-py3-none-any.whl"),
+             dict(old_ok, filename="foo-1.0-cp314-cp314-manylinux_2_28_x86_64.whl", upload_time_iso_8601="2026-12-02T00:00:00Z")]
+    check("wheel choice: files uploaded after the cutoff are never chosen, even when better ranked",
+          choose_wheel("linux-x64", files, "2026-12-01T00:00:00Z")["filename"] == "foo-1.0-py3-none-any.whl"
+          and choose_wheel("linux-x64", files, "2026-12-03T00:00:00Z")["filename"].endswith("x86_64.whl"))
+    builds = [dict(old_ok, filename="foo-1.0-1-py3-none-any.whl"), dict(old_ok, filename="foo-1.0-2-py3-none-any.whl"),
+              dict(old_ok, filename="foo-1.0-py3-none-any.whl")]
+    check("wheel choice: equal tags prefer the highest build tag, as pip does",
+          choose_wheel("linux-x64", builds, "2026-12-01T00:00:00Z")["filename"] == "foo-1.0-2-py3-none-any.whl")
     check("wheel names: plain only", wheel_name_ok("a-1-py3-none-any.whl") and not wheel_name_ok("../a-1-py3-none-any.whl")
           and not wheel_name_ok("a-1-any.whl"))
     src = json.loads(SOURCE.read_text())
@@ -793,6 +834,13 @@ def self_test():
                     a["sha256"] = "1" * 64
                     break
     check("a wheel whose hash is not the lock's fails validation", any("disagree" in p for p in validate(swapped, True)))
+    for pid, idx in (("ripgrep", 0), ("python", 0)):
+        unrec = json.loads(json.dumps(src))
+        pk = next(x for x in unrec["packs"] if x["id"] == pid)
+        for k in ("sha256", "size", "upstreamCheck"):
+            pk["platforms"]["macos-arm64"]["artifacts"][idx].pop(k, None)
+        check(f"an unrecorded {pid} artifact (first of its platform) fails validation",
+              any("is not recorded" in p for p in validate(unrec, True)))
     print(f"\n{'all' if fails == 0 else fails} self-test check(s) {'passed' if fails == 0 else 'FAILED'}")
     return 1 if fails else 0
 

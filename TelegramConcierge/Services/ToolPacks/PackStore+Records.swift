@@ -35,8 +35,26 @@ struct PackPinnedRecord: Codable, Equatable, Sendable {
 /// (written by M2's wrapper) and the python generation it is based on.
 struct PackDerivedRecord: Codable, Equatable, Sendable {
     var path: String
+    /// The generation the latest `-m venv` for this path ran with.
     var base: PackGenRef
     var createdAt: Date
+    /// Bases of earlier `-m venv` runs for the same path (M2 round 1, R2):
+    /// an invocation that failed leaves the folder on its old base, so the
+    /// old base stays protected unless the folder says otherwise.
+    var previous: [PackGenRef] = []
+
+    init(path: String, base: PackGenRef, createdAt: Date, previous: [PackGenRef] = []) {
+        self.path = path; self.base = base; self.createdAt = createdAt; self.previous = previous
+    }
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        path = try c.decode(String.self, forKey: .path)
+        base = try c.decode(PackGenRef.self, forKey: .base)
+        createdAt = try c.decode(Date.self, forKey: .createdAt)
+        previous = try c.decodeIfPresent([PackGenRef].self, forKey: .previous) ?? []
+    }
+
+    var allBases: [PackGenRef] { [base] + previous.filter { $0 != base } }
 }
 
 /// `reservations/<pin32>-<attempt>.json` (§10).
@@ -92,8 +110,45 @@ extension PackStore {
         guard rawPath.hasPrefix("/") else { throw PackStoreError("a derived environment path must be absolute") }
         let path = URL(fileURLWithPath: rawPath).standardizedFileURL.path
         let key = SHA256.hash(data: Data(path.utf8)).map { String(format: "%02x", $0) }.joined()
-        try PackFS.writeJSON(PackDerivedRecord(path: path, base: base, createdAt: Date()),
-                             PackStorePaths.derivedDir.appendingPathComponent("\(key).json"))
+        let url = PackStorePaths.derivedDir.appendingPathComponent("\(key).json")
+        // An earlier record for this path keeps its bases (never narrowed here).
+        var previous: [PackGenRef] = []
+        if RuntimeFS.kind(url.path) != .absent {
+            guard let old = try? PackFS.readJSON(PackDerivedRecord.self, url) else {
+                throw PackStoreError("the existing record for \(path) cannot be read; it is left as it is")
+            }
+            previous = old.allBases.filter { $0 != base }
+        }
+        try PackFS.writeJSON(PackDerivedRecord(path: path, base: base, createdAt: Date(), previous: previous), url)
+    }
+
+    /// The generations a recorded venv may run on: the one its own
+    /// `pyvenv.cfg` names (`home = <generation>/python/bin`) when it can be
+    /// read and names a listed python generation; otherwise every base the
+    /// record holds.
+    static func venvBases(_ r: PackDerivedRecord) -> [PackGenRef] {
+        if let home = venvHome(r.path), let g = generationContaining(home) { return [g] }
+        return r.allBases
+    }
+
+    static func venvHome(_ venv: String) -> String? {
+        guard let data = FileManager.default.contents(atPath: venv + "/pyvenv.cfg"), data.count < 64 * 1024 else { return nil }
+        for line in String(decoding: data, as: UTF8.self).split(separator: "\n") {
+            let parts = line.split(separator: "=", maxSplits: 1)
+            guard parts.count == 2, parts[0].trimmingCharacters(in: .whitespaces) == "home" else { continue }
+            return parts[1].trimmingCharacters(in: .whitespaces)
+        }
+        return nil
+    }
+
+    /// The listed python generation whose folder contains `path` (real paths).
+    static func generationContaining(_ path: String) -> PackGenRef? {
+        guard let real = realPath(path) else { return nil }
+        for g in generations(PythonPack.id) {
+            guard let ref = g.genRef, let dir = realPath(PackStorePaths.genDir(ref.pin, ref.generation).path) else { continue }
+            if real == dir || real.hasPrefix(dir + "/") { return ref }
+        }
+        return nil
     }
 
     /// Records whose venv is not positively gone: only ENOENT/ENOTDIR on the

@@ -82,6 +82,9 @@ enum PackOwnerStartup {
         guard let platform = owner.table.platform else { return [] }
         if PackSeams.isDev, environment["BRIGLIA_RUNTIME_STARTUP_PACKS"] != "1" { return [] }
         guard PythonPack.setupLayerWanted() else { return [] }
+        // A profile wanted through its venv of earlier releases keeps wanting
+        // the layer after that venv is removed (M2 round 1, R4).
+        PythonPack.markSetupLayerWanted()
         var started: [String] = []
         for pin in owner.table.pins where pin.layer == "setup" && pin.platform(platform)?.provider == .private {
             switch owner.readiness(pin.id) {

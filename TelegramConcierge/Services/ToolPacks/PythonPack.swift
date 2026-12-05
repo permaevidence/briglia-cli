@@ -41,7 +41,7 @@ enum PythonPack {
 
     /// A legacy venv was ever built for this profile (or is being).
     static func legacyPresent() -> Bool {
-        if legacyReceipt()?.records.isEmpty == false { return true }
+        if let r = legacyReceipt(), !r.records.isEmpty || r.retired != nil { return true }
         return RuntimeFS.kind(RuntimePaths.versions(.python).path) == .directory
     }
 
@@ -60,13 +60,16 @@ enum PythonPack {
         guard applies(table) else { return .nothingToRetire }
         guard readySelection(table) != nil else { return .packNotReady }
         guard legacyPresent() else { return .nothingToRetire }
-        if legacyRetiredAt() != nil { return .alreadyRetired }
+        if legacyRetiredAt() != nil { markSetupLayerWanted(); return .alreadyRetired }
         let lock: RuntimeLock
         do { lock = try RuntimeLock.acquire(RuntimePaths.componentLock(.python), timeout: 10) } catch { return .failed("\(error)") }
         defer { lock.release() }
         do {
             guard var r = try RuntimeFS.readJSON(RuntimeReceipt.self, RuntimePaths.receipt(.python)) else { return .nothingToRetire }
-            if r.retired != nil { return .alreadyRetired }
+            if r.retired != nil { markSetupLayerWanted(); return .alreadyRetired }
+            // Setup intent first (M2 round 1, R4): once the venv can be removed,
+            // nothing else would say this profile set its tools up.
+            markSetupLayerWanted()
             r.retired = ISO8601DateFormatter().string(from: Date())
             try RuntimeFS.writeJSON(r, RuntimePaths.receipt(.python))
             return .retired
@@ -108,14 +111,17 @@ enum PythonPack {
         guard PythonRuntime.liveLeaseDirectories().isEmpty else { return .busyLease }
         let dir = RuntimePaths.dir(.python)
         let bytes = legacyBytes()
-        let keep = RuntimePaths.componentLock(.python).lastPathComponent
+        let keep: Set<String> = [RuntimePaths.componentLock(.python).lastPathComponent, RuntimePaths.receipt(.python).lastPathComponent]
         do {
-            // The receipt goes first: a crash part-way leaves no receipt that
-            // names a half-deleted venv (nothing would run it).
-            try? FileManager.default.removeItem(at: RuntimePaths.receipt(.python))
-            for name in try FileManager.default.contentsOfDirectory(atPath: dir.path) where name != keep {
+            // The retired receipt goes LAST (M2 round 1, R3): it is the durable
+            // removal intent. A crash part-way leaves it, still retired, so the
+            // next explicit removal resumes and status keeps listing the rest;
+            // nothing runs a retired venv meanwhile.
+            for name in try FileManager.default.contentsOfDirectory(atPath: dir.path) where !keep.contains(name) {
                 try FileManager.default.removeItem(at: dir.appendingPathComponent(name))
+                PackSeams.crash("legacy-removal-part")
             }
+            try FileManager.default.removeItem(at: RuntimePaths.receipt(.python))
         } catch {
             return .failed("\(error)")
         }
@@ -194,6 +200,14 @@ enum PythonPack {
         guard code == 0, let sel = readySelection(table) else {
             return .failed("Briglia's Python could not be installed (`briglia-toolchain status python` says why)")
         }
+        // The launchers (briglia-python first) before setup says ready (M2
+        // round 1, R1): a foreground install writes none, and the wrapper of
+        // earlier releases must not keep pointing at the old venv.
+        let sync = PackLaunchers.sync(PackLaunchers.liveContext(table: table))
+        let binDir = RuntimePaths.binDir.appendingPathComponent(command)
+        guard PackLaunchers.header(of: binDir.path) == PackLaunchers.launcherHeader else {
+            return .failed("Briglia's Python is installed, but its briglia-python launcher could not be written (\(sync.refused.joined(separator: "; ")))")
+        }
         retireLegacyIfPackReady(table)
         return .ready(sel.gen.version)
     }
@@ -205,7 +219,7 @@ enum PythonPack {
     static var setupLayerMarker: URL { RuntimePaths.dataRoot.appendingPathComponent("pack-setup-layer.json") }
 
     static func markSetupLayerWanted() {
-        guard RuntimeFS.kind(setupLayerMarker.path) == .absent else { return }
+        guard applies(), RuntimeFS.kind(setupLayerMarker.path) == .absent else { return }
         let body = Data("{\"wanted\":true,\"since\":\"\(ISO8601DateFormatter().string(from: Date()))\"}\n".utf8)
         try? PrivateStorage.writeAtomically(body, to: setupLayerMarker, mode: 0o600)
     }

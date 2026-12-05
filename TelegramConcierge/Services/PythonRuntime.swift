@@ -581,6 +581,12 @@ enum PythonRuntime {
     static func execDecision() -> ExecDecision {
         let c = RuntimeComponent.python
         let st = RuntimeSelectionStore.peek()?[c]
+        // A venv the python pack retired never runs again (toolchain §4.2);
+        // the leased decision reads this under the component lock, which
+        // retirement also takes.
+        if let r = (try? RuntimeFS.readJSON(RuntimeReceipt.self, RuntimePaths.receipt(c))) ?? nil, r.retired != nil {
+            return .refuse("Briglia's Python environment of earlier releases is retired; Briglia's Python pack replaces it (run briglia-python again)")
+        }
         guard let receipt = (try? RuntimeFS.readJSON(RuntimeReceipt.self, RuntimePaths.receipt(c))) ?? nil,
               let v = receipt.verifiedRecord, PrivateRuntimeEngine.currentState(c) == .ref(v.directory) else {
             if let a = st?.attempts.last(where: { $0.result == nil }), !RuntimeProcessIdentity.ownerGone(a) {

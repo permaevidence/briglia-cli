@@ -70,7 +70,7 @@ extension PackStore {
             let ref = PackPinRef(pack: pack, version: g.info.version, digest: g.info.pin32)
             let outcome = removeGeneration(ref, generation: g.info.generation, pack: pack)
             if case .removed = outcome, let gref = g.info.genRef {
-                result.dependentVenvs += venvs.filter { $0.base == gref }.map(\.path)
+                result.dependentVenvs += venvs.filter { venvBases($0).contains(gref) }.map(\.path)
                 result.dependentGenerations += allMarkers.filter { $0.dependsOn.contains(gref) }.map { "\($0.pack) g\($0.generation)" }
             }
             result.items.append(.init(pack: pack, generation: g.info.name, outcome: outcome))

@@ -18,6 +18,13 @@ struct PythonExecCommand: ParsableCommand {
     @Argument(parsing: .captureForPassthrough) var arguments: [String] = []
 
     func run() throws {
+        // The briglia-python wrapper of earlier releases, still on disk until
+        // Briglia rewrites its launchers: where the python pack exists and is
+        // ready (or the venv is retired), run the pack's launcher path instead.
+        if PythonPack.applies(), PythonPack.readySelection() != nil || PythonPack.legacyRetiredAt() != nil {
+            PackRun.main([PythonPack.id, PythonPack.command, "--profile", AssistantProfile.selectedName,
+                          "--pins", PackPinTable.compiled.digest, "--"] + arguments)
+        }
         switch PythonRuntime.execDecisionLeased() {
         case .refuse(let why):
             FileHandle.standardError.write(Data("\(why)\n".utf8))
