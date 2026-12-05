@@ -128,10 +128,12 @@ enum PackSupervisor {
         signal(SIGINT, SIG_IGN)
         signal(SIGHUP, SIG_IGN)
         signal(SIGTERM, SIG_IGN)
+        // Selftests pause here: a SIGTERM now is lost (ignored, no source
+        // yet), which is why cancellation travels as stdin EOF (M1c R2).
+        PackSeams.pause("supervisor-before-signals")
         let termSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
         termSource.setEventHandler { flags.term = true }
         termSource.resume()
-        PackSeams.pause("supervisor-before-request")
         guard let req = readRequest() else {
             finish(PackInstallResult(outcome: .failed, pack: "", report: .make("", step: .download, cause: .store_error,
                                                                               details: ["reason": "no install request on stdin"])))

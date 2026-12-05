@@ -15,13 +15,13 @@ extension PacksHarness {
                 let owner = try testOwner()
                 owner.cancelWaitSeconds = 2
                 let pause = group.appendingPathComponent("pause-ss")
-                owner.environment?["BRIGLIA_PACK_TEST_PAUSE"] = "supervisor-before-request:\(pause.path)"
+                owner.environment?["BRIGLIA_PACK_TEST_PAUSE"] = "supervisor-before-signals:\(pause.path)"
                 _ = owner.request("ss", pins: table.digest, origin: .explicit)
                 guard waitFor(20, { RuntimeFS.kind(pause.path + ".reached") != .absent }) else { throw PackStoreError("the supervisor never started") }
                 let answer = PackOwnerSocket.handle("pack_cancel", ["pack": "ss"], owner: owner)
                 FileManager.default.createFile(atPath: pause.path, contents: Data())
                 let r = owner.waitForJob("ss", timeout: 40)
-                check("TU86b", "cancel: a supervisor still starting up when the cancel lands reads it later (stdin EOF) and installs nothing; the answer says it had not ended",
+                check("TU86b", "cancel: a supervisor still starting up (SIGTERM ignored, its signal source not yet made) when the cancel lands reads it later (stdin EOF) and installs nothing; the answer says it had not ended",
                       answer["ended"] as? Bool == false && r != nil && r?.outcome != .installed && !PackStore.isReady("ss", table: table).isReady
                       && !PackStore.generations(of: ref("ss")).contains { $0.hasComplete } && server.hits("/ss.tar.gz") == 0,
                       "\(answer) \(String(describing: r))")
@@ -33,7 +33,7 @@ extension PacksHarness {
                 let owner = try testOwner()
                 owner.cancelWaitSeconds = 2
                 let pause = group.appendingPathComponent("pause-sp")
-                owner.environment?["BRIGLIA_PACK_TEST_PAUSE"] = "supervisor-before-request:\(pause.path)"
+                owner.environment?["BRIGLIA_PACK_TEST_PAUSE"] = "supervisor-before-signals:\(pause.path)"
                 let sock = PacksOwnerSocketServer(path: ownerSocketPath) { PackOwnerSocket.handle($0["type"] as? String ?? "", $0, owner: owner) }
                 defer { sock?.stop() }
                 _ = owner.request("sp", pins: table.digest, origin: .explicit)

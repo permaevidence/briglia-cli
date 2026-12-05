@@ -71,12 +71,15 @@ extension PacksHarness {
                 top.dependsOn = ["rdep"]
                 use([dep, top])
                 let owner2 = try testOwner()
+                let launches = PacksSendLog()          // records every pack a supervisor is about to start for
+                owner2.willLaunchHookForTesting = { p in _ = launches.attempt(p) }
                 _ = owner2.request("rtop", pins: table.digest, origin: .launcher)
                 _ = waitFor(10) { server.hits("/rdep.tar.gz") > 0 }
                 let cancelled = owner2.cancel("rtop")
                 let r2 = owner2.waitForJob("rtop", timeout: 60)
                 check("TU75", "cancel: removing a pack while its dependency installs stops the pack's job before its own supervisor starts",
-                      cancelled == ["rtop"] && r2?.outcome == .cancelled && server.hits("/rtop.tar.gz") == 0, "\(String(describing: r2))")
+                      cancelled == ["rtop"] && r2?.outcome == .cancelled && server.hits("/rtop.tar.gz") == 0
+                      && launches.delivered == ["rdep"], "\(String(describing: r2)) launches \(launches.delivered)")
             }
         }
         runShort("m1c r1 remove cancels") {

@@ -21,16 +21,23 @@ extension PacksHarness {
                 let owner = try testOwner()
                 check("TU55", "owner: with no store nothing is recorded (pinned/ is never what creates the store)",
                       { owner.recordSelections(); return RuntimeFS.kind(PackStorePaths.root.path) == .absent }())
-                let cached = owner.readiness("oa")
+                let gate = PacksGate()
+                owner.willLaunchHookForTesting = { _ in gate.pass() }
                 let a1 = owner.request("oa", pins: table.digest, origin: .explicit)
                 let a2 = owner.request("oa", pins: table.digest, origin: .launcher)
+                // While the job is held before its launch, a fresh read caches
+                // `not installed`; only publication may drop it.
+                _ = gate.reached.wait(timeout: .now() + 20)
+                owner.invalidate("oa")
+                let cached = owner.readiness("oa")
+                gate.release.signal()
                 let r = owner.waitForJob("oa", timeout: 30)
                 check("TU50", "owner: two requests for one pack join one job (one download), both answered `installing`",
                       a1.state == .installing && a2.state == .installing && r?.outcome == .installed && server.hits("/oa.tar.gz") == 1
                       && owner.jobsStarted == 1,
                       "\(a1) \(a2) \(String(describing: r))")
                 let afterJob = owner.readiness("oa")
-                check("TU51", "owner: publication drops the cached readiness (a cached `not installed` before, `ready` after)",
+                check("TU51", "owner: publication drops the cached readiness (`not installed` cached while the job is held, `ready` read after it)",
                       cached == .notInstalled && afterJob.isReady, "\(cached) \(afterJob)")
                 let me = PackProcessRef.current
                 let rec = try? PackFS.readJSON(PackPinnedRecord.self, PackStorePaths.pinnedDir.appendingPathComponent("\(me.pid)-\(me.start ?? 0).json"))
