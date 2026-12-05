@@ -575,11 +575,13 @@ extension PacksHarness {
                 let off = PackOwnerStartup.convergeSetupLayer(owner: owner, environment: [:])
                 let notWanted = PackOwnerStartup.convergeSetupLayer(owner: owner, environment: ["BRIGLIA_RUNTIME_STARTUP_PACKS": "1"])
                 PythonPack.markSetupLayerWanted()
+                // Wanted but not enabled: a development build without the switch still requests nothing.
+                let offWanted = PackOwnerStartup.convergeSetupLayer(owner: owner, environment: [:])
                 let started = PackOwnerStartup.convergeSetupLayer(owner: owner, environment: ["BRIGLIA_RUNTIME_STARTUP_PACKS": "1"])
                 let done = owner.waitForJob(PythonPack.id, timeout: 60)
                 check("TP63", "start-up: setup-layer packs install in the background only when enabled and wanted",
-                      off.isEmpty && notWanted.isEmpty && started == [PythonPack.id] && done?.outcome == .installed,
-                      "\(off) \(notWanted) \(started) \(done.map(outcome) ?? "-")")
+                      off.isEmpty && notWanted.isEmpty && offWanted.isEmpty && started == [PythonPack.id] && done?.outcome == .installed,
+                      "\(off) \(notWanted) \(offWanted) \(started) \(done.map(outcome) ?? "-")")
                 let again = PackOwnerStartup.convergeSetupLayer(owner: owner, environment: ["BRIGLIA_RUNTIME_STARTUP_PACKS": "1"])
                 check("TP64", "start-up: a complete setup layer requests nothing", again.isEmpty, "\(again)")
             }
