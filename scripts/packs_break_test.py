@@ -31,6 +31,7 @@ RUN, OWN, LCH, CLT, TCL, STX, OST, SAPI, PIN = (T + "PackRun.swift", T + "PackOw
                                               T + "PackToolchainCLI.swift", T + "PackStatusText.swift", T + "PackOwnerStartup.swift",
                                               T + "PackSetupAPI.swift", T + "PackPin.swift")
 PLAT = "TelegramConcierge/Utilities/PlatformCompat.swift"
+INS = T + "PackInstaller.swift"
 ARC, DL, EXT, WRK, SUP, RCV, CAN, DMG = (T + "PackArchive.swift", T + "PackDownload.swift", T + "PackExtract.swift", T + "PackWorkers.swift",
                                         T + "PackSupervisor.swift", T + "PackRecovery.swift", T + "PackCancel.swift", T + "PackDiskImage.swift")
 
@@ -147,7 +148,7 @@ MUTATIONS = [
      [("            if ref.pack == \"python\", let bad = unreadableVenvRecords.first {", "            if false, let bad = unreadableVenvRecords.first {")]),
     # --- M1b (install) ---
     ("P42", "refusal not checked by the supervisor (a refused pin downloads again)", "TB49", "download hash refusal", SUP,
-     [("            if try PackStore.refusalUnderLock(lock) != nil {", "            if try PackStore.refusalUnderLock(lock) != nil && request.retryRefusal {")]),
+     [("            if refused {\n", "            if refused && request.retryRefusal {\n")]),
     ("P43", "a wrong declared size reported as tampering", "TB38", "download size first", DL,
      [('            d["bytes_expected"] = "\\(expected)"; d["bytes_received"] = "0"; d["declared_length"] = "\\(declared)"\n            fail(.init(cause: .network_blocked',
        '            d["bytes_expected"] = "\\(expected)"; d["bytes_received"] = "0"; d["declared_length"] = "\\(declared)"\n            fail(.init(cause: .hash_mismatch')]),
@@ -342,7 +343,34 @@ MUTATIONS = [
      [("        recordSelections()\n        if let notice = r.refusalNotice { refusalSink?(notice) }\n        lock.lock()",
        "        recordSelections()\n        if let notice = r.refusalNotice { refusalSink?(notice); refusalSink?(notice) }\n        lock.lock()")]),
     ("P123", "a ready pack with a missing dependency answered `ready`", "TU49", "m1c owner closure", OWN,
-     [("        if r.isReady {\n            switch PackStore.resolveClosure(pack, table: table) {", "        if r.isReady && false {\n            switch PackStore.resolveClosure(pack, table: table) {")]),
+     [("        if r.isReady {\n            switch PackStore.resolveClosure(pack, table: table) {\n            case .ok: break\n            case .failed(let rep): return Answer(state: .failed, pack: pack, report: rep)\n            case .notReady(let dep, let dr):\n                switch dr",
+       "        if r.isReady && false {\n            switch PackStore.resolveClosure(pack, table: table) {\n            case .ok: break\n            case .failed(let rep): return Answer(state: .failed, pack: pack, report: rep)\n            case .notReady(let dep, let dr):\n                switch dr")]),
+    # --- M1c round 1 ---
+    ("P124", "retry of a refusal beside a complete generation does nothing", "TU73", "m1c r1 repair refusal retry", SUP,
+     [("            guard request.repair || retrying else { return PackInstallResult(outcome: .alreadyComplete, pack: pin.id, generation: g) }",
+       "            guard request.repair else { return PackInstallResult(outcome: .alreadyComplete, pack: pin.id, generation: g) }")]),
+    ("P125", "pack_cancel does not cancel the owner's job", "TU74", "m1c r1 cancel", OWN,
+     [("            job.cancelled = true\n", "")]),
+    ("P126", "ensure ignores a cancelled job", "TU75", "m1c r1 cancel", INS,
+     [("        if shouldStop() {\n", "        if false && shouldStop() {\n")]),
+    ("P127", "ensure skips a ready dependency's own dependencies", "TU76", "m1c r1 closure", INS,
+     [("        for dep in pin.dependsOn where !done.contains(dep) {", "        for dep in pin.dependsOn where !done.contains(dep) && !PackStore.isReady(dep, table: table).isReady {")]),
+    ("P128", "owner status not closure-aware", "TU77", "m1c r1 closure", OWN,
+     [("        if r.isReady {\n            switch PackStore.resolveClosure(pack, table: table) {\n            case .ok: break\n            case .failed(let rep): return Answer(state: .failed, pack: pack, report: rep)\n            case .notReady(let dep, let dr):\n                if let f",
+       "        if r.isReady && false {\n            switch PackStore.resolveClosure(pack, table: table) {\n            case .ok: break\n            case .failed(let rep): return Answer(state: .failed, pack: pack, report: rep)\n            case .notReady(let dep, let dr):\n                if let f")]),
+    ("P129", "`wait` not closure-aware", "TU77b", "m1c r1 closure wait", TCL,
+     [("                if closureReady(pack, table: table) { emit(", "                if true { emit(")]),
+    ("P130", "the live record not refreshed after a repair elsewhere", "TU78", "m1c r1 records", OST,
+     [("            owner.recordSelections()\n            return out", "            return out")]),
+    ("P131", "an empty selection leaves the old record", "TU78", "m1c r1 records", OWN,
+     [("        if sels.isEmpty { PackStore.removeOwnPinnedRecord(); return }", "        if sels.isEmpty { return }")]),
+    ("P132", "an unobserved network counts as unmetered", "TU79", "m1c r1 network", OWN,
+     [("            if Date() >= end { return true }", "            if Date() >= end { return false }")]),
+    ("P133", "status ignores release binding", "TU79c", "m1c r1 records", OST,
+     [("            if let pins = o[\"pins\"] as? String, pins != owner.table.digest {", "            if let pins = o[\"pins\"] as? String, pins != owner.table.digest, false {")]),
+    ("P134", "remove does not cancel the assistant's job", "TU74b", "m1c r1 remove cancels", TCL,
+     [("        if !old, let r = try? OwnerSocket.request([\"type\": \"pack_cancel\", \"pack\": pack], timeout: 5),",
+       "        if false, let r = try? OwnerSocket.request([\"type\": \"pack_cancel\", \"pack\": pack], timeout: 5),")]),
 ]
 
 
