@@ -124,7 +124,11 @@ extension SelftestContext {
             check("apt-get + sudo on this runner (rows skipped otherwise)", true); return
         }
         let saved = QuickSetupEnvironment.venvPackageNeeded
-        defer { QuickSetupEnvironment.venvPackageNeeded = saved }
+        // Layer 1 is found by the programs themselves (toolchain M3): these
+        // rows say what is missing through the seam.
+        let savedLayer = QuickSetupEnvironment.linuxLayerOneMissing
+        defer { QuickSetupEnvironment.venvPackageNeeded = saved; QuickSetupEnvironment.linuxLayerOneMissing = savedLayer }
+        QuickSetupEnvironment.linuxLayerOneMissing = { [] }
         var asked = 0
         QuickSetupEnvironment.venvPackageNeeded = { asked += 1; return "python3.12-venv" }
         func status(_ missing: [String], libre: Bool = true) -> ToolchainService.DesktopStatus {
@@ -137,6 +141,7 @@ extension SelftestContext {
               apt?.command.suffix(1) == ["python3.12-venv"] && apt?.command.contains("install") == true, "\(onlyPy.map(\.command))")
         check("…and it runs before the detached python-env job",
               (onlyPy.firstIndex { $0.mode == .terminalHandoff } ?? 99) < (onlyPy.firstIndex { $0.command.contains("python-env") } ?? -1), "\(onlyPy.map(\.label))")
+        QuickSetupEnvironment.linuxLayerOneMissing = { ["ffmpeg"] }
         let mixed = QuickSetupEnvironment.defaultToolchainJobs(status(["python-docx", "ffmpeg"], libre: false))
         let mixedApt = mixed.filter { $0.mode == .terminalHandoff && !$0.bestEffort }
         check("with other system packages → one apt job carrying them and the venv package",
@@ -146,6 +151,7 @@ extension SelftestContext {
         check("no python packages missing → the venv probe is not even run, no venv package",
               asked == 0 && !noPy.contains { $0.command.contains("python3.12-venv") }, "asked=\(asked)")
         QuickSetupEnvironment.venvPackageNeeded = { nil }
+        QuickSetupEnvironment.linuxLayerOneMissing = { [] }
         let fine = QuickSetupEnvironment.defaultToolchainJobs(status(["python-docx"]))
         check("venv present → no apt job at all, only python-env", !fine.contains { $0.mode == .terminalHandoff } && fine.contains { $0.command.contains("python-env") }, "\(fine.map(\.label))")
         #else
@@ -168,7 +174,14 @@ extension SelftestContext {
         // M2: with it, Briglia's own Python replaces Homebrew's; packs TP61).
         let savedPack = QuickSetupEnvironment.packPythonApplies
         QuickSetupEnvironment.packPythonApplies = { false }
-        defer { QuickSetupEnvironment.pythonFormulaNeeded = saved; QuickSetupEnvironment.packPythonApplies = savedPack }
+        // …and without the ffmpeg pack (toolchain M3: with it, no Homebrew ffmpeg).
+        let savedApplies = QuickSetupEnvironment.packApplies, savedSetup = QuickSetupEnvironment.setupPacksMissing
+        QuickSetupEnvironment.packApplies = { _ in false }
+        QuickSetupEnvironment.setupPacksMissing = { [] }
+        defer {
+            QuickSetupEnvironment.pythonFormulaNeeded = saved; QuickSetupEnvironment.packPythonApplies = savedPack
+            QuickSetupEnvironment.packApplies = savedApplies; QuickSetupEnvironment.setupPacksMissing = savedSetup
+        }
         var asked = 0
         let formula = PythonRuntime.homebrewPythonFormula
         QuickSetupEnvironment.pythonFormulaNeeded = { asked += 1; return formula }

@@ -163,8 +163,8 @@ enum QuickSetupTerminalBattery {
                     && w.settingsOpened == 1 && o.contains("✔ Full Disk Access granted"))
             t.check("qs A: keep-awake and media tools",
                     o.contains("✔ Keep awake: this Mac won't sleep while Briglia is running")
-                    && o.contains("Installing media tools (ffmpeg, ImageMagick, poppler, LibreOffice, Python packages). This can take 5–15 minutes…")
-                    && o.contains("✔ ffmpeg ✔ ImageMagick ✔ poppler ✔ LibreOffice ✔ Python") && FileManager.default.fileExists(atPath: w.toolMarker.path))
+                    && o.contains("Installing media tools (Briglia's ffmpeg and fonts, poppler, LibreOffice, Python). This can take 5–15 minutes…")
+                    && o.contains("✔ ffmpeg ✔ poppler ✔ LibreOffice ✔ Python") && FileManager.default.fileExists(atPath: w.toolMarker.path))
             t.check("qs A: progress marker first, completion (marker kept) before the start, marker cleared after the handoff; the page's auto-completion never fired",
                     g.markers.count == 3 && g.markers[0] == [SetupWizard.progressKey: QuickSetupFlow.progressMarker]
                     && g.markers[1] == [SetupWizard.completeKey: "true", SetupWizard.progressKey: QuickSetupFlow.progressMarker]

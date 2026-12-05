@@ -37,6 +37,7 @@ struct PacksSelftest: ParsableCommand {
         guard adaCLIVersion.hasSuffix("-dev") else { print("✖ development build required"); throw ExitCode(1) }
         if let op { try PacksSelftestOps.run(op, pack: pack, old: old); return }
         guard child else { try Self.reexecIsolated(only: only); return }
+        SelftestChild.watchParent()
         let h = PacksHarness(only: only)
         h.runAll()
         if h.failures > 0 {
@@ -82,6 +83,10 @@ struct PacksSelftest: ParsableCommand {
         if PackDiskImage.listing()?.contains(where: { $0.imagePath == "/override" }) == true { bad.append("the disk-image listing override is honoured") }
         PackDiskImage.listingOverride = nil
         #if os(macOS)
+        // M3: the git checkpoints' fake developer-tools probe.
+        GitCheckpointTracker.cltProbe = PackCLT.Probe(developerDir: "/nonexistent-briglia-dev", readLink: { _ in nil }, isRegularExecutable: { _ in true })
+        if GitCheckpointTracker.gitExecutable() != PackCLT.developerGit(.live) { bad.append("the git checkpoints' developer-tools probe override is honoured") }
+        GitCheckpointTracker.cltProbe = nil
         PackProcessTable.forceNonAtomicForTests = true
         if !PackProcessTable.snapshotIsAtomic { bad.append("the non-atomic table switch is honoured") }
         PackProcessTable.forceNonAtomicForTests = false
@@ -111,15 +116,12 @@ struct PacksSelftest: ParsableCommand {
         let source = URL(fileURLWithPath: ProcessInfo.processInfo.arguments[0]).resolvingSymlinksInPath()
         let linked = root.appendingPathComponent(linkName)
         if link(source.path, linked.path) != 0 { try fm.copyItem(at: source, to: linked) }
-        let process = Process()
-        process.executableURL = linked
-        process.arguments = ["__packs-selftest", "--child"] + (only.map { ["--only", $0] } ?? [])
-        process.environment = env
-        try process.run()
-        process.waitUntilExit()
+        // The child leads its own process group and never outlives this
+        // process (toolchain M3: orphaned children ran for hours).
+        let status = SelftestChild.run(linked.path, ["__packs-selftest", "--child"] + (only.map { ["--only", $0] } ?? []), env: env)
         TestPrefsDomains.purge(linkName)
         TestPrefsDomains.finalSweep(settle: 25)
-        if process.terminationStatus != 0 { throw ExitCode(process.terminationStatus) }
+        if status != 0 { throw ExitCode(status) }
     }
 }
 
@@ -185,6 +187,7 @@ final class PacksHarness {
         runM1b()
         runM1c()
         runM2()
+        runM3()
     }
 
     // MARK: Children (cross-process and crash cases)
@@ -360,6 +363,10 @@ enum PacksSelftestOps {
         case "legacy-remove":
             // M2: the retired venv's removal in a child (crash seam tests).
             print("RESULT \(PythonPack.removeRetiredLegacy())")
+        case "m3-parent":
+            m3Parent(pack ?? "")
+        case "m3-child":
+            m3Child(pack ?? "")
         case "hold-use":
             guard case .admitted(let lease) = PackStore.admit(pack ?? "", table: table) else { print("NOT-ADMITTED"); throw ExitCode(5) }
             print("READY"); fflush(stdout)

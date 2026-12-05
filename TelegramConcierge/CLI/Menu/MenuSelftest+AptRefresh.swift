@@ -324,10 +324,11 @@ extension MenuSelftestContext {
         #if os(Linux)
         if let manager = ToolchainService.linuxPackageManager(), let sudo = PlatformBinary.find("sudo"),
            let path = PlatformBinary.find(manager.name) {
-            let saved = QuickSetupEnvironment.venvPackageNeeded
+            let saved = QuickSetupEnvironment.venvPackageNeeded, savedLayer = QuickSetupEnvironment.linuxLayerOneMissing
             QuickSetupEnvironment.venvPackageNeeded = { nil }
+            QuickSetupEnvironment.linuxLayerOneMissing = { [] }      // Layer 1 complete on this row (toolchain M3)
             let jobs = QuickSetupEnvironment.defaultToolchainJobs(.init(doctorRan: true, missing: ["pandoc"], libreOffice: true, mandatoryMissing: ["pandoc"]))
-            QuickSetupEnvironment.venvPackageNeeded = saved
+            QuickSetupEnvironment.venvPackageNeeded = saved; QuickSetupEnvironment.linuxLayerOneMissing = savedLayer
             let pandoc = LinuxPackageMap.package("pandoc", manager: manager.name)
             var expected: [[String]] = []
             if manager.name == "apt-get" { expected.append([sudo, path, "update"]) }
@@ -339,6 +340,9 @@ extension MenuSelftestContext {
         }
         #else
         if ToolchainService.brewPath() != nil {
+            let savedSetup = QuickSetupEnvironment.setupPacksMissing
+            QuickSetupEnvironment.setupPacksMissing = { [] }         // Briglia's packs ready on this row (toolchain M3)
+            defer { QuickSetupEnvironment.setupPacksMissing = savedSetup }
             let jobs = QuickSetupEnvironment.defaultToolchainJobs(.init(doctorRan: true, missing: ["pandoc"], libreOffice: false, mandatoryMissing: ["pandoc"]))
             check("apt refresh: macOS unchanged — brew jobs only, nothing best effort, no update step",
                   jobs.map(\.label) == ["brew install pandoc", "brew install --cask libreoffice"] && !jobs.contains { $0.bestEffort }, "\(jobs.map(\.label))")
