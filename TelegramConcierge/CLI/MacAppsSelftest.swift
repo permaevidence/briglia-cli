@@ -30,6 +30,7 @@ struct MacAppsSelftest: ParsableCommand {
         guard adaCLIVersion.hasSuffix("-dev") else { print("✖ development build required"); throw ExitCode(1) }
         #if os(macOS)
         guard child else { try Self.reexecIsolated(only: only); return }
+        SelftestChild.watchParent()
         let h = MacAppsHarness(only: only)
         h.runAll()
         if h.failures > 0 {
@@ -93,15 +94,12 @@ struct MacAppsSelftest: ParsableCommand {
         let source = URL(fileURLWithPath: ProcessInfo.processInfo.arguments[0]).resolvingSymlinksInPath()
         let linked = root.appendingPathComponent(linkName)
         if link(source.path, linked.path) != 0 { try fm.copyItem(at: source, to: linked) }
-        let process = Process()
-        process.executableURL = linked
-        process.arguments = ["__macapps-selftest", "--child"] + (only.map { ["--only", $0] } ?? [])
-        process.environment = env
-        try process.run()
-        process.waitUntilExit()
+        // The child leads its own process group and never outlives this
+        // process (toolchain M3: orphaned children ran for hours).
+        let status = SelftestChild.run(linked.path, ["__macapps-selftest", "--child"] + (only.map { ["--only", $0] } ?? []), env: env)
         TestPrefsDomains.purge(linkName)
         TestPrefsDomains.finalSweep(settle: 25)
-        if process.terminationStatus != 0 { throw ExitCode(process.terminationStatus) }
+        if status != 0 { throw ExitCode(status) }
     }
 }
 

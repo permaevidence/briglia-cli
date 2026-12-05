@@ -16,7 +16,10 @@ import Darwin
 enum SelftestPrivateName {
     static func ensure(_ suite: String) {
         let argv0 = URL(fileURLWithPath: CommandLine.arguments[0])
-        guard argv0.lastPathComponent == "briglia" || ProcessInfo.processInfo.processName == "briglia" else { return }
+        guard argv0.lastPathComponent == "briglia" || ProcessInfo.processInfo.processName == "briglia" else {
+            SelftestChild.watchParent()          // the private-name child never outlives its parent (M3)
+            return
+        }
         let me = (Bundle.main.executableURL ?? argv0).resolvingSymlinksInPath()
         let name = "briglia-mw-\(suite)-\(getpid())"
         let linked = me.deletingLastPathComponent().appendingPathComponent(name)
@@ -25,19 +28,7 @@ enum SelftestPrivateName {
             print("✖ refusing to run \(suite) as `briglia` (the live preferences domain); could not create the private name \(name): \(String(cString: strerror(errno)))")
             exit(2)
         }
-        let p = Process()
-        p.executableURL = linked
-        p.arguments = Array(CommandLine.arguments.dropFirst())
-        p.environment = ProcessInfo.processInfo.environment
-        var status: Int32 = 1
-        do {
-            try p.run()
-            p.waitUntilExit()
-            status = p.terminationReason == .exit ? p.terminationStatus : 128 + p.terminationStatus
-        } catch {
-            print("✖ could not start \(suite) under the private name \(name): \(error)")
-            status = 2
-        }
+        let status = SelftestChild.run(linked.path, Array(CommandLine.arguments.dropFirst()), env: ProcessInfo.processInfo.environment)
         unlink(linked.path)
         TestPrefsDomains.purge(name)
         exit(status)
