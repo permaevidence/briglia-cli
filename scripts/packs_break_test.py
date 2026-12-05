@@ -150,12 +150,13 @@ MUTATIONS = [
     ("P42", "refusal not checked by the supervisor (a refused pin downloads again)", "TB49", "download hash refusal", SUP,
      [("            if refused {\n", "            if refused && request.retryRefusal {\n")]),
     ("P43", "a wrong declared size reported as tampering", "TB38", "download size first", DL,
-     [('            d["bytes_expected"] = "\\(expected)"; d["bytes_received"] = "0"; d["declared_length"] = "\\(declared)"\n            fail(.init(cause: .network_blocked',
-       '            d["bytes_expected"] = "\\(expected)"; d["bytes_received"] = "0"; d["declared_length"] = "\\(declared)"\n            fail(.init(cause: .hash_mismatch')]),
+     [('            d["bytes_expected"] = size.text; d["bytes_received"] = "0"; d["declared_length"] = "\\(declaredLength)"\n            fail(.init(cause: .network_blocked',
+       '            d["bytes_expected"] = size.text; d["bytes_received"] = "0"; d["declared_length"] = "\\(declaredLength)"\n            fail(.init(cause: .hash_mismatch')]),
     ("P44", "a text/html answer accepted", "TB37", "download size first", DL,
      [('        if type.hasPrefix("text/html") {', '        if type.hasPrefix("text/never") {')]),
     ("P45", "bytes beyond the pinned size not aborted", "TB39", "download size first", DL,
-     [("        if received > expected {", "        if received > expected + (1 << 24) {")]),
+     [("        if received > size.upper || (declared >= 0 && received > declared) {",
+       "        if received > size.upper + (1 << 24) || (declared >= 0 && received > declared + (1 << 24)) {")]),
     ("P46", "the hash not compared before extraction", "TB48", "download hash refusal", DL,
      [("                if sha == artifact.sha256.lowercased() { return .verified(file, usedURL: url) }",
        "                if !sha.isEmpty { return .verified(file, usedURL: url) }")]),
@@ -406,6 +407,9 @@ MUTATIONS = [
       ("            if cancelled { stop() }\n", "            _ = cancelled\n"),
       ("                                     shouldStop: { [weak self] in self?.isCancelled(job) ?? true }, hooks: hooks,",
        "                                     shouldStop: { false }, hooks: hooks,")]),
+    # --- toolchain integration (plan §30.9): the macOS app installer's chat line waits for the owner-notice queue ---
+    ("P148", "enqueueAndWait returns before a channel took the notice", "TU93", "m1c owner notices", OST,
+     [("            if !queued { return true }\n", "            if !queued || true { return true }\n")]),
 ]
 
 

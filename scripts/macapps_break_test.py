@@ -27,6 +27,7 @@ T = "TelegramConcierge/Services/ToolPacks/MacApps/"
 SPEC, DET, BROWSE, REG = T + "MacAppSpec.swift", T + "MacAppDetection.swift", T + "MacAppBrowse.swift", "TelegramConcierge/Services/MCPRegistry.swift"
 SUP, SUPPORT, INST, SRC = T + "MacAppSupervisor.swift", T + "MacAppInstallSupport.swift", T + "MacAppInstaller.swift", T + "MacAppSource.swift"
 DL = "TelegramConcierge/Services/ToolPacks/PackDownload.swift"
+STATUS, HOOKS = T + "MacAppStatus.swift", "TelegramConcierge/Services/ToolPacks/PackStatusText.swift"
 MATRIX, MDNS, MRUN = T + "WebKitMatrix.swift", T + "WebKitMatrix+DNS.swift", T + "WebKitMatrix+Run.swift"
 CHROME, ADMIT, RENDER, WK, GROUP = (T + "ChromeHTMLPDF.swift", T + "HTMLPDFAdmission.swift", T + "HTMLPDFRender.swift",
                                     T + "WebKitPDF.swift", T + "GroupProcess.swift")
@@ -148,8 +149,9 @@ MUTATIONS = [
      [("        if let sel = MacAppDetector.detect(id).selected {", "        if let sel = MacAppDetector.detect(id).selected, false {")]),
     ("Q84", "concurrent needs in one assistant do not join", "MI71", "install concurrency", INST,
      [("        if let running = inFlight[app] { return await running.value }\n", "")]),
-    ("Q85", "stale install requests are acted on", "MI81", "install requests", INST,
-     [("now.timeIntervalSince(w.at) < maxAge", "now.timeIntervalSince(w.at) < maxAge * 1000")]),
+    ("Q85", "a request naming an unknown app starts an install (re-aimed: the request file became the app socket)", "MI81", "install requests", INST,
+     [("guard let raw = o[\"app\"] as? String, let app = MacAppID(rawValue: raw) else {",
+       "guard let raw = o[\"app\"] as? String, let app = Optional(MacAppID(rawValue: raw) ?? .chrome) else {")]),
     ("Q86", "HTML→PDF without Chrome does not ask for the install", "MI82", "install requests", RENDER,
      [('        if requested { MacAppInstallRequests.post(.chrome, reason: "html-pdf") }\n', "")]),
     ("Q87", "the pinned architecture is ignored", "MI55", "install libreoffice", SUP,
@@ -175,6 +177,19 @@ MUTATIONS = [
     # B3 round-2 correction
     ("Q96", "a failed commit marker is ignored and the app moved anyway", "MI66", "install round1 cleanup", SUP,
      [("            do { try PackFS.write(Data(\"{}\".utf8), to: marker) } catch {", "            do { try? PackFS.write(Data(\"{}\".utf8), to: marker) } catch {")]),
+    # Toolchain integration (plan §30.9): app socket requests and the /status hook
+    ("Q97", "an odd request reason is passed through unchecked", "MI81", "install requests", INST,
+     [('            ? given : "request"', "            ? given : given")]),
+    ("Q98", "the request is never sent over the app socket", "MI80", "install requests", INST,
+     [('        let reply = try? OwnerSocket.request(["type": "macapp_request", "app": app.rawValue, "reason": reason], timeout: 2)',
+       '        let reply: [String: Any]? = ["state": "started"]')]),
+    ("Q99", "a progress file without a live supervisor is shown as an install", "MI98", "install status", STATUS,
+     [("        guard PackCancel.liveAttempt(MacAppInstallRef.ref(app)) != nil else { return nil }",
+       "        guard PackCancel.liveAttempt(MacAppInstallRef.ref(app)) != nil || true else { return nil }")]),
+    ("Q100", "the last HTML→PDF line drops WebKit's reason", "MI96", "install status", STATUS,
+     [('        let why = r.reason.map { " (\\($0))" } ?? ""', '        let why = ""')]),
+    ("Q101", "a second registration adds a duplicate status hook", "MI95", "install status", HOOKS,
+     [("        providers.removeAll { $0.id == p.id }\n        providers.append(p)", "        providers.append(p)")]),
     # B2b: the local WebKit matrix (§27.3, §29)
     ("Q50", "a silent control counts as covered", "MF2", "matrix evaluation", MATRIX,
      [('add(id, c.paths.contains(path), c.paths.contains(path) ? "control fired; production silent"',
