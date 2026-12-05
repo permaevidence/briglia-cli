@@ -353,6 +353,9 @@ enum PacksSelftestOps {
             install(pack ?? "")
         case "zip-list":
             zipList(pack ?? "")
+        case "legacy-remove":
+            // M2: the retired venv's removal in a child (crash seam tests).
+            print("RESULT \(PythonPack.removeRetiredLegacy())")
         case "hold-use":
             guard case .admitted(let lease) = PackStore.admit(pack ?? "", table: table) else { print("NOT-ADMITTED"); throw ExitCode(5) }
             print("READY"); fflush(stdout)

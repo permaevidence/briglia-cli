@@ -63,7 +63,11 @@ extension PacksHarness {
     echo "PYTHONNOUSERSITE=${PYTHONNOUSERSITE-}"
     echo "MPLBACKEND=${MPLBACKEND-}"
     echo "SSL_CERT_FILE=${SSL_CERT_FILE-}"
-    if [ "$1" = "-m" ] && [ "$2" = "venv" ]; then mkdir -p "$3"; fi
+    if [ "$1" = "-m" ] && [ "$2" = "venv" ]; then
+      for a in "$@"; do [ "$a" = "--bogus" ] && { echo "venv: unrecognized arguments: --bogus" >&2; exit 2; }; done
+      for d in "$@"; do :; done
+      mkdir -p "$d" && printf 'home = %s\n' "$here/bin" > "$d/pyvenv.cfg"
+    fi
     exit 0
 
     """
@@ -378,6 +382,22 @@ extension PacksHarness {
                 let cls = PackStore.classify(table: PackPinTable(pins: [], platform: PacksFixture.platform))
                 check("TP43", "venv: the recorded base is kept even when no Briglia selects it (never offered as old)",
                       cls.first { $0.pack == PythonPack.id }?.cls == .kept, "\(cls.map { "\($0.pack) \($0.cls)" })")
+                // Round 1, R2: a failed `-m venv` for an existing venv keeps its real base protected.
+                let fixTable = table
+                let lost = g.appendingPathComponent("python/pip-argv.txt")
+                chmod(lost.deletingLastPathComponent().path, 0o755); unlink(lost.path)
+                let rebuilt = PackInstaller.install(PythonPack.id, table: fixTable, repair: true, binary: selfPath, environment: try installEnv())
+                let g1 = PackGenRef(pin: ref(PythonPack.id), generation: r.generation!)
+                let bad = try runTool(l, ["-m", "venv", "--bogus", venv])
+                let keptAfterBad = PackStore.classify(table: table).first { $0.info.generation == g1.generation && $0.pack == PythonPack.id }
+                let rec = PackStore.derivedRecords().first { $0.path == venv }
+                check("TP42b", "venv: a failed `-m venv` on an existing venv keeps its old base (its pyvenv.cfg) protected, the record keeping both bases",
+                      rebuilt.outcome == .installed && bad.status != 0 && keptAfterBad?.cls == .kept && rec?.previous.contains(g1) == true,
+                      "\(outcome(rebuilt)) \(bad.status) \(String(describing: keptAfterBad?.cls)) \(String(describing: rec))")
+                let good = try runTool(l, ["-m", "venv", "--clear", venv])
+                let afterGood = PackStore.classify(table: table).first { $0.info.generation == g1.generation && $0.pack == PythonPack.id }
+                check("TP42c", "venv: once the venv really is on the new base (pyvenv.cfg), the old base is no longer kept for it",
+                      good.status == 0 && afterGood?.cls == .old, "\(good.status) \(String(describing: afterGood?.cls)) \(afterGood?.reasons ?? [])")
                 // A record is written before the venv exists: a failed or never-made venv leaves a record the classification ignores.
                 let ghost = group.appendingPathComponent("work/ghost").path
                 try PackStore.recordDerivedEnvironment(path: ghost, base: PackGenRef(pin: ref(PythonPack.id), generation: r.generation!))
@@ -428,6 +448,14 @@ extension PacksHarness {
                 check("TP52", "migration: the complete pack retires the venv once (a timestamp in its receipt), deleting nothing",
                       r.outcome == .installed && first == .retired && again == .alreadyRetired && at != nil
                       && withDataRoot(child) { RuntimeFS.kind(RuntimePaths.versions(.python).path) == .directory }, "\(first) \(again)")
+                check("TP52b", "migration: retirement records the setup intent, so removing the venv later never stops setup-layer convergence",
+                      withDataRoot(child) { RuntimeFS.kind(PythonPack.setupLayerMarker.path) != .absent })
+                if case .refuse = withDataRoot(child, { PythonRuntime.execDecision() }) {
+                    check("TP52c", "migration: the leased venv decision refuses a retired venv", true)
+                } else { check("TP52c", "migration: the leased venv decision refuses a retired venv", false) }
+                let wrap = try runTool(selfPath, ["__python-exec", "hello"])
+                check("TP52d", "migration: the briglia-python wrapper of earlier releases (`__python-exec`) runs the pack once it is ready",
+                      wrap.out.contains("fakepy hello") && !wrap.out.contains("legacy-python"), wrap.out + wrap.err)
                 let b = try runTool(l, ["hello"])
                 check("TP53", "bridge: after retirement briglia-python runs the pack, never the old venv",
                       b.out.contains("fakepy hello") && !b.out.contains("legacy-python"), b.out + b.err)
@@ -451,6 +479,12 @@ extension PacksHarness {
                 check("TP55", "remove --old: refused (busy_in_use) while a running briglia-python leases the old venv",
                       busy != 0 && lines.contains { $0.contains("busy_in_use") } && withDataRoot(child) { PythonPack.legacyPresent() }, "\(lines)")
                 withDataRoot(child) { for n in PackFS.namesAnywhere(PythonRuntime.leaseDir) { unlink(PythonRuntime.leaseDir.appendingPathComponent(n).path) } }
+                // Round 1, R3: a removal interrupted part-way resumes on the next explicit removal.
+                let crashed = try runChild(["--op", "legacy-remove"], env: ["BRIGLIA_PACK_TEST_CRASH": "legacy-removal-part"])
+                let afterCrash = withDataRoot(child) { (PythonPack.legacyPresent(), PythonPack.legacyRetiredAt() != nil,
+                                                        PythonPack.legacyStatusLines(table).contains { $0.contains("retired") }) }
+                check("TP55b", "remove --old: a removal killed part-way keeps the retired receipt (removal intent); status still lists it as old",
+                      crashed.killed && afterCrash.0 && afterCrash.1 && afterCrash.2, "\(crashed.status) \(crashed.killed) \(afterCrash)")
                 lines = []
                 let ok = withDataRoot(child) { PackToolchainCLI.remove(PythonPack.id, old: true, table: table, emit: { lines.append($0) }) }
                 let leftover = withDataRoot(child) { PackFS.namesAnywhere(RuntimePaths.dir(.python)) }
