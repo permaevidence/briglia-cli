@@ -257,31 +257,24 @@ extension PacksHarness {
         var timedOut = false
         if case .failure(let e) = run(caf, .wav, timeout: 0) { timedOut = e.fields["error"]?.contains("did not finish") == true }
         check("TM17", "AVFoundation: an extraction past its deadline stops and reports it", timedOut)
-        // One deadline from track loading to the writer's finalisation (round 1, R4): a stalled stage ends at the deadline.
-        defer { AVAudioExtractor.testStall = nil; AVAudioExtractor.testStallSync = nil }
-        var rows: [String] = []
+        // The deadline is enforced on the helper process (round 2): a stall at any stage, inside AVFoundation or not, ends there.
+        defer { unsetenv("BRIGLIA_PACK_TEST_AV_STALL") }
+        var stallRows: [String] = []
         var allOK = true
-        for stage in ["load", "read", "finish"] {
-            if stage == "read" {
-                AVAudioExtractor.testStall = nil
-                AVAudioExtractor.testStallSync = { s in if s == "read" { usleep(4_000_000) } }
-            } else {
-                AVAudioExtractor.testStallSync = nil
-                AVAudioExtractor.testStall = { s in if s == stage { try? await Task.sleep(nanoseconds: 6_000_000_000) } }
-            }
+        for stage in ["load", "read", "append", "finish"] {
+            setenv("BRIGLIA_PACK_TEST_AV_STALL", "\(stage):8", 1)
             let t0 = Date()
             let r = run(caf, .m4a, timeout: 1)
             let secs = Date().timeIntervalSince(t0)
             var late = false
             if case .failure(let e) = r { late = e.fields["error"]?.contains("did not finish within 1 s") == true }
-            if !late || secs > 2.5 { allOK = false }
-            rows.append("\(stage): late \(late) \(String(format: "%.1f", secs)) s")
+            if !late || secs > 3 { allOK = false }
+            stallRows.append("\(stage): late \(late) \(String(format: "%.1f", secs)) s")
         }
-        AVAudioExtractor.testStall = nil; AVAudioExtractor.testStallSync = nil
-        usleep(4_500_000)          // the stalled read finishes; nothing may be written after the deadline
+        unsetenv("BRIGLIA_PACK_TEST_AV_STALL")
         let after = ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []).filter { $0.hasPrefix("out-") }.count
-        check("TM39", "AVFoundation: a stalled track load, sample read or finalisation ends at the deadline with no output left",
-              allOK && after == 4, rows.joined(separator: "; ") + " outputs \(after)")
+        check("TM39", "AVFoundation: a stall at loading, reading, appending or finalising ends at the deadline (the helper's group is stopped), no output left",
+              allOK && after == 4, stallRows.joined(separator: "; ") + " outputs \(after)")
     }
     #endif
 
@@ -514,13 +507,14 @@ extension PacksHarness {
             }
             let leader = pid > 0 && getpgid(pid) == pid
             var descGroup: pid_t = -1
-            if mode == "trap" {
+            if mode == "trap" || mode == "exit" {
                 _ = waitFor(5) { FileManager.default.fileExists(atPath: pidFile + ".desc") }
                 if let d = Int32((try? String(contentsOfFile: pidFile + ".desc", encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") {
                     descGroup = getpgid(d)
                 }
             }
             kill(p.processIdentifier, sig)
+            if mode == "exit" { FileManager.default.createFile(atPath: pidFile + ".go", contents: Data()) }
             p.waitUntilExit()
             let gone = pid > 0 && waitFor(8) { Self.goneOrZombie(pid) }
             if !gone && pid > 0 { kill(pid, SIGKILL) }
@@ -541,8 +535,15 @@ extension PacksHarness {
         let sameGroup = desc > 0 && trap.descGroup == trap.childPid
         let descGone = desc > 0 && waitFor(8) { Self.goneOrZombie(desc) }
         if !descGone && desc > 0 { kill(desc, SIGKILL) }
-        check("TM38", "selftest child: a same-group descendant that ignores TERM is stopped too (the child survives its own TERM to send the KILL)",
+        check("TM38", "selftest child: a same-group descendant that ignores TERM is stopped too (the group gets one KILL)",
               trap.childGone && descGone && sameGroup, "\(trap) desc \(desc) same group \(sameGroup) gone \(descGone)")
+        unlink(pidFile + ".desc"); unlink(pidFile + ".go")
+        let ended = try scenario(SIGKILL, mode: "exit")
+        let desc2 = Int32((try? String(contentsOfFile: pidFile + ".desc", encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") ?? 0
+        let desc2Gone = desc2 > 0 && waitFor(8) { Self.goneOrZombie(desc2) }
+        if !desc2Gone && desc2 > 0 { kill(desc2, SIGKILL) }
+        check("TM40", "selftest child: a child that ends normally right after its parent died still stops its group's descendants",
+              ended.childGone && desc2Gone && ended.descGroup == ended.childPid, "\(ended) desc \(desc2) gone \(desc2Gone)")
     }
 }
 
@@ -584,7 +585,7 @@ extension PacksSelftestOps {
             SelftestChild.watchParent()
         } else {
             SelftestChild.watchParent()
-            if mode == "trap" {
+            if mode == "trap" || mode == "exit" {
                 // posix_spawn without a process-group attribute: the descendant
                 // stays in this child's group (Foundation's Process would move it).
                 var pid: pid_t = 0
@@ -596,6 +597,11 @@ extension PacksSelftestOps {
                 for _ in 0..<50 where !FileManager.default.fileExists(atPath: pidFile + ".desc") { usleep(100_000) }
             }
             try? Data("\(getpid())\n".utf8).write(to: URL(fileURLWithPath: pidFile))
+            if mode == "exit" {
+                // Ends normally as soon as told (round 2: an ordinary exit right after the parent died).
+                for _ in 0..<600 where !FileManager.default.fileExists(atPath: pidFile + ".go") { usleep(10_000) }
+                exit(0)
+            }
         }
         for _ in 0..<600 { usleep(100_000) }
         exit(0)
