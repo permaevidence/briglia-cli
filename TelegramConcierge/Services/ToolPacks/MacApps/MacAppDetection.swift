@@ -99,7 +99,9 @@ enum MacAppDetector {
 
     enum Examined: Equatable { case valid(MacAppCandidate), rejected(MacAppRejection), absent }
 
-    static func examine(_ loc: Location, spec: MacAppSpec) -> Examined {
+    /// `afterFileReads` is a test hook (selftest only): it runs between the
+    /// cheap file checks and the signature check.
+    static func examine(_ loc: Location, spec: MacAppSpec, afterFileReads: (() -> Void)? = nil) -> Examined {
         guard RuntimeFS.kind(loc.path) != .absent else { return .absent }
         guard let real = realPath(loc.path), RuntimeFS.kind(real) == .directory else {
             return .rejected(MacAppRejection(path: loc.path, reason: "not an application folder"))
@@ -123,13 +125,18 @@ enum MacAppDetector {
         guard let version = info["CFBundleShortVersionString"] as? String, MacAppVersion.parse(version) != nil else {
             return .rejected(MacAppRejection(path: loc.path, reason: "no readable version"))
         }
+        afterFileReads?()
         #if os(macOS)
         let check = MacCodeCheck.validate(real, requirement: spec.requirement, depth: .deep)
         guard check.ok else {
             return .rejected(MacAppRejection(path: loc.path, reason: "signature check failed: \(check.message)", status: check.status))
         }
-        guard let cdhash = check.cdhash else {
-            return .rejected(MacAppRejection(path: loc.path, reason: "signature check gave no code directory hash"))
+        // Version, bundle id, executable and hash all come from the one
+        // validated code object; the earlier file reads only filter. Any
+        // disagreement means the app changed during detection.
+        guard let cdhash = check.cdhash, check.bundleId == spec.bundleId, check.version == version,
+              let mainExe = check.mainExecutable, realPath(mainExe) == realPath(exe) else {
+            return .rejected(MacAppRejection(path: loc.path, reason: "the app changed during detection (try again)"))
         }
         return .valid(MacAppCandidate(path: loc.path, bundle: real, version: version, executable: exe, source: loc.source,
                                       cdhash: cdhash, requirement: spec.requirement))

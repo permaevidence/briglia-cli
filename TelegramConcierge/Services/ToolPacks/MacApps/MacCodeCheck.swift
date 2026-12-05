@@ -15,6 +15,12 @@ enum MacCodeCheck {
         /// hash is inside the code directory, so the cdhash also fixes the
         /// version.
         var cdhash: String? = nil
+        /// From the SAME validated code object: the Info.plist bound to the
+        /// signature and the main executable it seals (never a separate
+        /// read of the files, which may have changed meanwhile).
+        var bundleId: String? = nil
+        var version: String? = nil
+        var mainExecutable: String? = nil
     }
 
     enum Depth {
@@ -47,8 +53,16 @@ enum MacCodeCheck {
             let detail = errors?.takeRetainedValue().localizedDescription
             return failure(status, detail ?? "signature check failed")
         }
-        guard let hash = uniqueHash(code) else { return failure(errSecCSInternalError, "no code directory hash") }
-        return Outcome(ok: true, status: status, message: "valid", cdhash: hash)
+        var info: CFDictionary?
+        guard SecCodeCopySigningInformation(code, [], &info) == errSecSuccess, let dict = info as? [String: Any],
+              let data = dict[kSecCodeInfoUnique as String] as? Data, !data.isEmpty else {
+            return failure(errSecCSInternalError, "no signing information")
+        }
+        let plist = dict[kSecCodeInfoPList as String] as? [String: Any]
+        return Outcome(ok: true, status: status, message: "valid", cdhash: data.map { String(format: "%02x", $0) }.joined(),
+                       bundleId: plist?["CFBundleIdentifier"] as? String,
+                       version: plist?["CFBundleShortVersionString"] as? String,
+                       mainExecutable: (dict[kSecCodeInfoMainExecutable as String] as? URL)?.path)
     }
 
     static func uniqueHash(_ code: SecStaticCode) -> String? {
