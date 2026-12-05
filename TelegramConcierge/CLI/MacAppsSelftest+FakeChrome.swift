@@ -188,6 +188,27 @@ extension MacAppsHarness {
             check("MC22", "through the request, a replaced Chrome is a render failure (app_changed), never a PDF credited to the admitted version",
                   !res.ok && res.cause == "app_changed" && res.pdf == nil, "\(res)")
         }
+        run("chrome swapped while starting") {
+            let dir = fakeDir("fake")
+            let first = try FakeChrome.make(in: dir, version: "1.0.0.1", mode: "nopdf")
+            var second: MacAppCandidate?
+            var verdicts: [MacCodeCheck.Outcome] = []
+            let run = group.appendingPathComponent("run", isDirectory: true)
+            try FileManager.default.createDirectory(at: run, withIntermediateDirectories: true)
+            // The file on disk is replaced after exec, while the child is
+            // still suspended: the running code is the first, the disk the second.
+            let r = GroupProcess.run(first.executable, ["--version"], env: ["PATH": "/usr/bin:/bin"], cwd: run.path, deadline: 20, outputDir: run) { pid in
+                second = try? FakeChrome.make(in: dir, version: "2.0.0.1", mode: "nopdf")
+                verdicts.append(MacCodeCheck.validateRunning(pid: pid, requirement: first.requirement, cdhash: second?.cdhash ?? "none"))
+                verdicts.append(MacCodeCheck.validateRunning(pid: pid, requirement: first.requirement, cdhash: first.cdhash))
+                return "test stops it"
+            }
+            check("MC23", "the identity is the running code's, not the replaced file's: the new file's hash is refused for the old process",
+                  second != nil && second?.cdhash != first.cdhash && verdicts.count == 2 && !verdicts[0].ok,
+                  "\(verdicts.map { "\($0.ok) \($0.message)" }) end \(r.end)")
+            check("MC24", "a file that no longer matches the running code is not accepted for it either (fail closed)",
+                  verdicts.count == 2 && !verdicts[1].ok, "\(verdicts.map { "\($0.ok) \($0.message)" })")
+        }
         run("chrome deadlines") {
             PackStorePaths.rootOverride = group.appendingPathComponent("briglia-packs")
             defer { PackStorePaths.rootOverride = nil }
