@@ -305,8 +305,8 @@ enum AVAudioExtractor {
             }
         }
         guard appended else {
-            return reader.status == .failed ? (reader.error?.localizedDescription ?? "decoding failed"
-                                                     : (writer.error?.localizedDescription ?? "writing failed"))
+            return reader.status == .failed ? (reader.error?.localizedDescription ?? "decoding failed")
+                                            : (writer.error?.localizedDescription ?? "writing failed")
         }
         stall("finish")
         await writer.finishWriting()
