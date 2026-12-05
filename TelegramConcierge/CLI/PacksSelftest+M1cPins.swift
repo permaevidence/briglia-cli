@@ -20,6 +20,7 @@ extension PacksHarness {
         runM1cRoundOne()
         runM1cRoundTwo()
         runM1cRoundThree()
+        runM1cRoundFour()
     }
 
     func runM1cPins() {

@@ -391,6 +391,9 @@ MUTATIONS = [
      [("        if let missing = missingDependency(pin.id, table: table) {", "        if let missing = missingDependency(pin.id, table: table), false {")]),
     ("P144", "/status classifies before refreshing the record", "TU92", "m1c r3 status record", STX,
      [("        owner.recordSelections()\n        var out: [String] = []", "        var out: [String] = []")]),
+    # --- M1c round 4 ---
+    ("P145", "a lost cancel answer counted as a finished cancellation", "TU86d", "m1c r4 lost cancel reply", TCL,
+     [("            return ([\"(the running Briglia's answer was lost)\"], false)", "            return ([], true)")]),
 ]
 
 
