@@ -156,6 +156,21 @@ MUTATIONS = [
        "if let archs = source.architectures, false, !archs.contains(MacAppInstallPaths.architecture) {")]),
     ("Q88", "the chat line is announced for every ANNOUNCE line", "MI3", "install chrome", INST,
      [("                    if !announced { announced = true; onAnnounce?() }", "                    announced = true; onAnnounce?(); onAnnounce?()")]),
+    # B3 round-1 corrections
+    ("Q89", "the download starts before the chat line was sent", "MI72", "install round1 announce", SUP,
+     [("        while !MacAppSupervisor.announced {\n            try check()\n            usleep(50_000)\n        }\n", "")]),
+    ("Q90", "an automatic install does not tell the owner about a refusal", "MI73", "install round1 refusal", INST,
+     [("                    if let notice = r.refusalNotice, let announce {", "                    if let notice = r.refusalNotice, let announce, false {")]),
+    ("Q91", "Chrome redirects are not limited to Google's host", "MI28", "install round1 hosts", SUP,
+     [("                if let hosts = source.hosts.map({ Set($0.map { $0.lowercased() }) }) { d.hostAllowed = { hosts.contains($0) } }\n", "")]),
+    ("Q92", "the finished copy is not measured", "MI44", "install round1 size", SUPPORT,
+     [("            if size > bound {", "            if size > bound * 1_000_000 {")]),
+    ("Q93", "the install volume's free space is not checked", "MI45", "install round1 size", SUP,
+     [("free < source.installedBound + PackStore.diskMargin {", "free < 0 {")]),
+    ("Q94", "the attempt record ends before its cleanup", "MI64", "install round1 cleanup", SUP,
+     [("        PackSeams.crash(\"macapp-after-commit\")\n", "        try? PackFS.unlinkFile(PackStorePaths.pinFile(ref, \"attempt.json\"))\n        PackSeams.crash(\"macapp-after-commit\")\n")]),
+    ("Q95", "no commit marker for late cancel requests", "MI65", "install round1 cleanup", SUP,
+     [("        try? PackFS.write(Data(\"{}\".utf8), to: MacAppInstallRef.committed(app))\n", "")]),
 ]
 
 
