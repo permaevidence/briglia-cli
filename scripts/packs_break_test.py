@@ -34,6 +34,7 @@ PLAT = "TelegramConcierge/Utilities/PlatformCompat.swift"
 PYR, PYP, QSE = (T + "PackPython.swift", T + "PythonPack.swift", "TelegramConcierge/CLI/QuickSetup/QuickSetupEnvironment.swift")
 PRT, RCMD = ("TelegramConcierge/Services/PythonRuntime.swift", "TelegramConcierge/CLI/RuntimeCommands.swift")
 INS = T + "PackInstaller.swift"
+TCS = "TelegramConcierge/Services/ToolchainService.swift"
 GEN, MAE, GIT, LPM, SCH, REP = (T + "PackGeneratedFiles.swift", "TelegramConcierge/Services/MediaAudioExtraction.swift",
                                 "TelegramConcierge/Services/GitCheckpoint.swift", "TelegramConcierge/Services/LinuxPackageMap.swift",
                                 "TelegramConcierge/CLI/SelftestChild.swift", T + "PackReport.swift")
@@ -544,9 +545,8 @@ MUTATIONS = [
     ("P211", "AVFoundation leaves a partial output behind after a failure", "TM17", "m3 transcription avfoundation", MAE,
      [("        func fail(_ why: String) -> Result<URL, MediaAudioExtraction.ExtractionError> {\n            try? FileManager.default.removeItem(at: output)\n",
        "        func fail(_ why: String) -> Result<URL, MediaAudioExtraction.ExtractionError> {\n")]),
-    ("P212", "AVFoundation ignores its deadline", "TM17", "m3 transcription avfoundation", MAE,
-     [("                        if Date() > deadline { finish(c, false, cancel: true); return }\n", ""),
-      ("                queue.asyncAfter(deadline: .now() + max(0, deadline.timeIntervalSinceNow)) { [self] in\n                    finish(c, false, cancel: true)\n                }\n", "")]),
+    ("P212", "AVFoundation's sample pump ignores its deadline", "TM17", "m3 transcription avfoundation", MAE,
+     [("                DispatchQueue.global().asyncAfter(deadline: .now() + max(0, deadline.timeIntervalSinceNow)) { [self] in\n                    finish(false, cancel: true)\n                }\n", "")]),
     ("P213", "a ready ffmpeg pack runs without its command environment", "TM18", "m3 transcription pack", MAE,
      [("            for (k, v) in cmd.env {\n", "            for (k, v) in cmd.env where k.isEmpty {\n")]),
     ("P214", "git checkpoints fall back to /usr/bin/git without the developer tools", "TM19", "m3 git checkpoints", GIT,
@@ -568,7 +568,7 @@ MUTATIONS = [
     ("P221", "Homebrew's ffmpeg installed where Briglia's ffmpeg pack exists", "TM29", "m3 setup layer", QSE,
      [('        if !missing.isDisjoint(with: ["ffmpeg", "ffprobe"]), !packApplies("ffmpeg") { formulas.append("ffmpeg") }',
        '        if !missing.isDisjoint(with: ["ffmpeg", "ffprobe"]) { formulas.append("ffmpeg") }')]),
-    ("P222", "setup installs a dependency pack on its own (fonts besides ffmpeg)", "TM28", "m3 setup layer", QSE,
+    ("P222", "setup installs a dependency pack on its own (fonts besides ffmpeg)", "TM28", "m3 setup layer", TCS,
      [("            (pin.layer == \"setup\" || pin.layer == \"infra\") && pin.id != PythonPack.id && !deps.contains(pin.id)",
        "            (pin.layer == \"setup\" || pin.layer == \"infra\") && pin.id != PythonPack.id")]),
     ("P223", "start-up convergence skips Layer 1 (infra)", "TM30", "m3 setup layer", OST,
@@ -578,11 +578,25 @@ MUTATIONS = [
      [("posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP) | Int16(POSIX_SPAWN_SETSIGDEF) | Int16(POSIX_SPAWN_SETSIGMASK))",
        "posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSIGDEF) | Int16(POSIX_SPAWN_SETSIGMASK))")]),
     ("P225", "the selftest child never watches its parent", "TM32", "m3 selftest child", SCH,
-     [("        guard want > 1, getppid() == want, getpgrp() == getpid() else { return }", "        guard want > 1, getppid() == want, getpgrp() == getpid(), false else { return }")]),
+     [("        guard want > 1, getpgrp() == getpid() else { return }", "        guard want > 1, getpgrp() == getpid(), false else { return }")]),
     ("P226", "a signalled parent exits without stopping its child", "TM33", "m3 selftest child", SCH,
      [("            let g = childGroup\n            if g > 0 {", "            let g = childGroup\n            if g < 0 {")]),
     ("P227", "a signal death reported as the raw status", "TM31", "m3 selftest child", SCH,
      [("        return term == 0 ? (status >> 8) & 0xff : 128 + term", "        return term == 0 ? (status >> 8) & 0xff : term")]),
+    # --- M3 round 1 ---
+    ("P228", "a stalled track load or finalisation holds the extraction past its deadline", "TM39", "m3 transcription avfoundation", MAE,
+     [("            DispatchQueue.global().asyncAfter(deadline: .now() + max(0, deadline.timeIntervalSinceNow)) { once.resume(nil) }\n", "")]),
+    ("P229", "the deadline runs on the reading queue (a blocked read holds it back)", "TM39", "m3 transcription avfoundation", MAE,
+     [("                DispatchQueue.global().asyncAfter(deadline: .now() + max(0, deadline.timeIntervalSinceNow)) { [self] in\n                    finish(false, cancel: true)",
+       "                queue.asyncAfter(deadline: .now() + max(0, deadline.timeIntervalSinceNow)) { [self] in\n                    finish(false, cancel: true)")]),
+    ("P230", "a selftest child whose parent died before it started watching keeps running", "TM37", "m3 selftest child", SCH,
+     [("        guard getppid() == want else { stopOwnGroup(want); return }", "        guard getppid() == want else { return }")]),
+    ("P231", "the selftest child's TERM to its group kills itself before the KILL", "TM38", "m3 selftest child", SCH,
+     [("        signal(SIGTERM, SIG_IGN)\n        _ = killpg(getpgrp(), SIGTERM)", "        _ = killpg(getpgrp(), SIGTERM)")]),
+    ("P232", "the tools step complete while Layer 1 is missing", "TM34", "m3 linux layer 1", TCS,
+     [("libreOffice && layerOneMissing.isEmpty && packsMissing.isEmpty }", "libreOffice && packsMissing.isEmpty }")]),
+    ("P233", "ffmpeg from a doctor entry installed through Homebrew where the pack exists", "TM35", "m3 setup layer", TCS,
+     [("        if let pack = privatePack(for: entry.name) { return await installPack(pack) }\n", "")]),
     ("P148", "enqueueAndWait returns before a channel took the notice", "TU93", "m1c owner notices", OST,
      [("            if !queued { return true }\n", "            if !queued || true { return true }\n")]),
 ]
