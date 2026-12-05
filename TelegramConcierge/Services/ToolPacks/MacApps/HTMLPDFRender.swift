@@ -84,7 +84,17 @@ enum HTMLPDFRender {
 
     static func facts() -> HTMLPDFFacts {
         let build = WebKitIsolation.build
-        return HTMLPDFFacts(chrome: chromeState(detected: MacAppDetector.cached(.chrome).selected), webkitBuild: build, webkitAdmitted: WebKitIsolation.admitted(build: build))
+        let chrome = chromeState(detected: MacAppDetector.cached(.chrome).selected)
+        var webkit = WebKitIsolation.admitted(build: build)
+        // The local matrix (§27.3 (b)) only when WebKit would actually be used.
+        if !webkit, !{ if case .admitted = chrome { return true }; return false }() {
+            webkit = WebKitMatrix.localAdmission(build: build, helper: selfExecutable).admitted
+        }
+        return HTMLPDFFacts(chrome: chrome, webkitBuild: build, webkitAdmitted: webkit)
+    }
+
+    static var selfExecutable: String {
+        (Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])).resolvingSymlinksInPath().path
     }
 
     /// The whole request. `output` must not exist; the PDF is first written
@@ -186,7 +196,7 @@ enum HTMLPDFRender {
     /// by the 60 s deadline (§27.2).
     static func webkit(input: URL, staged: URL, run: URL, paper: String, reason: String,
                        deadline: TimeInterval = HTMLPDFRender.webkitDeadline) -> HTMLPDFResult {
-        let me = (Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])).resolvingSymlinksInPath().path
+        let me = selfExecutable
         var env = ProcessInfo.processInfo.environment
         env["TMPDIR"] = run.path + "/"
         let r = GroupProcess.run(me, ["__webkit-pdf", "--in", input.path, "--out", staged.path, "--paper", paper, "--run-dir", run.path],

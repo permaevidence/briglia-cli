@@ -27,6 +27,7 @@ T = "TelegramConcierge/Services/ToolPacks/MacApps/"
 SPEC, DET, BROWSE, REG = T + "MacAppSpec.swift", T + "MacAppDetection.swift", T + "MacAppBrowse.swift", "TelegramConcierge/Services/MCPRegistry.swift"
 SUP, SUPPORT, INST, SRC = T + "MacAppSupervisor.swift", T + "MacAppInstallSupport.swift", T + "MacAppInstaller.swift", T + "MacAppSource.swift"
 DL = "TelegramConcierge/Services/ToolPacks/PackDownload.swift"
+MATRIX, MDNS, MRUN = T + "WebKitMatrix.swift", T + "WebKitMatrix+DNS.swift", T + "WebKitMatrix+Run.swift"
 CHROME, ADMIT, RENDER, WK, GROUP = (T + "ChromeHTMLPDF.swift", T + "HTMLPDFAdmission.swift", T + "HTMLPDFRender.swift",
                                     T + "WebKitPDF.swift", T + "GroupProcess.swift")
 
@@ -85,7 +86,7 @@ MUTATIONS = [
      [('        guard RuntimeFS.kind(output.path) == .absent else { return .failed("the output already exists") }\n',
        '        unlink(output.path)\n')]),
     ("Q31", "page JavaScript allowed in the WebKit helper", "ME3", "webkit helper", WK,
-     [("cfg.defaultWebpagePreferences.allowsContentJavaScript = false", "cfg.defaultWebpagePreferences.allowsContentJavaScript = true")]),
+     [("cfg.defaultWebpagePreferences.allowsContentJavaScript = args.variant == .control", "cfg.defaultWebpagePreferences.allowsContentJavaScript = true")]),
     ("Q32", "the block-all rule list is not installed", "ME5", "webkit helper", WK,
      [("            cfg.userContentController.add(list)\n", "")]),
     ("Q33", "the GUI-session check is skipped", "MD5", "render request", WK,
@@ -174,6 +175,38 @@ MUTATIONS = [
     # B3 round-2 correction
     ("Q96", "a failed commit marker is ignored and the app moved anyway", "MI66", "install round1 cleanup", SUP,
      [("            do { try PackFS.write(Data(\"{}\".utf8), to: marker) } catch {", "            do { try? PackFS.write(Data(\"{}\".utf8), to: marker) } catch {")]),
+    # B2b: the local WebKit matrix (§27.3, §29)
+    ("Q50", "a silent control counts as covered", "MF2", "matrix evaluation", MATRIX,
+     [('add(id, c.paths.contains(path), c.paths.contains(path) ? "control fired; production silent"',
+       'add(id, true, c.paths.contains(path) ? "control fired; production silent"')]),
+    ("Q51", "production UDP ignored", "MF3", "matrix evaluation", MATRIX,
+     [("let silent = p.paths.isEmpty && p.tcpAccepts == 0 && p.udpPackets == 0 && p.preconnectAccepts == 0",
+       "let silent = p.paths.isEmpty && p.tcpAccepts == 0 && p.preconnectAccepts == 0")]),
+    ("Q52", "a script mechanism covered although it fires with JavaScript off", "MF4", "matrix evaluation", MATRIX,
+     [("let ok = c.paths.contains(path) && !n.paths.contains(path)", "let ok = c.paths.contains(path)")]),
+    ("Q53", "a silent prefetch control is admitted (the withdrawn fallback)", "MF12", "matrix prefetch", MATRIX,
+     [("let prefetchOK = switchesOn && fired", "let prefetchOK = switchesOn")]),
+    ("Q60", "prefetch admitted without the switches read back on", "MF11", "matrix prefetch", MATRIX,
+     [("let prefetchOK = switchesOn && fired", "let prefetchOK = fired")]),
+    ("Q61", "the image-by-host-name control is not required", "MF13", "matrix prefetch", MATRIX,
+     [('let ok = c.paths.contains("/host.png")', "let ok = true")]),
+    ("Q62", "the matrix's own commands run without their deadline", "MF9", "matrix evaluation", MATRIX,
+     [("                                 deadline: deadline, outputDir: dir, verify: { pid = $0; return nil })",
+       "                                 deadline: 3600, outputDir: dir, verify: { pid = $0; return nil })")]),
+    ("Q54", "favicon covered without the icon-delegate control", "MF5", "matrix evaluation", MATRIX,
+     [('let icon = c.iconDelegate && c.paths.contains("/fav.ico")', 'let icon = c.paths.contains("/fav.ico")')]),
+    ("Q55", "any output mentioning 'not in table' counts as no route", "MF8", "matrix evaluation", MATRIX,
+     [("return text.trimmingCharacters(in: .whitespacesAndNewlines) != noRouteDiagnostic", 'return !text.contains("not in table")')]),
+    ("Q56", "calibration takes any dscacheutil lookup in the window, not the one launched", "MF21", "matrix dns", MDNS,
+     [("lines.first { $0.calibrationPid == pid && $0.at >= from && $0.at < to }?.tag",
+       "lines.first { $0.fromCalibration && $0.at >= from && $0.at < to }?.tag")]),
+    ("Q57", "a record for another network environment is reused", "MF31", "matrix admission", MRUN,
+     [("r.isolationConfigId == WebKitIsolation.isolationConfigId, r.network == env.fingerprint {",
+       "r.isolationConfigId == WebKitIsolation.isolationConfigId {")]),
+    ("Q59", "the production render runs without the rule list (control path used)", "ME5", "webkit helper", WK,
+     [("        guard !isControl else { open(); return }", "        guard !isControl, false else { open(); return }")]),
+    ("Q58", "an old refusal is reused forever", "MF32", "matrix admission", MRUN,
+     [("if Date().timeIntervalSince(r.at) < negativeCacheSeconds {", "if true {")]),
 ]
 
 

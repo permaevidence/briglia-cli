@@ -3,6 +3,7 @@ import Foundation
 import AppKit
 import CoreGraphics
 import WebKit
+import Network
 
 // MARK: - WebKit fallback for HTML→PDF (plan v7.3 §27)
 
@@ -37,6 +38,10 @@ enum WebKitIsolation {
         ]))
     }
 
+    /// WebKit's own switches for link prefetch, turned on in the matrix's
+    /// positive controls (§29.2).
+    static let prefetchFeatures: Set<String> = ["LinkPrefetchEnabled", "SpeculationRulesPrefetchEnabled"]
+
     /// The WebKit actually loaded by this process (a Safari or security
     /// update changes it).
     static var build: String? {
@@ -59,12 +64,37 @@ enum WebKitIsolation {
     ]
 }
 
+/// Controls only: asks WebKit to load the page's icon (WebKit loads no
+/// favicon without such a delegate, §29.1).
+final class WebKitIconDelegate: NSObject {
+    var installed = false
+    @objc(webView:shouldLoadIconWithParameters:completionHandler:)
+    func webView(_ w: WKWebView, shouldLoadIconWithParameters p: AnyObject, completionHandler: @escaping (((Data) -> Void)?) -> Void) {
+        completionHandler({ _ in })
+    }
+}
+
 /// `briglia __webkit-pdf --in <html> --out <pdf> --paper a4|letter --run-dir <dir>`
 /// Dispatched first in `main` (no assistant start-up). Needs a GUI login
 /// session: paged printing needs `NSApplication` and an off-screen window.
 /// Prints one JSON line on stdout. Exit 0 = PDF written.
 enum WebKitPDFHelper {
-    struct Args { var input: URL; var output: URL; var paper: String; var runDir: URL }
+    /// `production` is the only variant a render ever uses. The others exist
+    /// for the local isolation matrix's positive controls (§27.3, §29):
+    /// `control` = rule list off, page JavaScript on, every navigation
+    /// allowed, WebKit's prefetch feature switches on and an icon-loading
+    /// delegate set; `control-nojs` = the same with page JavaScript off.
+    /// `rules-js` = production with page JavaScript on (recorded by the matrix).
+    enum Variant: String { case production, control, controlNoJS = "control-nojs", rulesJS = "rules-js" }
+
+    struct Args {
+        var input: URL; var output: URL; var paper: String; var runDir: URL
+        var variant: Variant = .production
+        /// `host:port` of an HTTP CONNECT proxy for the data store (matrix only).
+        var proxy: (host: String, port: UInt16)? = nil
+        /// Seconds to wait after the load before printing (matrix only).
+        var settle: Double = 0
+    }
 
     static func parse(_ a: [String]) -> Args? {
         var d: [String: String] = [:]
@@ -74,8 +104,15 @@ enum WebKitPDFHelper {
               inp.hasPrefix("/"), out.hasPrefix("/"), run.hasPrefix("/") else { return nil }
         let paper = d["paper"] ?? "a4"
         guard paper == "a4" || paper == "letter" else { return nil }
-        return Args(input: URL(fileURLWithPath: inp), output: URL(fileURLWithPath: out), paper: paper,
-                    runDir: URL(fileURLWithPath: run, isDirectory: true))
+        var a = Args(input: URL(fileURLWithPath: inp), output: URL(fileURLWithPath: out), paper: paper,
+                     runDir: URL(fileURLWithPath: run, isDirectory: true))
+        if let v = d["variant"] { guard let variant = Variant(rawValue: v) else { return nil }; a.variant = variant }
+        if let p = d["proxy"] {
+            guard let colon = p.lastIndex(of: ":"), let port = UInt16(p[p.index(after: colon)...]) else { return nil }
+            a.proxy = (String(p[..<colon]).trimmingCharacters(in: CharacterSet(charactersIn: "[]")), port)
+        }
+        if let w = d["settle"] { guard let v = Double(w), v >= 0, v <= 20 else { return nil }; a.settle = v }
+        return a
     }
 
     static func emit(_ fields: [String: Any], exit code: Int32) -> Never {
@@ -126,17 +163,61 @@ final class WebKitPDFJob: NSObject, WKNavigationDelegate {
 
     init(_ args: WebKitPDFHelper.Args) { self.args = args }
 
-    static func configuration() -> WKWebViewConfiguration {
+    static func configuration(_ args: WebKitPDFHelper.Args) -> WKWebViewConfiguration {
         let cfg = WKWebViewConfiguration()
-        cfg.websiteDataStore = .nonPersistent()
-        cfg.defaultWebpagePreferences.allowsContentJavaScript = false
+        let store = WKWebsiteDataStore.nonPersistent()
+        if let p = args.proxy, let port = NWEndpoint.Port(rawValue: p.port) {
+            store.proxyConfigurations = [ProxyConfiguration(httpCONNECTProxy: .hostPort(host: NWEndpoint.Host(p.host), port: port))]
+        }
+        cfg.websiteDataStore = store
+        cfg.defaultWebpagePreferences.allowsContentJavaScript = args.variant == .control || args.variant == .rulesJS
         cfg.userContentController.addUserScript(WKUserScript(source: WebKitIsolation.injectionScript,
                                                              injectionTime: .atDocumentEnd, forMainFrameOnly: false))
         return cfg
     }
 
+    /// Controls only: turn WebKit's prefetch feature switches on and read
+    /// them back (§29.2 records the observed state).
+    var featureState: [String: Bool] = [:]
+    let iconDelegate = WebKitIconDelegate()
+
+    func enableControlFeatures(_ cfg: WKWebViewConfiguration) {
+        typealias SetFn = @convention(c) (AnyObject, Selector, Bool, AnyObject) -> Void
+        typealias GetFn = @convention(c) (AnyObject, Selector, AnyObject) -> Bool
+        let prefs = cfg.preferences
+        let set = NSSelectorFromString("_setEnabled:forFeature:")
+        let get = NSSelectorFromString("_isEnabledForFeature:")
+        guard prefs.responds(to: set), prefs.responds(to: get),
+              let features = WKPreferences.value(forKey: "_features") as? [NSObject] else { return }
+        let setter = unsafeBitCast(prefs.method(for: set), to: SetFn.self)
+        let getter = unsafeBitCast(prefs.method(for: get), to: GetFn.self)
+        for f in features {
+            guard let key = f.value(forKey: "key") as? String, WebKitIsolation.prefetchFeatures.contains(key) else { continue }
+            setter(prefs, set, true, f)
+            featureState[key] = getter(prefs, get, f)
+        }
+    }
+
     func start() {
-        let cfg = Self.configuration()
+        let cfg = Self.configuration(args)
+        let isControl = args.variant == .control || args.variant == .controlNoJS
+        if isControl { enableControlFeatures(cfg) }
+        let open = { [self] in
+            let frame = NSRect(x: 0, y: 0, width: 794, height: 1123)
+            let wv = WKWebView(frame: frame, configuration: cfg)
+            wv.navigationDelegate = self
+            if isControl {
+                let sel = NSSelectorFromString("_setIconLoadingDelegate:")
+                if wv.responds(to: sel) { wv.perform(sel, with: iconDelegate); iconDelegate.installed = true }
+            }
+            let win = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: true)
+            win.isReleasedWhenClosed = false
+            win.contentView = wv            // never ordered front
+            self.webView = wv
+            self.window = win
+            wv.loadFileURL(args.input, allowingReadAccessTo: args.input.deletingLastPathComponent())
+        }
+        guard !isControl else { open(); return }
         let store = WKContentRuleListStore(url: args.runDir.appendingPathComponent("rules", isDirectory: true))
         guard let store else { WebKitPDFHelper.emit(["ok": false, "cause": "rules_store_unavailable"], exit: 6) }
         store.compileContentRuleList(forIdentifier: "briglia-block-all", encodedContentRuleList: WebKitIsolation.rules) { list, err in
@@ -144,22 +225,16 @@ final class WebKitPDFJob: NSObject, WKNavigationDelegate {
                 WebKitPDFHelper.emit(["ok": false, "cause": "rules_compile_failed", "detail": "\(String(describing: err))"], exit: 6)
             }
             cfg.userContentController.add(list)
-            let frame = NSRect(x: 0, y: 0, width: 794, height: 1123)
-            let wv = WKWebView(frame: frame, configuration: cfg)
-            wv.navigationDelegate = self
-            let win = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: true)
-            win.isReleasedWhenClosed = false
-            win.contentView = wv            // never ordered front
-            self.webView = wv
-            self.window = win
-            wv.loadFileURL(self.args.input, allowingReadAccessTo: self.args.input.deletingLastPathComponent())
+            open()
         }
     }
 
-    /// Only the local document and `about:` may be navigated to.
+    /// Only the local document and `about:` may be navigated to (controls:
+    /// everything, so the iframe case can fire).
     func webView(_ w: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         let u = action.request.url
-        decisionHandler(u?.isFileURL == true || u?.scheme == "about" ? .allow : .cancel)
+        let isControl = args.variant == .control || args.variant == .controlNoJS
+        decisionHandler(isControl || u?.isFileURL == true || u?.scheme == "about" ? .allow : .cancel)
     }
 
     func webView(_ w: WKWebView, didFail n: WKNavigation!, withError e: Error) {
@@ -171,8 +246,15 @@ final class WebKitPDFJob: NSObject, WKNavigationDelegate {
     }
 
     func webView(_ w: WKWebView, didFinish n: WKNavigation!) {
-        guard !printed, let win = window else { return }
+        guard !printed, window != nil else { return }
         printed = true
+        if args.settle > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + args.settle) { self.startPrint(w) }
+        } else { startPrint(w) }
+    }
+
+    func startPrint(_ w: WKWebView) {
+        guard let win = window else { return }
         let info = NSPrintInfo(dictionary: [.jobSavingURL: args.output])
         info.jobDisposition = .save
         info.paperSize = args.paper == "letter" ? NSSize(width: 612, height: 792) : NSSize(width: 595.28, height: 841.89)
@@ -192,7 +274,13 @@ final class WebKitPDFJob: NSObject, WKNavigationDelegate {
         guard let pages = ChromeHTMLPDF.validPDF(args.output) else {
             WebKitPDFHelper.emit(["ok": false, "cause": "no_valid_pdf"], exit: 5)
         }
-        WebKitPDFHelper.emit(["ok": true, "pages": pages, "isolationConfigId": WebKitIsolation.isolationConfigId], exit: 0)
+        var out: [String: Any] = ["ok": true, "pages": pages, "isolationConfigId": WebKitIsolation.isolationConfigId,
+                                  "variant": args.variant.rawValue]
+        if args.variant == .control || args.variant == .controlNoJS {
+            out["features"] = featureState
+            out["iconDelegate"] = iconDelegate.installed
+        }
+        WebKitPDFHelper.emit(out, exit: 0)
     }
 }
 #endif
