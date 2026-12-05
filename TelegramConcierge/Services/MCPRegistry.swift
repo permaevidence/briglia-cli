@@ -37,7 +37,14 @@ actor MCPRegistry {
         let config: MCPServerConfig
         var failed: Bool
         var failureReason: String?
+        /// Managed Browse spawned (macOS) with no verified Google Chrome:
+        /// the first tool call installs it, then respawns this server
+        /// (toolchain plan §26.3).
+        var browseWithoutChrome = false
     }
+
+    /// One install-and-respawn per Browse server at a time; later calls join.
+    private var browseRepairs: [String: Task<String?, Never>] = [:]
 
     private var entries: [String: Entry] = [:]   // key = server name
     private var bootstrapTask: Task<Void, Never>?
@@ -192,9 +199,21 @@ actor MCPRegistry {
             let hint = alias.map { "use \($0)" } ?? "use the canonical alias from tool_search"
             return MCPToolCallResult(text: jsonError("Legacy MCP tool name '\(requested)' is no longer accepted — \(hint)"), images: [])
         }
-        guard let entry = entries[accepted.serverName], !entry.failed else {
+        guard var entry = entries[accepted.serverName], !entry.failed else {
             let reason = entries[accepted.serverName]?.failureReason ?? "not installed or not configured"
             return MCPToolCallResult(text: jsonError("MCP server '\(accepted.serverHandle)' unavailable (\(reason))"), images: [])
+        }
+        if entry.browseWithoutChrome {
+            // A task needs the browser and no verified Chrome exists: install
+            // the official app (announced once in chat), then respawn.
+            if let problem = await repairBrowse(accepted.serverName) {
+                return MCPToolCallResult(text: jsonError(problem), images: [])
+            }
+            guard let fresh = entries[accepted.serverName], !fresh.failed else {
+                let reason = entries[accepted.serverName]?.failureReason ?? "not installed or not configured"
+                return MCPToolCallResult(text: jsonError("MCP server '\(accepted.serverHandle)' unavailable (\(reason))"), images: [])
+            }
+            entry = fresh
         }
 
         // Parse arguments. Empty string → empty dict. Anything else must be a
@@ -215,6 +234,70 @@ actor MCPRegistry {
         } catch {
             return MCPToolCallResult(text: jsonError("MCP tool '\(accepted.alias)' failed: \(error)"), images: [])
         }
+    }
+
+    /// nil when the Browse server now runs with a verified Chrome; else the
+    /// error for the tool call. Concurrent calls join one repair.
+    private func repairBrowse(_ name: String) async -> String? {
+        if let running = browseRepairs[name] { return await running.value }
+        let task = Task { await self.performBrowseRepair(name) }
+        browseRepairs[name] = task
+        let r = await task.value
+        browseRepairs[name] = nil
+        return r
+    }
+
+    private func performBrowseRepair(_ name: String) async -> String? {
+        let r = await MacAppInstallOwner.shared.ensure(.chrome, reason: "browse")
+        guard r.outcome == .installed || r.outcome == .alreadyPresent else {
+            return "Browsing needs Google Chrome, which is not installed: \(MacAppInstaller.describe(r))"
+        }
+        guard entries[name]?.browseWithoutChrome == true else { return nil }
+        MacAppDetector.invalidate(.chrome)
+        if let problem = await respawnServer(name) { return problem }
+        if entries[name]?.browseWithoutChrome == true { return "Google Chrome was installed but is not verified yet; try again" }
+        return nil
+    }
+
+    /// Replaces one published server with a fresh spawn of its config. The
+    /// retiring client stays tracked (`draining`) until it is gone, so a
+    /// terminal shutdown during the swap still waits for it.
+    private func respawnServer(_ name: String) async -> String? {
+        guard let old = entries[name] else { return "MCP server '\(name)' is not running" }
+        let startedIn = generation
+        entries.removeValue(forKey: name)
+        // Tracked while it drains: a terminal shutdown that lands during this
+        // await addresses it too, and does not return before it is gone.
+        draining[ObjectIdentifier(old.client)] = old.client
+        await old.client.shutdown()
+        releaseDrained(old.client)
+        // A reload or shutdown meanwhile: its configuration wins, nothing
+        // is spawned from the old one.
+        guard startedIn == generation, !isShuttingDown else {
+            return "the MCP servers were reloaded meanwhile; try again"
+        }
+        let (_, fresh) = await spawnOne(config: old.config)
+        let id = ObjectIdentifier(fresh.client)
+        guard startedIn == generation, !isShuttingDown else {
+            // Owned throughout: from `inFlight` straight into `draining`
+            // (unless a shutdown already took it), so an exit during this
+            // await still waits for it.
+            if inFlight.removeValue(forKey: id) != nil { draining[id] = fresh.client }
+            await fresh.client.shutdown()
+            releaseDrained(fresh.client)
+            return "the MCP servers were reloaded meanwhile; try again"
+        }
+        inFlight.removeValue(forKey: id)
+        entries[name] = fresh
+        await rebuildSurface()
+        if fresh.failed { return "MCP server '\(name)' could not restart (\(fresh.failureReason ?? "unknown"))" }
+        return nil
+    }
+
+    /// Selftests (the MCP lifecycle suite): the respawn used by the Browse
+    /// repair, on any published server.
+    func respawnServerForSelftest(_ name: String) async -> String? {
+        await respawnServer(name)
     }
 
     /// Status snapshot for settings UI / telemetry. Reports every configured
@@ -561,7 +644,20 @@ actor MCPRegistry {
             return (config.name, Entry(client: client, config: config, failed: true, failureReason: "disabled in mcp.json"))
         }
 
-        let env = Self.resolveEnvironment(for: config)
+        var env = Self.resolveEnvironment(for: config)
+        // Managed Browse on macOS: the verified browser is chosen here, at
+        // spawn time, in the runtime environment only (toolchain plan §26.4);
+        // the saved entry never changes.
+        var browseWithoutChrome = false
+        if Self.isManagedBrowse(config) {
+            let browse = await ManagedBrowseRuntime.spawnEnvironment()
+            env = Self.managedBrowseEnvironment(base: env, runtime: browse.env)
+            if let d = browse.detection {
+                browseWithoutChrome = d.selected == nil
+                DebugTelemetry.log(.toolStart, summary: "mcp browse: \(config.name)",
+                                   detail: ManagedBrowseRuntime.describe(browse.detection))
+            }
+        }
         let resolved = Self.resolveExecutable(config: config)
         let client = MCPClient(config: resolved, resolvedEnvironment: env)
         // Owned before it is started: a terminal shutdown that lands while
@@ -582,7 +678,8 @@ actor MCPRegistry {
                 summary: "mcp spawn ok: \(config.name)",
                 detail: "\(resolved.command) \(resolved.arguments.joined(separator: " "))"
             )
-            return (config.name, Entry(client: client, config: config, failed: false, failureReason: nil))
+            return (config.name, Entry(client: client, config: config, failed: false, failureReason: nil,
+                                       browseWithoutChrome: browseWithoutChrome))
         } catch {
             await client.shutdown()
             DebugTelemetry.log(
@@ -659,6 +756,22 @@ actor MCPRegistry {
                 env[ref] = value
             }
         }
+        return env
+    }
+
+    /// Only the managed Playwright entry gets the runtime browser choice; an
+    /// edited or user-authored entry is left exactly as written.
+    nonisolated static func isManagedBrowse(_ config: MCPServerConfig) -> Bool {
+        if case .managed = ManagedPlaywright.shape(of: config, layout: ManagedPlaywright.Layout()) { return true }
+        return false
+    }
+
+    /// The runtime variables win over anything inherited or written in the
+    /// entry: the executable is the one detection verified, and the sandbox
+    /// is on (toolchain plan §26.4, §25.3 item 5).
+    nonisolated static func managedBrowseEnvironment(base: [String: String], runtime: [String: String]) -> [String: String] {
+        var env = base
+        for (k, v) in runtime { env[k] = v }
         return env
     }
 

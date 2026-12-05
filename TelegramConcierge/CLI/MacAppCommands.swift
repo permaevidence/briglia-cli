@@ -1,0 +1,103 @@
+import ArgumentParser
+import Foundation
+
+/// `briglia __macapp-detect chrome|libreoffice [--fresh]`: the detection
+/// result as JSON (diagnostics, launchers and skills later). Reads only.
+struct MacAppDetectCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "__macapp-detect",
+        abstract: "Internal: find the verified official app (macOS).",
+        shouldDisplay: false
+    )
+
+    @Argument var app: String
+    @Flag(name: .long) var fresh = false
+
+    func run() throws {
+        guard let id = MacAppID(rawValue: app) else {
+            FileHandle.standardError.write(Data("unknown app \(app) (chrome or libreoffice)\n".utf8))
+            throw ExitCode(64)
+        }
+        if fresh { MacAppDetector.invalidate(id) }
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.sortedKeys, .prettyPrinted, .withoutEscapingSlashes]
+        enc.dateEncodingStrategy = .iso8601
+        print(String(decoding: try enc.encode(MacAppDetector.cached(id)), as: UTF8.self))
+    }
+}
+
+/// `briglia __macapp-install chrome|libreoffice [--retry]`: the explicit
+/// terminal install of an official app (plan §6.4 path b, §26.3), in the
+/// foreground: the chat line is printed instead, then one JSON result.
+/// Exit 0 = installed or already present; 1 = failed; 2 = cancelled.
+struct MacAppInstallCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "__macapp-install",
+        abstract: "Internal: install the official app when it is missing (macOS).",
+        shouldDisplay: false
+    )
+
+    @Argument var app: String
+    @Flag(name: .long) var retry = false
+
+    func run() throws {
+        #if os(macOS)
+        guard let id = MacAppID(rawValue: app) else {
+            FileHandle.standardError.write(Data("unknown app \(app) (chrome or libreoffice)\n".utf8))
+            throw ExitCode(64)
+        }
+        setvbuf(stdout, nil, _IOLBF, 0)
+        let r = MacAppInstaller.install(id, retryRefusal: retry, onAnnounce: { print(MacAppInstallText.announcement(id)) },
+                                        onProgress: { p in
+                                            let pct = p.total > 0 ? " \(p.bytes * 100 / p.total)%" : ""
+                                            FileHandle.standardError.write(Data("\(p.phase)\(pct)\n".utf8))
+                                        })
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        print(String(decoding: try enc.encode(r), as: UTF8.self))
+        if let notice = r.refusalNotice { print(notice) }
+        switch r.outcome {
+        case .installed, .alreadyPresent: return
+        case .failed: throw ExitCode(1)
+        case .cancelled: throw ExitCode(2)
+        }
+        #else
+        print(#"{"outcome":"failed","app":"\#(app)","reason":"macos_only"}"#)
+        throw ExitCode(1)
+        #endif
+    }
+}
+
+/// `briglia __html-pdf <in.html> <out.pdf> [--paper a4|letter]`: prints local
+/// HTML to PDF with the network off (macOS: Chrome when admitted, else the
+/// WebKit fallback, plan §26.4, §27). One JSON object on stdout carrying the
+/// engine, its version and, for WebKit, the reason and the limitations.
+/// Exit 0 = PDF written; 1 = structured failure.
+struct HTMLPDFCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "__html-pdf",
+        abstract: "Internal: print local HTML to PDF with the network off (macOS).",
+        shouldDisplay: false
+    )
+
+    @Argument var input: String
+    @Argument var output: String
+    @Option(name: .long) var paper = "a4"
+
+    func run() throws {
+        #if os(macOS)
+        func abs(_ p: String) -> URL {
+            URL(fileURLWithPath: p, relativeTo: URL(fileURLWithPath: FileManager.default.currentDirectoryPath)).standardizedFileURL
+        }
+        let result = HTMLPDFRender.render(input: abs(input), output: abs(output), paper: paper.lowercased())
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        enc.dateEncodingStrategy = .iso8601
+        print(String(decoding: try enc.encode(result), as: UTF8.self))
+        if !result.ok { throw ExitCode(1) }
+        #else
+        print(#"{"ok":false,"error":"render_unavailable","cause":"macos_only"}"#)
+        throw ExitCode(1)
+        #endif
+    }
+}

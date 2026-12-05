@@ -48,6 +48,7 @@ struct MCPServerRequestSelftest: AsyncParsableCommand {
     static let firstCallCeiling: TimeInterval = 20
 
     func run() async throws {
+        SelftestPrivateName.ensure("mcp-server-request")
         // Like the chat/daemon entry points: line-buffered stdout and SIGPIPE
         // ignored (a broken server pipe is an EPIPE error, not a kill).
         AdaCLI.prepareIO()

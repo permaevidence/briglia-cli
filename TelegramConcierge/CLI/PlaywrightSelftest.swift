@@ -38,6 +38,7 @@ struct PlaywrightSelftest: AsyncParsableCommand {
     var live = false
 
     func run() async throws {
+        SelftestPrivateName.ensure("playwright")
         if let childRun {
             guard MigrationRunCommand.isDevelopmentBuild() else {
                 print(Self.childRefusalText)
