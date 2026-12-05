@@ -42,6 +42,10 @@ struct AdaCLI: AsyncParsableCommand {
         #if os(macOS)
         // The WebKit HTML→PDF helper (toolchain plan §27.2): dispatched
         // before any assistant start-up; it never returns.
+        // transcribe_media's AVFoundation extraction helper (toolchain M3, §4.3 D6).
+        if CommandLine.arguments.count > 1, CommandLine.arguments[1] == "__av-extract" {
+            await AVAudioExtractor.helperMain(Array(CommandLine.arguments.dropFirst(2)))
+        }
         if CommandLine.arguments.count > 1, CommandLine.arguments[1] == "__webkit-pdf" {
             WebKitPDFHelper.main(Array(CommandLine.arguments.dropFirst(2)))
         }

@@ -188,41 +188,81 @@ enum MediaAudioExtraction {
 #if os(macOS)
 /// AVAssetReader → AVAssetWriter: the first audio track, decoded and resampled
 /// to 16 kHz mono 16-bit PCM, then written as WAV or AAC .m4a (plan §4.3 D6).
-/// One deadline bounds everything from the track loading to the writer's
-/// finalisation; a stage still running when it passes is abandoned (cancelled
-/// where AVFoundation can cancel) and the partial output removed.
+///
+/// The extraction runs in a helper process (`briglia __av-extract`), the
+/// leader of its own process group, and the deadline is enforced from the
+/// outside (round 2): AVFoundation forbids cancelling a reader or writer
+/// while another thread is inside a read or an append, and its
+/// `cancelWriting` blocks; stopping the helper's group needs neither. The
+/// caller returns at most ≈ 5 s after the deadline (TERM, then KILL), and a
+/// partial output is removed.
 enum AVAudioExtractor {
-    /// Development builds only: a stage stalls ("load", "finish": async;
-    /// "read": on the reading queue) so the deadline can be tested (§11.2).
-    nonisolated(unsafe) static var testStall: (@Sendable (String) async -> Void)?
-    nonisolated(unsafe) static var testStallSync: (@Sendable (String) -> Void)?
-    static func stall(_ stage: String) async { if PackSeams.isDev, let f = testStall { await f(stage) } }
-    static func stallSync(_ stage: String) { if PackSeams.isDev, let f = testStallSync { f(stage) } }
-
     static func extract(_ input: URL, to output: URL, target: MediaAudioExtraction.Target, timeout: Double) async
         -> Result<URL, MediaAudioExtraction.ExtractionError> {
-        let deadline = Date().addingTimeInterval(timeout)
         func fail(_ why: String) -> Result<URL, MediaAudioExtraction.ExtractionError> {
             try? FileManager.default.removeItem(at: output)
             return .failure(.init(fields: ["error": "AVFoundation could not extract an audio track from \(input.lastPathComponent): \(why)",
                                            "extractor": "AVFoundation"]))
         }
-        let late = "it did not finish within \(Int(timeout)) s"
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("av-extract-\(UUID().uuidString)", isDirectory: true)
+        do { try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]) }
+        catch { return fail("no scratch folder: \(error.localizedDescription)") }
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let r: GroupProcess.Result = await withCheckedContinuation { c in
+            DispatchQueue.global(qos: .userInitiated).async {
+                c.resume(returning: GroupProcess.run(PackInstaller.selfPath,
+                                                     ["__av-extract", target == .m4a ? "m4a" : "wav", input.path, output.path],
+                                                     env: ProcessInfo.processInfo.environment, cwd: scratch.path,
+                                                     deadline: max(0, timeout), outputDir: scratch))
+            }
+        }
+        switch r.end {
+        case .exited(0) where FileManager.default.fileExists(atPath: output.path):
+            return .success(output)
+        case .timedOut:
+            return fail("it did not finish within \(Int(timeout)) s")
+        case .exited:
+            let why = String(decoding: r.stderr, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                .split(separator: "\n").last.map(String.init)
+            return fail(why ?? "the helper failed")
+        case .signaled(let sig):
+            return fail("the helper ended with signal \(sig)")
+        case .notStarted(let why), .refused(let why):
+            return fail("the helper did not start: \(why)")
+        }
+    }
+
+    /// `briglia __av-extract <m4a|wav> <input> <output>`: the helper. Exit 0
+    /// with the output written, else 1 with the reason on stderr.
+    static func helperMain(_ args: [String]) async -> Never {
+        signal(SIGPIPE, SIG_IGN)
+        guard args.count == 3, ["m4a", "wav"].contains(args[0]) else {
+            FileHandle.standardError.write(Data("usage: __av-extract <m4a|wav> <input> <output>\n".utf8)); exit(64)
+        }
+        if let why = await extractHere(URL(fileURLWithPath: args[1]), to: URL(fileURLWithPath: args[2]), target: args[0] == "m4a" ? .m4a : .wav) {
+            try? FileManager.default.removeItem(atPath: args[2])
+            FileHandle.standardError.write(Data((why + "\n").utf8)); exit(1)
+        }
+        exit(0)
+    }
+
+    /// Development builds only (§11.2): `BRIGLIA_PACK_TEST_AV_STALL=<stage>:<seconds>`
+    /// makes the helper stall at `load`, `read`, `append` or `finish`.
+    static func stall(_ stage: String) {
+        guard let v = PackSeams.env("BRIGLIA_PACK_TEST_AV_STALL"), let colon = v.firstIndex(of: ":"),
+              v[..<colon] == stage, let secs = Double(v[v.index(after: colon)...]) else { return }
+        usleep(UInt32(min(secs, 120) * 1_000_000))
+    }
+
+    final class Flag: @unchecked Sendable { var done = false }
+
+    /// The extraction itself, in the helper; it is never cancelled. nil = done.
+    static func extractHere(_ input: URL, to output: URL, target: MediaAudioExtraction.Target) async -> String? {
         let asset = AVURLAsset(url: input)
-        let box = SendableBox(asset)
-        guard let loaded = await race(until: deadline, { () -> Result<[AVAssetTrack], Error> in
-            await stall("load")
-            do { return .success(try await box.value.loadTracks(withMediaType: .audio)) } catch { return .failure(error) }
-        }) else {
-            asset.cancelLoading()
-            return fail(late)
-        }
+        stall("load")
         let tracks: [AVAssetTrack]
-        switch loaded {
-        case .success(let t): tracks = t
-        case .failure(let e): return fail(e.localizedDescription)
-        }
-        guard let track = tracks.first else { return fail("the file has no audio track") }
+        do { tracks = try await asset.loadTracks(withMediaType: .audio) } catch { return error.localizedDescription }
+        guard let track = tracks.first else { return "the file has no audio track" }
         let pcm: [String: Any] = [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 16_000, AVNumberOfChannelsKey: 1,
                                   AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false,
                                   AVLinearPCMIsNonInterleaved: false]
@@ -235,116 +275,43 @@ enum AVAudioExtractor {
         do {
             reader = try AVAssetReader(asset: asset)
             writer = try AVAssetWriter(outputURL: output, fileType: target == .m4a ? .m4a : .wav)
-        } catch { return fail(error.localizedDescription) }
+        } catch { return error.localizedDescription }
         let out = AVAssetReaderTrackOutput(track: track, outputSettings: pcm)
         out.alwaysCopiesSampleData = false
-        guard reader.canAdd(out) else { return fail("its audio cannot be decoded") }
+        guard reader.canAdd(out) else { return "its audio cannot be decoded" }
         reader.add(out)
         let sink = AVAssetWriterInput(mediaType: .audio, outputSettings: settings)
         sink.expectsMediaDataInRealTime = false
-        guard writer.canAdd(sink) else { return fail("the output format cannot be written") }
+        guard writer.canAdd(sink) else { return "the output format cannot be written" }
         writer.add(sink)
-        guard reader.startReading() else { return fail(reader.error?.localizedDescription ?? "reading did not start") }
-        guard writer.startWriting() else { reader.cancelReading(); return fail(writer.error?.localizedDescription ?? "writing did not start") }
+        guard reader.startReading() else { return reader.error?.localizedDescription ?? "reading did not start" }
+        guard writer.startWriting() else { return writer.error?.localizedDescription ?? "writing did not start" }
         writer.startSession(atSourceTime: .zero)
-        let pump = Pump(reader: reader, output: out, sink: sink, deadline: deadline)
-        guard await pump.run() else {
-            writer.cancelWriting()
-            return fail(reader.status == .failed ? (reader.error?.localizedDescription ?? "decoding failed") : late)
-        }
-        let w = SendableBox(writer)
-        guard await race(until: deadline, { () -> Bool in
-            await stall("finish")
-            await w.value.finishWriting()
-            return true
-        }) != nil else {
-            writer.cancelWriting()
-            return fail(late)
-        }
-        guard writer.status == .completed, reader.status == .completed else {
-            return fail(writer.error?.localizedDescription ?? reader.error?.localizedDescription ?? "the output was not completed")
-        }
-        return .success(output)
-    }
-
-    final class SendableBox<T>: @unchecked Sendable { let value: T; init(_ v: T) { value = v } }
-
-    /// `op`'s result, or nil once `deadline` passes first. `op` is not
-    /// awaited after that (a stalled AVFoundation call cannot hold the
-    /// extraction past its deadline).
-    static func race<T>(until deadline: Date, _ op: @escaping @Sendable () async -> T) async -> T? {
-        let once = Once<T?>()
-        return await withCheckedContinuation { (c: CheckedContinuation<T?, Never>) in
-            once.set(c)
-            Task { let v = await op(); once.resume(v) }
-            DispatchQueue.global().asyncAfter(deadline: .now() + max(0, deadline.timeIntervalSinceNow)) { once.resume(nil) }
-        }
-    }
-
-    final class Once<T>: @unchecked Sendable {
-        private let lock = NSLock()
-        private var c: CheckedContinuation<T, Never>?
-        private var done = false
-        func set(_ c: CheckedContinuation<T, Never>) { lock.lock(); self.c = c; lock.unlock() }
-        func resume(_ v: T) {
-            lock.lock()
-            guard !done, let c else { lock.unlock(); return }
-            done = true
-            lock.unlock()
-            c.resume(returning: v)
-        }
-    }
-
-    /// Moves sample buffers on a reading queue until the reader is done,
-    /// fails, or the deadline passes; the deadline runs on another queue, so
-    /// a read that blocks the reading queue cannot hold it back. true = every
-    /// buffer appended.
-    final class Pump: @unchecked Sendable {
-        let reader: AVAssetReader
-        let output: AVAssetReaderTrackOutput
-        let sink: AVAssetWriterInput
-        let deadline: Date
         let queue = DispatchQueue(label: "briglia.av-audio-extract")
-        private let lock = NSLock()
-        private var resumed = false
-        private var cont: CheckedContinuation<Bool, Never>?
-
-        init(reader: AVAssetReader, output: AVAssetReaderTrackOutput, sink: AVAssetWriterInput, deadline: Date) {
-            self.reader = reader; self.output = output; self.sink = sink; self.deadline = deadline
-        }
-
-        var isDone: Bool { lock.lock(); defer { lock.unlock() }; return resumed }
-
-        func run() async -> Bool {
-            await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
-                lock.lock(); cont = c; lock.unlock()
-                DispatchQueue.global().asyncAfter(deadline: .now() + max(0, deadline.timeIntervalSinceNow)) { [self] in
-                    finish(false, cancel: true)
-                }
-                sink.requestMediaDataWhenReady(on: queue) { [self] in
-                    while sink.isReadyForMoreMediaData && !isDone {
-                        AVAudioExtractor.stallSync("read")
-                        if isDone { return }
-                        if let b = output.copyNextSampleBuffer() {
-                            if isDone { return }
-                            if !sink.append(b) { finish(false, cancel: true); return }
-                        } else {
-                            finish(reader.status == .completed, cancel: reader.status != .completed)
-                            return
-                        }
+        let appended: Bool = await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
+            let flag = Flag()
+            sink.requestMediaDataWhenReady(on: queue) {
+                while sink.isReadyForMoreMediaData && !flag.done {
+                    stall("read")
+                    guard let b = out.copyNextSampleBuffer() else {
+                        flag.done = true
+                        sink.markAsFinished()
+                        c.resume(returning: reader.status == .completed)
+                        return
                     }
+                    stall("append")
+                    if !sink.append(b) { flag.done = true; c.resume(returning: false); return }
                 }
             }
         }
-
-        private func finish(_ ok: Bool, cancel: Bool) {
-            lock.lock()
-            guard !resumed, let c = cont else { lock.unlock(); return }
-            resumed = true
-            lock.unlock()
-            if cancel { reader.cancelReading() } else { sink.markAsFinished() }
-            c.resume(returning: ok)
+        guard appended else {
+            return reader.status == .failed ? (reader.error?.localizedDescription ?? "decoding failed"
+                                                     : (writer.error?.localizedDescription ?? "writing failed"))
         }
+        stall("finish")
+        await writer.finishWriting()
+        guard writer.status == .completed else { return writer.error?.localizedDescription ?? "the output was not completed" }
+        return nil
     }
 }
 #endif
