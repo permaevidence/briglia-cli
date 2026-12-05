@@ -24,6 +24,7 @@ ROOT = Path(__file__).resolve().parent.parent
 BIN = ROOT / ".build" / "debug" / "briglia"
 T = "TelegramConcierge/Services/ToolPacks/MacApps/"
 SPEC, DET, BROWSE, REG = T + "MacAppSpec.swift", T + "MacAppDetection.swift", T + "MacAppBrowse.swift", "TelegramConcierge/Services/MCPRegistry.swift"
+MATRIX, MDNS, MRUN = T + "WebKitMatrix.swift", T + "WebKitMatrix+DNS.swift", T + "WebKitMatrix+Run.swift"
 CHROME, ADMIT, RENDER, WK, GROUP = (T + "ChromeHTMLPDF.swift", T + "HTMLPDFAdmission.swift", T + "HTMLPDFRender.swift",
                                     T + "WebKitPDF.swift", T + "GroupProcess.swift")
 
@@ -82,7 +83,7 @@ MUTATIONS = [
      [('        guard RuntimeFS.kind(output.path) == .absent else { return .failed("the output already exists") }\n',
        '        unlink(output.path)\n')]),
     ("Q31", "page JavaScript allowed in the WebKit helper", "ME3", "webkit helper", WK,
-     [("cfg.defaultWebpagePreferences.allowsContentJavaScript = false", "cfg.defaultWebpagePreferences.allowsContentJavaScript = true")]),
+     [("cfg.defaultWebpagePreferences.allowsContentJavaScript = args.variant == .control", "cfg.defaultWebpagePreferences.allowsContentJavaScript = true")]),
     ("Q32", "the block-all rule list is not installed", "ME5", "webkit helper", WK,
      [("            cfg.userContentController.add(list)\n", "")]),
     ("Q33", "the GUI-session check is skipped", "MD5", "render request", WK,
@@ -110,6 +111,33 @@ MUTATIONS = [
     ("Q42", "detection takes the version from the separate file read, not the validated code", "MA32", "swap during detection", DET,
      [("guard let cdhash = check.cdhash, check.bundleId == spec.bundleId, check.version == version,",
        "guard let cdhash = check.cdhash, check.bundleId == spec.bundleId,")]),
+    # B2b: the local WebKit matrix (§27.3, §29)
+    ("Q50", "a silent control counts as covered", "MF2", "matrix evaluation", MATRIX,
+     [('add(id, c.paths.contains(path), c.paths.contains(path) ? "control fired; production silent"',
+       'add(id, true, c.paths.contains(path) ? "control fired; production silent"')]),
+    ("Q51", "production UDP ignored", "MF3", "matrix evaluation", MATRIX,
+     [("let silent = p.paths.isEmpty && p.tcpAccepts == 0 && p.udpPackets == 0 && p.preconnectAccepts == 0",
+       "let silent = p.paths.isEmpty && p.tcpAccepts == 0 && p.preconnectAccepts == 0")]),
+    ("Q52", "a script mechanism covered although it fires with JavaScript off", "MF4", "matrix evaluation", MATRIX,
+     [("let ok = c.paths.contains(path) && !n.paths.contains(path)", "let ok = c.paths.contains(path)")]),
+    ("Q53", "§29 accepted without the feature switches reading back on", "MF11", "matrix prefetch", MATRIX,
+     [("} else if !switches.isEmpty, Set(switches.keys) == WebKitIsolation.prefetchFeatures, switches.values.allSatisfy({ $0 }) {",
+       "} else if true {")]),
+    ("Q54", "favicon covered without the icon-delegate control", "MF5", "matrix evaluation", MATRIX,
+     [('let icon = c.iconDelegate && c.paths.contains("/fav.ico")', 'let icon = c.paths.contains("/fav.ico")')]),
+    ("Q55", "route exit status trusted ('not in table' counts as no route only by status)", "MF8", "matrix evaluation", MATRIX,
+     [('        if text.contains("interface:") { return true }\n        return !text.contains("not in table")',
+       '        return text.contains("interface:")')]),
+    ("Q56", "calibration lookups counted as page lookups", "MF21", "matrix dns", MDNS,
+     [("Set(lines.filter { !$0.fromCalibration && $0.at >= from && $0.at < to }.map(\\.tag))",
+       "Set(lines.filter { $0.at >= from && $0.at < to }.map(\\.tag))")]),
+    ("Q57", "a record for another network environment is reused", "MF31", "matrix admission", MRUN,
+     [("r.isolationConfigId == WebKitIsolation.isolationConfigId, r.network == env.fingerprint {",
+       "r.isolationConfigId == WebKitIsolation.isolationConfigId {")]),
+    ("Q59", "the production render runs without the rule list (control path used)", "ME5", "webkit helper", WK,
+     [("        guard args.variant == .production else { open(); return }", "        guard args.variant == .production, false else { open(); return }")]),
+    ("Q58", "an old refusal is reused forever", "MF32", "matrix admission", MRUN,
+     [("if Date().timeIntervalSince(r.at) < negativeCacheSeconds {", "if true {")]),
 ]
 
 
