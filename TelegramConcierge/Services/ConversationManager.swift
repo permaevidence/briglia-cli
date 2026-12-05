@@ -1030,6 +1030,17 @@ class ConversationManager: ObservableObject {
                 return await self.sendAmbientOnce(message)
             }
             await BalanceMonitor.shared.start()
+            #if os(macOS)
+            // The official macOS apps (toolchain plan §26.3, §28.1, §30.9):
+            // the one chat line before an install and a refusal notice go
+            // through the ordered owner-notice queue (the install waits at
+            // most 30 s for its line). Install requests from this
+            // assistant's child processes (HTML→PDF) arrive on the app
+            // socket (`macapp_request`).
+            await MacAppInstallOwner.shared.setAnnouncer { message in
+                _ = await PackNoticeOutbox.shared.enqueueAndWait(message, timeout: 30)
+            }
+            #endif
         }
 
         if shouldResumePollingOnLaunch && hasRequiredPollingConfiguration() {

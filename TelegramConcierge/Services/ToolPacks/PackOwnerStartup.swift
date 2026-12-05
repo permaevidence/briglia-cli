@@ -49,6 +49,15 @@ enum PackOwnerStartup {
     /// binary; refusal notices routed to the owner; the selection record.
     @MainActor
     static func run(manager: ConversationManager, log: @escaping @Sendable (String) -> Void) {
+        // The owner notice queue serves every platform: on macOS the
+        // official-app installer's chat line and refusal notices use it
+        // too (plan §30.9), also where this binary carries no packs.
+        let outbox = PackNoticeOutbox.shared
+        outbox.sender = { [weak manager] text in await manager?.sendAmbientOnce(text) ?? false }
+        outbox.deliver()
+        #if os(macOS)
+        MacAppStatus.register()
+        #endif
         guard PackPlatform.current != nil else { return }      // Ubuntu Touch: inert
         let r = PackLaunchers.sync(PackLaunchers.liveContext())
         PackOwner.shared.launcherContext = { PackLaunchers.liveContext() }
@@ -57,10 +66,7 @@ enum PackOwnerStartup {
         }
         for why in r.refused { log("tool launcher left alone: \(why)") }
         PackOwner.shared.invalidate()
-        let outbox = PackNoticeOutbox.shared
-        outbox.sender = { [weak manager] text in await manager?.sendAmbientOnce(text) ?? false }
         PackOwner.shared.refusalSink = { text in outbox.enqueue(text) }
-        outbox.deliver()
         PackOwner.shared.recordSelections()
         // §4.2: a python pack completed while this assistant was stopped
         // (a terminal install) retires the venv here.
@@ -130,10 +136,35 @@ final class PackNoticeOutbox: @unchecked Sendable {
     }
 
     func enqueue(_ text: String) {
-        lock.lock()
-        save(load() + [Item(id: RuntimeFS.randomHex(8), text: text, at: Date())])
-        lock.unlock()
+        _ = add(text)
         deliver()
+    }
+
+    /// Enqueues `text` and waits until a channel took it, at most `timeout`
+    /// seconds (it then stays queued and is delivered later). For a step
+    /// that must follow its notice: the macOS app installer downloads only
+    /// after its chat line (plan §30.2).
+    @discardableResult
+    func enqueueAndWait(_ text: String, timeout: TimeInterval) async -> Bool {
+        let id = add(text)
+        deliver()
+        let deadline = Date().addingTimeInterval(timeout)
+        while true {
+            lock.lock()
+            let queued = load().contains { $0.id == id }
+            lock.unlock()
+            if !queued { return true }
+            if Date() >= deadline { return false }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+    }
+
+    private func add(_ text: String) -> String {
+        let id = RuntimeFS.randomHex(8)
+        lock.lock()
+        save(load() + [Item(id: id, text: text, at: Date())])
+        lock.unlock()
+        return id
     }
 
     /// One delivery pass in a task: oldest first; on the first refusal it

@@ -165,7 +165,9 @@ enum PackStatusText {
     static func doctorLines(table: PackPinTable, context: PackLaunchers.Context? = nil) -> [String] {
         var out: [String] = []
         if let problem = PackPinTable.generated.problem { out.append("✖ \(problem) (this Briglia uses no packs)") }
-        guard let platform = table.platform else { return out + ["· tool packs: not available on this platform"] }
+        guard let platform = table.platform else {
+            return out + ["· tool packs: not available on this platform"] + PackStatusHooks.all.flatMap { $0.doctorLines() }
+        }
         out.append("· compiled pins: \(table.pins.count) pack\(table.pins.count == 1 ? "" : "s") for \(platform.rawValue) (table \(table.digest.prefix(12)))")
         out.append("· pack store: \(PackStorePaths.root.path)\(RuntimeFS.kind(PackStorePaths.root.path) == .absent ? " (not created yet)" : "")")
         for pin in table.pins where pin.platform(platform) != nil { out.append("· \(stateLine(pin, table: table))") }

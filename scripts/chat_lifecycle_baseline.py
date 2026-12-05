@@ -395,6 +395,9 @@ def main():
     p.add_argument("--keep-trees", action="store_true", help="Keep disposable trees/logs for debugging")
     p.add_argument("--candidate-only", action="store_true", help="Development diagnostic; NOT a differential pass")
     args = p.parse_args()
+    # Before anything is built or launched (the 2026-12-05 preferences incident).
+    import harness_isolation
+    harness_isolation.require("scripts/chat_lifecycle_baseline.py")
     from chat_persistence_contract import verify
     verify()
     if args.candidate_only and args.save_reference: p.error("diagnostic candidate cannot record a reference")

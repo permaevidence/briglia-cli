@@ -182,6 +182,9 @@ def main():
     parser.add_argument("--baseline", type=pathlib.Path, help="Also require the frozen reference on this platform/compiler")
     parser.add_argument("--scratch-root", type=pathlib.Path, help="Optional persistent Swift build caches")
     args = parser.parse_args()
+    # Before anything is built or launched (the 2026-12-05 preferences incident).
+    import harness_isolation
+    harness_isolation.require("scripts/chat_wire_baseline.py")
     if any(path and path.exists() for path in (args.record, args.save_reference)):
         raise RuntimeError("Refusing to overwrite a frozen baseline")
     if args.record and args.baseline:

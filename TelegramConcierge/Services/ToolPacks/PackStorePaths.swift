@@ -227,9 +227,11 @@ enum PackFS {
 
     /// Restores `u+w` (and `u+x` on directories) top-down, then deletes the
     /// tree without following links; then fsyncs the parent.
-    static func removeTree(_ url: URL) throws {
+    static func removeTree(_ url: URL, contained: Bool = true) throws {
         guard RuntimeFS.kind(url.path) != .absent else { return }
-        try contain(url)
+        // `contained: false` only for the official-app staging folder
+        // outside the store (§26.3), whose caller checks its own root.
+        if contained { try contain(url) }
         // Top-down: a directory must be writable before its entries can be
         // listed safely and deleted.
         func restore(_ path: String) throws {

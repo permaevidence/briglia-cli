@@ -52,7 +52,11 @@ struct PacksSelftest: ParsableCommand {
     static let seamKeys = ["BRIGLIA_PACK_TEST_BACKOFF_MS", "BRIGLIA_PACK_TEST_CRASH", "BRIGLIA_PACK_TEST_FREE_BYTES",
                            "BRIGLIA_PACK_TEST_KILL_WINDOWS", "BRIGLIA_PACK_TEST_MISSING_TOOL", "BRIGLIA_PACK_TEST_NO_CANCEL_WATCHER",
                            "BRIGLIA_PACK_TEST_NOKILL", "BRIGLIA_PACK_TEST_PAUSE", "BRIGLIA_PACK_TEST_PINS", "BRIGLIA_PACK_TEST_WORKER_WRAP",
-                           "BRIGLIA_PACK_TEST_CONSTRAINED"]
+                           "BRIGLIA_PACK_TEST_CONSTRAINED",
+                           // The macOS official-app track (B1–B3): fixture folders, specs, sources, install
+                           // folders and floors; the WebKit helper's test switches.
+                           "BRIGLIA_PACK_TEST_MACAPPS", "BRIGLIA_PACK_TEST_NO_GUI", "BRIGLIA_PACK_TEST_WEBKIT_HANG",
+                           "BRIGLIA_PACK_TEST_WEBKIT_WATCHDOG"]
 
     /// Seams that are honoured for `version`, given each one set to "1".
     static func honouredSeams(version: String) -> [String] {
