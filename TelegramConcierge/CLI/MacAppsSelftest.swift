@@ -55,6 +55,15 @@ struct MacAppsSelftest: ParsableCommand {
         if !PackSeams.isDev, MacAppSeams.overrides != nil {
             print("✖ release configuration: the macOS app seam changed the specs"); throw ExitCode(1)
         }
+        // B3: the install folder, staging root and sources are the compiled ones.
+        if !PackSeams.isDev {
+            guard MacAppSource.compiled(.chrome) == .chrome, MacAppSource.compiled(.libreoffice) == .libreoffice,
+                  MacAppInstallPaths.applicationsDir == MacAppDetector.userApplicationsDir(),
+                  MacAppInstallPaths.stagingRoot == MacAppInstallPaths.realHome() + "/Library/Caches/briglia-install" else {
+                print("✖ release configuration: the app install folders or sources are not the compiled ones"); throw ExitCode(1)
+            }
+            print("✔ release configuration: app installs use ~/Applications, the compiled staging root and the compiled sources")
+        }
         print("✔ release configuration: macOS app seam inert")
     }
 
@@ -163,6 +172,7 @@ final class MacAppsHarness {
         runCacheAndSeams()
         runBrowse()
         runHTMLPDF()
+        runInstall()
     }
 }
 
