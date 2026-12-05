@@ -84,15 +84,29 @@ enum SelftestChild {
         guard let v = getenv(parentKey) else { return }
         let want = Int32(String(cString: v)) ?? -1
         unsetenv(parentKey)
-        guard want > 1, getppid() == want, getpgrp() == getpid() else { return }
+        // Only the child `run` started: it leads its own group (a grandchild
+        // never sees the variable: it is removed above, before anything starts).
+        guard want > 1, getpgrp() == getpid() else { return }
+        // The parent may have died before this ran (round 1, R3): that is the
+        // same as dying later.
+        guard getppid() == want else { stopOwnGroup(want); return }
         let t = Thread {
             while getppid() == want { usleep(250_000) }
-            FileHandle.standardError.write(Data("✖ selftest parent \(want) is gone; stopping this selftest child and its group\n".utf8))
-            _ = killpg(getpgrp(), SIGTERM)
-            usleep(2_000_000)
-            _ = killpg(getpgrp(), SIGKILL)
+            stopOwnGroup(want)
         }
         t.stackSize = 1 << 16
         t.start()
+    }
+
+    /// TERM to this process group, KILL 2 s later. This process ignores the
+    /// TERM itself so it survives to send the KILL (a descendant that ignores
+    /// TERM is not left behind); the KILL ends it too.
+    private static func stopOwnGroup(_ parent: Int32) -> Never {
+        FileHandle.standardError.write(Data("✖ selftest parent \(parent) is gone; stopping this selftest child and its group\n".utf8))
+        signal(SIGTERM, SIG_IGN)
+        _ = killpg(getpgrp(), SIGTERM)
+        usleep(2_000_000)
+        _ = killpg(getpgrp(), SIGKILL)
+        _exit(137)
     }
 }
