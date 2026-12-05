@@ -2,16 +2,18 @@ import Foundation
 #if os(macOS)
 import Darwin
 
-// MARK: - The local WebKit isolation matrix (plan §27.3, §29)
+// MARK: - The local WebKit isolation matrix (plan §27.3, §29 v7.6)
 //
 // Runs the `__webkit-pdf` helper on fixture pages that ask for every kind of
 // traffic the plan lists, against canaries on every destination of this
-// machine, in three variants: the positive control (rule list off, page
-// JavaScript on, prefetch switches on, icon delegate), the same with page
-// JavaScript off, and production. A case is covered only if its own control
-// fired (or a recorded independent reason applies: JavaScript-only
-// mechanisms, §27.3 (b); link prefetch, §29) and production recorded nothing.
-// Anything missing or inconclusive writes no admission record.
+// machine, in four variants: the positive control (rule list off, page
+// JavaScript on, prefetch switches set and read back, icon delegate), the
+// same with page JavaScript off, production, and production with page
+// JavaScript on (recorded only). A case is covered only if its own positive
+// control fired (JavaScript-only mechanisms: fired with JavaScript on and not
+// with it off, §27.3 (b)) and production recorded nothing. Prefetch has no
+// exception (v7.6): a silent control refuses the build. Anything missing or
+// inconclusive writes no admission.
 
 struct WebKitMatrixCase: Codable, Equatable, Sendable {
     var id: String
