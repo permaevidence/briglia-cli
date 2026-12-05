@@ -89,7 +89,14 @@ enum SelftestChild {
         guard want > 1, getpgrp() == getpid() else { return }
         // The parent may have died before this ran (round 1, R3): that is the
         // same as dying later.
-        guard getppid() == want else { stopOwnGroup(want); return }
+        guard getppid() == want else { stopOwnGroup(want) }
+        // Round 2: this process may also end normally after its parent died
+        // and before the watcher noticed; then its exit stops the group (a
+        // live parent does that itself once it reaps this process).
+        watchedParent = want
+        atexit {
+            if SelftestChild.watchedParent > 1, getppid() != SelftestChild.watchedParent { _ = killpg(getpgrp(), SIGKILL) }
+        }
         let t = Thread {
             while getppid() == want { usleep(250_000) }
             stopOwnGroup(want)
@@ -98,14 +105,13 @@ enum SelftestChild {
         t.start()
     }
 
-    /// TERM to this process group, KILL 2 s later. This process ignores the
-    /// TERM itself so it survives to send the KILL (a descendant that ignores
-    /// TERM is not left behind); the KILL ends it too.
+    nonisolated(unsafe) static var watchedParent: Int32 = 0
+
+    /// KILL to this whole process group at once (round 2: a TERM phase left a
+    /// window in which this process could end before escalating, leaving a
+    /// descendant that ignores TERM). One system call; it ends this process too.
     private static func stopOwnGroup(_ parent: Int32) -> Never {
         FileHandle.standardError.write(Data("✖ selftest parent \(parent) is gone; stopping this selftest child and its group\n".utf8))
-        signal(SIGTERM, SIG_IGN)
-        _ = killpg(getpgrp(), SIGTERM)
-        usleep(2_000_000)
         _ = killpg(getpgrp(), SIGKILL)
         _exit(137)
     }
