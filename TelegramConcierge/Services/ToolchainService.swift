@@ -246,17 +246,77 @@ enum ToolchainService {
         var missing: [String]
         var libreOffice: Bool
         var mandatoryMissing: [String]
-        var complete: Bool { doctorRan && mandatoryMissing.isEmpty && libreOffice }
+        /// Linux Layer 1 the system lacks, found by its programs (toolchain
+        /// §3, §4.4; M3): the skills' doctor never checks ImageMagick, zip,
+        /// unzip or xz. Logical names (`LinuxPackageMap.layerOne`).
+        var layerOneMissing: [String] = []
+        /// Briglia's own setup-layer packs not ready yet (macOS, M3).
+        var packsMissing: [String] = []
+        var complete: Bool { doctorRan && mandatoryMissing.isEmpty && libreOffice && layerOneMissing.isEmpty && packsMissing.isEmpty }
+        /// Everything a person sees as missing.
+        var allMissing: [String] { mandatoryMissing + (libreOffice ? [] : ["LibreOffice"]) + layerOneMissing.filter { !mandatoryMissing.contains($0) } + packsMissing }
     }
 
     static func desktopStatus() -> DesktopStatus {
         let libre = libreOfficePresent()
-        guard let report = runDoctor() else {
-            return DesktopStatus(doctorRan: false, missing: [], libreOffice: libre, mandatoryMissing: [])
+        var s: DesktopStatus
+        if let report = runDoctor() {
+            let missing = report.missing.map(\.name)
+            s = DesktopStatus(doctorRan: true, missing: missing, libreOffice: libre, mandatoryMissing: missing.filter { !doctorExclusions.contains($0) })
+        } else {
+            s = DesktopStatus(doctorRan: false, missing: [], libreOffice: libre, mandatoryMissing: [])
         }
-        let missing = report.missing.map(\.name)
-        let mandatory = missing.filter { !doctorExclusions.contains($0) }
-        return DesktopStatus(doctorRan: true, missing: missing, libreOffice: libre, mandatoryMissing: mandatory)
+        s.layerOneMissing = layerOneMissing()
+        s.packsMissing = setupPacksMissing()
+        return s
+    }
+
+    /// Linux Layer 1 missing on this computer (empty elsewhere and on Ubuntu Touch).
+    static func layerOneMissing() -> [String] {
+        #if os(Linux)
+        guard !AgentServiceSupport.isUbuntuTouch() else { return [] }
+        return LinuxPackageMap.missingLayerOne(find: { PlatformBinary.find($0) })
+        #else
+        return []
+        #endif
+    }
+
+    /// The setup-layer and Layer-1 packs (python aside: its own job) that
+    /// are Briglia's own on this platform and not ready with their
+    /// dependencies; a pack that is only another's dependency comes with it
+    /// (fonts with ffmpeg). macOS only: on Linux the assistant converges them.
+    static func setupPacksMissing(_ t: PackPinTable = PackPinTable.compiled) -> [String] {
+        guard t.platform == .macosArm64 else { return [] }
+        let deps = Set(t.pins.flatMap(\.dependsOn))
+        return t.pins.filter { pin in
+            (pin.layer == "setup" || pin.layer == "infra") && pin.id != PythonPack.id && !deps.contains(pin.id)
+                && pin.platform(.macosArm64)?.provider == .private
+        }.filter { pin in
+            if case .ok = PackStore.resolveClosure(pin.id, table: t) { return false }
+            return true
+        }.map(\.id)
+    }
+
+    /// Briglia's own pack for a doctor entry on this platform (M3: ffmpeg and
+    /// ffprobe come from the ffmpeg pack where it is private), or nil.
+    static func privatePack(for entryName: String, table t: PackPinTable = PackPinTable.compiled) -> String? {
+        guard ["ffmpeg", "ffprobe"].contains(entryName), let p = t.platform, t.pin("ffmpeg")?.platform(p)?.provider == .private else { return nil }
+        return "ffmpeg"
+    }
+
+    /// Installs one of Briglia's packs (the running assistant first, else in
+    /// the foreground), then writes the launchers so the tools check sees
+    /// it. nil = ready.
+    nonisolated(unsafe) static var packInstaller: @Sendable (String) -> Int32 = { pack in
+        PackToolchainCLI.install(pack, retry: false, table: PackPinTable.compiled, emit: { print("  \($0)") })
+    }
+    static func installPack(_ pack: String) async -> String? {
+        let code: Int32 = await withCheckedContinuation { c in
+            DispatchQueue.global(qos: .userInitiated).async { c.resume(returning: packInstaller(pack)) }
+        }
+        guard code == 0 else { return "Briglia's \(pack) could not be installed (`briglia-toolchain status \(pack)` says why)" }
+        _ = PackLaunchers.sync(PackLaunchers.liveContext())
+        return nil
     }
 
     /// True when LibreOffice is installed (app bundle or PATH).
@@ -339,6 +399,8 @@ enum ToolchainService {
         _ entry: DoctorEntry,
         pipBreakSystemPackages: Bool
     ) async -> String? {
+        // Briglia's own ffmpeg (toolchain M3, R5): never Homebrew's where the pack exists.
+        if let pack = privatePack(for: entry.name) { return await installPack(pack) }
         guard let spec = installSpecs[entry.name] else {
             return "nessuna installazione automatica prevista per \(entry.name)"
         }

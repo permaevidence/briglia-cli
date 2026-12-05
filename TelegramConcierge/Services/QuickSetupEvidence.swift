@@ -312,6 +312,7 @@ enum QuickSetupEvidence {
         out["toolchain_desktop"] = [
             "doctor_ran": tc.doctorRan, "missing": tc.missing, "libreoffice": tc.libreOffice,
             "mandatory_missing": tc.mandatoryMissing, "complete": tc.complete,
+            "layer_one_missing": tc.layerOneMissing, "packs_missing": tc.packsMissing,
         ] as [String: Any]
         return out
     }

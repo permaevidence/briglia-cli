@@ -666,7 +666,7 @@ final class MenuWorkflow {
     }
 
     private func missingTools(_ t: ToolchainService.DesktopStatus) -> [String] {
-        t.mandatoryMissing + (t.libreOffice ? [] : ["LibreOffice"])
+        t.allMissing
     }
 
     /// The whole page state. Polling side effects live here: re-checking Full

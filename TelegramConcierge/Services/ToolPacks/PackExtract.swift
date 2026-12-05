@@ -35,12 +35,23 @@ struct PackRecipeFailure: Error, CustomStringConvertible {
     }
 
     static func missingTool(_ t: PackTool) -> PackRecipeFailure {
+        // The user action names the pack, so the supervisor writes it
+        // (`missingToolAction`); the tool is all this layer knows.
+        PackRecipeFailure(step: .unpack, cause: .missing_system_tool, details: ["tool": t.rawValue])
+    }
+
+    /// Linux Layer 1 (M3, §7.1, §25.3 item 13): the exact install line for
+    /// this computer's package manager, then the install of `pack` again.
+    /// nil on macOS (the archive tools there are Apple's own).
+    static func missingToolAction(_ tool: String, pack: String, manager: String? = LinuxPackageMap.detectManager()) -> String? {
         #if os(Linux)
-        let action: String? = "Install it with your package manager, for example `sudo apt-get install -y \(t.linuxPackage)`, then run `briglia-toolchain retry`."
+        if let line = LinuxPackageMap.installLine(tools: [tool], manager: manager) {
+            return "Install \(tool) with `\(line)` (it needs this computer's password), then run `briglia-toolchain install \(pack)`."
+        }
+        return "Install \(tool) with this computer's package manager (sudo), then run `briglia-toolchain install \(pack)`."
         #else
-        let action: String? = nil
+        return nil
         #endif
-        return PackRecipeFailure(step: .unpack, cause: .missing_system_tool, details: ["tool": t.rawValue], userAction: action)
     }
 }
 

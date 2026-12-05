@@ -931,6 +931,12 @@ struct SetupWizard {
             await offerPythonBootstrap()
             #endif
         }
+        // Toolchain M3: Briglia's own Layer-1 and setup packs (macOS: ffmpeg
+        // with its fonts, ripgrep), no Homebrew and no password.
+        for pack in ToolchainService.setupPacksMissing() {
+            print("  Installing Briglia's \(pack)…", terminator: " ")
+            if let failure = await ToolchainService.installPack(pack) { print("✖ \(failure)") } else { print("✔") }
+        }
         guard let report = ToolchainService.runDoctor() else {
             #if os(macOS)
             // A failed Python bootstrap already printed its precise reason.

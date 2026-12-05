@@ -167,6 +167,12 @@ final class PackSupervisorRun {
     func fail(_ step: PackFailureReport.Step, _ cause: PackFailureReport.Cause, _ details: [String: String] = [:],
               userAction: String? = nil, next: [String] = []) -> PackInstallResult {
         var rep = PackFailureReport.make(request.pack, ref: ref, step: step, cause: cause, details: details, userAction: userAction, next: next)
+        if cause == .missing_system_tool, rep.userAction == nil, let tool = details["tool"],
+           let action = PackRecipeFailure.missingToolAction(tool, pack: request.pack) {
+            rep.userAction = action
+            rep.userMustAct = true
+            rep.nextActions = ["briglia-toolchain install \(request.pack)"]
+        }
         if rep.nextActions.isEmpty { rep.nextActions = ["briglia-toolchain status \(request.pack)"] }
         return PackInstallResult(outcome: cause == .cancelled ? .cancelled : .failed, pack: request.pack, report: rep, attemptId: attemptId)
     }
