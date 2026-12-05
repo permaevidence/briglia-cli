@@ -140,8 +140,33 @@ extension PacksHarness {
             check("TU59", "notices: undelivered owner notices stay on disk and go out in order once a channel takes them",
                   kept == ["first", "second"] && sent.delivered == ["first", "second"] && RuntimeFS.kind(PackNoticeOutbox.file.path) == .absent,
                   "\(kept) \(sent.delivered)")
+            // Plan §30.9: the macOS app installer's chat line goes through
+            // this queue, and its download waits (bounded) for the delivery.
+            sent.accept = false
+            let t0 = Date()
+            let late = PacksAsyncResult<Bool>()
+            late.start { await box.enqueueAndWait("line", timeout: 0.5) }
+            let lateValue = late.wait(10)
+            let waited = Date().timeIntervalSince(t0)
+            let queued = box.load().map(\.text)
+            sent.accept = true
+            let taken = PacksAsyncResult<Bool>()
+            taken.start { await box.enqueueAndWait("next", timeout: 10) }
+            let takenValue = taken.wait(15)
+            check("TU93", "notices: enqueueAndWait gives up after its timeout leaving the notice queued, and returns true once a channel took it, in order",
+                  lateValue == false && waited >= 0.5 && queued == ["line"] && takenValue == true
+                    && sent.delivered == ["first", "second", "line", "next"] && box.load().isEmpty,
+                  "\(String(describing: lateValue)) \(waited) \(queued) \(String(describing: takenValue)) \(sent.delivered)")
         }
     }
+}
+
+/// The value of one async call, waited for from synchronous selftest code.
+final class PacksAsyncResult<T: Sendable>: @unchecked Sendable {
+    private let done = DispatchSemaphore(value: 0)
+    private var value: T?
+    func start(_ body: @escaping @Sendable () async -> T) { Task { self.value = await body(); self.done.signal() } }
+    func wait(_ seconds: TimeInterval) -> T? { done.wait(timeout: .now() + seconds) == .timedOut ? nil : value }
 }
 
 /// A sender that can refuse (no channel) and records what it delivered.

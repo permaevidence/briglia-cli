@@ -162,6 +162,7 @@ extension MacAppsHarness {
         runInstallCrash()
         runInstallConcurrency()
         runInstallRequests()
+        runInstallStatus()
         runInstallTextAndSeams()
         runInstallRound1()
     }
@@ -483,27 +484,90 @@ extension MacAppsHarness {
 
     func runInstallRequests() {
         run("install requests") {
-            MacAppInstallRequests.post(.chrome, reason: "html-pdf", profile: "default")
-            MacAppInstallRequests.post(.chrome, reason: "html-pdf", profile: "work")
-            let mine = MacAppInstallRequests.take(profile: "default")
-            check("MI80", "requests: an assistant takes only its own profile's request, and removes it",
-                  mine.map(\.app) == [.chrome] && MacAppInstallRequests.take(profile: "default").isEmpty
-                    && RuntimeFS.kind(MacAppInstallRequests.url(profile: "work", app: .chrome).path) == .regular, "\(mine)")
-            try PackFS.writeJSON(MacAppInstallRequests.Want(app: .libreoffice, reason: "x", profile: "default", at: Date().addingTimeInterval(-3600)),
-                                 MacAppInstallRequests.url(profile: "default", app: .libreoffice))
-            check("MI81", "requests: a stale request is dropped unread", MacAppInstallRequests.take(profile: "default").isEmpty
-                  && RuntimeFS.kind(MacAppInstallRequests.url(profile: "default", app: .libreoffice).path) == .absent)
+            // Plan §30.9: a child process asks its assistant over the app
+            // socket (`macapp_request`); the socket is replaced in process by
+            // the assistant's own handler, whose install start is recorded.
+            final class Asked: @unchecked Sendable {
+                private let lock = NSLock(); private var items: [String] = []; private var types: [String] = []
+                func start(_ app: MacAppID, _ reason: String) { lock.lock(); items.append("\(app.rawValue):\(reason)"); lock.unlock() }
+                func sent(_ type: String) { lock.lock(); types.append(type); lock.unlock() }
+                var all: [String] { lock.lock(); defer { lock.unlock() }; return items }
+                var sentTypes: [String] { lock.lock(); defer { lock.unlock() }; return types }
+                func clear() { lock.lock(); items = []; types = []; lock.unlock() }
+            }
+            let asked = Asked()
+            MacAppInstallRequests.startForTesting = { asked.start($0, $1) }
+            OwnerSocket.transportForTesting = { o in asked.sent(o["type"] as? String ?? ""); return MacAppInstallRequests.handle(o) }
+            defer { MacAppInstallRequests.startForTesting = nil; OwnerSocket.transportForTesting = nil }
+            let posted = MacAppInstallRequests.post(.chrome, reason: "html-pdf")
+            check("MI80", "requests: a request goes to the assistant over the app socket (macapp_request) and starts that app's install",
+                  posted && asked.sentTypes == ["macapp_request"] && asked.all == ["chrome:html-pdf"], "\(posted) \(asked.sentTypes) \(asked.all)")
+            asked.clear()
+            let unknown = MacAppInstallRequests.handle(["type": "macapp_request", "app": "safari", "reason": "x"])
+            let missing = MacAppInstallRequests.handle(["type": "macapp_request"])
+            let odd = MacAppInstallRequests.handle(["type": "macapp_request", "app": "libreoffice", "reason": "../x y"])
+            check("MI81", "requests: an unknown or missing app starts nothing; an odd reason is replaced",
+                  unknown["state"] as? String == "failed" && missing["state"] as? String == "failed"
+                    && odd["state"] as? String == "started" && asked.all == ["libreoffice:request"], "\(unknown) \(missing) \(odd) \(asked.all)")
+            asked.clear()
             let input = group.appendingPathComponent("in.html")
             try Data("<p>x</p>".utf8).write(to: input)
             let facts = HTMLPDFFacts(chrome: .notInstalled, webkitBuild: "1", webkitAdmitted: false)
             let res = HTMLPDFRender.render(input: input, output: group.appendingPathComponent("out.pdf"), paper: "a4", facts: facts)
-            let posted = MacAppInstallRequests.take(profile: AssistantProfile.selectedName)
             check("MI82", "requests: HTML→PDF with no Chrome asks the assistant to install it and says so in its result",
-                  res.installRequested == "chrome" && posted.map(\.app) == [.chrome] && posted.first?.reason == "html-pdf", "\(res) \(posted)")
+                  res.installRequested == "chrome" && asked.all == ["chrome:html-pdf"], "\(res) \(asked.all)")
+            asked.clear()
             let admitted = HTMLPDFFacts(chrome: .notProven(version: "1"), webkitBuild: "1", webkitAdmitted: false)
             let res2 = HTMLPDFRender.render(input: input, output: group.appendingPathComponent("out2.pdf"), paper: "a4", facts: admitted)
             check("MI83", "requests: a Chrome that is present never triggers an install request",
-                  res2.installRequested == nil && MacAppInstallRequests.take(profile: AssistantProfile.selectedName).isEmpty, "\(res2)")
+                  res2.installRequested == nil && asked.sentTypes.isEmpty && asked.all.isEmpty, "\(res2)")
+            OwnerSocket.transportForTesting = { _ in throw OwnerSocket.Failure.unavailable }
+            let res3 = HTMLPDFRender.render(input: input, output: group.appendingPathComponent("out3.pdf"), paper: "a4", facts: facts)
+            check("MI84", "requests: with no running assistant the request is not delivered and the render still goes on",
+                  !MacAppInstallRequests.post(.chrome, reason: "html-pdf") && res3.installRequested == "chrome" && res3.error != "bad_request"
+                    && asked.all.isEmpty, "\(res3)")
+        }
+    }
+
+    func runInstallStatus() {
+        run("install status") {
+            // Plan §30.9: `/status` and doctor through PackStatusHooks.
+            MacAppStatus.register(); MacAppStatus.register()
+            check("MI95", "status: the hook is registered once (by id)",
+                  PackStatusHooks.all.filter { $0.id == MacAppStatus.hookId }.count == 1)
+            try PackFS.writeJSON(HTMLPDFResult(ok: true, engine: "webkit", engineVersion: "22625.1", reason: "Chrome not installed yet", pdf: "/x.pdf", pages: 1),
+                                 MacAppRecords.lastRender)
+            let hook = PackStatusHooks.all.first { $0.id == MacAppStatus.hookId }
+            let st = hook?.statusLines() ?? [], dr = hook?.doctorLines() ?? []
+            check("MI96", "status: /status and doctor show the last HTML→PDF engine with WebKit's reason",
+                  st.contains("🖨️ Last HTML→PDF: Apple WebKit 22625.1 (Chrome not installed yet)")
+                    && dr.contains("· last HTML→PDF: Apple WebKit 22625.1 (Chrome not installed yet)"), "\(st) \(dr)")
+            try PackFS.writeJSON(HTMLPDFResult(ok: false, reason: "no engine proven", error: "render_isolation_unavailable"), MacAppRecords.lastRender)
+            check("MI97", "status: a refusal is shown as such", MacAppStatus.lastEngine() == "refused: render_isolation_unavailable (no engine proven)",
+                  MacAppStatus.lastEngine() ?? "nil")
+            let ref = MacAppInstallRef.ref(.chrome)
+            try PackFS.writeJSON(PackProgressRecord(phase: "download", bytes: 50, total: 200, updatedAt: Date()), MacAppInstallRef.progress(.chrome))
+            let dead = MacAppStatus.installing(.chrome)
+            try PackFS.writeJSON(PackAttemptRecord(attemptId: "st", bootId: RuntimeProcessIdentity.bootId(), coordinator: .current,
+                                                   supervisor: .current, generation: 0, startedAt: Date()),
+                                 PackStorePaths.pinFile(ref, "attempt.json"))
+            guard case .locked(let held) = PackFlock.take(PackStorePaths.pinFile(ref, "lock"), mode: .exclusive, create: true) else {
+                throw PackStoreError("could not take the install lock")
+            }
+            let live = MacAppStatus.statusLines()
+            held.release()
+            try? PackFS.unlinkFile(PackStorePaths.pinFile(ref, "attempt.json"))
+            try? PackFS.unlinkFile(MacAppInstallRef.progress(.chrome))
+            check("MI98", "status: a live install shows its progress; a progress file without a live supervisor shows nothing",
+                  dead == nil && live.contains("📦 Installing Google Chrome: downloading, 25 %"), "\(dead ?? "nil") \(live)")
+            try PackFS.writeJSON(MacAppReceipt(app: "chrome", path: "/Users/x/Applications/Google Chrome.app", version: "158.0.1.1", cdhash: "ab",
+                                               source: "https://dl.google.com/x.dmg", installedAt: Date(timeIntervalSince1970: 1_796_040_000)),
+                                 MacAppInstallRef.receipt(.chrome))
+            let rec = MacAppStatus.doctorLines()
+            try? PackFS.unlinkFile(MacAppInstallRef.receipt(.chrome))
+            try? PackFS.unlinkFile(MacAppRecords.lastRender)
+            check("MI99", "status: doctor lists what Briglia installed (the receipt)",
+                  rec.contains("· Google Chrome 158.0.1.1: installed by Briglia at /Users/x/Applications/Google Chrome.app on 2026-11-30"), "\(rec)")
         }
     }
 
