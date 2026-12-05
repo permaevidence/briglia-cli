@@ -133,10 +133,26 @@ extension PackStore {
         // Anything less keeps every generation any evidence names.
         let cfg = venvHome(r.path).flatMap(generationContaining)
         var links: [PackGenRef] = []
+        // Evidence that cannot be inspected is unknown, never "no link"
+        // (M2 round 3): only a folder that is positively absent has none.
         var linkUnknown = false
-        for name in (try? FileManager.default.contentsOfDirectory(atPath: r.path + "/bin")) ?? [] where name.hasPrefix("python") {
-            let p = r.path + "/bin/" + name
-            guard RuntimeFS.kind(p) == .symlink else { continue }          // a copy runs from home (cfg)
+        let bin = r.path + "/bin"
+        var bst = stat()
+        var names: [String] = []
+        if lstat(bin, &bst) != 0 {
+            if errno != ENOENT && errno != ENOTDIR { linkUnknown = true }
+        } else if (bst.st_mode & S_IFMT) != S_IFDIR {
+            linkUnknown = true
+        } else if let n = try? FileManager.default.contentsOfDirectory(atPath: bin) {
+            names = n
+        } else {
+            linkUnknown = true
+        }
+        for name in names where name.hasPrefix("python") {
+            let p = bin + "/" + name
+            var st = stat()
+            guard lstat(p, &st) == 0 else { linkUnknown = true; continue }
+            guard (st.st_mode & S_IFMT) == S_IFLNK else { continue }      // a copy runs from home (cfg)
             if let g = generationContaining(p) { links.append(g) } else if realPath(p) == nil { linkUnknown = true }
         }
         let evidence = Set((cfg.map { [$0] } ?? []) + links)
