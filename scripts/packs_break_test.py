@@ -32,6 +32,7 @@ RUN, OWN, LCH, CLT, TCL, STX, OST, SAPI, PIN = (T + "PackRun.swift", T + "PackOw
                                               T + "PackSetupAPI.swift", T + "PackPin.swift")
 PLAT = "TelegramConcierge/Utilities/PlatformCompat.swift"
 PYR, PYP, QSE = (T + "PackPython.swift", T + "PythonPack.swift", "TelegramConcierge/CLI/QuickSetup/QuickSetupEnvironment.swift")
+PRT, RCMD = ("TelegramConcierge/Services/PythonRuntime.swift", "TelegramConcierge/CLI/RuntimeCommands.swift")
 INS = T + "PackInstaller.swift"
 ARC, DL, EXT, WRK, SUP, RCV, CAN, DMG = (T + "PackArchive.swift", T + "PackDownload.swift", T + "PackExtract.swift", T + "PackWorkers.swift",
                                         T + "PackSupervisor.swift", T + "PackRecovery.swift", T + "PackCancel.swift", T + "PackDiskImage.swift")
@@ -96,7 +97,7 @@ MUTATIONS = [
      [("            for rec in live where rec.selections.values.contains(ref) {",
        "            for rec in [PackPinnedRecord]() where rec.selections.values.contains(ref) {")]),
     ("P21", "classification ignores recorded venv bases", "TC42", "old classification", STAT,
-     [("            for v in venvs where v.base == ref {", "            for v in [PackDerivedRecord]() where v.base == ref {")]),
+     [("            for v in venvs where v.bases.contains(ref) {", "            for v in venvs where v.bases.isEmpty && v.bases.contains(ref) {")]),
     ("P22", "classification ignores dependsOn targets of kept generations", "TC43", "old classification", STAT,
      [("        var changed = true\n", "        var changed = false\n")]),
     ("P23", "a pin collision is selected (full digest not compared)", "TC17", "publication", STORE,
@@ -477,6 +478,23 @@ MUTATIONS = [
      [("            try PackPythonRecipe.install(pp, gen: gen.dir, scratch: scratch, runner: runner)\n", "")]),
     ("P188", "readiness of the python pack checks none of its files", "TP48", "m2 python install", STORE,
      [("            return pp.commands.map { PackMember(path: $0.member, type: .file) }\n", "            return []\n")]),
+    # --- M2 round 1 ---
+    ("P189", "a failed `-m venv` overwrites the record and drops the old base", "TP42b", "m2 python launcher", REC,
+     [("            previous = old.allBases.filter { $0 != base }\n", "            _ = old\n")]),
+    ("P190", "classification trusts the record over the venv's own pyvenv.cfg", "TP42c", "m2 python launcher", REC,
+     [("        if let home = venvHome(r.path), let g = generationContaining(home) { return [g] }\n", "")]),
+    ("P191", "the retired receipt deleted before the rest of the venv", "TP55b", "m2 python legacy bridge", PYP,
+     [("            for name in try FileManager.default.contentsOfDirectory(atPath: dir.path) where !keep.contains(name) {",
+       "            try FileManager.default.removeItem(at: RuntimePaths.receipt(.python))\n            for name in try FileManager.default.contentsOfDirectory(atPath: dir.path) where !keep.contains(name) {"),
+      ("            try FileManager.default.removeItem(at: RuntimePaths.receipt(.python))\n        } catch {", "        } catch {")]),
+    ("P192", "retirement does not record the setup intent", "TP52b", "m2 python legacy bridge", PYP,
+     [("            // nothing else would say this profile set its tools up.\n            markSetupLayerWanted()\n", "            // nothing else would say this profile set its tools up.\n")]),
+    ("P193", "a retired venv still passes the leased decision", "TP52c", "m2 python legacy bridge", PRT,
+     [("        if let r = (try? RuntimeFS.readJSON(RuntimeReceipt.self, RuntimePaths.receipt(c))) ?? nil, r.retired != nil {",
+       "        if let r = (try? RuntimeFS.readJSON(RuntimeReceipt.self, RuntimePaths.receipt(c))) ?? nil, r.retired != nil, r.records.isEmpty {")]),
+    ("P194", "the wrapper of earlier releases keeps running the old venv", "TP52d", "m2 python legacy bridge", RCMD,
+     [("        if PythonPack.applies(), PythonPack.readySelection() != nil || PythonPack.legacyRetiredAt() != nil {",
+       "        if PythonPack.applies(), false {")]),
     ("P187", "`-c` code mistaken for the venv module", "TP1", "m2 python units", PYP,
      [('                if c == "c" { return nil }                                         // -c code\n', "")]),
 ]
