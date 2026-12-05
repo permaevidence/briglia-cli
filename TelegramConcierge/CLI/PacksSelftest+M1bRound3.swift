@@ -61,7 +61,7 @@ extension PacksHarness {
             PackCancel.ack(fake, requestId: "q", .stoppedRetained)
             let w = PackCancel.wait(fake, requestId: "q", attemptId: "x", timeout: 2)
             check("TB136", "cancel: a supervisor that stopped but kept its attempt answers stopped_retained (removal reports it, never `removed`)",
-                  w == .stoppedRetained, "\(w)")
+                  w == .stoppedRetained(nil, nil), "\(w)")
         }
     }
 }

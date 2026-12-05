@@ -51,7 +51,8 @@ struct PacksSelftest: ParsableCommand {
     /// not listed here, so a new seam cannot escape the release check.
     static let seamKeys = ["BRIGLIA_PACK_TEST_BACKOFF_MS", "BRIGLIA_PACK_TEST_CRASH", "BRIGLIA_PACK_TEST_FREE_BYTES",
                            "BRIGLIA_PACK_TEST_KILL_WINDOWS", "BRIGLIA_PACK_TEST_MISSING_TOOL", "BRIGLIA_PACK_TEST_NO_CANCEL_WATCHER",
-                           "BRIGLIA_PACK_TEST_NOKILL", "BRIGLIA_PACK_TEST_PAUSE", "BRIGLIA_PACK_TEST_PINS", "BRIGLIA_PACK_TEST_WORKER_WRAP"]
+                           "BRIGLIA_PACK_TEST_NOKILL", "BRIGLIA_PACK_TEST_PAUSE", "BRIGLIA_PACK_TEST_PINS", "BRIGLIA_PACK_TEST_WORKER_WRAP",
+                           "BRIGLIA_PACK_TEST_CONSTRAINED"]
 
     /// Seams that are honoured for `version`, given each one set to "1".
     static func honouredSeams(version: String) -> [String] {
@@ -67,7 +68,9 @@ struct PacksSelftest: ParsableCommand {
         var bad: [String] = []
         if PackSeams.isDev { bad.append("this is a -dev build") }
         for key in honouredSeams(version: adaCLIVersion) { bad.append("\(key) is honoured") }
-        if env["BRIGLIA_PACK_TEST_PINS"] != nil, !PackPinTable.compiled.pins.isEmpty { bad.append("an injected pin table was used") }
+        if PackPinTable.compiled.digest != PackPinsGenerated.tableDigest || PackPinTable.generated.problem != nil {
+            bad.append(env["BRIGLIA_PACK_TEST_PINS"] != nil ? "an injected pin table was used" : "the compiled pin table is not the generated one")
+        }
         PackProcessTable.overrideTable = { nil }
         if PackProcessTable.all() == nil { bad.append("the process-table override is honoured") }
         PackProcessTable.overrideTable = nil
@@ -156,6 +159,7 @@ final class PacksHarness {
         group = base.appendingPathComponent(name.replacingOccurrences(of: " ", with: "-"))
         try? FileManager.default.createDirectory(at: group, withIntermediateDirectories: true)
         PackStorePaths.rootOverride = group.appendingPathComponent("briglia-packs")
+        RuntimePaths.dataRootOverride = group
         table = PackPinTable(pins: [], platform: PacksFixture.platform)
         unsetenv("BRIGLIA_PACK_TEST_FREE_BYTES")
         do { try body() } catch { setupFailed(name, "\(error)") }
@@ -175,6 +179,7 @@ final class PacksHarness {
         runRecords()
         runRoundOne()
         runM1b()
+        runM1c()
     }
 
     // MARK: Children (cross-process and crash cases)
