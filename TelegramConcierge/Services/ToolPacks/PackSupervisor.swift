@@ -374,6 +374,7 @@ final class PackSupervisorRun {
 
     func watchCancelRequests() {
         guard let aid = attemptId, let ref else { return }
+        if PackSeams.env("BRIGLIA_PACK_TEST_NO_CANCEL_WATCHER") != nil { return }   // selftests only
         Thread.detachNewThread { [self] in
             while self.lock.isHeld {
                 for r in PackCancel.requests(ref, attemptId: aid) {
