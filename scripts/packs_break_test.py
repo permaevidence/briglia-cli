@@ -505,6 +505,9 @@ MUTATIONS = [
        "        if let why = launcherProblem(ctx), PackLaunchers.header(of: ctx.binDir.appendingPathComponent(command).path) == nil {")]),
     ("P198", "a launcher without its execute bit counted as unchanged", "TP67", "m2 python setup launcher", LCH,
      [("cur == Data(text.utf8), access(url.path, X_OK) == 0 { return .unchanged }", "cur == Data(text.utf8) { return .unchanged }")]),
+    # --- M2 round 3 ---
+    ("P199", "an unlistable interpreter folder counted as having no links", "TP42e", "m2 python launcher", REC,
+     [("        } else {\n            linkUnknown = true\n        }\n        for name in names", "        } else {\n            names = []\n        }\n        for name in names")]),
     ("P187", "`-c` code mistaken for the venv module", "TP1", "m2 python units", PYP,
      [('                if c == "c" { return nil }                                         // -c code\n', "")]),
 ]
