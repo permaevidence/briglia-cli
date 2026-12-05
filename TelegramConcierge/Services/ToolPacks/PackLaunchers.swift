@@ -129,7 +129,8 @@ enum PackLaunchers {
             guard header(of: url.path) != nil || (name == PythonPack.command && isLegacyPythonWrapper(url.path)) else {
                 return .refused("\(url.path) is not Briglia's; left alone")
             }
-            if let cur = FileManager.default.contents(atPath: url.path), cur == Data(text.utf8) { return .unchanged }
+            // Unchanged only when it is also still executable (M2 round 2).
+            if let cur = FileManager.default.contents(atPath: url.path), cur == Data(text.utf8), access(url.path, X_OK) == 0 { return .unchanged }
         default:
             return .refused("\(url.path) is a link or not a regular file; left alone")
         }

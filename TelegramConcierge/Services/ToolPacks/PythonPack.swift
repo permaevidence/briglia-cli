@@ -68,8 +68,11 @@ enum PythonPack {
             guard var r = try RuntimeFS.readJSON(RuntimeReceipt.self, RuntimePaths.receipt(.python)) else { return .nothingToRetire }
             if r.retired != nil { markSetupLayerWanted(); return .alreadyRetired }
             // Setup intent first (M2 round 1, R4): once the venv can be removed,
-            // nothing else would say this profile set its tools up.
-            markSetupLayerWanted()
+            // nothing else would say this profile set its tools up. Without a
+            // durable marker the venv is not retired (round 2).
+            guard markSetupLayerWanted() else {
+                return .failed("could not record that this profile uses the setup-layer packs (\(setupLayerMarker.path)); the venv stays as it is")
+            }
             r.retired = ISO8601DateFormatter().string(from: Date())
             try RuntimeFS.writeJSON(r, RuntimePaths.receipt(.python))
             return .retired
@@ -188,28 +191,41 @@ enum PythonPack {
     /// does (the running assistant first, else in this process with its own
     /// pins) and marks the setup layer wanted; on success the legacy venv is
     /// retired. Blocking work runs off the cooperative pool.
-    static func installForSetup(progress: (@Sendable (String) -> Void)?) async -> PythonRuntime.Status {
+    static func installForSetup(progress: (@Sendable (String) -> Void)?, table: PackPinTable = PackPinTable.compiled,
+                                install: (@Sendable (PackPinTable, @escaping @Sendable (String) -> Void) -> Int32)? = nil) async -> PythonRuntime.Status {
         markSetupLayerWanted()
-        let table = PackPinTable.compiled
         let emit: @Sendable (String) -> Void = progress ?? { print("  \($0)") }
+        let run = install ?? { t, e in PackToolchainCLI.install(id, retry: false, table: t, emit: e) }
         let code: Int32 = await withCheckedContinuation { cont in
-            DispatchQueue.global(qos: .userInitiated).async {
-                cont.resume(returning: PackToolchainCLI.install(id, retry: false, table: table, emit: emit))
-            }
+            DispatchQueue.global(qos: .userInitiated).async { cont.resume(returning: run(table, emit)) }
         }
         guard code == 0, let sel = readySelection(table) else {
             return .failed("Briglia's Python could not be installed (`briglia-toolchain status python` says why)")
         }
         // The launchers (briglia-python first) before setup says ready (M2
-        // round 1, R1): a foreground install writes none, and the wrapper of
-        // earlier releases must not keep pointing at the old venv.
-        let sync = PackLaunchers.sync(PackLaunchers.liveContext(table: table))
-        let binDir = RuntimePaths.binDir.appendingPathComponent(command)
-        guard PackLaunchers.header(of: binDir.path) == PackLaunchers.launcherHeader else {
-            return .failed("Briglia's Python is installed, but its briglia-python launcher could not be written (\(sync.refused.joined(separator: "; ")))")
+        // rounds 1–2): a foreground install writes none, and the wrapper of
+        // earlier releases must not keep pointing at the old venv. Ready means
+        // the file IS this binary's launcher, executable.
+        let ctx = PackLaunchers.liveContext(table: table)
+        let sync = PackLaunchers.sync(ctx)
+        if let why = launcherProblem(ctx) {
+            let refused = sync.refused.isEmpty ? "" : " (\(sync.refused.joined(separator: "; ")))"
+            return .failed("Briglia's Python is installed, but its briglia-python launcher is not usable: \(why)\(refused)")
         }
-        retireLegacyIfPackReady(table)
+        if case .failed(let why) = retireLegacyIfPackReady(table) { emit("note: \(why)") }
         return .ready(sel.gen.version)
+    }
+
+    /// nil when `binDir/briglia-python` is exactly the launcher this binary
+    /// would write, and executable.
+    static func launcherProblem(_ ctx: PackLaunchers.Context) -> String? {
+        let url = ctx.binDir.appendingPathComponent(command)
+        guard let want = PackLaunchers.desiredFront(ctx)[command] else { return "this Briglia has no briglia-python launcher" }
+        guard RuntimeFS.kind(url.path) == .regular, FileManager.default.contents(atPath: url.path) == Data(want.utf8) else {
+            return "\(url.path) is missing or is not this Briglia's launcher"
+        }
+        guard access(url.path, X_OK) == 0 else { return "\(url.path) is not executable" }
+        return nil
     }
 
     // MARK: the setup layer (§5.3, §9 item 2)
@@ -218,10 +234,15 @@ enum PythonPack {
     /// this profile wants the setup-layer packs kept complete.
     static var setupLayerMarker: URL { RuntimePaths.dataRoot.appendingPathComponent("pack-setup-layer.json") }
 
-    static func markSetupLayerWanted() {
-        guard applies(), RuntimeFS.kind(setupLayerMarker.path) == .absent else { return }
+    /// True when the marker is on disk afterwards (written durably now, or
+    /// already there); false when it could not be written.
+    @discardableResult
+    static func markSetupLayerWanted() -> Bool {
+        guard applies() else { return false }
+        if RuntimeFS.kind(setupLayerMarker.path) == .regular { return true }
         let body = Data("{\"wanted\":true,\"since\":\"\(ISO8601DateFormatter().string(from: Date()))\"}\n".utf8)
-        try? PrivateStorage.writeAtomically(body, to: setupLayerMarker, mode: 0o600)
+        do { try PrivateStorage.writeAtomically(body, to: setupLayerMarker, mode: 0o600) } catch { return false }
+        return RuntimeFS.kind(setupLayerMarker.path) == .regular
     }
 
     /// Background convergence applies to profiles that set the tools up

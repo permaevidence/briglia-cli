@@ -127,8 +127,23 @@ extension PackStore {
     /// read and names a listed python generation; otherwise every base the
     /// record holds.
     static func venvBases(_ r: PackDerivedRecord) -> [PackGenRef] {
-        if let home = venvHome(r.path), let g = generationContaining(home) { return [g] }
-        return r.allBases
+        // A rebase is established only when the configuration and every
+        // interpreter link agree on one generation (M2 round 2: CPython
+        // rewrites pyvenv.cfg but keeps an existing interpreter symlink).
+        // Anything less keeps every generation any evidence names.
+        let cfg = venvHome(r.path).flatMap(generationContaining)
+        var links: [PackGenRef] = []
+        var linkUnknown = false
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: r.path + "/bin")) ?? [] where name.hasPrefix("python") {
+            let p = r.path + "/bin/" + name
+            guard RuntimeFS.kind(p) == .symlink else { continue }          // a copy runs from home (cfg)
+            if let g = generationContaining(p) { links.append(g) } else if realPath(p) == nil { linkUnknown = true }
+        }
+        let evidence = Set((cfg.map { [$0] } ?? []) + links)
+        if let cfg, !linkUnknown, evidence == [cfg] { return [cfg] }
+        var out = r.allBases
+        for g in evidence.sorted(by: { $0.generation < $1.generation }) where !out.contains(g) { out.append(g) }
+        return out
     }
 
     static func venvHome(_ venv: String) -> String? {
