@@ -479,6 +479,47 @@ struct MCPLifecycleSelftest: AsyncParsableCommand {
             for pid in kidsAfterReload { _ = Darwin.kill(pid, SIGKILL) }
         }
 
+        // MARK: 6. A server respawn (the Browse repair, toolchain B3) across the exit shutdown
+
+        print("— §6 respawn across the exit shutdown")
+        do {
+            let respawnServers: [String: Any] = [
+                "stubborn": ["command": python, "args": [script.path, "stubborn", "ignore-term"]],
+            ]
+            try JSONSerialization.data(withJSONObject: ["mcpServers": respawnServers], options: [.prettyPrinted])
+                .write(to: StoragePaths.configRoot.appendingPathComponent("mcp.json"))
+            await registry.reopenAfterExitShutdownForSelftest()
+            await registry.reloadFromDisk()
+            let shims6 = await registry.spawnedProcessIdentifiers()
+            var servers6: [Int32] = []
+            for pid in shims6.values { if let c = Self.waitForChild(of: pid, seconds: 3) { servers6.append(c) } }
+            check("6.1 one SIGTERM-ignoring server published", shims6.count == 1 && servers6.count == 1, "\(shims6) \(servers6)")
+            let respawn = Task { await registry.respawnServerForSelftest("stubborn") }
+            // The old client leaves `entries` and is shut down: it must stay
+            // tracked (draining) for the whole wait.
+            var tracked = false
+            let by = Date().addingTimeInterval(3)
+            while Date() < by {
+                if await registry.drainingCount() == 1 { tracked = true; break }
+                try? await Task.sleep(nanoseconds: 1_000_000)
+            }
+            check("6.2 the retiring client is tracked while it drains", tracked)
+            await MainActor.run { TerminalSession.shutdownChildProcesses(budgetSeconds: 0.5) }
+            let atReturn = LeftoverChildSweep.snapshot() ?? []
+            for pid in shims6.values {
+                check("6.3 the retiring shim \(pid) is gone and collected at the exit shutdown's return",
+                      !atReturn.contains { $0.pid == pid }, Self.describeTree(pid))
+            }
+            for pid in servers6 {
+                check("6.4 the retiring server \(pid) is gone at the exit shutdown's return", LeftoverChildSweep.isGone(pid, table: atReturn))
+            }
+            let outcome = await respawn.value
+            let ownedAfter = await registry.ownedProcessIdentifiers()
+            check("6.5 the respawn that resumed after the exit shutdown publishes and leaves nothing",
+                  outcome != nil && ownedAfter.isEmpty && liveChildren().isEmpty, "\(outcome ?? "nil") owned \(ownedAfter) kids \(liveChildren())")
+            for pid in liveChildren() { _ = Darwin.kill(pid, SIGKILL) }
+        }
+
         let stragglersAfterCleanup = (LeftoverChildSweep.snapshot() ?? []).filter { $0.ppid == getpid() && !$0.zombie }
         for pid in stragglersAfterCleanup.map(\.pid) { _ = Darwin.kill(pid, SIGKILL) }
 

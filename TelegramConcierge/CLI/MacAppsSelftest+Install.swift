@@ -42,7 +42,7 @@ extension MacAppsHarness {
                                 sizeMin: 1, sizeMax: 40 << 20, version: nil,
                                 imageRequirement: "identifier \"\(Self.fixtureImageId)\"",
                                 notarization: notarization ?? fixtureApp, notarizationCombined: true,
-                                downloadBytes: 40 << 20, installedBound: 40 << 20, architectures: nil)
+                                downloadBytes: 40 << 20, installedBound: 40 << 20, architectures: nil, hosts: ["127.0.0.1"])
         case .libreoffice:
             return MacAppSource(app: .libreoffice, urls: (paths ?? ["/lo-current.dmg", "/lo-archive.dmg"]).map { s.url($0) },
                                 size: Int64(dmg.count), sha256: RuntimeFS.sha256(dmg), sizeMin: nil, sizeMax: nil, version: "26.8.3.1",
@@ -54,12 +54,12 @@ extension MacAppsHarness {
     /// The seam with install folders: `userApps` stands in for
     /// ~/Applications (`installDir: false` = a seam without one).
     func writeInstallSeam(_ sources: [MacAppSource], floors: [String: String]? = nil, architecture: String? = "arm64",
-                          installDir: Bool = true) throws {
+                          installDir: Bool = true, installFree: Int64? = nil) throws {
         let specs: [String: MacAppSpec] = ["chrome": MacAppsFixture.spec(.chrome), "libreoffice": MacAppsFixture.spec(.libreoffice)]
         var map: [String: MacAppSource] = [:]
         for s in sources { map[s.app.rawValue] = s }
         let install = MacAppInstallSeam(applicationsDir: installDir ? userApps.path : nil, stagingDir: staging.path,
-                                        sources: map, architecture: architecture)
+                                        sources: map, architecture: architecture, freeBytes: installFree)
         let file = MacAppSeamFile(roots: [sysApps.path, userApps.path], launchServices: false, specs: specs, floors: floors, install: install)
         let url = group.appendingPathComponent("seam.json")
         try JSONEncoder().encode(file).write(to: url)
@@ -116,6 +116,7 @@ extension MacAppsHarness {
         let staged = ((try? FileManager.default.contentsOfDirectory(atPath: staging.path)) ?? []).filter { $0.hasPrefix(id.rawValue + "-") }
         if !staged.isEmpty { out.append("staging \(staged)") }
         if RuntimeFS.kind(MacAppInstallRef.progress(id).path) != .absent { out.append("progress") }
+        if RuntimeFS.kind(MacAppInstallRef.committed(id).path) != .absent { out.append("commit marker") }
         if case .busy = PackFlock.take(PackStorePaths.pinFile(r, "lock"), mode: .exclusive, create: false) { out.append("lock held") }
         if !attachedUnder(PackStorePaths.tmpDir.path).isEmpty { out.append("image attached") }
         return out
@@ -162,6 +163,7 @@ extension MacAppsHarness {
         runInstallConcurrency()
         runInstallRequests()
         runInstallTextAndSeams()
+        runInstallRound1()
     }
 
     func runInstallChrome() {
@@ -530,5 +532,132 @@ extension MacAppsHarness {
             }
         }
     }
+}
+
+// MARK: - Round-1 corrections (announce order, refusal notice, hosts, size, volume, cleanup)
+
+extension MacAppsHarness {
+    func runInstallRound1() {
+        run("install round1 announce") {
+            try withAppServer { s in
+                let dmg = try makeAppImage(.chrome, version: "158.0.1.1")
+                s.set("/chrome.dmg", .init(body: dmg))
+                try writeInstallSeam([fixtureSource(.chrome, server: s, dmg: dmg)])
+                let owner = MacAppInstallOwner()
+                let entered = MacAppsCounter()
+                let gate = DispatchSemaphore(value: 0)
+                let done = MacAppsResults()
+                let env = installEnvironment(), binary = selfBinary
+                Task {
+                    await owner.setChildForSelftest(binary: binary, environment: env)
+                    await owner.setAnnouncer { _ in
+                        entered.bump()
+                        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+                            DispatchQueue.global().async { gate.wait(); c.resume() }
+                        }
+                    }
+                    done.add(await owner.ensure(.chrome, reason: "browse"))
+                }
+                let reached = waitFor(60) { entered.value == 1 }
+                usleep(1_500_000)
+                let hitsWhileBlocked = s.hits("/chrome.dmg")
+                gate.signal()
+                _ = waitFor(120) { done.all.count == 1 }
+                check("MI72", "announce: nothing is downloaded until the chat line has been sent",
+                      reached && hitsWhileBlocked == 0 && done.all.first?.outcome == .installed && s.hits("/chrome.dmg") == 1,
+                      "reached \(reached) hits-while-blocked \(hitsWhileBlocked) \(done.all.first.map(describe) ?? "no result")")
+            }
+        }
+        run("install round1 refusal notice") {
+            try withAppServer { s in
+                let bad = try makeAppImage(.chrome, version: "158.0.1.1", image: .other)
+                s.set("/chrome.dmg", .init(body: bad))
+                try writeInstallSeam([fixtureSource(.chrome, server: s, dmg: bad)])
+                let owner = MacAppInstallOwner()
+                let said = MacAppsSaid()
+                let done = MacAppsResults()
+                let env = installEnvironment(), binary = selfBinary
+                let sem = DispatchSemaphore(value: 0)
+                Task {
+                    await owner.setChildForSelftest(binary: binary, environment: env)
+                    await owner.setAnnouncer { said.add($0) }
+                    done.add(await owner.ensure(.chrome, reason: "html-pdf"))
+                    sem.signal()
+                }
+                _ = sem.wait(timeout: .now() + 120)
+                let lines = said.all
+                check("MI73", "refusal: an install the assistant started tells the owner once (install line, then the refusal)",
+                      done.all.first?.report?.cause == .hash_mismatch_repeated && lines.count == 2
+                        && lines.first == MacAppInstallText.announcement(.chrome) && lines.last?.contains("refused a download") == true, "\(lines)")
+            }
+        }
+        run("install round1 hosts") {
+            try withAppServer { s in
+                let dmg = try makeAppImage(.chrome, version: "158.0.1.1")
+                s.set("/real.dmg", .init(body: dmg))
+                s.set("/hop", .init(redirect: "http://localhost:\(s.port)/real.dmg"))
+                try writeInstallSeam([fixtureSource(.chrome, server: s, dmg: dmg, paths: ["/hop"])])
+                let r = installApp(.chrome)
+                check("MI28", "hosts: a Chrome redirect to another host is refused before it is followed",
+                      r.report?.cause == .network_blocked && r.report?.details["network_error"]?.contains("host not allowed") == true
+                        && s.hits("/real.dmg") == 0 && installLeftovers(.chrome).isEmpty, describe(r))
+                s.set("/hop", .init(redirect: s.url("/real.dmg")))
+                let ok = installApp(.chrome)
+                check("MI29", "hosts: a redirect within the allowed host is followed", ok.outcome == .installed && s.hits("/real.dmg") == 1, describe(ok))
+            }
+        }
+        run("install round1 size and volume") {
+            try withAppServer { s in
+                let dmg = try makeAppImage(.chrome, version: "158.0.1.1")
+                s.set("/chrome.dmg", .init(body: dmg))
+                var small = fixtureSource(.chrome, server: s, dmg: dmg)
+                small.installedBound = 1000
+                try writeInstallSeam([small])
+                let big = installApp(.chrome)
+                check("MI44", "size: a copy larger than its bound is refused even when it finishes before the poll",
+                      big.report?.cause == .archive_unsafe && big.report?.details["reason"]?.contains("larger") == true
+                        && RuntimeFS.kind(target(.chrome).path) == .absent && installLeftovers(.chrome).isEmpty, describe(big))
+                let hits = s.hits("/chrome.dmg")
+                try writeInstallSeam([fixtureSource(.chrome, server: s, dmg: dmg)], installFree: 1000)
+                let full = installApp(.chrome)
+                check("MI45", "volume: too little space where the app goes is disk_full before any download",
+                      full.report?.cause == .disk_full && full.report?.step == .disk && s.hits("/chrome.dmg") == hits, describe(full))
+            }
+        }
+        run("install round1 cleanup") {
+            try withAppServer { s in
+                let dmg = try makeAppImage(.chrome, version: "158.0.1.1")
+                s.set("/chrome.dmg", .init(body: dmg))
+                try writeInstallSeam([fixtureSource(.chrome, server: s, dmg: dmg)])
+                let ref = MacAppInstallRef.ref(.chrome)
+                let killed = installApp(.chrome, env: ["BRIGLIA_PACK_TEST_CRASH": "macapp-mid-cleanup"])
+                let scratchLeft = PackFS.names(in: PackStorePaths.tmpDir).contains { $0.hasPrefix(ref.pin32) }
+                let recordLeft = RuntimeFS.kind(PackStorePaths.pinFile(ref, "attempt.json").path) == .regular
+                let next = installApp(.chrome)
+                check("MI64", "cleanup: a crash after the commit keeps the record until scratch and image state are gone; the next request cleans",
+                      killed.outcome == .failed && scratchLeft && recordLeft && next.outcome == .alreadyPresent
+                        && installLeftovers(.chrome).isEmpty && RuntimeFS.kind(MacAppInstallRef.committed(.chrome).path) == .absent,
+                      "scratch \(scratchLeft) record \(recordLeft) \(describe(next)) \(installLeftovers(.chrome))")
+                PacksFixture.forceRemove(target(.chrome))
+                let gate = group.appendingPathComponent("pause-after-commit")
+                let done = MacAppsResults()
+                Thread.detachNewThread { done.add(self.installApp(.chrome, env: ["BRIGLIA_PACK_TEST_PAUSE": "macapp-after-commit:" + gate.path])) }
+                let reached = waitFor(90) { RuntimeFS.kind(gate.path + ".reached") != .absent }
+                let late = try? PackCancel.request(ref)
+                FileManager.default.createFile(atPath: gate.path, contents: Data())
+                _ = waitFor(90) { done.all.count == 1 }
+                check("MI65", "cleanup: a cancel request after the commit reads already_complete",
+                      reached && late == .alreadyComplete(generation: 0) && done.all.first?.outcome == .installed
+                        && installLeftovers(.chrome).isEmpty, "\(String(describing: late)) \(done.all.first.map(describe) ?? "no result")")
+            }
+        }
+    }
+}
+
+final class MacAppsSaid: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lines: [String] = []
+    func add(_ s: String) { lock.lock(); lines.append(s); lock.unlock() }
+    var all: [String] { lock.lock(); defer { lock.unlock() }; return lines }
 }
 #endif
