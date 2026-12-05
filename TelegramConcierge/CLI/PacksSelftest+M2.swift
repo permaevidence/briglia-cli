@@ -66,7 +66,10 @@ extension PacksHarness {
     if [ "$1" = "-m" ] && [ "$2" = "venv" ]; then
       for a in "$@"; do [ "$a" = "--bogus" ] && { echo "venv: unrecognized arguments: --bogus" >&2; exit 2; }; done
       for d in "$@"; do :; done
-      mkdir -p "$d" && printf 'home = %s\n' "$here/bin" > "$d/pyvenv.cfg"
+      for a in "$@"; do [ "$a" = "--clear" ] && rm -rf "$d"; done
+      # Like CPython: pyvenv.cfg is rewritten, an existing interpreter link is kept.
+      mkdir -p "$d/bin" && printf 'home = %s\n' "$here/bin" > "$d/pyvenv.cfg"
+      [ -e "$d/bin/python" ] || [ -L "$d/bin/python" ] || ln -s "$here/bin/python3.14" "$d/bin/python"
     fi
     exit 0
 
@@ -394,6 +397,10 @@ extension PacksHarness {
                 check("TP42b", "venv: a failed `-m venv` on an existing venv keeps its old base (its pyvenv.cfg) protected, the record keeping both bases",
                       rebuilt.outcome == .installed && bad.status != 0 && keptAfterBad?.cls == .kept && rec?.previous.contains(g1) == true,
                       "\(outcome(rebuilt)) \(bad.status) \(String(describing: keptAfterBad?.cls)) \(String(describing: rec))")
+                let again = try runTool(l, ["-m", "venv", "--without-pip", venv])
+                let keptAfterAgain = PackStore.classify(table: table).first { $0.info.generation == g1.generation && $0.pack == PythonPack.id }
+                check("TP42d", "venv: a recreation without --clear (pyvenv.cfg on the new base, the interpreter link still on the old) keeps the old base",
+                      again.status == 0 && keptAfterAgain?.cls == .kept, "\(again.status) \(String(describing: keptAfterAgain?.cls))")
                 let good = try runTool(l, ["-m", "venv", "--clear", venv])
                 let afterGood = PackStore.classify(table: table).first { $0.info.generation == g1.generation && $0.pack == PythonPack.id }
                 check("TP42c", "venv: once the venv really is on the new base (pyvenv.cfg), the old base is no longer kept for it",
@@ -493,6 +500,21 @@ extension PacksHarness {
                       && PackStore.highestSelectable(ref(PythonPack.id)) != nil, "\(lines) \(leftover)")
             }
         }
+        runShort("m2 python retire needs the marker") {
+            try withServer { s in
+                let fx = try pythonPin(server: s)
+                use([fx.pin])
+                let child = group.appendingPathComponent("briglia", isDirectory: true)
+                try makeLegacyVenv(dataRoot: child)
+                _ = try install(PythonPack.id)
+                chmod(child.path, 0o555)
+                let out = withDataRoot(child) { PythonPack.retireLegacyIfPackReady(table) }
+                chmod(child.path, 0o755)
+                let retired = withDataRoot(child) { PythonPack.legacyRetiredAt() }
+                check("TP52e", "migration: when the setup-intent marker cannot be written durably, the venv is not retired",
+                      { if case .failed = out { return true }; return false }() && retired == nil, "\(out)")
+            }
+        }
         runShort("m2 python legacy not retired") {
             try withServer { s in
                 let fx = try pythonPin(server: s)
@@ -562,5 +584,41 @@ extension PacksHarness {
                       a.state == .failed && owner.jobsStarted == before, "\(a.state) \(owner.jobsStarted) \(before)")
             }
         }
+        run("m2 python setup launcher") {
+            // Setup reports ready only with this binary's executable launcher (round 2).
+            try withServer { s in
+                let fx = try pythonPin(server: s)
+                use([fx.pin])
+                _ = try install(PythonPack.id)
+                let t = table
+                func setup() -> PythonRuntime.Status? {
+                    let sem = DispatchSemaphore(value: 0)
+                    let box = PacksStatusBox()
+                    Task { box.value = await PythonPack.installForSetup(progress: { _ in }, table: t, install: { _, _ in 0 }); sem.signal() }
+                    sem.wait()
+                    return box.value
+                }
+                let bin = RuntimePaths.binDir.appendingPathComponent(PythonPack.command)
+                let first = setup()
+                check("TP66", "setup: ready only after this binary's briglia-python launcher is in place and executable",
+                      { if case .ready = first { return true }; return false }() && access(bin.path, X_OK) == 0
+                      && PythonPack.launcherProblem(PackLaunchers.liveContext(table: t)) == nil, "\(String(describing: first))")
+                chmod(bin.path, 0o600)
+                let second = setup()
+                check("TP67", "setup: an identical launcher that lost its execute bit is rewritten executable",
+                      { if case .ready = second { return true }; return false }() && access(bin.path, X_OK) == 0, "\(String(describing: second))")
+                // A stale launcher (another binary) in a folder setup cannot write.
+                let stale = PackLaunchers.packLauncher(binary: "/nonexistent/briglia", pack: PythonPack.id, command: PythonPack.command, profile: "default", pins: t.digest)
+                try Data(stale.utf8).write(to: bin)
+                chmod(bin.path, 0o700)
+                chmod(RuntimePaths.binDir.path, 0o555)
+                let third = setup()
+                chmod(RuntimePaths.binDir.path, 0o755)
+                check("TP68", "setup: a stale launcher that cannot be replaced fails setup with the reason",
+                      { if case .failed(let w) = third { return w.contains("launcher") }; return false }(), "\(String(describing: third))")
+            }
+        }
     }
 }
+
+final class PacksStatusBox: @unchecked Sendable { var value: PythonRuntime.Status? }
