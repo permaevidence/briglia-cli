@@ -9,7 +9,10 @@ import Foundation
 // control window must contain them, the production window must not.
 
 extension WebKitMatrix {
-    struct LogLine: Equatable { var at: Date; var tag: String; var fromCalibration: Bool }
+    /// `calibrationPid`: the pid of a `dscacheutil` client named on the line.
+    struct LogLine: Equatable { var at: Date; var tag: String; var fromCalibration: Bool; var calibrationPid: Int32? = nil }
+
+    static let pidPattern = try! NSRegularExpression(pattern: #"client pid: ([0-9]+) \(dscacheutil\)"#)
 
     /// The hashed name token: `name hash: <dn:…>` on query-record lines,
     /// `hostname: <private> <dn:…>` on WebKit's getaddrinfo lines.
@@ -27,7 +30,9 @@ extension WebKitMatrix {
             guard line.count > 23, let at = f.date(from: String(line.prefix(23))) else { continue }
             let range = NSRange(line.startIndex..., in: line)
             guard let m = tagPattern.firstMatch(in: line, range: range), let r = Range(m.range(at: 1), in: line) else { continue }
-            out.append(LogLine(at: at, tag: String(line[r]), fromCalibration: line.contains("(dscacheutil)")))
+            var pid: Int32?
+            if let pm = pidPattern.firstMatch(in: line, range: range), let pr = Range(pm.range(at: 1), in: line) { pid = Int32(line[pr]) }
+            out.append(LogLine(at: at, tag: String(line[r]), fromCalibration: line.contains("(dscacheutil)"), calibrationPid: pid))
         }
         return out
     }
@@ -37,9 +42,11 @@ extension WebKitMatrix {
         Set(lines.filter { !$0.fromCalibration && $0.at >= from && $0.at < to }.map(\.tag))
     }
 
-    /// The tag of the calibration lookup made within [from, to).
-    static func calibrationTag(_ lines: [LogLine], from: Date, to: Date) -> String? {
-        lines.first { $0.fromCalibration && $0.at >= from && $0.at < to }?.tag
+    /// The tag of OUR calibration lookup: the `dscacheutil` process Briglia
+    /// launched (its pid), within [from, to). Another process's lookup in
+    /// the same window never counts.
+    static func calibrationTag(_ lines: [LogLine], pid: pid_t, from: Date, to: Date) -> String? {
+        lines.first { $0.calibrationPid == pid && $0.at >= from && $0.at < to }?.tag
     }
 
     static func dnsCases(root: URL, helper: String) -> [WebKitMatrixCase] {
@@ -62,17 +69,18 @@ extension WebKitMatrix {
         Thread.sleep(forTimeInterval: 1.1)
         let t2 = Date()
         Thread.sleep(forTimeInterval: 1.1)
-        lookup(nameHost)
+        let namePid = lookup(nameHost)
         Thread.sleep(forTimeInterval: 1.1)
         let t3 = Date()
         Thread.sleep(forTimeInterval: 1.1)
-        lookup(hintHost)
+        let hintPid = lookup(hintHost)
         Thread.sleep(forTimeInterval: 1.1)
         let t4 = Date()
         guard c.ok, p.ok else { return fail("a helper run did not complete") }
         guard let text = logShow(from: t0.addingTimeInterval(-1), to: t4.addingTimeInterval(2)) else { return fail("mDNSResponder log unreadable (inconclusive)") }
         let lines = parseLog(text)
-        guard let nameTag = calibrationTag(lines, from: t2, to: t3), let hintTag = calibrationTag(lines, from: t3, to: t4.addingTimeInterval(2)) else {
+        guard let namePid, let hintPid, let nameTag = calibrationTag(lines, pid: namePid, from: t2, to: t3),
+              let hintTag = calibrationTag(lines, pid: hintPid, from: t3, to: t4.addingTimeInterval(2)) else {
             return fail("calibration lookups not seen in the log (inconclusive)")
         }
         let control = tags(lines, from: t0, to: t1), production = tags(lines, from: t1, to: t2)
@@ -85,31 +93,21 @@ extension WebKitMatrix {
         return [one("dns-name", nameTag), one("dns-prefetch", hintTag)]
     }
 
-    static func lookup(_ host: String) {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/dscacheutil")
-        p.arguments = ["-q", "host", "-a", "name", host]
-        p.standardOutput = FileHandle.nullDevice
-        p.standardError = FileHandle.nullDevice
-        if (try? p.run()) != nil { p.waitUntilExit() }
+    /// One `dscacheutil` lookup (10 s deadline); its pid, or nil.
+    static func lookup(_ host: String) -> pid_t? {
+        MatrixTool.run("/usr/bin/dscacheutil", ["-q", "host", "-a", "name", host], deadline: 10).map(\.pid)
     }
 
-    /// `/usr/bin/log` (never a shell builtin), compact style, mDNSResponder only.
+    /// `/usr/bin/log` (never a shell builtin), compact style, mDNSResponder
+    /// only, 30 s deadline.
     static func logShow(from: Date, to: Date) -> String? {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/log")
-        p.arguments = ["show", "--start", f.string(from: from), "--end", f.string(from: to),
-                       "--predicate", #"process == "mDNSResponder""#, "--style", "compact"]
-        let out = Pipe()
-        p.standardOutput = out
-        p.standardError = FileHandle.nullDevice
-        guard (try? p.run()) != nil else { return nil }
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        return p.terminationStatus == 0 ? String(decoding: data, as: UTF8.self) : nil
+        guard let r = MatrixTool.run("/usr/bin/log", ["show", "--start", f.string(from: from), "--end", f.string(from: to),
+                                                     "--predicate", #"process == "mDNSResponder""#, "--style", "compact"],
+                                     deadline: 30), r.status == 0 else { return nil }
+        return r.output
     }
 }
 #endif

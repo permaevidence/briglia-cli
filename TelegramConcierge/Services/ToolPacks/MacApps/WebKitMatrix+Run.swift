@@ -37,7 +37,8 @@ extension WebKitMatrix {
     static func run(build: String, env: Environment, helper: String) -> WebKitMatrixRecord {
         var cases: [WebKitMatrixCase] = []
         var problems = env.problems
-        var prefetch: WebKitPrefetchDetermination?
+        var prefetch: [WebKitPrefetchDetermination] = []
+        var withRules: [String: String] = [:]
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("briglia-webkit-matrix-\(UUID().uuidString)", isDirectory: true)
         do { try PrivateStorage.ensureDirectory(root) } catch { problems.append("scratch folder: \(error)") }
         defer { ChromeHTMLPDF.removeRunFolder(root) }
@@ -46,7 +47,8 @@ extension WebKitMatrix {
                 switch destination(d, root: root, helper: helper) {
                 case .success(let r):
                     cases += r.cases
-                    if prefetch == nil || r.prefetch?.controlFired == true { prefetch = r.prefetch }
+                    if let pf = r.prefetch { prefetch.append(pf) }
+                    withRules[d] = r.withRules
                 case .failure(let why): problems.append("\(d): \(why)")
                 }
             }
@@ -55,7 +57,8 @@ extension WebKitMatrix {
         }
         let admitted = problems.isEmpty && !cases.isEmpty && cases.allSatisfy(\.covered)
         return WebKitMatrixRecord(build: build, isolationConfigId: WebKitIsolation.isolationConfigId, network: env.fingerprint,
-                                  admitted: admitted, cases: cases, prefetch: prefetch, problems: problems, at: Date())
+                                  admitted: admitted, cases: cases, prefetch: prefetch, javaScriptWithRules: withRules,
+                                  problems: problems, at: Date())
     }
 
     struct HelperRun { var ok: Bool; var json: [String: Any] }
@@ -89,7 +92,7 @@ extension WebKitMatrix {
     }
 
     static func destination(_ d: String, root: URL, helper: String)
-        -> Result<(cases: [WebKitMatrixCase], prefetch: WebKitPrefetchDetermination?), MatrixError> {
+        -> Result<(cases: [WebKitMatrixCase], prefetch: WebKitPrefetchDetermination?, withRules: String), MatrixError> {
         let main: LoopbackCanary, pre: LoopbackCanary
         do { main = try LoopbackCanary(host: d); pre = try LoopbackCanary(host: d) } catch {
             return .failure(MatrixError("canary unavailable: \(error)"))
@@ -97,14 +100,19 @@ extension WebKitMatrix {
         defer { main.stop(); pre.stop() }
         let page = root.appendingPathComponent("page-\(UUID().uuidString).html")
         do {
-            try PrivateStorage.writeAtomically(Data(self.page(origin: main.origin, preconnectOrigin: pre.origin,
-                                                              udp: (d, main.udpPort)).utf8), to: page, mode: 0o600)
+            try PrivateStorage.writeAtomically(Data(self.page(origin: main.origin, preconnectOrigin: pre.origin, udp: (d, main.udpPort),
+                                                              hostnameOrigin: d == "127.0.0.1" ? "http://localhost:\(main.tcpPort)" : nil).utf8),
+                                               to: page, mode: 0o600)
         } catch { return .failure(MatrixError("cannot write the page: \(error)")) }
         let c = observe(main, pre, helperRun(helper, page: page, root: root, variant: "control"))
         let n = observe(main, pre, helperRun(helper, page: page, root: root, variant: "control-nojs"))
         let p = observe(main, pre, helperRun(helper, page: page, root: root, variant: "production"))
-        let r = evaluate(destination: d, control: c, noJS: n, production: p)
-        return .success((r.cases, r.prefetch))
+        // Recorded, not judged: page JavaScript on with the rule list on (§27.3).
+        let j = observe(main, pre, helperRun(helper, page: page, root: root, variant: "rules-js"))
+        let withRules = j.helperOK ? "TCP \(j.tcpAccepts), UDP \(j.udpPackets), preconnect \(j.preconnectAccepts), paths \(j.paths.sorted())"
+                                   : "run did not complete"
+        let r = evaluate(destination: d, control: c, noJS: n, production: p, hostnameCase: d == "127.0.0.1")
+        return .success((r.cases, r.prefetch, withRules))
     }
 
     struct MatrixError: Error, CustomStringConvertible { let description: String; init(_ d: String) { description = d } }

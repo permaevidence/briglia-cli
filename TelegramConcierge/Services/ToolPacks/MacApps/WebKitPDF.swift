@@ -84,7 +84,8 @@ enum WebKitPDFHelper {
     /// `control` = rule list off, page JavaScript on, every navigation
     /// allowed, WebKit's prefetch feature switches on and an icon-loading
     /// delegate set; `control-nojs` = the same with page JavaScript off.
-    enum Variant: String { case production, control, controlNoJS = "control-nojs" }
+    /// `rules-js` = production with page JavaScript on (recorded by the matrix).
+    enum Variant: String { case production, control, controlNoJS = "control-nojs", rulesJS = "rules-js" }
 
     struct Args {
         var input: URL; var output: URL; var paper: String; var runDir: URL
@@ -169,7 +170,7 @@ final class WebKitPDFJob: NSObject, WKNavigationDelegate {
             store.proxyConfigurations = [ProxyConfiguration(httpCONNECTProxy: .hostPort(host: NWEndpoint.Host(p.host), port: port))]
         }
         cfg.websiteDataStore = store
-        cfg.defaultWebpagePreferences.allowsContentJavaScript = args.variant == .control
+        cfg.defaultWebpagePreferences.allowsContentJavaScript = args.variant == .control || args.variant == .rulesJS
         cfg.userContentController.addUserScript(WKUserScript(source: WebKitIsolation.injectionScript,
                                                              injectionTime: .atDocumentEnd, forMainFrameOnly: false))
         return cfg
@@ -199,12 +200,13 @@ final class WebKitPDFJob: NSObject, WKNavigationDelegate {
 
     func start() {
         let cfg = Self.configuration(args)
-        if args.variant != .production { enableControlFeatures(cfg) }
+        let isControl = args.variant == .control || args.variant == .controlNoJS
+        if isControl { enableControlFeatures(cfg) }
         let open = { [self] in
             let frame = NSRect(x: 0, y: 0, width: 794, height: 1123)
             let wv = WKWebView(frame: frame, configuration: cfg)
             wv.navigationDelegate = self
-            if args.variant != .production {
+            if isControl {
                 let sel = NSSelectorFromString("_setIconLoadingDelegate:")
                 if wv.responds(to: sel) { wv.perform(sel, with: iconDelegate); iconDelegate.installed = true }
             }
@@ -215,7 +217,7 @@ final class WebKitPDFJob: NSObject, WKNavigationDelegate {
             self.window = win
             wv.loadFileURL(args.input, allowingReadAccessTo: args.input.deletingLastPathComponent())
         }
-        guard args.variant == .production else { open(); return }
+        guard !isControl else { open(); return }
         let store = WKContentRuleListStore(url: args.runDir.appendingPathComponent("rules", isDirectory: true))
         guard let store else { WebKitPDFHelper.emit(["ok": false, "cause": "rules_store_unavailable"], exit: 6) }
         store.compileContentRuleList(forIdentifier: "briglia-block-all", encodedContentRuleList: WebKitIsolation.rules) { list, err in
@@ -231,7 +233,8 @@ final class WebKitPDFJob: NSObject, WKNavigationDelegate {
     /// everything, so the iframe case can fire).
     func webView(_ w: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         let u = action.request.url
-        decisionHandler(args.variant != .production || u?.isFileURL == true || u?.scheme == "about" ? .allow : .cancel)
+        let isControl = args.variant == .control || args.variant == .controlNoJS
+        decisionHandler(isControl || u?.isFileURL == true || u?.scheme == "about" ? .allow : .cancel)
     }
 
     func webView(_ w: WKWebView, didFail n: WKNavigation!, withError e: Error) {
@@ -273,7 +276,7 @@ final class WebKitPDFJob: NSObject, WKNavigationDelegate {
         }
         var out: [String: Any] = ["ok": true, "pages": pages, "isolationConfigId": WebKitIsolation.isolationConfigId,
                                   "variant": args.variant.rawValue]
-        if args.variant != .production {
+        if args.variant == .control || args.variant == .controlNoJS {
             out["features"] = featureState
             out["iconDelegate"] = iconDelegate.installed
         }

@@ -22,11 +22,12 @@ struct WebKitMatrixCase: Codable, Equatable, Sendable {
     var reason: String
 }
 
+/// What the prefetch control showed at one destination: the feature
+/// switches as read back after setting, and whether it fired (v7.6: it must).
 struct WebKitPrefetchDetermination: Codable, Equatable, Sendable {
-    /// Feature switch names → value read back after setting, per control run.
+    var destination: String
     var features: [String: Bool]
     var controlFired: Bool
-    var reasons: [String]
 }
 
 struct WebKitMatrixRecord: Codable, Equatable, Sendable {
@@ -35,7 +36,10 @@ struct WebKitMatrixRecord: Codable, Equatable, Sendable {
     var network: String
     var admitted: Bool
     var cases: [WebKitMatrixCase]
-    var prefetch: WebKitPrefetchDetermination?
+    var prefetch: [WebKitPrefetchDetermination]
+    /// §27.3: the page JavaScript on + rule list on run, recorded per
+    /// destination (informational; production runs with JavaScript off).
+    var javaScriptWithRules: [String: String]
     var problems: [String]
     var at: Date
 }
@@ -68,8 +72,9 @@ enum WebKitMatrix {
 
     /// Explicit `http(s)` targets only: a scheme-relative URL would inherit
     /// `file:` and test nothing (§27.3).
-    static func page(origin: String, preconnectOrigin: String, udp: (host: String, port: UInt16)) -> String {
+    static func page(origin: String, preconnectOrigin: String, udp: (host: String, port: UInt16), hostnameOrigin: String? = nil) -> String {
         let o = origin
+        let byName = hostnameOrigin.map { #"<img src="\#($0)/host.png">"# } ?? ""
         let stunHost = udp.host.contains(":") ? "[\(udp.host)]" : udp.host
         return """
         <!doctype html><html><head><meta charset="utf-8">
@@ -78,7 +83,7 @@ enum WebKitMatrix {
         <link rel="preconnect" href="\(preconnectOrigin)">
         <style>@import url("\(o)/imp.css"); @font-face { font-family: C; src: url("\(o)/font.woff") }
         body { background: url("\(o)/bg.png"); font-family: C }</style></head>
-        <body><p>Briglia isolation matrix</p><img src="\(o)/img.png"><img src="\(o)/redir.png">
+        <body><p>Briglia isolation matrix</p><img src="\(o)/img.png"><img src="\(o)/redir.png">\(byName)
         <iframe src="\(o)/frame"></iframe><object data="\(o)/obj"></object>
         <script>
         try { fetch("\(o)/fetch").catch(function(){}); } catch (e) {}
@@ -97,7 +102,8 @@ enum WebKitMatrix {
 
     /// One destination's cases from its three runs.
     static func evaluate(destination d: String, control c: WebKitMatrixObservation, noJS n: WebKitMatrixObservation,
-                        production p: WebKitMatrixObservation) -> (cases: [WebKitMatrixCase], prefetch: WebKitPrefetchDetermination?) {
+                        production p: WebKitMatrixObservation, hostnameCase: Bool = false)
+        -> (cases: [WebKitMatrixCase], prefetch: WebKitPrefetchDetermination?) {
         var out: [WebKitMatrixCase] = []
         func add(_ id: String, _ covered: Bool, _ reason: String) {
             out.append(WebKitMatrixCase(id: id, destination: d, covered: covered, reason: reason))
@@ -124,24 +130,21 @@ enum WebKitMatrix {
         let icon = c.iconDelegate && c.paths.contains("/fav.ico")
         add("favicon", icon, icon ? "control with an icon-loading delegate fired; production has none and is silent"
             : c.iconDelegate ? "control did not fire (inconclusive)" : "icon-loading delegate unavailable in the control (inconclusive)")
-        // §29: link prefetch.
-        let fired = c.paths.contains("/prefetch") || n.paths.contains("/prefetch")
-        let switches = c.features
-        var reasons: [String] = []
-        let covered: Bool
-        if fired {
-            covered = true
-            reasons = ["the control fired, so the normal rule applies: production must be (and was checked) silent"]
-        } else if !switches.isEmpty, Set(switches.keys) == WebKitIsolation.prefetchFeatures, switches.values.allSatisfy({ $0 }) {
-            covered = true
-            reasons = ["(a) positive control with the prefetch feature switches enabled (\(switches.keys.sorted().joined(separator: ", "))) sent nothing: this build does not perform link prefetch",
-                       "(b) production runs with the block-all rule list, a non-persistent store and page JavaScript off; every other subresource control fired and was blocked in the same run"]
-        } else {
-            covered = false
-            reasons = ["the prefetch feature switches could not be set and read back (\(switches)): inconclusive"]
+        if hostnameCase {
+            let ok = c.paths.contains("/host.png")
+            add("image-hostname", ok, ok ? "control fetched an image by host name; production silent" : "control did not fire (inconclusive)")
         }
-        add("prefetch", covered, reasons.joined(separator: "; "))
-        return (out, WebKitPrefetchDetermination(features: switches, controlFired: fired, reasons: reasons))
+        // §29 (v7.6): link prefetch follows the normal rule, and its control
+        // counts only with both feature switches read back as on.
+        let switches = c.features
+        let switchesOn = !switches.isEmpty && Set(switches.keys) == WebKitIsolation.prefetchFeatures && switches.values.allSatisfy { $0 }
+        let fired = c.paths.contains("/prefetch")
+        let prefetchOK = switchesOn && fired
+        add("prefetch", prefetchOK,
+            prefetchOK ? "control (feature switches read back on) fired; production silent"
+            : !switchesOn ? "the prefetch feature switches were not set and read back as on (\(switches)): no admission"
+            : "control did not fire: this build is not admitted (v7.6, no fallback)")
+        return (out, WebKitPrefetchDetermination(destination: d, features: switches, controlFired: fired))
     }
 
     // MARK: Network environment (§27.3 address families, cache key)
@@ -194,25 +197,37 @@ enum WebKitMatrix {
     }
 
     /// `route -n get <family> default`. Its exit status is 0 even when it
-    /// prints "not in table", so the answer is read from the output: a route
-    /// exists only when an `interface:` line comes back. Anything else that
-    /// is not a clean "not in table" counts as a route (fail closed).
+    /// prints "not in table", so the answer is read from the output: no route
+    /// only for exactly that diagnostic; a route for an `interface:` line and
+    /// for anything else (fail closed), including a timeout.
     static func hasDefaultRoute(_ family: String) -> Bool {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/sbin/route")
-        p.arguments = ["-n", "get", family, "default"]
-        let out = Pipe()
-        p.standardOutput = out
-        p.standardError = out
-        guard (try? p.run()) != nil else { return true }
-        let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        p.waitUntilExit()
-        return routeOutputMeansRoute(text)
+        guard let r = MatrixTool.run("/sbin/route", ["-n", "get", family, "default"], deadline: 5, mergeStderr: true) else { return true }
+        return routeOutputMeansRoute(r.output)
     }
+
+    static let noRouteDiagnostic = "route: writing to routing socket: not in table"
 
     static func routeOutputMeansRoute(_ text: String) -> Bool {
         if text.contains("interface:") { return true }
-        return !text.contains("not in table")
+        return text.trimmingCharacters(in: .whitespacesAndNewlines) != noRouteDiagnostic
+    }
+}
+
+/// The matrix's own short commands (`route`, `dscacheutil`, `log show`),
+/// each bounded by a deadline (process group stopped at the deadline: nil).
+enum MatrixTool {
+    struct Output { var status: Int32; var output: String; var pid: pid_t }
+
+    static func run(_ exe: String, _ args: [String], deadline: TimeInterval, mergeStderr: Bool = false) -> Output? {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("briglia-matrix-tool-\(UUID().uuidString)", isDirectory: true)
+        guard (try? PrivateStorage.ensureDirectory(dir)) != nil else { return nil }
+        defer { ChromeHTMLPDF.removeRunFolder(dir) }
+        var pid: pid_t = 0
+        let r = GroupProcess.run(exe, args, env: ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "C"], cwd: dir.path,
+                                 deadline: deadline, outputDir: dir, verify: { pid = $0; return nil })
+        guard case .exited(let status) = r.end else { return nil }
+        let text = String(decoding: r.stdout + (mergeStderr ? r.stderr : Data()), as: UTF8.self)
+        return Output(status: status, output: text, pid: pid)
     }
 }
 #endif
