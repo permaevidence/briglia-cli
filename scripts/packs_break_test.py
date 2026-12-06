@@ -755,6 +755,13 @@ MUTATIONS = [
      [("        if o.start == 0 { return true }\n", "")]),
     ("P459", "the sudo shim classifies its own arguments, not the wrapped tool's", "TO46", "m5b test shims", TTS,
      [('              */brew|brew|*/apt-get|apt-get|*/apt|apt|*/dnf|dnf|*/pacman|pacman) tool=$(basename "$a") ;;\n', "")]),
+    # --- M5b round 5 (Codex r4) ---
+    ("P460", "a denied pid probe with an unreadable start time counts the owner gone", "TO55", "m5b run folders", ORF,
+     [("        guard let live = startTime(o.pid) else { return true }\n", "        guard let live = startTime(o.pid) else { return probe(o.pid) == 0 }\n")]),
+    ("P461", "a font named but not embedded counts as embedded", "TO22", "m5b output checks", OPD,
+     [("            if let stream = bodies[key], streamBytes(stream) > 0 { return true }\n", "            _ = key; return true\n")]),
+    ("P462", "the shims read -s as a simulation for every tool (brew install -s is a source build)", "TO46", "m5b test shims", TTS,
+     [('            -s|--simulate|--just-print|--no-act|--recon) case "$tool" in apt|apt-get) sim=yes ;; esac ;;\n', '            -s|--simulate|--just-print|--no-act|--recon) sim=yes ;;\n')]),
 ]
 
 
