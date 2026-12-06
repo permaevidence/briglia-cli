@@ -128,6 +128,9 @@ actor MacAppInstallOwner {
     /// Starts (or joins) the install of `app` for a task that needs it.
     func ensure(_ app: MacAppID, reason: String) async -> MacAppInstallResult {
         #if os(macOS)
+        // Any start or join consumes a pending background prefetch of this
+        // app (plan §33.3 item 4): a failed attempt is never retried by it.
+        MacAppPrefetch.shared.consume(app)
         if let running = inFlight[app] { return await running.value }
         if let sel = MacAppDetector.cached(app).selected {
             return MacAppInstallResult(outcome: .alreadyPresent, app: app.rawValue, path: sel.bundle, version: sel.version)

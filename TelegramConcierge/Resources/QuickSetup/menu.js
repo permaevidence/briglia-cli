@@ -1779,7 +1779,7 @@
       out.push(h('ul', { class: 'checks' }, (t.missing || []).map(function (m) {
         return h('li', { class: 'bad' }, [h('span', { class: 'ic', text: '!' }), h('div', {}, [h('div', { class: 't', text: m }), h('div', { class: 'd', text: T('not installed yet', 'non ancora installato') })])]);
       })));
-      out.push(h('p', { class: 'small', text: T('Installing takes 10–20 minutes the first time (LibreOffice is large).', 'La prima installazione richiede 10–20 minuti (LibreOffice è grande).') + (mac ? '' : T(' You may be asked for your password in the terminal.', ' Potrebbe esserti chiesta la password nel terminale.')) }));
+      out.push(h('p', { class: 'small', text: T('Installing takes a few minutes the first time; LibreOffice and the PDF printer install when first needed.', 'La prima installazione richiede qualche minuto; LibreOffice e la stampante PDF si installano al primo uso.') + (mac ? '' : T(' You may be asked for your password in the terminal.', ' Potrebbe esserti chiesta la password nel terminale.')) }));
       if (t.lines && t.lines.length) out.push(h('details', {}, [h('summary', { text: T('Last output', 'Ultimo output') }), h('div', { class: 'log', text: t.lines.slice(-40).join('\n') })]));
       out.push(h('div', { class: 'actions' }, [h('button', { class: 'btn primary', type: 'button', disabled: inflight > 0, onclick: function () { act('tools_install', {}, 'tools'); } }, [T('Install what’s missing', 'Installa ciò che manca')]),
         h('button', { class: 'btn ghost', type: 'button', onclick: function () { act('recheck', {}, 'tools'); } }, [T('Check again', 'Ricontrolla')])]));

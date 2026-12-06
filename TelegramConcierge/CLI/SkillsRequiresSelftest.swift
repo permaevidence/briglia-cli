@@ -403,6 +403,18 @@ final class SkillsRequiresHarness: @unchecked Sendable {
         s = S(); s.valid = true; p = make(s)
         p.request(.libreoffice)
         check("SR69f", "a valid app is never marked pending", p.pendingApps.isEmpty && s.starts == 0)
+        // Round-3 point 2: a failed attempt is not retried by later ticks (either trigger).
+        s = S(); p = make(s)
+        p.request(.libreoffice)
+        s.constrained = false; p.tick()                 // prefetch trigger: one attempt...
+        s.inFlight = false                              // ...which fails (app still absent)
+        p.tick(); p.tick()
+        check("SR69g", "prefetch start, failure, two more ticks → one attempt only", s.starts == 1 && s.downloads == 1)
+        s = S(); p = make(s)
+        p.request(.libreoffice)                         // pending on an expensive network
+        p.consume(.libreoffice)                         // a conversion's ensure started (and later failed)
+        s.constrained = false; p.tick(); p.tick()
+        check("SR69h", "conversion start consumes the pending entry → later ticks start nothing", s.starts == 0 && p.pendingApps.isEmpty)
     }
 
     // MARK: doctor (§33.6)

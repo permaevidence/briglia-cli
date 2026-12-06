@@ -10,6 +10,9 @@ import Foundation
 // explicit conversion meanwhile installs on any network through
 // `macapp_request`; the prefetch then joins that install (`ensure` joins a
 // running one), so either trigger gives one download and one announcement.
+// A pending entry is consumed when any install of the app starts or is joined
+// (`MacAppInstallOwner.ensure` calls `consume`), so a failed attempt is never
+// retried by a later tick; the timer stops when nothing is pending.
 
 final class MacAppPrefetch: @unchecked Sendable {
     static let shared = MacAppPrefetch()
@@ -63,6 +66,11 @@ final class MacAppPrefetch: @unchecked Sendable {
         for app in toStart { hooks.start(app) }
         scheduleIfPending()
     }
+
+    /// The install owner started or joined an install of `app`: the pending
+    /// request is satisfied (also when that attempt later fails; the
+    /// conversion path reports failures, §32.5).
+    func consume(_ app: MacAppID) { drop(app) }
 
     private func drop(_ app: MacAppID) {
         lock.lock(); pending.remove(app); lock.unlock()
