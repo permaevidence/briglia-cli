@@ -91,13 +91,21 @@ struct OfficeRunFolder {
         return Owner(pid: pid, start: start)
     }
 
+    /// Gone only when proven: no such process (ESRCH) or a different start
+    /// time for that pid. A denied probe (EPERM) or an unreadable start
+    /// time is not proof (Codex implementation review r4; the same rule as
+    /// RuntimeProcessIdentity.ownerGone).
     static func ownerAlive(_ o: Owner) -> Bool {
-        if kill(o.pid, 0) != 0 && errno == ESRCH { return false }
+        ownerAlive(o, probe: { kill($0, 0) == 0 ? 0 : errno }, startTime: { RuntimeProcessIdentity.startTime(pid: $0) })
+    }
+
+    static func ownerAlive(_ o: Owner, probe: (Int32) -> Int32, startTime: (Int32) -> UInt64?) -> Bool {
+        if probe(o.pid) == ESRCH { return false }
         // A folder named without a start time (the lookup failed when it was
         // made) cannot be told from a reused pid: while the pid exists, its
         // owner counts as alive (Codex implementation review r3).
         if o.start == 0 { return true }
-        guard let live = RuntimeProcessIdentity.startTime(pid: o.pid) else { return kill(o.pid, 0) == 0 }
+        guard let live = startTime(o.pid) else { return true }
         return live == o.start
     }
 

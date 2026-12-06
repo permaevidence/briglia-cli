@@ -32,12 +32,43 @@ enum OfficePDF {
         return n > 0 ? n : nil
     }
 
-    /// The PDF embeds a font of `family` (a subset `ABCDEF+Inter-Regular`
-    /// or the full `/Inter-Regular` name).
+    /// The PDF really embeds a font of `family`: a font descriptor whose
+    /// /FontName is `family…` (or a subset `ABCDEF+family…`) and whose
+    /// /FontFile, /FontFile2 or /FontFile3 names an object that is a
+    /// non-empty stream. A font named but not embedded does not count (Codex
+    /// implementation review r4). Descriptors inside compressed object
+    /// streams are not read, so such a file does not count either: the
+    /// self-test then fails rather than vouching blindly.
     static func embedsFont(_ d: Data, family: String) -> Bool {
-        let text = String(decoding: d, as: UTF8.self)
-        return text.contains("+\(family)") || text.contains("/FontName /\(family)") || text.contains("/FontName/\(family)")
-            || text.contains("/BaseFont /\(family)") || text.contains("/BaseFont/\(family)")
+        let text = String(decoding: d, as: Unicode.ISO8859_1.self)
+        let ns = text as NSString
+        guard let objRE = try? NSRegularExpression(pattern: #"(?<![0-9])(\d+)\s+(\d+)\s+obj\b(.*?)\bendobj"#, options: [.dotMatchesLineSeparators]) else { return false }
+        var bodies: [String: String] = [:]
+        for m in objRE.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
+            bodies["\(ns.substring(with: m.range(at: 1))) \(ns.substring(with: m.range(at: 2)))"] = ns.substring(with: m.range(at: 3))
+        }
+        let fam = NSRegularExpression.escapedPattern(for: family)
+        guard let nameRE = try? NSRegularExpression(pattern: #"/FontName\s*/(?:[A-Z]{6}\+)?"# + fam + #"(?:[^\s/<>\[\]()]*)"#),
+              let fileRE = try? NSRegularExpression(pattern: #"/FontFile[23]?\s+(\d+)\s+(\d+)\s+R"#),
+              let typeRE = try? NSRegularExpression(pattern: #"/Type\s*/FontDescriptor\b"#) else { return false }
+        for body in bodies.values {
+            let b = body as NSString, r = NSRange(location: 0, length: b.length)
+            guard typeRE.firstMatch(in: body, range: r) != nil, nameRE.firstMatch(in: body, range: r) != nil,
+                  let f = fileRE.firstMatch(in: body, range: r) else { continue }
+            let key = "\(b.substring(with: f.range(at: 1))) \(b.substring(with: f.range(at: 2)))"
+            if let stream = bodies[key], streamBytes(stream) > 0 { return true }
+        }
+        return false
+    }
+
+    /// Bytes between `stream` and `endstream` in an object body (0 when
+    /// it is not a stream).
+    static func streamBytes(_ body: String) -> Int {
+        guard let s = body.range(of: "stream"), let e = body.range(of: "endstream", options: .backwards), s.upperBound <= e.lowerBound else { return 0 }
+        var start = s.upperBound
+        if body[start...].hasPrefix("\r\n") { start = body.index(start, offsetBy: 2) } else if body[start...].hasPrefix("\n") { start = body.index(after: start) }
+        guard start <= e.lowerBound else { return 0 }
+        return body[start..<e.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines).utf16.count
     }
 
     /// ZIP-based formats (OOXML, ODF) start with a local file header.
