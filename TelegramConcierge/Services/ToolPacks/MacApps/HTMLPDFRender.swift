@@ -64,6 +64,9 @@ struct HTMLPDFFacts: Equatable {
         /// A refusal with no fallback anywhere (Linux libraries or sandbox,
         /// no assistant to install the pack).
         case blocked(HTMLPDFFailure)
+        /// The command was asked to stop during admission (the isolation
+        /// self-test): never a fallback.
+        case cancelled
     }
     var pack: Pack
     var webkitBuild: String?
@@ -100,6 +103,7 @@ enum HTMLPDFRender {
         case .ready(let e): return .pack(e)
         case .installing(let s): return .installing(s)
         case .blocked(let failure): return .refuse(reason: nil, failure)
+        case .cancelled: return .refuse(reason: nil, HTMLPDFFailure(error: "cancelled"))
         case .unusable(let why, let failure):
             #if os(macOS)
             guard f.webkitAdmitted else {
@@ -127,7 +131,13 @@ enum HTMLPDFRender {
         // Development builds only: a stand-in engine for the process-level
         // cancellation test (inert in release builds; PacksSelftest.seamKeys).
         if let exe = PackSeams.env("BRIGLIA_PACK_TEST_HTMLPDF_ENGINE") {
-            return (.ready(HTMLPDFEngine(executable: exe, version: "test", generation: "test", digest: "test", fontsDir: nil, fontsConf: nil)), nil)
+            let e = HTMLPDFEngine(executable: exe, version: "test", generation: exe, digest: "test", fontsDir: nil, fontsConf: nil)
+            switch HTMLPDFIsolationSelfTest.admit(e) {
+            case .passed: return (.ready(e), nil)
+            case .cancelled: return (.cancelled, nil)
+            case .blocked(let f): return (.blocked(f), nil)
+            case .failed(let why): return (.unusable(reason: "isolation self-test: \(why)", failure: HTMLPDFFailure(error: "render_isolation_unavailable", cause: "selftest_failed", detail: why)), nil)
+            }
         }
         guard let platform = table.platform, let pin = table.pin(pack), let pp = pin.platform(platform), pp.provider == .private else {
             return (.unusable(reason: "Briglia's PDF engine is not available on this computer",
@@ -156,6 +166,7 @@ enum HTMLPDFRender {
                                            fontsDir: fonts, fontsConf: fonts.map { $0 + "/fonts.conf" })
                 switch HTMLPDFIsolationSelfTest.admit(engine) {
                 case .passed: return (.ready(engine), lease)
+                case .cancelled: lease.release(); return (.cancelled, nil)
                 case .blocked(let f): lease.release(); return (.blocked(f), nil)
                 case .failed(let why): lease.release()
                     return (.unusable(reason: "Briglia's PDF engine failed its isolation self-test: \(why)",
@@ -237,7 +248,7 @@ enum HTMLPDFRender {
         // review, P2): checked before the engine is chosen.
         guard let content = FileManager.default.contents(atPath: input.path) else { return fail("bad_request", "input_missing", input.path) }
         if let why = HTMLPrintCopy.check(content) {
-            var r = fail("bad_request", why.rawValue, refusalDetail(why))
+            var r = why == .cancelled ? fail("cancelled") : fail("bad_request", why.rawValue, refusalDetail(why))
             r.at = Date()
             return r
         }
@@ -249,6 +260,10 @@ enum HTMLPDFRender {
             facts = HTMLPDFFacts(pack: p, webkitBuild: nil, webkitAdmitted: false)
         }
         defer { lease?.release() }
+        // Cancelled while the engine was admitted (round-2 review, P2): no
+        // other engine and no admission matrix starts.
+        if case .cancelled = facts.pack { return fail("cancelled") }
+        if GroupProcess.cancelRequested { return fail("cancelled") }
         #if os(macOS)
         if given == nil, case .unusable = facts.pack {
             // The local WebKit matrix (§27.3 (b)) only when WebKit would be used.
@@ -301,6 +316,7 @@ enum HTMLPDFRender {
         #endif
         switch HeadlessShellPDF.printPage(executable: e.executable, input: input, output: staged, paper: paper,
                                           fontsDir: e.fontsDir, fontsConf: e.fontsConf, part2: part2) {
+        case .refused(.cancelled): r.error = "cancelled"
         case .refused(let why): r.error = "bad_request"; r.cause = why.rawValue; r.detail = refusalDetail(why)
         case .folderNotWritable(let d): r.error = "bad_request"; r.cause = "input_folder_not_writable"; r.detail = d
         case .inputUnreadable(let d): r.error = "bad_request"; r.cause = "input_missing"; r.detail = d
@@ -326,8 +342,12 @@ enum HTMLPDFRender {
     }
 
     static func refusalDetail(_ why: HTMLPrintCopy.Refusal) -> String {
-        why == .encoding ? "save the page as UTF-8 (and declare no other encoding)"
-            : "remove <meta http-equiv> tags other than content-type, content-language, x-ua-compatible, content-security-policy and default-style"
+        switch why {
+        case .encoding: return "save the page as UTF-8 (and declare no other encoding)"
+        case .metaRefresh: return "remove <meta http-equiv> tags other than content-type, content-language, x-ua-compatible, content-security-policy and default-style"
+        case .metaTooComplex: return "the page has too many unterminated <meta fragments to check; remove them"
+        case .cancelled: return "cancelled"
+        }
     }
 
     static func isDirectory(_ path: String) -> Bool {

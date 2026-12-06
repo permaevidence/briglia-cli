@@ -30,6 +30,8 @@ struct HTMLPDFSelfTestRecord: Codable, Equatable, Sendable {
 enum HTMLPDFIsolationSelfTest {
     enum Admission: Equatable {
         case passed
+        /// The command was asked to stop during the test (round-2 review).
+        case cancelled
         /// Linux libraries or sandbox: a refusal with the exact command.
         case blocked(HTMLPDFFailure)
         case failed(String)
@@ -58,6 +60,7 @@ enum HTMLPDFIsolationSelfTest {
         case .leaked(let tcp, let udp): return .failed("traffic left the engine (tcp \(tcp), udp \(udp))")
         case .inconclusive(let why): return .failed("could not run (\(why))")
         case .blocked(let f): return .blocked(f)
+        case .cancelled: return .cancelled
         }
     }
 
@@ -66,6 +69,7 @@ enum HTMLPDFIsolationSelfTest {
         case leaked(tcp: Int, udp: Int)
         case inconclusive(String)
         case blocked(HTMLPDFFailure)
+        case cancelled
     }
 
     static func page(tcp: UInt16, udp: UInt16) -> String {
@@ -103,10 +107,12 @@ enum HTMLPDFIsolationSelfTest {
             return (canary.counts, out)
         }
         let (prod, prodOut) = once(true, "production.pdf")
+        if prodOut == .done(.cancelled) || prodOut == .refused(.cancelled) || GroupProcess.cancelRequested { return .cancelled }
         if case .done(let o) = prodOut, let f = blocking(o) { return .blocked(f) }
         guard case .done(.pdf) = prodOut else { return .inconclusive("the production run did not print: \(prodOut)") }
         if prod.tcpAccepts > 0 || prod.udpPackets > 0 { return .leaked(tcp: prod.tcpAccepts, udp: prod.udpPackets) }
         let (ctl, ctlOut) = once(false, "control.pdf")
+        if ctlOut == .done(.cancelled) || GroupProcess.cancelRequested { return .cancelled }
         guard case .done(.pdf) = ctlOut else { return .inconclusive("the control run did not print: \(ctlOut)") }
         guard ctl.tcpAccepts > 0, ctl.udpPackets > 0 else {
             return .inconclusive("the control reached tcp \(ctl.tcpAccepts) / udp \(ctl.udpPackets) times; both must fire")

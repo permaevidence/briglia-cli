@@ -31,7 +31,20 @@ enum HTMLPrintCopy {
     static let prefix = ".briglia-print-"
     static let utf8BOM: [UInt8] = [0xEF, 0xBB, 0xBF]
 
-    enum Refusal: String, Error, Equatable { case metaRefresh = "meta_refresh", encoding }
+    enum Refusal: String, Error, Equatable {
+        case metaRefresh = "meta_refresh", encoding
+        /// `<meta` candidates whose tags together would take more than
+        /// `parseBudget` bytes of tokenizing (fail closed; round-2 review).
+        case metaTooComplex = "meta_too_complex"
+        /// The command was asked to stop while the page was being checked.
+        case cancelled
+    }
+
+    /// Total bytes the attribute tokenizer may walk over all `<meta`
+    /// candidates of one page: real pages need a few hundred; a page of
+    /// overlapping candidates (each running to the same far `>`) is refused
+    /// instead of costing quadratic time (round-2 review, P2).
+    static let parseBudget = 1 << 20
 
     /// The bytes of the print copy, or why the page is refused (§31.3 item 2):
     /// strict UTF-8 in, a UTF-8 BOM out (it wins over every declaration and
@@ -58,7 +71,10 @@ enum HTMLPrintCopy {
     /// `<meta http-equiv>`.
     static func check(_ b: [UInt8]) -> Refusal? {
         guard !b.contains(0), String(bytes: b, encoding: .utf8) != nil else { return .encoding }
-        for t in metaTags(b) {
+        let scan = metaTags(b)
+        if scan.cancelled { return .cancelled }
+        if scan.exhausted { return .metaTooComplex }
+        for t in scan.tags {
             if let r = refusal(t) { return r }
         }
         return nil
@@ -181,67 +197,82 @@ enum HTMLPrintCopy {
         var attributes: [String: String]
     }
 
+    struct MetaScan { var tags: [MetaTag]; var exhausted: Bool; var cancelled: Bool }
+
     /// Every `<meta` start tag anywhere in the text (also inside comments,
     /// scripts or attribute text: a false refusal is accepted, a missed tag
-    /// is not), its attributes tokenized as HTML does.
-    static func metaTags(_ b: [UInt8]) -> [MetaTag] {
+    /// is not), its attributes tokenized as HTML does. Linear in the input
+    /// plus at most `parseBudget` tokenizer steps; checks for cancellation
+    /// every MiB.
+    static func metaTags(_ b: [UInt8], budget: Int = parseBudget) -> MetaScan {
         var tags: [MetaTag] = []
-        let open = Array("<meta".utf8)
+        var left = budget
         var i = 0
-        while i + open.count <= b.count {
-            if b[i] == 0x3C, Array(b[i..<(i + open.count)]).map(lowerASCII) == open {
-                let k = i + open.count
-                if k >= b.count || isHTMLSpace(b[k]) || b[k] == 0x2F || b[k] == 0x3E {
+        let n = b.count
+        while i + 5 <= n {
+            if i & 0xFFFFF == 0, i > 0, GroupProcess.cancelRequested { return MetaScan(tags: tags, exhausted: false, cancelled: true) }
+            if b[i] == 0x3C, lowerASCII(b[i + 1]) == 0x6D, lowerASCII(b[i + 2]) == 0x65, lowerASCII(b[i + 3]) == 0x74, lowerASCII(b[i + 4]) == 0x61 {
+                let k = i + 5
+                if k >= n || isHTMLSpace(b[k]) || b[k] == 0x2F || b[k] == 0x3E {
                     // Every `<meta` start is examined on its own: a false
                     // candidate (in a comment, script or style text) must
                     // never hide a real tag inside its quoted "value"
                     // (round-1 review, P1).
-                    tags.append(MetaTag(attributes: attributes(b, from: k).0))
+                    let (attrs, end) = attributes(b, from: k, limit: left)
+                    guard let end else { return MetaScan(tags: tags, exhausted: true, cancelled: false) }
+                    left -= end - k
+                    tags.append(MetaTag(attributes: attrs))
                 }
             }
             i += 1
         }
-        return tags
+        return MetaScan(tags: tags, exhausted: false, cancelled: false)
     }
 
     /// The tokenizer from "before attribute name" to the end of the tag.
-    static func attributes(_ b: [UInt8], from start: Int) -> ([String: String], Int) {
+    /// Returns the attributes and the index after the tag, or a nil index
+    /// when the tag would run past `limit` bytes (the caller refuses).
+    static func attributes(_ b: [UInt8], from start: Int, limit: Int = .max) -> ([String: String], Int?) {
         var attrs: [String: String] = [:]
+        let end = limit >= b.count - start ? b.count : start + limit
         var i = start
         func add(_ name: [UInt8], _ value: [UInt8]) {
             let n = String(decoding: name.map(lowerASCII), as: UTF8.self)
             if !n.isEmpty, attrs[n] == nil { attrs[n] = String(decoding: value, as: UTF8.self) }
         }
-        while i < b.count {
+        while i < end {
             // before attribute name
-            while i < b.count, isHTMLSpace(b[i]) { i += 1 }
-            guard i < b.count else { break }
+            while i < end, isHTMLSpace(b[i]) { i += 1 }
+            guard i < end else { break }
             if b[i] == 0x3E { return (attrs, i + 1) }
             if b[i] == 0x2F { i += 1; continue }                                // self-closing start tag
             // attribute name ("=" first is part of the name)
             var name: [UInt8] = [b[i]]
             i += 1
-            while i < b.count, !isHTMLSpace(b[i]), b[i] != 0x2F, b[i] != 0x3E, b[i] != 0x3D { name.append(b[i]); i += 1 }
+            while i < end, !isHTMLSpace(b[i]), b[i] != 0x2F, b[i] != 0x3E, b[i] != 0x3D { name.append(b[i]); i += 1 }
             // after attribute name
-            while i < b.count, isHTMLSpace(b[i]) { i += 1 }
-            guard i < b.count, b[i] == 0x3D else { add(name, []); continue }
+            while i < end, isHTMLSpace(b[i]) { i += 1 }
+            guard i < end, b[i] == 0x3D else { add(name, []); continue }
             i += 1
             // before attribute value
-            while i < b.count, isHTMLSpace(b[i]) { i += 1 }
-            guard i < b.count else { add(name, []); break }
+            while i < end, isHTMLSpace(b[i]) { i += 1 }
+            guard i < end else { add(name, []); break }
             if b[i] == 0x3E { add(name, []); return (attrs, i + 1) }
             var value: [UInt8] = []
             if b[i] == 0x22 || b[i] == 0x27 {
                 let q = b[i]
                 i += 1
-                while i < b.count, b[i] != q { value.append(b[i]); i += 1 }
+                while i < end, b[i] != q { value.append(b[i]); i += 1 }
                 i += 1                                                          // past the quote (or the end)
             } else {
-                while i < b.count, !isHTMLSpace(b[i]), b[i] != 0x3E { value.append(b[i]); i += 1 }
+                while i < end, !isHTMLSpace(b[i]), b[i] != 0x3E { value.append(b[i]); i += 1 }
             }
             add(name, value)
         }
-        return (attrs, b.count)
+        // Ran out: at the end of the input the tag simply ends there (HTML
+        // drops it, the attributes seen are still judged); at the budget it
+        // is refused by the caller.
+        return (attrs, end < b.count ? nil : b.count)
     }
 
     // MARK: The file next to the input
