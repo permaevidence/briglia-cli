@@ -24,13 +24,29 @@ enum HeadlessShellPDF {
     static let member = "chs/chrome-headless-shell"
     static let deadline: TimeInterval = 60
 
-    static var baseFlags: [String] {
+    /// The base flags of one platform: a pure function, so any binary can
+    /// compute every platform's isolationConfigId (plan v7.11 §34.3, C3) and
+    /// production (`arguments`) uses exactly the flags the id hashes.
+    static func baseFlags(for platform: PackPlatform) -> [String] {
         var f = ["--headless", "--no-first-run", "--disable-gpu", "--no-pdf-header-footer"]
-        #if os(macOS)
-        f.append("--use-mock-keychain")
-        #endif
+        if platform == .macosArm64 { f.append("--use-mock-keychain") }
         return f
     }
+
+    /// This build's platform (macOS builds are Apple silicon only).
+    static var currentPlatform: PackPlatform {
+        #if os(macOS)
+        return .macosArm64
+        #else
+        #if arch(arm64)
+        return .linuxArm64
+        #else
+        return .linuxX64
+        #endif
+        #endif
+    }
+
+    static var baseFlags: [String] { baseFlags(for: currentPlatform) }
 
     /// §4.7 part 1, plus the probe's two (report A §5).
     static let isolationFlags = [
@@ -48,6 +64,12 @@ enum HeadlessShellPDF {
     /// change is a new configuration that the matrix and the per-generation
     /// self-test must cover again (§31.5).
     static var isolationConfigId: String { configId(base: baseFlags, isolation: isolationFlags) }
+
+    /// The admitted configuration's id on any platform (C3 ties the committed
+    /// `packs/isolation/chrome-headless-shell.json` to this).
+    static func configId(for platform: PackPlatform) -> String {
+        configId(base: baseFlags(for: platform), isolation: isolationFlags)
+    }
 
     static func configId(base: [String], isolation: [String], csp: String = HTMLPrintCopy.csp) -> String {
         HTMLPDFConfigId.of(.object([

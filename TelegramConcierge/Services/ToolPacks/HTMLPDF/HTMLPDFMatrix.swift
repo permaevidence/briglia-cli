@@ -81,6 +81,28 @@ enum HTMLPDFMatrix {
     /// rel=preconnect>` connection even with every protection off.
     static let informational: Set<String> = ["preconnect"]
 
+    /// The case specification committed beside the isolation records
+    /// (`packs/isolation/chrome-headless-shell.json` "cases", plan v7.11
+    /// §34.3 C3): every case a destination must carry, the informational
+    /// ones with their verdict prefix, the UDP cases and the global rows.
+    static var caseSpec: [String: Any] {
+        let all = cases(origin: "http://x", host: "x", tcp: 1, udp: 1, slow: "http://x")
+        return [
+            "required": all.map(\.0).filter { !informational.contains($0) },
+            "informational": Dictionary(uniqueKeysWithValues: (Array(informational) + ["proxy-variables"]).map { ($0, "informational") }),
+            "udp": all.filter(\.1).map(\.0),
+            "global": ["meta-refresh": "refused-as-expected", "dns-prefetch": "informational"],
+        ]
+    }
+
+    /// The matrix proves only the exact current pin (C3): a lease of an
+    /// `acceptsPrevious` fallback (another version or pin digest) is refused.
+    static func leaseIsCurrentPin(generation: String, version: String, digest: String) -> Bool {
+        guard digest.count >= 32 else { return false }
+        let name = URL(fileURLWithPath: generation).lastPathComponent
+        return name.hasPrefix("\(version)-\(digest.prefix(32))-g")
+    }
+
     /// What a verdict means for the aggregate.
     static func accepted(_ verdict: String) -> Bool {
         verdict == "pass" || verdict == "refused-as-expected" || verdict.hasPrefix("informational")

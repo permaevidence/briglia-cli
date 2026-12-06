@@ -120,14 +120,31 @@ struct HTMLPDFMatrixCommand: ParsableCommand {
     )
 
     @Option(name: .long) var json: String?
+    /// Print the committed specification instead (configIds of the three
+    /// platforms and the case list) for `packs/isolation/chrome-headless-shell.json`.
+    @Flag(name: .long) var spec = false
+
+    static func specObject() -> [String: Any] {
+        ["configIds": Dictionary(uniqueKeysWithValues: PackPlatform.allCases.map { ($0.rawValue, HeadlessShellPDF.configId(for: $0)) }),
+         "cases": HTMLPDFMatrix.caseSpec]
+    }
 
     func run() throws {
+        if spec {
+            let d = try JSONSerialization.data(withJSONObject: Self.specObject(), options: [.sortedKeys, .prettyPrinted])
+            print(String(decoding: d, as: UTF8.self))
+            return
+        }
         let table = PackPinTable.compiled
         guard let platform = table.platform else { print("unsupported platform"); throw ExitCode(1) }
         let (state, lease) = HTMLPDFRender.packFacts(table: table, askOwner: false)
         defer { lease?.release() }
         guard case .ready(let e) = state else {
             print("the headless shell is not ready: \(state) (install it with: briglia toolchain install \(HeadlessShellPDF.pack))")
+            throw ExitCode(1)
+        }
+        guard HTMLPDFMatrix.leaseIsCurrentPin(generation: e.generation, version: e.version, digest: e.digest) else {
+            print("the leased headless shell (\(e.generation)) is not the current pin \(e.version): the matrix measures only the exact pin a release ships (plan §34.3)")
             throw ExitCode(1)
         }
         let rec = HTMLPDFMatrix.run(e, platform: platform.rawValue, log: { print($0) })

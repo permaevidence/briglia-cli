@@ -63,13 +63,22 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import security_watch as watch  # noqa: E402
+import advisory_toolpacks as toolpacks  # noqa: E402
+import isolation_records  # noqa: E402
+import toolchain_pins  # noqa: E402
 
 INVENTORY_PATH = "security/dependencies.json"
 OVERRIDES_PATH = "security/pin-gate-overrides.json"
+PACKS_PATH = "packs/packs.json"
+LO_SERIES_PATH = "security/libreoffice-series.json"
 BOUND_PATHS = ("scripts/pin_gate.py", "scripts/security_watch.py", "scripts/advisory_node.py",
-               INVENTORY_PATH, OVERRIDES_PATH)
+               INVENTORY_PATH, OVERRIDES_PATH,
+               # plan v7.11 §34.3: the toolchain packs' feeds and C3
+               "scripts/advisory_toolpacks.py", "scripts/isolation_records.py", "scripts/toolchain_pins.py",
+               PACKS_PATH, isolation_records.REL, LO_SERIES_PATH)
 CLIENT_CONVERGES = ("startup", "bundle")
-CLIENT_WATCHES = ("osv", "github-repo-advisories", "node-releases")
+CLIENT_WATCHES = ("osv", "github-repo-advisories", "node-releases") + toolpacks.WATCHES
+INERT_WATCH = "inert-data"   # plan v7.11 §34.2: data-only packs (fonts), never a client pin to check
 GLOBAL_COMPONENT = "watch"
 MAX_OVERRIDES = 64
 MAX_OVERRIDE_DAYS = 30
@@ -143,6 +152,8 @@ def client_pins(inventory_raw):
             raise ConfigError(f"inventory: exact private pin {c['id']} has no valid `converges` (inventory predates plan v21?)")
         if conv not in CLIENT_CONVERGES:
             continue
+        if c.get("watch") == INERT_WATCH and c["id"].startswith("toolpack:"):
+            continue      # data only, accepted by the inventory only with pin-time inertCheck evidence
         if c.get("watch") not in CLIENT_WATCHES:
             raise ConfigError(f"inventory: client pin {c['id']} has watch {c.get('watch')!r}; the gate covers only {CLIENT_WATCHES}")
         if not isinstance(c.get("version"), str) or not c["version"]:
@@ -187,8 +198,8 @@ def load_overrides(raw, owner_name, today):
             raise ConfigError(f"overrides: approvedOn {o['approvedOn']} is in the future ({o['component']} {o['blocker']})")
         if not (approved < expires <= approved + datetime.timedelta(days=MAX_OVERRIDE_DAYS)):
             raise ConfigError(f"overrides: expires must be after approvedOn and at most {MAX_OVERRIDE_DAYS} days later ({o['component']} {o['blocker']})")
-        token_like = o["blocker"].startswith(("node-", "watch-"))
-        if not (TOKEN_RE.match(o["blocker"]) if token_like else watch.valid_id(o["blocker"])):
+        token_like = o["blocker"].startswith(("node-", "watch-")) or ":" in o["blocker"] and o["blocker"].split(":", 1)[0] in toolpacks.TOKEN_RES
+        if not ((TOKEN_RE.match(o["blocker"]) or toolpacks.valid_token(o["blocker"])) if token_like else watch.valid_id(o["blocker"])):
             raise ConfigError(f"overrides: blocker {o['blocker']!r} is neither an advisory id nor a gate token")
         if (o["component"], o["blocker"]) in pairs:
             raise ConfigError(f"overrides: duplicate entry for {o['component']} {o['blocker']}")
@@ -222,6 +233,28 @@ def direct_blockers(pins, args):
         if c["watch"] == "github-repo-advisories":
             for adv in watch.repo_advisories(c, args.github_api, args.token):
                 out[c["id"]].append({"ids": set(adv["ids"]), "why": f"GitHub advisory {adv['ids'][0]} ({adv['applies']}) for {c['name']} {c['version']}"})
+    tps = [c for c in pins if c["watch"] in toolpacks.WATCHES]
+    if tps:
+        series = None
+        if any(c["watch"] == "libreoffice-tdf" for c in tps):
+            raw = getattr(args, "lo_series_text", None)
+            if raw is None:
+                raise watch.FeedError(f"{LO_SERIES_PATH} missing in the candidate")
+            try:
+                series = toolpacks.load_series(raw.decode("utf-8"))
+            except toolpacks.FeedError as e:
+                raise watch.FeedError(str(e))
+        feeds = toolpacks.Feeds(get=getattr(args, "toolpack_get", None) or toolpacks.fetch, series=series)
+        for c in tps:
+            try:
+                r = feeds.evaluate(c)
+            except toolpacks.FeedError as e:
+                raise watch.FeedError(f"{c['id']}: {e}")
+            args.evidence.append(f"{c['id']} {c['version']}: {r['evidence']}")
+            for tok in r["tokens"]:
+                out[c["id"]].append({"ids": {tok}, "why": f"pinned {c['name']} {c['version']}: {toolpacks.describe(tok)}"})
+            for cve in r["unknown"]:
+                out[c["id"]].append({"ids": {cve}, "why": f"LibreOffice advisory {cve} has no fix or vendor statement covering {c['version']} (applicability unknown)"})
     nodes = [c for c in pins if c["watch"] == "node-releases"]
     if nodes:
         rows = watch.node_index(args.node_index)
@@ -273,6 +306,7 @@ def load_issues(args):
 
 
 PIN_BEHIND_LINE_RE = re.compile(r"^- behind: Node published security release (v\d+\.\d+\.\d+) on the pinned line \(blocker `node-behind:(v\d+\.\d+\.\d+)`\)$")
+TOOLPACK_LINE_RE = re.compile(r"^- behind: (\S(?:.*\S)?) \(blocker `((?:cft-stable|ffmpeg-behind|libreoffice-behind):[0-9.]+)`\)$")
 PIN_EOL_LINE_RE = re.compile(r"^- end of life: the Node release schedule ends line v(\d+) on [^()`]+ \(blocker `node-eol:(\d+)`\)$")
 
 
@@ -294,8 +328,11 @@ def pin_reasons(body):
     reasons = []
     for line in lines[2:-2]:
         m = PIN_BEHIND_LINE_RE.match(line)
+        tp = TOOLPACK_LINE_RE.match(line)
         if m and m.group(1) == m.group(2):
             tok = f"node-behind:{m.group(2)}"
+        elif tp and toolpacks.valid_token(tp.group(2)) and tp.group(1) == toolpacks.describe(tp.group(2)):
+            tok = tp.group(2)          # plan v7.11 §34.3: text and token must agree exactly
         else:
             m = PIN_EOL_LINE_RE.match(line)
             if not (m and m.group(1) == m.group(2)):
@@ -409,13 +446,28 @@ def evaluate(blockers, general, overrides, today):
     return unresolved, applied, expired, unused
 
 
+def isolation_problems(texts):
+    """C3 (plan v7.11 §34.3): every private platform of the headless shell
+    has a passing isolation record for the compiled configuration. Never
+    overridable: a record is produced by running the matrix, not approved."""
+    if texts.get(PACKS_PATH) is None:
+        return []          # a candidate without the toolchain ships no headless shell
+    try:
+        packs = json.loads(texts[PACKS_PATH].decode("utf-8"))
+    except ValueError as e:
+        return [f"{PACKS_PATH} is not JSON: {e}"]
+    iso = texts.get(isolation_records.REL)
+    return isolation_records.problems(packs, None if iso is None else iso.decode("utf-8"), toolchain_pins.pin_digest)
+
+
 # ---------------------------------------------------------------- record
 
-def record_text(commit, blobs, checked_at, c2, applied):
+def record_text(commit, blobs, checked_at, c2, applied, evidence=()):
     lines = ["briglia-pin-gate v1", f"commit: {commit}"]
     lines += [f"blob {p}: {blobs[p]}" for p in BOUND_PATHS]
     lines += ["mode: promoter", "result: clear", f"checkedAt: {checked_at}",
               f"issues: {c2['issues']} read; heartbeat {c2['heartbeat']}"]
+    lines += [f"evidence: {e}" for e in evidence]
     lines += [f"override: {override_line(o)}" for o in applied]
     lines.append("end briglia-pin-gate")
     return "\n".join(lines) + "\n"
@@ -448,6 +500,9 @@ def parse_record(text):
         raise RecordError("pin-gate record: not a clear promoter result")
     rec["checkedAt"] = take("checkedAt: ")
     rec["issues"] = take("issues: ")
+    rec["evidence"] = []
+    while i < len(body) and body[i].startswith("evidence: "):
+        rec["evidence"].append(take("evidence: "))
     while i < len(body):
         rec["overrides"].append(take("override: "))
     if not re.match(r"^[0-9a-f]{40}$", rec["commit"]) or not TS_RE.match(rec["checkedAt"]):
@@ -517,11 +572,21 @@ def main(argv=None):
         if texts[INVENTORY_PATH] is None:
             raise ConfigError(f"{INVENTORY_PATH} missing in the candidate")
         pins = client_pins(texts[INVENTORY_PATH])
+        args.lo_series_text = texts[LO_SERIES_PATH]
+        args.evidence = []
         overrides = load_overrides(texts[OVERRIDES_PATH], args.owner_name, today)
         blobs = {path: blob_sha(texts[path]) for path in BOUND_PATHS}
     except (ConfigError, ValueError, OSError) as e:
         print(f"✖ pin gate: {e}", file=sys.stderr)
         return 2
+
+    c3 = isolation_problems(texts)
+    if c3:
+        print("✖ pin gate: the HTML→PDF engine has no passing isolation record for this release (C3; no override exists — "
+              "run `briglia __html-pdf-matrix --json` on each platform and commit the records):", file=sys.stderr)
+        for line in c3:
+            print(f"  - {line}", file=sys.stderr)
+        return 1
 
     rec = None
     if args.mode in ("signed", "precheck"):
@@ -552,8 +617,11 @@ def main(argv=None):
     print(f"pin gate ({args.mode}): {len(pins)} client-delivered pins checked "
           f"({sum(1 for c in pins if c['watch'] == 'osv')} OSV, "
           f"{sum(1 for c in pins if c['watch'] == 'github-repo-advisories')} GitHub advisories, "
-          f"{sum(1 for c in pins if c['watch'] == 'node-releases')} Node)"
+          f"{sum(1 for c in pins if c['watch'] == 'node-releases')} Node, "
+          f"{sum(1 for c in pins if c['watch'] in toolpacks.WATCHES)} toolchain feeds)"
           + f"; {c2['issues']} watch issues read, heartbeat {c2['heartbeat']}")
+    for e in args.evidence:
+        print(f"evidence: {e}")
     for o in applied:
         print(f"OVERRIDE APPLIED: {override_line(o)}")
     for o in expired:
@@ -575,7 +643,7 @@ def main(argv=None):
             return 1
     if args.mode == "promoter" and args.record_out:
         with open(args.record_out, "w", encoding="utf-8") as f:
-            f.write(record_text(commit, blobs, now.strftime("%Y-%m-%dT%H:%M:%SZ"), c2, applied))
+            f.write(record_text(commit, blobs, now.strftime("%Y-%m-%dT%H:%M:%SZ"), c2, applied, args.evidence))
     if args.mode == "precheck":
         print("✔ pin gate precheck: no direct blocker (C1 only — NOT an authorization; the sign job runs C1 + C2)")
         return 0

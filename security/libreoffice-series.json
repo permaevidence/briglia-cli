@@ -1,0 +1,78 @@
+{
+ "_comment": "Reviewed facts for the libreoffice-tdf watch (plan v7.11 §34.3). series: the first day of the week TDF branched each LibreOffice series (an advisory announced before it was fixed on master before the series existed). dispositions: per CVE, a reviewed finding with vendor evidence that a series (or exact versions) contains the fix. containers: advisory entries without a CVE heading (pre-release discoveries), by the SHA-256 of their title line. nonAdvisories: exact lines (by SHA-256) of the TDF security page that start with a CVE ID but are not advisory headings. Change only by a reviewed commit.",
+ "schema": 1,
+ "series": {
+  "26.8": {
+   "branchWeekStart": "2026-06-08",
+   "evidence": "https://wiki.documentfoundation.org/ReleasePlan/26.8 — 'Hard feature freeze & branch libreoffice-26-8: Week 24, Jun 8, 2026 - Jun 14, 2026' (read 2026-12-06)"
+  }
+ },
+ "nonAdvisories": [
+  {
+   "lineSha256": "cc2efb8df85fbc4f1cb9bab435e59b3b194d57b4494276357760f1964dc460f6",
+   "ids": [
+    "CVE-2010-5298",
+    "CVE-2014-0224",
+    "CVE-2013-4353",
+    "CVE-2014-0195",
+    "CVE-2014-3470",
+    "CVE-2013-6449",
+    "CVE-2014-0198",
+    "CVE-2013-6450",
+    "CVE-2014-0221"
+   ],
+   "reason": "OpenSSL CVE list quoted inside TDF's 2014 'TLS heartbeat read overrun' advisory (fixed in LibreOffice 4.2.3), not an advisory heading of its own (reviewed 2026-12-06)"
+  },
+  {
+   "lineSha256": "eeb50af5b79dbfc63b48bdda7f8d5e743af29cd79305af686dd93d320fc9eef7",
+   "ids": [
+    "CVE-2018-14939"
+   ],
+   "reason": "prose inside the CVE-2018-14939 advisory ('Fixed in: Not a Bug') explaining TDF's dispute (reviewed 2026-12-06)"
+  },
+  {
+   "lineSha256": "d665eadb443b083847a67ec8eddf646cd6b993357881b95af46f23d20ae31f27",
+   "ids": [
+    "CVE-2012-2149"
+   ],
+   "reason": "libwpd third-party note: 'No version of LibreOffice is affected by this' (reviewed 2026-12-06)"
+  }
+ ],
+ "dispositions": {
+  "CVE-2022-30190": {
+   "series": [
+    "26.8"
+   ],
+   "reviewedAt": "2026-12-06",
+   "evidence": "TDF lists the fix in 25.8.5 and 26.2.1; downloadarchive.documentfoundation.org/libreoffice/old/ dates 25.8.5.1 30-Jan-2026 and 26.2.1.1 10-Feb-2026, both before libreoffice-26-8 branched (week of 2026-06-08), so the fix was on master when 26.8 branched; the defect is reachable only on Windows (the ms-msdt: handler), and Briglia's LibreOffice pack is Linux-only and its macOS installer installs the macOS build"
+  },
+  "CVE-2026-106535": {
+   "versions": [
+    "26.8.3.1"
+   ],
+   "reviewedAt": "2026-12-06",
+   "evidence": "the advisory names libvisio 0.1.11 as fixed; LibreOffice core's download.lst at tag libreoffice-26.8.3.1 pins VISIO_TARBALL := libvisio-0.1.11.tar.xz (sha256 2a6efd40b6d9dbcb70fba3be53112366882ba97b57151df3698dfa478c8d8dd3)"
+  },
+  "CVE-2014-0160": {
+   "versions": [
+    "26.8.3.1"
+   ],
+   "reviewedAt": "2026-12-06",
+   "evidence": "OpenSSL 1.0.1 advisory set (Heartbleed and others) in TDF's Third Party Advisories; LibreOffice core's download.lst at tag libreoffice-26.8.3.1 pins OPENSSL_TARBALL := openssl-3.5.9.tar.gz (sha256 603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a), a line none of these CVEs affects"
+  },
+  "CVE-2013-1752": {
+   "versions": [
+    "26.8.3.1"
+   ],
+   "reviewedAt": "2026-12-06",
+   "evidence": "Python 2.7/3.3-era advisory set in TDF's Third Party Advisories; LibreOffice core's download.lst at tag libreoffice-26.8.3.1 pins PYTHON_TARBALL := Python-3.13.18.tar.xz (sha256 abb0102e6d4ae027509bcb82327d9dd85515b44a3ba8ad538cfc5e9847029f68)"
+  }
+ },
+ "containers": [
+  {
+   "titleSha256": "bedd02d0d30b9c8469cc56481be2456d62baec0bf7365ba3ade06073900b1ea5",
+   "title": "Stack-buffer-overflow in locale key construction",
+   "reason": "TDF's 'Highlighted Pre-release Discoveries' entry (LO-26-1): 'Addressed in LibreOffice 26.8.0.0.alpha0+', credited as detected 'during development before release'; no released LibreOffice carried it (reviewed 2026-12-06)"
+  }
+ ]
+}

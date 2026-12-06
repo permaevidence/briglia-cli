@@ -64,7 +64,11 @@ def need(rel, needle):
 
 
 CONVERGES = ("startup", "bundle", "user-started", "never")
-CLIENT_WATCHES = ("osv", "github-repo-advisories", "node-releases")
+CLIENT_WATCHES = ("osv", "github-repo-advisories", "node-releases",
+                  "chrome-for-testing", "ffmpeg-security", "libreoffice-tdf")
+# Plan v7.11 §34.2: a pack of data only (fonts) has no advisory source; it is
+# accepted only for an exposure `briglia-output` pack with no executable member.
+INERT = "inert-data"
 
 
 def entry(**kw):
@@ -107,7 +111,7 @@ def check_client_pin(e):
     if e["owner"] == PRIVATE and e["pin_kind"] == "exact":
         if e["converges"] == "never":
             raise InventoryError(f"entry {e['id']!r}: a briglia-private exact pin with converges: never would go stale on clients")
-        if e["converges"] in ("startup", "bundle") and e["watch"] not in CLIENT_WATCHES:
+        if e["converges"] in ("startup", "bundle") and e["watch"] not in CLIENT_WATCHES + (INERT,):
             raise InventoryError(f"entry {e['id']!r}: a client-delivered pin must be watched by {CLIENT_WATCHES}, not {e['watch']!r}")
 
 
@@ -310,6 +314,11 @@ def toolchain_specs():
             continue
         seen.add((manager, package))
         if manager == "brewFormula":
+            # Plan v7.11 §34.2: Homebrew exists only on macOS, which is always a
+            # pack platform (Apple silicon only); there the requirement doctor
+            # offers packs (privatePack) and never these rows (§33.6).
+            if mac_is_pack_platform():
+                continue
             out.append(entry(
                 id=f"brew:{package}", group="S3 Homebrew formulae Briglia installs (macOS)",
                 ecosystem="Homebrew", name=package, version=None, pin="none (brew head at install time)",
@@ -323,6 +332,12 @@ def toolchain_specs():
     return out
 
 
+def mac_is_pack_platform():
+    need(f"{SRC}/Services/ToolchainService.swift", "if p == .macosArm64 { return true }")
+    need(f"{SRC}/Services/ToolchainService.swift", "static func privatePack(for entryName: String")
+    return any((p.get("platforms") or {}).get("macos-arm64", {}).get("provider") == "private" for p in packs_source()["packs"])
+
+
 def homebrew_python():
     """macOS (owner, 2026-11-10): when no usable Python 3.11–3.<max> exists,
     a tools install the user starts installs Homebrew's python@3.<max>
@@ -333,6 +348,11 @@ def homebrew_python():
     if not lo or not m:
         raise InventoryError(f"{rel}: static let minimumMinor / maximumMinor not found")
     formula = f"python@3.{m.group(1)}"
+    # Plan v7.11 §34.2: every Homebrew Python path is gated on the python
+    # pack not applying, and it applies on macOS.
+    need(f"{SRC}/CLI/QuickSetup/QuickSetupEnvironment.swift", "packPythonApplies")
+    if any(p["id"] == "python" and p["platforms"].get("macos-arm64", {}).get("provider") == "private" for p in packs_source()["packs"]):
+        return []
     return [entry(
         id=f"brew:{formula}", group="S3 Homebrew formulae Briglia installs (macOS)", ecosystem="Homebrew",
         name=formula, version=None, pin="none (brew head at install time)", pin_kind="unpinned", owner=HOST,
@@ -405,6 +425,134 @@ def workflows():
 
 
 # ---------------------------------------------------------------------------
+# Private toolchain packs (plan §5.4 as amended by v7.11 §34.2)
+# ---------------------------------------------------------------------------
+
+PACKS_REL = "packs/packs.json"
+_PACKS = {}
+
+
+def packs_source():
+    if "doc" not in _PACKS:
+        try:
+            _PACKS["doc"] = json.loads(read(PACKS_REL))
+        except ValueError as e:
+            raise InventoryError(f"{PACKS_REL}: not JSON: {e}")
+    return _PACKS["doc"]
+
+
+# How each pack is watched. A pack missing here fails generation: a new pack
+# cannot ship unlisted (§34.2).
+PACK_WATCH = {
+    "ripgrep": {"watch": "github-repo-advisories", "name": "BurntSushi/ripgrep", "ecosystem": None},
+    "pandoc": {"watch": "osv", "name": "pandoc", "ecosystem": "Hackage"},
+    "python": {"watch": "osv", "name": "https://github.com/python/cpython", "ecosystem": "GIT"},
+    "ffmpeg": {"watch": "ffmpeg-security", "name": "ffmpeg", "ecosystem": None},
+    "chrome-headless-shell": {"watch": "chrome-for-testing", "name": "chrome-headless-shell", "ecosystem": None},
+    "chromium": {"watch": "chrome-for-testing", "name": "chromium (Chrome for Testing)", "ecosystem": None},
+    "libreoffice": {"watch": "libreoffice-tdf", "name": "libreoffice", "ecosystem": None},
+    "fonts": {"watch": INERT, "name": "fonts", "ecosystem": None},
+}
+
+
+def pack_is_inert(pack):
+    """Only regular, non-executable member files on every private platform."""
+    if pack.get("exposure") != "briglia-output":
+        return False
+    for plat in (pack.get("platforms") or {}).values():
+        if plat.get("provider") != "private":
+            continue
+        members = plat.get("members")
+        if not isinstance(members, list) or not members:
+            return False
+        for m in members:
+            if m.get("type") != "file" or m.get("executable") or str(m.get("mode", "")).endswith(("1", "3", "5", "7")):
+                return False
+    return True
+
+
+def toolpacks():
+    src = packs_source()
+    out = []
+    for pack in src.get("packs", []):
+        pid = pack.get("id")
+        private = sorted(p for p, v in (pack.get("platforms") or {}).items() if v.get("provider") == "private")
+        if not private:
+            continue
+        rule = PACK_WATCH.get(pid)
+        if rule is None:
+            raise InventoryError(f"{PACKS_REL}: pack {pid!r} has no watch rule in security_inventory.PACK_WATCH — decide how it is watched")
+        if rule["watch"] == INERT and not pack_is_inert(pack):
+            raise InventoryError(f"{PACKS_REL}: pack {pid!r} is watched as inert data but is not a briglia-output pack of plain files")
+        kw = dict(
+            id=f"toolpack:{pid}", group="T1 private toolchain packs (pinned, compiled in)",
+            ecosystem=rule["ecosystem"], name=rule["name"], version=pack.get("version"),
+            pin=f"compiled pin table (packs.json → PackPins.generated.swift), SHA-256 per artifact; private on {', '.join(private)}",
+            pin_kind="exact", owner=PRIVATE, scope="runtime-managed", source=PACKS_REL, watch=rule["watch"],
+            converges="bundle",
+            exposure=f"{pack.get('exposure')}; {pack.get('licence', '')[:80]}; installed under ~/.local/share/briglia-packs at first use or setup")
+        if rule["watch"] == INERT:
+            kw["gap"] = "fonts only (no executable member); a font-parser bug is the renderer's advisory, watched there"
+        out.append(entry(**kw))
+    return out
+
+
+PACK_LOCK_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==(\S+) --hash=sha256:[0-9a-f]{64}$")
+
+
+def python_pack_locks():
+    out, seen = [], {}
+    for plat in ("macos-arm64", "linux-arm64", "linux-x64"):
+        rel = f"packs/python/{plat}.lock"
+        text = read(rel)
+        if not text.startswith("# briglia-python-pack-lock v1\n"):
+            raise InventoryError(f"{rel}: not a python pack lock")
+        for line in text.splitlines():
+            if not line or line.startswith("#"):
+                continue
+            m = PACK_LOCK_RE.match(line)
+            if not m:
+                raise InventoryError(f"{rel}: unexpected line {line[:60]!r}")
+            seen.setdefault((re.sub(r"[-_.]+", "-", m.group(1)).lower(), m.group(2)), []).append(plat)
+    if not seen:
+        raise InventoryError("python pack locks are empty")
+    for (name, version), plats in sorted(seen.items()):
+        out.append(entry(
+            id=f"pypi:pack:{name}=={version}", group="T2 python pack (per-platform hashed locks)",
+            ecosystem="PyPI", name=name, version=version, pin="sha256 wheel hash in the pack lock",
+            pin_kind="exact", owner=PRIVATE, scope="runtime-managed", source=f"packs/python/{plats[0]}.lock", watch="osv",
+            converges="bundle",
+            exposure=f"python pack ({', '.join(plats)}); the skills open untrusted files with it"))
+    return out
+
+
+def macapps():
+    src = f"{SRC}/Services/ToolPacks/MacApps/MacAppSource.swift"
+    text = read(src)
+    m = re.search(r'LibreOffice_(\d+\.\d+\.\d+\.\d+)_MacOS_aarch64\.dmg', text)
+    v = re.search(r'version: "(\d+\.\d+\.\d+\.\d+)"', text)
+    if not m or not v or m.group(1) != v.group(1):
+        raise InventoryError(f"{src}: the pinned LibreOffice disk image and its version were not found (or disagree)")
+    return [
+        entry(id="macapp:libreoffice-installer", group="T3 official macOS apps Briglia installs when missing",
+              name="libreoffice", version=v.group(1), pin="exact size and SHA-256 of the TDF disk image, TDF Team ID and notarization",
+              pin_kind="exact", owner=PRIVATE, scope="runtime-managed", source=need(src, "LibreOffice_"),
+              watch="libreoffice-tdf", converges="bundle",
+              exposure="installed into ~/Applications when no verified LibreOffice exists; the user's app afterwards"),
+        entry(id="host:macapp:google-chrome", group="T3 official macOS apps Briglia installs when missing",
+              name="Google Chrome", version=None, pin="Google's current stable build at install time (size range, Google Team ID, notarization)",
+              pin_kind="unpinned", owner=HOST, scope="runtime-host", source=need(src, "dl.google.com"), watch="gap",
+              gap="the user's self-updating app after installation; a safe-minimum notice is planned with the signed advisory's app floors (after the release)",
+              exposure="Browse visits untrusted sites with it"),
+        entry(id="host:macapp:libreoffice", group="T3 official macOS apps Briglia installs when missing",
+              name="LibreOffice (the user's own)", version=None, pin="whatever the user installed", pin_kind="unpinned",
+              owner=HOST, scope="runtime-host", source=need(f"{SRC}/Services/ToolPacks/MacApps/MacAppDetection.swift", "MacAppFloors"),
+              watch="gap", gap="covered on the user's Mac by the signed local-tools advisory's macOS LibreOffice vendor identity",
+              exposure="converts untrusted Office documents"),
+    ]
+
+
+# ---------------------------------------------------------------------------
 # Hand-written entries (each with an evidence anchor in the code)
 # ---------------------------------------------------------------------------
 
@@ -426,15 +574,11 @@ def hand_written():
               gap="OS-owned; covered by the distribution's security updates (doctor reports pending ones)",
               exposure="every HTTPS request Briglia makes on Linux"),
         entry(id="host:linux-media-tools", group="S2 Linux media tools installed system-wide", ecosystem=None,
-              name="poppler-utils, imagemagick, ffmpeg, pandoc, libreoffice", version=None,
+              name="poppler-utils, imagemagick, ffmpeg (Layer 1); the Chromium and LibreOffice packs' system libraries", version=None,
               pin="`sudo <apt-get|dnf|pacman> install`", pin_kind="os-repo", owner=HOST, scope="runtime-host",
-              source=need(tc, "installLinuxPackage"), watch="gap",
+              source=need(f"{SRC}/Services/LinuxPackageMap.swift", 'static let layerOne = ["poppler", "imagemagick", "ffmpeg"'), watch="gap",
               gap="OS-owned; covered by the distribution's security updates (doctor reports pending ones)",
               exposure="parses untrusted media/PDF/documents"),
-        entry(id="host:libreoffice-cask", group="S3 Homebrew formulae Briglia installs (macOS)", ecosystem="Homebrew",
-              name="libreoffice (cask)", version=None, pin="brew cask at install time", pin_kind="unpinned",
-              owner=HOST, scope="runtime-host", source=need(tc, "libreoffice"), watch="gap",
-              gap="cask; Briglia never upgrades it (report-only)", exposure="parses untrusted Office documents"),
         entry(id="host:os-tools", group="S4 OS tools Briglia invokes", ecosystem=None,
               name="python3, git, rg, sudo, zip, unzip, tar, systemctl/loginctl, caffeinate/systemd-inhibit",
               version=None, pin="OS / Xcode CLT / Homebrew", pin_kind="os-repo", owner=HOST, scope="runtime-host",
@@ -455,7 +599,7 @@ def hand_written():
 
 def generate():
     comps = (swift_packages() + vendored_in_swift_packages() + playwright_tree() + agentmail() + node_runtime() + python_venv() + toolchain_specs() + homebrew_python()
-             + userdata_toolchain() + workflows() + hand_written())
+             + userdata_toolchain() + workflows() + hand_written() + toolpacks() + python_pack_locks() + macapps())
     ids = [c["id"] for c in comps]
     dup = sorted({i for i in ids if ids.count(i) > 1})
     if dup:
@@ -476,6 +620,10 @@ def generate():
             "github-repo-advisories": "checked daily against the upstream repository's published GitHub security advisories",
             "node-releases": "the exactly pinned Node checked daily against its own line's security releases and end of life (nodejs.org index + release schedule) and the Node Security WG core advisories",
             "gap": "cannot be checked automatically today; listed in the watch job's coverage-gap issue",
+            "chrome-for-testing": "the pin must be exactly Chrome for Testing's Stable version (last-known-good JSON), checked daily and at release (scripts/advisory_toolpacks.py)",
+            "ffmpeg-security": "ffmpeg.org's security page: a newer release of the pin's line that fixes CVEs, checked daily and at release",
+            "libreoffice-tdf": "The Document Foundation's advisory page: a fix on the pin's series above the pin, or a CVE fixed only on newer series, checked daily and at release",
+            INERT: "data only (no executable member); not watched, listed in the coverage-gap issue",
         },
         "components": comps,
     }

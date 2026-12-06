@@ -55,7 +55,8 @@ class Repo:
         self.dir = tempfile.mkdtemp(prefix="pingate-")
         os.makedirs(os.path.join(self.dir, "security"))
         os.makedirs(os.path.join(self.dir, "scripts"))
-        for name in ("security_watch.py", "advisory_node.py"):
+        for name in ("security_watch.py", "advisory_node.py", "advisory_toolpacks.py", "advisory_libreoffice.py",
+                     "isolation_records.py", "toolchain_pins.py"):
             shutil.copy(os.path.join(HERE, name), os.path.join(self.dir, "scripts", name))
         shutil.copy(gate, os.path.join(self.dir, "scripts", "pin_gate.py"))
         self.git("init", "-q")

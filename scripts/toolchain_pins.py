@@ -261,6 +261,9 @@ def validate(src, need_recorded):
                     problems.append(f"{pid}/{p}: artifact {a.get('name')} is not recorded (run --bump {pid})")
                 if need_recorded and len(a.get("urls", [])) > 1 and a.get("kind") != "wheel" and not a.get("addressesCheck"):
                     problems.append(f"{pid}/{p}: artifact {a.get('name')} has addresses not confirmed identical (run --bump {pid})")
+            if pid in CHROMIUM_FAMILY and pp.get("acceptsPrevious"):
+                # §34.3: no release may run a Chromium build its isolation records do not cover.
+                problems.append(f"{pid}/{p}: Chromium-family packs never carry acceptsPrevious")
             if pp.get("lockFile") or pp.get("lockSha256"):
                 problems += lock_problems(pid, p, pp, need_recorded)
             if need_recorded:
@@ -278,7 +281,18 @@ def validate(src, need_recorded):
                     m = members.get(c["member"])
                     if pid != "python" and not digest_mode and (m is None or m["type"] != "file"):
                         problems.append(f"{pid}/{p}: command {c['name']} names {c['member']}, which is not a file member")
+    if need_recorded:
+        problems += isolation_problems(src)
     return problems
+
+
+def isolation_problems(src):
+    """§34.3 C3, the same rule as the release gate: the headless shell's
+    isolation record for every private platform, committed with the pin."""
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import isolation_records
+    iso = ROOT / isolation_records.REL
+    return isolation_records.problems(src, iso.read_text(encoding="utf-8") if iso.is_file() else None, pin_digest)
 
 
 def valid_team_id(t):
@@ -576,8 +590,8 @@ def upstream_decision(kind, expected, digest, how, allow_tofu, md5=None):
 
 
 class Entry:
-    def __init__(self, path, kind, size=0, data=None, link=None, sha=None):
-        self.path, self.kind, self.size, self.data, self.link = path, kind, size, data, link
+    def __init__(self, path, kind, size=0, data=None, link=None, sha=None, perm=None):
+        self.path, self.kind, self.size, self.data, self.link, self.perm = path, kind, size, data, link, perm
         self.sha = sha if sha is not None else (sha256_hex(data) if data is not None else None)
 
 
@@ -592,7 +606,7 @@ def list_archive(kind, blob, rules=None):
                 elif m.issym():
                     out.append(Entry(name, "symlink", link=m.linkname))
                 elif m.isfile():
-                    out.append(Entry(name, "file", m.size, t.extractfile(m).read()))
+                    out.append(Entry(name, "file", m.size, t.extractfile(m).read(), perm=m.mode & 0o7777))
                 else:
                     die(f"member {m.name}: not a file, folder or link (the installer would refuse it)")
     elif kind == "zip":
@@ -605,7 +619,7 @@ def list_archive(kind, blob, rules=None):
                 elif mode == 0o120000:
                     out.append(Entry(name, "symlink", link=z.read(i).decode()))
                 else:
-                    out.append(Entry(name, "file", i.file_size, z.read(i)))
+                    out.append(Entry(name, "file", i.file_size, z.read(i), perm=(i.external_attr >> 16) & 0o7777))
     elif kind == "deb-tarball":
         return list_deb_tarball(blob, rules or [])[0]
     else:
@@ -771,6 +785,22 @@ def members_of(artifact, entries):
     return members
 
 
+# MARK: pin-time evidence for a data-only pack (plan v7.11 §34.2)
+
+INERT_CHECK = "inert: every placed member is a regular file without an execute bit (no link, no device)"
+CHROMIUM_FAMILY = ("chrome-headless-shell", "chromium")
+
+
+def inert_check(artifact, entries):
+    """The record line, or None when a placed entry could run or link."""
+    for dest, e in placed_entries(artifact, entries):
+        if e.kind == "dir":
+            continue
+        if e.kind != "file" or e.perm is None or e.perm & 0o111:
+            return None
+    return INERT_CHECK
+
+
 # MARK: pin-time checks of signed binaries (§4.6) and of ffmpeg's build (licensing review)
 
 MACHO_MAGIC = (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xfe\xed\xfa\xcf", b"\xbe\xba\xfe\xca")
@@ -926,6 +956,14 @@ def bump(src, pack_id, cache_dir, allow_tofu, codesign=None, gpg_run=None):
                     die(f"{pack_id}/{p}: Developer ID signatures are verified with codesign: run --bump {pack_id} on a Mac")
                 a["signatureCheck"] = check_signatures(a, entries, sig["teamId"], codesign)
                 print(f"    {a['signatureCheck']}")
+            if pack.get("exposure") == "briglia-output":
+                line = inert_check(a, entries)
+                if line is None:
+                    a.pop("inertCheck", None)
+                    print("    not inert: a placed member is a link, a device or carries an execute bit")
+                else:
+                    a["inertCheck"] = line
+                    print(f"    {line}")
             if pack.get("buildConfiguration"):
                 a["buildConfigurationCheck"] = check_build_configuration(a, entries, pack["buildConfiguration"])
                 print(f"    {a['buildConfigurationCheck']}")

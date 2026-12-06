@@ -99,6 +99,8 @@ struct HTMLPDFSelftest: ParsableCommand {
         for k in env.keys where k.hasPrefix("BRIGLIA_") || k.hasPrefix("ADA_") || k.hasPrefix("SM_") || k.hasPrefix("PLAYWRIGHT_") {
             env.removeValue(forKey: k)
         }
+        // HP123 reads the committed isolation file from the checkout.
+        env["BRIGLIA_REPO_ROOT"] = ProcessInfo.processInfo.environment["BRIGLIA_REPO_ROOT"] ?? fm.currentDirectoryPath
         let source = URL(fileURLWithPath: ProcessInfo.processInfo.arguments[0]).resolvingSymlinksInPath()
         let linked = root.appendingPathComponent(linkName)
         if link(source.path, linked.path) != 0 { try fm.copyItem(at: source, to: linked) }
@@ -147,6 +149,35 @@ final class HTMLPDFHarness {
             total += 1; failures += 1
             print("✖ SETUP-\(name) \(error)")
         }
+    }
+
+    /// The repository file next to the binary's sources (selftests run from
+    /// the checkout; `BRIGLIA_REPO_ROOT` overrides).
+    static func committedSpec() -> [String: Any]? {
+        let root = ProcessInfo.processInfo.environment["BRIGLIA_REPO_ROOT"] ?? FileManager.default.currentDirectoryPath
+        guard let d = FileManager.default.contents(atPath: root + "/packs/isolation/chrome-headless-shell.json"),
+              let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return nil }
+        return o
+    }
+
+    static func canonical(_ o: Any?) -> String {
+        guard let o, let d = try? JSONSerialization.data(withJSONObject: o, options: [.sortedKeys]) else { return "nil" }
+        return String(decoding: d, as: UTF8.self)
+    }
+
+    static func committedSpecMatches() -> Bool {
+        guard let c = committedSpec() else { return false }
+        let want = HTMLPDFMatrixCommand.specObject()
+        func sorted(_ spec: Any?) -> Any? {
+            guard var s = spec as? [String: Any] else { return spec }
+            for k in ["required", "udp"] { s[k] = (s[k] as? [String])?.sorted() }
+            return s
+        }
+        return canonical(c["configIds"]) == canonical(want["configIds"]) && canonical(sorted(c["cases"])) == canonical(sorted(want["cases"]))
+    }
+
+    static func committedSpecDetail() -> String {
+        "committed \(canonical(committedSpec().map { ["configIds": $0["configIds"] as Any, "cases": $0["cases"] as Any] })) code \(canonical(HTMLPDFMatrixCommand.specObject()))"
     }
 
     func runAll() {
@@ -308,6 +339,21 @@ final class HTMLPDFHarness {
                   && HeadlessShellPDF.isolationConfigId == HeadlessShellPDF.configId(base: HeadlessShellPDF.baseFlags, isolation: HeadlessShellPDF.isolationFlags)
                   && HeadlessShellPDF.isolationConfigId != HeadlessShellPDF.configId(base: HeadlessShellPDF.baseFlags, isolation: fewer)
                   && HeadlessShellPDF.isolationConfigId != HeadlessShellPDF.configId(base: HeadlessShellPDF.baseFlags, isolation: HeadlessShellPDF.isolationFlags, csp: "script-src 'self'"))
+            // Plan v7.11 §34.3 (C3): the per-platform flag builder is what
+            // production uses, and the committed isolation file equals the code.
+            check("HP122", "the base flags are a pure function of the platform; production uses this platform's",
+                  HeadlessShellPDF.baseFlags == HeadlessShellPDF.baseFlags(for: HeadlessShellPDF.currentPlatform)
+                  && HeadlessShellPDF.baseFlags(for: .macosArm64).contains("--use-mock-keychain")
+                  && !HeadlessShellPDF.baseFlags(for: .linuxX64).contains("--use-mock-keychain")
+                  && HeadlessShellPDF.isolationConfigId == HeadlessShellPDF.configId(for: HeadlessShellPDF.currentPlatform)
+                  && Set(PackPlatform.allCases.map { HeadlessShellPDF.configId(for: $0) }).count == 2)
+            check("HP123", "the committed packs/isolation/chrome-headless-shell.json carries the code's configIds and case list",
+                  Self.committedSpecMatches(), Self.committedSpecDetail())
+            let d32 = String(repeating: "a", count: 64)
+            check("HP124", "the matrix refuses a lease that is not the exact current pin (an acceptsPrevious fallback)",
+                  HTMLPDFMatrix.leaseIsCurrentPin(generation: "/s/chrome-headless-shell/158.0.1.2-\(d32.prefix(32))-g3", version: "158.0.1.2", digest: d32)
+                  && !HTMLPDFMatrix.leaseIsCurrentPin(generation: "/s/chrome-headless-shell/157.0.1.2-\(d32.prefix(32))-g1", version: "158.0.1.2", digest: d32)
+                  && !HTMLPDFMatrix.leaseIsCurrentPin(generation: "/s/chrome-headless-shell/158.0.1.2-\(String(repeating: "b", count: 32))-g1", version: "158.0.1.2", digest: d32))
             setenv("BRIGLIA_SECRET_X", "1", 1); setenv("HTTPS_PROXY", "http://p:1", 1)
             defer { unsetenv("BRIGLIA_SECRET_X"); unsetenv("HTTPS_PROXY") }
             let env = HeadlessShellPDF.environment(run: URL(fileURLWithPath: "/r"), fontsConf: "/f/fonts.conf")

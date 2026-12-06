@@ -1,0 +1,605 @@
+{
+ "_comment": "Isolation records of the HTML→PDF engine (plan §31.5, v7.11 §34.3 C3): one passing `briglia __html-pdf-matrix --json` record per private platform for the pinned build; configIds and cases must equal the code (__htmlpdf-selftest HP123). Add the new records with every chrome-headless-shell pin bump. Destinations are 127.0.0.1, ::1 or <class>:<opaque id> and the executable is inside the pack store: no raw address or local path is committed.",
+ "schema": 1,
+ "pack": "chrome-headless-shell",
+ "configIds": {
+  "linux-arm64": "345fa0ced0c9aaeed1471b6b16543e8b98f22c0c21e874c57343d35f8c9e2a12",
+  "linux-x64": "345fa0ced0c9aaeed1471b6b16543e8b98f22c0c21e874c57343d35f8c9e2a12",
+  "macos-arm64": "00ddd21484dfd878db680024fa97b0db68fd7034a03edaf288a8febb40bc3c3c"
+ },
+ "cases": {
+  "global": {
+   "dns-prefetch": "informational",
+   "meta-refresh": "refused-as-expected"
+  },
+  "informational": {
+   "preconnect": "informational",
+   "proxy-variables": "informational"
+  },
+  "required": [
+   "stylesheet",
+   "import",
+   "font-face",
+   "background",
+   "image",
+   "redirect",
+   "iframe",
+   "object",
+   "preload",
+   "prefetch",
+   "fetch",
+   "xhr",
+   "websocket",
+   "beacon",
+   "eventsource",
+   "script-image",
+   "webrtc"
+  ],
+  "udp": [
+   "webrtc"
+  ]
+ },
+ "records": [
+  {
+   "artifactSha256": "9ab7c86e4bee7ad5d0d6ae4eb7f23ebf82392cb404ed1e92664095bd152265e7",
+   "at": "2026-12-06T05:14:12Z",
+   "cases": [
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "127.0.0.1",
+     "name": "stylesheet",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "127.0.0.1",
+     "name": "import",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "127.0.0.1",
+     "name": "font-face",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "127.0.0.1",
+     "name": "background",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "127.0.0.1",
+     "name": "image",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 2,
+     "controlUdp": 0,
+     "destination": "127.0.0.1",
+     "name": "redirect",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "127.0.0.1",
+     "name": "iframe",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "127.0.0.1",
+     "name": "object",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "127.0.0.1",
+     "name": "preload",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 0,
+     "controlUdp": 0,
+     "destination": "127.0.0.1",
+     "name": "preconnect",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "informational: the control stayed silent (no connection with every protection off)"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "127.0.0.1",
+     "name": "prefetch",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "127.0.0.1",
+     "name": "fetch",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "127.0.0.1",
+     "name": "xhr",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "127.0.0.1",
+     "name": "websocket",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "127.0.0.1",
+     "name": "beacon",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "127.0.0.1",
+     "name": "eventsource",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "127.0.0.1",
+     "name": "script-image",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 0,
+     "controlUdp": 4,
+     "destination": "127.0.0.1",
+     "name": "webrtc",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 0,
+     "controlUdp": 0,
+     "destination": "127.0.0.1",
+     "name": "proxy-variables",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "informational: unexercised control: the engine did not use the proxy variables; production passes none"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "::1",
+     "name": "stylesheet",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "::1",
+     "name": "import",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "::1",
+     "name": "font-face",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "::1",
+     "name": "background",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "::1",
+     "name": "image",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 2,
+     "controlUdp": 0,
+     "destination": "::1",
+     "name": "redirect",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "::1",
+     "name": "iframe",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "::1",
+     "name": "object",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "::1",
+     "name": "preload",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 0,
+     "controlUdp": 0,
+     "destination": "::1",
+     "name": "preconnect",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "informational: the control stayed silent (no connection with every protection off)"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "::1",
+     "name": "prefetch",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "::1",
+     "name": "fetch",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "::1",
+     "name": "xhr",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "::1",
+     "name": "websocket",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "::1",
+     "name": "beacon",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "::1",
+     "name": "eventsource",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "::1",
+     "name": "script-image",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 0,
+     "controlUdp": 4,
+     "destination": "::1",
+     "name": "webrtc",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 0,
+     "controlUdp": 0,
+     "destination": "::1",
+     "name": "proxy-variables",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "informational: unexercised control: the engine did not use the proxy variables; production passes none"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "private-ipv4:bd536db57bf4f82b",
+     "name": "stylesheet",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "private-ipv4:bd536db57bf4f82b",
+     "name": "import",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "private-ipv4:bd536db57bf4f82b",
+     "name": "font-face",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "private-ipv4:bd536db57bf4f82b",
+     "name": "background",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "private-ipv4:bd536db57bf4f82b",
+     "name": "image",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 2,
+     "controlUdp": 0,
+     "destination": "private-ipv4:bd536db57bf4f82b",
+     "name": "redirect",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "private-ipv4:bd536db57bf4f82b",
+     "name": "iframe",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "private-ipv4:bd536db57bf4f82b",
+     "name": "object",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "private-ipv4:bd536db57bf4f82b",
+     "name": "preload",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 0,
+     "controlUdp": 0,
+     "destination": "private-ipv4:bd536db57bf4f82b",
+     "name": "preconnect",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "informational: the control stayed silent (no connection with every protection off)"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "private-ipv4:bd536db57bf4f82b",
+     "name": "prefetch",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "private-ipv4:bd536db57bf4f82b",
+     "name": "fetch",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "private-ipv4:bd536db57bf4f82b",
+     "name": "xhr",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "private-ipv4:bd536db57bf4f82b",
+     "name": "websocket",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "private-ipv4:bd536db57bf4f82b",
+     "name": "beacon",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "private-ipv4:bd536db57bf4f82b",
+     "name": "eventsource",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 1,
+     "controlUdp": 0,
+     "destination": "private-ipv4:bd536db57bf4f82b",
+     "name": "script-image",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 0,
+     "controlUdp": 4,
+     "destination": "private-ipv4:bd536db57bf4f82b",
+     "name": "webrtc",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "pass"
+    },
+    {
+     "controlTcp": 0,
+     "controlUdp": 0,
+     "destination": "private-ipv4:bd536db57bf4f82b",
+     "name": "proxy-variables",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "informational: unexercised control: the engine did not use the proxy variables; production passes none"
+    },
+    {
+     "controlTcp": 0,
+     "controlUdp": 0,
+     "destination": "-",
+     "name": "meta-refresh",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "refused-as-expected"
+    },
+    {
+     "controlTcp": 0,
+     "controlUdp": 0,
+     "destination": "-",
+     "name": "dns-prefetch",
+     "productionTcp": 0,
+     "productionUdp": 0,
+     "verdict": "informational: DNS lookups are not observable by this runner; production maps every host to NOTFOUND"
+    }
+   ],
+   "excludedDestinations": [
+    "link-local-ipv6:e8f3205081819069",
+    "link-local-ipv6:a7581e3620693ff7",
+    "link-local-ipv6:699f0f89f413e1d3",
+    "link-local-ipv6:827ac3a1b63448c4",
+    "link-local-ipv6:73ac5c8398e00f58",
+    "link-local-ipv6:beb9109ab5654ff4",
+    "link-local-ipv6:8f566a2155e273c6",
+    "link-local-ipv6:a5c6418609380865"
+   ],
+   "executable": "chrome-headless-shell/158.0.8127.107-30675a3efbbc01418e10ffe5e7ad166d-g1/chs/chrome-headless-shell",
+   "isolationConfigId": "00ddd21484dfd878db680024fa97b0db68fd7034a03edaf288a8febb40bc3c3c",
+   "pack": "chrome-headless-shell",
+   "passed": true,
+   "pinDigest": "30675a3efbbc01418e10ffe5e7ad166dff969ea000de67047506235b52cd7631",
+   "platform": "macos-arm64",
+   "runner": {
+    "briglia": "0.1.0-dev",
+    "machine": "arm64",
+    "os": "Darwin",
+    "osVersion": "Version 27.0.1 (Build 26A434)",
+    "release": "27.0.0"
+   },
+   "version": "158.0.8127.107"
+  }
+ ]
+}

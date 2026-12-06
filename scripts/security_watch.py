@@ -69,8 +69,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import advisory_toolpacks as toolpacks  # noqa: E402
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_INVENTORY = os.path.join(ROOT, "security", "dependencies.json")
+DEFAULT_LO_SERIES = os.path.join(ROOT, "security", "libreoffice-series.json")
 OSV_API = "https://api.osv.dev"
 GITHUB_API = "https://api.github.com"
 KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
@@ -183,11 +187,24 @@ def parse_semver(v):
     return nums + (pre_key,)
 
 
+# One clause of the shape "<lower> <= <upper>" or "<lower> < <upper>", with
+# no leading operator: a few upstream advisories write their range like this
+# (GHSA-9556-94c5-c3j8: "2.0.0<=2.4.0"). Read as ">= lower" plus the upper
+# bound; the inclusive lower bound can only add findings, never hide one.
+BOUNDED_RE = re.compile(r"^\s*([0-9][^\s<>=,]*)\s*(<=|<)\s*([0-9][^\s<>=,]*)\s*$")
+
+
 def in_range(version, rng):
     """True/False when `rng` (e.g. ">= 1.0.0, < 1.3.1") can be evaluated, else None."""
     v = parse_semver(version or "")
     if v is None or not isinstance(rng, str) or not rng.strip():
         return None
+    m = BOUNDED_RE.match(rng)
+    if m:
+        lo, op, hi = parse_semver(m.group(1)), m.group(2), parse_semver(m.group(3))
+        if lo is None or hi is None or lo > hi:
+            return None
+        return v >= lo and (v <= hi if op == "<=" else v < hi)
     for clause in rng.split(","):
         m = re.match(r"^\s*(>=|<=|>|<|=)?\s*(\S+)\s*$", clause)
         if not m:
@@ -608,6 +625,9 @@ def pin_doc(component, blockers, newest, end):
             lines.append(f"- behind: Node published security release {b.split(':', 1)[1]} on the pinned line (blocker `{b}`)")
         elif b.startswith("node-eol:"):
             lines.append(f"- end of life: the Node release schedule ends line v{b.split(':', 1)[1]} on {end} (blocker `{b}`)")
+        elif toolpacks.valid_token(b):
+            # Plan v7.11 §34.3: toolchain packs (Chrome for Testing, ffmpeg, LibreOffice).
+            lines.append(f"- behind: {toolpacks.describe(b)} (blocker `{b}`)")
     lines += ["", "Affected inventory components:",
               f"- `{component['id']}` — {component['name']} {component.get('version')} · owner {component['owner']} · {component['source'].split(':')[0]}",
               "", f"Newest security release on the pinned line: {newest or 'none listed'} · line end of life: {end}",
@@ -1153,6 +1173,38 @@ def run(args):
                 else:
                     pin_clear.add(c["id"])
 
+    # Plan v7.11 §34.3: the toolchain packs' own upstream feeds. A failed or
+    # incomplete feed leaves existing issues as they are (never "clear").
+    tps = [c for c in components if c.get("watch") in toolpacks.WATCHES and c.get("pin_kind") == "exact" and c.get("version")]
+    if tps:
+        try:
+            with open(getattr(args, "libreoffice_series", None) or DEFAULT_LO_SERIES, encoding="utf-8") as f:
+                series = toolpacks.load_series(f.read())
+        except (OSError, toolpacks.FeedError) as e:
+            series = None
+            failures.append(f"LibreOffice series file: {e}")
+            complete = False
+        tp_feeds = toolpacks.Feeds(get=getattr(args, "toolpack_get", None) or toolpacks.fetch, series=series)
+        for c in tps:
+            try:
+                r = tp_feeds.evaluate(c)
+            except toolpacks.FeedError as e:
+                failures.append(f"Toolpack {c['id']}: {e}")
+                feeds[f"Toolpack {c['id']}"] = "FAILED"
+                complete = False
+                continue
+            feeds[f"Toolpack {c['id']}"] = (("stale: " + ", ".join(r["tokens"])) if r["tokens"] else f"ok ({c['version']})") \
+                + (f"; {len(r['unknown'])} unknown" if r["unknown"] else "") + f"; {r['evidence']}"
+            if r["tokens"]:
+                pin_docs.append(pin_doc(c, r["tokens"], None, "n/a"))
+            else:
+                pin_clear.add(c["id"])
+            for cve in r["unknown"]:
+                raw.append({"ids": [cve], "summary": f"LibreOffice advisory {cve}: the vendor page names no fix for the pinned series {c['version']}",
+                            "severity": "UNKNOWN", "components": {c["id"]}, "fixed": set(),
+                            "applies": "applicability unknown (no fix on the pinned series, no vendor statement, announced after it branched)",
+                            "url": toolpacks.TDF_URL})
+
     groups = merge_findings(raw)
     if len(groups) > MAX_FINDINGS:
         failures.append(f"{len(groups)} findings exceed the per-run bound {MAX_FINDINGS}; only the first {MAX_FINDINGS} posted")
@@ -1198,6 +1250,7 @@ def main(argv=None):
     p.add_argument("--node-schedule", default=NODE_SCHEDULE)
     p.add_argument("--node-wg", default=NODE_WG)
     p.add_argument("--curation", help="curation.json from advisory_fetch.py (plan v20 §9.5.10.2)")
+    p.add_argument("--libreoffice-series", default=DEFAULT_LO_SERIES)
     p.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))
     args = p.parse_args(argv)
     args.token = os.environ.get("GITHUB_TOKEN", "")
