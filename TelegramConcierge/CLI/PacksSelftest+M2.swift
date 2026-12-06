@@ -189,6 +189,7 @@ extension PacksHarness {
     echo "SSL_CERT_FILE=${SSL_CERT_FILE-}"
     if [ "$1" = "-m" ] && [ "$2" = "venv" ]; then
       for a in "$@"; do [ "$a" = "--bogus" ] && { echo "venv: unrecognized arguments: --bogus" >&2; exit 2; }; done
+      [ -n "${FAKEPY_VENV_LOG-}" ] && echo "venv $*" >> "$FAKEPY_VENV_LOG"
       for d in "$@"; do :; done
       for a in "$@"; do [ "$a" = "--clear" ] && rm -rf "$d"; done
       # Like CPython: pyvenv.cfg is rewritten, an existing interpreter link is kept.

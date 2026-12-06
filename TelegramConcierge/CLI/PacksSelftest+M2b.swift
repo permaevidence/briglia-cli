@@ -23,6 +23,33 @@ extension PacksHarness {
         runM2bLate()
         runM2bSources()
         runM2bFallback()
+        runM2bPublish()
+    }
+
+    /// Round 8, TV72 in a group of its own (gate 2026-12-06): a failure after
+    /// the rename of `current` (the folder sync) keeps the new environment.
+    func runM2bPublish() {
+        run("m2b python env publish") {
+            try withServer { s in
+                let fx = try pythonPin(server: s)
+                use([fx.pin])
+                _ = try install(PythonPack.id)
+                let child = group.appendingPathComponent("briglia")
+                let pip = try launcher(PythonPack.id, "pip")
+                _ = try runTool(pip, ["install", "foo==1.2"])
+                var fx2 = try pythonPin(server: s)
+                fx2.pin.version = "3.14.11"
+                use([fx2.pin])
+                _ = try install(PythonPack.id)
+                let before = withDataRoot(child) { PythonUserEnv.current()?.id }
+                let (proc6, out6) = try startChild(["--op", "user-env-rebuild"], env: ["BRIGLIA_PACK_TEST_USER_ENV_FSYNC_FAIL": "1"])
+                let res6 = childResult(proc6, out6)
+                let now6 = withDataRoot(child) { PythonUserEnv.current() }
+                check("TV72", "the switch is published but the folder sync fails: `current` still names a complete environment on the new Python",
+                      res6.contains("rebuilt(") && now6 != nil && now6?.id != before && now6?.info.base == PythonPack.readySelection(table)?.gen
+                      && now6.map { PythonUserEnv.userLayer($0.dir) } == ["foo==1.2"], "\(res6) \(String(describing: now6?.id))")
+            }
+        }
     }
 
     /// Before the pack is installed, python3/pip are the computer's own; in a
@@ -246,7 +273,7 @@ extension PacksHarness {
                 ([script.path], true), (["-u", script.path, "a"], true), (["-X", "dev", script.path], true), (["-Xdev", "-B", script.path], true),
                 (["pdf/audit_pdf.py"], false), (["-c", "x", script.path], false), (["-m", "venv", script.path], false),
                 ([sibling.appendingPathComponent("x.py").path], false), ([link.path], true), (["-"], false), ([], false),
-                (["--", script.path], true),
+                (["--", script.path], true), (["-c", script.path], false), (["-Ic", script.path], false),
             ]
             let bad = cases.filter { PythonUserEnv.isBrigliaSkillRun($0.0, skillsRoot: root, cwd: group.path) != $0.1 }.map { "\($0.0)" }
             let rel = PythonUserEnv.isBrigliaSkillRun(["audit_pdf.py"], skillsRoot: root, cwd: skills.appendingPathComponent("pdf").path)
@@ -376,8 +403,9 @@ extension PacksHarness {
                       pv.status == 0 && PackStore.derivedRecords().contains { $0.path.hasSuffix("/proj2/.venv") && $0.base == old }, pv.out + pv.err)
                 var notices: [String] = []
                 // A run still in the old environment (its use lock held): kept until it ends.
-                let busy = first.flatMap { e in withDataRoot(child) { UserEnvLock.take(PythonUserEnv.useFile(e.id), exclusive: false) } }
                 let r = withDataRoot(child) { PythonUserEnv.rebuild(table: table, notify: { notices.append($0) }) }
+                // Taken only after the rebuild (gate fix, P309): nothing may have deleted the old one meanwhile.
+                let busy = first.flatMap { e in withDataRoot(child) { UserEnvLock.take(PythonUserEnv.useFile(e.id), exclusive: false) } }
                 let now = withDataRoot(child) { PythonUserEnv.current() }
                 // Round 1, R2/R6: the previous environment is never deleted automatically
                 // (a console script may still run from it); it is listed as old and
@@ -544,10 +572,15 @@ extension PacksHarness {
                 _ = try install(PythonPack.id)
                 let changing = withDataRoot(child) { UserEnvLock.take(PythonUserEnv.changeLockFile, exclusive: false) }
                 let before = withDataRoot(child) { PythonUserEnv.current()?.id }
+                let venvLog = group.appendingPathComponent("venv-calls-tv45.log")
+                try? FileManager.default.removeItem(at: venvLog)
+                setenv("FAKEPY_VENV_LOG", venvLog.path, 1)
                 let r = withDataRoot(child) { PythonUserEnv.rebuild(table: table) }
+                unsetenv("FAKEPY_VENV_LOG")
+                let venvCalls = (try? String(contentsOf: venvLog, encoding: .utf8))?.split(separator: "\n").count ?? 0
                 changing?.release()
-                check("TV45", "while a package change runs, a rebuild does not start (busy; nothing switched, no half environment)",
-                      r == .busy && withDataRoot(child) { PythonUserEnv.current()?.id == before && PythonUserEnv.ids() == [before ?? "-"] }, "\(r)")
+                check("TV45", "while a package change runs, a rebuild does not start (busy, no environment built at all; nothing switched, no half environment)",
+                      r == .busy && venvCalls == 0 && withDataRoot(child) { PythonUserEnv.current()?.id == before && PythonUserEnv.ids() == [before ?? "-"] }, "\(r)")
                 // Round 8: a change while the rebuild builds (outside the launchers, then through one)
                 // moves the snapshot; the rebuild starts again from a fresh one, nothing is merged.
                 let gate = group.appendingPathComponent("switch-gate").path
@@ -825,12 +858,9 @@ extension PacksHarness {
                         check("TV86", "an unreadable old-Python lock (skipped: running as root)", true, "")
                     }
                 }
-                // Round 8: a failure after the rename (the folder sync) keeps the new environment.
-                let (proc6, out6) = try startChild(["--op", "user-env-rebuild"], env: ["BRIGLIA_PACK_TEST_USER_ENV_FSYNC_FAIL": "1"])
-                let res6 = childResult(proc6, out6)
-                let now6 = withDataRoot(child) { PythonUserEnv.current() }
-                check("TV72", "the switch is published but the folder sync fails: `current` still names a complete environment on the new Python",
-                      res6.contains("rebuilt(") && now6 != nil && now6?.info.base == PythonPack.readySelection(table)?.gen, "\(res6) \(String(describing: now6?.id))")
+                // (TV72, the failed folder sync after the rename, has its own group since the gate: its
+                // planted bug deletes the live environment, which would break the setup of later checks.)
+                _ = withDataRoot(child) { PythonUserEnv.rebuild(table: table, force: true) }
                 // Round 12: with --accept-missing, a project present as another version is removed, not published.
                 var fx9 = try pythonPin(server: s)
                 fx9.pin.version = "3.14.19"
