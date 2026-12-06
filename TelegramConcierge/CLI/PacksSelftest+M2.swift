@@ -63,6 +63,9 @@ extension PacksHarness {
         for r in $reqs; do case "$r" in nowheel*) echo "ERROR: No matching distribution found for $r" >&2; exit 1;; esac; done
         for r in $reqs; do
           n=${r%%==*}; v=${r#*==}; [ "$v" = "$r" ] && v=1.0
+          # zbumper's install replaces foo (a dependency moving on, M2b R5).
+          [ "$n" = "zbumper" ] && rm -rf "$sp"/foo-*.dist-info && mkdir -p "$sp/foo-9.9.dist-info" && printf 'Name: foo\nVersion: 9.9\n\n' > "$sp/foo-9.9.dist-info/METADATA"
+          [ "$n" = "foo" ] && rm -rf "$sp"/foo-*.dist-info
           mkdir -p "$sp/$n-$v.dist-info"
           printf 'Metadata-Version: 2.1\nName: %s\nVersion: %s\n\n' "$n" "$v" > "$sp/$n-$v.dist-info/METADATA"
         done

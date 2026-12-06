@@ -19,6 +19,7 @@ extension PacksHarness {
         runM2bLaunchers()
         runM2bRebuild()
         runM2bSystemPython()
+        runM2bChanges()
     }
 
     /// The coordinator's requirements for python3 on the agent's PATH:
@@ -120,10 +121,18 @@ extension PacksHarness {
             try dist("tiny_pkg-0.1.dist-info", nil)
             try dist("mylib-1.0.dist-info", "Name: mylib\nVersion: 1.0\n\n", direct: #"{"url":"file:///w/mylib","dir_info":{"editable":true}}"#)
             try dist("gitpkg-2.0.dist-info", "Name: gitpkg\nVersion: 2.0\n\n", direct: #"{"url":"https://example.invalid/gitpkg.zip"}"#)
+            // Round 1, R4: VCS (scheme, commit, subdirectory), archive subdirectory, local folder subdirectory.
+            try dist("demo-1.0.dist-info", "Name: demo\nVersion: 1.0\n\n",
+                     direct: #"{"url":"https://example.invalid/repo.git","vcs_info":{"vcs":"git","commit_id":"0123456789012345678901234567890123456789"},"subdirectory":"python"}"#)
+            try dist("arch-2.0.dist-info", "Name: arch\nVersion: 2.0\n\n", direct: #"{"url":"https://example.invalid/a.zip","archive_info":{},"subdirectory":"pkg"}"#)
+            try dist("localpkg-0.3.dist-info", "Name: localpkg\nVersion: 0.3\n\n", direct: #"{"url":"file:///w/repo","dir_info":{},"subdirectory":"sub"}"#)
             try FileManager.default.createDirectory(at: sp.appendingPathComponent("requests"), withIntermediateDirectories: true)
             let layer = PythonUserEnv.userLayer(env)
             check("TV2", "user layer: name==version from METADATA (or the folder name), `-e` for editable installs, `name @ url` for direct URLs",
-                  layer == ["gitpkg @ https://example.invalid/gitpkg.zip", "-e file:///w/mylib", "Requests==2.32.0", "tiny_pkg==0.1"], "\(layer)")
+                  layer == ["arch @ https://example.invalid/a.zip#subdirectory=pkg",
+                            "demo @ git+https://example.invalid/repo.git@0123456789012345678901234567890123456789#subdirectory=python",
+                            "gitpkg @ https://example.invalid/gitpkg.zip", "localpkg @ file:///w/repo/sub", "-e file:///w/mylib",
+                            "Requests==2.32.0", "tiny_pkg==0.1"], "\(layer)")
             check("TV3", "env IDs: e<N> only", PythonUserEnv.validID("e1") && PythonUserEnv.validID("e42") && !PythonUserEnv.validID("e")
                   && !PythonUserEnv.validID("x1") && !PythonUserEnv.validID("e1/..") && !PythonUserEnv.validID("e-1"))
             check("TV4", "notice names: at most five, then a count",
@@ -228,13 +237,21 @@ extension PacksHarness {
                 let busy = first.flatMap { e in withDataRoot(child) { UserEnvLock.take(PythonUserEnv.useFile(e.id), exclusive: false) } }
                 let r = withDataRoot(child) { PythonUserEnv.rebuild(table: table, notify: { notices.append($0) }) }
                 let now = withDataRoot(child) { PythonUserEnv.current() }
-                let keptWhileUsed = first.map { RuntimeFS.kind($0.dir.path) == .directory } ?? false
+                // Round 1, R2/R6: the previous environment is never deleted automatically
+                // (a console script may still run from it); it is listed as old and
+                // removed explicitly, refused while a run holds it.
+                let kept = first.map { RuntimeFS.kind($0.dir.path) == .directory } ?? false
+                let listed = withDataRoot(child) { PythonUserEnv.detailLines(table: table).contains { $0.contains("old: your previous Python environment") }
+                    && (PackStore.status(table: table).extraOld[PythonPack.id] ?? 0) > 0 }
+                let refused = withDataRoot(child) { PythonUserEnv.removeOld() }
                 busy?.release()
-                withDataRoot(child) { PythonUserEnv.cleanupOld() }
+                let removed = withDataRoot(child) { PythonUserEnv.removeOld() }
                 let gone = first.map { RuntimeFS.kind($0.dir.path) == .absent } ?? false
-                check("TV31", "rebuild: a new environment on the new Python with the user's packages reinstalled; the old one kept while a run uses it, then deleted; no notice",
+                check("TV31", "rebuild: a new environment on the new Python with the user's packages reinstalled; the old one kept and listed as old; explicit removal refused while a run holds it, then done; no notice",
                       r == .rebuilt(reinstalled: 1) && now?.info.base == new && now.map { PythonUserEnv.userLayer($0.dir) } == ["foo==1.2"]
-                      && keptWhileUsed && gone && notices.isEmpty, "\(r) \(String(describing: now)) \(keptWhileUsed) \(gone) \(notices)")
+                      && kept && listed && refused.inUse == [first?.id ?? "-"] && removed.removed.map(\.id) == [first?.id ?? "-"] && gone
+                      && !PackStore.derivedRecords().contains { $0.path == first?.dir.standardizedFileURL.path } && notices.isEmpty,
+                      "\(r) \(kept) \(listed) \(refused) \(removed.removed.map(\.id)) \(gone) \(notices)")
                 let b = try runTool(py, ["hi"])
                 check("TV32", "the launcher then runs the new environment", b.out.contains("prefix=\(now?.dir.path ?? "-")"), b.out)
                 // A package that cannot be reinstalled: the old environment stays, one notice.
@@ -307,6 +324,96 @@ extension PacksHarness {
         }
     }
 
+
+    /// Round 1: package changes and rebuilds coordinate (R1), the old base is
+    /// admitted for real (R3), one-at-a-time installs are validated (R5), the
+    /// hold never blocks recovery from a gone base (R7).
+    func runM2bChanges() {
+        run("m2b python env changes") {
+            try withServer { s in
+                let fx = try pythonPin(server: s)
+                use([fx.pin])
+                _ = try install(PythonPack.id)
+                let child = group.appendingPathComponent("briglia")
+                let py = try launcher(PythonPack.id, "python3")
+                let pip = try launcher(PythonPack.id, "pip")
+                _ = try runTool(pip, ["install", "foo==1.2"])
+                // A rebuild in progress (change lock exclusive): pip and `python3 -m pip` refuse; python3 runs.
+                let rebuilding = withDataRoot(child) { UserEnvLock.take(PythonUserEnv.changeLockFile, exclusive: true) }
+                let p1 = try runTool(pip, ["install", "bar"])
+                let p2 = try runTool(py, ["-m", "pip", "install", "bar"])
+                let p3 = try runTool(py, ["ok"])
+                rebuilding?.release()
+                check("TV44", "while a rebuild holds the change lock, pip and `python3 -m pip` exit 75 with the reason; python3 still runs",
+                      rebuilding != nil && p1.status == PackRun.exitInstalling && p1.err.contains("being moved") && p2.status == PackRun.exitInstalling
+                      && p3.status == 0 && p3.out.contains("fakepy ok"), p1.err + p2.err + p3.out)
+                // A package change running (change lock shared): a rebuild does not start.
+                var fx2 = try pythonPin(server: s)
+                fx2.pin.version = "3.14.11"
+                use([fx2.pin])
+                _ = try install(PythonPack.id)
+                let changing = withDataRoot(child) { UserEnvLock.take(PythonUserEnv.changeLockFile, exclusive: false) }
+                let before = withDataRoot(child) { PythonUserEnv.current()?.id }
+                let r = withDataRoot(child) { PythonUserEnv.rebuild(table: table) }
+                changing?.release()
+                check("TV45", "while a package change runs, a rebuild does not start (busy; nothing switched, no half environment)",
+                      r == .busy && withDataRoot(child) { PythonUserEnv.current()?.id == before && PythonUserEnv.ids() == [before ?? "-"] }, "\(r)")
+                // A change that bypasses the lock while the rebuild runs: nothing is switched.
+                let gate = group.appendingPathComponent("switch-gate").path
+                let (proc, out) = try startChild(["--op", "user-env-rebuild"], env: ["BRIGLIA_PACK_TEST_PAUSE": "user-env-before-switch:\(gate)"])
+                let reached = waitFor(30) { FileManager.default.fileExists(atPath: gate + ".reached") }
+                if let cur = withDataRoot(child, { PythonUserEnv.current() }), let sp = PythonUserEnv.sitePackages(cur.dir) {
+                    try FileManager.default.createDirectory(at: sp.appendingPathComponent("sneaky-1.0.dist-info"), withIntermediateDirectories: true)
+                    try Data("Name: sneaky\nVersion: 1.0\n\n".utf8).write(to: sp.appendingPathComponent("sneaky-1.0.dist-info/METADATA"))
+                }
+                FileManager.default.createFile(atPath: gate, contents: Data())
+                let res = childResult(proc, out)
+                let after = withDataRoot(child) { (PythonUserEnv.current()?.id, PythonUserEnv.ids()) }
+                check("TV46", "a package change that bypassed the lock during a rebuild: nothing is switched, the new environment is deleted",
+                      reached && res.contains("busy") && after.0 == before && after.1 == [before ?? "-"], "\(res) \(after)")
+                // One-at-a-time installs that undo each other are not a success.
+                if let cur = withDataRoot(child, { PythonUserEnv.current() }), let sp = PythonUserEnv.sitePackages(cur.dir) {
+                    PacksFixture.forceRemove(sp.appendingPathComponent("sneaky-1.0.dist-info"))
+                    for (n, v) in [("zbumper", "1.0"), ("nowheel_x", "1.0")] {
+                        try FileManager.default.createDirectory(at: sp.appendingPathComponent("\(n)-\(v).dist-info"), withIntermediateDirectories: true)
+                        try Data("Name: \(n)\nVersion: \(v)\n\n".utf8).write(to: sp.appendingPathComponent("\(n)-\(v).dist-info/METADATA"))
+                    }
+                }
+                var notices: [String] = []
+                let k = withDataRoot(child) { PythonUserEnv.rebuild(table: table, force: true, notify: { notices.append($0) }) }
+                check("TV48", "one-at-a-time reinstalls are checked at the end: a package another install replaced counts as not reinstalled",
+                      { if case .keptOld(let f) = k { return f.contains("foo==1.2") && f.contains("nowheel_x==1.0") && !f.contains("zbumper==1.0") }; return false }()
+                      && notices.count == 1, "\(k) \(notices)")
+                // The hold never blocks recovery when the environment's Python is gone.
+                if let base = withDataRoot(child, { PythonUserEnv.current()?.info.base }) {
+                    // The payload goes but the use lock and marker stay (a removal interrupted after the payload).
+                    PacksFixture.forceRemove(PackStorePaths.genDir(base.pin, base.generation).appendingPathComponent("python/bin"))
+                }
+                let c = try runTool(py, ["hi"])
+                let pp = try runTool(pip, ["install", "zed"])
+                check("TV47", "an old base whose lock file survives but whose interpreter is gone is not admitted: python3 runs Briglia's Python with a note, pip exits 75",
+                      c.status == 0 && c.err.contains("being rebuilt") && pp.status == PackRun.exitInstalling, c.out + c.err + pp.err)
+                let held = withDataRoot(child) { PythonUserEnv.rebuild(table: table) }
+                check("TV49", "with the old base gone, a background rebuild runs despite the failure hold and switches",
+                      { if case .switchedWithout = held { return true }; if case .rebuilt = held { return true }; return false }()
+                      && withDataRoot(child) { PythonUserEnv.current()?.info.base } == PythonPack.readySelection(table)?.gen, "\(held)")
+            }
+        }
+    }
+
+    /// `__packs-selftest --op …` in a child that a test can pause.
+    func startChild(_ args: [String], env extra: [String: String] = [:]) throws -> (Process, Pipe) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: selfPath)
+        p.arguments = ["__packs-selftest"] + args
+        p.environment = try installEnv(extra)
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        try p.run()
+        return (p, out)
+    }
+
     /// A ready selection or a thrown setup failure.
     func XCTUnwrapGen(_ sel: PackStore.Selection?) throws -> PackGenRef {
         guard let sel else { throw PackStoreError("the python pack is not ready") }
@@ -315,6 +422,12 @@ extension PacksHarness {
 }
 
 extension PacksSelftestOps {
+    /// `--op user-env-rebuild`: a rebuild in a child (pause seams).
+    static func userEnvRebuild(_ table: PackPinTable) {
+        print("RESULT \(PythonUserEnv.rebuild(table: table, force: true))")
+        fflush(stdout)
+    }
+
     /// `--op user-env-create`: the user's environment made in a child (the
     /// default profile of `XDG_DATA_HOME`), so a test can crash it.
     static func userEnvCreate(_ table: PackPinTable) {

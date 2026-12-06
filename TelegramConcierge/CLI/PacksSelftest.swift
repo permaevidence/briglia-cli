@@ -365,6 +365,8 @@ enum PacksSelftestOps {
         case "legacy-remove":
             // M2: the retired venv's removal in a child (crash seam tests).
             print("RESULT \(PythonPack.removeRetiredLegacy())")
+        case "user-env-rebuild":
+            userEnvRebuild(table)
         case "user-env-create":
             // M2b: the user's Python environment made in a child (crash seams).
             userEnvCreate(table)
