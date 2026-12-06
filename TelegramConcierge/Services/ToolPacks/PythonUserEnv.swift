@@ -151,30 +151,81 @@ enum PythonUserEnv {
 
     /// What a rebuild's snapshot must still be at the switch: the generation,
     /// the package metadata (site-packages' and every dist-info folder's
-    /// modification time) and the parsed user layer itself (round 8: an
-    /// in-place edit of a direct_url.json changes the layer, not the folder
-    /// times). nil when the packages cannot be listed (round 8: never read as
-    /// "no packages").
+    /// modification time) and the parsed user layer, both read from ONE
+    /// checked listing of the environment's single site-packages (round 9).
+    /// nil when anything that exists cannot be read: a folder that cannot be
+    /// listed or searched, a METADATA or direct_url.json that cannot be read,
+    /// two candidate site-packages. Only a confirmed missing path is empty.
+    ///
+    /// The final snapshot is a scan, not an instant: a change made outside
+    /// the launchers that overlaps it (or finishes after it) may stay in the
+    /// previous environment, which status then names.
     struct Snapshot: Equatable { var generation: Int; var meta: [String]; var entries: [LayerEntry] }
 
     static func snapshot(_ env: Env) -> Snapshot? {
         let gen = generation(env.id)
-        let lib = env.dir.appendingPathComponent("lib", isDirectory: true)
-        if RuntimeFS.kind(lib.path) == .absent { return Snapshot(generation: gen, meta: [], entries: []) }
-        guard let libNames = try? FileManager.default.contentsOfDirectory(atPath: lib.path) else { return nil }
-        guard let spName = libNames.sorted().first(where: { $0.hasPrefix("python3.") }) else { return Snapshot(generation: gen, meta: [], entries: []) }
-        let sp = lib.appendingPathComponent(spName).appendingPathComponent("site-packages", isDirectory: true)
-        if RuntimeFS.kind(sp.path) == .absent { return Snapshot(generation: gen, meta: [], entries: []) }
-        guard let names = try? FileManager.default.contentsOfDirectory(atPath: sp.path) else { return nil }
-        var meta: [String] = []
+        guard let scan = try? readLayer(env.dir, strict: true) else { return nil }
+        return Snapshot(generation: gen, meta: scan.meta, entries: scan.entries)
+    }
+
+    struct LayerReadError: Error { let path: String; let errno: Int32 }
+
+    /// `lstat` of a path: nil only when it is confirmed missing (ENOENT,
+    /// ENOTDIR); any other failure (EACCES on a parent, …) throws.
+    static func probe(_ path: String) throws -> stat? {
         var st = stat()
-        guard stat(sp.path, &st) == 0 else { return nil }
-        meta.append("sp \(mtime(st))")
-        for n in names.sorted() where n.hasSuffix(".dist-info") {
-            var d = stat()
-            meta.append(stat(sp.appendingPathComponent(n).path, &d) == 0 ? "\(n) \(mtime(d))" : "\(n) ?")
+        if lstat(path, &st) == 0 { return st }
+        let e = errno
+        if e == ENOENT || e == ENOTDIR { return nil }
+        throw LayerReadError(path: path, errno: e)
+    }
+
+    static func listChecked(_ path: String) throws -> [String] {
+        do { return try FileManager.default.contentsOfDirectory(atPath: path) } catch { throw LayerReadError(path: path, errno: EIO) }
+    }
+
+    /// A small file: nil only when confirmed missing; a read failure throws.
+    static func readChecked(_ path: String, max: Int) throws -> Data? {
+        let fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+        if fd < 0 {
+            let e = errno
+            if e == ENOENT || e == ENOTDIR { return nil }
+            throw LayerReadError(path: path, errno: e)
         }
-        return Snapshot(generation: gen, meta: meta, entries: layer(env.dir))
+        defer { close(fd) }
+        var out = Data()
+        var buf = [UInt8](repeating: 0, count: 16 * 1024)
+        while out.count < max {
+            let n = read(fd, &buf, buf.count)
+            if n < 0 { if errno == EINTR { continue }; throw LayerReadError(path: path, errno: errno) }
+            if n == 0 { break }
+            out.append(contentsOf: buf[0..<n])
+        }
+        return out
+    }
+
+    /// The env's single `lib/python3.*/site-packages`. Strict: an unreadable
+    /// `lib`, an unsearchable `python3.*` or two site-packages throw; only a
+    /// missing path is "none".
+    static func resolveSitePackages(_ dir: URL, strict: Bool) throws -> URL? {
+        let lib = dir.appendingPathComponent("lib", isDirectory: true)
+        guard strict else {
+            for n in PackFS.namesAnywhere(lib).sorted() where n.hasPrefix("python3.") {
+                let sp = lib.appendingPathComponent(n).appendingPathComponent("site-packages", isDirectory: true)
+                if RuntimeFS.kind(sp.path) == .directory { return sp }
+            }
+            return nil
+        }
+        guard try probe(lib.path) != nil else { return nil }
+        var found: [URL] = []
+        for n in try listChecked(lib.path).sorted() where n.hasPrefix("python3.") {
+            let sp = lib.appendingPathComponent(n).appendingPathComponent("site-packages", isDirectory: true)
+            guard let st = try probe(sp.path) else { continue }
+            guard st.st_mode & S_IFMT == S_IFDIR else { throw LayerReadError(path: sp.path, errno: ENOTDIR) }
+            found.append(sp)
+        }
+        if found.count > 1 { throw LayerReadError(path: lib.path, errno: EEXIST) }
+        return found.first
     }
 
     static func mtime(_ st: stat) -> String {
@@ -235,14 +286,7 @@ enum PythonUserEnv {
     // MARK: what the user installed
 
     /// `site-packages` of an env (one `lib/python3.*`).
-    static func sitePackages(_ dir: URL) -> URL? {
-        let lib = dir.appendingPathComponent("lib", isDirectory: true)
-        for n in PackFS.namesAnywhere(lib) where n.hasPrefix("python3.") {
-            let sp = lib.appendingPathComponent(n).appendingPathComponent("site-packages", isDirectory: true)
-            if RuntimeFS.kind(sp.path) == .directory { return sp }
-        }
-        return nil
-    }
+    static func sitePackages(_ dir: URL) -> URL? { (try? resolveSitePackages(dir, strict: false)) ?? nil }
 
     /// The env's own packages as requirement lines (`name==version`, or
     /// `name @ url` for a direct URL), read from its `*.dist-info` without
@@ -253,14 +297,37 @@ enum PythonUserEnv {
     /// name (from its own metadata) and its requirement line.
     struct LayerEntry: Equatable { var name: String; var line: String }
 
-    /// The user layer by project, sorted by name.
-    static func layer(_ dir: URL) -> [LayerEntry] {
-        guard let sp = sitePackages(dir) else { return [] }
+    /// The user layer by project, sorted by name (best effort: status,
+    /// validation of a new environment).
+    static func layer(_ dir: URL) -> [LayerEntry] { (try? readLayer(dir, strict: false))?.entries ?? [] }
+
+    /// One listing of site-packages: the package metadata and the user layer.
+    /// Strict (a rebuild's snapshot, round 9): every existing file must be
+    /// readable, so an unreadable METADATA or direct_url.json never turns a
+    /// project into another requirement; best effort skips them as before.
+    static func readLayer(_ dir: URL, strict: Bool) throws -> (meta: [String], entries: [LayerEntry]) {
+        guard let sp = try resolveSitePackages(dir, strict: strict) else { return ([], []) }
+        let names: [String]
+        if strict { names = try listChecked(sp.path) } else { names = PackFS.namesAnywhere(sp) }
+        var meta: [String] = []
+        var st = stat()
+        if stat(sp.path, &st) == 0 { meta.append("sp \(mtime(st))") } else if strict { throw LayerReadError(path: sp.path, errno: errno) }
         var out: [String: String] = [:]
-        for n in PackFS.namesAnywhere(sp) where n.hasSuffix(".dist-info") {
+        for n in names.sorted() where n.hasSuffix(".dist-info") {
             let d = sp.appendingPathComponent(n)
+            if strict {
+                guard let ds = try probe(d.path) else { meta.append("\(n) ?"); continue }     // removed while scanning
+                meta.append("\(n) \(mtime(ds))")
+            } else {
+                var ds = stat()
+                meta.append(stat(d.path, &ds) == 0 ? "\(n) \(mtime(ds))" : "\(n) ?")
+            }
+            func small(_ f: String, _ max: Int) throws -> Data? {
+                strict ? try readChecked(d.appendingPathComponent(f).path, max: max)
+                       : FileManager.default.contents(atPath: d.appendingPathComponent(f).path)
+            }
             var name = "", version = ""
-            if let data = FileManager.default.contents(atPath: d.appendingPathComponent("METADATA").path) {
+            if let data = try small("METADATA", 64 * 1024) {
                 for line in String(decoding: data.prefix(64 * 1024), as: UTF8.self).split(separator: "\n", omittingEmptySubsequences: false) {
                     if line.isEmpty { break }
                     if line.hasPrefix("Name: ") { name = String(line.dropFirst(6)).trimmingCharacters(in: .whitespaces) }
@@ -275,13 +342,18 @@ enum PythonUserEnv {
             guard !name.isEmpty, !version.isEmpty, !name.contains(where: { $0 == " " || $0 == "\n" }) else { continue }
             let key = PackPythonRecipe.normalise(name)
             var line = "\(name)==\(version)"
-            if let du = FileManager.default.contents(atPath: d.appendingPathComponent("direct_url.json").path),
-               let o = (try? JSONSerialization.jsonObject(with: du)) as? [String: Any], let direct = directRequirement(name: name, o) {
-                line = direct
+            if let du = try small("direct_url.json", 1024 * 1024) {
+                if let o = (try? JSONSerialization.jsonObject(with: du)) as? [String: Any], let direct = directRequirement(name: name, o) {
+                    line = direct
+                } else if strict {
+                    // A direct install whose source cannot be understood is not
+                    // silently reinstalled from the index under its version.
+                    throw LayerReadError(path: d.appendingPathComponent("direct_url.json").path, errno: EINVAL)
+                }
             }
             out[key] = line
         }
-        return out.keys.sorted().map { LayerEntry(name: $0, line: out[$0]!) }
+        return (meta, out.keys.sorted().map { LayerEntry(name: $0, line: out[$0]!) })
     }
 
     static func layerMap(_ dir: URL) -> [String: String] {
@@ -346,36 +418,69 @@ enum PythonUserEnv {
     }
 
     /// The module `-m` runs (after interpreter options), or nil.
-    static func module(_ args: [String]) -> String? {
-        let withValue: Set<Character> = ["X", "W"]
+    /// What a CPython command line runs, read the way CPython reads its own
+    /// options (`python --help`): stacked single-letter flags (`-Ibm pip`),
+    /// `-W`/`-X` with an attached or separate value, `--check-hash-based-pycs
+    /// MODE`, and the end of options at a script, `-c`, `-m`, `-` or `--`.
+    enum Invocation: Equatable { case module(String), code, script, stdin, nothing, unknownOption(String) }
+
+    static let bareFlags: Set<Character> = ["b", "B", "d", "E", "h", "i", "I", "O", "P", "q", "R", "s", "S", "u", "v", "V", "x", "?"]
+    static let longFlags: Set<String> = ["--help", "--help-env", "--help-xoptions", "--help-all", "--version"]
+
+    static func invocation(_ args: [String]) -> Invocation {
         var i = 0
         while i < args.count {
             let a = args[i]
-            guard a.hasPrefix("-"), a != "-", a != "--" else { return nil }
-            if longWithValue.contains(a) { i += 2; continue }        // --check-hash-based-pycs MODE
-            if a.hasPrefix("--") { i += 1; continue }
+            if a == "-" { return .stdin }
+            if a == "--" { return i + 1 < args.count ? .script : .nothing }
+            guard a.hasPrefix("-") else { return .script }
+            if a.hasPrefix("--") {
+                if longWithValue.contains(a) { i += 2; continue }        // --check-hash-based-pycs MODE
+                if longFlags.contains(a) { i += 1; continue }
+                return .unknownOption(a)
+            }
             var chars = Array(a.dropFirst())
             while let c = chars.first {
                 chars.removeFirst()
-                if c == "c" { return nil }
-                if c == "m" { return chars.isEmpty ? (i + 1 < args.count ? args[i + 1] : nil) : String(chars) }
-                if withValue.contains(c) {
-                    if chars.isEmpty { i += 1 }
-                    chars = []
+                if bareFlags.contains(c) { continue }
+                if c == "c" { return .code }                              // what follows is the code and its argv
+                if c == "m" {
+                    if !chars.isEmpty { return .module(String(chars)) }
+                    return i + 1 < args.count ? .module(args[i + 1]) : .nothing
                 }
+                if c == "W" || c == "X" {
+                    if chars.isEmpty { i += 1 }                           // the value is the next argument
+                    chars = []
+                    break
+                }
+                return .unknownOption("-\(c)")
             }
             i += 1
         }
+        return .nothing
+    }
+
+    static func module(_ args: [String]) -> String? {
+        if case .module(let m) = invocation(args) { return m }
         return nil
     }
 
-    /// A run that changes packages: `pip`/`pip3`, or `-m pip`. Conservative
-    /// (round 8): `-m pip`/`-mpip` anywhere also counts, so an interpreter
-    /// option this parser does not know can only make a run take the lock.
+    /// Modules whose run changes packages: pip (and its internals) and ensurepip.
+    static func isPipModule(_ m: String) -> Bool {
+        m == "pip" || m == "pip3" || m == "ensurepip" || m.hasPrefix("pip.")
+    }
+
+    /// A run that changes packages: `pip`/`pip3`, or `-m pip` (pip3,
+    /// ensurepip, pip's internals) in interpreter position. An interpreter
+    /// option this parser does not know counts too (the safe side: the run
+    /// takes the lock). A script's or `-c` code's own `-m pip` arguments do not.
     static func changesPackages(_ command: String, _ args: [String]) -> Bool {
-        if isPip(command) || module(args) == "pip" { return true }
-        for (k, a) in args.enumerated() where a == "-mpip" || (a == "-m" && k + 1 < args.count && args[k + 1] == "pip") { return true }
-        return false
+        if isPip(command) { return true }
+        switch invocation(args) {
+        case .module(let m): return isPipModule(m)
+        case .unknownOption: return true
+        case .code, .script, .stdin, .nothing: return false
+        }
     }
 
     /// Interpreter long options that take a value (`python --help`).
@@ -763,7 +868,7 @@ enum PythonUserEnv {
             guard let snap = UserEnvLock.take(changeLockFile, exclusive: true) else { return .busy }
             guard let mark = snapshot(cur) else {
                 snap.release()
-                return .failed("the packages of your Python environment cannot be listed (\(cur.dir.path)); it stays as it is")
+                return .failed("the packages of your Python environment cannot be read completely (\(cur.dir.path)); it stays as it is")
             }
             snap.release()
             let entries = mark.entries
