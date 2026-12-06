@@ -1515,6 +1515,16 @@ def self_test():
           mutated(lambda r: next(c for c in r["cases"] if c["name"] == "preconnect").update(verdict="pass", controlTcp=1)) is None
           and mutated(lambda r: next(c for c in r["cases"] if c["name"] == "preconnect").update(verdict="informational: x", controlTcp=2)) is not None)
 
+    lwant = dict(want, platform="linux-x64")
+    lrec = dict(json.loads(json.dumps(mac)), platform="linux-x64")
+    def lprob(runner):
+        r = dict(lrec, runner=dict(mac["runner"], **runner))
+        return iso.record_problem(r, lwant, spec)
+    check("isolation record (Linux): made with the user-namespace restriction relaxed, or not stated, it does not count (P633)",
+          lprob({"usernsRestriction": "0", "apparmorProfile": "absent"}) and lprob({}) is not None
+          and lprob({"usernsRestriction": "1", "apparmorProfile": "absent"})
+          and lprob({"usernsRestriction": "1", "apparmorProfile": "present"}) is None and lprob({"usernsRestriction": "absent"}) is None)
+
     class _Resp:
         def __init__(self, status, headers):
             self.status, self.headers = status, headers

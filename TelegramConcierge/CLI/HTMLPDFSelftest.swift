@@ -354,6 +354,14 @@ final class HTMLPDFHarness {
                   HTMLPDFMatrix.leaseIsCurrentPin(generation: "/s/chrome-headless-shell/158.0.1.2-\(d32.prefix(32))-g3", version: "158.0.1.2", digest: d32)
                   && !HTMLPDFMatrix.leaseIsCurrentPin(generation: "/s/chrome-headless-shell/157.0.1.2-\(d32.prefix(32))-g1", version: "158.0.1.2", digest: d32)
                   && !HTMLPDFMatrix.leaseIsCurrentPin(generation: "/s/chrome-headless-shell/158.0.1.2-\(String(repeating: "b", count: 32))-g1", version: "158.0.1.2", digest: d32))
+            let rn = HTMLPDFMatrix.runner()
+            #if os(Linux)
+            let kernel = rn["usernsRestriction"] != nil && ["present", "absent"].contains(rn["apparmorProfile"] ?? "")
+            #else
+            let kernel = rn["usernsRestriction"] == nil && rn["apparmorProfile"] == nil
+            #endif
+            check("HP125", "a matrix record states the kernel's user-namespace setting and the AppArmor profile (Linux), which C3 reads",
+                  kernel && rn["os"] != nil && rn["briglia"] != nil, "\(rn)")
             setenv("BRIGLIA_SECRET_X", "1", 1); setenv("HTTPS_PROXY", "http://p:1", 1)
             defer { unsetenv("BRIGLIA_SECRET_X"); unsetenv("HTTPS_PROXY") }
             let env = HeadlessShellPDF.environment(run: URL(fileURLWithPath: "/r"), fontsConf: "/f/fonts.conf")

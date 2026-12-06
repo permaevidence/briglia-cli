@@ -56,6 +56,7 @@ import plistlib
 import pty
 import re
 import select
+import shlex
 import shutil
 import stat
 import socket
@@ -701,18 +702,30 @@ def _guarded(cmd, timeout):
     shims = os.path.join(REPO_ROOT, "scripts", "test_tool_shims.py")
     env = dict(os.environ, BRIGLIA_REPO_ROOT=REPO_ROOT)
     full = [sys.executable, shims, "run", "--"] + cmd
+    if PLATFORM == "linux":
+        # GitHub's job container has a PID 1 that never reaps; the suites
+        # prove process groups are gone, so orphans must be reaped.
+        full = [sys.executable, os.path.join(REPO_ROOT, "scripts", "subreaper.py"), "--"] + full
     home = None
     if PLATFORM == "linux" and os.geteuid() == 0:
         # The Linux release jobs run as root in the Swift container; the
         # toolchain suites check permission refusals, which root bypasses.
-        # Run them as an unprivileged user with a private home.
+        # Run them as an ordinary login user (as the remote test hosts do).
+        user = "briglia-smoke"
+        if subprocess.run(["id", user], capture_output=True).returncode != 0:
+            subprocess.run(["useradd", "-m", "-s", "/bin/sh", user], check=True)
         home = tempfile.mkdtemp(prefix="smoke-unpriv-")
+        uid = int(subprocess.run(["id", "-u", user], capture_output=True, text=True).stdout.strip())
+        gid = int(subprocess.run(["id", "-g", user], capture_output=True, text=True).stdout.strip())
         for sub in ("", "tmp", ".config", ".local/share"):
             os.makedirs(os.path.join(home, sub), exist_ok=True)
-            os.chown(os.path.join(home, sub), 65534, 65534)
-        env.update(HOME=home, XDG_CONFIG_HOME=os.path.join(home, ".config"),
-                   XDG_DATA_HOME=os.path.join(home, ".local", "share"), TMPDIR=os.path.join(home, "tmp") + "/")
-        full = ["setpriv", "--reuid=65534", "--regid=65534", "--clear-groups", "--"] + full
+            os.chown(os.path.join(home, sub), uid, gid)
+        keep = {k: env[k] for k in ("PATH", "LANG", "LC_ALL", "BRIGLIA_REPO_ROOT", "PYTHONUNBUFFERED") if k in env}
+        keep.update(HOME=home, XDG_CONFIG_HOME=os.path.join(home, ".config"),
+                    XDG_DATA_HOME=os.path.join(home, ".local", "share"), TMPDIR=os.path.join(home, "tmp") + "/")
+        inner = "cd " + shlex.quote(REPO_ROOT) + " && exec env " + " ".join(f"{k}={shlex.quote(v)}" for k, v in keep.items()) \
+                + " " + shlex.join(full)
+        full = ["su", user, "-s", "/bin/sh", "-c", inner]
     try:
         return run_selftest(full, capture_output=True, text=True, timeout=timeout, env=env, cwd=REPO_ROOT)
     finally:

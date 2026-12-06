@@ -187,6 +187,15 @@ MUTATIONS = [
      [("        if case .done(.pdf) = cr, case .done(.pdf) = pr {\n            verdict = (pt > 0 || pu > 0) ? \"leak\" : (ct > 0 ? \"pass\" : \"inconclusive\")\n            // An unexercised",
        "        if true {\n            verdict = (pt > 0 || pu > 0) ? \"leak\" : (ct > 0 ? \"pass\" : \"inconclusive\")\n            // An unexercised")], ANY),
     # Status (§31.8)
+    # --- M6a (plan v7.11 §34.3) ---
+    ("H70", "the base flags ignore the platform (macOS flags everywhere)", "HP122", "engine arguments", H + "HeadlessShellPDF.swift",
+     [("        if platform == .macosArm64 { f.append(\"--use-mock-keychain\") }", "        f.append(\"--use-mock-keychain\")")]),
+    ("H71", "the matrix accepts a lease of another pin digest", "HP124", "engine arguments", H + "HTMLPDFMatrix.swift",
+     [("        return name.hasPrefix(\"\\(version)-\\(digest.prefix(32))-g\")", "        return name.hasPrefix(\"\\(version)-\")")]),
+    ("H72", "the case spec drops the UDP case", "HP123", "engine arguments", H + "HTMLPDFMatrix.swift",
+     [("            \"udp\": all.filter(\\.1).map(\\.0),", "            \"udp\": [String](),")]),
+    ("H73", "the record no longer states the kernel setting (Linux)", "HP125", "engine arguments", H + "HTMLPDFMatrix.swift",
+     [("        r[\"usernsRestriction\"] = (try?", "        r[\"usernsRestrictionX\"] = (try?")]),
     ("H47", "the status names the wrong engine", "HP120", "status", STATUS,
      [('engine = "Briglia\'s Chrome headless shell"', 'engine = "Google Chrome"')], ANY),
 ]

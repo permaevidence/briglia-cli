@@ -766,6 +766,17 @@ MUTATIONS = [
     # --- M5b round 6 (Codex r5) ---
     ("P463", "a self-test pass recorded before the embedded-font check still counts", "TO56", "m5b conversion runs", OEN,
      [('    static let selfTestVersion = "v2"', '    static let selfTestVersion = "v1"')]),
+    # --- M6a: LibreOffice with its network off, one doctor line (plan v7.11 §34.7; P628+) ---
+    ("P628", "the conversion profile is not written", "TO58", "m5b conversion runs", OCV,
+     [("        if let why = OfficeProfile.write(profile: run.profile) {", "        if let why = Optional<String>.none {")]),
+    ("P629", "Writer link updates left on request", "TO58", "m5b conversion runs", O + "OfficeProfile.swift",
+     [('("/org.openoffice.Office.Writer/Content/Update", "Link", "2")', '("/org.openoffice.Office.Writer/Content/Update", "Link", "1")')]),
+    ("P630", "HTTPS not sent through the dead proxy", "TO58", "m5b conversion runs", O + "OfficeProfile.swift",
+     [('         ("/org.openoffice.Inet/Settings", "ooInetHTTPSProxyName", deadProxyHost),\n', '')]),
+    ("P631", "a profile that cannot be written does not stop the conversion", "TO59", "m5b conversion runs", OCV,
+     [("nothing was converted\"\n            return base\n        }", "nothing was converted\"\n        }")]),
+    ("P632", "doctor prints two LibreOffice lines again (Linux)", "TO60", "m5b conversion runs", STX,
+     [("            if pin.id == OfficePack.id && officeHook {", "            if false && officeHook {")]),
     # --- M2b: the user's Python environment (P300+; P200-P299 are M3's) ---
     ("P300", "a sibling folder of BundledSkills counts as a skill", "TV1", "m2b python env units", PUE,
      [("        return real.hasPrefix(root + \"/\")", "        return real.hasPrefix(root)")]),
