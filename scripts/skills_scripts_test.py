@@ -399,8 +399,11 @@ def doc_tests(w):
         check(f"RD1-{skill}", "converted through __office-convert and rendered with PDFium",
               rc == 0 and calls and calls[0]["cmd"] == "__office-convert" and os.path.isfile(os.path.join(out, "page-1.png"))
               and "PDFium" in so and os.path.isfile(os.path.join(out, "contact_sheet.png")), (rc, so, se))
-        check(f"RD2-{skill}", "asked for PDF, into a private temporary folder", calls and calls[0]["argv"][-2:] == ["--to", "pdf"]
-              and not calls[0]["out"].startswith(out), calls)
+        conv = os.path.realpath(calls[0]["out"]) if calls else ""
+        rel = os.path.relpath(conv, os.path.realpath(out)).split(os.sep) if conv else []
+        check(f"RD2-{skill}", "asked for PDF, into the run's own folder (out/.briglia-doc-*/convert/<name>.pdf)",
+              calls and calls[0]["argv"][-2:] == ["--to", "pdf"] and len(rel) == 3 and rel[0].startswith(".briglia-doc-")
+              and rel[1] == "convert" and rel[2] == f"t.pdf", calls)
         rc, so, se, calls = w.run(rd, [doc, "--out-dir", out], mode="fail")
         check(f"RD3-{skill}", "a failure is passed through verbatim", rc == 1 and jload(so).get("error") == "render_failed" and jload(so).get("detail") == "boom", so)
         rc, so, se, calls = w.run(rd, [doc, "--out-dir", out], mode="touch")
