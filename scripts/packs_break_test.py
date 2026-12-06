@@ -581,7 +581,7 @@ MUTATIONS = [
     ("P328", "the layer read at the switch is not recorded", "TV50", "m2b python env late", PUE,
      [("            sources[cur.id] = Dictionary(entries.map { ($0.name, $0.line) }, uniquingKeysWith: { a, _ in a })\n", "")]),
     ("P329", "late changes in the previous environment are never applied", "TV51", "m2b python env late", PUE,
-     [("            for name in now.keys.sorted() where now[name] != handled[name] { want[name] = .install(now[name]!) }\n", "")]),
+     [("            for name in now.keys.sorted() where now[name] != handled[name] { want[name] = .install(now[name]!, expected: handled[name]) }\n", "")]),
     ("P330", "a late change is retried (and named) every time", "TV51b", "m2b python env late", PUE,
      [("        for (id, now) in seen { sources[id] = now }", "        for (id, now) in seen { _ = (id, now) }")]),
     ("P331", "removal while a rebuild runs reports nothing to remove", "TV52", "m2b python env late", PUE,
@@ -593,8 +593,8 @@ MUTATIONS = [
     ("P333", "states of older environments are not carried to the next rebuild", "TV54", "m2b python env sources", PUE,
      [("            var sources = (envState(cur.id)?.sources ?? [:]).filter { info($0.key) != nil }", "            var sources: [String: [String: String]] = [:]")]),
     ("P334", "a change back to an earlier version is ignored", "TV55", "m2b python env sources", PUE,
-     [("            for name in now.keys.sorted() where now[name] != handled[name] { want[name] = .install(now[name]!) }",
-       "            for name in now.keys.sorted() where handled[name] == nil { want[name] = .install(now[name]!) }")]),
+     [("            for name in now.keys.sorted() where now[name] != handled[name] { want[name] = .install(now[name]!, expected: handled[name]) }",
+       "            for name in now.keys.sorted() where handled[name] == nil { want[name] = .install(now[name]!, expected: handled[name]) }")]),
     ("P335", "a late removal passes the requirement line instead of the project name", "TV56", "m2b python env sources", PUE,
      [("            if pipUninstall(cur.dir, name, id: cur.id) {", "            if pipUninstall(cur.dir, (sources.values.compactMap { $0[name] }.first) ?? name, id: cur.id) {")]),
     # --- M2b round 4 ---
@@ -606,10 +606,17 @@ MUTATIONS = [
     ("P338", "a late removal removes a different installation here", "TV58", "m2b python env sources", PUE,
      [("                if here[name] == expected { removes.append(name) }", "                if here[name] != nil, !expected.isEmpty { removes.append(name) }")]),
     ("P339", "the oldest source wins (all outcomes applied and validated)", "TV59", "m2b python env sources", PUE,
-     [("where now[name] != handled[name] { want[name] = .install(now[name]!) }", "where now[name] != handled[name] { if want[name] == nil { want[name] = .install(now[name]!) } }")]),
+     [("where now[name] != handled[name] { want[name] = .install(now[name]!, expected: handled[name]) }", "where now[name] != handled[name] { if want[name] == nil { want[name] = .install(now[name]!, expected: handled[name]) } }")]),
     # --- M2b round 5 ---
     ("P341", "late changes applied although their state could not be saved", "TV60", "m2b python env late", PUE,
-     [("        do { try writeState(cur.id, st) } catch {\n            notify(", "        do { try? writeState(cur.id, st) } catch {\n            notify(")]),
+     [("            do { try writeState(cur.id, st) } catch {\n                notify(", "            do { try? writeState(cur.id, st) } catch {\n                notify(")]),
+    # --- M2b round 6 ---
+    ("P342", "an advance with nothing to apply is saved best-effort", "TV61", "m2b python env late", PUE,
+     [("        if st != saved {\n", "        if !installs.isEmpty || !removes.isEmpty {\n")]),
+    ("P343", "a late install replaces an installation the user changed here", "TV61", "m2b python env late", PUE,
+     [("                if here[name] != line, here[name] == expected { installs.append(", "                if here[name] != line { installs.append(")]),
+    ("P344", "a development build reaches the computer's own python3/pip without the test switch", "TV62", "m2b python env fallback", RUN,
+     [("        if PackSeams.isDev, PackSeams.env(\"BRIGLIA_PACK_TEST_SYSTEM_FALLBACK\") != \"1\" { return }\n", "")]),
 ]
 
 
