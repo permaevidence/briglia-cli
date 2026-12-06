@@ -114,7 +114,8 @@ enum PythonUserEnv {
         var sources: [String: [String: String]]?
     }
     static let stateName = ".briglia-env-state.json"
-    static let stateMaxBytes = 32 * 1024 * 1024
+    /// The state file's limit (a test lowers it).
+    nonisolated(unsafe) static var stateMaxBytes = 32 * 1024 * 1024
 
     static func envState(_ id: String) -> EnvState? {
         guard validID(id) else { return nil }
@@ -738,7 +739,7 @@ enum PythonUserEnv {
 
     // MARK: late changes in the previous environment (round 2, R1)
 
-    enum LateOutcome: Equatable { case none, busy, applied([String]), failed([String]) }
+    enum LateOutcome: Equatable { case none, busy, applied([String]), failed([String]), stateUnsaved(String) }
 
     /// A package change that bypassed the launcher (the previous
     /// environment's own bin/python) can still be running when a rebuild
@@ -783,8 +784,16 @@ enum PythonUserEnv {
         for (id, now) in seen { sources[id] = now }                      // handled once per state
         st.sources = sources
         guard !installs.isEmpty || !removes.isEmpty else {
-            try? writeState(cur.id, st)
+            try? writeState(cur.id, st)                                  // nothing applied: a lost write only repeats this no-op
             return .none
+        }
+        // The new handled states are saved BEFORE anything is applied (round
+        // 5): if they cannot be (too large, a write error), nothing is
+        // applied, so nothing can be replayed over a later change of the
+        // user's; the reason is reported each time this runs.
+        do { try writeState(cur.id, st) } catch {
+            notify("⚠️ Changes made in your previous Python environment after it moved to the new Python were not carried over: their record could not be saved (\(error)).")
+            return .stateUnsaved("\(error)")
         }
         let before = pipCheck(cur.dir, id: cur.id)
         var done: [String] = [], failed: [String] = [], installed: [LayerEntry] = []
@@ -801,7 +810,6 @@ enum PythonUserEnv {
         }
         // What was added must still fit together.
         failed += validate(dir: cur.dir, entries: installed, already: failed, previous: nil, before: before, id: cur.id)
-        try? writeState(cur.id, st)
         if !failed.isEmpty {
             notify("⚠️ Changes made in your previous Python environment after it moved to the new Python could not all be carried over: \(names(failed)); fix \(failed.count == 1 ? "it" : "them") with pip in the current one.")
             return .failed(failed)

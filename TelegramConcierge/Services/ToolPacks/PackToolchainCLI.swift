@@ -108,7 +108,7 @@ enum PackToolchainCLI {
             case .upToDate:
                 switch PythonUserEnv.syncLate(notify: { emit($0) }) {
                 case .applied(let l): emit("Applied \(l.count) later change(s) from your previous Python environment.")
-                case .failed: return 1
+                case .failed, .stateUnsaved: return 1
                 case .busy: emit("Your Python environment is being changed by another run; try again in a moment."); return PackRun.exitInstalling
                 case .none: emit("Your Python environment already runs on the selected Python.")
                 }
