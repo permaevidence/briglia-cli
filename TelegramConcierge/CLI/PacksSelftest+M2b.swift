@@ -1,0 +1,327 @@
+import Foundation
+#if canImport(Glibc)
+import Glibc
+#else
+import Darwin
+#endif
+
+// MARK: - M2b: the user's Python environment (owner msg 9152/9153)
+//
+// The fake interpreter of M2 makes venvs (`-m venv … DIR`: pyvenv.cfg and a
+// bin/python link to itself) and, run from a venv, `-m pip install` writes
+// `*.dist-info` into that venv (`nowheel*` fails like a package without a
+// wheel). Every run prints `prefix=<folder it runs from>`: the generation's
+// `python/` folder for the bare pack, the venv for the user's environment.
+
+extension PacksHarness {
+    func runM2b() {
+        runM2bUnits()
+        runM2bLaunchers()
+        runM2bRebuild()
+        runM2bSystemPython()
+    }
+
+    /// The coordinator's requirements for python3 on the agent's PATH:
+    /// (a) the user's shell is never changed, (b) the computer's own Python
+    /// stays reachable and is named, (c) a project's venv wins when used.
+    func runM2bSystemPython() {
+        run("m2b python env system python") {
+            let t0 = Date()
+            try withServer { s in
+                let fx = try pythonPin(server: s)
+                use([fx.pin])
+                _ = try install(PythonPack.id)
+                // (b) the shadowed python3 is recorded: Briglia's own folders and scripts skipped.
+                let sys = group.appendingPathComponent("sysbin", isDirectory: true)
+                let fake = group.appendingPathComponent("brigliaish", isDirectory: true)
+                for d in [sys, fake] { try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true) }
+                try Data("#!/bin/sh\necho \"system-python $*\"\n".utf8).write(to: sys.appendingPathComponent("python3"))
+                try Data("#!/bin/sh\n# briglia-launcher v1\nexit 0\n".utf8).write(to: fake.appendingPathComponent("python3"))
+                for f in [sys, fake] { chmod(f.appendingPathComponent("python3").path, 0o755) }
+                let ctx = PackLaunchers.Context(table: table, binary: selfPath, profile: "default", binDir: group.appendingPathComponent("b"),
+                                                fallbackDir: group.appendingPathComponent("f"), developerToolsMissing: false)
+                let agentPath = [ctx.binDir.path, PythonUserEnv.currentBin.path, fake.path, sys.path, "/usr/bin", "/bin"].joined(separator: ":")
+                PythonUserEnv.recordSystemPython(ctx, agentPath: agentPath)
+                let recorded = PythonUserEnv.systemPython()
+                let env = BashTools.pythonAgentEnv()
+                let skill = PythonUserEnv.bundledSkillsRoot().flatMap { FileManager.default.contents(atPath: $0 + "/pdf/SKILL.md") }
+                    .map { String(decoding: $0, as: UTF8.self) } ?? ""
+                check("TV40", "the shadowed python3 is recorded (Briglia's folders and scripts skipped), exported as $BRIGLIA_SYSTEM_PYTHON, named by status and the skill text",
+                      recorded == sys.appendingPathComponent("python3").path && env["BRIGLIA_SYSTEM_PYTHON"] == recorded
+                      && PythonUserEnv.systemPythonLine.contains(recorded ?? "-") && skill.contains("$BRIGLIA_SYSTEM_PYTHON"),
+                      "\(String(describing: recorded)) \(env) \(skill.contains("$BRIGLIA_SYSTEM_PYTHON"))")
+                // A project venv made from the computer's Python keeps running it (Briglia's launchers are not involved).
+                let projPy = group.appendingPathComponent("proj/.venv/bin", isDirectory: true)
+                try FileManager.default.createDirectory(at: projPy, withIntermediateDirectories: true)
+                try FileManager.default.createSymbolicLink(atPath: projPy.appendingPathComponent("python").path, withDestinationPath: recorded ?? "/nonexistent")
+                try Data("home = \(sys.path)\n".utf8).write(to: group.appendingPathComponent("proj/.venv/pyvenv.cfg"))
+                let pr = try runTool(projPy.appendingPathComponent("python").path, ["x"])
+                check("TV41", "a project venv made from the computer's own Python runs that Python", pr.out.contains("system-python x"), pr.out + pr.err)
+                // (c) an activated project venv wins over Briglia's python3 and pip; briglia-python stays Briglia's.
+                let venv = group.appendingPathComponent("act/.venv", isDirectory: true)
+                try FileManager.default.createDirectory(at: venv.appendingPathComponent("bin"), withIntermediateDirectories: true)
+                try Data("home = /usr/bin\n".utf8).write(to: venv.appendingPathComponent("pyvenv.cfg"))
+                try Data("#!/bin/sh\necho \"project-venv $0 $* VIRTUAL_ENV=$VIRTUAL_ENV\"\n".utf8).write(to: venv.appendingPathComponent("bin/python3"))
+                try Data("#!/bin/sh\necho \"project-venv-python $*\"\n".utf8).write(to: venv.appendingPathComponent("bin/python"))
+                for n in ["python3", "python"] { chmod(venv.appendingPathComponent("bin/\(n)").path, 0o755) }
+                let act = ["VIRTUAL_ENV": venv.path]
+                let a = try runTool(try launcher(PythonPack.id, "python3"), ["y"], env: act)
+                let p = try runTool(try launcher(PythonPack.id, "pip"), ["install", "z"], env: act)
+                let b = try runTool(try launcher(PythonPack.id, PythonPack.command), ["w"], env: act)
+                let mine = try runTool(try launcher(PythonPack.id, "python3"), ["v"], env: ["VIRTUAL_ENV": withDataRoot(group.appendingPathComponent("briglia")) { PythonUserEnv.current()?.dir.path ?? "/none" }])
+                check("TV42", "an activated project venv (VIRTUAL_ENV) wins: python3 and pip run it, untouched; briglia-python stays Briglia's; Briglia's own env as VIRTUAL_ENV is not a project",
+                      a.out.contains("project-venv \(venv.path)/bin/python3 y VIRTUAL_ENV=\(venv.path)") && p.out.contains("project-venv-python -m pip install z")
+                      && b.out.contains("fakepy w") && !b.out.contains("project-venv") && mine.out.contains("fakepy v"), a.out + p.out + b.out + mine.out + a.err)
+                // (a) the user's shell is never changed: nothing outside Briglia's folders was written in HOME.
+                let home = ProcessInfo.processInfo.environment["HOME"] ?? NSHomeDirectory()
+                let rc = [".zshrc", ".zprofile", ".bashrc", ".bash_profile", ".profile", ".config/fish/config.fish"]
+                let touched = rc.filter { RuntimeFS.kind(home + "/" + $0) != .absent && (try? FileManager.default.attributesOfItem(atPath: home + "/" + $0)[.modificationDate] as? Date).map { $0 > t0 } == true }
+                let sh = BashTools.augmentedPath("/usr/bin:/bin").split(separator: ":").map(String.init)
+                check("TV43", "the user's shell is never changed (no shell start-up file written); Briglia's python3 is on the agent's PATH only",
+                      touched.isEmpty && sh.first == RuntimePaths.binDir.path,
+                      "\(touched)")
+            }
+        }
+    }
+
+    func runM2bUnits() {
+        run("m2b python env units") {
+            // Skill scripts run the bare pack: only a script inside BundledSkills.
+            let skills = group.appendingPathComponent("bundle/BundledSkills", isDirectory: true)
+            try FileManager.default.createDirectory(at: skills.appendingPathComponent("pdf"), withIntermediateDirectories: true)
+            let script = skills.appendingPathComponent("pdf/audit_pdf.py")
+            try Data("# skill\n".utf8).write(to: script)
+            let sibling = group.appendingPathComponent("bundle/BundledSkillsX", isDirectory: true)
+            try FileManager.default.createDirectory(at: sibling, withIntermediateDirectories: true)
+            try Data("#\n".utf8).write(to: sibling.appendingPathComponent("x.py"))
+            let link = group.appendingPathComponent("linked.py")
+            try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: script.path)
+            let root = skills.path
+            let cases: [([String], Bool)] = [
+                ([script.path], true), (["-u", script.path, "a"], true), (["-X", "dev", script.path], true), (["-Xdev", "-B", script.path], true),
+                (["pdf/audit_pdf.py"], false), (["-c", "x", script.path], false), (["-m", "venv", script.path], false),
+                ([sibling.appendingPathComponent("x.py").path], false), ([link.path], true), (["-"], false), ([], false),
+                (["--", script.path], true),
+            ]
+            let bad = cases.filter { PythonUserEnv.isBrigliaSkillRun($0.0, skillsRoot: root, cwd: group.path) != $0.1 }.map { "\($0.0)" }
+            let rel = PythonUserEnv.isBrigliaSkillRun(["audit_pdf.py"], skillsRoot: root, cwd: skills.appendingPathComponent("pdf").path)
+            check("TV1", "routing: only a script inside Briglia's BundledSkills (real path, after interpreter options) runs the bare pack",
+                  bad.isEmpty && rel, "\(bad) rel=\(rel)")
+            // The user layer is read from the env's dist-info, without Python.
+            let env = group.appendingPathComponent("env", isDirectory: true)
+            let sp = env.appendingPathComponent("lib/python3.14/site-packages", isDirectory: true)
+            func dist(_ dir: String, _ meta: String?, direct: String? = nil) throws {
+                let d = sp.appendingPathComponent(dir, isDirectory: true)
+                try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+                if let meta { try Data(meta.utf8).write(to: d.appendingPathComponent("METADATA")) }
+                if let direct { try Data(direct.utf8).write(to: d.appendingPathComponent("direct_url.json")) }
+            }
+            try dist("Requests-2.32.0.dist-info", "Metadata-Version: 2.1\nName: Requests\nVersion: 2.32.0\n\nbody Name: x\n")
+            try dist("tiny_pkg-0.1.dist-info", nil)
+            try dist("mylib-1.0.dist-info", "Name: mylib\nVersion: 1.0\n\n", direct: #"{"url":"file:///w/mylib","dir_info":{"editable":true}}"#)
+            try dist("gitpkg-2.0.dist-info", "Name: gitpkg\nVersion: 2.0\n\n", direct: #"{"url":"https://example.invalid/gitpkg.zip"}"#)
+            try FileManager.default.createDirectory(at: sp.appendingPathComponent("requests"), withIntermediateDirectories: true)
+            let layer = PythonUserEnv.userLayer(env)
+            check("TV2", "user layer: name==version from METADATA (or the folder name), `-e` for editable installs, `name @ url` for direct URLs",
+                  layer == ["gitpkg @ https://example.invalid/gitpkg.zip", "-e file:///w/mylib", "Requests==2.32.0", "tiny_pkg==0.1"], "\(layer)")
+            check("TV3", "env IDs: e<N> only", PythonUserEnv.validID("e1") && PythonUserEnv.validID("e42") && !PythonUserEnv.validID("e")
+                  && !PythonUserEnv.validID("x1") && !PythonUserEnv.validID("e1/..") && !PythonUserEnv.validID("e-1"))
+            check("TV4", "notice names: at most five, then a count",
+                  PythonUserEnv.names(["a==1", "b @ u", "-e file:///c", "d==1", "e==1", "f==1", "g==2"]) == "a, b, file:///c, d, e and 2 more",
+                  PythonUserEnv.names(["a==1", "b @ u", "-e file:///c", "d==1", "e==1", "f==1", "g==2"]))
+        }
+    }
+
+    func runM2bLaunchers() {
+        run("m2b python env launchers") {
+            // Launchers: python3, python, pip, pip3 on every platform with the pack;
+            // the pip hints are gone.
+            try withServer { s in
+                let fx = try pythonPin(server: s)
+                use([fx.pin])
+                let ctx = PackLaunchers.Context(table: table, binary: selfPath, profile: "default", binDir: group.appendingPathComponent("b"),
+                                                fallbackDir: group.appendingPathComponent("f"), developerToolsMissing: false)
+                let front = PackLaunchers.desiredFront(ctx)
+                check("TV10", "launchers: python3, python, pip and pip3 run the python pack (developer tools present or not); no pip hints",
+                      ["python3", "python", "pip", "pip3"].allSatisfy { front[$0]?.contains("__pack-run 'python' '\($0)'") == true }
+                      && !PackLaunchers.hintNames.contains("pip") && !PackLaunchers.hintNames.contains("pip3"), "\(front.keys.sorted())")
+                _ = try install(PythonPack.id)
+                let gen = try XCTUnwrapGen(PythonPack.readySelection(table))
+                let genDir = PackStorePaths.genDir(gen.pin, gen.generation).path
+                let py = try launcher(PythonPack.id, "python3")
+                let a = try runTool(py, ["hello"])
+                let env = withDataRoot(group.appendingPathComponent("briglia")) { PythonUserEnv.current() }
+                check("TV11", "first python3 run makes the user's environment on the selected generation and runs in it",
+                      a.status == 0 && env != nil && env?.info.base == gen && a.out.contains("prefix=\(env?.dir.path ?? "-")")
+                      && a.out.contains("PYTHONNOUSERSITE=1"), a.out + a.err)
+                let cfg = env.map { read($0.dir.appendingPathComponent("pyvenv.cfg")) } ?? ""
+                check("TV11b", "the environment sees the pack's packages (--system-site-packages)",
+                      cfg.contains("include-system-site-packages = true"), cfg)
+                check("TV12", "the environment is recorded with its base before it is made (the base is never old)",
+                      PackStore.derivedRecords().contains { $0.path == env?.dir.standardizedFileURL.path && $0.base == gen }
+                      && !PackStore.status(table: table).generations.contains { $0.cls == .old }, "\(PackStore.derivedRecords().map(\.path))")
+                let pip = try launcher(PythonPack.id, "pip")
+                let p = try runTool(pip, ["install", "foo==1.2"])
+                let layer = env.map { PythonUserEnv.userLayer($0.dir) } ?? []
+                let packSP = PackStorePaths.genDir(gen.pin, gen.generation).appendingPathComponent("python/lib/python3.14/site-packages/foo-1.2.dist-info")
+                check("TV13", "pip installs into the user's environment (python -m pip there), never into the pack",
+                      p.status == 0 && p.out.contains("pip-ran prefix=\(env?.dir.path ?? "-")") && layer == ["foo==1.2"]
+                      && RuntimeFS.kind(packSP.path) == .absent, p.out + p.err + "\(layer)")
+                check("TV14", "pip: no version check and a short network timeout unless the user set one",
+                      p.out.contains("timeout=15 check=1"), p.out)
+                let p2 = try runTool(pip, ["install", "bar"], env: ["PIP_DEFAULT_TIMEOUT": "60"])
+                check("TV15", "pip: the user's own PIP_DEFAULT_TIMEOUT is kept", p2.out.contains("timeout=60"), p2.out)
+                let bp = try runTool(try launcher(PythonPack.id, PythonPack.command), ["x.py"])
+                check("TV16", "briglia-python runs the user's environment too", bp.out.contains("prefix=\(env?.dir.path ?? "-")"), bp.out + bp.err)
+                // A Briglia skill script runs the bare pack.
+                if let skills = PythonUserEnv.bundledSkillsRoot(), let skill = PackFS.namesAnywhere(URL(fileURLWithPath: skills + "/pdf")).first(where: { $0.hasSuffix(".py") }) {
+                    let sk = try runTool(try launcher(PythonPack.id, PythonPack.command), [skills + "/pdf/" + skill])
+                    check("TV17", "a Briglia skill script runs the bare pack (no user packages)",
+                          sk.out.contains("prefix=\(genDir)/python") && !sk.out.contains("prefix=\(env?.dir.path ?? "-")"), sk.out + sk.err)
+                } else {
+                    check("TV17", "a Briglia skill script runs the bare pack (no user packages)", false, "no BundledSkills/pdf next to \(selfPath)")
+                }
+                // `-m venv` from the user's environment records the environment's base.
+                let v = try runTool(py, ["-m", "venv", group.appendingPathComponent("proj/.venv").path])
+                check("TV18", "python3 -m venv from the user's environment is recorded with its base generation",
+                      v.status == 0 && PackStore.derivedRecords().contains { $0.path.hasSuffix("/proj/.venv") && $0.base == gen }, v.out + v.err)
+                let pathText = BashTools.augmentedPath("/usr/bin:/bin").split(separator: ":").map(String.init)
+                check("TV19", "agent PATH: the user's environment's bin right after Briglia's bin",
+                      pathText.count > 2 && pathText[0] == RuntimePaths.binDir.path && pathText[1] == PythonUserEnv.currentBin.path, "\(pathText.prefix(3))")
+                withDataRoot(group.appendingPathComponent("briglia")) {
+                    let lines = PythonUserEnv.detailLines(table: table)
+                    check("TV20", "status: the environment, its package count and size, and its python generation",
+                          lines.first?.contains("2 packages you installed") == true && lines.first?.contains("g\(gen.generation)") == true
+                          && PythonUserEnv.statusLine()?.contains("2 packages") == true, "\(lines)")
+                }
+            }
+        }
+    }
+
+    func runM2bRebuild() {
+        run("m2b python env rebuild") {
+            try withServer { s in
+                let fx = try pythonPin(server: s)
+                use([fx.pin])
+                _ = try install(PythonPack.id)
+                let old = try XCTUnwrapGen(PythonPack.readySelection(table))
+                let py = try launcher(PythonPack.id, "python3")
+                let pip = try launcher(PythonPack.id, "pip")
+                _ = try runTool(pip, ["install", "foo==1.2"])
+                let child = group.appendingPathComponent("briglia")
+                let first = withDataRoot(child) { PythonUserEnv.current() }
+                // A new python version: the launcher keeps the old environment.
+                var fx2 = try pythonPin(server: s)
+                fx2.pin.version = "3.14.11"
+                use([fx2.pin])
+                _ = try install(PythonPack.id)
+                let new = try XCTUnwrapGen(PythonPack.readySelection(table))
+                let a = try runTool(py, ["hi"])
+                let oldKept = !PackStore.status(table: table).generations.contains { $0.cls == .old && $0.info.genRef == old }
+                check("TV30", "after a Python update the launcher keeps the old environment (its base admitted, never classified old) until the rebuild",
+                      new != old && a.status == 0 && a.out.contains("prefix=\(first?.dir.path ?? "-")") && oldKept, a.out + a.err)
+                let pv = try runTool(py, ["-m", "venv", group.appendingPathComponent("proj2/.venv").path])
+                check("TV30b", "a venv made from an environment still on the old Python is recorded with THAT base",
+                      pv.status == 0 && PackStore.derivedRecords().contains { $0.path.hasSuffix("/proj2/.venv") && $0.base == old }, pv.out + pv.err)
+                var notices: [String] = []
+                // A run still in the old environment (its use lock held): kept until it ends.
+                let busy = first.flatMap { e in withDataRoot(child) { UserEnvLock.take(PythonUserEnv.useFile(e.id), exclusive: false) } }
+                let r = withDataRoot(child) { PythonUserEnv.rebuild(table: table, notify: { notices.append($0) }) }
+                let now = withDataRoot(child) { PythonUserEnv.current() }
+                let keptWhileUsed = first.map { RuntimeFS.kind($0.dir.path) == .directory } ?? false
+                busy?.release()
+                withDataRoot(child) { PythonUserEnv.cleanupOld() }
+                let gone = first.map { RuntimeFS.kind($0.dir.path) == .absent } ?? false
+                check("TV31", "rebuild: a new environment on the new Python with the user's packages reinstalled; the old one kept while a run uses it, then deleted; no notice",
+                      r == .rebuilt(reinstalled: 1) && now?.info.base == new && now.map { PythonUserEnv.userLayer($0.dir) } == ["foo==1.2"]
+                      && keptWhileUsed && gone && notices.isEmpty, "\(r) \(String(describing: now)) \(keptWhileUsed) \(gone) \(notices)")
+                let b = try runTool(py, ["hi"])
+                check("TV32", "the launcher then runs the new environment", b.out.contains("prefix=\(now?.dir.path ?? "-")"), b.out)
+                // A package that cannot be reinstalled: the old environment stays, one notice.
+                let sp = now.flatMap { PythonUserEnv.sitePackages($0.dir) }
+                if let sp {
+                    try FileManager.default.createDirectory(at: sp.appendingPathComponent("nowheel_thing-1.0.dist-info"), withIntermediateDirectories: true)
+                    try Data("Name: nowheel_thing\nVersion: 1.0\n\n".utf8).write(to: sp.appendingPathComponent("nowheel_thing-1.0.dist-info/METADATA"))
+                }
+                var fx3 = try pythonPin(server: s)
+                fx3.pin.version = "3.14.12"
+                use([fx3.pin])
+                _ = try install(PythonPack.id)
+                let third = try XCTUnwrapGen(PythonPack.readySelection(table))
+                notices = []
+                let k = withDataRoot(child) { PythonUserEnv.rebuild(table: table, notify: { notices.append($0) }) }
+                let still = withDataRoot(child) { PythonUserEnv.current() }
+                let leftovers = withDataRoot(child) { PythonUserEnv.ids() }
+                check("TV33", "rebuild with a package that cannot be reinstalled keeps the old environment, names it in ONE notice, leaves no half env",
+                      k == .keptOld(failed: ["nowheel_thing==1.0"]) && still?.id == now?.id && notices.count == 1
+                      && notices.first?.contains("nowheel_thing") == true && leftovers == [now?.id ?? "-"], "\(k) \(notices) \(leftovers)")
+                notices = []
+                let again = withDataRoot(child) { PythonUserEnv.rebuild(table: table, notify: { notices.append($0) }) }
+                check("TV34", "a background rebuild soon after a failure for the same Python waits (no retry storm, no second notice)",
+                      again == .held && notices.isEmpty, "\(again) \(notices)")
+                let retried = withDataRoot(child) { PythonUserEnv.rebuild(table: table, force: true, notify: { notices.append($0) }) }
+                check("TV34b", "an explicit retry that fails the same way keeps the old environment without repeating the notice",
+                      retried == .keptOld(failed: ["nowheel_thing==1.0"]) && notices.isEmpty, "\(retried) \(notices)")
+                let accepted = withDataRoot(child) { PythonUserEnv.rebuild(table: table, force: true, acceptMissing: true, notify: { notices.append($0) }) }
+                let after = withDataRoot(child) { PythonUserEnv.current() }
+                check("TV35", "--accept-missing switches without the failed package, keeps the rest, says so once, and status lists it",
+                      accepted == .switchedWithout(["nowheel_thing==1.0"]) && after?.info.base == third && after?.info.missing == ["nowheel_thing==1.0"]
+                      && after.map { PythonUserEnv.userLayer($0.dir) } == ["foo==1.2"] && notices.count == 1
+                      && withDataRoot(child) { PythonUserEnv.detailLines(table: table).contains { $0.contains("not reinstalled") } }, "\(accepted) \(notices)")
+                // The base gone (an explicit removal): python runs the bare pack with one line; pip refuses.
+                var fx4 = try pythonPin(server: s)
+                fx4.pin.version = "3.14.13"
+                use([fx4.pin])
+                _ = try install(PythonPack.id)
+                if let base = after?.info.base {
+                    PacksFixture.forceRemove(PackStorePaths.genDir(base.pin, base.generation))
+                    for side in ["use", "complete"] { unlink(PackStorePaths.genSidecar(base.pin, base.generation, side).path) }
+                }
+                let c = try runTool(py, ["hi"])
+                let d = try runTool(pip, ["install", "zed"])
+                check("TV36", "an environment whose Python was removed: python3 runs Briglia's Python with one note; pip refuses (exit 75) with the reason",
+                      c.status == 0 && c.err.contains("being rebuilt") && c.out.contains("/python") && !c.out.contains("prefix=\(after?.dir.path ?? "-")")
+                      && d.status == PackRun.exitInstalling && d.err.contains("pip:"), c.out + c.err + d.err)
+                let fix = withDataRoot(child) { PythonUserEnv.rebuild(table: table, notify: { _ in }) }
+                check("TV37", "rebuild of an environment whose Python is gone switches (nothing to keep) and reinstalls",
+                      fix == .rebuilt(reinstalled: 1), "\(fix)")
+            }
+            // A crash before completion leaves an env nobody selects; the next lock holder deletes it.
+            try withServer { s in
+                let fx = try pythonPin(server: s)
+                use([fx.pin])
+                _ = try install(PythonPack.id)
+                let gen = try XCTUnwrapGen(PythonPack.readySelection(table))
+                let child = group.appendingPathComponent("briglia")
+                PacksFixture.forceRemove(child.appendingPathComponent("runtime/python-user"))
+                let crashed = try runChild(["--op", "user-env-create"], env: ["BRIGLIA_PACK_TEST_CRASH": "user-env-before-complete"])
+                let half = withDataRoot(child) { (PythonUserEnv.current(), PythonUserEnv.ids()) }
+                let py = try launcher(PythonPack.id, "python3")
+                let a = try runTool(py, ["x"])
+                let after = withDataRoot(child) { (PythonUserEnv.current(), PythonUserEnv.ids()) }
+                check("TV38", "a crash before the completion file: nothing selected; the next run deletes the half env (and its record) and makes a new one",
+                      crashed.killed && half.0 == nil && half.1.count == 1 && after.0?.info.base == gen && after.1 == [after.0?.id ?? "-"]
+                      && a.out.contains("prefix=\(after.0?.dir.path ?? "-")")
+                      && PackStore.derivedRecords().filter { $0.path.contains("/python-user/v/") }.count == 1, "\(half) \(after) \(a.out)")
+            }
+        }
+    }
+
+    /// A ready selection or a thrown setup failure.
+    func XCTUnwrapGen(_ sel: PackStore.Selection?) throws -> PackGenRef {
+        guard let sel else { throw PackStoreError("the python pack is not ready") }
+        return sel.gen
+    }
+}
+
+extension PacksSelftestOps {
+    /// `--op user-env-create`: the user's environment made in a child (the
+    /// default profile of `XDG_DATA_HOME`), so a test can crash it.
+    static func userEnvCreate(_ table: PackPinTable) {
+        guard case .admitted(let lease) = PackStore.admit(PythonPack.id, table: table), let sel = lease.selections[PythonPack.id],
+              let dir = lease.paths[PythonPack.id] else { print("RESULT not-ready"); return }
+        let r = PythonUserEnv.create(base: sel.gen, baseDir: dir, lockTimeout: 5)
+        print("RESULT \(r)")
+        fflush(stdout)
+    }
+}

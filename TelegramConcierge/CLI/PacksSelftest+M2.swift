@@ -50,6 +50,23 @@ extension PacksHarness {
         fi
         echo "No broken requirements found."
         exit 0 ;;
+      "-m pip install")
+        shift 3
+        sp="$here/lib/python3.14/site-packages"
+        reqs=""; prev=""
+        for a in "$@"; do
+          if [ "$prev" = "-r" ]; then reqs="$reqs $(grep -v '^#' "$a" | tr '\n' ' ')"
+          elif [ "$prev" != "--progress-bar" ]; then case "$a" in -*) ;; *) reqs="$reqs $a";; esac; fi
+          prev="$a"
+        done
+        echo "pip-ran prefix=$here timeout=${PIP_DEFAULT_TIMEOUT-} check=${PIP_DISABLE_PIP_VERSION_CHECK-}"
+        for r in $reqs; do case "$r" in nowheel*) echo "ERROR: No matching distribution found for $r" >&2; exit 1;; esac; done
+        for r in $reqs; do
+          n=${r%%==*}; v=${r#*==}; [ "$v" = "$r" ] && v=1.0
+          mkdir -p "$sp/$n-$v.dist-info"
+          printf 'Metadata-Version: 2.1\nName: %s\nVersion: %s\n\n' "$n" "$v" > "$sp/$n-$v.dist-info/METADATA"
+        done
+        exit 0 ;;
       "-I -m compileall")
         [ -f "$here/compile-fails" ] && { echo "compile error" >&2; exit 1; }
         mkdir -p "$here/lib/python3.14/__pycache__"
@@ -60,6 +77,7 @@ extension PacksHarness {
         exit 0 ;;
     esac
     echo "fakepy $*"
+    echo "prefix=$here"
     echo "PYTHONNOUSERSITE=${PYTHONNOUSERSITE-}"
     echo "MPLBACKEND=${MPLBACKEND-}"
     echo "SSL_CERT_FILE=${SSL_CERT_FILE-}"
@@ -68,8 +86,12 @@ extension PacksHarness {
       for d in "$@"; do :; done
       for a in "$@"; do [ "$a" = "--clear" ] && rm -rf "$d"; done
       # Like CPython: pyvenv.cfg is rewritten, an existing interpreter link is kept.
-      mkdir -p "$d/bin" && printf 'home = %s\n' "$here/bin" > "$d/pyvenv.cfg"
-      [ -e "$d/bin/python" ] || [ -L "$d/bin/python" ] || ln -s "$here/bin/python3.14" "$d/bin/python"
+      # Run from a venv (the user's environment, M2b), home is the BASE
+      # interpreter's folder, as sys._base_executable gives CPython.
+      base=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+      mkdir -p "$d/bin" && printf 'home = %s\n' "$base/bin" > "$d/pyvenv.cfg"
+      for a in "$@"; do [ "$a" = "--system-site-packages" ] && echo "include-system-site-packages = true" >> "$d/pyvenv.cfg"; done
+      [ -e "$d/bin/python" ] || [ -L "$d/bin/python" ] || ln -s "$base/bin/python3.14" "$d/bin/python"
     fi
     exit 0
 
@@ -157,6 +179,7 @@ extension PacksHarness {
         runM2Launcher()
         runM2Legacy()
         runM2Setup()
+        runM2b()
     }
 
     // MARK: pure parts
@@ -231,8 +254,8 @@ extension PacksHarness {
                       read(py.appendingPathComponent("pip-lock.txt")) == pp.lockText!
                       && read(py.appendingPathComponent("pip-wheels.txt")).split(separator: "\n").map(String.init) == fx.wheels.keys.sorted())
                 let em = read(py.appendingPathComponent("lib/python3.14/EXTERNALLY-MANAGED"))
-                check("TP14", "install: the pack carries an EXTERNALLY-MANAGED marker that tells pip users to make a venv",
-                      em.hasPrefix("[externally-managed]\nError=") && em.contains("briglia-python -m venv"))
+                check("TP14", "install: the pack carries an EXTERNALLY-MANAGED marker that points pip users to Briglia's pip (their environment, M2b)",
+                      em.hasPrefix("[externally-managed]\nError=") && em.contains("pip install <package>") && !em.contains("-m venv"))
                 let marker = PackStore.marker(PackGenRef(pin: ref(PythonPack.id), generation: r.generation!))
                 let names = Set(marker?.members.map(\.path) ?? [])
                 check("TP15", "install: members are recorded at install, including pip's and the byte-code files, and the payload is read-only",
@@ -393,6 +416,10 @@ extension PacksHarness {
                 chmod(lost.deletingLastPathComponent().path, 0o755); unlink(lost.path)
                 let rebuilt = PackInstaller.install(PythonPack.id, table: fixTable, repair: true, binary: selfPath, environment: try installEnv())
                 let g1 = PackGenRef(pin: ref(PythonPack.id), generation: r.generation!)
+                // M2b: briglia-python runs the user's environment, which stays on
+                // its base until a rebuild; these checks are about venvs made from
+                // the repaired generation, so the environment starts afresh on it.
+                PacksFixture.forceRemove(group.appendingPathComponent("briglia/runtime/python-user"))
                 let bad = try runTool(l, ["-m", "venv", "--bogus", venv])
                 let keptAfterBad = PackStore.classify(table: table).first { $0.info.generation == g1.generation && $0.pack == PythonPack.id }
                 let rec = PackStore.derivedRecords().first { $0.path == venv }
@@ -422,9 +449,10 @@ extension PacksHarness {
                 let ctx = launcherContext(missingTools: true)
                 let front = PackLaunchers.desiredFront(ctx)
                 let none = PackLaunchers.desiredFront(launcherContext(missingTools: false))
-                check("TP45", "python3: on a Mac without Apple's developer tools it is the pack's briglia-python; with the tools, no python3 launcher",
-                      front["python3"] == PackLaunchers.packLauncher(binary: selfPath, pack: PythonPack.id, command: PythonPack.command, profile: "default", pins: table.digest)
-                      && none["python3"] == nil)
+                // M2b: python3 is the pack's launcher (the user's environment) with or without the tools.
+                let want = PackLaunchers.packLauncher(binary: selfPath, pack: PythonPack.id, command: "python3", profile: "default", pins: table.digest)
+                check("TP45", "python3: the python pack's launcher (the user's environment) on a Mac with or without Apple's developer tools",
+                      front["python3"] == want && none["python3"] == want)
                 // The wrapper of earlier releases is replaced; a user's own file never is.
                 let bin = group.appendingPathComponent("bin2", isDirectory: true)
                 try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)

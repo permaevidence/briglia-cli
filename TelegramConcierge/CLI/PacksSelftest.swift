@@ -107,6 +107,15 @@ struct PacksSelftest: ParsableCommand {
         let source = URL(fileURLWithPath: ProcessInfo.processInfo.arguments[0]).resolvingSymlinksInPath()
         let linked = root.appendingPathComponent(linkName)
         if link(source.path, linked.path) != 0 { try fm.copyItem(at: source, to: linked) }
+        // The resource bundle beside the copy (M2b: Briglia's own skill
+        // scripts are recognised by their place in BundledSkills).
+        #if os(Linux)
+        let bundleName = "briglia-cli_briglia.resources"
+        #else
+        let bundleName = "briglia-cli_briglia.bundle"
+        #endif
+        let bundle = source.deletingLastPathComponent().appendingPathComponent(bundleName)
+        if RuntimeFS.kind(bundle.path) == .directory { try? fm.createSymbolicLink(at: root.appendingPathComponent(bundleName), withDestinationURL: bundle) }
         let process = Process()
         process.executableURL = linked
         process.arguments = ["__packs-selftest", "--child"] + (only.map { ["--only", $0] } ?? [])
@@ -356,6 +365,9 @@ enum PacksSelftestOps {
         case "legacy-remove":
             // M2: the retired venv's removal in a child (crash seam tests).
             print("RESULT \(PythonPack.removeRetiredLegacy())")
+        case "user-env-create":
+            // M2b: the user's Python environment made in a child (crash seams).
+            userEnvCreate(table)
         case "hold-use":
             guard case .admitted(let lease) = PackStore.admit(pack ?? "", table: table) else { print("NOT-ADMITTED"); throw ExitCode(5) }
             print("READY"); fflush(stdout)
