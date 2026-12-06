@@ -137,8 +137,17 @@ enum PythonUserEnv {
     static func generationFile(_ id: String) -> URL { envDir(id).appendingPathComponent(".briglia-generation") }
     static var generationLockFile: URL { root.appendingPathComponent(".generation.lock") }
 
-    static func generation(_ id: String) -> Int {
-        FileManager.default.contents(atPath: generationFile(id).path).flatMap { Int(String(decoding: $0, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 0
+    static func generation(_ id: String) -> Int { (try? generationChecked(id)) ?? 0 }
+
+    /// The counter, checked (round 10): 0 only when it is missing; an
+    /// unreadable or garbled counter throws, so neither a snapshot nor an
+    /// increment ever starts again from 0.
+    static func generationChecked(_ id: String) throws -> Int {
+        guard let data = try readChecked(generationFile(id).path, max: 64) else { return 0 }
+        guard let n = Int(String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)), n >= 0 else {
+            throw LayerReadError(path: generationFile(id).path, errno: EINVAL)
+        }
+        return n
     }
 
     /// A launcher package change, before it runs (under the change lock).
@@ -146,7 +155,8 @@ enum PythonUserEnv {
     static func bumpGeneration(_ id: String) -> Bool {
         guard let g = UserEnvLock.take(generationLockFile, exclusive: true, timeout: 5) else { return false }
         defer { g.release() }
-        return (try? PrivateStorage.writeAtomically(Data("\(generation(id) + 1)\n".utf8), to: generationFile(id), mode: 0o600)) != nil
+        guard let n = try? generationChecked(id) else { return false }
+        return (try? PrivateStorage.writeAtomically(Data("\(n + 1)\n".utf8), to: generationFile(id), mode: 0o600)) != nil
     }
 
     /// What a rebuild's snapshot must still be at the switch: the generation,
@@ -163,8 +173,7 @@ enum PythonUserEnv {
     struct Snapshot: Equatable { var generation: Int; var meta: [String]; var entries: [LayerEntry] }
 
     static func snapshot(_ env: Env) -> Snapshot? {
-        let gen = generation(env.id)
-        guard let scan = try? readLayer(env.dir, strict: true) else { return nil }
+        guard let gen = try? generationChecked(env.id), let scan = try? readLayer(env.dir, strict: true) else { return nil }
         return Snapshot(generation: gen, meta: scan.meta, entries: scan.entries)
     }
 
@@ -305,6 +314,9 @@ enum PythonUserEnv {
     /// Strict (a rebuild's snapshot, round 9): every existing file must be
     /// readable, so an unreadable METADATA or direct_url.json never turns a
     /// project into another requirement; best effort skips them as before.
+    /// How much of a METADATA file is read: its header block must end within it.
+    nonisolated(unsafe) static var metadataMax = 1024 * 1024
+
     static func readLayer(_ dir: URL, strict: Bool) throws -> (meta: [String], entries: [LayerEntry]) {
         guard let sp = try resolveSitePackages(dir, strict: strict) else { return ([], []) }
         let names: [String]
@@ -315,23 +327,39 @@ enum PythonUserEnv {
         var out: [String: String] = [:]
         for n in names.sorted() where n.hasSuffix(".dist-info") {
             let d = sp.appendingPathComponent(n)
+            // Only a folder is a project (round 10): a stray file named
+            // `*.dist-info` never becomes a requirement.
             if strict {
                 guard let ds = try probe(d.path) else { meta.append("\(n) ?"); continue }     // removed while scanning
                 meta.append("\(n) \(mtime(ds))")
+                guard ds.st_mode & S_IFMT == S_IFDIR else { continue }
             } else {
                 var ds = stat()
-                meta.append(stat(d.path, &ds) == 0 ? "\(n) \(mtime(ds))" : "\(n) ?")
+                guard lstat(d.path, &ds) == 0 else { meta.append("\(n) ?"); continue }
+                meta.append("\(n) \(mtime(ds))")
+                guard ds.st_mode & S_IFMT == S_IFDIR else { continue }
             }
             func small(_ f: String, _ max: Int) throws -> Data? {
                 strict ? try readChecked(d.appendingPathComponent(f).path, max: max)
                        : FileManager.default.contents(atPath: d.appendingPathComponent(f).path)
             }
             var name = "", version = ""
-            if let data = try small("METADATA", 64 * 1024) {
-                for line in String(decoding: data.prefix(64 * 1024), as: UTF8.self).split(separator: "\n", omittingEmptySubsequences: false) {
-                    if line.isEmpty { break }
+            if let data = try small("METADATA", metadataMax + 1) {
+                // The header block ends at the first blank line (or at the end
+                // of the file). A file cut short by the limit inside the header
+                // block is never read as a shorter header (round 10).
+                let complete = data.count <= metadataMax
+                let lines = String(decoding: data.prefix(metadataMax), as: UTF8.self).split(separator: "\n", omittingEmptySubsequences: false)
+                var ended = false
+                for (k, line) in lines.enumerated() {
+                    if line.isEmpty { ended = true; break }
+                    if !complete && k == lines.count - 1 { break }                  // the last, possibly partial, line
                     if line.hasPrefix("Name: ") { name = String(line.dropFirst(6)).trimmingCharacters(in: .whitespaces) }
                     if line.hasPrefix("Version: ") { version = String(line.dropFirst(9)).trimmingCharacters(in: .whitespaces) }
+                }
+                if !ended && !complete {
+                    if strict { throw LayerReadError(path: d.appendingPathComponent("METADATA").path, errno: EFBIG) }
+                    name = ""; version = ""
                 }
             }
             if name.isEmpty || version.isEmpty {
@@ -467,7 +495,7 @@ enum PythonUserEnv {
 
     /// Modules whose run changes packages: pip (and its internals) and ensurepip.
     static func isPipModule(_ m: String) -> Bool {
-        m == "pip" || m == "pip3" || m == "ensurepip" || m.hasPrefix("pip.")
+        m == "pip" || m == "pip3" || m == "ensurepip" || m.hasPrefix("pip.") || m.hasPrefix("ensurepip.")
     }
 
     /// A run that changes packages: `pip`/`pip3`, or `-m pip` (pip3,
