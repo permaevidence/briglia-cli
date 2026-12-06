@@ -1,6 +1,7 @@
 ---
 name: pdf
 description: Create polished PDF documents with HTML/CSS source, renderer-aware layout, and visual QA by rendering pages to images. Use for fixed-layout reports, essays, invoices, letters, printable handouts, slide-style PDFs, and other final PDFs.
+requires: [python, fonts, chromium@render]
 ---
 
 # PDF Skill
@@ -9,7 +10,7 @@ PDF quality comes from judgment plus inspection. Use this skill to make final fi
 
 This skill is deliberately not a design template. Do not force every PDF into the same visual style. Choose the structure, density, typography, and amount of visual treatment that fits the user's intent, source material, audience, and any supplied reference.
 
-**Dependencies**: an HTML-to-PDF engine (WeasyPrint preferred, else Chrome/Chromium — the render helper resolves this) plus Poppler or PyMuPDF for page rasterization; Pillow for the contact sheet. On an unfamiliar machine, run `python3 ${CLAUDE_SKILL_DIR}/skills_doctor.py` once — it reports every dependency of the document/media skills with install commands. Ask the user before starting large installs (LibreOffice is ~600 MB). Python packages live in Briglia's private environment: run these helpers — and any script of yours that imports python-docx, python-pptx, openpyxl, pillow, formulas, PyMuPDF or WeasyPrint — with `briglia-python` instead of `python3`; if it says the environment is not set up, run `briglia python-env install`. Never `pip install` into the system Python.
+**Tools**: Briglia provides everything this skill uses: its Python (with pypdfium2 and Pillow, for the audit, page images and contact sheet), its fonts (Inter, "Source Serif 4", "DejaVu Sans", "DejaVu Serif", "DejaVu Sans Mono"), and its own PDF print engine, installed on first use. Run every helper of this skill, and any script of yours that imports python-docx, python-pptx, openpyxl, pandas, matplotlib, pillow, pypdfium2 or formulas, with `briglia-python`. In Briglia's shells `python3`, `pip` and `briglia-python` are Briglia's own Python, and `pip install <package>` adds packages to your Python environment there; this computer's own Python, with its system packages, is `$BRIGLIA_SYSTEM_PYTHON` when it has one.
 
 `${CLAUDE_SKILL_DIR}/reference.md` holds the detail: document-type guidance (essay/report/transactional/letter/slide/flyer), typography and layout defaults, a starter CSS foundation for both flowing and slide-style pages, the full QA checklist, and the symptom→fix table. Read it before designing, and again when fixing layout defects.
 
@@ -27,7 +28,16 @@ The file existing is not enough. Text extraction is not enough. A PDF is ready o
 
 ## Render
 
-`render_pdf.py` resolves whichever engine is installed — WeasyPrint, else Chromium/Chrome/Edge headless — and reports which one it used. Heed its warnings: Chrome does not support CSS @page margin boxes, so `counter(page)` page numbers and running headers/footers silently vanish; if the document needs page furniture and only Chrome is available, either put the furniture in the body flow or suggest setting up Briglia's Python environment (`briglia python-env install`; on macOS WeasyPrint also needs `brew install pango`). Prefer WeasyPrint for documents; prefer Chrome (`--engine chrome`) when the design depends on browser layout behavior such as complex flex/grid or canvas.
+`render_pdf.py` prints with Briglia's engine (its own pinned copy of Google's headless Chrome) and prints one JSON result naming the engine, its version and its limitations. What that means for the source:
+
+- **The network is off while printing.** Remote images, stylesheets and fonts are not loaded. Download them into the working folder first (with your web tools or `curl`) and reference them by relative path; the result lists any remote references it saw in `remote_resources_not_loaded`. Fix those and render again.
+- **Page JavaScript does not run**; iframes, `<object>`/`<embed>` and `<meta http-equiv="refresh">` are not supported. Build the final content into the HTML itself (charts as SVG or images).
+- **The input must be UTF-8.**
+- **CSS paged media works**: `@page` size and margins, margin boxes (`@top-center`, `@bottom-right`, …) with `counter(page)` and `counter(pages)`. Not supported: `target-counter()` page references (tables of contents with page numbers) and CSS footnotes; write those by hand or leave the numbers out.
+- **Fonts**: Inter, "Source Serif 4", "DejaVu Sans", "DejaVu Serif" and "DejaVu Sans Mono" are always available by name; other families depend on the computer.
+- The default paper is A4; `--paper letter` changes it, and an `@page { size: … }` rule in the CSS always wins.
+- On a Mac where Briglia's engine cannot be used, Apple's WebKit is the stand-in and the result says why; it does not draw margin boxes or page numbers, so check those pages.
+- If the result says the engine is still installing, render again in a minute (`briglia-toolchain wait chrome-headless-shell` waits for it).
 
 Avoid imperative PDF libraries such as reportlab/fpdf for flowing documents — fine for precise generated forms or labels, harder than HTML/CSS for everything else.
 

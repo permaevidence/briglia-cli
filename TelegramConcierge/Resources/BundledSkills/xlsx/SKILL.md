@@ -1,6 +1,7 @@
 ---
 name: xlsx
 description: Create and edit Microsoft Excel .xlsx workbooks with reliable data types, formulas, formatting, tables, multiple sheets, and programmatic verification. Use for spreadsheets, budgets, reports, invoices, CSV conversions, trackers, and structured data.
+requires: [python, libreoffice@onuse]
 ---
 
 # XLSX Skill
@@ -9,7 +10,7 @@ Use this skill when the user needs a real spreadsheet. Spreadsheet quality start
 
 Do not fake spreadsheet verification with screenshots alone. Open the workbook programmatically and inspect cells, dimensions, formulas, and types.
 
-**Dependencies**: openpyxl (required); the `formulas` package for true formula evaluation in `check` (recommended); LibreOffice optional for visual rendering. On an unfamiliar machine, run `python3 ${CLAUDE_SKILL_DIR}/skills_doctor.py` once — it reports every dependency of the document/media skills with install commands. Ask the user before starting large installs (LibreOffice is ~600 MB). Python packages live in Briglia's private environment: run these helpers — and any script of yours that imports python-docx, python-pptx, openpyxl, pillow, formulas, PyMuPDF or WeasyPrint — with `briglia-python` instead of `python3`; if it says the environment is not set up, run `briglia python-env install`. Never `pip install` into the system Python.
+**Tools**: Briglia provides everything this skill uses: its Python (with openpyxl, formulas for true formula evaluation in `check`, and pandas), and LibreOffice for the optional PDF view and headless recalculation (installed on first use if it is missing). Run every helper of this skill, and any script of yours that imports python-docx, python-pptx, openpyxl, pandas, matplotlib, pillow, pypdfium2 or formulas, with `briglia-python`. In Briglia's shells `python3`, `pip` and `briglia-python` are Briglia's own Python, and `pip install <package>` adds packages to your Python environment there; this computer's own Python, with its system packages, is `$BRIGLIA_SYSTEM_PYTHON` when it has one.
 
 `${CLAUDE_SKILL_DIR}/reference.md` holds the detail: schema planning checklist, common formulas, CSV import rules, full verification checklists, and the symptom→fix table. Read it when planning a non-trivial workbook or debugging a defect.
 
@@ -21,7 +22,7 @@ Do not fake spreadsheet verification with screenshots alone. Open the workbook p
 4. Write typed values, formulas, widths, formats, freeze panes, filters, and sheets with `openpyxl`.
 5. Reopen the saved file and verify structure programmatically (helper below).
 6. Run `verify_xlsx.py check` — formula lint plus, when the `formulas` package is installed, full evaluation of every formula. Fix every error; judge every warning.
-7. If visual layout matters, convert to PDF (`libreoffice --headless --convert-to pdf output.xlsx`) and inspect.
+7. If visual layout matters, convert it to PDF with Briglia's LibreOffice (`briglia-python ${CLAUDE_SKILL_DIR}/office_convert.py output.xlsx output.pdf`) and inspect it (the pdf skill's `render_pdf_pages.py` turns it into page images).
 8. Fix objective defects and repeat up to 3 times.
 
 Do not overwrite the user's original workbook unless explicitly asked.
@@ -57,7 +58,7 @@ This mode overrides creation guidance. These mistakes silently destroy user data
 ## Data Integrity Rules
 
 - Write numbers as numbers, dates as `datetime.date`/`datetime.datetime` — never strings — then set number formats. (`openpyxl` stores what you give it; numbers-as-text break SUM, dates-as-text sort alphabetically.)
-- Write formulas as strings beginning with `=`. `openpyxl` writes formulas but does not calculate them — verify formula text and ranges, or recalculate headlessly: `libreoffice --headless --convert-to xlsx --outdir recalculated output.xlsx`.
+- Write formulas as strings beginning with `=`. `openpyxl` writes formulas but does not calculate them — verify formula text and ranges, or recalculate headlessly with Briglia's LibreOffice: `briglia-python ${CLAUDE_SKILL_DIR}/office_convert.py output.xlsx recalculated.xlsx --to xlsx`.
 - Use absolute references (`$A$1`) where copied formulas should not shift.
 - Store IDs with leading zeros (ZIP codes, phone numbers, SKUs, account numbers) as text.
 - One header row, no leading/trailing whitespace in headers, no merged cells or blank rows inside data tables (they break sorting/filtering).

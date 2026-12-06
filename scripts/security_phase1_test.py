@@ -49,9 +49,10 @@ def isolated_env(tmp):
 
 
 def python_lock_cap_checks():
-    """Owner decision 2026-10-25: pymupdf is capped below 2 (2.x pulls in onnxruntime and
-    friends the skills never use). The committed lock honours the cap, and --check refuses
-    a lock that violates it or a requirements.in line that is not a bare name / name<cap."""
+    """Toolchain plan §33.1 (licensing review: PyMuPDF is AGPL): the legacy lock names neither
+    PyMuPDF nor WeasyPrint and carries pypdfium2. The cap mechanism is still enforced, now on the
+    remaining cap (numpy-financial<1.1, owner decision 2026-11-10): --check refuses a lock that
+    violates a cap or a requirements.in line that is not a bare name / name<cap."""
     import importlib.util
     spec = importlib.util.spec_from_file_location("python_lock", ROOT / "scripts" / "python_lock.py")
     pl = importlib.util.module_from_spec(spec)
@@ -60,11 +61,13 @@ def python_lock_cap_checks():
     lock_text = Path(pl.LOCK).read_text(encoding="utf-8")
     rows = pl.entries(lock_text)
     names = {r[0] for r in rows}
-    check("requirements.in caps pymupdf below 2", ("pymupdf", "2") in pl.caps(in_text), pl.caps(in_text))
-    mu = [r[1] for r in rows if r[0] == "pymupdf"]
-    check("lock: pymupdf is a 1.x release", len(mu) == 1 and mu[0].startswith("1."), mu)
-    gone = {"onnxruntime", "pymupdf-layout", "pymupdf4llm"} & names
-    check("lock: no onnxruntime / pymupdf-layout / pymupdf4llm", not gone, sorted(gone))
+    banned = {"pymupdf", "pymupdf-layout", "pymupdf4llm", "onnxruntime", "weasyprint", "pydyf", "tinycss2", "cssselect2"} & names
+    check("lock: no PyMuPDF, no WeasyPrint (and none of their own dependencies)", not banned, sorted(banned))
+    check("requirements.in names neither pymupdf nor weasyprint",
+          not re.search(r"(?mi)^\s*(pymupdf|weasyprint)\b", in_text), in_text)
+    check("lock: pypdfium2 is pinned", "pypdfium2" in names, sorted(names))
+    NAME, CAP = "numpy-financial", "1.1"
+    check(f"requirements.in caps {NAME} below {CAP}", (NAME, CAP) in pl.caps(in_text), pl.caps(in_text))
 
     def run_check(in_body, lock_body):
         with tempfile.TemporaryDirectory() as tmp:
@@ -82,20 +85,20 @@ def python_lock_cap_checks():
             finally:
                 pl.IN, pl.LOCK = saved
 
+    pat = r"(?m)^numpy-financial==\S+"
     rc, err = run_check(in_text, lock_text)
     check("cap control: the committed pair passes the in-process check", rc == 0, err)
-    bumped = re.sub(r"(?m)^pymupdf==\S+", "pymupdf==2.0", lock_text, count=1)
-    rc, err = run_check(in_text, bumped)
-    check("cap break: a lock with pymupdf 2.0 is refused", rc != 0 and "violates the requirements.in cap <2" in err, err)
-    rc, err = run_check(in_text, re.sub(r"(?m)^pymupdf==\S+", "pymupdf==2.0rc1", lock_text, count=1))
-    check("cap break: a 2.0 pre-release is refused too", rc != 0 and "violates the requirements.in cap <2" in err, err)
-    for bad in ("0!2.0", "1!1.0", "1garbage", "1.28.2+local"):
-        rc, err = run_check(in_text, re.sub(r"(?m)^pymupdf==\S+", "pymupdf==" + bad, lock_text, count=1))
-        check(f"cap break: pymupdf=={bad} is refused", rc != 0 and ("violates the requirements.in cap <2" in err or "unparseable version" in err), err)
-    for good in ("0!1.28.2", "1.999.0.post1"):
-        rc, err = run_check(in_text, re.sub(r"(?m)^pymupdf==\S+", "pymupdf==" + good, lock_text, count=1))
-        check(f"cap control: pymupdf=={good} is below the cap", rc == 0, err)
-    rc, err = run_check(in_text.replace("pymupdf<2", "pymupdf>=1"), lock_text)
+    rc, err = run_check(in_text, re.sub(pat, f"{NAME}==1.1.0", lock_text, count=1))
+    check(f"cap break: a lock with {NAME} 1.1.0 is refused", rc != 0 and f"violates the requirements.in cap <{CAP}" in err, err)
+    rc, err = run_check(in_text, re.sub(pat, f"{NAME}==1.1.0rc1", lock_text, count=1))
+    check("cap break: a 1.1 pre-release is refused too", rc != 0 and f"violates the requirements.in cap <{CAP}" in err, err)
+    for bad in ("0!1.1", "1!1.0", "1garbage", "1.0.0+local"):
+        rc, err = run_check(in_text, re.sub(pat, f"{NAME}==" + bad, lock_text, count=1))
+        check(f"cap break: {NAME}=={bad} is refused", rc != 0 and (f"violates the requirements.in cap <{CAP}" in err or "unparseable version" in err), err)
+    for good in ("0!1.0.0", "1.0.999.post1"):
+        rc, err = run_check(in_text, re.sub(pat, f"{NAME}==" + good, lock_text, count=1))
+        check(f"cap control: {NAME}=={good} is below the cap", rc == 0, err)
+    rc, err = run_check(in_text.replace(f"{NAME}<{CAP}", f"{NAME}>=1"), lock_text)
     check("cap break: a non-cap specifier in requirements.in is refused", rc != 0 and "only bare names or name<version caps" in err, err)
 
     # The supported-Python ceiling (2026-10-29): PythonRuntime.maximumMinor is tied to the lock.
@@ -149,12 +152,15 @@ def main(argv):
            or "add `--break-system-packages`" in p.read_text(errors="replace")]
     check("no shipped code passes or recommends --break-system-packages", not bsp, bsp)
     skills = ROOT / "TelegramConcierge" / "Resources" / "BundledSkills"
-    pip = [str(p.relative_to(ROOT)) for p in skills.rglob("*") if p.is_file() and re.search(r"pip install", p.read_text(errors="replace"))
-           and not ("Never `pip install`" in p.read_text(errors="replace") and len(re.findall(r"pip install", p.read_text(errors="replace"))) == 1)]
+    # Toolchain plan §33.7 / M2b: the one allowed mention is the user-environment sentence
+    # (`pip install <package>` in Briglia's shells adds to the user's own environment).
+    allowed = "`pip install <package>` adds packages to your Python environment there"
+    pip = [str(p.relative_to(ROOT)) for p in skills.rglob("*") if p.is_file()
+           and len(re.findall(r"pip install", p.read_text(errors="replace"))) != p.read_text(errors="replace").count(allowed)]
     check("bundled skills give no shared `pip install` advice", not pip, pip)
-    skill_md = [p for p in skills.glob("*/SKILL.md") if not p.parent.name == "video-edit"]
+    skill_md = list(skills.glob("*/SKILL.md"))
     check("document skills run their helpers with briglia-python",
-          all("briglia-python ${CLAUDE_SKILL_DIR}/" in p.read_text() and not re.search(r"python3 \$\{CLAUDE_SKILL_DIR\}/(?!skills_doctor)", p.read_text())
+          all("briglia-python ${CLAUDE_SKILL_DIR}/" in p.read_text() and not re.search(r"python3 \$\{CLAUDE_SKILL_DIR\}/", p.read_text())
               for p in skill_md))
 
     wf = (ROOT / ".github" / "workflows" / "release-signed.yml").read_text()

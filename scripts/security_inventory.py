@@ -410,7 +410,6 @@ def workflows():
 
 def hand_written():
     mcp = f"{SRC}/Services/MCPRegistry.swift"
-    pdf = f"{SRC}/Resources/BundledSkills/pdf/SKILL.md"
     get = "scripts/get-briglia.sh"
     tc = f"{SRC}/Services/ToolchainService.swift"
     upg = f"{SRC}/CLI/UpgradeService.swift"
@@ -421,16 +420,6 @@ def hand_written():
               source=need(upg, "manifest.sig.json"),
               watch="gap", gap="the vehicle for every pin above; its advisories are ours (no external feed)",
               exposure="updated only by `briglia upgrade` / `/upgrade` today"),
-        entry(id="host:weasyprint-native", group="S8 native libraries of the private Python venv", ecosystem=None,
-              name="pango, cairo, gdk-pixbuf (WeasyPrint)", version=None, pin="Homebrew / distribution package",
-              pin_kind="os-repo", owner=HOST, scope="runtime-host", source=need(pdf, "brew install pango"),
-              watch="gap", gap="OS-owned native libraries loaded by the venv's WeasyPrint; covered by Homebrew / the distribution",
-              exposure="renders agent-generated HTML to PDF"),
-        entry(id="host:pdf-renderer-browser", group="S5 Browsers (Playwright target, PDF rendering)", ecosystem=None,
-              name="Google Chrome / Chromium / Edge", version=None, pin="system install", pin_kind="unpinned",
-              owner=HOST, scope="runtime-host", source=need(f"{SRC}/Resources/BundledSkills/pdf/render_pdf.py", "chrom"),
-              watch="gap", gap="self-updates on macOS; on Linux only via the vendor's apt repo (not a distro security pocket)",
-              exposure="loads untrusted web pages (Browse subagent) and renders generated HTML"),
         entry(id="host:libcurl-libxml2", group="S1 Linux system libraries for the static-Swift binary", ecosystem=None,
               name="libcurl4, libxml2", version=None, pin="distribution package", pin_kind="os-repo",
               owner=HOST, scope="runtime-host", source=need(get, "libcurl"), watch="gap",

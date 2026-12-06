@@ -48,12 +48,11 @@ def inventory():
     comps = inv["components"]
     ids = {c["id"] for c in comps}
     want = {"swift:swift-crypto", "npm:playwright-tree:@playwright/mcp", "github-release:agentmail-cli", "runtime:node",
-            "deb:userdata:ffmpeg", "brew:ffmpeg", "host:weasyprint-native",
-            "host:pdf-renderer-browser", "host:os-tools"}
+            "deb:userdata:ffmpeg", "brew:ffmpeg", "host:os-tools"}
     # Phase 1 (plan v24 §7.9.6): Python packages are exact entries of the private venv lock.
     venv = {i.split("==")[0] for i in ids if i.startswith("pypi:venv:")}
-    check("inventory: covers every component class the plan names", want <= ids and {"pypi:venv:pillow", "pypi:venv:weasyprint"} <= venv,
-          sorted(want - ids) + sorted({"pypi:venv:pillow", "pypi:venv:weasyprint"} - venv))
+    check("inventory: covers every component class the plan names", want <= ids and {"pypi:venv:pillow", "pypi:venv:pypdfium2"} <= venv,
+          sorted(want - ids) + sorted({"pypi:venv:pillow", "pypi:venv:pypdfium2"} - venv))
     retired = sorted(i for i in ids if i == "runtime:gws" or i.startswith("npm:whatsapp:"))
     check("inventory: the removed gws provider and WhatsApp bridge are gone (owner decision 2026-10-24)", not retired, retired)
     check("inventory: every OSV-watched entry has an exact version",

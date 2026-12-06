@@ -1,150 +1,211 @@
 #!/usr/bin/env python3
-"""Render HTML to PDF with whatever engine is actually installed.
+"""Render local HTML to PDF with Briglia's print engine.
 
-Resolution order: WeasyPrint (CLI or Python module) -> Chromium ->
-Google Chrome -> Microsoft Edge. Prints a JSON result naming the engine
-used and any capability warnings, or exits with install guidance when no
-engine exists.
+Briglia prints with its own pinned copy of Google's headless Chrome
+(`chrome-headless-shell`, installed on first use), with the network OFF:
+remote images, stylesheets and fonts are not loaded, and page JavaScript does
+not run. On a Mac where that engine cannot be used, Apple's WebKit is the
+stand-in. The result is one JSON object naming the engine, its version and
+its limitations.
 
-Engine differences that matter:
-- WeasyPrint implements CSS paged media: @page margin boxes, counter(page),
-  running headers/footers. Best for documents.
-- Chrome/Chromium headless ignores @page margin boxes — CSS page numbers
-  and running footers silently disappear. Best for designs that depend on
-  browser layout (complex flex/grid, canvas, web fonts via JS).
+Engine facts that matter for layout:
+- CSS paged media works: @page size and margins, @page margin boxes
+  (@top-center, @bottom-right, ...) with counter(page) and counter(pages).
+- target-counter() page references (tables of contents with page numbers) and
+  CSS footnotes are NOT supported.
+- Fonts always available: Inter, "Source Serif 4", "DejaVu Sans",
+  "DejaVu Serif", "DejaVu Sans Mono".
+- The input must be UTF-8; iframes, <object>/<embed> and <meta http-equiv>
+  refresh are not supported.
 
 Usage:
-  python3 render_pdf.py input.html output.pdf
-  python3 render_pdf.py input.html output.pdf --engine chrome
+  briglia-python render_pdf.py input.html output.pdf
+  briglia-python render_pdf.py input.html output.pdf --paper letter
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
 import shutil
+import signal
 import subprocess
 import sys
+import time
+import uuid
+from html.parser import HTMLParser
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import List, Optional
 
-CHROME_WARNING = (
-    "Rendered with Chrome/Chromium: CSS @page margin boxes are NOT supported — "
-    "counter(page) page numbers and running headers/footers were dropped if the CSS used them. "
-    "Install WeasyPrint (briglia python-env install) for full paged-media support."
-)
+INSTALL_WAIT_SECONDS = 100
+INSTALL_POLL_SECONDS = 5
+REMOTE_LIMIT = 20
 
-
-def find_weasyprint() -> Optional[List[str]]:
-    cli = shutil.which("weasyprint")
-    if cli:
-        return [cli]
-    # Probe the module in a subprocess: a broken install (missing pango/gobject
-    # native libs) prints noise and raises on import.
-    probe = subprocess.run(
-        [sys.executable, "-c", "import weasyprint"],
-        capture_output=True,
-        timeout=30,
-    )
-    if probe.returncode == 0:
-        return [sys.executable, "-m", "weasyprint"]
-    return None
+_running: Optional[subprocess.Popen] = None
+_stopped: Optional[int] = None
 
 
-def find_chrome() -> Optional[str]:
-    for name in ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable"):
-        path = shutil.which(name)
-        if path:
-            return path
-    for app in (
-        "/Applications/Chromium.app/Contents/MacOS/Chromium",
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-    ):
-        if Path(app).exists():
-            return app
-    return None
+def briglia_command() -> Optional[str]:
+    """Briglia's own program: $BRIGLIA_BIN in Briglia's shells, else `briglia` on PATH."""
+    given = os.environ.get("BRIGLIA_BIN", "")
+    if given and os.path.isfile(given) and os.access(given, os.X_OK):
+        return given
+    return shutil.which("briglia")
 
 
-def render_weasyprint(cmd: List[str], html: Path, pdf: Path, timeout: int) -> Tuple[bool, str]:
-    result = subprocess.run(cmd + [str(html), str(pdf)], capture_output=True, text=True, timeout=timeout)
-    return result.returncode == 0 and pdf.exists(), result.stderr.strip()
+_REMOTE = re.compile(r"^\s*(?:https?:)?//", re.IGNORECASE)
+_CSS_URL = re.compile(r"""url\(\s*(['"]?)([^'")]+)\1\s*\)|@import\s+(['"])([^'"]+)\3""", re.IGNORECASE)
 
 
-def render_chrome(binary: str, html: Path, pdf: Path, timeout: int) -> Tuple[bool, str]:
-    cmd = [
-        binary,
-        "--headless",
-        "--disable-gpu",
-        "--no-sandbox",
-        "--no-pdf-header-footer",
-        "--virtual-time-budget=10000",
-        f"--print-to-pdf={pdf}",
-        html.resolve().as_uri(),
-    ]
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    return result.returncode == 0 and pdf.exists(), result.stderr.strip()
+class RemoteScanner(HTMLParser):
+    """Lists references to other machines that the network-off render cannot
+    load: resources (img, script, link rel=stylesheet/preload/icon, source,
+    video/audio poster, CSS url() and @import), never ordinary <a> links."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.urls: List[str] = []
+        self._in_style = False
+
+    def _add(self, value: Optional[str]) -> None:
+        if value and _REMOTE.match(value) and value.strip() not in self.urls:
+            self.urls.append(value.strip())
+
+    def _css(self, text: str) -> None:
+        for match in _CSS_URL.finditer(text):
+            self._add(match.group(2) or match.group(4))
+
+    def handle_starttag(self, tag, attrs):
+        a = {k.lower(): (v or "") for k, v in attrs}
+        if tag != "a":
+            for key in ("src", "poster", "data"):
+                self._add(a.get(key))
+            if tag == "link":
+                self._add(a.get("href"))
+            for candidate in a.get("srcset", "").split(","):
+                self._add(candidate.strip().split(" ")[0] if candidate.strip() else "")
+        if "style" in a:
+            self._css(a["style"])
+        if tag == "style":
+            self._in_style = True
+
+    def handle_endtag(self, tag):
+        if tag == "style":
+            self._in_style = False
+
+    def handle_data(self, data):
+        if self._in_style:
+            self._css(data)
+
+
+def remote_references(html: Path) -> List[str]:
+    scanner = RemoteScanner()
+    try:
+        scanner.feed(html.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return []
+    return scanner.urls
+
+
+def _forward(signum, _frame):
+    global _stopped
+    _stopped = signum
+    if _running is not None and _running.poll() is None:
+        _running.send_signal(signum)
+
+
+def html_pdf(binary: str, html: Path, temporary: Path, paper: str) -> dict:
+    """One `__html-pdf` run; its JSON answer (or a structured failure)."""
+    global _running
+    cmd = [binary, "__html-pdf", str(html), str(temporary), "--paper", paper]
+    _running = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    out, err = _running.communicate()
+    code = _running.returncode
+    _running = None
+    for line in reversed(out.strip().splitlines()):
+        if line.strip().startswith("{"):
+            try:
+                answer = json.loads(line)
+                answer["_exit"] = code
+                return answer
+            except ValueError:
+                pass
+    return {"ok": False, "error": "render_failed", "detail": (err or out or f"exit {code}").strip()[-500:], "_exit": code}
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Render HTML to PDF with the best available engine.")
-    parser.add_argument("html", type=Path, help="Input HTML file")
-    parser.add_argument("pdf", type=Path, help="Output PDF path")
-    parser.add_argument("--engine", choices=["auto", "weasyprint", "chrome"], default="auto",
-                        help="Force an engine (default: auto-resolve)")
-    parser.add_argument("--timeout", type=int, default=120, help="Render timeout in seconds")
+    parser = argparse.ArgumentParser(description="Render local HTML to PDF with Briglia's network-off engine.")
+    parser.add_argument("html", type=Path, help="Input HTML file (UTF-8)")
+    parser.add_argument("pdf", type=Path, help="Output PDF path (replaced if it exists)")
+    parser.add_argument("--paper", choices=["a4", "letter"], default="a4",
+                        help="Default paper size when the CSS sets no @page size (default a4)")
+    parser.add_argument("--engine", help=argparse.SUPPRESS)
+    parser.add_argument("--timeout", help=argparse.SUPPRESS)
     args = parser.parse_args()
+
+    warnings: List[str] = []
+    if args.engine or args.timeout:
+        warnings.append("--engine and --timeout no longer exist; Briglia chooses the engine and its time limit.")
 
     html = args.html.expanduser().resolve()
     pdf = args.pdf.expanduser().resolve()
-    if not html.exists():
-        print(f"error: HTML file not found: {html}", file=sys.stderr)
+    if not html.is_file():
+        print(json.dumps({"ok": False, "error": "bad_request", "detail": f"HTML file not found: {html}"}))
         return 2
+    binary = briglia_command()
+    if binary is None:
+        print(json.dumps({"ok": False, "error": "briglia_not_found",
+                          "detail": "run this script from a Briglia shell (BRIGLIA_BIN) or with briglia on PATH"}))
+        return 1
     pdf.parent.mkdir(parents=True, exist_ok=True)
 
-    weasy = find_weasyprint() if args.engine in ("auto", "weasyprint") else None
-    chrome = find_chrome() if args.engine in ("auto", "chrome") else None
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, _forward)
 
-    attempts: List[dict] = []
-
-    if weasy:
+    # The engine never replaces a file: it writes a fresh name next to the
+    # output, which then replaces the output (as this script always did).
+    temporary = pdf.parent / f".briglia-render-{os.getpid()}-{uuid.uuid4().hex[:12]}.pdf"
+    deadline = time.monotonic() + INSTALL_WAIT_SECONDS
+    try:
+        while True:
+            answer = html_pdf(binary, html, temporary, args.paper)
+            if answer.get("error") != "engine_installing" or time.monotonic() >= deadline or _stopped:
+                break
+            time.sleep(INSTALL_POLL_SECONDS)
+        code = answer.pop("_exit", 1)
+        if _stopped and not answer.get("ok"):
+            code = 128 + _stopped
+        if answer.get("ok") and temporary.is_file():
+            try:
+                os.replace(temporary, pdf)
+                answer["pdf"] = str(pdf)
+            except OSError as error:
+                answer = {"ok": False, "error": "publish_failed",
+                          "detail": f"the PDF was printed but could not replace {pdf}: {error}"}
+                code = 1
+        elif answer.get("ok"):
+            answer = {"ok": False, "error": "render_failed", "detail": "the engine reported success but wrote no file"}
+            code = 1
+    finally:
         try:
-            ok, stderr = render_weasyprint(weasy, html, pdf, args.timeout)
-        except subprocess.TimeoutExpired:
-            ok, stderr = False, f"timed out after {args.timeout}s"
-        if ok:
-            print(json.dumps({
-                "pdf": str(pdf),
-                "engine": "weasyprint",
-                "warnings": [w for w in [stderr[:500] if stderr else None] if w],
-            }, indent=2))
-            return 0
-        attempts.append({"engine": "weasyprint", "error": stderr[:500]})
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
 
-    if chrome:
-        try:
-            ok, stderr = render_chrome(chrome, html, pdf, args.timeout)
-        except subprocess.TimeoutExpired:
-            ok, stderr = False, f"timed out after {args.timeout}s"
-        if ok:
-            print(json.dumps({
-                "pdf": str(pdf),
-                "engine": f"chrome ({chrome})",
-                "warnings": [CHROME_WARNING],
-            }, indent=2))
-            return 0
-        attempts.append({"engine": f"chrome ({chrome})", "error": stderr[:500]})
-
-    if attempts:
-        print(json.dumps({"error": "all available engines failed", "attempts": attempts}, indent=2), file=sys.stderr)
-        return 1
-
-    print(json.dumps({
-        "error": "no HTML-to-PDF engine found",
-        "fix": "Install one: 'briglia python-env install' (preferred for documents) "
-               "or install Google Chrome / Chromium (fine for browser-layout designs).",
-    }, indent=2), file=sys.stderr)
-    return 1
+    remote = remote_references(html)
+    if remote:
+        answer["remote_resources_not_loaded"] = remote[:REMOTE_LIMIT]
+        answer["remote_resources_note"] = ("The page references files on other machines, which the network-off render "
+                                           "does not load. Download them into the working folder, reference them by "
+                                           "relative path, then render again.")
+    for warning in warnings:
+        print(f"warning: {warning}", file=sys.stderr)
+    print(json.dumps(answer, indent=2, ensure_ascii=False))
+    if answer.get("ok"):
+        return 0
+    return code if isinstance(code, int) and code != 0 else 1
 
 
 if __name__ == "__main__":

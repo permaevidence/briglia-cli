@@ -1,82 +1,153 @@
 #!/usr/bin/env python3
-"""Render an office document (docx/pptx/xlsx) to page PNGs for visual QA.
+"""Render an office document (docx/pptx/xlsx/odt…) to page PNGs for visual QA.
 
-Converts the document to PDF with headless LibreOffice, then rasterizes the
-pages using Poppler's `pdftoppm` or PyMuPDF, whichever is available.
+The document is converted to PDF by Briglia's own LibreOffice
+(`briglia __office-convert`: a copy of the document, a throw-away profile, a
+time limit; LibreOffice is installed on first use if it is missing), then the
+pages are rendered with PDFium (pypdfium2, part of Briglia's Python). Run it
+with `briglia-python`.
 
 Usage:
-  python3 render_doc_pages.py output.docx --out-dir doc_qa
-  python3 render_doc_pages.py deck.pptx --out-dir deck_qa --dpi 120
-  python3 render_doc_pages.py deck.pptx --out-dir deck_qa --sheet
+  briglia-python render_doc_pages.py output.docx --out-dir doc_qa
+  briglia-python render_doc_pages.py deck.pptx --out-dir deck_qa --dpi 120
+  briglia-python render_doc_pages.py deck.pptx --out-dir deck_qa --sheet
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import shutil
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import List, Optional
 
 
-def find_soffice() -> Optional[str]:
-    for name in ("soffice", "libreoffice"):
-        path = shutil.which(name)
-        if path:
-            return path
-    mac_path = "/Applications/LibreOffice.app/Contents/MacOS/soffice"
-    if Path(mac_path).exists():
-        return mac_path
-    return None
+# --- BEGIN briglia page renderer (identical in pdf/render_pdf_pages.py, docx/ and pptx/render_doc_pages.py) ---
+# Pages are rendered with PDFium (pypdfium2, in Briglia's Python) the way
+# Poppler's pdftoppm rendered them before:
+# - the MediaBox, not the CropBox (the CropBox is set to the MediaBox in
+#   memory for the render and restored; the file is never written);
+# - forms drawn (fields without appearance streams included);
+# - pixel size ceil(points x dpi / 72) in exact arithmetic (pypdfium2's own
+#   `scale` overshoots by one pixel at exact integers), rotation applied;
+# - files named like pdftoppm's: page-<n>.png, <n> zero-padded to the number
+#   of digits of the document's page count.
 
 
-def convert_to_pdf(soffice: str, doc: Path, tmp_dir: Path) -> Path:
-    subprocess.run(
-        [soffice, "--headless", "--convert-to", "pdf", "--outdir", str(tmp_dir), str(doc)],
-        check=True,
-        capture_output=True,
-    )
-    pdf = tmp_dir / (doc.stem + ".pdf")
-    if not pdf.exists():
-        raise RuntimeError("LibreOffice completed but produced no PDF")
-    return pdf
+class PageRenderError(Exception):
+    """A PDF that cannot be opened or rendered (one line for the agent)."""
 
 
-def render_with_pdftoppm(pdf: Path, out_dir: Path, dpi: int) -> Optional[List[Path]]:
-    if shutil.which("pdftoppm") is None:
-        return None
-    prefix = out_dir / "page"
-    subprocess.run(["pdftoppm", "-png", "-r", str(dpi), str(pdf), str(prefix)], check=True)
-    pages = sorted(out_dir.glob("page-*.png"))
-    if not pages:
-        raise RuntimeError("pdftoppm completed but produced no PNG files")
-    return pages
+def _exact_pixels(points, dpi):
+    from fractions import Fraction
+    import math
+    # PDFium hands out single-precision boxes: 4 decimals undo that noise
+    # and keep values such as 300.1 or 792 exact.
+    value = Fraction(str(round(float(points), 4))) * dpi / 72
+    return max(1, math.ceil(value))
 
 
-def render_with_pymupdf(pdf: Path, out_dir: Path, dpi: int) -> Optional[List[Path]]:
+def open_pdf(path):
     try:
-        import fitz  # type: ignore
+        import pypdfium2 as pdfium
+    except ImportError as error:
+        raise PageRenderError(
+            "pypdfium2 is not available in this Python. Run this script with briglia-python; if you did, "
+            "Briglia's Python is still being set up: run `briglia-toolchain wait python`, then run this again."
+        ) from error
+    try:
+        if path.stat().st_size == 0:
+            raise PageRenderError(f"cannot open {path}: the file is empty")
+        doc = pdfium.PdfDocument(str(path))
+    except PageRenderError:
+        raise
+    except Exception as error:  # pypdfium2.PdfiumError and OS errors
+        raise PageRenderError(f"cannot open {path}: {error}") from error
+    try:
+        doc.init_forms()
     except Exception:
-        return None
-    doc = fitz.open(str(pdf))
-    zoom = dpi / 72.0
-    matrix = fitz.Matrix(zoom, zoom)
-    pages: List[Path] = []
-    for index in range(len(doc)):
-        pix = doc.load_page(index).get_pixmap(matrix=matrix, alpha=False)
-        output = out_dir / f"page-{index + 1}.png"
-        pix.save(str(output))
-        pages.append(output)
-    return pages
+        pass  # a document without forms renders the same way
+    return doc
 
 
-def build_contact_sheet(pages: List[Path], out_dir: Path, cols: int) -> dict:
+def page_file_name(number, page_count):
+    return f"page-{number:0{len(str(max(1, page_count)))}d}.png"
+
+
+def render_page(doc, index, dpi):
+    """Returns a PIL RGB image of page `index` (0-based)."""
+    import ctypes
+    import pypdfium2.raw as raw
+    from PIL import Image
+
+    page = doc[index]
     try:
-        from PIL import Image, ImageDraw
-    except ImportError:
-        return {"error": "contact sheet needs Pillow (briglia python-env install)"}
+        media = page.get_mediabox()
+        crop = page.get_cropbox()
+        rotation = page.get_rotation()
+        width_pt = media[2] - media[0]
+        height_pt = media[3] - media[1]
+        if rotation in (90, 270):
+            width_pt, height_pt = height_pt, width_pt
+        width, height = _exact_pixels(width_pt, dpi), _exact_pixels(height_pt, dpi)
+        page.set_cropbox(*media)
+        bitmap = raw.FPDFBitmap_Create(width, height, 0)
+        if not bitmap:
+            raise PageRenderError(f"page {index + 1}: cannot allocate a {width}x{height} image")
+        try:
+            raw.FPDFBitmap_FillRect(bitmap, 0, 0, width, height, 0xFFFFFFFF)
+            raw.FPDF_RenderPageBitmap(bitmap, page.raw, 0, 0, width, height, 0, raw.FPDF_ANNOT)
+            formenv = getattr(doc, "formenv", None)
+            if formenv is not None:
+                raw.FPDF_FFLDraw(getattr(formenv, "raw", formenv), bitmap, page.raw, 0, 0, width, height, 0, raw.FPDF_ANNOT)
+            stride = raw.FPDFBitmap_GetStride(bitmap)
+            data = ctypes.string_at(raw.FPDFBitmap_GetBuffer(bitmap), stride * height)
+            return Image.frombuffer("RGBX", (width, height), data, "raw", "BGRX", stride, 1).convert("RGB")
+        finally:
+            raw.FPDFBitmap_Destroy(bitmap)
+            page.set_cropbox(*crop)
+    finally:
+        page.close()
+
+
+def render_pages(pdf, out_dir, dpi, first=None, last=None):
+    """Renders pages first..last (1-based, inclusive) into out_dir."""
+    doc = open_pdf(pdf)
+    try:
+        count = len(doc)
+        start = 1 if first is None else first
+        stop = count if last is None else min(last, count)
+        if count == 0 or start > stop:
+            raise PageRenderError(f"empty page range: first={first}, last={last}, pages={count}")
+        pages = []
+        for number in range(start, stop + 1):
+            try:
+                image = render_page(doc, number - 1, dpi)
+            except PageRenderError:
+                raise
+            except Exception as error:
+                raise PageRenderError(f"page {number}: {error}") from error
+            output = out_dir / page_file_name(number, count)
+            image.save(output)
+            image.close()
+            pages.append(output)
+        return pages
+    finally:
+        doc.close()
+
+
+def renderer_name():
+    try:
+        import pypdfium2
+        pdfium = str(getattr(pypdfium2, "PDFIUM_INFO", "")).split("@")[0]
+        return f"PDFium {pdfium} (pypdfium2 {getattr(pypdfium2, 'PYPDFIUM_INFO', '?')})" if pdfium else "PDFium"
+    except Exception:
+        return "PDFium"
+
+
+def build_contact_sheet(pages, out_dir, cols):
+    from PIL import Image, ImageDraw
 
     cols = max(1, cols)
     rows = (len(pages) + cols - 1) // cols
@@ -110,11 +181,71 @@ def build_contact_sheet(pages: List[Path], out_dir: Path, cols: int) -> dict:
     for thumb in thumbs:
         thumb.close()
     return {"image": str(out), "pages": len(pages), "grid": f"{cols}x{rows}"}
+# --- END briglia page renderer ---
+
+
+# --- BEGIN briglia office conversion (identical in docx/ and pptx/render_doc_pages.py and xlsx/office_convert.py) ---
+# Office documents are converted by Briglia's own command, `__office-convert`:
+# it converts a copy of the input with a throw-away LibreOffice profile, a time
+# limit and its own cleanup, and installs LibreOffice on first use. This
+# script never starts LibreOffice itself.
+
+INSTALL_WAIT_SECONDS = 100
+INSTALL_POLL_SECONDS = 5
+
+
+def briglia_command():
+    """Briglia's own program: $BRIGLIA_BIN in Briglia's shells, else `briglia` on PATH."""
+    import os
+    import shutil
+
+    given = os.environ.get("BRIGLIA_BIN", "")
+    if given and os.path.isfile(given) and os.access(given, os.X_OK):
+        return given
+    return shutil.which("briglia")
+
+
+def last_json(text):
+    import json
+
+    for line in reversed(text.strip().splitlines()):
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                return json.loads(line)
+            except ValueError:
+                continue
+    return None
+
+
+def office_convert(source, target, fmt):
+    """(exit code, answer) of `__office-convert`, re-asked every
+    INSTALL_POLL_SECONDS while it answers `engine_installing`, for at most
+    INSTALL_WAIT_SECONDS. Every other answer is final and passed through."""
+    import subprocess
+    import time
+
+    binary = briglia_command()
+    if binary is None:
+        return 1, {"ok": False, "error": "briglia_not_found",
+                   "detail": "run this script from a Briglia shell (BRIGLIA_BIN) or with briglia on PATH"}
+    deadline = time.monotonic() + INSTALL_WAIT_SECONDS
+    while True:
+        proc = subprocess.run([binary, "__office-convert", str(source), str(target), "--to", fmt],
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        answer = last_json(proc.stdout) or {
+            "ok": False, "error": "conversion_failed",
+            "detail": (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[-500:],
+        }
+        if answer.get("error") != "engine_installing" or time.monotonic() >= deadline:
+            return proc.returncode, answer
+        time.sleep(INSTALL_POLL_SECONDS)
+# --- END briglia office conversion ---
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Render an office document to page PNGs.")
-    parser.add_argument("document", type=Path, help="Input document (docx/pptx/xlsx)")
+    parser.add_argument("document", type=Path, help="Input document (docx/pptx/xlsx/odt…)")
     parser.add_argument("--out-dir", type=Path, default=Path("doc_qa"), help="Output directory")
     parser.add_argument("--dpi", type=int, default=150, help="Render DPI")
     parser.add_argument("--keep-pdf", action="store_true", help="Also copy the intermediate PDF to the output directory")
@@ -124,56 +255,45 @@ def main() -> int:
 
     doc = args.document.expanduser().resolve()
     out_dir = args.out_dir.expanduser().resolve()
-    if not doc.exists():
+    if not doc.is_file():
         print(f"error: document not found: {doc}", file=sys.stderr)
         return 2
-
-    soffice = find_soffice()
-    if soffice is None:
-        print("error: LibreOffice not found. Install it (`brew install --cask libreoffice`).", file=sys.stderr)
-        return 1
+    if args.dpi < 1 or args.dpi > 1200:
+        print("error: --dpi must be between 1 and 1200", file=sys.stderr)
+        return 2
 
     out_dir.mkdir(parents=True, exist_ok=True)
     for old_png in out_dir.glob("page-*.png"):
         old_png.unlink()
 
-    try:
-        with tempfile.TemporaryDirectory() as tmp:
-            pdf = convert_to_pdf(soffice, doc, Path(tmp))
-            if args.keep_pdf:
-                kept = out_dir / pdf.name
-                shutil.copyfile(pdf, kept)
-                print(f"PDF: {kept}")
-            pages = render_with_pdftoppm(pdf, out_dir, args.dpi)
-            renderer = "pdftoppm"
-            if pages is None:
-                pages = render_with_pymupdf(pdf, out_dir, args.dpi)
-                renderer = "pymupdf"
-            if pages is None:
-                print(
-                    "error: no PDF page renderer available. Install Poppler (`brew install poppler`) "
-                    "or PyMuPDF (`briglia python-env install`).",
-                    file=sys.stderr,
-                )
-                return 1
-    except subprocess.CalledProcessError as error:
-        stderr = (error.stderr or b"").decode(errors="replace") if isinstance(error.stderr, bytes) else (error.stderr or "")
-        print(f"error: command failed with exit code {error.returncode}: {stderr.strip()}", file=sys.stderr)
-        return error.returncode or 1
-    except Exception as error:
-        print(f"error: {error}", file=sys.stderr)
-        return 1
+    with tempfile.TemporaryDirectory(prefix="briglia-doc-pages-") as tmp:
+        pdf = Path(tmp) / (doc.stem + ".pdf")
+        code, answer = office_convert(doc, pdf, "pdf")
+        if not answer.get("ok") or not pdf.is_file():
+            if answer.get("ok"):
+                answer = {"ok": False, "error": "conversion_failed", "detail": "the converter reported success but wrote no PDF"}
+            print(json.dumps(answer))
+            return code or 1
+        engine = f"{answer.get('engine', 'libreoffice')} {answer.get('engine_version', '')}".strip()
+        if args.keep_pdf:
+            kept = out_dir / pdf.name
+            shutil.copyfile(pdf, kept)
+            print(f"PDF: {kept}")
+        try:
+            pages = render_pages(pdf, out_dir, args.dpi)
+        except PageRenderError as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 1
 
-    print(f"Rendered {len(pages)} page(s) with {renderer}:")
+    print(f"Converted with {engine}; rendered {len(pages)} page(s) with {renderer_name()}:")
     for page in pages:
         print(page)
+    for note in answer.get("limitations") or []:
+        print(f"note: {note}")
 
     if args.sheet is not None:
         result = build_contact_sheet(pages, out_dir, args.sheet)
-        if "error" in result:
-            print(f"contact sheet: {result['error']}", file=sys.stderr)
-        else:
-            print(f"Contact sheet ({result['grid']}, {result['pages']} pages): {result['image']}")
+        print(f"Contact sheet ({result['grid']}, {result['pages']} pages): {result['image']}")
     return 0
 
 

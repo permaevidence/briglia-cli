@@ -198,7 +198,7 @@ Text overlay:
 
 ```bash
 ffmpeg -i input.mp4 -filter_complex \
-  "[0:v]drawtext=fontfile=/System/Library/Fonts/Supplemental/Arial.ttf:text='Hello world':fontcolor=white:fontsize=48:x=(w-text_w)/2:y=h-100:box=1:boxcolor=black@0.5:boxborderw=10[v]" \
+  "[0:v]drawtext=fontfile=$BRIGLIA_FONTS_DIR/Inter-Regular.ttf:text='Hello world':fontcolor=white:fontsize=48:x=(w-text_w)/2:y=h-100:box=1:boxcolor=black@0.5:boxborderw=10[v]" \
   -map "[v]" -map '0:a?' -c:v libx264 -crf 20 -pix_fmt yuv420p -c:a aac output.mp4
 ```
 
@@ -210,7 +210,7 @@ Burn subtitles into pixels:
 
 ```bash
 ffmpeg -i input.mp4 -map 0:v:0 -map '0:a?' \
-  -vf "subtitles=subs.srt" \
+  -vf "subtitles=subs.srt:fontsdir=$BRIGLIA_FONTS_DIR:force_style='FontName=Inter'" \
   -c:v libx264 -crf 20 -preset medium -pix_fmt yuv420p \
   -c:a aac -b:a 192k output.mp4
 ```
@@ -276,5 +276,7 @@ ffmpeg -i input.mp4 -i palette.png -filter_complex "fps=12,scale=480:-2:flags=la
 | Transition fails | Clips differ in geometry/fps/audio | Normalize first; ensure both clips have the needed streams |
 | Music overwhelms speech | Music volume too high | Use 0.15-0.35 for music under original audio |
 | GIF looks bad | No palette pass | Use palettegen then paletteuse |
-| `drawtext` cannot load font | Bad font path | Use a known system font path or omit `fontfile` if supported |
+| `drawtext` cannot load font | Bad font path, or the filter was in single quotes so `$BRIGLIA_FONTS_DIR` did not expand | Keep the filter in double quotes; `echo $BRIGLIA_FONTS_DIR` must name a folder (else `briglia-toolchain wait fonts`) |
+| Subtitles use the wrong font | libass did not find the family | Add `fontsdir=$BRIGLIA_FONTS_DIR` and `force_style='FontName=Inter'` (or Source Serif 4, DejaVu Sans) |
+| Filter fails on a font path with `:` or `,` | ffmpeg filter syntax | Escape them with `\\` or copy the font next to the input |
 | Reverse runs out of memory | Reverse buffers frames | Split long clips before reversing |

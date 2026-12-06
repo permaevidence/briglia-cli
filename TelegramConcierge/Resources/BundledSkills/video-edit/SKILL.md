@@ -1,13 +1,14 @@
 ---
 name: video-edit
 description: "Reliably edit video files with ffmpeg and ffprobe: trim, join, transcode, resize, crop, speed-change, mix audio, add text/subtitles, make GIFs, and verify the result visually and with metadata."
+requires: [ffmpeg, fonts, python]
 ---
 
 # Video Edit Skill
 
 Use this skill for practical video edits that can be done reliably with `ffmpeg`. The goal is not to memorize filters; the goal is to inspect the input, choose the least destructive operation, create a new output file, and verify that the edit is actually correct.
 
-**Dependencies**: ffmpeg and ffprobe (required — install with `brew install ffmpeg` after telling the user). On an unfamiliar machine, run `python3 ${CLAUDE_SKILL_DIR}/skills_doctor.py` once — it reports every dependency of the document/media skills with install commands. Never `pip install` into the system Python; Briglia's own Python packages live in its private environment (`briglia-python`, `briglia python-env install`).
+**Tools**: Briglia provides ffmpeg and ffprobe (its own copy on a Mac, the system's on Linux), its fonts and its Python; run `probe_video.py` with `briglia-python`. In Briglia's shells `$BRIGLIA_FONTS_DIR` is the folder of Briglia's fonts (Inter, Source Serif 4, DejaVu): use `fontfile=$BRIGLIA_FONTS_DIR/Inter-Regular.ttf` for `drawtext` and `subtitles=subs.srt:fontsdir=$BRIGLIA_FONTS_DIR:force_style='FontName=Inter'` for burned-in subtitles, inside double quotes so the shell expands the variable. If it is empty, the fonts are not installed yet: `briglia-toolchain wait fonts`.
 
 Do not overwrite the original media unless the user explicitly asks.
 
@@ -15,7 +16,7 @@ Do not overwrite the original media unless the user explicitly asks.
 
 ## Reliable Workflow
 
-1. Inspect the input: `python3 ${CLAUDE_SKILL_DIR}/probe_video.py input.mp4` (JSON summary of duration, streams, codecs, dimensions, frame rate, audio).
+1. Inspect the input: `briglia-python ${CLAUDE_SKILL_DIR}/probe_video.py input.mp4` (JSON summary of duration, streams, codecs, dimensions, frame rate, audio).
 2. Decide stream copy vs re-encode (below).
 3. Decide how audio should be handled: keep, remove, replace, mix, or retime.
 4. Run the ffmpeg command into a new output file.
@@ -41,7 +42,7 @@ All modes combine in one call and emit a single JSON report.
 You cannot listen, but you can still verify audio rigorously:
 
 ```bash
-python3 ${CLAUDE_SKILL_DIR}/probe_video.py output.mp4 --audio --out-dir qa
+briglia-python ${CLAUDE_SKILL_DIR}/probe_video.py output.mp4 --audio --out-dir qa
 ```
 
 This returns mean/peak volume and EBU R128 integrated loudness, plus a waveform PNG (add `--spectrogram` for a frequency view). Inspect the waveform image: a mute shows as a flat gap, a fade as a ramp, music-under-speech as a visible level difference. Cross-check numbers — e.g. after mixing music at 0.25, integrated loudness should be close to the original speech-only loudness; if it jumped several LU, the mix is wrong. Compare input vs output reports when retiming or replacing audio.

@@ -1,6 +1,7 @@
 ---
 name: docx
 description: Create and edit Microsoft Word .docx documents with real Word structure, template-aware styling, tables/forms/comments, and rendered QA. Use for editable reports, memos, proposals, letters, contracts, forms, CVs, and Google Docs-ready documents.
+requires: [python, fonts, libreoffice@render, pandoc@onuse]
 ---
 
 # DOCX Skill
@@ -9,7 +10,7 @@ Use this skill when the user needs an editable Word document, not a fixed-layout
 
 This skill is not a house style. Preserve supplied templates and choose formatting that fits the document's purpose.
 
-**Dependencies**: python-docx (required); LibreOffice plus Poppler or PyMuPDF for render-to-PDF visual QA; Pandoc optional for Markdown drafts. On an unfamiliar machine, run `python3 ${CLAUDE_SKILL_DIR}/skills_doctor.py` once — it reports every dependency of the document/media skills with install commands. Ask the user before starting large installs (LibreOffice is ~600 MB). Python packages live in Briglia's private environment: run these helpers — and any script of yours that imports python-docx, python-pptx, openpyxl, pillow, formulas, PyMuPDF or WeasyPrint — with `briglia-python` instead of `python3`; if it says the environment is not set up, run `briglia python-env install`. Never `pip install` into the system Python.
+**Tools**: Briglia provides everything this skill uses: its Python (with python-docx and pypdfium2), its fonts, LibreOffice for the rendered check (installed on first use if it is missing), and pandoc for Markdown drafts (installed on first use). Run every helper of this skill, and any script of yours that imports python-docx, python-pptx, openpyxl, pandas, matplotlib, pillow, pypdfium2 or formulas, with `briglia-python`. In Briglia's shells `python3`, `pip` and `briglia-python` are Briglia's own Python, and `pip install <package>` adds packages to your Python environment there; this computer's own Python, with its system packages, is `$BRIGLIA_SYSTEM_PYTHON` when it has one.
 
 `${CLAUDE_SKILL_DIR}/reference.md` holds the detail: task modes, planning checklist, tables/forms craft, full QA checklist, and the symptom→fix table. Read it when building anything non-trivial or debugging a defect.
 
@@ -20,8 +21,8 @@ This skill is not a house style. Preserve supplied templates and choose formatti
 3. Choose the authoring path: `python-docx` for precise work, Pandoc for straightforward prose drafts (`pandoc input.md --reference-doc=template.docx -o output.docx`), or template editing when the user supplied a DOCX. Avoid GUI automation; LibreOffice is for conversion/QA, not authoring.
 4. Build real Word structure, not visual fakes.
 5. Inspect the package: `briglia-python ${CLAUDE_SKILL_DIR}/inspect_docx.py output.docx` (headings, tables, sections, styles in use). Use it on input documents too, before editing them.
-6. Audit structurally: `briglia-python ${CLAUDE_SKILL_DIR}/audit_docx.py output.docx` — exact checks (stretched images, table rows that clip, heading-level jumps, placeholder leftovers, tables wider than the page) plus conservative heuristics (fake bold headings, manual list markers, spacing via empty paragraphs). Fix everything exact; judge the heuristics. This needs no renderer, so it is the primary QA when LibreOffice is unavailable.
-7. Render and look when LibreOffice is available: `briglia-python ${CLAUDE_SKILL_DIR}/render_doc_pages.py output.docx --out-dir doc_qa --sheet` converts via LibreOffice, rasterizes every page, and tiles them into one labelled contact-sheet image. Check page rhythm and accidental blanks on the sheet; read full pages where it shows problems. Rendered output stays authoritative — a clean audit does not guarantee a clean render.
+6. Audit structurally: `briglia-python ${CLAUDE_SKILL_DIR}/audit_docx.py output.docx` — exact checks (stretched images, table rows that clip, heading-level jumps, placeholder leftovers, tables wider than the page) plus conservative heuristics (fake bold headings, manual list markers, spacing via empty paragraphs). Fix everything exact; judge the heuristics. It needs no renderer, so run it first.
+7. Render and look: `briglia-python ${CLAUDE_SKILL_DIR}/render_doc_pages.py output.docx --out-dir doc_qa --sheet` converts a copy with Briglia's LibreOffice, rasterizes every page, and tiles them into one labelled contact-sheet image. Check page rhythm and accidental blanks on the sheet; read full pages where it shows problems. Rendered output stays authoritative — a clean audit does not guarantee a clean render.
 8. Fix objective defects and repeat up to 3 times.
 
 Do not overwrite the user's original file. Create a new output file unless explicitly asked otherwise.

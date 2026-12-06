@@ -18,16 +18,17 @@ add more, and can be combined in one call:
   --silence             silence intervals (speech/dead-air boundaries)
 
 Usage:
-  python3 probe_video.py input.mp4
-  python3 probe_video.py input.mp4 --sheet --out-dir qa
-  python3 probe_video.py output.mp4 --audio --frames 4 --out-dir qa
-  python3 probe_video.py input.mp4 --scenes 0.3 --silence
+  briglia-python probe_video.py input.mp4
+  briglia-python probe_video.py input.mp4 --sheet --out-dir qa
+  briglia-python probe_video.py output.mp4 --audio --frames 4 --out-dir qa
+  briglia-python probe_video.py input.mp4 --scenes 0.3 --silence
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -147,9 +148,10 @@ def contact_sheet(path: Path, duration: float, grid: str, out_dir: Path) -> dict
     # drawtext may be missing from the build or lack a default font;
     # degrade from explicit font -> fontconfig default -> no labels.
     attempts: List[tuple] = []
-    arial = "/System/Library/Fonts/Supplemental/Arial.ttf"
-    if Path(arial).exists():
-        attempts.append((drawtext(arial), True))
+    fonts_dir = os.environ.get("BRIGLIA_FONTS_DIR", "")
+    inter = os.path.join(fonts_dir, "Inter-Regular.ttf") if fonts_dir else ""
+    if inter and Path(inter).is_file():
+        attempts.append((drawtext(inter), True))
     attempts.append((drawtext(None), True))
     attempts.append(("", False))
     for ts_part, labelled in attempts:
@@ -272,7 +274,7 @@ def main() -> int:
         return 2
     for tool in ("ffprobe", "ffmpeg"):
         if shutil.which(tool) is None:
-            print(f"error: {tool} not found on PATH", file=sys.stderr)
+            print(f"error: {tool} not found on PATH (Briglia provides it: briglia-toolchain status ffmpeg)", file=sys.stderr)
             return 1
 
     summary = summarize(probe(video))

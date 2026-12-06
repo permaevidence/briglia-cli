@@ -50,7 +50,7 @@ Useful defaults, not mandates:
 - Body text: usually 10-12pt for A4/Letter prose.
 - Line height: usually 1.4-1.6 for reading.
 - Margins: usually 1.8-2.5cm for reports/articles; wider for formal letters; smaller only when density demands it.
-- Fonts: use available system fonts with fallbacks. A serif body plus sans headings works well for prose; all-sans works well for business/technical documents.
+- Fonts: Briglia's fonts are always available by name: Inter (sans), "Source Serif 4" (serif), "DejaVu Sans", "DejaVu Serif" and "DejaVu Sans Mono". Name one of them first and a generic family last. A serif body plus sans headings works well for prose; all-sans works well for business/technical documents. Fonts from the web must be downloaded into the working folder and loaded with `@font-face { src: url("fonts/…") }`: the print runs with the network off.
 - Page numbers: quiet footers for multi-page documents unless a cover or one-page format makes them unnecessary.
 - Tables: deliberate column widths, repeated headers where possible, padded cells, numeric alignment.
 - Images: preserve aspect ratio, keep them sharp, pair with captions/source notes when they are evidence.
@@ -78,7 +78,7 @@ html { font-size: 11pt; }
 body {
   margin: 0;
   color: #222;
-  font-family: Charter, Georgia, serif;
+  font-family: "Source Serif 4", Georgia, serif;
   line-height: 1.5;
 }
 h1, h2, h3 {
@@ -150,6 +150,7 @@ html, body { margin: 0; padding: 0; }
 | Caption separates from object | Wrap object and caption in `figure` or `.keep-together` |
 | Image overflows | Add `max-width: 100%; height: auto` |
 | Big blank gap before figure/table | Split/shrink the object or move the break intentionally |
-| Page counter wrong | Use WeasyPrint for `counter(pages)` or omit total page count |
+| Page counter wrong | `counter(page)`/`counter(pages)` work in `@page` margin boxes only; `target-counter()` is not supported, so write TOC page numbers by hand or omit them |
 | Fonts change unexpectedly | Use font fallbacks and avoid relying on unavailable fonts |
-| PDF differs from browser preview | Simplify CSS to the renderer's supported subset |
+| PDF differs from browser preview | Remote resources and page JavaScript are off while printing: download assets into the working folder, build content into the HTML |
+| Image or web font missing | It was remote: download it next to the HTML and use a relative path (`remote_resources_not_loaded` lists them) |

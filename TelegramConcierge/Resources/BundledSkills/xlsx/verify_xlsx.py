@@ -24,7 +24,7 @@ Subcommands:
       - formulas accidentally stored as text
       - numbers/dates stored as text, header whitespace, merged cells and
         blank rows inside data regions
-      - when the 'formulas' package is installed: full workbook evaluation,
+      - when the 'formulas' package is available: full workbook evaluation,
         reporting #REF!/#DIV/0!/#VALUE!/#NAME? results and computed values
         of formula cells so totals can be sanity-checked
 
@@ -42,7 +42,7 @@ from pathlib import Path
 try:
     from openpyxl import load_workbook
 except ImportError:
-    print("error: openpyxl is required (briglia python-env install)", file=sys.stderr)
+    print("error: openpyxl is not available in this Python; run this script with briglia-python", file=sys.stderr)
     raise SystemExit(1)
 
 
@@ -287,8 +287,8 @@ def evaluate_workbook(path: Path, formula_targets: set) -> dict:
         import formulas  # type: ignore
     except ImportError:
         return {
-            "skipped": "the 'formulas' package is not installed",
-            "enable": "briglia python-env install",
+            "skipped": "the 'formulas' package is not available in this Python",
+            "enable": "run this script with briglia-python",
         }
 
     import contextlib

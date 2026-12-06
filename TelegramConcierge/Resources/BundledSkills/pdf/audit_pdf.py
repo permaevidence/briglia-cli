@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Audit a PDF programmatically before (not instead of) visual QA.
 
-Emits a JSON report from Poppler's pdfinfo/pdftotext:
+Emits a JSON report read with PDFium (pypdfium2, part of Briglia's Python;
+run it with `briglia-python`). The fields keep Poppler's pdfinfo meaning:
 - page count and page size(s)
 - per-page extracted-text character counts
 - pages flagged near-empty (accidental blanks; covers, dividers, and
@@ -14,18 +15,17 @@ silently clipped (overflow:hidden on fixed-size pages) or dropped by a
 layout bug — failures that a low-DPI thumbnail can hide.
 
 Usage:
-  python3 audit_pdf.py output.pdf
-  python3 audit_pdf.py output.pdf --source input.html
-  python3 audit_pdf.py output.pdf --near-empty-chars 80 --chunk-words 10
+  briglia-python audit_pdf.py output.pdf
+  briglia-python audit_pdf.py output.pdf --source input.html
+  briglia-python audit_pdf.py output.pdf --near-empty-chars 80 --chunk-words 10
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
-import shutil
-import subprocess
 import sys
 import unicodedata
 from html.parser import HTMLParser
@@ -33,27 +33,81 @@ from pathlib import Path
 from typing import List
 
 
-def run(cmd: List[str]) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, capture_output=True, text=True)
+class AuditError(Exception):
+    pass
 
 
-def pdf_info(pdf: Path) -> dict:
-    result = run(["pdfinfo", str(pdf)])
-    if result.returncode != 0:
-        print(f"error: pdfinfo failed: {result.stderr.strip()}", file=sys.stderr)
-        raise SystemExit(1)
-    info: dict = {}
-    for line in result.stdout.splitlines():
-        if ":" not in line:
-            continue
-        key, value = line.split(":", 1)
-        info[key.strip()] = value.strip()
-    return info
+def open_pdf(pdf: Path):
+    try:
+        import pypdfium2 as pdfium
+    except ImportError as error:
+        raise AuditError("pypdfium2 is not available in this Python; run this script with briglia-python") from error
+    try:
+        if pdf.stat().st_size == 0:
+            raise AuditError(f"cannot open {pdf}: the file is empty")
+        return pdfium.PdfDocument(str(pdf))
+    except AuditError:
+        raise
+    except Exception as error:
+        raise AuditError(f"cannot open {pdf}: {error}") from error
 
 
-def page_text(pdf: Path, page: int) -> str:
-    result = run(["pdftotext", "-f", str(page), "-l", str(page), str(pdf), "-"])
-    return result.stdout if result.returncode == 0 else ""
+def pdf_version(pdf: Path) -> str | None:
+    """The version pdfinfo reports: the header's ("%PDF-1.7"), raised by the
+    document catalog's /Version when that is higher. The catalog is found in
+    the file's plain objects (a catalog inside a compressed object stream is
+    not seen; the header's version stands then)."""
+    data = pdf.read_bytes()
+    head = re.search(rb"%PDF-(\d+)\.(\d+)", data[:1024])
+    best = (int(head.group(1)), int(head.group(2))) if head else None
+    for match in re.finditer(rb"/Type\s*/Catalog\b", data):
+        start = data.rfind(b"obj", 0, match.start())
+        end = data.find(b"endobj", match.end())
+        body = data[start if start >= 0 else match.start():end if end >= 0 else match.end() + 4096]
+        for v in re.finditer(rb"/Version\s*/(\d+)\.(\d+)", body):
+            found = (int(v.group(1)), int(v.group(2)))
+            if best is None or found > best:
+                best = found
+    return f"{best[0]}.{best[1]}" if best else None
+
+
+def page_size(doc) -> str | None:
+    """pdfinfo's "Page size" of page 1: the CropBox in points (rotation not
+    applied), %g-formatted, plus a standard-paper name within Poppler's
+    tolerances."""
+    if len(doc) == 0:
+        return None
+    page = doc[0]
+    try:
+        box = page.get_cropbox()
+    finally:
+        page.close()
+    # Single-precision boxes: 4 decimals undo the noise, as pdfinfo's doubles would show them.
+    w = round(float(box[2] - box[0]), 4)
+    h = round(float(box[3] - box[1]), 4)
+    text = "%g x %g pts" % (w, h)
+    if (abs(w - 612) < 0.1 and abs(h - 792) < 0.1) or (abs(w - 792) < 0.1 and abs(h - 612) < 0.1):
+        return text + " (letter)"
+    h_iso = math.sqrt(math.sqrt(2.0)) * 7200 / 2.54
+    w_iso = h_iso / math.sqrt(2.0)
+    for i in range(7):
+        if (abs(w - w_iso) < 1 and abs(h - h_iso) < 1) or (abs(w - h_iso) < 1 and abs(h - w_iso) < 1):
+            return text + f" (A{i})"
+        h_iso = w_iso
+        w_iso = h_iso / math.sqrt(2.0)
+    return text
+
+
+def page_text(doc, index: int) -> str:
+    page = doc[index]
+    try:
+        textpage = page.get_textpage()
+        try:
+            return textpage.get_text_bounded()
+        finally:
+            textpage.close()
+    finally:
+        page.close()
 
 
 def normalize(text: str) -> str:
@@ -92,8 +146,8 @@ def html_visible_text(path: Path) -> str:
     return " ".join(parser.parts)
 
 
-def completeness_check(pdf: Path, source: Path, page_count: int, chunk_words: int) -> dict:
-    pdf_text = normalize(" ".join(page_text(pdf, p) for p in range(1, page_count + 1)))
+def completeness_check(doc, source: Path, page_count: int, chunk_words: int) -> dict:
+    pdf_text = normalize(" ".join(page_text(doc, p) for p in range(page_count)))
     words = normalize(html_visible_text(source)).split()
     if not words:
         return {"error": "no visible text extracted from the HTML source"}
@@ -137,27 +191,32 @@ def main() -> int:
     if not pdf.exists():
         print(f"error: PDF not found: {pdf}", file=sys.stderr)
         return 2
-    for tool in ("pdfinfo", "pdftotext"):
-        if shutil.which(tool) is None:
-            print(f"error: {tool} not found — install Poppler (brew install poppler)", file=sys.stderr)
-            return 1
-
-    info = pdf_info(pdf)
-    page_count = int(info.get("Pages", "0"))
+    try:
+        doc = open_pdf(pdf)
+    except AuditError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    page_count = len(doc)
 
     pages = []
     near_empty = []
-    for page in range(1, page_count + 1):
-        chars = len(normalize(page_text(pdf, page)))
-        pages.append({"page": page, "text_chars": chars})
-        if chars < args.near_empty_chars:
-            near_empty.append(page)
+    try:
+        for page in range(1, page_count + 1):
+            chars = len(normalize(page_text(doc, page - 1)))
+            pages.append({"page": page, "text_chars": chars})
+            if chars < args.near_empty_chars:
+                near_empty.append(page)
+        size = page_size(doc)
+    except Exception as error:
+        doc.close()
+        print(f"error: cannot read {pdf}: {error}", file=sys.stderr)
+        return 1
 
     report: dict = {
         "pdf": str(pdf),
         "pages": page_count,
-        "page_size": info.get("Page size"),
-        "pdf_version": info.get("PDF version"),
+        "page_size": size,
+        "pdf_version": pdf_version(pdf),
         "per_page_text_chars": pages,
         "near_empty_pages": near_empty,
         "near_empty_note": "Below threshold of "
@@ -170,7 +229,8 @@ def main() -> int:
         if not source.exists():
             report["completeness"] = {"error": f"source not found: {source}"}
         else:
-            report["completeness"] = completeness_check(pdf, source, page_count, args.chunk_words)
+            report["completeness"] = completeness_check(doc, source, page_count, args.chunk_words)
+    doc.close()
 
     print(json.dumps(report, indent=2, ensure_ascii=False))
     return 0

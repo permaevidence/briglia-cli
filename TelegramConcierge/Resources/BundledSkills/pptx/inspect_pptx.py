@@ -21,7 +21,7 @@ try:
     from pptx import Presentation
     from pptx.util import Emu
 except ImportError:
-    print("error: python-pptx is required (briglia python-env install)", file=sys.stderr)
+    print("error: python-pptx is not available in this Python; run this script with briglia-python", file=sys.stderr)
     raise SystemExit(1)
 
 

@@ -1,6 +1,7 @@
 ---
 name: pptx
 description: Create and edit editable PowerPoint .pptx decks with native slides, template-aware structure, visual proof objects, and rendered QA. Use for slide decks, presentations, pitch decks, board decks, and Google Slides/Keynote-ready editable slides.
+requires: [python, fonts, libreoffice@render, pandoc@onuse]
 ---
 
 # PPTX Skill
@@ -9,7 +10,7 @@ Use this skill when the user needs editable slides. A good PPTX is made of nativ
 
 This skill is not a single deck style. Follow the user's template, reference, audience, and content. Use presentation craft to make the deck clear, not to force every deck into the same consulting format.
 
-**Dependencies**: python-pptx (required); LibreOffice plus Poppler or PyMuPDF for render-to-PDF visual QA. On an unfamiliar machine, run `python3 ${CLAUDE_SKILL_DIR}/skills_doctor.py` once — it reports every dependency of the document/media skills with install commands. Ask the user before starting large installs (LibreOffice is ~600 MB). Python packages live in Briglia's private environment: run these helpers — and any script of yours that imports python-docx, python-pptx, openpyxl, pillow, formulas, PyMuPDF or WeasyPrint — with `briglia-python` instead of `python3`; if it says the environment is not set up, run `briglia python-env install`. Never `pip install` into the system Python.
+**Tools**: Briglia provides everything this skill uses: its Python (with python-pptx and pypdfium2), its fonts, LibreOffice for the rendered check (installed on first use if it is missing), and pandoc for quick outline drafts (installed on first use). Run every helper of this skill, and any script of yours that imports python-docx, python-pptx, openpyxl, pandas, matplotlib, pillow, pypdfium2 or formulas, with `briglia-python`. In Briglia's shells `python3`, `pip` and `briglia-python` are Briglia's own Python, and `pip install <package>` adds packages to your Python environment there; this computer's own Python, with its system packages, is `$BRIGLIA_SYSTEM_PYTHON` when it has one.
 
 `${CLAUDE_SKILL_DIR}/reference.md` holds the detail: planning checklist, slide craft defaults, geometry rules, template handling, full QA checklist, and the symptom→fix table. Read it before building a deck of any substance.
 
@@ -20,8 +21,8 @@ This skill is not a single deck style. Follow the user's template, reference, au
 3. Author with `python-pptx`. When the user supplied a template or source deck, inspect it first: `briglia-python ${CLAUDE_SKILL_DIR}/inspect_pptx.py template.pptx --layouts` lists layouts and placeholders; without the flag it summarizes slides, titles, and shapes. Reuse the template's layouts and styles instead of rebuilding the look. Pandoc is only for quick outline drafts.
 4. Plan the slide sequence and what each slide needs to prove or communicate. Not every deck needs aggressive "claim/proof" titles, but every important slide needs a reason to exist — a slide that is only a topic label plus generic bullets should be improved, merged, or made an intentional agenda/divider.
 5. Build editable native slides. Do not invent metrics, logos, customer marks, product UI, citations, or financial data.
-6. Audit structurally: `briglia-python ${CLAUDE_SKILL_DIR}/audit_pptx.py output.pptx` — exact geometry checks (shapes off the slide, stretched images) plus conservative heuristics (likely text overflow, tiny fonts, empty placeholders, overlapping text). Fix everything exact; judge the heuristics. This needs no renderer, so it is the primary QA when LibreOffice is unavailable.
-7. Render and look when LibreOffice is available: `briglia-python ${CLAUDE_SKILL_DIR}/render_doc_pages.py output.pptx --out-dir deck_qa --sheet` rasterizes every slide AND tiles them into one labelled contact-sheet image. Judge sequence and thumbnail rhythm on the sheet; read full-size slides where the sheet or audit flagged problems. Rendered output stays authoritative — a clean audit does not guarantee a clean render.
+6. Audit structurally: `briglia-python ${CLAUDE_SKILL_DIR}/audit_pptx.py output.pptx` — exact geometry checks (shapes off the slide, stretched images) plus conservative heuristics (likely text overflow, tiny fonts, empty placeholders, overlapping text). Fix everything exact; judge the heuristics. It needs no renderer, so run it first.
+7. Render and look: `briglia-python ${CLAUDE_SKILL_DIR}/render_doc_pages.py output.pptx --out-dir deck_qa --sheet` rasterizes every slide AND tiles them into one labelled contact-sheet image. Judge sequence and thumbnail rhythm on the sheet; read full-size slides where the sheet or audit flagged problems. Rendered output stays authoritative — a clean audit does not guarantee a clean render.
 8. Fix objective defects and repeat up to 3 times.
 
 Do not overwrite source decks. Save a new output file unless the user explicitly asks otherwise.
