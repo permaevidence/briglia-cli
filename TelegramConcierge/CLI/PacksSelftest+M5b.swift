@@ -7,7 +7,7 @@ import Darwin
 
 // MARK: - M5b (plan §32): the members digest, the Linux library preflight,
 // setup surfaces, `__office-convert`'s run hygiene, the raw launchers and
-// the engine decisions (TO1–TO46). Fake engines only: no LibreOffice runs.
+// the engine decisions (TO1–TO53). Fake engines only: no LibreOffice runs.
 
 extension PacksHarness {
     func runM5b() {
@@ -30,27 +30,71 @@ extension PacksHarness {
     /// package managers; a shipped build ignores the seam.
     private func runM5bShims() {
         let env = ProcessInfo.processInfo.environment
-        let seam = env["BRIGLIA_PACK_TEST_BREW"] ?? ""
-        let dir = env["BRIGLIA_TEST_SHIM_DIR"] ?? ""
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: seam.isEmpty ? "/usr/bin/false" : seam)
-        p.arguments = ["install", "ffmpeg"]
-        var childEnv = env
-        childEnv.removeValue(forKey: "BRIGLIA_TEST_SHIM_LOG")   // keep this deliberate call out of the guard's log
-        p.environment = childEnv
-        let err = Pipe(); p.standardError = err; p.standardOutput = FileHandle.nullDevice
-        var refused = false
-        if (try? p.run()) != nil {
+        let dir = env["BRIGLIA_PACK_TEST_SHIMS"] ?? ""
+        var notes: [String] = []
+        if dir.isEmpty || !TestToolShims.complete(dir) { notes.append("no complete shim folder: \(dir)") }
+        if env["PATH"]?.split(separator: ":").first.map(String.init) != dir { notes.append("the shims are not first on PATH") }
+        if ToolchainService.brewPath() != dir + "/brew" { notes.append("brewPath \(ToolchainService.brewPath() ?? "nil")") }
+        for n in TestToolShims.names where PlatformBinary.find(n) != dir + "/" + n { notes.append("find(\(n)) = \(PlatformBinary.find(n) ?? "nil")") }
+        // A guard folder without the shim: nothing is found, not a host copy.
+        let empty = group.appendingPathComponent("shims-empty", isDirectory: true)
+        try? FileManager.default.createDirectory(at: empty, withIntermediateDirectories: true)
+        setenv("BRIGLIA_PACK_TEST_SHIMS", empty.path, 1)
+        let missing = (ToolchainService.brewPath(), PlatformBinary.find("apt-get"), PlatformBinary.find("sudo"))
+        setenv("BRIGLIA_PACK_TEST_SHIMS", dir, 1)
+        if missing.0 != nil || missing.1 != nil || missing.2 != nil { notes.append("a missing shim fell back to \(missing)") }
+        if PackSeams.env("BRIGLIA_PACK_TEST_SHIMS", environment: ["BRIGLIA_PACK_TEST_SHIMS": dir], version: "0.2.75") != nil {
+            notes.append("the seam is honoured by a shipped version")
+        }
+        // The script itself, on a fixture of its own (never the guard's log).
+        let fx = group.appendingPathComponent("shim-fixture", isDirectory: true)
+        let log = group.appendingPathComponent("shim-fixture.log").path
+        try? FileManager.default.createDirectory(at: fx, withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: log, contents: nil)
+        for n in TestToolShims.names {
+            try? Data(TestToolShims.script(log: log).utf8).write(to: fx.appendingPathComponent(n))
+            chmod(fx.appendingPathComponent(n).path, 0o755)
+        }
+        func call(_ n: String, _ args: [String]) -> (Int32, String) {
+            let p = Process()
+            p.executableURL = fx.appendingPathComponent(n)
+            p.arguments = args
+            p.environment = ["PATH": "/usr/bin:/bin"]
+            let err = Pipe(); p.standardError = err; p.standardOutput = FileHandle.nullDevice
+            guard (try? p.run()) != nil else { return (-1, "") }
             let text = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
             p.waitUntilExit()
-            refused = p.terminationStatus == TestToolShims.refusedStatus && text.contains("\(TestToolShims.marker) MUTATING")
+            return (p.terminationStatus, text)
         }
-        check("TO46", "test shims: Homebrew lookups (absolute and on PATH) and apt-get/dnf find the refusing shims; a shipped build ignores the seam",
-              !seam.isEmpty && ToolchainService.brewPath() == seam && refused
-              && PlatformBinary.find("brew") == dir + "/brew" && PlatformBinary.find("apt-get") == dir + "/apt-get"
-              && PlatformBinary.find("dnf") == dir + "/dnf"
-              && PackSeams.env("BRIGLIA_PACK_TEST_BREW", environment: ["BRIGLIA_PACK_TEST_BREW": seam], version: "0.2.75") == nil,
-              "seam=\(seam) brewPath=\(ToolchainService.brewPath() ?? "nil") refused=\(refused)")
+        let cases: [(String, [String], String)] = [
+            ("brew", ["install", "ffmpeg"], "MUTATING"), ("brew", ["--prefix"], "read-only"),
+            ("apt-get", ["-s", "-o", "Debug::NoLocking=true", "dist-upgrade"], "read-only"),
+            ("apt-get", ["install", "-y", "x"], "MUTATING"), ("dnf", ["upgrade"], "MUTATING"),
+            ("pacman", ["-Ss", "x"], "read-only"), ("pacman", ["-Syu"], "MUTATING"), ("pacman", ["-S", "x"], "MUTATING"),
+            ("sudo", ["-n", "true"], "read-only"), ("sudo", ["/x/apt-get", "install", "-y", "x"], "MUTATING"),
+        ]
+        for (n, args, kind) in cases {
+            let (rc, text) = call(n, args)
+            if rc != TestToolShims.refusedStatus || !text.contains("\(TestToolShims.marker) \(kind) refused: \(n)") {
+                notes.append("\(n) \(args.joined(separator: " ")): rc=\(rc) \(text)")
+            }
+        }
+        // Only a complete folder (every shim, a writable calls.log beside it) is reused.
+        let inc = group.appendingPathComponent("shims-inc/bin", isDirectory: true)
+        try? FileManager.default.createDirectory(at: inc, withIntermediateDirectories: true)
+        let incLog = inc.deletingLastPathComponent().appendingPathComponent("calls.log").path
+        FileManager.default.createFile(atPath: incLog, contents: nil)
+        for n in TestToolShims.names {
+            try? Data(TestToolShims.script(log: incLog).utf8).write(to: inc.appendingPathComponent(n))
+            chmod(inc.appendingPathComponent(n).path, 0o755)
+        }
+        let wasComplete = TestToolShims.complete(inc.path)
+        try? FileManager.default.removeItem(at: inc.appendingPathComponent("apt-get"))
+        if !wasComplete || TestToolShims.complete(inc.path) { notes.append("completeness: full=\(wasComplete) without apt-get=\(TestToolShims.complete(inc.path))") }
+        let logged = TestToolShims.mutatingCalls(log: log)?.count
+        if logged != cases.filter({ $0.2 == "MUTATING" }).count { notes.append("fixture log holds \(String(describing: logged)) mutating calls") }
+        check("TO46", "test shims: first on PATH; brew, apt-get, apt, dnf, pacman and sudo resolve only to them (a missing one finds nothing); installs refused and logged, simulations read-only; a shipped build ignores the seam",
+              notes.isEmpty, notes.joined(separator: "; "))
     }
 
     // MARK: fixtures
@@ -269,21 +313,35 @@ extension PacksHarness {
         let owner = OfficeEngine.askOwner(table: table, origin: "launcher")
         OwnerSocket.transportForTesting = { _ in ["state": "installing", "pack": "libreoffice", "percent": 41, "phase": "download"] }
         let inst = OfficeEngine.askOwner(table: table, origin: "launcher")
-        // Codex r1, P2: a lost answer is installing only when a recheck shows it.
-        func lost(status: [String: Any]?) -> OfficeEngine.OwnerAnswer {
+        // Codex r1/r2, P2: a lost answer is installing only when the
+        // assistant answers the repeated request; nothing local counts.
+        func lost(second: [String: Any]?, secondError: OwnerSocket.Failure = .lost) -> (OfficeEngine.OwnerAnswer, [String]) {
+            let sent = PacksStatusBox2<[String]>(); sent.value = []
             OwnerSocket.transportForTesting = { o in
-                if o["type"] as? String == "pack_request" { throw OwnerSocket.Failure.lost }
-                guard let status else { throw OwnerSocket.Failure.unavailable }
-                return status
+                sent.value?.append(o["type"] as? String ?? "?")
+                if sent.value?.count == 1 { throw OwnerSocket.Failure.lost }
+                guard let second else { throw secondError }
+                return second
             }
-            return OfficeEngine.askOwner(table: table, origin: "launcher")
+            return (OfficeEngine.askOwner(table: table, origin: "launcher"), sent.value ?? [])
         }
         var lostNotes: [String] = []
-        if case .failure(let f) = lost(status: nil), f.error == "engine_unavailable", f.cause == "owner_reply_lost" {} else { lostNotes.append("no recheck answer") }
-        if case .failure(let f) = lost(status: ["state": "not_installed", "pack": "libreoffice"]), f.error == "engine_unavailable" {} else { lostNotes.append("recheck: not installed") }
-        if case .failure(let f) = lost(status: ["state": "installing", "pack": "libreoffice", "percent": 7, "phase": "download"]), f.error == "engine_installing" {} else { lostNotes.append("recheck: installing") }
+        let twice = lost(second: nil)
+        if case .failure(let f) = twice.0, f.error == "engine_unavailable", f.cause == "owner_reply_lost", f.launcherExit == 69,
+           twice.1 == ["pack_request", "pack_request"] {} else { lostNotes.append("lost twice: \(twice)") }
+        if case .failure(let f) = lost(second: nil, secondError: .unavailable).0, f.cause == "owner_reply_lost" {} else { lostNotes.append("lost, then no assistant") }
+        if case .failure(let f) = lost(second: ["state": "not_installed", "pack": "libreoffice"]).0, f.error == "engine_unavailable" {} else { lostNotes.append("lost, then not installed") }
+        if case .failure(let f) = lost(second: ["state": "installing", "pack": "libreoffice", "percent": 7, "phase": "download"]).0,
+           f.error == "engine_installing", f.launcherExit == 75 {} else { lostNotes.append("lost, then installing") }
+        if case .ready = lost(second: ["state": "ready", "pack": "libreoffice"]).0 {} else { lostNotes.append("lost, then ready") }
+        // Ready from the assistant, yet still not admissible here: a failure, not installing.
+        var lo = PacksFixture.pin(OfficePack.id, "26.8")
+        lo.platforms[PacksFixture.platform.rawValue]?.commands = [PackCommand(name: "soffice", member: "libreoffice/program/soffice")]
+        OwnerSocket.transportForTesting = { _ in ["state": "ready", "pack": "libreoffice"] }
+        if case .unavailable(let f) = OfficeEngine.resolveLinux(table: PackPinTable(pins: [lo], platform: PacksFixture.platform), origin: "launcher"),
+           f.cause == "not_ready_after_ready", f.launcherExit == 69 {} else { lostNotes.append("ready but not admissible") }
         OwnerSocket.transportForTesting = nil
-        check("TO51", "a lost owner answer counts as installing only when a recheck shows the install; otherwise engine_unavailable (owner_reply_lost)",
+        check("TO51", "a lost owner answer: asked once more, installing only on the assistant's own answer, else owner_reply_lost (69); ready but not admissible is a failure, not installing",
               lostNotes.isEmpty, lostNotes.joined(separator: "; "))
         var ownerOK = false, instOK = false
         if case .failure(let f) = owner { ownerOK = f.error == "assistant_not_running" && f.next == ["briglia toolchain install libreoffice"] }
@@ -459,7 +517,7 @@ extension PacksHarness {
             return (r, PackFS.namesAnywhere(d).sorted(), FileManager.default.contents(atPath: t.path))
         }
         var notes: [String] = []
-        for step in ["write", "fsync", "fchmod"] {
+        for step in ["write", "fsync", "fchmod", "close"] {
             let r = pubCase("stage-\(step)", faults: [step: EIO])
             if case .failed = r.0, r.1.isEmpty {} else { notes.append("\(step) failure: \(r)") }
         }
@@ -586,6 +644,26 @@ extension PacksHarness {
         return (kept, kept ? "" : "the sweep removed a live engine's folder")
     }
 
+    /// TO53 (Codex r2): a dead owner, a recorded live engine, and a run
+    /// folder whose search permission is gone, so `engine.json` cannot be
+    /// looked up (EACCES). Only a record proven absent may let it go.
+    private func m5bSweepLocked() -> (kept: Bool, detail: String) {
+        _ = officeBase()
+        guard let base = try? OfficeRunFolder.ensureBase() else { return (false, "no base") }
+        let dir = base.appendingPathComponent("999997-1-locked", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let me = OfficeChildIdentity(pid: getpid(), pgid: getpgrp(), start: RuntimeProcessIdentity.startTime(pid: getpid()) ?? 0)
+        _ = OfficeRunFolder(dir: dir).recordEngine(me)
+        chmod(dir.path, 0o600)
+        defer { chmod(dir.path, 0o700); try? FileManager.default.removeItem(at: dir) }
+        let (_, unreadable) = OfficeRunFolder.readEngineRecord(dir.appendingPathComponent("engine.json"))
+        _ = OfficeRunFolder.sweep(isOwnerAlive: { _ in false })
+        let kept = RuntimeFS.kind(dir.path) == .directory
+        // As root the permission does not bind; the live engine then keeps it.
+        let lookupFailed = unreadable || getuid() == 0
+        return (kept && lookupFailed, kept ? (lookupFailed ? "" : "the lookup failure read as no record") : "the sweep removed the folder")
+    }
+
     private func runM5bFolders() throws {
         let alive: (OfficeRunFolder.Owner) -> Bool = { $0.pid == 1 }
         let gone: (Int32) -> Bool? = { _ in true }
@@ -605,6 +683,9 @@ extension PacksHarness {
         let racing = m5bSweepRace()
         check("TO49", "stale-folder sweep: an engine recorded just before its owner died keeps the folder while the engine's group lives",
               racing.kept, racing.detail)
+        let locked = m5bSweepLocked()
+        check("TO53", "stale-folder sweep: an engine record that cannot be looked up (a folder without search permission) keeps the folder",
+              locked.kept, locked.detail)
         let b = officeBase()
         _ = try OfficeRunFolder.ensureBase()
         var st = stat()
