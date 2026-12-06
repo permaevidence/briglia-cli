@@ -17,6 +17,7 @@ import Darwin
 ///   silent    – never any traffic (a control that cannot fire)
 ///   hang      – starts a child (`/bin/sleep 297`), then never ends
 ///   ignoreterm – as hang, but ignores SIGTERM
+///   hangcontrol – honest with the isolation flags, hangs without them
 ///   nopdf     – exits 0 without writing a PDF
 ///   bigout    – writes 2 MiB to stdout and to stderr, then the PDF
 ///   nosandbox – Chromium's "No usable sandbox!" message, exit 133
@@ -73,6 +74,7 @@ enum FakeHeadlessShell {
             try? Data(text.utf8).write(to: dir.appendingPathComponent("last-page-text"))
         }
         if args.contains(where: { $0.hasPrefix("--blink-settings") }) { exit(0) }
+        if mode == "hangcontrol", !isolated { while true { sleep(60) } }     // hangs in the self-test's control run only
         switch mode {
         case "hang", "ignoreterm":
             if mode == "ignoreterm" { signal(SIGTERM, SIG_IGN) }
@@ -94,7 +96,7 @@ enum FakeHeadlessShell {
         }
         let html = (try? String(contentsOfFile: page, encoding: .utf8)) ?? ""
         let csp = html.contains("script-src 'none'")
-        if (mode == "honest" && !isolated) || mode == "leak" || mode == "webrtc" && (!isolated || !csp) {
+        if ((mode == "honest" || mode == "hangcontrol") && !isolated) || mode == "leak" || mode == "webrtc" && (!isolated || !csp) {
             if let p = port(html, after: "http://127.0.0.1:") { tcp(p) }
             if let p = port(html, after: "stun:127.0.0.1:") { udp(p) }
         }

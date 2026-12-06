@@ -149,8 +149,8 @@ MUTATIONS = [
      [('        guard at.starts(with: Array("xref".utf8)) || objectHeader(at) != nil else { return nil }',
        '        guard at.starts(with: Array("xref".utf8)) || objectHeader(at) != nil || true else { return nil }')], ANY),
     ("H48", "every <meta candidate is not checked on its own (a false one hides a real one)", "HP17", "print copy", COPY,
-     [("                    tags.append(MetaTag(attributes: attributes(b, from: k).0))\n                }",
-       "                    let (attrs, next) = attributes(b, from: k)\n                    tags.append(MetaTag(attributes: attrs))\n                    i = max(next, i + 1)\n                    continue\n                }")], ANY),
+     [("                    tags.append(MetaTag(attributes: attrs))\n                }",
+       "                    tags.append(MetaTag(attributes: attrs))\n                    i = end\n                    continue\n                }")], ANY),
     ("H49", "content errors are checked only on the pack path", "HP82", "render request", RENDER,
      [("        if let why = HTMLPrintCopy.check(content) {", "        if let why = HTMLPrintCopy.check(content), false {")], ANY),
     ("H50", "cancellation is not honoured while the engine runs", "HP52", "engine process", GROUP,
@@ -159,6 +159,16 @@ MUTATIONS = [
      [("        let caught = HTMLPDFCancellation.install()\n", "        let caught = HTMLPDFCancellation()\n")], ANY),
     ("H52", "a stale or unloaded AppArmor profile is not reinstalled", "HP103b", "linux pure", LIN,
      [("        existing != desired || loadedSha256 != PackCanonicalJSON.sha256Hex(.string(desired))", "        existing == nil")], ANY),
+    ("H54", "cancellation during the self-test reads as a failed test (fallback)", "HP54", "engine process", ST,
+     [("        if prodOut == .done(.cancelled) || prodOut == .refused(.cancelled) || GroupProcess.cancelRequested { return .cancelled }\n", "")], ANY),
+    ("H55", "cancellation in the control run reads as a failed test", "HP54b", "engine process", ST,
+     [("        if ctlOut == .done(.cancelled) || GroupProcess.cancelRequested { return .cancelled }\n", "")], ANY),
+    ("H56", "the <meta scan has no work budget", "HP19", "print copy", COPY,
+     [("                    guard let end else { return MetaScan(tags: tags, exhausted: true, cancelled: false) }\n                    left -= end - k",
+       "                    guard let end else { return MetaScan(tags: tags, exhausted: false, cancelled: false) }\n                    left = Int.max")], ANY),
+    ("H57", "a render cancelled during admission still tries WebKit", "HP75", "decision", RENDER,
+     [('        case .cancelled: return .refuse(reason: nil, HTMLPDFFailure(error: "cancelled"))',
+       '        case .cancelled: return f.webkitAdmitted ? .webkit(reason: "x") : .refuse(reason: nil, HTMLPDFFailure(error: "cancelled"))')], ANY),
     ("H53", "the proxy row trusts a failed render", "HP68", "isolation self-test", H + "HTMLPDFMatrix.swift",
      [("        if case .done(.pdf) = cr, case .done(.pdf) = pr {\n            verdict = (pt > 0 || pu > 0) ? \"leak\" : (ct > 0 ? \"pass\" : \"inconclusive\")\n            // An unexercised",
        "        if true {\n            verdict = (pt > 0 || pu > 0) ? \"leak\" : (ct > 0 ? \"pass\" : \"inconclusive\")\n            // An unexercised")], ANY),
@@ -185,6 +195,9 @@ def selftest(group):
             out, _ = p.communicate(timeout=600)
             return p.returncode, out
         except subprocess.TimeoutExpired:
+            # Every process of the run's session, including engine groups the
+            # run created (setpgid keeps the session): round-2 review.
+            subprocess.run(["pkill", "-KILL", "-s", str(p.pid)])
             try:
                 os.killpg(p.pid, 9)
             except ProcessLookupError:
@@ -192,6 +205,10 @@ def selftest(group):
             out, _ = p.communicate()
             subprocess.run(["pkill", "-KILL", "-f", "^/bin/sleep 297$"])
             return -9, (out or "") + "\n(selftest timed out after 600 s)"
+        finally:
+            # A normal end can still leave a stand-in engine group behind when
+            # a planted bug broke the cleanup: the whole session goes.
+            subprocess.run(["pkill", "-KILL", "-s", str(p.pid)], capture_output=True)
 
 
 def apply(path, pairs):
