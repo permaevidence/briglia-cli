@@ -22,6 +22,7 @@ struct SetupAPISelftest: AsyncParsableCommand {
     )
 
     func run() async throws {
+        TestToolShims.ensure()
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("ada-setup-api-selftest-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)

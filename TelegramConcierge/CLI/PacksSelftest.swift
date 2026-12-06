@@ -35,6 +35,7 @@ struct PacksSelftest: ParsableCommand {
         setvbuf(stdout, nil, _IOLBF, 0)
         if releaseConfig { try Self.releaseConfigCheck(); return }
         guard adaCLIVersion.hasSuffix("-dev") else { print("✖ development build required"); throw ExitCode(1) }
+        TestToolShims.ensure()
         if let op { try PacksSelftestOps.run(op, pack: pack, old: old); return }
         guard child else { try Self.reexecIsolated(only: only); return }
         SelftestChild.watchParent()
@@ -59,7 +60,9 @@ struct PacksSelftest: ParsableCommand {
                            "BRIGLIA_PACK_TEST_MACAPPS", "BRIGLIA_PACK_TEST_NO_GUI", "BRIGLIA_PACK_TEST_WEBKIT_HANG",
                            "BRIGLIA_PACK_TEST_WEBKIT_WATCHDOG",
                            // M3: transcription's AVFoundation helper stalls at a stage.
-                           "BRIGLIA_PACK_TEST_AV_STALL"]
+                           "BRIGLIA_PACK_TEST_AV_STALL",
+                           // Test runs: the refusing Homebrew shim (TestToolShims).
+                           "BRIGLIA_PACK_TEST_BREW"]
 
     /// Seams that are honoured for `version`, given each one set to "1".
     static func honouredSeams(version: String) -> [String] {
@@ -84,6 +87,12 @@ struct PacksSelftest: ParsableCommand {
         PackDiskImage.listingOverride = { [PackMountEntry(imagePath: "/override", devices: [], mountpoints: [])] }
         if PackDiskImage.listing()?.contains(where: { $0.imagePath == "/override" }) == true { bad.append("the disk-image listing override is honoured") }
         PackDiskImage.listingOverride = nil
+        OfficeConvert.publishFaultForTesting = { _ in EIO }
+        let pubDir = FileManager.default.temporaryDirectory.appendingPathComponent("briglia-relcfg-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: pubDir, withIntermediateDirectories: true)
+        if OfficeConvert.publish(Data("x".utf8), to: pubDir.appendingPathComponent("o.txt")) != .published { bad.append("the publication fault hook is honoured") }
+        OfficeConvert.publishFaultForTesting = nil
+        try? FileManager.default.removeItem(at: pubDir)
         #if os(macOS)
         // M3: the git checkpoints' fake developer-tools probe.
         GitCheckpointTracker.cltProbe = PackCLT.Probe(developerDir: "/nonexistent-briglia-dev", readLink: { _ in nil }, isRegularExecutable: { _ in true })
