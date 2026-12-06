@@ -800,8 +800,16 @@ enum PythonUserEnv {
         }
         var missing: [String] = []
         var mismatched: [LayerEntry] = []
+        let present = Set(all)
         for e in entries {
-            guard let h = have[e.name] else { missing.append(e.line); continue }
+            guard let h = have[e.name] else {
+                missing.append(e.line)
+                // Round 16: installed, but not as something pip can reinstall
+                // exactly (an editable copy a pip setting brought in): it is a
+                // mismatch, removed and confirmed absent like any other.
+                if present.contains(e.name) { mismatched.append(LayerEntry(name: e.name, line: "", ident: "not reproducible")) }
+                continue
+            }
             if h.line != e.line || h.ident != e.ident { missing.append(e.line); mismatched.append(h) }
         }
         // Round 14: the complete set of installed projects, not only the
