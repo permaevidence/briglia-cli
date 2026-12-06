@@ -514,7 +514,13 @@ extension PacksHarness {
                 }
             }
             kill(p.processIdentifier, sig)
-            if mode == "exit" { FileManager.default.createFile(atPath: pidFile + ".go", contents: Data()) }
+            if mode == "exit" {
+                // Only once the parent is really gone (a zombie counts): the guarantee is for a child that ends
+                // after its parent died. (Linux: never waitUntilExit first; the descendant holds an inherited
+                // descriptor Foundation watches, so that wait would only end once the group is stopped.)
+                _ = waitFor(5) { Self.goneOrZombie(p.processIdentifier) }
+                FileManager.default.createFile(atPath: pidFile + ".go", contents: Data())
+            }
             p.waitUntilExit()
             let gone = pid > 0 && waitFor(8) { Self.goneOrZombie(pid) }
             if !gone && pid > 0 { kill(pid, SIGKILL) }
