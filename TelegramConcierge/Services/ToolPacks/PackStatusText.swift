@@ -171,7 +171,16 @@ enum PackStatusText {
         }
         out.append("· compiled pins: \(table.pins.count) pack\(table.pins.count == 1 ? "" : "s") for \(platform.rawValue) (table \(table.digest.prefix(12)))")
         out.append("· pack store: \(PackStorePaths.root.path)\(RuntimeFS.kind(PackStorePaths.root.path) == .absent ? " (not created yet)" : "")")
-        for pin in table.pins where pin.platform(platform) != nil { out.append("· \(stateLine(pin, table: table))") }
+        let officeHook = PackStatusHooks.all.contains { $0.id == OfficeStatus.hookId }
+        for pin in table.pins where pin.platform(platform) != nil {
+            // One LibreOffice line (plan v7.11 §34.7 item 2): the Office
+            // conversion line below says the same and more.
+            if pin.id == OfficePack.id && officeHook {
+                out.append("· \(pin.id) \(pin.version) — \(pin.names["en"] ?? pin.id): see “Office conversion” below")
+                continue
+            }
+            out.append("· \(stateLine(pin, table: table))")
+        }
         if PythonPack.applies(table) {
             out += PythonUserEnv.detailLines(table: table).map { "· " + $0.trimmingCharacters(in: .whitespaces) }
         }

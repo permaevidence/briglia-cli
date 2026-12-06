@@ -32,7 +32,10 @@ enum MacAppStatus {
     static func doctorLines() -> [String] {
         guard RuntimeFS.kind(PackStorePaths.root.path) != .absent else { return [] }
         var out: [String] = []
+        let officeHook = PackStatusHooks.all.contains { $0.id == OfficeStatus.hookId }
         for app in MacAppID.allCases {
+            // LibreOffice: the Office conversion line already says "installed by Briglia" (§34.7 item 2).
+            if app == .libreoffice && officeHook { continue }
             guard let r = try? PackFS.readJSON(MacAppReceipt.self, MacAppInstallRef.receipt(app)) else { continue }
             out.append("· \(MacAppSpec.compiled(app).displayName) \(r.version): installed by Briglia at \(r.path) on \(day(r.installedAt))")
         }

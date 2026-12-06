@@ -605,6 +605,13 @@ extension PacksHarness {
               && has("/org.openoffice.Office.Common/Security/Scripting", "DisableActiveContent", "true")
               && has("/org.openoffice.Office.Writer/Content/Update", "Link", "2") && has("/org.openoffice.Office.Calc/Content/Update", "Link", "1")
               && withProfile.limitations?.contains { $0.contains("not fetched") } == true, "mode \(mode) \(seen.prefix(400)) \(withProfile)")
+        #if os(Linux)
+        OfficeStatus.register()
+        let doc = PackStatusText.doctorLines(table: PackPinTable.compiled)
+        check("TO60", "doctor: one LibreOffice line (the pack row points to “Office conversion”, which carries the state)",
+              doc.contains { $0.hasPrefix("· libreoffice ") && $0.hasSuffix("see “Office conversion” below") }
+              && doc.contains { $0.contains("Office conversion: LibreOffice") }, doc.joined(separator: "\n"))
+        #endif
         let started = group.appendingPathComponent("started.marker")
         setenv("BRIGLIA_PACK_TEST_OFFICE_PROFILE_FAIL", "1", 1)
         let refused = OfficeConvert.runOne(try fakeEngine("touch \"\(started.path)\"; " + Self.goodBody), source: src,
