@@ -172,6 +172,7 @@ def toolchain_cases(gate, check):
     # C3 against a complete, valid file: duplicate the macOS record shape for Linux is NOT valid (other config) -> refused
     one = copy.deepcopy(iso)
     mac = [r for r in iso["records"] if r["platform"] == "macos-arm64"][0]
+    one["records"] = [r for r in one["records"] if r["platform"] == "macos-arm64"]   # the copies replace the real Linux records
     for plat in ("linux-arm64", "linux-x64"):
         r = copy.deepcopy(mac)
         r["platform"] = plat
