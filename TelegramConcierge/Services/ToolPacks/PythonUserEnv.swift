@@ -676,7 +676,7 @@ enum PythonUserEnv {
             return .failed("the record of your Python environment (\(envDir(id).appendingPathComponent(completeName).path)) cannot be read; nothing was replaced")
         }
         switch build(base: base, baseDir: baseDir, entries: []) {
-        case .built(let env, _):
+        case .built(let env, _, _):
             switch publish(env.id) {
             case .published, .publishedNotDurable: return .made
             case .failed(let why): deleteEnv(env.id); return .failed(why)
@@ -686,7 +686,9 @@ enum PythonUserEnv {
         }
     }
 
-    enum BuildOutcome { case built(Env, failed: [String]), failed(String) }
+    /// `broken` (round 16b): the part of `failed` that is installed but whose
+    /// dependencies `pip check` reports as no longer fitting.
+    enum BuildOutcome { case built(Env, failed: [String], broken: [String]), failed(String) }
 
     /// A new complete env on `base` with `requirements` installed (those
     /// that failed are returned). Caller holds `.lock`.
@@ -751,6 +753,7 @@ enum PythonUserEnv {
         if let left = fin.mismatched.first { return fail("\(left.name) was installed as a different version or build and is still there") }
         if !fin.unexpected.isEmpty { return fail("the new environment has \(fin.unexpected.joined(separator: ", ")), which your environment did not have") }
         var failed = fin.missing
+        var broken: [String] = []
         switch pipCheck(dir, id: id) {
         case .failure(let f): return fail(f.reason)
         case .success(let now):
@@ -764,7 +767,7 @@ enum PythonUserEnv {
             for line in Set(now).subtracting(old).sorted() {
                 let name = PackPythonRecipe.normalise(String(line.split(separator: " ").first ?? ""))
                 let r = entries.first { $0.name == name }?.line ?? name
-                if !r.isEmpty, !failed.contains(r) { failed.append(r) }
+                if !r.isEmpty, !failed.contains(r) { failed.append(r); broken.append(r) }
             }
         }
         PackSeams.crash("user-env-before-complete")
@@ -776,7 +779,7 @@ enum PythonUserEnv {
             try? RuntimeFS.removeTree(dir)
             return .failed("\(error)")
         }
-        return .built(Env(id: id, dir: dir, info: info), failed: failed)
+        return .built(Env(id: id, dir: dir, info: info), failed: failed, broken: broken)
     }
 
     /// Requirements not installed exactly as recorded, and the projects
@@ -824,7 +827,7 @@ enum PythonUserEnv {
     static func pipCheck(_ dir: URL, id: String) -> Result<[String], ListFailure> {
         let log = root.appendingPathComponent(".\(id)-check.log")
         defer { unlink(log.path) }
-        let r = runLogged([dir.appendingPathComponent("bin/python").path, "-m", "pip", "check", "--disable-pip-version-check"],
+        let r = runLogged([dir.appendingPathComponent("bin/python").path, "-m", "pip", "check", "--isolated", "--disable-pip-version-check"],
                           env: userPipEnv(ProcessInfo.processInfo.environment), deadline: 120, log: log)
         if r.ok { return .success([]) }
         // Round 14: only pip's own "problems found" exit (1) is a result; a
@@ -842,7 +845,7 @@ enum PythonUserEnv {
     }
 
     static func pipUninstall(_ dir: URL, _ name: String, id: String) -> Bool {
-        runLogged([dir.appendingPathComponent("bin/python").path, "-m", "pip", "uninstall", "-y", "--no-input", "--disable-pip-version-check", name],
+        runLogged([dir.appendingPathComponent("bin/python").path, "-m", "pip", "uninstall", "--isolated", "-y", "--no-input", "--disable-pip-version-check", name],
                   env: userPipEnv(ProcessInfo.processInfo.environment), deadline: 300, log: root.appendingPathComponent(".\(id).log")).ok
     }
 
@@ -1070,12 +1073,12 @@ enum PythonUserEnv {
             // rebuild starts again instead. The final observation here is the
             // cutoff for changes made outside the launchers.
             guard let change = UserEnvLock.take(changeLockFile, exclusive: true, timeout: 10) else {
-                if case .built(let env, _) = outcome { deleteEnv(env.id) }
+                if case .built(let env, _, _) = outcome { deleteEnv(env.id) }
                 return .busy
             }
             defer { change.release() }
             guard case .success(let again) = snapshot(cur, python: selPython), again == mark else {
-                if case .built(let env, _) = outcome { deleteEnv(env.id) }
+                if case .built(let env, _, _) = outcome { deleteEnv(env.id) }
                 log("your Python environment changed while it was being rebuilt; starting again")
                 continue
             }
@@ -1085,7 +1088,7 @@ enum PythonUserEnv {
                 saveState(State(failedAt: Date(), base: sel.gen, failed: reqs, notified: true))
                 if first?.base != sel.gen { notify("⚠️ Your Python environment could not be moved to the new Python (\(why)); it stays as it is. `briglia-toolchain python-env rebuild` tries again.") }
                 return .failed(why)
-            case .built(var env, let built):
+            case .built(var env, let built, let broken):
                 // Projects whose recorded source pip cannot install again
                 // exactly count as not reinstalled (round 12), by name.
                 let failed = mark.listing.unreproducible + built
@@ -1101,7 +1104,8 @@ enum PythonUserEnv {
                 }
                 env.info.from = cur.id
                 do {
-                    try writeState(env.id, EnvState(missing: failed.isEmpty ? nil : failed))
+                    let omitted = failed.filter { !broken.contains($0) }
+                    try writeState(env.id, EnvState(missing: omitted.isEmpty ? nil : omitted))
                     try PrivateStorage.writeAtomically(try coding.encoder.encode(env.info), to: env.dir.appendingPathComponent(completeName), mode: 0o600)
                 } catch {
                     deleteEnv(env.id)
@@ -1119,7 +1123,17 @@ enum PythonUserEnv {
                 }
                 saveState(nil)
                 if !failed.isEmpty {
-                    notify("⚠️ Your Python environment moved to the new Python without \(names(failed)), which could not be reinstalled; install \(failed.count == 1 ? "it" : "them") again with pip when possible.")
+                    // Round 16b: the notice matches what was published: omitted
+                    // projects apart from installed ones whose dependencies broke.
+                    let omitted = failed.filter { !broken.contains($0) }
+                    var parts: [String] = []
+                    if !omitted.isEmpty {
+                        parts.append("without \(names(omitted)), which could not be reinstalled; install \(omitted.count == 1 ? "it" : "them") again with pip when possible")
+                    }
+                    if !broken.isEmpty {
+                        parts.append("with \(names(broken)) installed, but \(broken.count == 1 ? "its" : "their") dependencies no longer fit the new Python; run `pip check`")
+                    }
+                    notify("⚠️ Your Python environment moved to the new Python " + parts.joined(separator: "; and ") + ".")
                     return .switchedWithout(failed)
                 }
                 return .rebuilt(reinstalled: reqs.count)
