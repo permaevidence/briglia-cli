@@ -173,6 +173,9 @@ def pdf_group(a, work):
         check(g, f"{name}: audit page count {truth['pages']}", rep.get("pages") == truth["pages"], rep.get("pages"))
         check(g, f"{name}: audit page size '{truth['page_size']}' (pdfinfo's string)", rep.get("page_size") == truth["page_size"], rep.get("page_size"))
         check(g, f"{name}: audit pdf_version {truth['pdf_version']}", rep.get("pdf_version") == truth["pdf_version"], rep.get("pdf_version"))
+        if "chars" in truth:
+            got = [p["text_chars"] for p in rep.get("per_page_text_chars", [])]
+            check(g, f"{name}: audit text characters {truth['chars']}", got[:1] == [truth["chars"]], got)
         if truth.get("text") or truth.get("letters"):
             rc, so, se = run([a.python, "-c", PAGE_TEXT, os.path.join(SKILLS, "pdf"), path])
             text = json.loads(so)[0] if rc == 0 else ""
@@ -385,8 +388,11 @@ def media_group(a, work, env):
         rep = {}
     dur = rep.get("duration_s")
     check(g, "probe: duration 2.000 s ± 30 ms", isinstance(dur, (int, float)) and abs(dur - 2.0) <= 0.03, rep)
-    blob = json.dumps(rep)
-    check(g, "probe: h264 320x240 and aac 48000 Hz 2 channels", all(s in blob for s in ("h264", "320", "240", "aac", "48000")), blob[:300])
+    streams = rep.get("streams", [])
+    v = next((s for s in streams if s.get("type") == "video"), {})
+    au = next((s for s in streams if s.get("type") == "audio"), {})
+    check(g, "probe: video h264 320x240 at 25 fps", (v.get("codec"), v.get("width"), v.get("height"), v.get("fps")) == ("h264", 320, 240, "25/1"), v)
+    check(g, "probe: audio aac 48000 Hz, 2 channels", (au.get("codec"), str(au.get("sample_rate")), au.get("channels")) == ("aac", "48000", 2), au)
     rc, so, se = run([a.python, probe, clip, "--sheet", "2x2", "--out-dir", os.path.join(d, "qa")], env=menv)
     try:
         sheet = json.loads(so).get("contact_sheet", {})

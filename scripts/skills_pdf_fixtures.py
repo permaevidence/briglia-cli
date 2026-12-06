@@ -143,7 +143,7 @@ def icc_linear_srgb():
     return header + table + body
 
 
-def doc(pages, catalog_extra=b"", header=b"1.7", font_objs=None, extra_objs=None, **kw):
+def doc(pages, catalog_extra=b"", header=b"1.7", font_objs=None, extra_objs=None, pages_extra=b"", resources_extra=b"", **kw):
     """pages: list of (page_dict_extra, content_bytes). Returns PDF bytes.
     Object layout: 1 catalog, 2 pages, 3 font F1, 4.. extra objects, then page/content pairs."""
     font_objs = font_objs or {b"F1": FONT}
@@ -160,9 +160,10 @@ def doc(pages, catalog_extra=b"", header=b"1.7", font_objs=None, extra_objs=None
         kids.append(page_num)
         objs.append(None)  # page placeholder
         objs.append(stream(content))
-        objs[page_num - 1] = (b"<< /Type /Page /Parent 2 0 R " + extra + b" /Resources << /Font << " + font_refs
+        objs[page_num - 1] = (b"<< /Type /Page /Parent 2 0 R " + extra + b" /Resources << " + resources_extra + b"/Font << " + font_refs
                               + b">> >> /Contents " + str(page_num + 1).encode() + b" 0 R >>")
-    objs[1] = b"<< /Type /Pages /Kids [" + b" ".join(f"{k} 0 R".encode() for k in kids) + b"] /Count " + str(len(kids)).encode() + b" >>"
+    objs[1] = (b"<< /Type /Pages " + pages_extra + b" /Kids [" + b" ".join(f"{k} 0 R".encode() for k in kids) + b"] /Count "
+               + str(len(kids)).encode() + b" >>")
     objs[0] = b"<< /Type /Catalog /Pages 2 0 R" + catalog_extra + b" >>"
     return build(objs, header=header, **kw)
 
@@ -277,10 +278,7 @@ def fixtures():
     # difference in the comparison report, not a failure of the new renderer).
     t = dict(base, boxes=[(50, 600, 100, 100, (237, 28, 36)), (200, 600, 100, 100, (0, 0, 255)),
                           (350, 600, 100, 100, (188, 188, 188))], text=[])
-    pdf = doc([(letter + b" /Resources << /ColorSpace << /CS0 [/ICCBased 4 0 R] >> >>", cmyk)], extra_objs=[icc])
-    # The page dict above repeats /Resources; rebuild with one merged resource dictionary instead.
-    pdf = pdf.replace(b" /Resources << /ColorSpace << /CS0 [/ICCBased 4 0 R] >> >> /Resources << /Font << ",
-                      b" /Resources << /ColorSpace << /CS0 [/ICCBased 4 0 R] >> /Font << ")
+    pdf = doc([(letter, cmyk)], extra_objs=[icc], resources_extra=b"/ColorSpace << /CS0 [/ICCBased 4 0 R] >> ")
     F.append(("k14_cmyk_icc.pdf", pdf, t))
     # CJK and Arabic sentinels through a ToUnicode map (no embedded font file).
     cmap = (b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /Briglia-UCS def "
@@ -306,13 +304,21 @@ def fixtures():
     stray = b"<< /Type /Catalog /Version /2.0 /Pages 2 0 R >>"
     F.append(("k24_unused_catalog.pdf", doc([(letter, boxes_content(BOXES))], extra_objs=[stray]), dict(base, pdf_version="1.7")))
     # Boxes inherited from the page tree (no box on the page itself).
-    inh = doc([(b"", boxes_content([], sentinel=b"INHERITED"))]).replace(b"<< /Type /Pages /Kids", b"<< /Type /Pages /MediaBox [0 0 300 400] /Kids")
+    inh = doc([(b"", boxes_content([], sentinel=b"INHERITED"))], pages_extra=b"/MediaBox [0 0 300 400]")
     F.append(("k25_inherited_mediabox.pdf", inh, dict(base, mediabox=(0, 0, 300, 400), size_150=(625, 834), page_size="300 x 400 pts",
                                                        boxes=[], text=["INHERITED"])))
-    inh2 = doc([(b"", boxes_content([], sentinel=b"INHERITED"))]).replace(
-        b"<< /Type /Pages /Kids", b"<< /Type /Pages /MediaBox [0 0 300 400] /CropBox [10 20 210 320] /Kids")
+    inh2 = doc([(b"", boxes_content([], sentinel=b"INHERITED"))], pages_extra=b"/MediaBox [0 0 300 400] /CropBox [10 20 210 320]")
     F.append(("k26_inherited_cropbox.pdf", inh2, dict(base, mediabox=(0, 0, 300, 400), size_150=(625, 834), page_size="200 x 300 pts",
                                                       boxes=[], text=[])))
+    # A catalog whose nested dictionary mentions "/Version /2.0" inside a string: not the catalog's own entry.
+    labels = b" /PageLabels << /Nums [0 << /P (draft /Version /2.0) >>] >>"
+    F.append(("k27_nested_version_text.pdf", doc([(letter, boxes_content(BOXES))], catalog_extra=labels), dict(base, pdf_version="1.7")))
+    # A blank page with a HIDDEN text field holding a long value: no page text.
+    hidden = (b"<< /Type /Annot /Subtype /Widget /FT /Tx /T (h) /V (HIDDEN FIELD VALUE THAT IS NOT ON THE PAGE) "
+              b"/Rect [60 150 400 200] /F 2 /DA (/F1 24 Tf 0 0 1 rg) /P 5 0 R >>")
+    acro2 = b" /AcroForm << /Fields [4 0 R] /NeedAppearances true /DR << /Font << /F1 3 0 R >> >> /DA (/F1 0 Tf 0 g) >>"
+    F.append(("k28_hidden_field.pdf", doc([(letter + b" /Annots [4 0 R]", b"")], catalog_extra=acro2, extra_objs=[hidden]),
+              dict(base, boxes=[], text=[], chars=0)))
     # Encrypted: owner password only (opens and renders), and a user password (refused).
     F.append(("k16_owner_password.pdf", doc([(letter, boxes_content(BOXES))], enc=Encryption()), dict(base)))
     F.append(("k17_user_password.pdf", doc([(letter, boxes_content(BOXES))], enc=Encryption(user=b"user-7731")),

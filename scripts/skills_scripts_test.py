@@ -84,6 +84,28 @@ import runpy, sys, os
 script = sys.argv[1]
 if os.environ.get("NO_PDFIUM") == "1":
     sys.modules["pypdfium2"] = None
+if os.environ.get("T_SIGNAL_IN_POPEN"):
+    # Deterministic "a signal arrives while the child is being started":
+    # SIGTERM to this process right after the child exists, before the
+    # script has stored it.
+    import subprocess as _sp, signal as _sg
+    class _LatePopen(_sp.Popen):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            import time as _tm
+            _tm.sleep(0.8)             # the child is up (and records signals)
+            os.kill(os.getpid(), _sg.SIGTERM)
+    _sp.Popen = _LatePopen
+if os.environ.get("T_CLOCK_JUMP"):
+    # Deterministic "the process resumed late": after the first sleep the
+    # monotonic clock is T_CLOCK_JUMP seconds further on.
+    import time as _t
+    _mono, _sleep, _off = _t.monotonic, _t.sleep, [0.0]
+    def _late_sleep(s):
+        _sleep(s)
+        _off[0] = float(os.environ["T_CLOCK_JUMP"])
+    _t.sleep = _late_sleep
+    _t.monotonic = lambda: _mono() + _off[0]
 sys.argv = [script] + sys.argv[2:]
 g = runpy.run_path(script, run_name="briglia_test")
 for k in ("INSTALL_WAIT_SECONDS", "INSTALL_POLL_SECONDS"):
@@ -134,16 +156,21 @@ class World:
         return rc, so, se, calls
 
 
-def popen_between_attempts(w, script, args, signal_after=1.0):
+def popen_between_attempts(w, script, args, signal_after=1.0, mode="installing:1000", wait_for=None):
     """Starts `script` against an engine that keeps answering engine_installing
     (polling every 3 s), sends SIGTERM during the pause after the first answer,
     and returns (exit code, stdout, stderr, engine calls)."""
     w.n += 1
     log = os.path.join(w.tmp, f"log{w.n}")
-    env = dict(os.environ, BRIGLIA_BIN=w.fake, FAKE_LOG=log, FAKE_MODE="installing:1000", FAKE_PDF=w.pdf,
+    env = dict(os.environ, BRIGLIA_BIN=w.fake, FAKE_LOG=log, FAKE_MODE=mode, FAKE_PDF=w.pdf,
                PATH=w.bin + os.pathsep + "/usr/bin:/bin", T_INSTALL_WAIT_SECONDS="60", T_INSTALL_POLL_SECONDS="3")
     p = subprocess.Popen([w.py, "-c", RUN_MODULE, script] + args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    time.sleep(signal_after)
+    if wait_for:                       # signal as soon as this file exists
+        end = time.time() + 30
+        while not os.path.exists(wait_for) and time.time() < end and p.poll() is None:
+            time.sleep(0.005)
+    else:
+        time.sleep(signal_after)
     p.send_signal(signal.SIGTERM)
     try:
         so, se = p.communicate(timeout=30)
@@ -245,6 +272,14 @@ def render_pdf_tests(w):
           (rc, len(calls), so[-200:], left))
     rc, so, se, calls = w.run(rp, [html, out], mode="installing:1000", wait=(1.0, 0.8), timeout=30)
     check("RP19", "no attempt starts past the deadline (1 s wait, 0.8 s pause → 2 attempts)", rc == 1 and len(calls) == 2, (rc, len(calls)))
+    rc, so, se, calls = w.run(rp, [html, out], mode="installing:1000", env_extra={"T_CLOCK_JUMP": "200"}, timeout=30)
+    check("RP20", "resumed past the deadline during the pause: no further attempt, the last engine_installing answer stands",
+          rc == 1 and len(calls) == 1 and jload(so).get("error") == "engine_installing", (rc, len(calls), so[-200:]))
+    t0 = time.time()
+    rc, so, se, calls = w.run(rp, [html, out], mode="sleep", env_extra={"T_SIGNAL_IN_POPEN": "1"}, timeout=60)
+    notes = [json.loads(l) for l in open(os.path.join(w.tmp, f"log{w.n}"))] if os.path.exists(os.path.join(w.tmp, f"log{w.n}")) else []
+    check("RP21", "a signal while the engine is being started still reaches it: exit 143 at once",
+          rc == 143 and time.time() - t0 < 20 and any(n.get("signal") == 15 for n in notes), (rc, round(time.time() - t0, 1), notes))
     check("RP16", "no stand-in engine on PATH was ever started", not os.path.exists(w.soffice_log), open(w.soffice_log).read() if os.path.exists(w.soffice_log) else "")
     rc, so, se, calls = w.run(rp, [html, out], env_extra={"BRIGLIA_BIN": "", "PATH": "/usr/bin:/bin"})
     check("RP17", "no Briglia anywhere → briglia_not_found", rc == 1 and jload(so).get("error") == "briglia_not_found", so)
@@ -277,6 +312,33 @@ def doc_tests(w):
         rc, so, se, calls = popen_between_attempts(w, rd, [os.path.join(w.tmp, f"t.{skill}"), "--out-dir", os.path.join(w.tmp, "sigqa")])
         check("RD7", "render_doc_pages.py: SIGTERM between attempts → no further attempt, exit 143",
               rc == 143 and len(calls) == 1 and jload(so).get("error") == "cancelled", (rc, len(calls), so[-200:]))
+        rc, so, se, calls = popen_between_attempts(w, rd, [os.path.join(w.tmp, f"t.{skill}"), "--out-dir", os.path.join(w.tmp, "sigqa2")],
+                                                   signal_after=1.5, mode="sleep")
+        notes = [json.loads(l) for l in open(os.path.join(w.tmp, f"log{w.n}"))] if os.path.exists(os.path.join(w.tmp, f"log{w.n}")) else []
+        check("RD9", "render_doc_pages.py: SIGTERM while __office-convert runs reaches it; exit 143, cancelled",
+              rc == 143 and any(n.get("signal") == 15 for n in notes) and jload(so).get("error") == "cancelled", (rc, notes, so[-200:]))
+        # Cancelled after the conversion, while pages are rendered: stops, cleans up, no contact sheet.
+        many = os.path.join(w.tmp, "many.pdf")
+        with open(many, "wb") as f:
+            f.write(fx.doc([(b"/MediaBox [0 0 612 792]", fx.boxes_content(fx.BOXES))] * 40))
+        qa = os.path.join(w.tmp, "sigqa3")
+        tmpdir = os.path.join(w.tmp, "rd8tmp")
+        os.makedirs(tmpdir, exist_ok=True)
+        saved = w.pdf
+        w.pdf = many
+        os.environ["TMPDIR"], old_tmp = tmpdir, os.environ.get("TMPDIR")
+        try:
+            rc, so, se, calls = popen_between_attempts(w, rd, [os.path.join(w.tmp, f"t.{skill}"), "--out-dir", qa, "--sheet", "--dpi", "200"],
+                                                       mode="ok", wait_for=os.path.join(qa, "page-01.png"))
+        finally:
+            w.pdf = saved
+            if old_tmp is None:
+                os.environ.pop("TMPDIR")
+            else:
+                os.environ["TMPDIR"] = old_tmp
+        left = sorted(os.listdir(qa)) if os.path.isdir(qa) else []
+        check("RD8", "render_doc_pages.py: SIGTERM while pages render → exit 143, cancelled, no pages or sheet left, temporary folder gone",
+              rc == 143 and jload(so).get("error") == "cancelled" and not left and not os.listdir(tmpdir), (rc, so[-200:], left, os.listdir(tmpdir)))
     oc = os.path.join(SKILLS, "xlsx", "office_convert.py")
     book = os.path.join(w.tmp, "b.xlsx")
     with open(book, "wb") as f:
@@ -291,6 +353,18 @@ def doc_tests(w):
     check("OC5", "office_convert: SIGTERM between attempts → no further attempt, exit 143", rc == 143 and len(calls) == 1, (rc, len(calls), so[-200:]))
     rc, so, se, calls = w.run(oc, [book, os.path.join(w.tmp, "t2.pdf")], mode="installing:1000", wait=(1.0, 0.8), timeout=30)
     check("OC6", "office_convert: no attempt past the deadline", rc == 1 and len(calls) == 2, (rc, len(calls)))
+    rc, so, se, calls = w.run(oc, [book, os.path.join(w.tmp, "t3.pdf")], mode="installing:1000", env_extra={"T_CLOCK_JUMP": "200"}, timeout=30)
+    check("OC8", "office_convert: resumed past the deadline during the pause → one attempt, engine_installing stands",
+          rc == 1 and len(calls) == 1 and jload(so).get("error") == "engine_installing", (rc, len(calls), so[-200:]))
+    t0 = time.time()
+    rc, so, se, calls = w.run(oc, [book, os.path.join(w.tmp, "t4.pdf")], mode="sleep", env_extra={"T_SIGNAL_IN_POPEN": "1"}, timeout=60)
+    notes = [json.loads(l) for l in open(os.path.join(w.tmp, f"log{w.n}"))] if os.path.exists(os.path.join(w.tmp, f"log{w.n}")) else []
+    check("OC9", "office_convert: a signal while __office-convert is being started still reaches it: exit 143 at once",
+          rc == 143 and time.time() - t0 < 20 and any(n.get("signal") == 15 for n in notes), (rc, round(time.time() - t0, 1), notes))
+    rc, so, se, calls = popen_between_attempts(w, oc, [book, os.path.join(w.tmp, "sig2.pdf")], signal_after=1.5, mode="sleep")
+    notes = [json.loads(l) for l in open(os.path.join(w.tmp, f"log{w.n}"))] if os.path.exists(os.path.join(w.tmp, f"log{w.n}")) else []
+    check("OC7", "office_convert: SIGTERM while __office-convert runs reaches it; exit 143",
+          rc == 143 and any(n.get("signal") == 15 for n in notes), (rc, notes, so[-200:]))
     rc, so, se, calls = w.run(oc, [book, os.path.join(w.tmp, "t.pdf")], mode="touch")
     check("OC4", "office_convert: Ubuntu Touch refusal passed through, no LibreOffice started", rc == 1 and jload(so).get("cause") == "not_on_this_platform"
           and not os.path.exists(w.soffice_log), so)

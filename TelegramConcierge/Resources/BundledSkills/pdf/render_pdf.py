@@ -121,6 +121,8 @@ def html_pdf(binary: str, html: Path, temporary: Path, paper: str) -> dict:
     global _running
     cmd = [binary, "__html-pdf", str(html), str(temporary), "--paper", paper]
     _running = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if _stopped:                      # a signal while the child was being started
+        _running.send_signal(_stopped)
     out, err = _running.communicate()
     code = _running.returncode
     _running = None
@@ -174,11 +176,13 @@ def main() -> int:
             answer = html_pdf(binary, html, temporary, args.paper)
             # Another attempt only while installing, never past the deadline,
             # never after a cancellation (checked again after the pause).
-            if answer.get("error") != "engine_installing" or _stopped or time.monotonic() + INSTALL_POLL_SECONDS > deadline:
+            if answer.get("error") != "engine_installing" or _stopped:
                 break
             pause_until = time.monotonic() + INSTALL_POLL_SECONDS
             while not _stopped and time.monotonic() < pause_until:
                 time.sleep(0.1)
+            if time.monotonic() > deadline:   # checked right before another attempt; the last answer stands
+                break
         code = answer.pop("_exit", 1)
         if _stopped:
             # A cancelled run publishes nothing, even a finished print.
@@ -186,8 +190,13 @@ def main() -> int:
             code = 128 + _stopped
         if answer.get("ok") and temporary.is_file():
             try:
+                if _stopped:              # one last check right before publication
+                    raise InterruptedError(f"stopped by signal {_stopped}")
                 os.replace(temporary, pdf)
                 answer["pdf"] = str(pdf)
+            except InterruptedError as error:
+                answer = {"ok": False, "error": "cancelled", "detail": str(error)}
+                code = 128 + (_stopped or 15)
             except OSError as error:
                 answer = {"ok": False, "error": "publish_failed",
                           "detail": f"the PDF was printed but could not replace {pdf}: {error}"}

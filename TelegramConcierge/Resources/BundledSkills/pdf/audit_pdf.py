@@ -76,6 +76,9 @@ def form_values(doc, page) -> str:
         try:
             if raw.FPDFAnnot_GetSubtype(annot) != raw.FPDF_ANNOT_WIDGET:
                 continue
+            # A hidden field is not on the page: its value is not page text.
+            if raw.FPDFAnnot_GetFlags(annot) & (raw.FPDF_ANNOT_FLAG_HIDDEN | raw.FPDF_ANNOT_FLAG_NOVIEW | raw.FPDF_ANNOT_FLAG_INVISIBLE):
+                continue
             size = raw.FPDFAnnot_GetFormFieldValue(handle, annot, None, 0)
             if size > 2:
                 buf = ctypes.create_string_buffer(size)
@@ -84,6 +87,10 @@ def form_values(doc, page) -> str:
         finally:
             raw.FPDFPage_CloseAnnot(annot)
     return " ".join(v for v in values if v)
+
+
+_MAX_STREAM = 32 * 1024 * 1024
+_MAX_SECTIONS = 256
 
 
 def _png_unpredict(data: bytes, columns: int) -> bytes:
@@ -118,11 +125,14 @@ def _stream_bytes(data: bytes, at: int) -> tuple:
     body = body[2:] if body.startswith(b"\r\n") else body[1:]
     body = body[:body.index(b"endstream")]
     if b"/FlateDecode" in head:
-        body = zlib.decompressobj().decompress(body)
+        body = zlib.decompressobj().decompress(body, _MAX_STREAM)   # bounded: never more than this
     m = re.search(rb"/Predictor\s+(\d+)", head)
     if m and int(m.group(1)) >= 10:
         cols = re.search(rb"/Columns\s+(\d+)", head)
-        body = _png_unpredict(body, int(cols.group(1)) if cols else 1)
+        columns = int(cols.group(1)) if cols else 1
+        if not 1 <= columns <= 64:
+            raise ValueError("unexpected predictor columns")
+        body = _png_unpredict(body, columns)
     return head, body
 
 
@@ -133,7 +143,7 @@ def _active_root(data: bytes) -> bytes | None:
     root = None
     off = int(list(re.finditer(rb"startxref\s+(\d+)", data))[-1].group(1))
     seen = set()
-    while off not in seen:
+    while off not in seen and len(seen) < _MAX_SECTIONS and 0 <= off < len(data):
         seen.add(off)
         if data[off:off + 4] == b"xref":
             t = data.index(b"trailer", off)
@@ -146,12 +156,17 @@ def _active_root(data: bytes) -> bytes | None:
         else:
             head, body = _stream_bytes(data, off)
             w = [int(v) for v in re.search(rb"/W\s*\[\s*(\d+)\s+(\d+)\s+(\d+)\s*\]", head).groups()]
+            if any(v > 8 for v in w) or sum(w) == 0:
+                return None
             size = int(re.search(rb"/Size\s+(\d+)", head).group(1))
             idx = re.search(rb"/Index\s*\[([\d\s]+)\]", head)
             nums = [int(v) for v in idx.group(1).split()] if idx else [0, size]
             pos, step = 0, sum(w)
-            for j in range(0, len(nums), 2):
-                for k in range(nums[j + 1]):
+            rows = len(body) // step                    # never trust the declared counts beyond the data
+            for j in range(0, len(nums) - 1, 2):
+                for k in range(min(nums[j + 1], rows)):
+                    if pos + step > len(body):
+                        break
                     f = [int.from_bytes(body[pos + sum(w[:c]):pos + sum(w[:c + 1])], "big") if w[c] else (1 if c == 0 else 0) for c in range(3)]
                     pos += step
                     if f[0] == 1:
@@ -180,6 +195,87 @@ def _active_root(data: bytes) -> bytes | None:
     return body[first + offsets[k]:first + offsets[k + 1] if k + 1 < len(offsets) else len(body)]
 
 
+def _catalog_version(body: bytes) -> tuple | None:
+    """The catalog dictionary's own top-level /Version (a name), read with PDF
+    token and nesting awareness: a /Version inside a nested dictionary, an
+    array or a string is not the catalog's."""
+    i, n = body.find(b"<<"), len(body)
+    if i < 0:
+        return None
+    i += 2
+    space, delims = b" \t\r\n\x0c\x00", b"()<>[]{}/%"
+
+    def ws(i):
+        while i < n:
+            if body[i] in space:
+                i += 1
+            elif body[i:i + 1] == b"%":
+                while i < n and body[i] not in b"\r\n":
+                    i += 1
+            else:
+                break
+        return i
+
+    def token(i):
+        j = i
+        while j < n and body[j] not in space and body[j] not in delims:
+            j += 1
+        return body[i:j], j
+
+    def value(i):                           # returns the index after one value
+        i = ws(i)
+        if body[i:i + 2] == b"<<":
+            depth, i = 1, i + 2
+            while i < n and depth:
+                if body[i:i + 2] == b"<<":
+                    depth, i = depth + 1, i + 2
+                elif body[i:i + 2] == b">>":
+                    depth, i = depth - 1, i + 2
+                elif body[i:i + 1] == b"(":
+                    i = value(i)
+                else:
+                    i += 1
+            return i
+        c = body[i:i + 1]
+        if c == b"[":
+            i += 1
+            while i < n:
+                i = ws(i)
+                if body[i:i + 1] == b"]":
+                    return i + 1
+                i = value(i)
+            return i
+        if c == b"(":
+            depth, i = 1, i + 1
+            while i < n and depth:
+                if body[i:i + 1] == b"\\":
+                    i += 2
+                    continue
+                depth += 1 if body[i:i + 1] == b"(" else -1 if body[i:i + 1] == b")" else 0
+                i += 1
+            return i
+        if c == b"<":
+            return body.find(b">", i) + 1 or n
+        if c == b"/":
+            return token(i + 1)[1]
+        tok, j = token(i)
+        m = re.match(rb"\s+\d+\s+R(?![^\s()<>\[\]{}/%])", body[j:j + 32]) if tok.isdigit() else None
+        return j + m.end() if m else max(j, i + 1)
+
+    while i < n:
+        i = ws(i)
+        if body[i:i + 2] == b">>" or body[i:i + 1] != b"/":
+            return None
+        key, i = token(i + 1)
+        i = ws(i)
+        if key == b"Version" and body[i:i + 1] == b"/":
+            name, _ = token(i + 1)
+            m = re.fullmatch(rb"(\d+)\.(\d+)", name)
+            return (int(m.group(1)), int(m.group(2))) if m else None
+        i = value(i)
+    return None
+
+
 def pdf_version(pdf: Path) -> str | None:
     """The version pdfinfo reports: the header's ("%PDF-1.7"), raised by the
     active document catalog's /Version (the catalog the newest trailer names,
@@ -192,11 +288,9 @@ def pdf_version(pdf: Path) -> str | None:
         root = _active_root(data)
     except Exception:
         root = None
-    m = re.search(rb"/Version\s*/(\d+)\.(\d+)", root or b"")
-    if m:
-        found = (int(m.group(1)), int(m.group(2)))
-        if best is None or found > best:
-            best = found
+    found = _catalog_version(root) if root else None
+    if found and (best is None or found > best):
+        best = found
     return f"{best[0]}.{best[1]}" if best else None
 
 

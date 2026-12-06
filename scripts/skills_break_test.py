@@ -26,6 +26,7 @@ BIN = ROOT / ".build" / "debug" / "briglia"
 SK = "TelegramConcierge/Resources/BundledSkills/"
 REND, DOCX, PPTX = SK + "pdf/render_pdf_pages.py", SK + "docx/render_doc_pages.py", SK + "pptx/render_doc_pages.py"
 AUDIT, RPDF, VIDEO = SK + "pdf/audit_pdf.py", SK + "pdf/render_pdf.py", SK + "video-edit/SKILL.md"
+XLSXC = SK + "xlsx/office_convert.py"
 REQ = "TelegramConcierge/Services/Skills/SkillRequirements.swift"
 PRE = "TelegramConcierge/Services/Skills/MacAppPrefetch.swift"
 BTT = "TelegramConcierge/Services/Skills/BashTools+Toolchain.swift"
@@ -57,9 +58,9 @@ MUTATIONS = [
     ("P507", "audit page size without page-tree inheritance", "[pdf] k26_inherited_cropbox.pdf: audit page size", "truth", AUDIT,
      [("        box = page.get_bbox()\n    finally:", "        box = page.get_cropbox()\n    finally:")]),
     ("P508", "the catalog /Version is ignored", "[pdf] k10_catalog_version.pdf: audit pdf_version", "truth", AUDIT,
-     [('    m = re.search(rb"/Version\\s*/(\\d+)\\.(\\d+)", root or b"")', "    m = None")]),
-    ("P508b", "/Version read from any catalog-looking text (not the active root)", "[pdf] k24_unused_catalog.pdf: audit pdf_version", "truth", AUDIT,
-     [("        root = _active_root(data)\n", "        root = data\n")]),
+     [("    found = _catalog_version(root) if root else None\n", "    found = None\n")]),
+    ("P508b", "/Version read from the last catalog-looking object (not the active root)", "[pdf] k24_unused_catalog.pdf: audit pdf_version", "truth", AUDIT,
+     [("        root = _active_root(data)\n", "        root = ([m.group(0) for m in re.finditer(rb\"<<\\s*/Type\\s*/Catalog.*?>>\", data, re.S)] or [None])[-1]\n")]),
     ("P508c", "a root inside an object stream is not followed", "[pdf] k23_compressed_root.pdf: audit pdf_version", "truth", AUDIT,
      [("                    elif f[0] == 2:", "                    elif False:")]),
     ("P509", "a damaged file gives a traceback, not one error line", "[pdf] k20_truncated.pdf: refused", "truth", REND,
@@ -78,20 +79,40 @@ MUTATIONS = [
      [("        try:\n            temporary.unlink()\n        except FileNotFoundError:\n            pass\n", "        pass\n")]),
     ("P513", "the previous PDF is deleted before rendering", "RP7", "scripts", RPDF,
      [("    deadline = time.monotonic() + INSTALL_WAIT_SECONDS\n    try:\n", "    deadline = time.monotonic() + INSTALL_WAIT_SECONDS\n    if pdf.is_file():\n        pdf.unlink()\n    try:\n")]),
-    ("P514", "the engine_installing loop ignores the deadline", "RP11", "scripts", RPDF,
-     [(" or _stopped or time.monotonic() + INSTALL_POLL_SECONDS > deadline:", " or _stopped:")]),
-    ("P514b", "another attempt after a cancellation", "RP18", "scripts", RPDF,
+    ("P514", "a retry starts although the deadline passed during the pause", "RP20", "scripts", RPDF,
+     [("            if time.monotonic() > deadline:   # checked right before another attempt; the last answer stands\n                break\n", "")]),
+    # P514b (the loop's cancellation guards removed) is retired as masked by design: the
+    # start-window check stops the extra attempt's engine at once, so its answer ends the
+    # loop. P514d removes that check alone, P514e removes both.
+    ("P514d", "a signal while the engine is being started is not passed on", "RP21", "scripts", RPDF,
+     [("    if _stopped:                      # a signal while the child was being started\n        _running.send_signal(_stopped)\n", "")]),
+    ("P514e", "another attempt after a cancellation (loop guards and start-window check removed)", "RP18", "scripts", RPDF,
      [("        while not _stopped:\n            answer = html_pdf", "        while True:\n            answer = html_pdf"),
-      ('engine_installing" or _stopped or time', 'engine_installing" or time')]),
+      ('engine_installing" or _stopped:\n                break', 'engine_installing":\n                break'),
+      ("    if _stopped:                      # a signal while the child was being started\n        _running.send_signal(_stopped)\n", "")]),
+    ("P514c", "the conversion block retries although the deadline passed during the pause", "OC8", "scripts", XLSXC,
+     [("            if time.monotonic() > deadline:   # checked right before another attempt\n                break\n", "")]),
     ("P515", "signals are not forwarded to the engine", "RP15", "scripts", RPDF,
      [("    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):\n        signal.signal(sig, _forward)\n", "")]),
     ("P516", "the remote-resource pre-scan is dropped", "RP4", "scripts", RPDF,
      [("    remote = remote_references(html)\n", "    remote = []\n")]),
     # The conversion block (docx copy) and the scanner's own checks.
     ("P517", "a script starts LibreOffice itself", "RD4-docx", "scripts", DOCX,
-     [('        proc = subprocess.Popen([binary, "__office-convert",', '        import shutil as _s\n        proc = subprocess.Popen([_s.which("soffice") or binary, "__office-convert",')]),
-    ("P517b", "the conversion block does not pass signals on", "RD7", "scripts", DOCX,
-     [("    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):\n        signal.signal(sig, _office_signal)\n", "")]),
+     [('            proc = subprocess.Popen([binary, "__office-convert",', '            import shutil as _s\n            proc = subprocess.Popen([_s.which("soffice") or binary, "__office-convert",')]),
+    ("P517b", "the conversion block installs no signal handlers", "RD9", "scripts", DOCX,
+     [("    previous = {sig: signal.signal(sig, _office_signal) for sig in signals}\n", "    previous = {}\n")]),
+    ("P517h", "a signal while __office-convert is being started is not passed on", "OC9", "scripts", XLSXC,
+     [('            if _office_state["stopped"]:          # a signal while the child was being started\n                proc.send_signal(_office_state["stopped"])\n', "")]),
+    ("P517c", "a signal is recorded but not passed to the running __office-convert", "OC7", "scripts", XLSXC,
+     [("    if proc is not None and proc.poll() is None:\n        proc.send_signal(signum)\n", "    pass\n")]),
+    ("P517d", "page rendering after the conversion ignores signals", "RD8", "scripts", DOCX,
+     [("        with stop_on_signal():\n", "        if True:\n")]),
+    ("P517e", "the conversion's handlers are not restored afterwards", "RD8", "scripts", DOCX,
+     [("    finally:\n        for sig, handler in previous.items():\n            signal.signal(sig, handler)\n", "    finally:\n        pass\n")]),
+    ("P517f", "hidden form fields count as page text", "[pdf] k28_hidden_field.pdf: audit text characters 0", "truth", AUDIT,
+     [("            if raw.FPDFAnnot_GetFlags(annot) & (raw.FPDF_ANNOT_FLAG_HIDDEN", "            if False and raw.FPDFAnnot_GetFlags(annot) & (raw.FPDF_ANNOT_FLAG_HIDDEN")]),
+    ("P517g", "/Version found anywhere in the catalog text (strings, nested dictionaries)", "[pdf] k27_nested_version_text.pdf: audit pdf_version", "truth", AUDIT,
+     [("    found = _catalog_version(root) if root else None\n", "    m = re.search(rb\"/Version\\s*/(\\d+)\\.(\\d+)\", root or b\"\")\n    found = (int(m.group(1)), int(m.group(2))) if m else None\n")]),
     ("P519", "PyMuPDF reintroduced in the legacy requirements", "S1", "scan", LEGACY_IN,
      [("pypdfium2\n", "pypdfium2\npymupdf<2\n")]),
     ("P520", "the render_doc_pages.py copies diverge", "S3", "scan", PPTX,
@@ -160,6 +181,14 @@ MUTATIONS = [
      [("            guard seen.insert(canonical(pieces[0])).inserted else", "            guard seen.insert(pieces[0]).inserted else")]),
     ("P551", "a missing dependency is reported under the declared requirement", "SR75", "swift:doctor", TCS,
      [("            if row.kind != \"app\", let dep = component(row.id) {", "            if row.kind == \"never\", let dep = component(row.id) {")]),
+    ("P556", "a fresh load after a failed attempt keeps the older stamp", "SR69i", "swift:macapp", PRE,
+     [("        lock.lock(); pending[app] = max(pending[app] ?? stamp, stamp); lock.unlock()", "        lock.lock(); if pending[app] == nil { pending[app] = stamp }; lock.unlock()")]),
+    ("P557", "a pass removes a newer load's entry", "SR69k", "swift:macapp", PRE,
+     [("        lock.lock(); if pending[app] == stamp { pending[app] = nil }; lock.unlock()", "        lock.lock(); pending[app] = nil; lock.unlock()")]),
+    ("P558", "a skill load sends a model request", "SR117", "swift:entry", "TelegramConcierge/Services/ToolExecutor.swift",
+     [("        let result = skillBody(skill)\n", "        let result = skillBody(skill)\n        if let p = ProviderProfiles.activeProfile(), let e = ProviderProfiles.configuredEndpoint(p), let u = URL(string: e + \"/chat/completions\") {\n            var q = URLRequest(url: u); q.httpMethod = \"POST\"; q.timeoutInterval = 2; _ = try? await URLSession(configuration: .ephemeral).data(for: q)\n        }\n")]),
+    ("P559", "scripts on the earlier release's venv lose the bridge line", "SR118", "swift:entry", REND,
+     [("            \"Briglia's Python is still being set up: run `briglia-toolchain wait python`, then run this again.\"", "            \"Python packages missing\"")]),
 ]
 
 
@@ -176,7 +205,8 @@ def run_witness(kind, py):
         group = kind.split(":", 1)[1]
         with tempfile.TemporaryDirectory() as tmp:
             env.update(HOME=tmp, XDG_CONFIG_HOME=f"{tmp}/c", XDG_DATA_HOME=f"{tmp}/d")
-            p = subprocess.run([str(BIN), "__skills-requires-selftest", "--only", group], capture_output=True, text=True, env=env, timeout=900)
+            p = subprocess.run([str(BIN), "__skills-requires-selftest", "--only", group, "--real-python", py],
+                               capture_output=True, text=True, env=env, timeout=900)
             return p.returncode, p.stdout + p.stderr
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=900)
