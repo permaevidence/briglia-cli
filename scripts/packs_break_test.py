@@ -561,8 +561,8 @@ MUTATIONS = [
     ("P320", "`python3 -m pip` not treated as a package change", "TV44", "m2b python env changes", PUE,
      [("        isPip(command) || module(args) == \"pip\"", "        isPip(command)")]),
     ("P321", "a rebuild ignores running package changes", "TV45", "m2b python env changes", PUE,
-     [("        guard let change = UserEnvLock.take(changeLockFile, exclusive: true) else { return .busy }",
-       "        guard let change = UserEnvLock.take(stateFile.deletingLastPathComponent().appendingPathComponent(\".unrelated.lock\"), exclusive: true) else { return .busy }")]),
+     [("        // No package change runs from here until the switch (round 1, R1).\n        guard let change = UserEnvLock.take(changeLockFile, exclusive: true) else { return .busy }",
+       "        // No package change runs from here until the switch (round 1, R1).\n        guard let change = UserEnvLock.take(stateFile.deletingLastPathComponent().appendingPathComponent(\".unrelated.lock\"), exclusive: true) else { return .busy }")]),
     ("P322", "a change that bypassed the lock is switched anyway", "TV46", "m2b python env changes", PUE,
      [("            guard userLayer(cur.dir) == reqs else {", "            guard true else {")]),
     ("P323", "an old base admitted on its lock file alone", "TV47", "m2b python env changes", PUE,
@@ -574,6 +574,18 @@ MUTATIONS = [
      [("        if !force, oldUsable, let s = loadState(),", "        if !force, let s = loadState(),")]),
     ("P326", "VCS installs lose their scheme, commit and subdirectory", "TV2", "m2b python env units", PUE,
      [("        if let vcs = o[\"vcs_info\"] as? [String: Any],", "        if false, let vcs = o[\"vcs_info\"] as? [String: Any],")]),
+    # --- M2b round 2 ---
+    ("P327", "a rebuild leaves base-supplied user packages out of the environment", "TV50", "m2b python env late", PUE,
+     [("\"--no-deps\", \"--force-reinstall\", \"--progress-bar\"", "\"--no-deps\", \"--progress-bar\"")]),
+    ("P328", "the layer read at the switch is not recorded", "TV50", "m2b python env late", PUE,
+     [("            env.info.migrated = reqs\n", "")]),
+    ("P329", "late changes in the previous environment are never applied", "TV51", "m2b python env late", PUE,
+     [("        let late = oldLayer.filter { !migrated.contains($0) }", "        let late = oldLayer.filter { _ in false }")]),
+    ("P330", "a late change is retried (and named) every time", "TV51b", "m2b python env late", PUE,
+     [("        cur.info.migrated = migrated.filter { !gone.contains($0) } + late", "        cur.info.migrated = migrated.filter { !gone.contains($0) }")]),
+    ("P331", "removal while a rebuild runs reports nothing to remove", "TV52", "m2b python env late", PUE,
+     [("        guard let lock = UserEnvLock.take(lockFile, exclusive: true, timeout: 10) else { return ([], [], true) }",
+       "        guard let lock = UserEnvLock.take(lockFile, exclusive: true, timeout: 10) else { return ([], [], false) }")]),
 ]
 
 
