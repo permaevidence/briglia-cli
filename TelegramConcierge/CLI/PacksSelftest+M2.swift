@@ -50,6 +50,14 @@ extension PacksHarness {
         fi
         echo "No broken requirements found."
         exit 0 ;;
+      "-m pip check")
+        # The base of a venv run: dep-2 marks a pack generation whose `dep` breaks `app` (M2b round 3).
+        base=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+        if [ -e "$base/dep-2" ] && ls -d "$here"/lib/python3.14/site-packages/app-*.dist-info >/dev/null 2>&1; then
+          echo "app 1.0 has requirement dep<2, but you have dep 2.0."; exit 1
+        fi
+        echo "No broken requirements found."
+        exit 0 ;;
       "-m pip uninstall")
         shift 3
         for a in "$@"; do case "$a" in -*) ;; *) rm -rf "$here/lib/python3.14/site-packages/$a"-*.dist-info;; esac; done
@@ -71,7 +79,7 @@ extension PacksHarness {
           n=${r%%==*}; v=${r#*==}; [ "$v" = "$r" ] && v=1.0
           # zbumper's install replaces foo (a dependency moving on, M2b R5).
           [ "$n" = "zbumper" ] && rm -rf "$sp"/foo-*.dist-info && mkdir -p "$sp/foo-9.9.dist-info" && printf 'Name: foo\nVersion: 9.9\n\n' > "$sp/foo-9.9.dist-info/METADATA"
-          [ "$n" = "foo" ] && rm -rf "$sp"/foo-*.dist-info
+          rm -rf "$sp/$n"-*.dist-info          # like pip: the installed version goes first
           mkdir -p "$sp/$n-$v.dist-info"
           printf 'Metadata-Version: 2.1\nName: %s\nVersion: %s\n\n' "$n" "$v" > "$sp/$n-$v.dist-info/METADATA"
         done
