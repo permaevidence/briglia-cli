@@ -1,7 +1,22 @@
 #!/usr/bin/env python3
 """Briglia CLI smoke test — runs on macOS and Linux (CI runs both).
 
-Usage: python3 scripts/smoke_test.py [path/to/briglia]
+Usage: python3 scripts/smoke_test.py [path/to/briglia] [--mode all|release|nightly-live]
+           [--platform linux|macos] [--shard K/N] [--timings] [--report FILE]
+
+Sections (CI_PUBLIC_ONLY_PLAN §6): the checks are grouped into named section
+functions, run in source order. Every run starts with the preamble (--version,
+doctor, the storage-root refusals) and ends with the epilogue (the two global
+preference-domain checks). `--mode all` (the default for local runs; `--all`
+is an alias) runs every section in one process, as before. CI always passes
+--mode: `release` excludes the `playwright-live` section by name (it runs in
+the nightly workflow), and with `--shard K/N` runs only the sections that
+scripts/fixtures/smoke-shards.json maps to shard K of the platform;
+`nightly-live` runs only `playwright-live`, where missing node/npm is a
+failure. `--report FILE` writes a JSON report (sections with start/end
+markers, every check label and outcome, permitted skips, a completion
+marker) that the `smoke-coverage` CI job checks; `--timings` prints one
+`[smoke-section] NAME SECONDS` line per section.
 
 Checks, in order:
   1. `briglia --version` prints the version string
@@ -51,7 +66,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-ADA = sys.argv[1] if len(sys.argv) > 1 else ".build/debug/briglia"
+ADA = ".build/debug/briglia"  # set by main() from the command line
 # Preference-domain isolation (macOS): `UserDefaults.standard` follows the
 # EXECUTABLE NAME, and cfprefsd serves a binary named `briglia` the real
 # install's domain whatever HOME/XDG/CFFIXED_USER_HOME say. Every binary the
@@ -60,6 +75,10 @@ ADA = sys.argv[1] if len(sys.argv) > 1 else ".build/debug/briglia"
 # tarballs keep their `briglia` entry (the upgrade swaps into whatever path
 # the running binary has).
 SMOKE_EXE = "briglia-smoke"
+# A second concurrent run on one machine (the inventory test's selection
+# control) may pick its own name, which must still start with briglia-smoke.
+if re.fullmatch(r"briglia-smoke(-[a-z0-9]+)+", os.environ.get("BRIGLIA_SMOKE_EXE", "")):
+    SMOKE_EXE = os.environ["BRIGLIA_SMOKE_EXE"]
 # Repo root for selftests that scan the source tree (midturn invariant scan).
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -79,14 +98,41 @@ MOCK_REPLY = "Hello from the mock model! Smoke test says hi."
 passed = 0
 failed = 0
 
+# Lines of a failed selftest's output that name the failing check (✖ rows,
+# FAIL rows, a traceback). A check's detail keeps only the END of the
+# output, so without this the actual failing line could be cut off (0.2.74
+# public CI: Playwright 3.2 was only findable by searching the job log).
+_FAILING_LINE = re.compile(r"^\s*(\u2716|\u2717|FAIL\b|FAILED\b|NOT CAUGHT|Traceback\b)")
+_last_failing_lines = []
+_failed_checks = []
+
+
+def _failing_lines(text):
+    out = []
+    for line in (text or "").splitlines():
+        if _FAILING_LINE.match(line) and not line.startswith("FAILED SELFTEST "):
+            out.append(line.rstrip()[:400])
+    return out[:40]
+
 
 def check(label, ok, detail=""):
-    global passed, failed
+    global passed, failed, _last_failing_lines
     print(f"  {'PASS' if ok else 'FAIL'}  {label}" + (f" — {detail}" if detail and not ok else ""))
+    lines = []
     if ok:
         passed += 1
     else:
         failed += 1
+        lines = _last_failing_lines or _failing_lines(detail if isinstance(detail, str) else "")
+        if lines:
+            print("        failing lines:")
+            for line in lines:
+                print("          " + line)
+        _failed_checks.append({"label": label, "section": _current["name"] if _current else None,
+                               "failing_lines": lines})
+    _last_failing_lines = []
+    if _current is not None:
+        _current["checks"].append({"label": label, "outcome": "PASS" if ok else "FAIL"})
 
 
 def pid_exists(pid):
@@ -103,11 +149,15 @@ def pid_exists(pid):
 def run_selftest(*args, **kwargs):
     """Retain the complete failed suite in CI logs, including timeout output."""
     def emit(stdout, stderr):
+        global _last_failing_lines
+        found = []
         for name, value in (("stdout", stdout), ("stderr", stderr)):
             if isinstance(value, bytes):
                 value = value.decode("utf-8", errors="replace")
             if value:
                 print("\nFAILED SELFTEST " + name + ":\n" + value, flush=True)
+                found += _failing_lines(value)
+        _last_failing_lines = found[:40]
     try:
         result = subprocess.run(*args, **kwargs)
     except subprocess.TimeoutExpired as exc:
@@ -295,8 +345,45 @@ def _purge_smoke_prefs_domain():
         time.sleep(1)
 
 
-def main():
-    global ADA
+# ---------------------------------------------------------------------------
+# Sections, shards and the report (CI_PUBLIC_ONLY_PLAN §6)
+# ---------------------------------------------------------------------------
+
+SHARD_MAP_PATH = os.path.join(REPO_ROOT, "scripts", "fixtures", "smoke-shards.json")
+SECTIONS = []          # (name, function) in source order, filled by @section
+MODE = "all"           # set by main()
+PLATFORM = "macos" if sys.platform == "darwin" else "linux"
+_current = None        # the report record of the part (preamble/section/epilogue) running now
+_parts = []            # every part's record, in run order
+
+
+def section(name):
+    def register(fn):
+        if any(n == name for n, _ in SECTIONS):
+            raise RuntimeError(f"duplicate smoke section {name!r}")
+        SECTIONS.append((name, fn))
+        return fn
+    return register
+
+
+def permitted_skip(reason, labels):
+    """A check that this run may legitimately not execute, with a reason id
+    from the closed list in smoke-shards.json (`permitted_skips`). The
+    smoke-coverage job accepts it only for the mode/platform/section/labels
+    listed there."""
+    for label in labels:
+        print(f"  ·     {label} — skipped ({reason})")
+        if _current is not None:
+            _current["skips"].append({"reason": reason, "label": label})
+
+
+# The preamble runs in every shard and every mode (CI_PUBLIC_ONLY_PLAN §6.1).
+real_prefs_before = None
+smoke_started_at = None
+
+
+def _preamble():
+    global ADA, real_prefs_before, smoke_started_at
     real_prefs_before = _real_prefs_snapshot()
     ADA = _smoke_executable(ADA)
     print(f"Briglia binary: {ADA}")
@@ -362,11 +449,17 @@ def main():
                   f"rc={result.returncode} out={(result.stdout + result.stderr)[-500:]!r}")
         os.remove(link_root)
 
+
+@section("media")
+def _section_media():
     # 3. media pipeline
     result = run_selftest([ADA, "media-selftest"], capture_output=True, text=True, timeout=300)
     check("media-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-800:])
 
+
+@section("bash-pipeline")
+def _section_bash_pipeline():
     # 3b. streaming bash output pipeline: pipe back-pressure, orphan writers,
     # split UTF-8/secrets, spill integrity, timeouts. The 300s ceiling is
     # generous — the suite itself proves the deadlock fix by finishing in
@@ -383,6 +476,9 @@ def main():
         check("bash-pipeline-selftest", False,
               "TIMEOUT after 300s; partial output:\n" + partial[-1500:])
 
+
+@section("bash-flood")
+def _section_bash_flood():
     # 3b1. background output floods (2026-10-08 field hang): a 70MB
     # newline-free line made v0.2.50's line splitter quadratic and wedged
     # bash_manage(output) for over an hour. Each row must settle and answer
@@ -397,6 +493,9 @@ def main():
         check("bash-flood-selftest", False,
               "TIMEOUT after 600s; partial output:\n" + partial[-1500:])
 
+
+@section("bash-golden")
+def _section_bash_golden():
     # 3b2. bash payload goldens (BASH_V2_PLAN Phase 0): the exact JSON
     # contract of every bash/bash_manage response — key sets, sorted order,
     # static values — frozen before the managed-jobs lifecycle refactor.
@@ -411,6 +510,9 @@ def main():
         check("bash-golden-selftest", False,
               "TIMEOUT after 240s; partial output:\n" + partial[-1500:])
 
+
+@section("bash-jobs")
+def _section_bash_jobs():
     # 3b3. managed bash jobs v2 machinery: completion-acknowledgement
     # receipts (settle → receipt → durable-save-gated withdrawal, stale-UUID
     # safety, idempotence) and receipt exclusion from persisted/encoded JSON.
@@ -418,6 +520,9 @@ def main():
     check("bash-jobs-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-1500:])
 
+
+@section("trigger")
+def _section_trigger():
     # 3c. external-trigger watcher pipeline: spool intake, leading-edge fire,
     # cooldown queueing, trailing batch, orphan/delete cleanup, batch capping.
     # Self-isolates into a temp XDG_DATA_HOME and shortens the cooldown to 2s.
@@ -425,6 +530,9 @@ def main():
     check("trigger-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-1500:])
 
+
+@section("phonelink-probe")
+def _section_phonelink_probe():
     # Phone channel stage S0 (build proof): swift-nio, swift-nio-ssl and
     # secp256k1 (through BrigliaLink) link into this binary and run here.
     # No outside connection: published test vectors, a TLS client context
@@ -448,6 +556,9 @@ def main():
               result.returncode == 0 and not created,
               f"exit {result.returncode}; created: {created[:8]}")
 
+
+@section("phonelink-crypto")
+def _section_phonelink_crypto():
     # Phone channel stage S2 (BrigliaLink crypto): the official BIP-340 and
     # NIP-44 vectors, the RFC 8439 ChaCha20 vectors, the NIPs' worked
     # examples and the second implementation's messages. The checks live in
@@ -470,6 +581,9 @@ def main():
         check("phonelink-selftest creates nothing with coordination active", not created,
               f"created: {created[:8]}")
 
+
+@section("phone-transport")
+def _section_phone_transport():
     # Phone channel stage S4 (relay transport): the WebSocket client, the
     # relay set, both ends of the link and `briglia __phone-sim` over
     # loopback sockets, against fake relay servers in this process. It dials
@@ -499,6 +613,9 @@ def main():
                   result.returncode == 2 and not result.stdout and not os.path.exists(os.path.join(roots, "sim")),
                   f"exit {result.returncode}: {(result.stdout + result.stderr).strip()[-200:]}")
 
+
+@section("secretstore")
+def _section_secretstore():
     # 3c1a. secret store cross-process durability (field incident
     # 2026-08-29): a warm-cached writer must not revert another process's
     # keys, keys saved externally must be visible without restart, and the
@@ -507,6 +624,9 @@ def main():
     check("secretstore-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-1500:])
 
+
+@section("release-signing")
+def _section_release_signing():
     # 3c1a2. signed release channel (RELEASE_SIGNING_PLAN §11): RFC 8032
     # vectors, envelope/domain/manifest strictness, anti-rollback decisions,
     # trust store, bounded streaming downloads, OpenSSL↔Swift interop
@@ -516,6 +636,9 @@ def main():
     check("release-signing-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-1500:])
 
+
+@section("publisher")
+def _section_publisher():
     # 3c1a3. publisher fault-injection battery (RELEASE_SIGNING_PLAN §11.3):
     # the real check-supersession / publish-release / verify-public-release
     # scripts against a fake Releases API + download host
@@ -527,6 +650,9 @@ def main():
     check("publisher-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-1500:])
 
+
+@section("sign-attempt-guard")
+def _section_sign_attempt_guard():
     # 3c1a4. the signing job signs only in run attempt 1 (RELEASE_RUNBOOKS
     # §2a): the guard is the first step, before checkout and any secret,
     # behaves for attempts 1/2/3/…, and 16 deliberate breaks are rejected.
@@ -535,6 +661,9 @@ def main():
     check("sign-attempt-guard", result.returncode == 0,
           (result.stdout + result.stderr)[-1500:])
 
+
+@section("pin-gate-tag-fetch")
+def _section_pin_gate_tag_fetch():
     # 3c1a5. the authorize job reads the promoter's REAL annotated tag even
     # though actions/checkout clobbers refs/tags/<tag> with a lightweight ref
     # (v0.2.63 run 40426023973): local bare-repo model of checkout's fetches,
@@ -544,6 +673,9 @@ def main():
     check("pin-gate-tag-fetch", result.returncode == 0,
           (result.stdout + result.stderr)[-1500:])
 
+
+@section("pin-gate-token")
+def _section_pin_gate_token():
     # 3c1a6. the pin gate's GitHub advisory lookups run with this run's own
     # github.token in both the authorize precheck and the sign job (v0.2.68
     # burned on an anonymous HTTP 403): each gate command runs with only its
@@ -553,12 +685,18 @@ def main():
     check("pin-gate-token", result.returncode == 0,
           (result.stdout + result.stderr)[-1500:])
 
+
+@section("toolchain")
+def _section_toolchain():
     # 3c1b. userdata toolchain installer: fake-apt/dpkg-backed prefix
     # install, alternatives-aware wrappers, probe enforcement, cleanup.
     result = run_selftest([ADA, "__toolchain-selftest"], capture_output=True, text=True, timeout=600)
     check("toolchain-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-1500:])
 
+
+@section("migration")
+def _section_migration():
     # 3c1c. identity-migration engine (RENAME_PLAN Stage 3): journaled
     # capture/move/fixups/commit transaction with typed preimages and
     # parking, real crash injection after every destructive sub-step,
@@ -571,6 +709,9 @@ def main():
     check("migration-selftest", result.returncode == 0,
           (failed_lines[:6000] + "\n---\n" if failed_lines else "") + combined[-1500:])
 
+
+@section("watcher-triage")
+def _section_watcher_triage():
     # 3c2. watcher triage machinery (WATCHER_TRIAGE_PLAN phase 0-4
     # deterministic layers): durable fire-outbox produce/verdict/ack and
     # crash-window dedup against the spool, per-batch verdict parsing,
@@ -581,6 +722,9 @@ def main():
     check("watcher-triage-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-1500:])
 
+
+@section("lanes")
+def _section_lanes():
     # 3c3. cheap subagent model lanes (/subagentmodels): per-provider
     # storage, hint resolution, dynamic Agent-tool enum, the loud unset-lane
     # gate, watcher triage_model round-trips, FireRecord lane snapshots and
@@ -590,6 +734,9 @@ def main():
     check("lane-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-1500:])
 
+
+@section("provider")
+def _section_provider():
     # 3c4. main-agent provider profiles (/provider): legacy-install
     # migration into per-provider profiles, activation slot copies,
     # per-profile vision restore, /model + /effort mirrors, the loud
@@ -599,6 +746,9 @@ def main():
     check("provider-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-1500:])
 
+
+@section("fstools")
+def _section_fstools():
     # 3c5. Filesystem tool JSON fidelity: tool results show file content with
     # plain slashes (no Foundation \/ escaping the model would copy into
     # old_string), the escape-mismatch hint covers \/, and the read-before-edit
@@ -607,6 +757,9 @@ def main():
     check("fstools-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-1500:])
 
+
+@section("midturn")
+def _section_midturn():
     # 3c5-bis. Typed mid-turn annotation hardening (MIDTURN_NONCE_PLAN v2):
     # nonce/validator/neutralizer/renderer goldens, provider wire text,
     # persistence round-trips, adversarial fixtures, fail-closed paths, and
@@ -616,6 +769,9 @@ def main():
     check("midturn-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-1500:])
 
+
+@section("midturn-wake")
+def _section_midturn_wake():
     # 3c5-ter. Mid-turn early wake (release 1a): wake center, suppression,
     # bash detach, forced test setting, /stop dispositions and marker, crash
     # records and restart reconciliation, typed settlement evidence, snapshot
@@ -626,6 +782,9 @@ def main():
     check("midturn-wake-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-2500:])
 
+
+@section("midturn-roundresult")
+def _section_midturn_roundresult():
     # 3c5-quater. Mid-turn round delivery: a background bash job or
     # background/moved subagent that finishes during a turn is appended to
     # that round's last tool result (ordinary tool output), acknowledged only
@@ -637,6 +796,9 @@ def main():
     check("midturn-roundresult-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-2500:])
 
+
+@section("image-rejection")
+def _section_image_rejection():
     # 3c5-quater-bis. Rejected/unsupported images: the image classifier
     # (supported formats pass byte-identical without any toolchain, other
     # formats are converted or refused with an honest reason), the provider
@@ -649,6 +811,9 @@ def main():
     check("image-rejection-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-2500:])
 
+
+@section("image-orientation")
+def _section_image_orientation():
     # 3c5-quater-bis-bis. EXIF orientation: converted (HEIC/TIFF, …) and
     # resized images come out upright and untagged for orientations 2–8
     # (rotations and mirrors), absent/1 keep the v0.2.52 bytes exactly,
@@ -659,6 +824,9 @@ def main():
     check("image-orientation-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-2500:])
 
+
+@section("reminders-load")
+def _section_reminders_load():
     # 3c5-quater-bis-ter. reminders.json loads per entry (one bad row no
     # longer drops all of them), is never overwritten before it was loaded or
     # preserved byte-exact, and missing-argument tool errors name the keys
@@ -669,6 +837,9 @@ def main():
     check("reminders-load-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-2500:])
 
+
+@section("profile-isolation")
+def _section_profile_isolation():
     # 3c5-quater-bis-quater. Assistant profiles, stage 1 (MULTI_ASSISTANT_PLAN
     # v5 §3, §5): bootstrap rules, hidden switch, per-profile roots, suites,
     # landing and spill, default byte-for-byte unchanged three ways, two
@@ -679,6 +850,10 @@ def main():
                           text=True, timeout=600)
     check("profile-isolation-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-2500:])
+
+
+@section("multi-assistant")
+def _section_multi_assistant():
     # Assistant profiles, stage 2 (MULTI_ASSISTANT_PLAN §4.3, §4.4, §5.6,
     # §5.7, §6, §25): member leases and the entry protocol, identity
     # transactions, remove/stop, the upgrade barrier with real headless
@@ -688,6 +863,10 @@ def main():
                           text=True, timeout=1800)
     check("multi-assistant-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-2500:])
+
+
+@section("stage4")
+def _section_stage4():
     # Assistant profiles, stage 4: assistant names, provisional create,
     # managed bots (claim, rotation, hold), the menu Assistants page and the
     # supervisor re-arm. Re-execs itself in a private scratch home.
@@ -695,6 +874,10 @@ def main():
                           text=True, timeout=900)
     check("stage4-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-2500:])
+
+
+@section("prefs-lint")
+def _section_prefs_lint():
     # Every production preferences access goes through Prefs (one suite per
     # assistant); the lint also proves it catches planted violations.
     for args in ([], ["--self-test"]):
@@ -702,6 +885,10 @@ def main():
                                 capture_output=True, text=True, timeout=60)
         check("prefs-lint" + (" self-test" if args else ""), result.returncode == 0,
               (result.stdout + result.stderr)[-1500:])
+
+
+@section("tool-argument-hints")
+def _section_tool_argument_hints():
     # Every ToolArgumentHint table prefix must still occur verbatim in the
     # sources (drift would silently disable the hint for that message).
     src_root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "TelegramConcierge")
@@ -720,6 +907,9 @@ def main():
     check("tool-argument-hint table prefixes occur in sources", len(prefixes) >= 30 and not missing,
           "missing: " + "; ".join(missing))
 
+
+@section("telegram-audio")
+def _section_telegram_audio():
     # 3c5-quater-ter. Telegram audio files and video notes arrive as files
     # (never auto-transcribed; 20 MB Bot API limit), malformed fields and
     # unreadable kinds get a visible reply (deduplicated), and the voice-note
@@ -731,6 +921,9 @@ def main():
     check("telegram-audio-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-2500:])
 
+
+@section("inbound-adapter")
+def _section_inbound_adapter():
     # 3c5-quater-ter-bis. The inbound adapter (phone channel stage S1): the
     # transport-neutral core (outcomes, callback points, "nothing starts
     # before the carrier is saved" on and off, no Telegram request from the
@@ -741,6 +934,9 @@ def main():
     check("inbound-adapter-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-2500:])
 
+
+@section("phone-channel")
+def _section_phone_channel():
     # 3c5-quater-ter-ter. The phone as a channel inside the assistant (phone
     # channel stage S5a): the production host of the link over real files
     # and loopback relays, the real manager and the S1 core, and the
@@ -757,6 +953,9 @@ def main():
           and result.stdout.count("phone channel checks passed") == 6,
           ("\n".join(bad_lines[:6]) or (result.stdout + result.stderr).strip()[-600:]))
 
+
+@section("phone-deleteuserdata")
+def _section_phone_deleteuserdata():
     # 3c5-quater-ter-quater. /deleteuserdata with a paired phone, its process
     # really killed (SIGKILL) at the commit point of the phone link's wipe
     # generation, before the first deletion; a second process over the same
@@ -775,6 +974,9 @@ def main():
           and "All 2 phone channel checks passed" in result.stdout,
           ("\n".join(bad_lines[:6]) or (result.stdout + result.stderr).strip()[-600:]))
 
+
+@section("status-spend")
+def _section_status_spend():
     # 3c5-quater-quater. /status never lists unknown-charge incidents; one
     # "Paid work paused" line only with a spending limit while paid work is
     # paused; /spend keeps the full list. Private scratch home.
@@ -783,6 +985,9 @@ def main():
     check("status-spend-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-2500:])
 
+
+@section("cache-prefix")
+def _section_cache_prefix():
     # 3c5-quater-quinquies. Cache diagnosis Step 0: real main-agent request
     # bodies of long scripted sessions (both protocols) keep their prefix
     # (system text, tools in order, settings, items by position) between
@@ -795,6 +1000,9 @@ def main():
     check("cache-prefix-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-2500:])
 
+
+@section("persona-snapshot")
+def _section_persona_snapshot():
     # 3c5-quater-sexies. Persona snapshot: one persona (names + profile) per
     # main turn and per subagent run. Mid-turn profile writes (background
     # archive fact extraction, profile maintenance, a direct store write)
@@ -808,6 +1016,9 @@ def main():
     check("persona-snapshot-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-2500:])
 
+
+@section("ambient-status")
+def _section_ambient_status():
     # 3c5-quater-septies. Ambient status tail: hardened rendering (quoted,
     # redacted, control/bidi/zero-width stripped, character and byte caps,
     # 20 rows per section), system role only on known OpenAI-family routes
@@ -819,6 +1030,9 @@ def main():
     check("ambient-status-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-2500:])
 
+
+@section("cache-boundary")
+def _section_cache_boundary():
     # 3c5-quater-octies. Cache-boundary continuity of consecutive real
     # requests per route class: only trailing system items are replaced on
     # OpenAI-family routes while background work runs; other routes keep
@@ -828,6 +1042,9 @@ def main():
     check("cache-boundary-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-2500:])
 
+
+@section("stop-visibility")
+def _section_stop_visibility():
     # 3c5-quinquies. /stop visibility: an honest reply when the stopped
     # request is still finishing (archive wait, hung helper), run-scoped
     # attribution, one ordered completion notice per stopped request (own
@@ -840,6 +1057,9 @@ def main():
     check("stop-visibility-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-2500:])
 
+
+@section("background-archive")
+def _section_background_archive():
     # 3c5-sexies. Background archiving: the turn does not wait for the
     # archive job; the new summary and the removal land at the next turn
     # boundary after checked, no-model reconciliation (in-process and
@@ -853,15 +1073,24 @@ def main():
     check("background-archive-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-2500:])
 
+
+@section("prune-archive")
+def _section_prune_archive():
     result = run_selftest([ADA, "__prune-archive-selftest"], capture_output=True, text=True, timeout=120)
     check("prune archive selftest", result.returncode == 0, (result.stdout + result.stderr)[-1500:])
 
+
+@section("summary-bounds")
+def _section_summary_bounds():
     # Compaction-summary bounds: 65,536-byte limit on both enforcement sites,
     # cut-off replies rejected at decode (both transports), specific failure
     # reasons, summary allowance, older-binary tolerance. Pure, no storage.
     result = run_selftest([ADA, "__summary-bounds-selftest"], capture_output=True, text=True, timeout=120)
     check("summary bounds selftest", result.returncode == 0, (result.stdout + result.stderr)[-1500:])
 
+
+@section("archive-full-chunk")
+def _section_archive_full_chunk():
     # Archive summaries and user-fact extraction see the FULL chunk: real
     # archiveMessages + consolidation against a loopback fixture, sentinels
     # past the former 100,000-character cut. Re-executes itself in a private
@@ -869,6 +1098,9 @@ def main():
     result = run_selftest([os.path.abspath(ADA), "__archive-full-chunk-selftest"], capture_output=True, text=True, timeout=180)
     check("archive full-chunk selftest", result.returncode == 0, (result.stdout + result.stderr)[-1500:])
 
+
+@section("user-context-maintenance")
+def _section_user_context_maintenance():
     # User-profile maintenance with edit operations: numbered facts, drop /
     # edit / add applied deterministically, retired facts kept word for word,
     # 40k/30k soft threshold, one-time cleanup, budgets counted at the
@@ -879,6 +1111,9 @@ def main():
     result = run_selftest([os.path.abspath(ADA), "__user-context-maintenance-selftest"], capture_output=True, text=True, timeout=900)
     check("user-context maintenance selftest", result.returncode == 0, (result.stdout + result.stderr)[-2500:])
 
+
+@section("prune-retention")
+def _section_prune_retention():
     # Past-turn summary retention (Part B): by default the newest 10 (3 before 0.2.71)
     # prune-summary anchors are shown in full, older ones as a deterministic
     # one-line snapshot pointer (300-scalar budget, recorded coverage, approx.
@@ -889,6 +1124,9 @@ def main():
     result = run_selftest([os.path.abspath(ADA), "__prune-retention-selftest"], capture_output=True, text=True, timeout=900)
     check("prune retention selftest", result.returncode == 0, (result.stdout + result.stderr)[-2500:])
 
+
+@section("keep-summaries")
+def _section_keep_summaries():
     # /keepsummaries: render-time composition (newest N in full), one view
     # per request, measurement keys, commit-time pointers, the one-time exact
     # restore of 0.2.48–0.2.57 pointers and the bounded idle pass. Private
@@ -896,6 +1134,9 @@ def main():
     result = run_selftest([os.path.abspath(ADA), "__keep-summaries-selftest"], capture_output=True, text=True, timeout=1200)
     check("keep-summaries selftest", result.returncode == 0, (result.stdout + result.stderr)[-2500:])
 
+
+@section("diff-pipe")
+def _section_diff_pipe():
     # File-tool diff pipe deadlock: full rewrites (~80 KB and >1 MB) through
     # the real write_file / edit_file / apply_patch paths return with a capped
     # diff, small diffs unchanged, a stuck diff is killed and reaped at the
@@ -904,6 +1145,9 @@ def main():
     result = run_selftest([os.path.abspath(ADA), "__diff-pipe-selftest"], capture_output=True, text=True, timeout=300)
     check("diff pipe selftest", result.returncode == 0, (result.stdout + result.stderr)[-1500:])
 
+
+@section("codex-patch")
+def _section_codex_patch():
     # GPT apply_patch engine (stage S1, not exposed to any model yet): source
     # fidelity against the pinned Codex sources, engine and transaction tests
     # with failure injection, the 25 Codex scenarios and the 2,000-case golden
@@ -924,6 +1168,9 @@ def main():
     result = run_selftest([os.path.abspath(ADA), "__gpt-profile-selftest", "--fixtures", fixtures], capture_output=True, text=True, timeout=600)
     check("gpt profile selftest", result.returncode == 0, (result.stdout + result.stderr)[-2500:])
 
+
+@section("process-pipe")
+def _section_process_pipe():
     # Same pipe deadlock in the unzip / installer / shortcuts process helpers: a
     # 3,000-entry zip listed and extracted by the real unzip, ~100 KB and 1 MB
     # of stdout complete through each helper, stderr floods cannot block,
@@ -932,6 +1179,9 @@ def main():
     result = run_selftest([os.path.abspath(ADA), "__process-pipe-selftest"], capture_output=True, text=True, timeout=300)
     check("process pipe selftest", result.returncode == 0, (result.stdout + result.stderr)[-1500:])
 
+
+@section("urlsession-teardown")
+def _section_urlsession_teardown():
     # Linux libcurl 8.14 crash (SIGABRT "_MultiHandle deallocated with
     # non-zero retain count"): page reads, Responses and release fetches go
     # through one process-lifetime URLSession on Linux instead of dropping a
@@ -941,12 +1191,18 @@ def main():
     result = run_selftest([os.path.abspath(ADA), "__urlsession-teardown-selftest"], capture_output=True, text=True, timeout=300)
     check("urlsession teardown selftest", result.returncode == 0, (result.stdout + result.stderr)[-1500:])
 
+
+@section("stage-markers")
+def _section_stage_markers():
     # Tool stage markers (write_file stall diagnostics): real write_file path
     # records, SIGKILL durability, the stall reporter (report only), rotation,
     # a hung log volume, and the Git reader barrier made visible.
     result = run_selftest([ADA, "__stage-markers-selftest"], capture_output=True, text=True, timeout=180)
     check("stage markers selftest", result.returncode == 0, (result.stdout + result.stderr)[-1500:])
 
+
+@section("subagent-compaction")
+def _section_subagent_compaction():
     # Subagent compaction: dialogue with the main agent preserved under a
     # capped budget, chronological work eviction across both stores, one
     # folded summary; drives the real runner against a scripted local
@@ -954,6 +1210,9 @@ def main():
     result = run_selftest([ADA, "__subagent-compaction-selftest"], capture_output=True, text=True, timeout=300)
     check("subagent compaction selftest", result.returncode == 0, (result.stdout + result.stderr)[-1500:])
 
+
+@section("chronology")
+def _section_chronology():
     # Chronology (WEB_SUBAGENT_PLAN §12, R0): day headers, time prefixes and
     # dated tool notes for the main agent and every subagent type on both
     # transports; original reply times at resume; compaction summaries that
@@ -962,6 +1221,9 @@ def main():
     result = run_selftest([ADA, "__chronology-selftest"], capture_output=True, text=True, timeout=300)
     check("chronology selftest", result.returncode == 0, (result.stdout + result.stderr)[-1500:])
 
+
+@section("web-subagent")
+def _section_web_subagent():
     # Web researcher subagent (WEB_SUBAGENT_PLAN §6, R1a): schema gating on
     # the /websubagent switch (byte-identical legacy surface when off), the
     # Web-only web_query/web_extract tools, the immutable web provider
@@ -972,6 +1234,9 @@ def main():
     result = run_selftest([ADA, "__web-subagent-selftest"], capture_output=True, text=True, timeout=300)
     check("web subagent selftest", result.returncode == 0, (result.stdout + result.stderr)[-1500:])
 
+
+@section("storage")
+def _section_storage():
     # 3c5-ter. MCP tool surface: server handles, canonical aliases (length,
     # charset, determinism, per-server prefix isolation), escaped
     # descriptions, refused hostile semantic strings, registry-only dispatch
@@ -983,6 +1248,9 @@ def main():
           result.returncode == 0,
           (result.stdout + result.stderr)[-1500:])
 
+
+@section("private-storage-scan")
+def _section_private_storage_scan():
     # Repository invariant: every write under the storage roots goes through
     # PrivateStorage, or is listed with a reason in the reviewable allowlist.
     scan = subprocess.run([sys.executable, os.path.join(REPO_ROOT, "scripts", "private_storage_scan.py")],
@@ -990,6 +1258,9 @@ def main():
     check("private-storage repository scan (writes under the roots are routed or allowlisted)",
           scan.returncode == 0, (scan.stdout + scan.stderr)[-1500:])
 
+
+@section("affinity")
+def _section_affinity():
     # Session affinity (x-opencode-session / x-session-id): host rule, HMAC
     # derivation, the decorator on the real builders against a local capture
     # server, stability, separation, key change, two-process creation,
@@ -999,16 +1270,25 @@ def main():
     check("affinity-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-1500:])
 
+
+@section("chat-wire")
+def _section_chat_wire():
     result = run_selftest([os.path.abspath(ADA), "__chat-wire-selftest"], capture_output=True,
                             text=True, timeout=120)
     check("chat-wire-selftest (complete captures, legacy body repeatability)", result.returncode == 0,
           (result.stdout + result.stderr)[-1500:])
 
+
+@section("chat-adapter")
+def _section_chat_adapter():
     result = run_selftest([os.path.abspath(ADA), "__chat-adapter-selftest"], capture_output=True,
                             text=True, timeout=120)
     check("chat-adapter-selftest (origins, snapshot and retry isolation)", result.returncode == 0,
           (result.stdout + result.stderr)[-1500:])
 
+
+@section("chat-retry")
+def _section_chat_retry():
     # HTTP 413 in the shared chat request loop: retried with identical bytes on
     # OpenCode hosts only (six attempts, ~45 s schedule), fatal at once on
     # OpenRouter and custom hosts, generic four-attempt cap unchanged, the
@@ -1018,6 +1298,9 @@ def main():
     check("chat-retry-selftest (OpenCode-only 413 retry, other hosts fatal, the patient 429 attempt)", result.returncode == 0,
           (result.stdout + result.stderr)[-1500:])
 
+
+@section("polish")
+def _section_polish():
     # Phone polish Part A: the daemon's status line on changes only, doctor's
     # single-assistant line, the release relay decision.
     result = run_selftest([os.path.abspath(ADA), "__polish-selftest"], capture_output=True,
@@ -1025,31 +1308,49 @@ def main():
     check("polish-selftest (daemon status line, doctor single-assistant line)", result.returncode == 0,
           (result.stdout + result.stderr)[-1500:])
 
+
+@section("responses")
+def _section_responses():
     result = run_selftest([os.path.abspath(ADA), "__responses-selftest"], capture_output=True,
                             text=True, timeout=120)
     check("responses-selftest (codec, stream, replay and native/fallback media)", result.returncode == 0,
           (result.stdout + result.stderr)[-1500:])
 
+
+@section("responses-cache")
+def _section_responses_cache():
     result = run_selftest([os.path.abspath(ADA), "__responses-cache-selftest"], capture_output=True,
                          text=True, timeout=120)
     check("responses-cache-selftest (routing scope and durable bounded usage)", result.returncode == 0,
           result.stdout + result.stderr)
 
+
+@section("subscription")
+def _section_subscription():
     result = run_selftest([os.path.abspath(ADA), "__subscription-selftest"], capture_output=True,
                             text=True, timeout=120)
     check("subscription-selftest (OAuth, refresh concurrency and endpoint isolation)", result.returncode == 0,
           (result.stdout + result.stderr)[-1500:])
 
+
+@section("refresh-settle")
+def _section_refresh_settle():
     result = run_selftest([os.path.abspath(ADA), "__refresh-settle-selftest"], capture_output=True,
                             text=True, timeout=180)
     check("refresh-settle-selftest (/stop during refresh, crash recovery, once-only retry, logout race)",
           result.returncode == 0, (result.stdout + result.stderr)[-1500:])
 
+
+@section("siwc")
+def _section_siwc():
     result = run_selftest([os.path.abspath(ADA), "__siwc-selftest"], capture_output=True,
                             text=True, timeout=300)
     check("siwc-selftest (Sign in with ChatGPT: ID token, paste-back, stores, host ID, refresh, routing, body)",
           result.returncode == 0, (result.stdout + result.stderr)[-1500:])
 
+
+@section("model-request-scan")
+def _section_model_request_scan():
     # Repository invariant: every URLRequest to a model endpoint is decorated
     # by SessionAffinity in the same function, or allowlisted with a reason.
     scan = subprocess.run([sys.executable, os.path.join(REPO_ROOT, "scripts", "model_request_scan.py")],
@@ -1057,11 +1358,17 @@ def main():
     check("model-request repository scan (every model request site is decorated or allowlisted)",
           scan.returncode == 0, (scan.stdout + scan.stderr)[-1500:])
 
+
+@section("mcp-surface")
+def _section_mcp_surface():
     result = run_selftest([os.path.abspath(ADA), "__mcp-surface-selftest"], capture_output=True,
                             text=True, timeout=300)
     check("mcp-surface-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-1500:])
 
+
+@section("mcp-server-request")
+def _section_mcp_server_request():
     # Server-to-client requests (v0.2.55): every request a server sends is
     # answered (ping → empty result, everything else → -32601), the client
     # declares neither roots nor sampling, and a Playwright-shaped server's
@@ -1071,6 +1378,9 @@ def main():
     check("mcp-server-request-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-1500:])
 
+
+@section("mcp-lifecycle")
+def _section_mcp_lifecycle():
     # Child-process lifecycle across /restart and /upgrade (v0.2.21): the
     # pre-exec shutdown tears MCP servers down (shim gone AND reaped, server
     # in its private session gone, SIGTERM-ignoring server included) and the
@@ -1085,6 +1395,10 @@ def main():
                                 text=True, timeout=300)
         check("mcp-lifecycle-selftest %s fails (negative control)" % flag, result.returncode != 0,
               (result.stdout + result.stderr)[-1500:])
+
+
+@section("startup-sweep")
+def _section_startup_sweep():
     # Wiring: the driver plants a zombie and a shim+server tree, then execv's
     # into `briglia chat` (isolated roots, unconfigured) exactly like /restart.
     # The REAL startup path must sweep them before stopping at "not configured".
@@ -1100,9 +1414,9 @@ def main():
               planted is not None and swept is not None and gone,
               "planted=%s swept=%s gone=%s\n%s" % (bool(planted), bool(swept), gone, out[-1500:]))
 
-    # 3c6. /deleteuserdata confirmation barrier: bare command teaches, only
-    # the stored name (or CONFIRM when none) wipes, everything else refuses.
-    # Isolated config root — never touches a real secrets.json.
+
+@section("playwright")
+def _section_playwright():
     # Managed Playwright (Release C): fake node/npm/server battery — install
     # transaction, reuse, quarantine, failures, timeout + process group,
     # lock, orphans, external edits, profile bundle, registry reload, crash
@@ -1111,20 +1425,38 @@ def main():
                             text=True, timeout=600)
     check("playwright-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-2500:])
+
+
+@section("playwright-live")
+def _section_playwright_live():
     # Live: the real bootstrap (bundled lockfile, real npm ci, real handshake)
-    # wherever a usable Node is on PATH (CI installs one; skipped otherwise).
+    # wherever a usable Node is on PATH. Release CI never runs this section
+    # (--mode release excludes it by name); the nightly workflow runs it with
+    # --mode nightly-live, where missing node/npm is a failure, not a skip.
     if shutil.which("node") and shutil.which("npm"):
         result = run_selftest([os.path.abspath(ADA), "__playwright-selftest", "--live"], capture_output=True,
                                 text=True, timeout=900)
         check("playwright-selftest --live (real npm ci against the committed lockfile)", result.returncode == 0,
               (result.stdout + result.stderr)[-2500:])
+    elif MODE == "nightly-live":
+        check("playwright-selftest --live (real npm ci against the committed lockfile)", False,
+              "prerequisite unavailable: node and npm must be on PATH in nightly-live mode")
     else:
         print("· playwright-selftest --live skipped (no node/npm on PATH)")
 
+
+@section("deleteuserdata")
+def _section_deleteuserdata():
+    # 3c6. /deleteuserdata confirmation barrier: bare command teaches, only
+    # the stored name (or CONFIRM when none) wipes, everything else refuses.
+    # Isolated config root — never touches a real secrets.json.
     result = run_selftest([ADA, "__deleteuserdata-selftest"], capture_output=True, text=True, timeout=120)
     check("deleteuserdata-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-1500:])
 
+
+@section("mind")
+def _section_mind():
     # 3c6-bis. /exportmind–/importmind arc: pre-import disclosure text,
     # staged read-only validation (junk rejects with all current work
     # intact), quiescence barrier over all three producer classes, the
@@ -1134,6 +1466,9 @@ def main():
     check("mind-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-1500:])
 
+
+@section("image-tool")
+def _section_image_tool():
     # 3c7. Chat command catalog: the Telegram menu stays trimmed to the five
     # everyday commands, /commands lists every public command and none of the
     # power/owner commands, terminal /help derives from the same registry.
@@ -1144,6 +1479,9 @@ def main():
     result = run_selftest([ADA, "__image-tool-selftest"], capture_output=True, text=True, timeout=120)
     check("Image tool models, options, request bodies and spend", result.returncode == 0, result.stdout + result.stderr)
 
+
+@section("or-image")
+def _section_or_image():
     # GPT Image 2.5 through OpenRouter's Image API (OpenRouter lane without
     # an OpenAI key): options/size, bodies, references, BYOK spend, every
     # error class (no fallback), the size-passthrough guard, unknown-cost
@@ -1152,6 +1490,9 @@ def main():
     result = run_selftest([ADA, "__or-image-selftest"], capture_output=True, text=True, timeout=180)
     check("or-image-selftest (GPT Image 2.5 via OpenRouter)", result.returncode == 0, (result.stdout + result.stderr)[-1500:])
 
+
+@section("web-backend")
+def _section_web_backend():
     # Keyless web (KEYLESS_WEB_AND_LIVE_MENU_PLAN A.10): Parallel keyless
     # search client (transport, SSE, expiry, retries, budget, breaker,
     # concurrency), the conversation search ID, keyless Jina (headers,
@@ -1160,17 +1501,29 @@ def main():
     result = run_selftest([ADA, "__web-backend-selftest"], capture_output=True, text=True, timeout=240)
     check("web-backend-selftest (keyless search and page reading)", result.returncode == 0, (result.stdout + result.stderr)[-1500:])
 
+
+@section("media-routing")
+def _section_media_routing():
     result = run_selftest([ADA, "__media-routing-selftest"], capture_output=True, text=True, timeout=120)
     check("media-routing-selftest (OpenRouter lane voice/images/OCR routing)", result.returncode == 0, (result.stdout + result.stderr)[-1500:])
 
+
+@section("telegram-menu")
+def _section_telegram_menu():
     result = run_selftest([ADA, "__telegram-menu-selftest"], capture_output=True, text=True, timeout=60)
     check("telegram-menu-selftest (inline-keyboard menus for /provider, /model, /effort)", result.returncode == 0,
           (result.stdout + result.stderr)[-1500:])
 
+
+@section("command-menu")
+def _section_command_menu():
     result = run_selftest([ADA, "__command-menu-selftest"], capture_output=True, text=True, timeout=60)
     check("command-menu-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-1500:])
 
+
+@section("botswitch")
+def _section_botswitch():
     # 3c8. /switchbot flow: decision matrix (only confirm-after-discovery
     # cuts over), token-shape gate, one-time code format, tolerant
     # getUpdates parsing, private-human-only code discovery, and the
@@ -1179,6 +1532,9 @@ def main():
     check("botswitch-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-1500:])
 
+
+@section("telegram-transport")
+def _section_telegram_transport():
     # 3c8b. Telegram transport errors never carry the bot token: every Bot API
     # URLSession failure is rethrown as TelegramError.transport (code +
     # localized description only) — NSURLError's userInfo embeds the full
@@ -1188,6 +1544,9 @@ def main():
     check("telegram-transport-selftest (bot token never in rendered transport errors)", result.returncode == 0,
           (result.stdout + result.stderr)[-1500:])
 
+
+@section("parked-outbound")
+def _section_parked_outbound():
     # 3c8c. Parked-reply queue reentrancy: the poll loop's success path and
     # any successful send can both flush while a redelivery is suspended.
     # Pre-fix both took the same item and the second removeFirst() on an
@@ -1197,6 +1556,9 @@ def main():
     check("parked-outbound-selftest (overlapping flushes deliver once, never trap)", result.returncode == 0,
           (result.stdout + result.stderr)[-1500:])
 
+
+@section("emailcal")
+def _section_emailcal():
     # 3c9. Email/calendar providers: resolution (a valid explicit choice wins;
     # unset, the retired "gws" and garbage read as none), the manage_calendar
     # tool gate (agentmail only), provider-aware prompt strings (guidance
@@ -1207,6 +1569,9 @@ def main():
     check("emailcal-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-1500:])
 
+
+@section("retired-integrations")
+def _section_retired_integrations():
     # 3c9b. gws / WhatsApp retirement (2026-10-24): crash-safe migration,
     # ownership-verified bridge stop, descriptor remover with mount checks,
     # retired alerts, at-most-once notices, manager routing. Re-executes
@@ -1219,6 +1584,9 @@ def main():
     check("retired-integrations-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-1500:])
 
+
+@section("web-agent")
+def _section_web_agent():
     # 3c-bis. Web agent plumbing: tool-calling request/response encoding for
     # all three backends, backend resolution (stored choice > OpenAI-key
     # inference > legacy OpenRouter > opencode, plus the live-test process
@@ -1228,6 +1596,9 @@ def main():
     check("web-agent-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-1500:])
 
+
+@section("trigger-cli")
+def _section_trigger_cli():
     # 3d. `briglia trigger` CLI surface: unknown watcher fails at the caller;
     # a valid external watcher gets a spooled event file.
     with tempfile.TemporaryDirectory() as home:
@@ -1255,6 +1626,9 @@ def main():
               unknown_ok and spooled and payload_ok,
               f"unknown_ok={unknown_ok} spooled={spooled} payload_ok={payload_ok} out={result.stdout!r}")
 
+
+@section("service")
+def _section_service():
     # 3e. Service unit generation + Ubuntu Touch detection (pure checks,
     # both platforms), and the `briglia service` platform gate: real systemd
     # management on Linux, a readable refusal on macOS. On Linux the status
@@ -1282,6 +1656,9 @@ def main():
                   result.returncode == 1 and "Telegram" in result.stdout,
                   f"rc={result.returncode} out={result.stdout!r}")
 
+
+@section("setup-api")
+def _section_setup_api():
     # 3f. setup-api: the machine-readable setup surface for GUI frontends.
     # Selftest covers the contract; the end-to-end
     # checks here prove the real binary keeps stdout pure JSON, applies an
@@ -1291,6 +1668,9 @@ def main():
     check("setup-api-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-1500:])
 
+
+@section("quicksetup")
+def _section_quicksetup():
     # 3f2. quick setup (terminal, OpenRouter only, 0.2.67): the offline
     # battery (the local pages' parser, authorization and generations, job
     # runner, lease, census, package maps, and section 19: the terminal flow
@@ -1307,6 +1687,9 @@ def main():
     check("quicksetup terminal end-to-end (mock providers, dev stubs)", result.returncode == 0,
           (result.stdout + result.stderr)[-3000:])
 
+
+@section("menu")
+def _section_menu():
     # 3f3. `briglia menu`: the offline battery (Telegram detection, every
     # page action of the real MenuWorkflow with fake services, the router in
     # front of the menu), then the real binary end to end over HTTP against
@@ -1332,6 +1715,18 @@ def main():
         result = subprocess.run(["node", os.path.join(REPO_ROOT, "scripts", "phone_menu_render_test.js")],
                                 capture_output=True, text=True, timeout=120)
         check("phone menu render test", result.returncode == 0, (result.stdout + result.stderr)[-2500:])
+    elif MODE == "release" and PLATFORM == "linux":
+        # Release CI installs no Node on Linux (its only installer moved to the
+        # nightly live-Playwright job). These two DOM-shim renders are
+        # host-independent JavaScript; the macOS release shards run them.
+        permitted_skip("node-render-linux", ["siwc menu render test", "phone menu render test"])
+    elif MODE == "release":
+        check("siwc menu render test", False, "node is not on PATH (required in release mode on macOS)")
+        check("phone menu render test", False, "node is not on PATH (required in release mode on macOS)")
+
+
+@section("live-menu")
+def _section_live_menu():
     # The live menu (KEYLESS_WEB_AND_LIVE_MENU plan Part B): the single
     # settings writer — capture, classification, staging, superseding, the
     # idle apply, subscription journal, recovery, the commit token, agent
@@ -1341,6 +1736,9 @@ def main():
     check("live-menu-selftest", result.returncode == 0,
           ("\n".join(l for l in live_out.splitlines() if l.startswith("✖")) or live_out)[-3000:])
 
+
+@section("chat-socket")
+def _section_chat_socket():
     # 3g. companion-app chat socket: the selftest
     # covers rendering rules, the live protocol, privacy withhold/replay,
     # and socket hygiene; poller phase 10 later proves the same wire on a
@@ -1397,6 +1795,9 @@ def main():
               result.returncode == 64 and "stdin" in result.stdout,
               f"rc={result.returncode} out={result.stdout[:200]!r}")
 
+
+@section("integrated")
+def _section_integrated():
     # 4. bundle-check: healthy next to the build bundle, readable failure without it
     result = subprocess.run([ADA, "bundle-check"], capture_output=True, text=True, timeout=60)
     check("bundle-check: passes next to build bundle", result.returncode == 0,
@@ -3551,6 +3952,8 @@ def main():
           reaped and child_dead and len(kids) == 1,
           f"reaped={reaped} child_dead={child_dead} kids={kids}")
 
+
+def _epilogue():
     # Selftest hygiene: no throwaway preference domain written during this
     # run survives it. cfprefsd can write the empty shell late under load;
     # the selftests' final sweep waits for it, and their stale sweep removes
@@ -3588,6 +3991,178 @@ def main():
         check("real Briglia preference domain carries nothing from this run", not tainted,
               f"keys written with smoke fixtures: {', '.join(tainted)}")
 
+
+# ---------------------------------------------------------------------------
+# Runner
+# ---------------------------------------------------------------------------
+
+def _load_shard_map():
+    with open(SHARD_MAP_PATH, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def shard_map_errors(smap, names):
+    """Static validity of the shard map against the source's section list."""
+    errs = []
+    if not isinstance(smap, dict) or smap.get("schema") != 1:
+        return ["smoke-shards.json: schema must be 1"]
+    excluded = smap.get("excluded_sections", {}).get("release", [])
+    for plat in ("linux", "macos"):
+        shards = smap.get(plat)
+        if not isinstance(shards, list) or not shards or not all(isinstance(s, list) and s for s in shards):
+            errs.append(f"{plat}: shards must be a non-empty list of non-empty lists")
+            continue
+        flat = [n for s in shards for n in s]
+        for n in sorted(set(flat) - set(names)):
+            errs.append(f"{plat}: unknown section {n!r}")
+        for n in sorted({n for n in flat if flat.count(n) > 1}):
+            errs.append(f"{plat}: section {n!r} is in more than one shard")
+        for n in sorted(set(flat) & set(excluded)):
+            errs.append(f"{plat}: excluded section {n!r} is mapped to a shard")
+        for n in names:
+            if n not in flat and n not in excluded:
+                errs.append(f"{plat}: section {n!r} is in no shard")
+    return errs
+
+
+def _parse_args(argv):
+    import argparse
+    p = argparse.ArgumentParser(prog="smoke_test.py")
+    p.add_argument("binary", nargs="?", default=".build/debug/briglia")
+    p.add_argument("--mode", choices=("all", "release", "nightly-live"))
+    p.add_argument("--all", action="store_true", help="alias for --mode all")
+    p.add_argument("--platform", choices=("linux", "macos"))
+    p.add_argument("--shard")
+    p.add_argument("--timings", action="store_true")
+    p.add_argument("--report")
+    a = p.parse_args(argv)
+    if a.all:
+        if a.mode not in (None, "all"):
+            p.error("--all conflicts with --mode " + a.mode)
+        a.mode = "all"
+    in_ci = os.environ.get("GITHUB_ACTIONS") == "true"
+    if a.mode is None:
+        if in_ci:
+            p.error("--mode is required in CI")
+        a.mode = "all"
+    if a.platform is not None and a.platform != PLATFORM:
+        p.error(f"--platform {a.platform} but this host is {PLATFORM}")
+    if in_ci and a.mode in ("release", "nightly-live") and (a.platform is None or a.report is None):
+        p.error("--platform and --report are required in CI for this mode")
+    if a.shard is not None:
+        m = re.fullmatch(r"([1-9][0-9]*)/([1-9][0-9]*)", a.shard)
+        if not m or int(m.group(1)) > int(m.group(2)):
+            p.error("--shard must be K/N with 1 <= K <= N")
+        if a.mode != "release" or a.platform is None:
+            p.error("--shard needs --mode release and --platform")
+        a.shard = (int(m.group(1)), int(m.group(2)))
+    return a
+
+
+def _select_sections(args):
+    names = [n for n, _ in SECTIONS]
+    if args.mode == "all":
+        return names
+    if args.mode == "nightly-live":
+        return ["playwright-live"]
+    smap = _load_shard_map()
+    errs = shard_map_errors(smap, names)
+    if errs:
+        raise SystemExit("smoke: invalid scripts/fixtures/smoke-shards.json:\n  " + "\n  ".join(errs))
+    excluded = smap["excluded_sections"]["release"]
+    if args.shard is None:
+        return [n for n in names if n not in excluded]
+    k, n_shards = args.shard
+    shards = smap[args.platform]
+    if len(shards) != n_shards:
+        raise SystemExit(f"smoke: the map has {len(shards)} {args.platform} shards, not {n_shards}")
+    wanted = set(shards[k - 1])
+    return [n for n in names if n in wanted]
+
+
+def _run_part(kind, name, fn, timings):
+    global _current
+    rec = {"kind": kind, "name": name, "started": True, "ended": False, "seconds": None,
+           "checks": [], "skips": []}
+    _parts.append(rec)
+    _current = rec
+    t0 = time.time()
+    try:
+        fn()
+    finally:
+        _current = None
+    rec["seconds"] = round(time.time() - t0, 1)
+    rec["ended"] = True
+    if timings:
+        print(f"[smoke-section] {name} {rec['seconds']:.1f}", flush=True)
+
+
+def _env_int(name):
+    v = os.environ.get(name)
+    return int(v) if v and v.isdigit() else None
+
+
+def _write_report(path, args, binary_sha256, complete):
+    import hashlib
+    try:
+        with open(SHARD_MAP_PATH, "rb") as f:
+            map_sha = hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        map_sha = None
+    report = {
+        "schema": 1,
+        "producer": os.environ.get("GITHUB_JOB") or "local",
+        "run_id": _env_int("GITHUB_RUN_ID"),
+        "run_attempt": _env_int("GITHUB_RUN_ATTEMPT"),
+        "sha": os.environ.get("GITHUB_SHA"),
+        "platform": PLATFORM,
+        "shard": f"{args.shard[0]}/{args.shard[1]}" if args.shard else None,
+        "mode": args.mode,
+        "binary_sha256": binary_sha256,
+        "shard_map_sha256": map_sha,
+        "parts": _parts,
+        "passed": passed,
+        "failed": failed,
+        "failed_checks": _failed_checks,
+        "complete": complete,
+    }
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(report, f, indent=1, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def main(argv=None):
+    global ADA, MODE
+    import hashlib
+    args = _parse_args(sys.argv[1:] if argv is None else argv)
+    MODE = args.mode
+    ADA = args.binary
+    with open(ADA, "rb") as f:
+        binary_sha256 = hashlib.sha256(f.read()).hexdigest()
+    selected = _select_sections(args)
+    by_name = dict(SECTIONS)
+    print(f"smoke: mode {args.mode}, platform {PLATFORM}"
+          + (f", shard {args.shard[0]}/{args.shard[1]}" if args.shard else "")
+          + f", {len(selected)} of {len(SECTIONS)} sections", flush=True)
+    complete = False
+    try:
+        _run_part("preamble", "preamble", _preamble, args.timings)
+        for name in selected:
+            _run_part("section", name, by_name[name], args.timings)
+        _run_part("epilogue", "epilogue", _epilogue, args.timings)
+        complete = True
+    finally:
+        if args.report:
+            _write_report(args.report, args, binary_sha256, complete)
+
+    if _failed_checks:
+        print("\nFAILED CHECKS:")
+        for fc in _failed_checks:
+            print(f"  [{fc['section']}] {fc['label']}")
+            for line in fc["failing_lines"]:
+                print("      " + line)
     print(f"\n{passed} passed, {failed} failed")
     sys.exit(1 if failed else 0)
 

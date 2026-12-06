@@ -1,0 +1,5 @@
+{
+ "comment": "Nightly flake hunt (CI_PUBLIC_ONLY_PLAN §4.2, rule §3c): smoke sections whose selftests produced timing-row failures in recent releases, each repeated `repeat` times by scripts/flake_hunt.py. PS5 (phone-transport), LV1/LV4 (phone-channel, live-menu), SIWC Stage D deletes (siwc), S3-R4-1 (phone-channel), multi-assistant, and Playwright 3.2 (playwright, 0.2.39 and 0.2.74).",
+ "repeat": 5,
+ "sections": ["phone-transport", "live-menu", "siwc", "phone-channel", "multi-assistant", "playwright"]
+}

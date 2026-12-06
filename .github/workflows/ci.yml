@@ -2,19 +2,27 @@ name: CI
 
 on:
   push:
-    branches: [main, 'wip/responses-*', 'wip/subscription-*', 'wip/browser-settings', 'wip/413-retry', 'wip/telegram-buttons', 'wip/release-*']
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
+
 jobs:
-  # Five test jobs run in parallel (3 Linux, 2 macOS); every step is the
-  # pre-split step, unchanged (scripts/ci_inventory_test.py proves it against
-  # scripts/fixtures/ci-inventory.json). "CI complete" fails unless all five
-  # succeeded; the release promoter requires it.
-  linux-core:
-    name: Linux core (build, contracts, smoke, browser)
+  # The release tier (CI_PUBLIC_ONLY_PLAN §4): 9 Linux + 5 macOS test jobs, the
+  # smoke-coverage check and the `CI complete` aggregator the promoter
+  # requires. Every job runs only where the repository variable CI_AUTORUN is
+  # 'true' (the public repo) or on a manual dispatch; on the private repo the
+  # push that mirrors main gives an all-skipped run (0 minutes, never counted).
+  # scripts/ci_inventory_test.py proves every step against
+  # scripts/fixtures/ci-inventory.json and scripts/fixtures/ci-tiers.json.
+  linux-checks:
+    name: Linux checks (build, contracts, browser, security)
     runs-on: ubuntu-latest
     container: swift:6.1-jammy
+    if: vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
@@ -25,17 +33,6 @@ jobs:
         run: |
           apt-get update
           apt-get install -y python3 python3-pip sudo poppler-utils imagemagick procps curl xz-utils zip unzip
-      - name: Install Node.js LTS (nodejs.org, SHASUMS256-verified) for the live Playwright bootstrap check
-        shell: bash
-        run: |
-          set -euo pipefail
-          VERSION="$(curl -fsSL https://nodejs.org/dist/index.json | python3 -c 'import json,sys; print(next(e["version"] for e in json.load(sys.stdin) if isinstance(e.get("lts"), str)))')"
-          FILE="node-${VERSION}-linux-x64.tar.xz"
-          curl -fsSLO "https://nodejs.org/dist/${VERSION}/${FILE}"
-          curl -fsSL "https://nodejs.org/dist/${VERSION}/SHASUMS256.txt" | grep " ${FILE}\$" | sha256sum -c -
-          mkdir -p /opt/node && tar -xJf "${FILE}" -C /opt/node --strip-components=1
-          echo "/opt/node/bin" >> "$GITHUB_PATH"
-          /opt/node/bin/node --version
       - name: CI inventory (every pre-split step still runs, unchanged)
         run: python3 scripts/ci_inventory_test.py
       - name: Add host swap (Linux compiler memory headroom)
@@ -58,7 +55,8 @@ jobs:
           python3 scripts/image_explicit_send_migration_test.py
           python3 scripts/read_file_description_migration_test.py
           python3 scripts/reasoning_history_removal_migration_test.py
-          python3 scripts/image_schema_contract_test.py .build/debug/briglia
+      - name: Image schema contract (the built binary)
+        run: python3 scripts/image_schema_contract_test.py .build/debug/briglia
       - name: Lifecycle comparator negative tests
         run: |
           python3 scripts/chat_lifecycle_baseline_test.py
@@ -74,38 +72,175 @@ jobs:
           python3 scripts/prune_schema_contract_test.py
       - name: Configured subscription shipped-client compatibility
         run: python3 scripts/subscription_client_test.py .build/debug/briglia
-      - name: Smoke test
-        run: python3 scripts/smoke_test.py .build/debug/briglia
-        env:
-          BRIGLIA_SELFTEST_REAL_PIP: "1"
       - name: Install Playwright (browser test of the quick-setup page)
         run: |
           python3 -m pip install playwright==1.55.0
           python3 -m playwright install --with-deps chromium
-      - name: Quick-setup browser test
+      - name: Menu page browser test
         run: |
           python3 scripts/menu_browser_test.py
-      - name: ConversationManager split moved-lines check (C1 to C2, through 0.2.60)
-        run: python3 scripts/cm_split_check.py --verify-commit 8bd2718465e1b2150cfcaac03d8274a59e56039e --c1 47865661a67cbaefe969cf60e7652e3f310bbcdd
       - name: Security Phase 0 (dependency inventory, security watch, resolved Swift pins, read-only Security line)
         run: python3 scripts/security_phase0_test.py .build/debug/briglia
       - name: Security Phase 2 (signed security metadata, release tooling, update-available notice)
         run: python3 scripts/security_phase2_test.py .build/debug/briglia
       - name: Security Phase 3 (known-vulnerability check of your own tools, signed advisory list, local matching, send-once messages)
         run: python3 scripts/security_phase3_test.py .build/debug/briglia
-      - name: gws / WhatsApp removal (retirement migration selftest, wire-migration negative tests)
-        run: |
-          python3 scripts/drop_gws_whatsapp_migration_test.py
-          .build/debug/briglia __retired-integrations-selftest
+      - name: gws / WhatsApp removal (wire-migration negative tests)
+        run: python3 scripts/drop_gws_whatsapp_migration_test.py
       - name: Install Python 3.11 with venv (Security Phase 1 Python environment checks)
         run: apt-get install -y python3.11 python3.11-venv
       - name: Security Phase 1 (private AgentMail / Node / Python runtimes, pin-freshness release gate)
         run: python3 scripts/security_phase1_test.py .build/debug/briglia
 
-  linux-gates-a:
-    name: Linux gates A (wire, lifecycle, Responses)
+  linux-smoke-1:
+    name: Linux smoke 1/4
     runs-on: ubuntu-latest
     container: swift:6.1-jammy
+    if: vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispatch'
+    outputs:
+      report_artifact_id: ${{ steps.report.outputs.artifact-id }}
+      report_attempt: ${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          fetch-depth: 0
+      - name: Trust the exact checkout in the Swift container
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Install runtime dependencies
+        run: |
+          apt-get update
+          apt-get install -y python3 python3-pip sudo poppler-utils imagemagick procps curl xz-utils zip unzip
+      - name: Add host swap (Linux compiler memory headroom)
+        run: python3 scripts/ci_host_swap.py
+      - name: Build
+        run: swift build -j 2
+      - name: Smoke test
+        run: python3 scripts/smoke_test.py .build/debug/briglia --mode release --platform linux --shard 1/4 --timings --report smoke-shard-linux-1.json
+        env:
+          BRIGLIA_SELFTEST_REAL_PIP: "1"
+          PYTHONUNBUFFERED: "1"
+      - name: Preserve the smoke shard report
+        id: report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: smoke-linux-1-a${{ github.run_attempt }}
+          path: smoke-shard-linux-1.json
+          retention-days: 7
+
+  linux-smoke-2:
+    name: Linux smoke 2/4
+    runs-on: ubuntu-latest
+    container: swift:6.1-jammy
+    if: vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispatch'
+    outputs:
+      report_artifact_id: ${{ steps.report.outputs.artifact-id }}
+      report_attempt: ${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          fetch-depth: 0
+      - name: Trust the exact checkout in the Swift container
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Install runtime dependencies
+        run: |
+          apt-get update
+          apt-get install -y python3 python3-pip sudo poppler-utils imagemagick procps curl xz-utils zip unzip
+      - name: Add host swap (Linux compiler memory headroom)
+        run: python3 scripts/ci_host_swap.py
+      - name: Build
+        run: swift build -j 2
+      - name: Smoke test
+        run: python3 scripts/smoke_test.py .build/debug/briglia --mode release --platform linux --shard 2/4 --timings --report smoke-shard-linux-2.json
+        env:
+          BRIGLIA_SELFTEST_REAL_PIP: "1"
+          PYTHONUNBUFFERED: "1"
+      - name: Preserve the smoke shard report
+        id: report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: smoke-linux-2-a${{ github.run_attempt }}
+          path: smoke-shard-linux-2.json
+          retention-days: 7
+
+  linux-smoke-3:
+    name: Linux smoke 3/4
+    runs-on: ubuntu-latest
+    container: swift:6.1-jammy
+    if: vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispatch'
+    outputs:
+      report_artifact_id: ${{ steps.report.outputs.artifact-id }}
+      report_attempt: ${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          fetch-depth: 0
+      - name: Trust the exact checkout in the Swift container
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Install runtime dependencies
+        run: |
+          apt-get update
+          apt-get install -y python3 python3-pip sudo poppler-utils imagemagick procps curl xz-utils zip unzip
+      - name: Add host swap (Linux compiler memory headroom)
+        run: python3 scripts/ci_host_swap.py
+      - name: Build
+        run: swift build -j 2
+      - name: Smoke test
+        run: python3 scripts/smoke_test.py .build/debug/briglia --mode release --platform linux --shard 3/4 --timings --report smoke-shard-linux-3.json
+        env:
+          BRIGLIA_SELFTEST_REAL_PIP: "1"
+          PYTHONUNBUFFERED: "1"
+      - name: Preserve the smoke shard report
+        id: report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: smoke-linux-3-a${{ github.run_attempt }}
+          path: smoke-shard-linux-3.json
+          retention-days: 7
+
+  linux-smoke-4:
+    name: Linux smoke 4/4
+    runs-on: ubuntu-latest
+    container: swift:6.1-jammy
+    if: vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispatch'
+    outputs:
+      report_artifact_id: ${{ steps.report.outputs.artifact-id }}
+      report_attempt: ${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          fetch-depth: 0
+      - name: Trust the exact checkout in the Swift container
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Install runtime dependencies
+        run: |
+          apt-get update
+          apt-get install -y python3 python3-pip sudo poppler-utils imagemagick procps curl xz-utils zip unzip
+      - name: Add host swap (Linux compiler memory headroom)
+        run: python3 scripts/ci_host_swap.py
+      - name: Build
+        run: swift build -j 2
+      - name: Smoke test
+        run: python3 scripts/smoke_test.py .build/debug/briglia --mode release --platform linux --shard 4/4 --timings --report smoke-shard-linux-4.json
+        env:
+          BRIGLIA_SELFTEST_REAL_PIP: "1"
+          PYTHONUNBUFFERED: "1"
+      - name: Preserve the smoke shard report
+        id: report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: smoke-linux-4-a${{ github.run_attempt }}
+          path: smoke-shard-linux-4.json
+          retention-days: 7
+
+  linux-gates-wire:
+    name: Linux gates (wire, Responses)
+    runs-on: ubuntu-latest
+    container: swift:6.1-jammy
+    if: vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
@@ -123,8 +258,29 @@ jobs:
       - name: Preserve pinned-release reference
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: chat-wire-reference-${{ runner.os }}-${{ runner.arch }}
+          name: chat-wire-reference-${{ runner.os }}-${{ runner.arch }}-a${{ github.run_attempt }}
           path: chat-wire-reference.json
+          retention-days: 7
+      - name: Responses real-owner lifecycle
+        run: python3 scripts/responses_lifecycle_test.py
+
+  linux-gates-lifecycle:
+    name: Linux gates (lifecycle, snapshots)
+    runs-on: ubuntu-latest
+    container: swift:6.1-jammy
+    if: vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          fetch-depth: 0
+      - name: Trust the exact checkout in the Swift container
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Install runtime dependencies
+        run: |
+          apt-get update
+          apt-get install -y python3 python3-pip sudo poppler-utils imagemagick procps curl xz-utils zip unzip
+      - name: Add host swap (Linux compiler memory headroom)
+        run: python3 scripts/ci_host_swap.py
       - name: Chat Completions lifecycle r3 and shipped-client differential gate
         run: python3 scripts/chat_lifecycle_baseline.py --save-reference chat-lifecycle-reference.json --baseline scripts/fixtures/chat-lifecycle/ci-linux-x86_64-r2.json
       - name: Preserve pinned lifecycle reference
@@ -134,15 +290,17 @@ jobs:
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: chat-lifecycle-reference-${{ runner.os }}-${{ runner.arch }}
+          name: chat-lifecycle-reference-${{ runner.os }}-${{ runner.arch }}-a${{ github.run_attempt }}
           path: chat-lifecycle-reference.json
-      - name: Responses real-owner lifecycle
-        run: python3 scripts/responses_lifecycle_test.py
+          retention-days: 7
+      - name: Snapshot owner transactions and Mind transfer
+        run: python3 scripts/prune_archive_owner_test.py
 
-  linux-gates-b:
-    name: Linux gates B (active-turn, snapshots, user profile)
+  linux-gates-active:
+    name: Linux gates (active-turn compaction)
     runs-on: ubuntu-latest
     container: swift:6.1-jammy
+    if: vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
@@ -159,14 +317,34 @@ jobs:
         run: |
           python3 scripts/active_compaction_contract_test.py
           python3 scripts/active_turn_compaction_test.py
-      - name: Snapshot owner transactions and Mind transfer
-        run: python3 scripts/prune_archive_owner_test.py
+
+  linux-gates-profile:
+    name: Linux gates (user profile vs v0.2.48)
+    runs-on: ubuntu-latest
+    container: swift:6.1-jammy
+    if: vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          fetch-depth: 0
+      - name: Trust the exact checkout in the Swift container
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Install runtime dependencies
+        run: |
+          apt-get update
+          apt-get install -y python3 python3-pip sudo poppler-utils imagemagick procps curl xz-utils zip unzip
+      - name: Add host swap (Linux compiler memory headroom)
+        run: python3 scripts/ci_host_swap.py
       - name: User-profile maintenance against v0.2.48 (unchanged requests, downgrade and re-upgrade)
         run: python3 scripts/user_context_wire_test.py
 
-  macos-core:
-    name: macOS core (build, contracts, smoke, browser)
+  macos-smoke-1:
+    name: macOS smoke 1/3 (with build checks and security)
     runs-on: macos-15
+    if: vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispatch'
+    outputs:
+      report_artifact_id: ${{ steps.report.outputs.artifact-id }}
+      report_attempt: ${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
@@ -177,60 +355,87 @@ jobs:
         run: swift build
       - name: Background prune selftest
         run: .build/debug/briglia __background-prune-selftest
-      - name: Persisted model source contract and negative tests
-        run: python3 scripts/chat_persistence_contract_test.py
-      - name: Installer next-step wording
-        run: python3 scripts/installer_next_step_test.py
-      - name: Wire comparator negative tests
-        run: |
-          python3 scripts/chat_wire_baseline_test.py
-          python3 scripts/chronology_wire_migration_test.py
-          python3 scripts/web_subagent_r2_wire_migration_test.py
-          python3 scripts/harness_identity_migration_test.py
-          python3 scripts/agents_md_migration_test.py
-          python3 scripts/image_explicit_send_migration_test.py
-          python3 scripts/read_file_description_migration_test.py
-          python3 scripts/reasoning_history_removal_migration_test.py
-          python3 scripts/image_schema_contract_test.py .build/debug/briglia
-      - name: Lifecycle comparator negative tests
-        run: |
-          python3 scripts/chat_lifecycle_baseline_test.py
-          python3 scripts/prune_lifecycle_migration_test.py
-          python3 scripts/active_compaction_lifecycle_migration_test.py
-          python3 scripts/newest_turn_protection_lifecycle_migration_test.py
-          python3 scripts/subagent_dialogue_compaction_lifecycle_migration_test.py
-          python3 scripts/chronology_lifecycle_migration_test.py
-          python3 scripts/web_subagent_r2_lifecycle_migration_test.py
-          python3 scripts/output_cap_removal_migration_test.py
-          python3 scripts/summary_retention_lifecycle_migration_test.py
-          python3 scripts/keep_summaries_lifecycle_migration_test.py
-          python3 scripts/prune_schema_contract_test.py
+      - name: Image schema contract (the built binary)
+        run: python3 scripts/image_schema_contract_test.py .build/debug/briglia
       - name: Configured subscription shipped-client compatibility
         run: python3 scripts/subscription_client_test.py .build/debug/briglia
       - name: Smoke test
-        run: python3 scripts/smoke_test.py .build/debug/briglia
-      - name: Quick-setup browser test (best effort on the macOS runner)
-        continue-on-error: true
-        run: |
-          python3 -m pip install --break-system-packages playwright==1.55.0 || python3 -m pip install playwright==1.55.0
-          python3 -m playwright install chromium
-          python3 scripts/menu_browser_test.py
+        run: python3 scripts/smoke_test.py .build/debug/briglia --mode release --platform macos --shard 1/3 --timings --report smoke-shard-macos-1.json
+        env:
+          PYTHONUNBUFFERED: "1"
+      - name: Preserve the smoke shard report
+        id: report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: smoke-macos-1-a${{ github.run_attempt }}
+          path: smoke-shard-macos-1.json
+          retention-days: 7
       - name: Security Phase 0 (dependency inventory, security watch, resolved Swift pins, read-only Security line)
         run: python3 scripts/security_phase0_test.py .build/debug/briglia
       - name: Security Phase 2 (signed security metadata, release tooling, update-available notice)
         run: python3 scripts/security_phase2_test.py .build/debug/briglia
       - name: Security Phase 3 (known-vulnerability check of your own tools, signed advisory list, local matching, send-once messages)
         run: python3 scripts/security_phase3_test.py .build/debug/briglia
-      - name: gws / WhatsApp removal (retirement migration selftest, wire-migration negative tests)
-        run: |
-          python3 scripts/drop_gws_whatsapp_migration_test.py
-          .build/debug/briglia __retired-integrations-selftest
       - name: Security Phase 1 (private AgentMail / Node / Python runtimes, pin-freshness release gate)
         run: python3 scripts/security_phase1_test.py .build/debug/briglia
 
-  macos-gates:
-    name: macOS gates
+  macos-smoke-2:
+    name: macOS smoke 2/3
     runs-on: macos-15
+    if: vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispatch'
+    outputs:
+      report_artifact_id: ${{ steps.report.outputs.artifact-id }}
+      report_attempt: ${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          fetch-depth: 0
+      - name: Build
+        run: swift build
+      - name: Smoke test
+        run: python3 scripts/smoke_test.py .build/debug/briglia --mode release --platform macos --shard 2/3 --timings --report smoke-shard-macos-2.json
+        env:
+          PYTHONUNBUFFERED: "1"
+      - name: Preserve the smoke shard report
+        id: report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: smoke-macos-2-a${{ github.run_attempt }}
+          path: smoke-shard-macos-2.json
+          retention-days: 7
+
+  macos-smoke-3:
+    name: macOS smoke 3/3
+    runs-on: macos-15
+    if: vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispatch'
+    outputs:
+      report_artifact_id: ${{ steps.report.outputs.artifact-id }}
+      report_attempt: ${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          fetch-depth: 0
+      - name: Build
+        run: swift build
+      - name: Smoke test
+        run: python3 scripts/smoke_test.py .build/debug/briglia --mode release --platform macos --shard 3/3 --timings --report smoke-shard-macos-3.json
+        env:
+          PYTHONUNBUFFERED: "1"
+      - name: Preserve the smoke shard report
+        id: report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: smoke-macos-3-a${{ github.run_attempt }}
+          path: smoke-shard-macos-3.json
+          retention-days: 7
+
+  macos-gates-1:
+    name: macOS gates (wire, lifecycle, Responses)
+    runs-on: macos-15
+    if: vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
@@ -240,13 +445,18 @@ jobs:
       - name: Preserve pinned-release reference
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: chat-wire-reference-${{ runner.os }}-${{ runner.arch }}
+          name: chat-wire-reference-${{ runner.os }}-${{ runner.arch }}-a${{ github.run_attempt }}
           path: chat-wire-reference.json
+          retention-days: 7
       - name: Chat Completions lifecycle r3 and shipped-client differential gate
         # The frozen macOS fixture embeds rendered PDF pages whose Apple ICC
         # profile comes from the runner's OS image. One reviewed fixture per
-        # runner image (see scripts/fixtures/chat-lifecycle/r2-provenance.json);
-        # an image without a fixture fails closed and needs a reviewed recording.
+        # runner image (see scripts/fixtures/chat-lifecycle/r2-provenance.json).
+        # A known image runs with --baseline and a failure there fails the step
+        # (never retried without it). An image with no reviewed fixture yet runs
+        # the same differential WITHOUT the frozen anchor (candidate vs the
+        # pinned reference built on this image, instrumentation, repeat capture,
+        # migrations, shipped clients); the nightly run records its fixture.
         run: |
           echo "runner image: $ImageOS $ImageVersion"
           case "$ImageVersion" in
@@ -257,7 +467,10 @@ jobs:
             20261112.*) fixture=scripts/fixtures/chat-lifecycle/ci-darwin-arm64-r2-image20261112.json ;;
             20261123.*) fixture=scripts/fixtures/chat-lifecycle/ci-darwin-arm64-r2-image20261123.json ;;
             20261130.*) fixture=scripts/fixtures/chat-lifecycle/ci-darwin-arm64-r2-image20261130.json ;;
-            *) echo "no frozen lifecycle fixture recorded for runner image '$ImageVersion'"; exit 1 ;;
+            *)
+              echo "::notice::no frozen lifecycle fixture recorded for runner image '$ImageVersion'; running the differential without the frozen anchor (the nightly run records it)"
+              python3 scripts/chat_lifecycle_baseline.py --save-reference chat-lifecycle-reference.json
+              exit $? ;;
           esac
           python3 scripts/chat_lifecycle_baseline.py --save-reference chat-lifecycle-reference.json --baseline "$fixture"
       - name: Preserve pinned lifecycle reference
@@ -267,29 +480,74 @@ jobs:
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: chat-lifecycle-reference-${{ runner.os }}-${{ runner.arch }}
+          name: chat-lifecycle-reference-${{ runner.os }}-${{ runner.arch }}-a${{ github.run_attempt }}
           path: chat-lifecycle-reference.json
+          retention-days: 7
+      - name: Responses real-owner lifecycle
+        run: python3 scripts/responses_lifecycle_test.py
+
+  macos-gates-2:
+    name: macOS gates (active-turn, snapshots, user profile)
+    runs-on: macos-15
+    if: vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          fetch-depth: 0
       - name: Active-turn compaction owners and negative controls
         run: |
           python3 scripts/active_compaction_contract_test.py
           python3 scripts/active_turn_compaction_test.py
       - name: Snapshot owner transactions and Mind transfer
         run: python3 scripts/prune_archive_owner_test.py
-      - name: Responses real-owner lifecycle
-        run: python3 scripts/responses_lifecycle_test.py
       - name: User-profile maintenance against v0.2.48 (unchanged requests, downgrade and re-upgrade)
         run: python3 scripts/user_context_wire_test.py
+
+  smoke-coverage:
+    name: Smoke coverage
+    runs-on: ubuntu-latest
+    if: always() && (vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispatch')
+    needs:
+      - linux-smoke-1
+      - linux-smoke-2
+      - linux-smoke-3
+      - linux-smoke-4
+      - macos-smoke-1
+      - macos-smoke-2
+      - macos-smoke-3
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          fetch-depth: 0
+      - name: Every release smoke section ran exactly once per platform
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/smoke_coverage.py --repo "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" --sha "$GITHUB_SHA" --producers linux-smoke-1,linux-smoke-2,linux-smoke-3,linux-smoke-4,macos-smoke-1,macos-smoke-2,macos-smoke-3
 
   ci-complete:
     name: CI complete
     runs-on: ubuntu-latest
-    if: ${{ always() }}
+    if: always() && (vars.CI_AUTORUN == 'true' || github.event_name == 'workflow_dispatch')
     needs:
-      - linux-core
-      - linux-gates-a
-      - linux-gates-b
-      - macos-core
-      - macos-gates
+      - linux-checks
+      - linux-smoke-1
+      - linux-smoke-2
+      - linux-smoke-3
+      - linux-smoke-4
+      - linux-gates-wire
+      - linux-gates-lifecycle
+      - linux-gates-active
+      - linux-gates-profile
+      - macos-smoke-1
+      - macos-smoke-2
+      - macos-smoke-3
+      - macos-gates-1
+      - macos-gates-2
+      - smoke-coverage
     steps:
       - name: Require every job to have succeeded
         env:
@@ -297,11 +555,11 @@ jobs:
         run: |
           python3 - <<'PY'
           import json, os, sys
-          expected = {"linux-core", "linux-gates-a", "linux-gates-b", "macos-core", "macos-gates"}
+          expected = {"linux-checks", "linux-smoke-1", "linux-smoke-2", "linux-smoke-3", "linux-smoke-4", "linux-gates-wire", "linux-gates-lifecycle", "linux-gates-active", "linux-gates-profile", "macos-smoke-1", "macos-smoke-2", "macos-smoke-3", "macos-gates-1", "macos-gates-2", "smoke-coverage"}
           needs = json.loads(os.environ["NEEDS_JSON"])
           bad = sorted(k for k in expected if needs.get(k, {}).get("result") != "success")
           if set(needs) != expected or bad:
               print("not all jobs succeeded:", {k: v.get("result") for k, v in needs.items()}, file=sys.stderr)
               sys.exit(1)
-          print("all five jobs succeeded")
+          print("all 15 jobs succeeded")
           PY

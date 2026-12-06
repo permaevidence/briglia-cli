@@ -316,8 +316,14 @@ struct PlaywrightSelftest: AsyncParsableCommand {
         check("3.1 second start: verified and reused, config untouched, npm not run again",
               again == .configured(token: hA, changed: false) && readConfigBytes() == before3 && fx.npmInvocations().count == 1, "\(again)")
 
+        // The steady-state path must wait the handshake delay; a legacy entry
+        // must not. Both sides compare against the same delay. Its 3 s margin
+        // is far above the stalls seen on loaded CI runners so far (0.61 s in
+        // v0.2.39, 0.92 s for the legacy path in 0.2.74 public CI); only a
+        // stall longer than the delay itself could still fail the legacy side.
+        let handshakeDelay: TimeInterval = 3.0
         var delayed = fx.dependencies(manifests: mA, flag: flag)
-        delayed.steadyStateHandshakeDelay = 0.6
+        delayed.steadyStateHandshakeDelay = handshakeDelay
         let tDelay = Date()
         let steady = await BrowserAutomationBootstrap.ensureConfigured(dependencies: delayed)
         let steadyElapsed = Date().timeIntervalSince(tDelay)
@@ -326,8 +332,8 @@ struct PlaywrightSelftest: AsyncParsableCommand {
         let legacyQuick = await BrowserAutomationBootstrap.ensureConfigured(dependencies: delayed)
         let legacyElapsed = Date().timeIntervalSince(tLegacy)
         check("3.2 steady state (entry already on this build's lockfile, marker present) waits the handshake delay; a legacy entry does not",
-              steady == .configured(token: hA, changed: false) && steadyElapsed >= 0.6
-              && legacyQuick == .configured(token: hA, changed: true) && legacyElapsed < 0.6,
+              steady == .configured(token: hA, changed: false) && steadyElapsed >= handshakeDelay
+              && legacyQuick == .configured(token: hA, changed: true) && legacyElapsed < handshakeDelay,
               "steady=\(steadyElapsed)s legacy=\(legacyElapsed)s \(steady) \(legacyQuick)")
 
         // MARK: 4. Legacy switch preserves everything else

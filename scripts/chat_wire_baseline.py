@@ -16,9 +16,12 @@ import shutil
 import subprocess
 import tempfile
 
-# Pinned-tree builds on Linux compile with 2 jobs: 4 parallel frontends of the
-# large ConversationManager were OOM-killed (exit 137) on the 16 GB runner.
-LINUX_JOBS = ["-j", "2"] if sys.platform.startswith("linux") else []
+# Pinned-tree builds on Linux compile with 2 jobs on runners with 12 GiB or more
+# (4 parallel frontends of the large ConversationManager were OOM-killed, exit
+# 137, on the 16 GB runner) and with 1 job below that (2 thrashed the 7.6 GiB
+# private runner into "lost communication"); see scripts/ci_build_jobs.py.
+from ci_build_jobs import linux_jobs  # noqa: E402  (memory-aware -j; see that module)
+LINUX_JOBS = linux_jobs()
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SOURCE = "4dd86133de03b484bed62fb81ce59935b89a7de8"
