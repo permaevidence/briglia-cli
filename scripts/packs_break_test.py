@@ -39,6 +39,8 @@ MDG, OLL, OPR, ORF, OEN, OCV, OPD, OST5, ORW = (T + "PackMembersDigest.swift", O
                                               O + "OfficeRunFolder.swift", O + "OfficeEngine.swift", O + "OfficeConvert.swift",
                                               O + "OfficePDF.swift", O + "OfficeSelfTest.swift", O + "OfficeRaw.swift")
 MCC = T + "MacApps/MacCodeCheck.swift"
+MAD = T + "MacApps/MacAppDetection.swift"
+TTS = "TelegramConcierge/CLI/TestToolShims.swift"
 TCS = "TelegramConcierge/Services/ToolchainService.swift"
 GEN, MAE, GIT, LPM, SCH, REP = (T + "PackGeneratedFiles.swift", "TelegramConcierge/Services/MediaAudioExtraction.swift",
                                 "TelegramConcierge/Services/GitCheckpoint.swift", "TelegramConcierge/Services/LinuxPackageMap.swift",
@@ -654,7 +656,7 @@ MUTATIONS = [
     ("P420", "the structural PDF check counts /Pages as a page", "TO21", "m5b output checks", OPD,
      [('        let n = text.matches(#"/Type\\s*/Page(?![a-zA-Z])"#)', '        let n = text.matches(#"/Type\\s*/Page"#)')]),
     ("P421", "publication replaces an existing file", "TO24", "m5b output checks", OCV,
-     [("        if e == EEXIST { return .exists }", "        if e == EEXIST { _ = rename(tmp.path, target.path); return .published }")]),
+     [("        if linked == EEXIST { return .exists }", "        if linked == EEXIST { _ = rename(tmp.path, target.path); return .published }")]),
     ("P422", "the input is converted in place", "TO25", "m5b conversion runs", OCV,
      [("        let r = OfficeProcess.run(engine.executable, arguments(profile: run.profile, format: format, outDir: run.out, input: copy),",
        "        let r = OfficeProcess.run(engine.executable, arguments(profile: run.profile, format: format, outDir: run.out, input: source),")]),
@@ -688,8 +690,8 @@ MUTATIONS = [
     ("P433", "cancel signals end the converter without stopping the engine", "TO36-15", "m5b cancel and raw", OPR,
      [("            signal(s, SIG_IGN)\n", "")]),
     ("P434", "the stale-folder sweep signals the recorded engine group", "TO37", "m5b cancel and raw", ORF,
-     [("            let v = verdict(name: name, engine: engine, engineRecordUnreadable: unreadable, ownerAlive: ownerAlive, groupGone: { pgid in",
-       "            if let e = engine { _ = killpg(e.pgid, SIGKILL) }\n            let v = verdict(name: name, engine: engine, engineRecordUnreadable: unreadable, ownerAlive: ownerAlive, groupGone: { pgid in")]),
+     [("            let v = verdict(name: name, readEngine: { readEngineRecord(rec) }, ownerAlive: isOwnerAlive, groupGone: { pgid in",
+       "            if let e = readEngineRecord(rec).0 { _ = killpg(e.pgid, SIGKILL) }\n            let v = verdict(name: name, readEngine: { readEngineRecord(rec) }, ownerAlive: isOwnerAlive, groupGone: { pgid in")]),
     ("P435", "the engine runs before it is recorded", "TO37", "m5b cancel and raw", OPR,
      [("        guard record(id) else { killAndReap(pid); return .failure(.refused(\"the engine could not be recorded\")) }\n        if let verify",
        "        if let verify"),
@@ -711,6 +713,31 @@ MUTATIONS = [
     ("P442", "any .pyc counts as bytecode, outside __pycache__ too", "TO45", "m5b request checks", MCC,
      [('        guard parts.count >= 2, parts[parts.count - 2] == "__pycache__", let last = parts.last,',
        '        guard parts.count >= 2, let last = parts.last,')]),
+    # --- M5b round 2: the Homebrew incident (test shims) and Codex r1 ---
+    ("P443", "Homebrew lookups ignore the test shim seam", "TO46", "m5b test shims", TCS,
+     [('        if let shim = PackSeams.env("BRIGLIA_PACK_TEST_BREW") {', '        if let shim = PackSeams.env("BRIGLIA_PACK_TEST_BREW_OFF") {')]),
+    ("P444", "the test shims are not put first on PATH", "TO46", "m5b test shims", TTS,
+     [('        setenv("PATH", ([dir] + rest).joined(separator: ":"), 1)\n', '        setenv("PATH", (rest + [dir]).joined(separator: ":"), 1)\n')]),
+    ("P445", "a changed bytecode entry that is a link is tolerated", "TO47", "m5b request checks", MCC,
+     [('        if let a = (added + altered).first(where: { !isPlainFile($0) }) { return "a changed bytecode entry is not a plain file: \\(a)" }\n', '')]),
+    ("P446", "reported paths resolved through links before classification", "TO47", "m5b request checks", MCC,
+     [('        let p = URL(fileURLWithPath: reported).standardizedFileURL.path\n',
+       '        let p = URL(fileURLWithPath: reported).standardizedFileURL.resolvingSymlinksInPath().path\n')]),
+    ("P447", "every app may deviate by bytecode, Chrome too", "TO48", "m5b request checks", MAD,
+     [('    static func toleratesBytecode(_ id: MacAppID) -> Bool { id == .libreoffice }', '    static func toleratesBytecode(_ id: MacAppID) -> Bool { true }')]),
+    ("P448", "the sweep reads the engine record before the owner check", "TO49", "m5b run folders", ORF,
+     [('            let v = verdict(name: name, readEngine: { readEngineRecord(rec) }, ownerAlive: isOwnerAlive, groupGone: { pgid in',
+       '            let early = readEngineRecord(rec)\n            let v = verdict(name: name, readEngine: { early }, ownerAlive: isOwnerAlive, groupGone: { pgid in')]),
+    ("P449", "a failed staging leaves its temporary file", "TO50", "m5b output checks", OCV,
+     [('            close(fd)\n            guard let problem else { return nil }\n            unlink(path)\n',
+       '            close(fd)\n            guard let problem else { return nil }\n')]),
+    ("P450", "without hard links the target is created and written in place", "TO50", "m5b output checks", OCV,
+     [('        let moved: Int32 = fault("rename") ?? renameNoReplace(tmp.path, target.path)',
+       '        let moved: Int32 = fault("rename") ?? (stage(target.path) == nil ? 0 : EIO)')]),
+    ("P451", "a lost owner answer reported as installing", "TO51", "m5b engine decisions", OEN,
+     [('            switch PackToolchainCLI.observe(OfficePack.id, table: table) {', '            switch Optional(PackOwner.Answer(state: .installing, pack: OfficePack.id)) {')]),
+    ("P452", "the conversion result drops user_must_act", "TO52", "m5b linux libraries", OCV,
+     [('        if !out.ok && out.userMustAct == nil { out.userMustAct = false }\n', '        out.userMustAct = nil\n')]),
 ]
 
 
@@ -789,4 +816,6 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import test_tool_shims
+    sys.exit(test_tool_shims.guarded(main))
