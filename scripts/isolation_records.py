@@ -59,6 +59,14 @@ def record_problem(r, want, spec):
         return "did not pass"
     if not isinstance(r.get("runner"), dict) or not r["runner"]:
         return "has no runner"
+    if want["platform"].startswith("linux"):
+        # The record must state the kernel setting the sandbox ran under; a
+        # relaxed Ubuntu user-namespace restriction is not what users run.
+        userns = r["runner"].get("usernsRestriction")
+        if userns not in ("1", "absent"):
+            return f"made with the user-namespace restriction {userns!r} (needs Ubuntu's default 1, or a kernel without it)"
+        if userns == "1" and r["runner"].get("apparmorProfile") != "present":
+            return "made under the restriction without Briglia's AppArmor profile recorded"
     cases = r.get("cases")
     if not isinstance(cases, list) or not all(isinstance(c, dict) for c in cases):
         return "has no case list"

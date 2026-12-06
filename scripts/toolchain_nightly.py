@@ -80,29 +80,40 @@ def main():
         fonts = (glob.glob(os.path.join(store, "fonts", "*-g*")) or [None])[0]
 
         if LINUX:
-            # The Layer-1 additions exactly as Briglia states them (libraries, AppArmor profile).
-            sample = os.path.join(work, "sample.html")
-            with open(sample, "w") as f:
+            # The Layer-1 additions exactly as Briglia states them in its own
+            # structured refusals (libraries for the PDF printer and LibreOffice,
+            # the AppArmor profile on Ubuntu 23.10+), run with the runner's sudo.
+            html = os.path.join(work, "sample.html")
+            with open(html, "w") as f:
                 f.write("<!doctype html><p>hello</p>")
-            for attempt in range(3):
-                pdf = os.path.join(work, f"sample{attempt}.pdf")
-                p = subprocess.run([exe, "__html-pdf", sample, pdf], capture_output=True, text=True, env=env, timeout=600)
-                res_json = {}
-                for cand in (p.stdout.strip(), (p.stdout.strip().splitlines() or [""])[-1]):
-                    try:
-                        res_json = json.loads(cand)
+            fodt = os.path.join(work, "sample.fodt")
+            with open(fodt, "w") as f:
+                f.write('<?xml version="1.0"?><office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+                        'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:version="1.3" '
+                        'office:mimetype="application/vnd.oasis.opendocument.text"><office:body><office:text><text:p>x</text:p>'
+                        '</office:text></office:body></office:document>')
+            probes = [("html", lambda n: [exe, "__html-pdf", html, os.path.join(work, f"h{n}.pdf")]),
+                      ("office", lambda n: [exe, "__office-convert", fodt, os.path.join(work, f"o{n}.pdf")])]
+            for what, argv in probes:
+                for attempt in range(3):
+                    p = subprocess.run(argv(attempt), capture_output=True, text=True, env=env, timeout=900)
+                    res_json = {}
+                    for cand in (p.stdout.strip(), (p.stdout.strip().splitlines() or [""])[-1]):
+                        try:
+                            res_json = json.loads(cand)
+                            break
+                        except ValueError:
+                            continue
+                    ua = res_json.get("user_action") or res_json.get("userAction") or ""
+                    cmd = None
+                    if "missing" in f"{res_json.get('error', '')} {res_json.get('cause', '')}" and res_json.get("next"):
+                        cmd = res_json["next"][0]
+                    elif res_json.get("cause") == "sandbox_unavailable" and "once with: " in ua:
+                        cmd = ua.split("once with: ", 1)[1]
+                    report["steps"].append({"label": f"layer-1 probe {what} {attempt}", "rc": p.returncode, "ok": True, "tail": p.stdout[-1500:]})
+                    if cmd is None:
                         break
-                    except ValueError:
-                        continue
-                cmd = None
-                if res_json.get("error") == "missing_system_libraries" and res_json.get("next"):
-                    cmd = res_json["next"][0]
-                elif res_json.get("cause") == "sandbox_unavailable" and "once with: " in (res_json.get("user_action") or res_json.get("userAction") or ""):
-                    cmd = (res_json.get("user_action") or res_json.get("userAction")).split("once with: ", 1)[1]
-                report["steps"].append({"label": f"layer-1 probe {attempt}", "rc": p.returncode, "ok": True, "tail": p.stdout[-1500:]})
-                if cmd is None:
-                    break
-                step(f"layer-1 addition as Briglia states it ({cmd.split()[0]} …)", ["bash", "-c", cmd], env, timeout=900)
+                    step(f"layer-1 addition for {what}, as Briglia states it ({cmd.split()[0]} …)", ["bash", "-c", cmd], env, timeout=900)
 
         mx = a.matrix or os.path.join(work, "matrix.json")
         step("HTML→PDF network-off matrix (production configuration)", [exe, "__html-pdf-matrix", "--json", mx], env, timeout=1800)

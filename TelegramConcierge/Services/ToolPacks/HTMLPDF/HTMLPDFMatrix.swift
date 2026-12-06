@@ -145,8 +145,18 @@ enum HTMLPDFMatrix {
         var u = utsname()
         uname(&u)
         func field<T>(_ v: T) -> String { withUnsafeBytes(of: v) { String(decoding: $0.prefix(while: { $0 != 0 }), as: UTF8.self) } }
-        return ["os": field(u.sysname), "release": field(u.release), "machine": field(u.machine),
-                "osVersion": ProcessInfo.processInfo.operatingSystemVersionString, "briglia": adaCLIVersion]
+        var r = ["os": field(u.sysname), "release": field(u.release), "machine": field(u.machine),
+                 "osVersion": ProcessInfo.processInfo.operatingSystemVersionString, "briglia": adaCLIVersion]
+        #if os(Linux)
+        // The kernel setting the sandbox ran under (plan v7.11 §34.3, C3): a
+        // record made with Ubuntu's user-namespace restriction relaxed does
+        // not show what users run, and the gate refuses it.
+        let sysctl = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns"
+        r["usernsRestriction"] = (try? String(contentsOfFile: sysctl, encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "absent"
+        r["apparmorProfile"] = RuntimeFS.kind(LinuxChromiumSystem.profilePath(uid: getuid())) == .regular ? "present" : "absent"
+        #endif
+        return r
     }
 
     /// `hosts`: selftests limit the destinations; production takes them all.
