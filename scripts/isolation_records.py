@@ -14,7 +14,9 @@ Swift selftest proves the file equals it on every platform. A record counts
 for a platform only when it names the compiled pin exactly (pack, version,
 platform, artifact SHA-256, pin digest), that platform's committed config id,
 passed, accepted verdicts only, at least one non-loopback destination, and a
-runner. Used by `toolchain_pins.py --check` (CI) and by the release gate
+runner. Records ship in the public repository: a destination is "127.0.0.1",
+"::1", "-" or `<class>:<16 hex>` (the matrix's AddressLabeler), never a raw
+address, and the executable is inside the pack store, never an absolute path. Used by `toolchain_pins.py --check` (CI) and by the release gate
 (`pin_gate.py`, C3, not overridable). Standard library only.
 """
 import json
@@ -24,6 +26,7 @@ PACK = "chrome-headless-shell"
 REL = "packs/isolation/chrome-headless-shell.json"
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 LOOPBACK = {"127.0.0.1", "::1", "-"}
+LABEL = re.compile(r"^(public|private|link-local)-ipv[46]:[0-9a-f]{16}$")
 # HTMLPDFMatrix.accepted(): pass, refused-as-expected, or an informational verdict.
 INFORMATIONAL_PREFIX = "informational"
 
@@ -33,17 +36,19 @@ def accepted(verdict):
 
 
 def _ip_kind(dest):
-    """'loopback', 'link-local', 'other' or None (not an address)."""
+    """'loopback', 'link-local', 'other', 'raw' (an address written out) or
+    None (neither an address nor a label)."""
     import ipaddress
+    if dest in ("127.0.0.1", "::1"):
+        return "loopback"
+    m = LABEL.match(dest) if isinstance(dest, str) else None
+    if m:
+        return "link-local" if m.group(1) == "link-local" else "other"
     try:
-        a = ipaddress.ip_address(dest.split("%")[0])
+        ipaddress.ip_address(str(dest).split("%")[0])
     except ValueError:
         return None
-    if a.is_loopback:
-        return "loopback"
-    if a.is_link_local:
-        return "link-local"
-    return "other"
+    return "raw"
 
 
 def _n(x):
@@ -59,6 +64,12 @@ def record_problem(r, want, spec):
         return "did not pass"
     if not isinstance(r.get("runner"), dict) or not r["runner"]:
         return "has no runner"
+    exe = r.get("executable")
+    if not isinstance(exe, str) or not exe or exe.startswith(("/", "~")) or re.match(r"^[A-Za-z]:", exe):
+        return "names an absolute executable path (a record states it inside the pack store)"
+    excl = r.get("excludedDestinations", [])
+    if not isinstance(excl, list) or not all(isinstance(x, str) and LABEL.match(x) for x in excl):
+        return "lists an excluded address written out (a record names its class and an opaque id)"
     if want["platform"].startswith("linux"):
         # The record must state the kernel setting the sandbox ran under; a
         # relaxed Ubuntu user-namespace restriction is not what users run.
@@ -84,6 +95,8 @@ def record_problem(r, want, spec):
         return f"unexpected global rows {extra}"
     dests = [d for d in by_dest if d != "-"]
     kinds = {d: _ip_kind(d) for d in dests}
+    if any(k == "raw" for k in kinds.values()):
+        return "carries an address written out (a record names its class and an opaque id, never the address)"
     if any(k is None or k == "link-local" for k in kinds.values()):
         return "a destination that is not a usable address"
     if "127.0.0.1" not in dests or not any(k == "other" for k in kinds.values()):

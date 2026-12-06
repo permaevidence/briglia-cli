@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(CryptoKit)
+import CryptoKit
+#else
+import Crypto
+#endif
 #if canImport(Glibc)
 import Glibc
 #else
@@ -16,6 +21,8 @@ import Darwin
 // its own in production.
 
 struct HTMLPDFMatrixCase: Codable, Equatable, Sendable {
+    /// "127.0.0.1", "::1", "-" (a global row), or `<class>:<id>` for every
+    /// other address (`AddressLabeler`): records and logs never carry one.
     var destination: String
     var name: String
     var controlTcp: Int
@@ -34,10 +41,13 @@ struct HTMLPDFMatrixRecord: Codable, Equatable, Sendable {
     var artifactSha256: String
     var pinDigest: String
     var isolationConfigId: String
+    /// Inside the pack store (`chrome-headless-shell/<generation>/chs/…`),
+    /// never the absolute path (it names the user's home).
     var executable: String
     /// Where it ran: OS, version, kernel/machine, Briglia version.
     var runner: [String: String]
-    /// Own addresses not tested (link-local), recorded as a limitation.
+    /// Own addresses not tested (link-local), recorded as a limitation, as
+    /// labels like the destinations.
     var excludedDestinations: [String]
     var at: Date
     var cases: [HTMLPDFMatrixCase]
@@ -111,6 +121,52 @@ enum HTMLPDFMatrix {
     /// The machine's own addresses (loopback first), from getifaddrs.
     static func destinations() -> [String] { addresses().tested }
 
+    /// What a record or a log line may say about an address (plan v7.11
+    /// §34.3; records ship in the public repository and CI logs are public):
+    /// loopback as is, every other address as its class and an id keyed by a
+    /// random per-run key that is never stored. Ids tell destinations apart
+    /// within one record and say nothing else; a public IPv4 cannot be found
+    /// again by trying every address.
+    struct AddressLabeler: Sendable {
+        let key: [UInt8]
+        init(key: [UInt8]? = nil) {
+            self.key = key ?? (0..<32).map { _ in UInt8.random(in: 0...255) }
+        }
+        func label(_ host: String) -> String {
+            if host == "-" || host == "127.0.0.1" || host == "::1" { return host }
+            let id = SHA256.hash(data: Data(key + Array(host.utf8))).prefix(8).map { String(format: "%02x", $0) }.joined()
+            return "\(HTMLPDFMatrix.addressClass(host)):\(id)"
+        }
+    }
+
+    /// public-ipv4 | private-ipv4 (RFC 1918, 100.64/10) | link-local-ipv4 |
+    /// public-ipv6 | private-ipv6 (fc00::/7) | link-local-ipv6 | unknown.
+    static func addressClass(_ host: String) -> String {
+        var v4 = in_addr()
+        if inet_pton(AF_INET, host, &v4) == 1 {
+            let b = withUnsafeBytes(of: &v4) { Array($0) }          // network byte order
+            if b[0] == 10 || (b[0] == 172 && (16...31).contains(b[1])) || (b[0] == 192 && b[1] == 168)
+                || (b[0] == 100 && (64...127).contains(b[1])) { return "private-ipv4" }
+            if b[0] == 169 && b[1] == 254 { return "link-local-ipv4" }
+            return "public-ipv4"
+        }
+        var v6 = in6_addr()
+        let bare = host.split(separator: "%", maxSplits: 1).first.map(String.init) ?? host
+        if inet_pton(AF_INET6, bare, &v6) == 1 {
+            let b = withUnsafeBytes(of: &v6) { Array($0) }
+            if b[0] == 0xfe && (b[1] & 0xc0) == 0x80 { return "link-local-ipv6" }
+            if (b[0] & 0xfe) == 0xfc { return "private-ipv6" }
+            return "public-ipv6"
+        }
+        return "unknown"
+    }
+
+    /// The executable as a record states it: inside the pack store.
+    static func storeRelative(_ path: String) -> String {
+        if let r = path.range(of: "/briglia-packs/", options: .backwards) { return String(path[r.upperBound...]) }
+        return URL(fileURLWithPath: path).lastPathComponent
+    }
+
     static func addresses() -> (tested: [String], excluded: [String]) {
         var out = ["127.0.0.1"]
         var excluded: [String] = []
@@ -161,14 +217,15 @@ enum HTMLPDFMatrix {
 
     /// `hosts`: selftests limit the destinations; production takes them all.
     static func run(_ e: HTMLPDFEngine, platform: String, settle: TimeInterval = 1.5, hosts only: [String]? = nil,
-                    log: (String) -> Void = { _ in }) -> HTMLPDFMatrixRecord {
+                    labeler: AddressLabeler = AddressLabeler(), log: (String) -> Void = { _ in }) -> HTMLPDFMatrixRecord {
         var rows: [HTMLPDFMatrixCase] = []
+        let L = labeler.label
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("briglia-chs-matrix-\(UUID().uuidString)", isDirectory: true)
         try? PrivateStorage.ensureDirectory(dir)
         defer { HeadlessShellPDF.removeRunFolder(dir) }
         guard let delay = try? LoopbackCanary() else {
             return HTMLPDFMatrixRecord(pack: HeadlessShellPDF.pack, version: e.version, platform: platform, artifactSha256: "", pinDigest: e.digest,
-                                       isolationConfigId: HeadlessShellPDF.isolationConfigId, executable: e.executable,
+                                       isolationConfigId: HeadlessShellPDF.isolationConfigId, executable: storeRelative(e.executable),
                                        runner: runner(), excludedDestinations: [], at: Date(),
                                        cases: [HTMLPDFMatrixCase(destination: "-", name: "*", controlTcp: 0, controlUdp: 0, productionTcp: 0,
                                                                  productionUdp: 0, verdict: "error: no delay canary")], passed: false)
@@ -178,8 +235,8 @@ enum HTMLPDFMatrix {
         if let only { hosts = only }
         for host in hosts {
             guard let canary = try? LoopbackCanary(host: host) else {
-                rows.append(HTMLPDFMatrixCase(destination: host, name: "*", controlTcp: 0, controlUdp: 0, productionTcp: 0, productionUdp: 0,
-                                              verdict: "error: canary cannot listen on \(host)"))
+                rows.append(HTMLPDFMatrixCase(destination: L(host), name: "*", controlTcp: 0, controlUdp: 0, productionTcp: 0, productionUdp: 0,
+                                              verdict: "error: canary cannot listen on \(L(host))"))
                 continue
             }
             defer { canary.stop() }
@@ -212,12 +269,12 @@ enum HTMLPDFMatrix {
                 } else {
                     verdict = "error: control \(cr), production \(pr)"
                 }
-                rows.append(HTMLPDFMatrixCase(destination: host, name: name, controlTcp: ct, controlUdp: cu, productionTcp: pt, productionUdp: pu, verdict: verdict))
-                log("\(host) \(name): control \(ct)/\(cu) production \(pt)/\(pu) → \(verdict)")
+                rows.append(HTMLPDFMatrixCase(destination: L(host), name: name, controlTcp: ct, controlUdp: cu, productionTcp: pt, productionUdp: pu, verdict: verdict))
+                log("\(L(host)) \(name): control \(ct)/\(cu) production \(pt)/\(pu) → \(verdict)")
             }
             // Proxy variables in the child's environment must not matter
             // (§4.7 part 3): production with HTTP(S)_PROXY/ALL_PROXY at the canary.
-            rows.append(proxyCase(e, canary: canary, dir: dir, settle: settle, log: log))
+            rows.append(proxyCase(e, canary: canary, dir: dir, settle: settle, label: L, log: log))
         }
         // A page that would navigate itself without script is refused before any spawn.
         let refresh = dir.appendingPathComponent("refresh.html")
@@ -236,13 +293,14 @@ enum HTMLPDFMatrix {
         let pp = PackPinTable.compiled.platform.flatMap { tablePin?.platform($0) }
         return HTMLPDFMatrixRecord(pack: HeadlessShellPDF.pack, version: e.version, platform: platform,
                                    artifactSha256: pp?.artifacts.first?.sha256 ?? "", pinDigest: e.digest,
-                                   isolationConfigId: HeadlessShellPDF.isolationConfigId, executable: e.executable,
-                                   runner: runner(), excludedDestinations: excluded, at: Date(), cases: rows, passed: passed)
+                                   isolationConfigId: HeadlessShellPDF.isolationConfigId, executable: storeRelative(e.executable),
+                                   runner: runner(), excludedDestinations: excluded.map(L), at: Date(), cases: rows, passed: passed)
     }
 
     /// Production with proxy variables pointing at the canary; the control
     /// is the same page with the variables and without the flags.
-    static func proxyCase(_ e: HTMLPDFEngine, canary: LoopbackCanary, dir: URL, settle: TimeInterval, log: (String) -> Void) -> HTMLPDFMatrixCase {
+    static func proxyCase(_ e: HTMLPDFEngine, canary: LoopbackCanary, dir: URL, settle: TimeInterval,
+                          label: (String) -> String = AddressLabeler().label, log: (String) -> Void) -> HTMLPDFMatrixCase {
         let target = "http://192.0.2.1:9/x.png"        // TEST-NET-1: only a proxy can answer
         let page = dir.appendingPathComponent("proxy.html")
         try? PrivateStorage.writeAtomically(Data("<!doctype html><html><head><meta charset=\"utf-8\"></head><body><img src=\"\(target)\"></body></html>".utf8), to: page, mode: 0o600)
@@ -272,7 +330,7 @@ enum HTMLPDFMatrix {
         } else {
             verdict = "error: control \(cr), production \(pr)"
         }
-        log("\(canary.host) proxy-variables: control \(ct)/\(cu) production \(pt)/\(pu) → \(verdict)")
-        return HTMLPDFMatrixCase(destination: canary.host, name: "proxy-variables", controlTcp: ct, controlUdp: cu, productionTcp: pt, productionUdp: pu, verdict: verdict)
+        log("\(label(canary.host)) proxy-variables: control \(ct)/\(cu) production \(pt)/\(pu) → \(verdict)")
+        return HTMLPDFMatrixCase(destination: label(canary.host), name: "proxy-variables", controlTcp: ct, controlUdp: cu, productionTcp: pt, productionUdp: pu, verdict: verdict)
     }
 }
