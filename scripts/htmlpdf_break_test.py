@@ -188,6 +188,9 @@ MUTATIONS = [
        "        if true {\n            verdict = (pt > 0 || pu > 0) ? \"leak\" : (ct > 0 ? \"pass\" : \"inconclusive\")\n            // An unexercised")], ANY),
     # Status (§31.8)
     # --- M6a (plan v7.11 §34.3) ---
+    ("H74", "group write by any group counts as private", "HP126", "linux pure", LIN,
+     [("            let groupOK = mode & 0o020 == 0 || (owner == uid && isPrivate(UInt32(st.st_gid), uid))",
+       "            let groupOK = true")]),
     ("H70", "the base flags ignore the platform (macOS flags everywhere)", "HP122", "engine arguments", H + "HeadlessShellPDF.swift",
      [("        if platform == .macosArm64 { f.append(\"--use-mock-keychain\") }", "        f.append(\"--use-mock-keychain\")")]),
     ("H71", "the matrix accepts a lease of another pin digest", "HP124", "engine arguments", H + "HTMLPDFMatrix.swift",

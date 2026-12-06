@@ -127,7 +127,8 @@ enum LinuxChromiumSystem {
     /// The store root must keep the default store's protection (§31.7
     /// round-2 note): owned by this user, not writable by group or others,
     /// and the same for every ancestor except root-owned sticky folders.
-    static func rootIsProtected(_ root: String, uid: UInt32) -> Bool {
+    static func rootIsProtected(_ root: String, uid: UInt32, privateGroup: ((UInt32, UInt32) -> Bool)? = nil) -> Bool {
+        let isPrivate = privateGroup ?? userPrivateGroup
         var path = root
         var first = true
         while true {
@@ -135,17 +136,41 @@ enum LinuxChromiumSystem {
             guard lstat(path, &st) == 0 else { return false }
             let owner = st.st_uid
             let mode = st.st_mode & 0o7777
+            // Group write is no write by other users when the folder's group
+            // is this user's private group (Ubuntu's default umask 002 makes
+            // ~/.local and its folders 0775; plan v7.11, M6a finding).
+            let groupOK = mode & 0o020 == 0 || (owner == uid && isPrivate(UInt32(st.st_gid), uid))
             if first {
-                guard owner == uid, mode & 0o022 == 0 else { return false }
+                guard owner == uid, mode & 0o002 == 0, groupOK else { return false }
             } else {
                 let sticky = mode & 0o1000 != 0
-                guard owner == uid || owner == 0, mode & 0o022 == 0 || (owner == 0 && sticky) else { return false }
+                guard owner == uid || owner == 0, (mode & 0o002 == 0 && groupOK) || (owner == 0 && sticky) else { return false }
             }
             first = false
             if path == "/" { return true }
             path = (path as NSString).deletingLastPathComponent
             if path.isEmpty { path = "/" }
         }
+    }
+
+    /// A user-private group: the user's own primary group, named like the
+    /// user, with no listed member other than the user, and no other
+    /// account using it as its primary group.
+    static func userPrivateGroup(_ gid: UInt32, _ uid: UInt32) -> Bool {
+        guard let pw = getpwuid(uid), pw.pointee.pw_gid == gid, let gr = getgrgid(gid) else { return false }
+        let user = String(cString: pw.pointee.pw_name)
+        guard String(cString: gr.pointee.gr_name) == user else { return false }
+        var m = gr.pointee.gr_mem
+        while let p = m?.pointee {
+            if String(cString: p) != user { return false }
+            m = m?.advanced(by: 1)
+        }
+        setpwent()
+        defer { endpwent() }
+        while let e = getpwent() {
+            if e.pointee.pw_gid == gid && e.pointee.pw_uid != uid { return false }
+        }
+        return true
     }
 
     /// The one-line command (root-owned, 0644, then loaded), for a person.

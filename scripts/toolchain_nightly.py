@@ -102,7 +102,8 @@ def main():
                 step(f"install {pk} (again)", [exe, "toolchain", "install", pk], env, timeout=1800)
         store = os.path.join(home, "d", "briglia-packs")
         py = (glob.glob(os.path.join(store, "python", "*-g*", "python", "bin", "python3")) or [None])[0]
-        fonts = (glob.glob(os.path.join(store, "fonts", "*-g*")) or [None])[0]
+        # generation folders only (their .complete/.use sidecars sit beside them)
+        fonts = (sorted(d for d in glob.glob(os.path.join(store, "fonts", "*-g*")) if os.path.isdir(d)) or [None])[-1]
 
         if LINUX:
             # The Layer-1 additions exactly as Briglia states them in its own
@@ -155,6 +156,7 @@ def main():
             fp = (glob.glob(os.path.join(store, "ffmpeg", "*-g*", "bin", "ffprobe")) or [shutil.which("ffprobe")])[0]
             if ff and fp:
                 kt += ["--ffmpeg", ff, "--ffprobe", fp]
+            report["engines"] = {"python": py, "fonts": fonts, "ffmpeg": ff, "ffprobe": fp}
             launchers = [os.path.join(home, "d", "briglia", "bin")] + sorted(
                 {os.path.dirname(p) for p in glob.glob(os.path.join(store, "pandoc", "*-g*", "**", "pandoc"), recursive=True)
                  if os.path.isfile(p) and os.access(p, os.X_OK)})

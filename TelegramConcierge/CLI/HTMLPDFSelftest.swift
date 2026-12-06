@@ -854,6 +854,12 @@ final class HTMLPDFHarness {
             let open = LinuxChromiumSystem.rootIsProtected(PackStore.realPath(mine.path) ?? mine.path, uid: getuid())
             chmod(mine.path, 0o700)
             check("HP107", "a store root writable by others gets no profile; a private one does (ancestors checked)", !open && (okProt || isTmpChainWritable()), "\(okProt) \(open)")
+            chmod(mine.path, 0o770)
+            let viaPrivate = LinuxChromiumSystem.rootIsProtected(PackStore.realPath(mine.path) ?? mine.path, uid: getuid(), privateGroup: { _, _ in true })
+            let viaShared = LinuxChromiumSystem.rootIsProtected(PackStore.realPath(mine.path) ?? mine.path, uid: getuid(), privateGroup: { _, _ in false })
+            chmod(mine.path, 0o700)
+            check("HP126", "group write by the user's private group (Ubuntu's umask 002) is not write by others; a shared group's is",
+                  (viaPrivate || isTmpChainWritable()) && !viaShared, "\(viaPrivate) \(viaShared)")
             let user = LinuxBrowse.environment(userChrome: "/usr/bin/google-chrome", packExecutable: "/p/chrome", fontsConf: "/f.conf")
             let packEnv = LinuxBrowse.environment(userChrome: nil, packExecutable: "/p/chrome", fontsConf: "/f.conf")
             let none = LinuxBrowse.environment(userChrome: nil, packExecutable: nil, fontsConf: nil)
