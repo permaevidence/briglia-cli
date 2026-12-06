@@ -144,6 +144,7 @@ enum PythonPack {
         while i < args.count {
             let a = args[i]
             guard a.hasPrefix("-"), a != "-", a != "--" else { return nil }      // a script, stdin or `--`: not venv
+            if PythonUserEnv.longWithValue.contains(a) { i += 2; continue }        // --check-hash-based-pycs MODE
             if a.hasPrefix("--") { i += 1; continue }                              // --help-env, --version, …
             var chars = Array(a.dropFirst())
             while let c = chars.first {

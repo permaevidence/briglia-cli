@@ -641,7 +641,7 @@ final class AppChatSocketServer {
         // Tool packs (toolchain plan §6.4): launchers, `briglia-toolchain`
         // and the terminal install ask this assistant's pack owner. Answered
         // at once; the install runs on its own thread.
-        case "pack_request", "pack_status", "pack_invalidate", "pack_cancel":
+        case "pack_request", "pack_status", "pack_invalidate", "pack_cancel", "python_env_rebuild":
             // Off the main actor: `pack_cancel` waits (bounded) for the
             // cancelled jobs to end.
             let request = PackOwnerSocket.Request(type: type, object: object)

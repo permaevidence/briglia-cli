@@ -54,7 +54,8 @@ struct PacksSelftest: ParsableCommand {
     static let seamKeys = ["BRIGLIA_PACK_TEST_BACKOFF_MS", "BRIGLIA_PACK_TEST_CRASH", "BRIGLIA_PACK_TEST_FREE_BYTES",
                            "BRIGLIA_PACK_TEST_KILL_WINDOWS", "BRIGLIA_PACK_TEST_MISSING_TOOL", "BRIGLIA_PACK_TEST_NO_CANCEL_WATCHER",
                            "BRIGLIA_PACK_TEST_NOKILL", "BRIGLIA_PACK_TEST_PAUSE", "BRIGLIA_PACK_TEST_PINS", "BRIGLIA_PACK_TEST_WORKER_WRAP",
-                           "BRIGLIA_PACK_TEST_CONSTRAINED",
+                           "BRIGLIA_PACK_TEST_CONSTRAINED", "BRIGLIA_PACK_TEST_SYSTEM_FALLBACK",
+                           "BRIGLIA_PACK_TEST_USER_ENV_FSYNC_FAIL",
                            // The macOS official-app track (B1–B3): fixture folders, specs, sources, install
                            // folders and floors; the WebKit helper's test switches.
                            "BRIGLIA_PACK_TEST_MACAPPS", "BRIGLIA_PACK_TEST_NO_GUI", "BRIGLIA_PACK_TEST_WEBKIT_HANG",
@@ -130,6 +131,15 @@ struct PacksSelftest: ParsableCommand {
         let source = URL(fileURLWithPath: ProcessInfo.processInfo.arguments[0]).resolvingSymlinksInPath()
         let linked = root.appendingPathComponent(linkName)
         if link(source.path, linked.path) != 0 { try fm.copyItem(at: source, to: linked) }
+        // The resource bundle beside the copy (M2b: Briglia's own skill
+        // scripts are recognised by their place in BundledSkills).
+        #if os(Linux)
+        let bundleName = "briglia-cli_briglia.resources"
+        #else
+        let bundleName = "briglia-cli_briglia.bundle"
+        #endif
+        let bundle = source.deletingLastPathComponent().appendingPathComponent(bundleName)
+        if RuntimeFS.kind(bundle.path) == .directory { try? fm.createSymbolicLink(at: root.appendingPathComponent(bundleName), withDestinationURL: bundle) }
         // The child leads its own process group and never outlives this
         // process (toolchain M3: orphaned children ran for hours).
         let status = SelftestChild.run(linked.path, ["__packs-selftest", "--child"] + (only.map { ["--only", $0] } ?? []), env: env)
@@ -384,6 +394,11 @@ enum PacksSelftestOps {
             m3Child(pack ?? "")
         case let o where o.hasPrefix("m5b-"):
             m5bOp(o, pack ?? "")
+        case "user-env-rebuild":
+            userEnvRebuild(table)
+        case "user-env-create":
+            // M2b: the user's Python environment made in a child (crash seams).
+            userEnvCreate(table)
         case "hold-use":
             guard case .admitted(let lease) = PackStore.admit(pack ?? "", table: table) else { print("NOT-ADMITTED"); throw ExitCode(5) }
             print("READY"); fflush(stdout)

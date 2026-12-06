@@ -17,7 +17,7 @@ import Darwin
 // store (its locks serialise them with every installer).
 
 enum PackToolchainCLI {
-    static let verbs: Set<String> = ["status", "install", "wait", "fix", "retry", "remove"]
+    static let verbs: Set<String> = ["status", "install", "wait", "fix", "retry", "remove", "python-env"]
     static let defaultWait: TimeInterval = 100
 
     struct Output {
@@ -46,11 +46,13 @@ enum PackToolchainCLI {
 
     static func usage() -> String {
         "usage: briglia-toolchain status [pack] [--json] | install <pack> | wait <pack> [--timeout N] | fix <pack> | retry <pack> | remove <pack> [--old]"
+            + " | python-env [status | rebuild [--accept-missing]]"
     }
 
     /// Runs one verb; lines go to `emit` as they come (install progress).
     static func run(_ args: [String], table: PackPinTable, emit: @escaping (String) -> Void) -> Int32 {
         guard let verb = args.first, verbs.contains(verb) else { emit(usage()); return PackRun.exitUsage }
+        if verb == "python-env" { return pythonEnv(Array(args.dropFirst()), table: table, emit: emit) }
         var pack: String?
         var json = false, old = false
         var timeout = defaultWait
@@ -87,6 +89,33 @@ enum PackToolchainCLI {
         case "wait": return wait(pack!, timeout: timeout, table: table, emit: emit)
         case "fix": return fix(pack!, table: table, emit: emit)
         default: return remove(pack!, old: old, table: table, emit: emit)
+        }
+    }
+
+    // MARK: the user's Python environment (M2b)
+
+    /// `python-env [status]` and `python-env rebuild [--accept-missing]`.
+    static func pythonEnv(_ args: [String], table: PackPinTable, emit: @escaping (String) -> Void) -> Int32 {
+        guard PythonPack.applies(table) else { emit("Briglia's Python is not available on this platform."); return 1 }
+        switch args {
+        case [], ["status"]:
+            for l in PythonUserEnv.detailLines(table: table) { emit(l.trimmingCharacters(in: .whitespaces)) }
+            return 0
+        case ["rebuild"], ["rebuild", "--accept-missing"]:
+            let accept = args.count == 2
+            switch PythonUserEnv.rebuild(table: table, force: true, acceptMissing: accept, notify: { emit($0) }, log: { emit($0) }) {
+            case .noEnv: emit("There is no Python environment yet: the first python3, pip or briglia-python run makes it."); return 0
+            case .upToDate: emit("Your Python environment already runs on the selected Python."); return 0
+            case .packNotReady: emit("Briglia's Python is not installed: `briglia-toolchain install python`."); return 1
+            case .busy: emit("Your Python environment is being changed by another run; try again in a moment."); return PackRun.exitInstalling
+            case .held: return 0
+            case .rebuilt(let n): emit("Your Python environment now runs on the selected Python (\(n) package\(n == 1 ? "" : "s") reinstalled)."); return 0
+            case .switchedWithout: return 0
+            case .keptOld: return 1
+            case .failed(let why): emit("Your Python environment could not be rebuilt: \(why)"); return 1
+            }
+        default:
+            emit(usage()); return PackRun.exitUsage
         }
     }
 
@@ -308,6 +337,27 @@ enum PackToolchainCLI {
                 break
             }
         }
+        // M2b: previous user Python environments go first, so their records no
+        // longer keep the Python versions they ran on.
+        if pack == PythonPack.id, PythonPack.applies(table) {
+            let r = PythonUserEnv.removeOld()
+            if r.busy {
+                legacyRefused = true
+                emit("✖ " + PackFailureReport.make(pack, step: .removal, cause: .busy_in_use,
+                                                    details: ["reason": "your Python environment is being rebuilt; its previous environments were not looked at"],
+                                                    next: ["briglia-toolchain remove python --old (again in a few minutes)"]).json)
+            }
+            for e in r.removed {
+                legacyRemoved = true
+                emit("✔ removed your previous Python environment \(e.id) (\(PackStatusText.mb(e.bytes)))")
+            }
+            for id in r.inUse {
+                legacyRefused = true
+                emit("✖ " + PackFailureReport.make(pack, step: .removal, cause: .busy_in_use,
+                                                    details: ["reason": "a running program still uses your previous Python environment \(id)"],
+                                                    next: ["briglia-toolchain remove python --old"]).json)
+            }
+        }
         guard RuntimeFS.kind(PackStorePaths.packDir(pack).path) == .directory else {
             if !pending && !legacyRemoved && !legacyRefused { emit("Nothing of \(pack) is installed.") }
             if legacyRefused { return PackRun.exitFailure }
@@ -322,7 +372,7 @@ enum PackToolchainCLI {
             case .leftInPlace(let why): emit("· left \(item.generation): \(why)")
             }
         }
-        if res.items.isEmpty && !legacyRemoved { emit(old ? "No old versions of \(pack) to remove." : "Nothing of \(pack) to remove.") }
+        if res.items.isEmpty && !legacyRemoved && !legacyRefused { emit(old ? "No old versions of \(pack) to remove." : "Nothing of \(pack) to remove.") }
         if res.freedBytes > 0 { emit("Freed \(PackStatusText.mb(res.freedBytes)).") }
         for v in res.dependentVenvs { emit("note: the virtual environment \(v) was based on a removed version and stops working; recreate it with `briglia-python -m venv`.") }
         for g in res.dependentGenerations { emit("note: \(g) was built with a removed version; `briglia-toolchain fix` reinstalls it.") }

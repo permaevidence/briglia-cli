@@ -10,6 +10,11 @@ enum PackOwnerSocket {
 
     static func handle(_ type: String, _ o: [String: Any], owner: PackOwner = .shared) -> [String: Any] {
         let pack = (o["pack"] as? String) ?? ""
+        // M2b: a launcher found the user's Python environment on an older
+        // python generation; it is rebuilt in the background.
+        if type == "python_env_rebuild" {
+            return ["state": PythonUserEnv.rebuildInBackground(table: owner.table) ? "rebuilding" : "ok"]
+        }
         if type == "pack_invalidate" || type == "pack_cancel" {
             guard pack.isEmpty || PackPin.validID(pack) else { return ["state": "failed", "pack": pack, "error": "pack IDs only"] }
             var out: [String: Any] = ["state": "ok", "pack": pack]
@@ -73,6 +78,8 @@ enum PackOwnerStartup {
         for why in r.refused { log("tool launcher left alone: \(why)") }
         PackOwner.shared.invalidate()
         PackOwner.shared.refusalSink = { text in outbox.enqueue(text) }
+        PythonUserEnv.noticeSink = { text in outbox.enqueue(text) }
+        outbox.deliver()
         PackOwner.shared.recordSelections()
         // §4.2: a python pack completed while this assistant was stopped
         // (a terminal install) retires the venv here.
@@ -81,6 +88,9 @@ enum PackOwnerStartup {
             let retired = PythonPack.retireLegacyIfPackReady(PackOwner.shared.table)
             if retired == .retired { log("python: the venv of earlier releases is retired (kept until `briglia-toolchain remove python --old`)") }
             for pack in convergeSetupLayer(owner: .shared) { log("tool packs: installing \(pack) in the background") }
+            // M2b: the user's Python environment follows a new python
+            // generation (reinstalling the user's packages), in the background.
+            if PythonUserEnv.rebuildInBackground(table: PackOwner.shared.table) { log("python: moving your Python environment to the new Python") }
         }
     }
 

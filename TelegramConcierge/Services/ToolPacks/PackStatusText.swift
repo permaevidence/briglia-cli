@@ -106,7 +106,7 @@ enum PackStatusText {
         if pins.isEmpty { out.append(pack == nil ? "This Briglia carries no tool packs." : "This Briglia has no pack called \(pack!).") }
         for pin in pins {
             out.append(stateLine(pin, table: table, owner: owner(pin.id)))
-            if pin.id == PythonPack.id { out += PythonPack.legacyStatusLines(table) }
+            if pin.id == PythonPack.id { out += PythonPack.legacyStatusLines(table) + PythonUserEnv.detailLines(table: table) }
         }
         guard RuntimeFS.kind(PackStorePaths.root.path) != .absent else { return out }
         let st = PackStore.status(table: table)
@@ -157,6 +157,7 @@ enum PackStatusText {
                 out.append("🧹 Old tool versions use \(mb(st.oldBytes)): `briglia-toolchain status` lists them")
             }
         }
+        if PythonPack.applies(table), let line = PythonUserEnv.statusLine() { out.append(line) }
         for p in PackStatusHooks.all { out += p.statusLines() }
         return out
     }
@@ -171,6 +172,9 @@ enum PackStatusText {
         out.append("· compiled pins: \(table.pins.count) pack\(table.pins.count == 1 ? "" : "s") for \(platform.rawValue) (table \(table.digest.prefix(12)))")
         out.append("· pack store: \(PackStorePaths.root.path)\(RuntimeFS.kind(PackStorePaths.root.path) == .absent ? " (not created yet)" : "")")
         for pin in table.pins where pin.platform(platform) != nil { out.append("· \(stateLine(pin, table: table))") }
+        if PythonPack.applies(table) {
+            out += PythonUserEnv.detailLines(table: table).map { "· " + $0.trimmingCharacters(in: .whitespaces) }
+        }
         if let c = context {
             let launcher = c.binDir.appendingPathComponent(PackLaunchers.toolchainCommand)
             let current = FileManager.default.contents(atPath: launcher.path).map { String(decoding: $0, as: UTF8.self) }

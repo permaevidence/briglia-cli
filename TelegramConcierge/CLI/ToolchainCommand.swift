@@ -9,7 +9,7 @@ struct ToolchainCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "toolchain",
         abstract: "Media/document tools on the userdata partition (no root, OTA-safe).",
-        subcommands: [Status.self, Install.self, Upgrade.self, Remove.self, Fix.self, Wait.self, Retry.self],
+        subcommands: [Status.self, Install.self, Upgrade.self, Remove.self, Fix.self, Wait.self, Retry.self, PythonEnv.self],
         defaultSubcommand: Status.self)
 
     /// Tool packs (private toolchain plan §7.2): `briglia toolchain <verb>
@@ -37,6 +37,15 @@ struct ToolchainCommand: AsyncParsableCommand {
         @Argument(help: "Pack ID") var pack: String
         @Option(name: .long, help: "Seconds to wait (default 100).") var timeout: Int = 100
         func run() throws { try ToolchainCommand.runPacks(["wait", pack, "--timeout", "\(timeout)"]) }
+    }
+
+    /// M2b: the user's Python environment (`status`, `rebuild [--accept-missing]`).
+    struct PythonEnv: ParsableCommand {
+        static let configuration = CommandConfiguration(
+            commandName: "python-env", abstract: "Your Python environment (where python3 and pip install packages): status, or rebuild it on the current Python.")
+        @Argument(help: "status (default) or rebuild") var action: String = "status"
+        @Flag(name: .long, help: "With rebuild: switch even if some packages cannot be reinstalled (they are named).") var acceptMissing = false
+        func run() throws { try ToolchainCommand.runPacks(["python-env", action] + (acceptMissing ? ["--accept-missing"] : [])) }
     }
 
     struct Retry: ParsableCommand {

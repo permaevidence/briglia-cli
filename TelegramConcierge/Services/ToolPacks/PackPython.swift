@@ -21,8 +21,9 @@ import Darwin
 //      (PIP_CONFIG_FILE=/dev/null, PIP_NO_INPUT=1, --isolated, -I);
 //   2. the standard library is compiled once (the payload is read-only
 //      afterwards, so nothing could cache byte code later);
-//   3. an EXTERNALLY-MANAGED marker makes `pip install` in the pack say
-//      "make a virtual environment" instead of "permission denied".
+//   3. an EXTERNALLY-MANAGED marker makes `pip install` in the bare pack
+//      point to Briglia's pip (the user's environment, M2b) instead of
+//      "permission denied".
 // Validation, quarantine, read-only, the self-test (§7.4) and publication
 // (members recorded at install) follow as for every pack.
 
@@ -37,10 +38,10 @@ enum PackPythonRecipe {
     static let externallyManaged = """
     [externally-managed]
     Error=This is Briglia's own Python: it is shared and read-only.
-     To add packages, make a virtual environment first:
-       briglia-python -m venv --system-site-packages .venv
-     (--system-site-packages keeps pandas, matplotlib and the other packages
-     Briglia ships), then install with .venv/bin/pip install <package>.
+     To add packages, use Briglia's pip (or python3 -m pip, briglia-python -m pip):
+       pip install <package>
+     They go into your own Python environment, which keeps pandas, matplotlib
+     and the other packages Briglia ships.
 
     """
 

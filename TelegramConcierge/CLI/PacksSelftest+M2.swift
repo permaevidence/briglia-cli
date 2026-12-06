@@ -50,26 +50,155 @@ extension PacksHarness {
         fi
         echo "No broken requirements found."
         exit 0 ;;
+      "-m pip check")
+        # The base of a venv run: dep-2 marks a pack generation whose `dep` breaks `app` (M2b round 3).
+        base=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+        # zcheckerr: pip check exits 1 but names no problem (M2b round 13; exit 1 since round 16).
+        ls -d "$here"/lib/python3.14/site-packages/zcheckerr-*.dist-info >/dev/null 2>&1 && { echo "cannot run" >&2; exit 1; }
+        # zcheckkill: a check killed after reporting one problem (M2b round 14).
+        ls -d "$here"/lib/python3.14/site-packages/zcheckkill-*.dist-info >/dev/null 2>&1 && { echo "oldapp 1.0 requires gone-dep, which is not installed."; kill -9 $$; }
+        if [ -e "$base/dep-2" ] && ls -d "$here"/lib/python3.14/site-packages/app-*.dist-info >/dev/null 2>&1; then
+          echo "app 1.0 has requirement dep<2, but you have dep 2.0."; exit 1
+        fi
+        echo "No broken requirements found."
+        exit 0 ;;
+      "-m pip uninstall")
+        shift 3
+        # Like pip: without --isolated, PIP_REQUIREMENT adds the names of that file (M2b round 16b).
+        iso=""; for a in "$@"; do [ "$a" = "--isolated" ] && iso=1; done
+        if [ -z "$iso" ] && [ -n "${PIP_REQUIREMENT-}" ]; then
+          for q in $(grep -v '^#' "$PIP_REQUIREMENT" | sed 's/[=<>].*//; s/^editable://'); do rm -rf "$here/lib/python3.14/site-packages/$q"-*.dist-info; done
+        fi
+        # Like pip 26.3: --isolated still reads PIP_CONFIG_FILE (else the user's pip.conf); a `requirement = FILE` there adds its names.
+        conf="${PIP_CONFIG_FILE-}"; [ -z "$conf" ] && conf="$HOME/.config/pip/pip.conf"     # pip's user file when unset
+        if [ "$conf" != "/dev/null" ] && [ -f "$conf" ]; then
+          cf=$(sed -n 's/^requirement *= *//p' "$conf" | head -n 1)
+          if [ -n "$cf" ] && [ -f "$cf" ]; then
+            for q in $(grep -v '^#' "$cf" | sed 's/[=<>].*//; s/^editable://'); do rm -rf "$here/lib/python3.14/site-packages/$q"-*.dist-info; done
+          fi
+        fi
+        for a in "$@"; do case "$a" in -*) ;; *) rm -rf "$here/lib/python3.14/site-packages/$a"-*.dist-info
+          # zlockun leaves the packages unlistable after its removal (M2b round 13).
+          [ "$a" = "zlockun" ] && chmod 311 "$here/lib/python3.14/site-packages";; esac; done
+        echo "pip-uninstalled $*"
+        exit 0 ;;
+      "-m pip install")
+        shift 3
+        sp="$here/lib/python3.14/site-packages"
+        printf '%s\n' "$@" > "$here/last-pip-args.txt"
+        reqs=""; prev=""
+        for a in "$@"; do
+          if [ "$prev" = "-r" ]; then reqs="$reqs $(grep -v '^#' "$a" | tr '\n' ' ')"
+          elif [ "$prev" != "--progress-bar" ]; then case "$a" in -*) ;; *) reqs="$reqs $a";; esac; fi
+          prev="$a"
+        done
+        # Like pip: PIP_REQUIREMENT adds the requirements of that file (M2b round 14).
+        [ -n "${PIP_REQUIREMENT-}" ] && reqs="$reqs $(grep -v '^#' "$PIP_REQUIREMENT" | tr '\n' ' ')"
+        echo "pip-ran prefix=$here timeout=${PIP_DEFAULT_TIMEOUT-} check=${PIP_DISABLE_PIP_VERSION_CHECK-}"
+        for r in $reqs; do case "$r" in nowheel*|*==0.0) echo "ERROR: No matching distribution found for $r" >&2; exit 1;; esac; done
+        at=""; last=""
+        for r in $reqs; do
+          # editable:NAME installs NAME 1.0 as an editable copy (M2b round 16).
+          case "$r" in editable:*)
+            en=${r#editable:}; rm -rf "$sp/$en"-*.dist-info; mkdir -p "$sp/$en-1.0.dist-info"
+            printf 'Metadata-Version: 2.1\nName: %s\nVersion: 1.0\n\n' "$en" > "$sp/$en-1.0.dist-info/METADATA"
+            printf '{"url":"file:///w/%s","dir_info":{"editable":true}}' "$en" > "$sp/$en-1.0.dist-info/direct_url.json"
+            echo pip > "$sp/$en-1.0.dist-info/INSTALLER"
+            printf '%s-1.0.dist-info/INSTALLER,,\n' "$en" > "$sp/$en-1.0.dist-info/RECORD"
+            continue;;
+          esac
+          # `name @ url` (M2b round 8): the url goes into the project's direct_url.json.
+          if [ "$r" = "@" ]; then at=1; continue; fi
+          if [ -n "$at" ]; then
+            at=""; base=${r%%#*}; frag=""; [ "$base" != "$r" ] && frag=${r#*#}
+            dv="$sp/$last-1.0.dist-info"
+            # A url naming "-v2" builds version 2.0 (a local project that moved on, M2b round 12).
+            case "$base" in *-v2*) mv "$dv" "$sp/$last-2.0.dist-info"; dv="$sp/$last-2.0.dist-info"; printf 'Metadata-Version: 2.1\nName: %s\nVersion: 2.0\n\n' "$last" > "$dv/METADATA"; printf '%s-2.0.dist-info/INSTALLER,,\n' "$last" > "$dv/RECORD";; esac
+            if [ -n "$frag" ]; then
+              alg=${frag%%=*}; hex=${frag#*=}
+              case "$base" in *otherbuild*) hex=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb;; esac
+              printf '{"url":"%s","archive_info":{"hashes":{"%s":"%s"}}}' "$base" "$alg" "$hex" > "$dv/direct_url.json"
+            else
+              printf '{"url":"%s"}' "$base" > "$dv/direct_url.json"
+            fi
+            # A url naming "-v2fail" installs 2.0 and then fails (an interrupted retry, M2b round 13).
+            case "$base" in *-v2fail*) exit 1;; esac
+            continue
+          fi
+          n=${r%%==*}; v=${r#*==}; [ "$v" = "$r" ] && v=1.0; last=$n
+          # zbumper's install replaces foo (a dependency moving on, M2b R5).
+          [ "$n" = "zbumper" ] && rm -rf "$sp"/foo-*.dist-info && mkdir -p "$sp/foo-9.9.dist-info" && printf 'Name: foo\nVersion: 9.9\n\n' > "$sp/foo-9.9.dist-info/METADATA" && echo pip > "$sp/foo-9.9.dist-info/INSTALLER" && printf 'foo-9.9.dist-info/INSTALLER,,\n' > "$sp/foo-9.9.dist-info/RECORD"
+          rm -rf "$sp/$n"-*.dist-info          # like pip: the installed version goes first
+          mkdir -p "$sp/$n-$v.dist-info"
+          printf 'Metadata-Version: 2.1\nName: %s\nVersion: %s\n\n' "$n" "$v" > "$sp/$n-$v.dist-info/METADATA"
+          echo pip > "$sp/$n-$v.dist-info/INSTALLER"
+          printf '%s-%s.dist-info/INSTALLER,,\n' "$n" "$v" > "$sp/$n-$v.dist-info/RECORD"
+          # zlocksp leaves the new environment's packages unlistable (M2b round 12).
+          [ "$n" = "zlocksp" ] && chmod 311 "$sp"
+        done
+        exit 0 ;;
       "-I -m compileall")
         [ -f "$here/compile-fails" ] && { echo "compile error" >&2; exit 1; }
         mkdir -p "$here/lib/python3.14/__pycache__"
         : > "$here/lib/python3.14/__pycache__/os.cpython-314.pyc"
+        exit 0 ;;
+      "-I -S -c")
+        # The package listing (M2b round 12): what importlib.metadata reports, for the fixtures.
+        env="$5"; out="$6"; lib="$env/lib"; sp=""; n=0
+        if [ -e "$lib" ]; then
+          ls "$lib" > /dev/null || exit 3
+          for d in "$lib"/python3.*; do
+            [ -e "$d" ] || continue
+            [ -x "$d" ] || { echo "PermissionError: $d" >&2; exit 3; }
+            if [ -d "$d/site-packages" ]; then sp="$d/site-packages"; n=$((n+1)); fi
+          done
+        fi
+        [ $n -ne 1 ] && { echo "expected one site-packages, found $n" >&2; exit 4; }
+        {
+          printf '{"dists": ['
+          first=1
+          if [ -n "$sp" ]; then
+            ls "$sp" > /dev/null || exit 3
+            for di in "$sp"/*.dist-info; do
+              [ -e "$di" ] || continue
+              [ -d "$di" ] || { echo "not a project folder: $di" >&2; exit 5; }
+              [ -e "$di/RECORD" ] || { echo "an incomplete installation (no RECORD) at $di" >&2; exit 7; }
+              { [ -e "$di/INSTALLER" ] && grep -q "^$(basename "$di")/INSTALLER," "$di/RECORD"; } || { echo "an incomplete installation (not finished by its installer) at $di" >&2; exit 7; }
+              if [ -e "$di/METADATA" ] && [ ! -r "$di/METADATA" ]; then echo "PermissionError: $di/METADATA" >&2; exit 3; fi
+              name=$(sed -n '/^$/q; s/^Name: //p' "$di/METADATA" 2>/dev/null | head -n 1)
+              ver=$(sed -n '/^$/q; s/^Version: //p' "$di/METADATA" 2>/dev/null | head -n 1)
+              if [ -z "$name" ] || [ -z "$ver" ]; then echo "no name or version in the metadata of $di" >&2; exit 6; fi
+              du=null
+              if [ -e "$di/direct_url.json" ]; then du=$(cat "$di/direct_url.json") || exit 3; fi
+              [ $first = 1 ] || printf ', '
+              first=0
+              printf '{"name": "%s", "version": "%s", "path": "%s", "direct_url": %s}' "$name" "$ver" "$di" "$du"
+            done
+          fi
+          printf '], "site_packages": "%s"}' "$sp"
+        } > "$out" || exit 3
         exit 0 ;;
       "-I -c"*)
         echo "briglia-python 3.14.10"; echo briglia-stdlib-ok; echo briglia-probe-ok
         exit 0 ;;
     esac
     echo "fakepy $*"
+    echo "prefix=$here"
     echo "PYTHONNOUSERSITE=${PYTHONNOUSERSITE-}"
     echo "MPLBACKEND=${MPLBACKEND-}"
     echo "SSL_CERT_FILE=${SSL_CERT_FILE-}"
     if [ "$1" = "-m" ] && [ "$2" = "venv" ]; then
       for a in "$@"; do [ "$a" = "--bogus" ] && { echo "venv: unrecognized arguments: --bogus" >&2; exit 2; }; done
+      [ -n "${FAKEPY_VENV_LOG-}" ] && echo "venv $*" >> "$FAKEPY_VENV_LOG"
       for d in "$@"; do :; done
       for a in "$@"; do [ "$a" = "--clear" ] && rm -rf "$d"; done
       # Like CPython: pyvenv.cfg is rewritten, an existing interpreter link is kept.
-      mkdir -p "$d/bin" && printf 'home = %s\n' "$here/bin" > "$d/pyvenv.cfg"
-      [ -e "$d/bin/python" ] || [ -L "$d/bin/python" ] || ln -s "$here/bin/python3.14" "$d/bin/python"
+      # Run from a venv (the user's environment, M2b), home is the BASE
+      # interpreter's folder, as sys._base_executable gives CPython.
+      base=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+      mkdir -p "$d/bin" "$d/lib/python3.14/site-packages" && printf 'home = %s\n' "$base/bin" > "$d/pyvenv.cfg"
+      for a in "$@"; do [ "$a" = "--system-site-packages" ] && echo "include-system-site-packages = true" >> "$d/pyvenv.cfg"; done
+      [ -e "$d/bin/python" ] || [ -L "$d/bin/python" ] || ln -s "$base/bin/python3.14" "$d/bin/python"
     fi
     exit 0
 
@@ -157,6 +286,7 @@ extension PacksHarness {
         runM2Launcher()
         runM2Legacy()
         runM2Setup()
+        runM2b()
     }
 
     // MARK: pure parts
@@ -231,8 +361,8 @@ extension PacksHarness {
                       read(py.appendingPathComponent("pip-lock.txt")) == pp.lockText!
                       && read(py.appendingPathComponent("pip-wheels.txt")).split(separator: "\n").map(String.init) == fx.wheels.keys.sorted())
                 let em = read(py.appendingPathComponent("lib/python3.14/EXTERNALLY-MANAGED"))
-                check("TP14", "install: the pack carries an EXTERNALLY-MANAGED marker that tells pip users to make a venv",
-                      em.hasPrefix("[externally-managed]\nError=") && em.contains("briglia-python -m venv"))
+                check("TP14", "install: the pack carries an EXTERNALLY-MANAGED marker that points pip users to Briglia's pip (their environment, M2b)",
+                      em.hasPrefix("[externally-managed]\nError=") && em.contains("pip install <package>") && !em.contains("-m venv"))
                 let marker = PackStore.marker(PackGenRef(pin: ref(PythonPack.id), generation: r.generation!))
                 let names = Set(marker?.members.map(\.path) ?? [])
                 check("TP15", "install: members are recorded at install, including pip's and the byte-code files, and the payload is read-only",
@@ -393,6 +523,10 @@ extension PacksHarness {
                 chmod(lost.deletingLastPathComponent().path, 0o755); unlink(lost.path)
                 let rebuilt = PackInstaller.install(PythonPack.id, table: fixTable, repair: true, binary: selfPath, environment: try installEnv())
                 let g1 = PackGenRef(pin: ref(PythonPack.id), generation: r.generation!)
+                // M2b: briglia-python runs the user's environment, which stays on
+                // its base until a rebuild; these checks are about venvs made from
+                // the repaired generation, so the environment starts afresh on it.
+                PacksFixture.forceRemove(group.appendingPathComponent("briglia/runtime/python-user"))
                 let bad = try runTool(l, ["-m", "venv", "--bogus", venv])
                 let keptAfterBad = PackStore.classify(table: table).first { $0.info.generation == g1.generation && $0.pack == PythonPack.id }
                 let rec = PackStore.derivedRecords().first { $0.path == venv }
@@ -422,9 +556,10 @@ extension PacksHarness {
                 let ctx = launcherContext(missingTools: true)
                 let front = PackLaunchers.desiredFront(ctx)
                 let none = PackLaunchers.desiredFront(launcherContext(missingTools: false))
-                check("TP45", "python3: on a Mac without Apple's developer tools it is the pack's briglia-python; with the tools, no python3 launcher",
-                      front["python3"] == PackLaunchers.packLauncher(binary: selfPath, pack: PythonPack.id, command: PythonPack.command, profile: "default", pins: table.digest)
-                      && none["python3"] == nil)
+                // M2b: python3 is the pack's launcher (the user's environment) with or without the tools.
+                let want = PackLaunchers.packLauncher(binary: selfPath, pack: PythonPack.id, command: "python3", profile: "default", pins: table.digest)
+                check("TP45", "python3: the python pack's launcher (the user's environment) on a Mac with or without Apple's developer tools",
+                      front["python3"] == want && none["python3"] == want)
                 // The wrapper of earlier releases is replaced; a user's own file never is.
                 let bin = group.appendingPathComponent("bin2", isDirectory: true)
                 try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)

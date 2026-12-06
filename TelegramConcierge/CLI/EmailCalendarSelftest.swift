@@ -219,7 +219,10 @@ struct EmailCalendarSelftest: AsyncParsableCommand {
         // Security plan v24 §7.9.1: Briglia's own command directory (the
         // private agentmail broker wrapper) goes first, then ~/.local/bin;
         // the private Node fallback shims last.
-        let own = RuntimePaths.binDir.path, fallback = RuntimePaths.fallbackBinDir.path
+        // M2b: the user's Python environment's bin follows Briglia's bin
+        // where the python pack exists.
+        let own = ([RuntimePaths.binDir.path] + (PythonPack.applies() ? [PythonUserEnv.currentBin.path] : [])).joined(separator: ":")
+        let fallback = RuntimePaths.fallbackBinDir.path
         check("Briglia's bin, then ~/.local/bin, moved to the front of an inherited PATH (rest preserved), fallback shims last",
               BashTools.augmentedPath("/opt/homebrew/bin:\(home)/.local/bin:/usr/bin")
               == "\(own):\(home)/.local/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:\(fallback)")
