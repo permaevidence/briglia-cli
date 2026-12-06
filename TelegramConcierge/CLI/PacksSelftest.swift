@@ -59,7 +59,9 @@ struct PacksSelftest: ParsableCommand {
                            "BRIGLIA_PACK_TEST_MACAPPS", "BRIGLIA_PACK_TEST_NO_GUI", "BRIGLIA_PACK_TEST_WEBKIT_HANG",
                            "BRIGLIA_PACK_TEST_WEBKIT_WATCHDOG",
                            // M3: transcription's AVFoundation helper stalls at a stage.
-                           "BRIGLIA_PACK_TEST_AV_STALL"]
+                           "BRIGLIA_PACK_TEST_AV_STALL",
+                           // M5a (§31.7): Linux library check.
+                           "BRIGLIA_PACK_TEST_MISSING_SONAMES"]
 
     /// Seams that are honoured for `version`, given each one set to "1".
     static func honouredSeams(version: String) -> [String] {

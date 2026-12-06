@@ -9,6 +9,14 @@ the run inconclusive). The file is restored afterwards, also on error or
 Ctrl-C. Local review tool (one debug rebuild per break): run it under
 ~/Desktop/briglia-app/tools/heavy.sh with a `tc-` label.
 
+M5a (plan v7.8 §31.1 item 3: the official Chrome no longer prints PDFs):
+Q20–Q23, Q25–Q30, Q36–Q38, Q40, Q41 and Q86 were removed together with the
+Chrome printing code they targeted (ChromeHTMLPDF.swift, the Chrome proven
+list and self-test records, the running-code check, the Chrome install
+request of __html-pdf). Their successors for the pinned engine are H1–H47 in
+scripts/htmlpdf_break_test.py (decision H29–H31, flags H15–H18, process
+group H19/H20, self-test H25–H28, publication H33/H34).
+
 Usage: macapps_break_test.py [--only P3,P7] [--list]
 """
 import argparse
@@ -28,9 +36,9 @@ SPEC, DET, BROWSE, REG = T + "MacAppSpec.swift", T + "MacAppDetection.swift", T 
 SUP, SUPPORT, INST, SRC = T + "MacAppSupervisor.swift", T + "MacAppInstallSupport.swift", T + "MacAppInstaller.swift", T + "MacAppSource.swift"
 DL = "TelegramConcierge/Services/ToolPacks/PackDownload.swift"
 STATUS, HOOKS = T + "MacAppStatus.swift", "TelegramConcierge/Services/ToolPacks/PackStatusText.swift"
+HTMLSTATUS = "TelegramConcierge/Services/ToolPacks/HTMLPDF/HTMLPDFStatus.swift"
 MATRIX, MDNS, MRUN = T + "WebKitMatrix.swift", T + "WebKitMatrix+DNS.swift", T + "WebKitMatrix+Run.swift"
-CHROME, ADMIT, RENDER, WK, GROUP = (T + "ChromeHTMLPDF.swift", T + "HTMLPDFAdmission.swift", T + "HTMLPDFRender.swift",
-                                    T + "WebKitPDF.swift", T + "GroupProcess.swift")
+ADMIT, RENDER, WK, GROUP = (T + "HTMLPDFAdmission.swift", T + "HTMLPDFRender.swift", T + "WebKitPDF.swift", T + "GroupProcess.swift")
 
 # (id, label, witness check, selftest group filter, file, [(old, new)])
 MUTATIONS = [
@@ -57,35 +65,9 @@ MUTATIONS = [
     ("Q9", "an unreadable seam falls back to the real folders", "MA43", "seams", SPEC,
      [("            return MacAppSeamFile(roots: [], launchServices: false, specs: nil, floors: nil, proven: nil)", "            return nil")]),
     # B2: HTML→PDF
-    ("Q20", "WebKit chosen although Chrome is admitted", "MB1", "decision", RENDER,
-     [("        case .admitted(let c): return .chrome(c)", "        case .admitted: why = \"x\"")]),
-    ("Q21", "an unadmitted WebKit prints anyway", "MB4", "decision", RENDER,
-     [("        guard f.webkitAdmitted else {", "        guard f.webkitAdmitted || true else {")]),
-    ("Q22", "the WebRTC isolation flag is dropped", "MB11", "chrome flags", CHROME,
-     [('        "--webrtc-ip-handling-policy=disable_non_proxied_udp",\n', "")]),
-    ("Q23", "--use-mock-keychain dropped", "MB10", "chrome flags", CHROME,
-     [('"--use-mock-keychain", "--no-pdf-header-footer",', '"--no-pdf-header-footer",')]),
-    ("Q24", "the proven list matches by major version", "MB21", "proven list", ADMIT,
+    ("Q24", "the proven list matches by major version", "MB21", "webkit admission", ADMIT,
      [("effective.contains { $0.engine == engine && $0.version == version && $0.isolationConfigId == configId }",
        "effective.contains { $0.engine == engine && $0.version.split(separator: \".\").first == version.split(separator: \".\").first && $0.isolationConfigId == configId }")]),
-    ("Q25", "the self-test cache ignores the executable path", "MB23", "selftest cache", ADMIT,
-     [("(r.version == version && r.executable == executable && r.cdhash == cdhash && r.isolationConfigId == configId)",
-       "(r.version == version && r.cdhash == cdhash && r.isolationConfigId == configId)")]),
-    ("Q26", "a silent control counts as a pass", "MC12", "chrome selftest", CHROME,
-     [("        guard ctl.tcpAccepts > 0, ctl.udpPackets > 0 else {", "        guard ctl.tcpAccepts >= 0 else {")]),
-    ("Q27", "a non-zero Chrome exit is a failure even with a valid PDF", "MC3", "chrome render", CHROME,
-     [("        case .exited, .signaled:\n            if let pages = validPDF(output) {",
-       "        case .exited, .signaled:\n            if r.end == .exited(0), let pages = validPDF(output) {")]),
-    ("Q28", "first launches get the normal deadline", "MC6", "chrome deadlines", CHROME,
-     [("deadline: first ? deadlines.first : deadlines.normal", "deadline: deadlines.normal")]),
-    ("Q29", "only the leader is killed at the deadline", "MC7", "chrome deadlines", GROUP,
-     [("        let end = wait(pid, until: t0.addingTimeInterval(deadline))\n        stopGroup(pid)\n",
-       "        let end = wait(pid, until: t0.addingTimeInterval(deadline))\n"), ("                killpg(pid, SIGTERM)\n", "                kill(pid, SIGTERM)\n"),
-      ("                killpg(pid, SIGKILL)\n                while waitpid(pid, &status, 0) < 0 && errno == EINTR {}\n                return .timedOut",
-       "                kill(pid, SIGKILL)\n                while waitpid(pid, &status, 0) < 0 && errno == EINTR {}\n                return .timedOut")]),
-    ("Q30", "an existing output is overwritten", "MC2", "chrome render", CHROME,
-     [('        guard RuntimeFS.kind(output.path) == .absent else { return .failed("the output already exists") }\n',
-       '        unlink(output.path)\n')]),
     ("Q31", "page JavaScript allowed in the WebKit helper", "ME3", "webkit helper", WK,
      [("cfg.defaultWebpagePreferences.allowsContentJavaScript = args.variant == .control", "cfg.defaultWebpagePreferences.allowsContentJavaScript = true")]),
     ("Q32", "the block-all rule list is not installed", "ME5", "webkit helper", WK,
@@ -94,23 +76,11 @@ MUTATIONS = [
      [("        guard hasGUISession() else {", "        guard hasGUISession() || true else {")]),
     ("Q34", "the WebKit deadline is ignored", "ME8", "webkit helper", RENDER,
      [("env: env, cwd: run.path, deadline: deadline, outputDir: run)", "env: env, cwd: run.path, deadline: HTMLPDFRender.webkitDeadline, outputDir: run)")]),
-    ("Q35", "the injected CSS keeps contextual alternates", "MB13", "chrome flags", WK,
+    ("Q35", "the injected CSS keeps contextual alternates", "MB13", "webkit admission", WK,
      [('"calt" 0, ', "")]),
     # Round-1 corrections
-    ("Q36", "Chrome started without the suspended code check", "MC20", "chrome replaced", GROUP,
-     [("        if verify != nil { flags |= Int16(POSIX_SPAWN_START_SUSPENDED) }\n", ""),
-      ("        if let verify {\n", "        if let verify, false {\n")]),
-    ("Q37", "the running code's cdhash is not compared", "MC20", "chrome replaced", T + "MacCodeCheck.swift",
-     [("        guard running == cdhash else {", "        guard running == cdhash || true else {")]),
-    ("Q38", "the self-test cache ignores the code (cdhash)", "MB23", "selftest cache", ADMIT,
-     [("&& r.cdhash == cdhash && r.isolationConfigId", "&& r.isolationConfigId")]),
     ("Q39", "the helper's own watchdog reported as render_failed", "ME9", "webkit helper", RENDER,
      [('            case "timeout": error = "timeout"            // the helper\'s own watchdog\n', "")]),
-    ("Q40", "publication replaces an existing file", "MD7", "render request", RENDER,
-     [("renamex_np(tmp.path, destination.path, UInt32(RENAME_EXCL))", "rename(tmp.path, destination.path)")]),
-    ("Q41", "a linked destination folder is rejected", "MD6", "render request", RENDER,
-     [("guard let folder = MacAppDetector.realPath(output.deletingLastPathComponent().path), isDirectory(folder) else {",
-       "guard RuntimeFS.kind(output.deletingLastPathComponent().path) == .directory, let folder = MacAppDetector.realPath(output.deletingLastPathComponent().path) else {")]),
     # Round-2 correction
     ("Q42", "detection takes the version from the separate file read, not the validated code", "MA32", "swap during detection", DET,
      [("guard let cdhash = check.cdhash, check.bundleId == spec.bundleId, check.version == version,",
@@ -152,8 +122,6 @@ MUTATIONS = [
     ("Q85", "a request naming an unknown app starts an install (re-aimed: the request file became the app socket)", "MI81", "install requests", INST,
      [("guard let raw = o[\"app\"] as? String, let app = MacAppID(rawValue: raw) else {",
        "guard let raw = o[\"app\"] as? String, let app = Optional(MacAppID(rawValue: raw) ?? .chrome) else {")]),
-    ("Q86", "HTML→PDF without Chrome does not ask for the install", "MI82", "install requests", RENDER,
-     [('        if requested { MacAppInstallRequests.post(.chrome, reason: "html-pdf") }\n', "")]),
     ("Q87", "the pinned architecture is ignored", "MI55", "install libreoffice", SUP,
      [("if let archs = source.architectures, !archs.contains(MacAppInstallPaths.architecture) {",
        "if let archs = source.architectures, false, !archs.contains(MacAppInstallPaths.architecture) {")]),
@@ -186,9 +154,9 @@ MUTATIONS = [
     ("Q99", "a progress file without a live supervisor is shown as an install", "MI98", "install status", STATUS,
      [("        guard PackCancel.liveAttempt(MacAppInstallRef.ref(app)) != nil else { return nil }",
        "        guard PackCancel.liveAttempt(MacAppInstallRef.ref(app)) != nil || true else { return nil }")]),
-    ("Q100", "the last HTML→PDF line drops WebKit's reason", "MI96", "install status", STATUS,
+    ("Q100", "the last HTML→PDF line drops WebKit's reason (re-aimed: the line moved to HTMLPDFStatus)", "MI96", "install status", HTMLSTATUS,
      [('        let why = r.reason.map { " (\\($0))" } ?? ""', '        let why = ""')]),
-    ("Q102", "a failed render of a known engine drops the fallback reason (review note)", "MI97", "install status", STATUS,
+    ("Q102", "a failed render of a known engine drops the fallback reason (review note; re-aimed: HTMLPDFStatus)", "MI97", "install status", HTMLSTATUS,
      [('        if let engine { return "\\(engine) failed: \\(r.error ?? \"render_failed\")" + why }',
        '        if let engine { return "\\(engine) failed: \\(r.error ?? \"render_failed\")" }')]),
     ("Q101", "a second registration adds a duplicate status hook", "MI95", "install status", HOOKS,

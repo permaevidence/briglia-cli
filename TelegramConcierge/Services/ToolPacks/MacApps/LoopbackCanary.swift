@@ -124,6 +124,10 @@ final class LoopbackCanary {
             lock.lock(); requestLines.append(line); lock.unlock()
         }
         let path = text.split(separator: " ").dropFirst().first.map(String.init) ?? "/"
+        // `/slow…` keeps a page loading for a moment (HTML→PDF matrix: a
+        // print waits for the load event, so asynchronous work such as ICE
+        // gathering or a preconnect has time to happen in the control).
+        if path.hasPrefix("/slow") { Thread.sleep(forTimeInterval: 1.5) }
         if path.hasPrefix("/redir"), !path.hasPrefix("/redirected") {
             let r = "HTTP/1.1 302 Found\r\nLocation: /redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             _ = r.withCString { send(c, $0, strlen($0), Self.sendFlags) }

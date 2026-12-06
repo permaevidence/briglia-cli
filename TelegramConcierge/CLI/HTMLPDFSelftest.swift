@@ -26,12 +26,14 @@ struct HTMLPDFSelftest: ParsableCommand {
     @Flag(name: .long, help: .hidden) var child = false
     @Option(name: .long, help: .hidden) var only: String?
     @Flag(name: .long, help: .hidden) var e2e = false
+    @Flag(name: .customLong("release-config"), help: .hidden) var releaseConfig = false
     @Option(name: .customLong("e2e-store"), help: .hidden) var e2eStore: String?
 
     static let linkName = "briglia-mw-htmlpdf-selftest"
 
     func run() throws {
         setvbuf(stdout, nil, _IOLBF, 0)
+        if releaseConfig { try Self.releaseConfigCheck(); return }
         guard adaCLIVersion.hasSuffix("-dev") else { print("✖ development build required"); throw ExitCode(1) }
         guard child else { try Self.reexecIsolated(only: only, e2e: e2e, store: e2eStore); return }
         SelftestChild.watchParent()
@@ -42,6 +44,26 @@ struct HTMLPDFSelftest: ParsableCommand {
             throw ExitCode(1)
         }
         print("\nAll \(h.total) HTML→PDF checks passed")
+    }
+
+    /// §11.2: in a shipped build the stand-in engine is never recognised
+    /// (the library seam is in PacksSelftest.seamKeys).
+    static func releaseConfigCheck() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("htmlpdf-rc-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let chs = dir.appendingPathComponent("chs")
+        try FileManager.default.createDirectory(at: chs, withIntermediateDirectories: true)
+        try Data("honest".utf8).write(to: chs.appendingPathComponent(FakeHeadlessShell.modeFile))
+        let argv0 = dir.appendingPathComponent(HeadlessShellPDF.member).path
+        let recognised = FakeHeadlessShell.fixtureDir(argv0) != nil
+        if PackSeams.isDev {
+            print(recognised ? "✔ release configuration: the stand-in engine is development-only (this build is -dev)"
+                             : "✖ release configuration: the stand-in is not recognised even in a -dev build")
+            if !recognised { throw ExitCode(1) }
+            return
+        }
+        if recognised { print("✖ release configuration: the stand-in engine is recognised in a release build"); throw ExitCode(1) }
+        print("✔ release configuration: the stand-in engine is inert")
     }
 
     /// The child gets a private process name and private XDG folders. The
@@ -531,6 +553,16 @@ final class HTMLPDFHarness {
             let open = LinuxChromiumSystem.rootIsProtected(PackStore.realPath(mine.path) ?? mine.path, uid: getuid())
             chmod(mine.path, 0o700)
             check("HP107", "a store root writable by others gets no profile; a private one does (ancestors checked)", !open && (okProt || isTmpChainWritable()), "\(okProt) \(open)")
+            let user = LinuxBrowse.environment(userChrome: "/usr/bin/google-chrome", packExecutable: "/p/chrome", fontsConf: "/f.conf")
+            let packEnv = LinuxBrowse.environment(userChrome: nil, packExecutable: "/p/chrome", fontsConf: "/f.conf")
+            let none = LinuxBrowse.environment(userChrome: nil, packExecutable: nil, fontsConf: nil)
+            check("HP108", "Linux Browse: the user's Chrome gets only the sandbox switch; the pack gets its executable, chromium, the sandbox and fontconfig; nothing installed names a path that cannot run",
+                  user == [ManagedBrowseRuntime.sandboxKey: "1"]
+                  && packEnv == [ManagedBrowseRuntime.executableKey: "/p/chrome", LinuxBrowse.browserKey: "chromium", ManagedBrowseRuntime.sandboxKey: "1", "FONTCONFIG_FILE": "/f.conf"]
+                  && none[ManagedBrowseRuntime.executableKey] == ManagedBrowseRuntime.notInstalledPath && none[ManagedBrowseRuntime.sandboxKey] == "1", "\(user) \(packEnv) \(none)")
+            check("HP109", "Linux Browse: google-chrome or google-chrome-stable counts as the user's Chrome; chromium alone does not",
+                  LinuxBrowse.userChrome(find: { $0 == "google-chrome-stable" ? "/usr/bin/google-chrome-stable" : nil }) == "/usr/bin/google-chrome-stable"
+                  && LinuxBrowse.userChrome(find: { $0 == "chromium" ? "/usr/bin/chromium" : nil }) == nil)
         }
     }
 

@@ -38,7 +38,10 @@ struct HTMLPDFMatrixRecord: Codable, Equatable, Sendable {
 
 enum HTMLPDFMatrix {
     /// Each case: (name, needs UDP?, page body given the canary origin, tcp port, udp port, host for URLs).
-    static func cases(origin o: String, host: String, tcp: UInt16, udp: UInt16) -> [(String, Bool, String)] {
+    /// `slow`: a separate canary whose `/slow` answer keeps the page loading
+    /// (asynchronous work gets time to happen in the control) without
+    /// touching the case's own canary.
+    static func cases(origin o: String, host: String, tcp: UInt16, udp: UInt16, slow: String) -> [(String, Bool, String)] {
         let wsHost = host.contains(":") ? "[\(host)]" : host
         let js = { (s: String) in "<script>\(s)</script>" }
         return [
@@ -50,7 +53,7 @@ enum HTMLPDFMatrix {
             ("redirect", false, "<img src=\"\(o)/redir.png\">"),
             ("iframe", false, "<iframe src=\"\(o)/frame\"></iframe>"),
             ("object", false, "<object data=\"\(o)/obj.html\" type=\"text/html\"></object>"),
-            ("preconnect", false, "<link rel=\"preconnect\" href=\"\(o)/\">"),
+            ("preconnect", false, "<link rel=\"preconnect\" href=\"\(o)/\"><img src=\"\(slow)/slow.png\">"),
             ("prefetch", false, "<link rel=\"prefetch\" href=\"\(o)/pf.html\">"),
             ("fetch", false, js("fetch('\(o)/fetch').catch(function(){})")),
             ("xhr", false, js("var x=new XMLHttpRequest();x.open('GET','\(o)/xhr');x.send()")),
@@ -58,7 +61,7 @@ enum HTMLPDFMatrix {
             ("beacon", false, js("navigator.sendBeacon('\(o)/beacon','x')")),
             ("eventsource", false, js("try{new EventSource('\(o)/es')}catch(e){}")),
             ("script-image", false, js("var i=new Image();i.src='\(o)/si.png';document.body&&document.body.appendChild(i)")),
-            ("webrtc", true, js("try{var pc=new RTCPeerConnection({iceServers:[{urls:'stun:\(wsHost):\(udp)'}]});pc.createDataChannel('x');pc.createOffer().then(function(d){return pc.setLocalDescription(d)})}catch(e){}")),
+            ("webrtc", true, "<img src=\"\(slow)/slow.png\">" + js("try{var pc=new RTCPeerConnection({iceServers:[{urls:'stun:\(wsHost):\(udp)'}]});pc.createDataChannel('x');pc.createOffer().then(function(d){return pc.setLocalDescription(d)})}catch(e){}")),
         ]
     }
 
@@ -96,6 +99,13 @@ enum HTMLPDFMatrix {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("briglia-chs-matrix-\(UUID().uuidString)", isDirectory: true)
         try? PrivateStorage.ensureDirectory(dir)
         defer { HeadlessShellPDF.removeRunFolder(dir) }
+        guard let delay = try? LoopbackCanary() else {
+            return HTMLPDFMatrixRecord(pack: HeadlessShellPDF.pack, version: e.version, platform: platform,
+                                       isolationConfigId: HeadlessShellPDF.isolationConfigId, executable: e.executable, at: Date(),
+                                       cases: [HTMLPDFMatrixCase(destination: "-", name: "*", controlTcp: 0, controlUdp: 0, productionTcp: 0,
+                                                                 productionUdp: 0, verdict: "error: no delay canary")], passed: false)
+        }
+        defer { delay.stop() }
         for host in destinations() {
             guard let canary = try? LoopbackCanary(host: host) else {
                 rows.append(HTMLPDFMatrixCase(destination: host, name: "*", controlTcp: 0, controlUdp: 0, productionTcp: 0, productionUdp: 0,
@@ -103,7 +113,7 @@ enum HTMLPDFMatrix {
                 continue
             }
             defer { canary.stop() }
-            for (name, udp, body) in cases(origin: canary.origin, host: host, tcp: canary.tcpPort, udp: canary.udpPort) {
+            for (name, udp, body) in cases(origin: canary.origin, host: host, tcp: canary.tcpPort, udp: canary.udpPort, slow: delay.origin) {
                 let page = dir.appendingPathComponent("\(name).html")
                 try? Data("<!doctype html><html><head><meta charset=\"utf-8\"></head><body><p>case \(name)</p>\(body)</body></html>".utf8).write(to: page)
                 func once(_ isolated: Bool) -> (Int, Int, HeadlessShellPDF.Print) {
@@ -139,7 +149,7 @@ enum HTMLPDFMatrix {
                                             fontsDir: e.fontsDir, fontsConf: e.fontsConf)
         rows.append(HTMLPDFMatrixCase(destination: "-", name: "meta-refresh", controlTcp: 0, controlUdp: 0, productionTcp: 0, productionUdp: 0,
                                       verdict: rr == .refused(.metaRefresh) ? "refused-as-expected" : "error: \(rr)"))
-        let passed = !rows.isEmpty && rows.allSatisfy { $0.verdict == "pass" || $0.verdict == "refused-as-expected" }
+        let passed = !rows.isEmpty && rows.allSatisfy { $0.verdict == "pass" || $0.verdict == "refused-as-expected" || $0.verdict.hasPrefix("not-applicable") }
         return HTMLPDFMatrixRecord(pack: HeadlessShellPDF.pack, version: e.version, platform: platform,
                                    isolationConfigId: HeadlessShellPDF.isolationConfigId, executable: e.executable, at: Date(),
                                    cases: rows, passed: passed)
@@ -166,7 +176,13 @@ enum HTMLPDFMatrix {
         }
         let (ct, cu) = once(false)
         let (pt, pu) = once(true)
-        let verdict = (pt > 0 || pu > 0) ? "leak" : (ct > 0 ? "pass" : "inconclusive")
+        var verdict = (pt > 0 || pu > 0) ? "leak" : (ct > 0 ? "pass" : "inconclusive")
+        #if os(macOS)
+        // Chromium on macOS takes proxies from the system settings, never from
+        // these variables, and production builds the engine's environment
+        // without them (§31.3 item 8): the control cannot fire by design.
+        if verdict == "inconclusive" { verdict = "not-applicable: macOS Chromium ignores proxy variables; production passes none" }
+        #endif
         log("\(canary.host) proxy-variables: control \(ct)/\(cu) production \(pt)/\(pu) → \(verdict)")
         return HTMLPDFMatrixCase(destination: canary.host, name: "proxy-variables", controlTcp: ct, controlUdp: cu, productionTcp: pt, productionUdp: pu, verdict: verdict)
     }

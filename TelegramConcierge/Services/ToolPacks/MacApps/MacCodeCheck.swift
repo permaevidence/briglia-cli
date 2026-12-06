@@ -76,36 +76,6 @@ enum MacCodeCheck {
         return data.map { String(format: "%02x", $0) }.joined()
     }
 
-    /// The RUNNING process `pid` (held suspended right after exec): it must
-    /// satisfy `requirement`, and its code must be exactly `cdhash`.
-    /// Dynamic validation also fails when the file on disk no longer matches
-    /// what is running, so the hash read afterwards is the running code's.
-    /// This binds an admission to the code actually executed: an app
-    /// replaced or updated after detection fails here (§26.4).
-    static func validateRunning(pid: pid_t, requirement: String, cdhash: String) -> Outcome {
-        var code: SecCode?
-        let attrs = [kSecGuestAttributePid: NSNumber(value: pid)] as CFDictionary
-        var status = SecCodeCopyGuestWithAttributes(nil, attrs, [], &code)
-        guard status == errSecSuccess, let code else { return failure(status, "cannot read the running code") }
-        var req: SecRequirement?
-        status = SecRequirementCreateWithString(requirement as CFString, [], &req)
-        guard status == errSecSuccess, let req else { return failure(status, "the compiled requirement does not parse") }
-        var errors: Unmanaged<CFError>?
-        status = SecCodeCheckValidityWithErrors(code, [], req, &errors)
-        guard status == errSecSuccess else {
-            return failure(status, errors?.takeRetainedValue().localizedDescription ?? "the running code fails the requirement")
-        }
-        var staticCode: SecStaticCode?
-        guard SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let staticCode, let running = uniqueHash(staticCode) else {
-            return failure(errSecCSInternalError, "no code directory hash for the running code")
-        }
-        guard running == cdhash else {
-            return Outcome(ok: false, status: errSecCSReqFailed,
-                           message: "the running code (\(running.prefix(12))…) is not the verified one (\(cdhash.prefix(12))…)", cdhash: running)
-        }
-        return Outcome(ok: true, status: errSecSuccess, message: "valid", cdhash: running)
-    }
-
     static func failure(_ status: OSStatus, _ what: String) -> Outcome {
         let text = (SecCopyErrorMessageString(status, nil) as String?) ?? "OSStatus \(status)"
         return Outcome(ok: false, status: status == errSecSuccess ? errSecCSInternalError : status,

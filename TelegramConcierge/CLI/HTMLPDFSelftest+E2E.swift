@@ -79,7 +79,7 @@ extension HTMLPDFHarness {
         // The full local matrix (§31.5): every control fires, production silent.
         let platform = PackPinTable.compiled.platform?.rawValue ?? "?"
         let m = HTMLPDFMatrix.run(e, platform: platform, settle: 1.0, log: { print("    \($0)") })
-        let bad = m.cases.filter { $0.verdict != "pass" && $0.verdict != "refused-as-expected" }
+        let bad = m.cases.filter { $0.verdict != "pass" && $0.verdict != "refused-as-expected" && !$0.verdict.hasPrefix("not-applicable") }
         check("HE8", "the full matrix passes on every own address (\(Set(m.cases.map(\.destination)).count) destinations, \(m.cases.count) rows)", m.passed,
               bad.map { "\($0.destination) \($0.name): \($0.verdict)" }.joined(separator: "; "))
         if let out = ProcessInfo.processInfo.environment["HTMLPDF_E2E_MATRIX_OUT"] {
@@ -90,10 +90,15 @@ extension HTMLPDFHarness {
         #if os(macOS)
         // A quarantined generation is never started (§31.2): mark the real
         // member, ask for facts, then restore.
-        _ = setxattr(e.executable, "com.apple.quarantine", "0081;00000000;briglia-selftest;", 33, 0, 0)
+        var st = stat()
+        _ = stat(e.executable, &st)
+        chmod(e.executable, (st.st_mode | 0o200) & 0o7777)          // the payload is read-only
+        let marked = setxattr(e.executable, "com.apple.quarantine", "0081;00000000;briglia-selftest;", 33, 0, 0) == 0
         let (q, ql) = HTMLPDFRender.packFacts(askOwner: false)
         ql?.release()
         removexattr(e.executable, "com.apple.quarantine", 0)
+        chmod(e.executable, st.st_mode & 0o7777)
+        check("HE10a", "the test could mark the member quarantined", marked)
         if case .unusable(_, let f) = q { check("HE10", "a quarantined generation is reported (quarantined) and not used", f.cause == "quarantined") }
         else { check("HE10", "a quarantined generation is not used", false, "\(q)") }
         let after = SideEffects.snapshot()

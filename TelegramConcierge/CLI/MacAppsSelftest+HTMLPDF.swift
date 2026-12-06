@@ -24,6 +24,12 @@ extension MacAppsHarness {
                   && WebKitIsolation.isolationConfigId != HeadlessShellPDF.isolationConfigId)
             check("MB20", "the compiled proven list is empty (no CI job since v7.8): only the local matrix admits WebKit", HTMLPDFProvenList.compiled.isEmpty)
             try writeSeam(proven: [HTMLPDFProven(engine: .webkit, version: WebKitIsolation.build ?? "?", isolationConfigId: WebKitIsolation.isolationConfigId)])
+            let b = WebKitIsolation.build ?? "1.0"
+            let sameMajor = (b.split(separator: ".").first.map(String.init) ?? "1") + ".999999"
+            check("MB21", "exact build and configuration only: a same-major build or another configuration is not admitted",
+                  HTMLPDFProvenList.contains(.webkit, version: b, configId: WebKitIsolation.isolationConfigId)
+                  && !HTMLPDFProvenList.contains(.webkit, version: sameMajor, configId: WebKitIsolation.isolationConfigId)
+                  && !HTMLPDFProvenList.contains(.webkit, version: b, configId: String(repeating: "0", count: 64)))
             check("MB22", "WebKit is admitted only for the loaded build with this configuration",
                   WebKitIsolation.admitted(build: WebKitIsolation.build) && !WebKitIsolation.admitted(build: "1.0") && !WebKitIsolation.admitted(build: nil))
         }
