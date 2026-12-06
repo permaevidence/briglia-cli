@@ -105,7 +105,14 @@ enum PackToolchainCLI {
             let accept = args.count == 2
             switch PythonUserEnv.rebuild(table: table, force: true, acceptMissing: accept, notify: { emit($0) }, log: { emit($0) }) {
             case .noEnv: emit("There is no Python environment yet: the first python3, pip or briglia-python run makes it."); return 0
-            case .upToDate: emit("Your Python environment already runs on the selected Python."); return 0
+            case .upToDate:
+                switch PythonUserEnv.syncLate(notify: { emit($0) }) {
+                case .applied(let l): emit("Applied \(l.count) later change(s) from your previous Python environment.")
+                case .failed: return 1
+                case .busy: emit("Your Python environment is being changed by another run; try again in a moment."); return PackRun.exitInstalling
+                case .none: emit("Your Python environment already runs on the selected Python.")
+                }
+                return 0
             case .packNotReady: emit("Briglia's Python is not installed: `briglia-toolchain install python`."); return 1
             case .busy: emit("Your Python environment is being changed by another run; try again in a moment."); return PackRun.exitInstalling
             case .held: return 0
@@ -341,6 +348,12 @@ enum PackToolchainCLI {
         // longer keep the Python versions they ran on.
         if pack == PythonPack.id, PythonPack.applies(table) {
             let r = PythonUserEnv.removeOld()
+            if r.busy {
+                legacyRefused = true
+                emit("✖ " + PackFailureReport.make(pack, step: .removal, cause: .busy_in_use,
+                                                    details: ["reason": "your Python environment is being rebuilt; its previous environments were not looked at"],
+                                                    next: ["briglia-toolchain remove python --old (again in a few minutes)"]).json)
+            }
             for e in r.removed {
                 legacyRemoved = true
                 emit("✔ removed your previous Python environment \(e.id) (\(PackStatusText.mb(e.bytes)))")
@@ -366,7 +379,7 @@ enum PackToolchainCLI {
             case .leftInPlace(let why): emit("· left \(item.generation): \(why)")
             }
         }
-        if res.items.isEmpty && !legacyRemoved { emit(old ? "No old versions of \(pack) to remove." : "Nothing of \(pack) to remove.") }
+        if res.items.isEmpty && !legacyRemoved && !legacyRefused { emit(old ? "No old versions of \(pack) to remove." : "Nothing of \(pack) to remove.") }
         if res.freedBytes > 0 { emit("Freed \(PackStatusText.mb(res.freedBytes)).") }
         for v in res.dependentVenvs { emit("note: the virtual environment \(v) was based on a removed version and stops working; recreate it with `briglia-python -m venv`.") }
         for g in res.dependentGenerations { emit("note: \(g) was built with a removed version; `briglia-toolchain fix` reinstalls it.") }

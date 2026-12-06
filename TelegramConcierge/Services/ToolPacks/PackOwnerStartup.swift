@@ -77,7 +77,11 @@ enum PackOwnerStartup {
             for pack in convergeSetupLayer(owner: .shared) { log("tool packs: installing \(pack) in the background") }
             // M2b: the user's Python environment follows a new python
             // generation (reinstalling the user's packages), in the background.
-            if PythonUserEnv.rebuildInBackground(table: PackOwner.shared.table) { log("python: moving your Python environment to the new Python") }
+            if PythonUserEnv.rebuildInBackground(table: PackOwner.shared.table) {
+                log("python: moving your Python environment to the new Python")
+            } else if case .applied(let l) = PythonUserEnv.syncLate(notify: { PythonUserEnv.noticeSink?($0) }), !l.isEmpty {
+                log("python: \(l.count) late change(s) from your previous Python environment applied")
+            }
         }
     }
 

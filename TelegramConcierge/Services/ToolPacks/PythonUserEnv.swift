@@ -97,6 +97,11 @@ enum PythonUserEnv {
         /// Packages a rebuild could not reinstall and that the user accepted
         /// to lose (named in a notice; shown by status).
         var missing: [String]?
+        /// The environment this one was rebuilt from and the user layer read
+        /// there (round 2, R1: a change that bypassed the launcher and ended
+        /// after the switch is found later and applied here).
+        var from: String?
+        var migrated: [String]?
     }
 
     struct Env: Equatable {
@@ -450,14 +455,31 @@ enum PythonUserEnv {
         return text.split(separator: "\n").map(String.init).filter { $0.contains(" requires ") || $0.contains(" has requirement ") }
     }
 
+    /// The normalised project name of a requirement line.
+    static func lineName(_ line: String) -> String {
+        if let p = pinned(line) { return p.name }
+        if line.hasPrefix("-e ") { return line }
+        return PackPythonRecipe.normalise(directName(line))
+    }
+
+    static func pipUninstall(_ dir: URL, _ name: String, id: String) -> Bool {
+        runLogged([dir.appendingPathComponent("bin/python").path, "-m", "pip", "uninstall", "-y", "--no-input", "--disable-pip-version-check", name],
+                  env: userPipEnv(ProcessInfo.processInfo.environment), deadline: 300, log: root.appendingPathComponent(".\(id).log")).ok
+    }
+
     static func pipInstall(_ dir: URL, _ requirements: [String], id: String) -> Bool {
         let req = root.appendingPathComponent(".\(id)-requirements.txt")
         defer { unlink(req.path) }
         guard (try? PrivateStorage.writeAtomically(Data((requirements.joined(separator: "\n") + "\n").utf8), to: req, mode: 0o600)) != nil else { return false }
         var env = userPipEnv(ProcessInfo.processInfo.environment)
         env["PIP_RETRIES"] = "1"
+        // An exact replica of the user layer (round 2, R2): every recorded
+        // package goes into the environment itself (--force-reinstall: also
+        // when the new base already has that version, which pip leaves in
+        // place, "outside environment"), so the next rebuild still knows it;
+        // the layer already lists the dependencies installed locally.
         let r = runLogged([dir.appendingPathComponent("bin/python").path, "-m", "pip", "install", "--no-input", "--disable-pip-version-check",
-                           "--progress-bar", "off", "-r", req.path],
+                           "--no-deps", "--force-reinstall", "--progress-bar", "off", "-r", req.path],
                           env: env, deadline: pipDeadline, log: root.appendingPathComponent(".\(id).log"))
         return r.ok
     }
@@ -498,15 +520,17 @@ enum PythonUserEnv {
     /// `remove python --old`: deletes the old environments no run holds
     /// (their records go with them, so their Python versions can become
     /// old); one a run still holds is kept and named.
-    static func removeOld() -> (removed: [(id: String, bytes: Int64)], inUse: [String]) {
-        guard RuntimeFS.kind(root.path) == .directory, let lock = UserEnvLock.take(lockFile, exclusive: true, timeout: 10) else { return ([], []) }
+    static func removeOld() -> (removed: [(id: String, bytes: Int64)], inUse: [String], busy: Bool) {
+        guard RuntimeFS.kind(root.path) == .directory else { return ([], [], false) }
+        // A rebuild holds the lock (round 2, R3): reported, never "nothing to remove".
+        guard let lock = UserEnvLock.take(lockFile, exclusive: true, timeout: 10) else { return ([], [], true) }
         defer { lock.release() }
         var removed: [(id: String, bytes: Int64)] = [], inUse: [String] = []
         for e in oldEnvs() {
             let b = bytes(e)
             if deleteEnv(e.id) { removed.append((e.id, b)) } else { inUse.append(e.id) }
         }
-        return (removed, inUse)
+        return (removed, inUse, false)
     }
 
     /// The interpreter's environment for `-m venv`: no PYTHON* variables.
@@ -626,11 +650,14 @@ enum PythonUserEnv {
                 }
                 return .keptOld(failed: failed)
             }
-            if !failed.isEmpty {
-                env.info.missing = failed
-                if let data = try? coding.encoder.encode(env.info) {
-                    try? PrivateStorage.writeAtomically(data, to: env.dir.appendingPathComponent(completeName), mode: 0o600)
-                }
+            env.info.missing = failed.isEmpty ? nil : failed
+            env.info.from = cur.id
+            env.info.migrated = reqs
+            do {
+                try PrivateStorage.writeAtomically(try coding.encoder.encode(env.info), to: env.dir.appendingPathComponent(completeName), mode: 0o600)
+            } catch {
+                deleteEnv(env.id)
+                return .failed("\(error)")
             }
             // A change that bypassed the lock (the env's own bin/python run
             // directly): nothing is switched; the next trigger starts again.
@@ -682,6 +709,47 @@ enum PythonUserEnv {
         return n.prefix(5).joined(separator: ", ") + " and \(n.count - 5) more"
     }
 
+    // MARK: late changes in the previous environment (round 2, R1)
+
+    enum LateOutcome: Equatable { case none, busy, applied([String]), failed([String]) }
+
+    /// A package change that bypassed the launcher (the previous
+    /// environment's own bin/python) can still be running when a rebuild
+    /// switches. What the previous environment holds beyond the layer read at
+    /// the switch is applied here; what cannot be is named once. Runs at
+    /// start-up, a while after each switch, and with `python-env rebuild`.
+    static func syncLate(notify: (String) -> Void = { _ in }) -> LateOutcome {
+        guard RuntimeFS.kind(root.path) == .directory, let lock = UserEnvLock.take(lockFile, exclusive: true) else { return .busy }
+        defer { lock.release() }
+        guard var cur = current(), let from = cur.info.from, let migrated = cur.info.migrated, let old = info(from) else { return .none }
+        _ = old
+        guard let change = UserEnvLock.take(changeLockFile, exclusive: true) else { return .busy }
+        defer { change.release() }
+        let oldLayer = userLayer(envDir(from))
+        let late = oldLayer.filter { !migrated.contains($0) }
+        // Removed there after the switch (and not reinstalled at another version).
+        let oldNames = Set(oldLayer.map(lineName))
+        let gone = migrated.filter { !oldNames.contains(lineName($0)) && userLayer(cur.dir).contains($0) }
+        guard !late.isEmpty || !gone.isEmpty else { return .none }
+        var done: [String] = [], failed: [String] = []
+        if !late.isEmpty {
+            if pipInstall(cur.dir, late, id: cur.id) { done = late } else {
+                for r in late { if pipInstall(cur.dir, [r], id: cur.id) { done.append(r) } else { failed.append(r) } }
+            }
+        }
+        for g in gone {
+            if pipUninstall(cur.dir, lineName(g), id: cur.id) { done.append("-" + g) } else { failed.append(g) }
+        }
+        // Each line is handled once: applied, or named and left.
+        cur.info.migrated = migrated.filter { !gone.contains($0) } + late
+        try? PrivateStorage.writeAtomically(try coding.encoder.encode(cur.info), to: cur.dir.appendingPathComponent(completeName), mode: 0o600)
+        if !failed.isEmpty {
+            notify("⚠️ \(names(failed)) changed in your previous Python environment after it moved to the new Python and could not be added to the new one; install \(failed.count == 1 ? "it" : "them") again with pip.")
+            return .failed(failed)
+        }
+        return .applied(done)
+    }
+
     // MARK: the assistant's side
 
     private static let queue = DispatchQueue(label: "briglia.python-user-env.rebuild", qos: .utility)
@@ -700,10 +768,19 @@ enum PythonUserEnv {
         running = true
         runLock.unlock()
         queue.async {
-            _ = rebuild(table: table, notify: { noticeSink?($0) })
+            let r = rebuild(table: table, notify: { noticeSink?($0) })
             runLock.lock(); running = false; runLock.unlock()
+            // A change still running in the previous environment ends later.
+            if case .rebuilt = r { scheduleLateSync() }
+            if case .switchedWithout = r { scheduleLateSync() }
         }
         return true
+    }
+
+    static let lateSyncDelay: TimeInterval = 600
+
+    static func scheduleLateSync() {
+        queue.asyncAfter(deadline: .now() + lateSyncDelay) { _ = syncLate(notify: { noticeSink?($0) }) }
     }
 
     // MARK: the computer's own Python (agent PATH only)
