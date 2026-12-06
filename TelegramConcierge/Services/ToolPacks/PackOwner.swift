@@ -44,6 +44,9 @@ final class PackOwner: @unchecked Sendable {
         var etaSeconds: Int?
         var report: PackFailureReport?
         var generation: Int?
+        /// True only when this request itself started the job (a second
+        /// request joins it). In-process only: never in the socket JSON.
+        var startedNow = false
 
         var json: [String: Any] {
             var o: [String: Any] = ["state": state.rawValue, "pack": pack, "wait": "briglia-toolchain wait \(pack)"]
@@ -327,7 +330,8 @@ final class PackOwner: @unchecked Sendable {
         jobs[pack] = job
         jobsStarted += 1
         finished[pack] = nil
-        let a = installingAnswer(job)
+        var a = installingAnswer(job)
+        a.startedNow = true
         lock.unlock()
         Thread.detachNewThread { [self] in self.run(job) }
         return a

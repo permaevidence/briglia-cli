@@ -970,7 +970,8 @@ struct SetupWizard {
             return
         }
         for entry in report.present { print("  ✔ \(ToolchainService.displayName(for: entry))") }
-        for entry in report.missing { print("  ✖ \(ToolchainService.displayName(for: entry)) — \(entry.impact)") }
+        for entry in report.missing where !entry.firstUse { print("  ✖ \(ToolchainService.displayName(for: entry)) — \(entry.impact)") }
+        for entry in report.missing where entry.firstUse { print("  · \(ToolchainService.displayName(for: entry)) — installed on first use") }
         let installable = ToolchainService.uniqueInstallTargets(report.missing.filter { ToolchainService.autoInstallable($0) })
         if !installable.isEmpty,
            WizardIO.askYesNo("Install the \(installable.count) missing item(s) automatically?", default: true) {
@@ -983,15 +984,8 @@ struct SetupWizard {
                 }
             }
         }
-        if !ToolchainService.libreOfficePresent(),
-           WizardIO.askYesNo("Install LibreOffice too (~600 MB, used to render DOCX/XLSX)?", default: false) {
-            print("  installing LibreOffice…", terminator: " ")
-            if let failure = await ToolchainService.installLibreOffice() {
-                print("✖ \(failure)")
-            } else {
-                print("✔")
-            }
-        }
+        // A system LibreOffice is no longer a setup item (toolchain plan
+        // §33.6): the skills use Briglia's own, installed on first use.
     }
 
     #if os(macOS)

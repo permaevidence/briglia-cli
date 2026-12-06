@@ -67,11 +67,11 @@ enum PackLaunchers {
     static func hintLine(_ name: String) -> String {
         switch name {
         case "pdftoppm", "pdftotext", "pdfinfo":
-            return "\(name) is not installed on this computer. Briglia reads PDFs itself: open the file with the read_file tool (text and page images), or load the pdf skill."
+            return "\(name) is not installed on this computer, and Briglia does not need it: open a PDF with the read_file tool (text and page images); the pdf skill's render_pdf_pages.py (page images) and audit_pdf.py (page count, sizes, text) run with briglia-python, whose pypdfium2 reads PDFs in your own scripts too."
         case "magick", "convert":
             return "ImageMagick (\(name)) is not installed on this computer. For images use briglia-python with Pillow (from PIL import Image); for video frames use ffmpeg."
         case "weasyprint":
-            return "WeasyPrint is not installed on this computer. Briglia makes PDFs from HTML through the pdf skill (load the pdf skill)."
+            return "WeasyPrint is not installed on this computer, and Briglia does not need it: load the pdf skill and print HTML with its render_pdf.py (Briglia's own network-off engine; CSS page numbers work)."
         case "brew":
             return "Homebrew is not installed, and Briglia does not need it: briglia-toolchain status lists the tools Briglia installs itself. Installing Homebrew would need the user's password."
         case "pip", "pip3":

@@ -711,7 +711,7 @@ actor ToolExecutor {
             content = await executeReadChunkSummaries(call)
 
         case "skill":
-            content = executeLoadSkill(call)
+            content = await executeLoadSkill(call)
 
         case "tool_search":
             content = await executeToolSearch(call)
@@ -2429,7 +2429,7 @@ actor ToolExecutor {
     /// Read-only by design: the agent cannot create or modify skills. If the
     /// skill is missing, return the current index so the agent can recover
     /// and pick a valid name.
-    private nonisolated func executeLoadSkill(_ call: ToolCall) -> String {
+    private nonisolated func executeLoadSkill(_ call: ToolCall) async -> String {
         struct Args: Decodable { let skill_name: String? }
         guard let data = call.function.arguments.data(using: .utf8),
               let args = try? JSONDecoder().decode(Args.self, from: data),
@@ -2474,6 +2474,12 @@ actor ToolExecutor {
                 lines.append("- `\(asset.path)`")
             }
             result += lines.joined(separator: "\n")
+        }
+        // Toolchain plan §33.3: the skill's declared tools. Nothing to report
+        // (everything usable) leaves the result byte-identical; otherwise one
+        // line comes first. No model request is made.
+        if let line = await SkillRequirements.prepareLive(rawRequires: skill.requiresRaw) {
+            result = line + "\n\n" + result
         }
         return result
     }

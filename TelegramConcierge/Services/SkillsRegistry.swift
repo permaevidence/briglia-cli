@@ -89,6 +89,10 @@ enum SkillsRegistry {
         /// skill can still be loaded explicitly by name.
         let requiresToggle: String?
 
+        /// The raw front-matter value of `requires:` (toolchain plan §33.2),
+        /// unparsed and with its quotes intact; nil when absent.
+        var requiresRaw: String? = nil
+
         /// Size of the body in bytes — surfaced in the UI so the user sees
         /// which skills are bloated and should be trimmed.
         var bodyByteCount: Int { body.utf8.count }
@@ -100,6 +104,11 @@ enum SkillsRegistry {
     static func allSkills() -> [Skill] {
         ensureDirectoryExists()
         return scanDisk()
+    }
+
+    /// The skills shipped with Briglia only (toolchain doctor, §33.6).
+    static func bundledSkills() -> [Skill] {
+        scanBundled().sorted { $0.name.lowercased() < $1.name.lowercased() }
     }
 
     /// Look up a skill by its canonical name. Case-insensitive.
@@ -270,6 +279,7 @@ enum SkillsRegistry {
         var name = ""
         var description = ""
         var requiresToggle: String?
+        var requiresRaw: String?
         for i in 1..<frontmatterEnd {
             let line = lines[i]
             guard let colon = line.firstIndex(of: ":") else { continue }
@@ -281,6 +291,7 @@ enum SkillsRegistry {
             case "name": name = value
             case "description": description = value
             case "requires_toggle": requiresToggle = value.isEmpty ? nil : value
+            case "requires": requiresRaw = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
             default: continue
             }
         }
@@ -305,7 +316,8 @@ enum SkillsRegistry {
             directoryURL: directoryURL,
             assets: assets,
             origin: origin,
-            requiresToggle: requiresToggle
+            requiresToggle: requiresToggle,
+            requiresRaw: requiresRaw
         )
     }
 

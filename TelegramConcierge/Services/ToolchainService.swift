@@ -30,6 +30,10 @@ enum ToolchainService {
         let kind: String      // "binary" | "python" | "engine"
         let install: String   // human-readable install hint from the doctor
         let impact: String    // what degrades without it
+        /// A render or on-use requirement of the skills (toolchain plan
+        /// §33.6): installed on first use, never mandatory, never installed
+        /// in bulk by setup.
+        var firstUse: Bool = false
     }
 
     /// How to install one doctor entry. Detection comes from skills_doctor.py;
@@ -62,13 +66,14 @@ enum ToolchainService {
         "python-pptx": InstallSpec(manager: "pip", package: "python-pptx", timeoutSeconds: 300),
         "pillow":      InstallSpec(manager: "pip", package: "pillow", timeoutSeconds: 300),
         "formulas":    InstallSpec(manager: "pip", package: "formulas", timeoutSeconds: 600),
-        "pymupdf":     InstallSpec(manager: "pip", package: "pymupdf", timeoutSeconds: 300),
+        "pypdfium2":   InstallSpec(manager: "pip", package: "pypdfium2", timeoutSeconds: 300),
     ]
 
     /// Doctor entries the onboarding can install without asking (small, safe).
     /// LibreOffice is excluded on purpose (600 MB, explicit consent card).
     static func autoInstallable(_ entry: DoctorEntry) -> Bool {
-        installSpecs[entry.name] != nil
+        guard !entry.firstUse else { return false }
+        return privatePack(for: entry.name) != nil || installSpecs[entry.name] != nil
     }
 
     /// Collapse entries that share one package — poppler covers pdftoppm,
@@ -78,7 +83,8 @@ enum ToolchainService {
         var seen = Set<String>()
         var out: [DoctorEntry] = []
         for entry in entries {
-            guard let spec = installSpecs[entry.name], seen.insert(spec.package).inserted else { continue }
+            let key = privatePack(for: entry.name).map { "pack:\($0)" } ?? installSpecs[entry.name]?.package
+            guard let key, seen.insert(key).inserted else { continue }
             out.append(entry)
         }
         return out
@@ -87,7 +93,8 @@ enum ToolchainService {
     /// The package the user sees installed for this entry (e.g. "poppler"
     /// rather than the three poppler binaries separately).
     static func displayName(for entry: DoctorEntry) -> String {
-        installSpecs[entry.name]?.package ?? entry.name
+        if let pack = privatePack(for: entry.name) { return PackPinTable.compiled.pin(pack)?.names["en"] ?? pack }
+        return installSpecs[entry.name]?.package ?? entry.name
     }
 
     // MARK: - Environment probes
@@ -281,11 +288,15 @@ enum ToolchainService {
     }
 
     static func desktopStatus() -> DesktopStatus {
-        let libre = libreOfficePresent()
+        // A system LibreOffice is not a setup item on any platform (§33.6):
+        // the skills reach LibreOffice only through `__office-convert`
+        // (Briglia's own on first use; none on Ubuntu Touch).
+        let libre = true
         var s: DesktopStatus
         if let report = runDoctor() {
             let missing = report.missing.map(\.name)
-            s = DesktopStatus(doctorRan: true, missing: missing, libreOffice: libre, mandatoryMissing: missing.filter { !doctorExclusions.contains($0) })
+            let mandatory = report.missing.filter { !$0.firstUse && !doctorExclusions.contains($0.name) }.map(\.name)
+            s = DesktopStatus(doctorRan: true, missing: missing, libreOffice: libre, mandatoryMissing: mandatory)
         } else {
             s = DesktopStatus(doctorRan: false, missing: [], libreOffice: libre, mandatoryMissing: [])
         }
@@ -323,8 +334,18 @@ enum ToolchainService {
     /// Briglia's own pack for a doctor entry on this platform (M3: ffmpeg and
     /// ffprobe come from the ffmpeg pack where it is private), or nil.
     static func privatePack(for entryName: String, table t: PackPinTable = PackPinTable.compiled) -> String? {
-        guard ["ffmpeg", "ffprobe"].contains(entryName), let p = t.platform, t.pin("ffmpeg")?.platform(p)?.provider == .private else { return nil }
-        return "ffmpeg"
+        guard let p = t.platform else { return nil }
+        let pack = entryName == "ffprobe" ? "ffmpeg" : SkillRequirements.canonical(entryName)
+        // Every pack row of the requirement-based doctor (§33.6), plus ffprobe.
+        return t.pin(pack)?.platform(p)?.provider == .private ? pack : nil
+    }
+
+    /// Briglia provides LibreOffice itself on first use (plan §32.1, §33.6):
+    /// the official app on a Mac (§26), the pack on Linux.
+    static func officeFromBriglia(_ t: PackPinTable = PackPinTable.compiled) -> Bool {
+        guard let p = t.platform else { return false }
+        if p == .macosArm64 { return true }
+        return t.pin("libreoffice")?.platform(p)?.provider == .private
     }
 
     /// Installs one of Briglia's packs (the running assistant first, else in
@@ -356,6 +377,9 @@ enum ToolchainService {
     /// present/missing entries. Returns nil when the report can't be produced
     /// (python3 missing, script failed to launch, malformed output).
     static func runDoctor() -> (present: [DoctorEntry], missing: [DoctorEntry])? {
+        // Toolchain plan §33.6: where Briglia's toolchain applies, the report
+        // comes from the bundled skills' `requires:` (local files only).
+        if PackPinTable.compiled.platform != nil { return requirementDoctor() }
         // The python pack (toolchain §4.2), held under its use lock while the
         // check runs: its interpreter checks the packages, and is the stdlib
         // launcher too when no other python3 works (a bare Mac).
@@ -376,9 +400,49 @@ enum ToolchainService {
         return runDoctor(python: python, envPython: envPython)
     }
 
+    /// The requirement-based report (§33.6): one entry per distinct
+    /// requirement of the bundled skills; render and on-use rows are
+    /// `firstUse` (never mandatory, never installed in bulk).
+    nonisolated(unsafe) static var requirementSkillsForTesting: [(name: String, raw: String?)]?
+    static func requirementDoctor(table: PackPinTable = PackPinTable.compiled,
+                                  usable: ((String) -> Bool)? = nil,
+                                  macAppValid: ((MacAppID) -> Bool)? = nil,
+                                  missingComponent: ((String) -> String?)? = nil) -> (present: [DoctorEntry], missing: [DoctorEntry]) {
+        let skills = requirementSkillsForTesting
+            ?? SkillsRegistry.bundledSkills().map { (name: $0.name, raw: $0.requiresRaw) }
+        let rows = SkillRequirements.rows(
+            skills: skills, table: table,
+            usable: usable ?? { p in if case .ok = PackStore.resolveClosure(p, table: table) { return true }; return false },
+            macAppValid: macAppValid ?? { MacAppDetector.cached($0).selected != nil })
+        // A row missing only a dependency (Linux ffmpeg with its tools
+        // present, the fonts pack missing) names that component (§33.6).
+        let component = missingComponent ?? { p in
+            if case .notReady(let dep, _) = PackStore.resolveClosure(p, table: table), dep != p { return dep }
+            return nil
+        }
+        var present: [DoctorEntry] = [], missing: [DoctorEntry] = []
+        for row in rows where row.offered {
+            let what = row.scope == .load ? "needed by" : (row.scope == .render ? "page rendering in" : "optional in")
+            var e = DoctorEntry(name: row.id, kind: row.kind, install: row.install,
+                                impact: "\(what) \(row.skills.joined(separator: ", "))", firstUse: row.scope != .load)
+            if row.present { present.append(e); continue }
+            if row.kind != "app", let dep = component(row.id) {
+                e = DoctorEntry(name: dep, kind: "pack", install: "briglia-toolchain install \(dep)",
+                                impact: "needed by \(row.id) (\(e.impact))", firstUse: e.firstUse)
+            }
+            if let i = missing.firstIndex(where: { $0.name == e.name }) {
+                if missing[i].firstUse && !e.firstUse { missing[i] = e }
+            } else {
+                missing.append(e)
+            }
+        }
+        return (present, missing)
+    }
+
     static func runDoctor(python: String, envPython: String) -> (present: [DoctorEntry], missing: [DoctorEntry])? {
+        // Platforms without Briglia's toolchain only (Ubuntu Touch, §33.1 item 3).
         guard let script = Bundle.module.resourceURL?
-            .appendingPathComponent("BundledSkills/pdf/skills_doctor.py").path,
+            .appendingPathComponent("PythonEnv/legacy_doctor.py").path,
               FileManager.default.fileExists(atPath: script) else { return nil }
 
         // The base python3 is only a stdlib launcher here; Python packages
@@ -459,6 +523,7 @@ enum ToolchainService {
 
     /// The 600 MB optional install, always behind its own explicit button.
     static func installLibreOffice() async -> String? {
+        if officeFromBriglia() { return nil }
         #if os(Linux)
         guard let manager = linuxPackageManager() else {
             return "no supported package manager found (apt-get/dnf/pacman)"

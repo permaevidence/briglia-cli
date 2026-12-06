@@ -13,8 +13,8 @@ import Darwin
 /// `briglia-python` never falls back to it (R21-3).
 enum PythonRuntime {
     static let minimumMinor = 11
-    static let importProbe = ["openpyxl", "docx", "pptx", "PIL", "formulas", "pymupdf"]
-    static let legacyProbe = ["openpyxl", "docx", "pptx", "PIL", "formulas", "pymupdf", "fitz"]
+    static let importProbe = ["openpyxl", "docx", "pptx", "PIL", "formulas", "pypdfium2"]
+    static let legacyProbe = ["openpyxl", "docx", "pptx", "PIL", "formulas", "pypdfium2"]
     static let wrapperName = "briglia-python"
     static var wrapperURL: URL { RuntimePaths.binDir.appendingPathComponent(wrapperName) }
 

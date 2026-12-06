@@ -409,10 +409,15 @@ struct Doctor: AsyncParsableCommand {
         print("\nToolchain")
         if let report = ToolchainService.runDoctor() {
             for entry in report.present { print("  ✔ \(ToolchainService.displayName(for: entry))") }
-            for entry in report.missing {
+            for entry in report.missing where !entry.firstUse {
                 note("missing: \(ToolchainService.displayName(for: entry)) — \(entry.impact)")
             }
-            note("LibreOffice: \(ToolchainService.libreOfficePresent() ? "present" : "not installed (optional)")")
+            for entry in report.missing where entry.firstUse {
+                print("  · \(ToolchainService.displayName(for: entry)) — installed on first use (\(entry.impact))")
+            }
+            // Toolchain plan §33.6: skills whose `requires:` line is unknown or
+            // malformed, and declared tools this build does not offer.
+            for line in SkillRequirementsDoctor.lines() { note(line) }
             if let tree = PythonRuntime.doctorTreeLine() {
                 check(tree.text, ok: tree.ok, hint: "briglia python-env install")
             }

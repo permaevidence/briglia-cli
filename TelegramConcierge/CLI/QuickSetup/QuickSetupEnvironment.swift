@@ -164,7 +164,7 @@ struct QuickSetupEnvironment {
     static func defaultToolchainJobs(_ status: ToolchainService.DesktopStatus) -> [SetupJobRunner.Spec] {
         var jobs: [SetupJobRunner.Spec] = []
         let missing = Set(status.mandatoryMissing)
-        let pipPackages = ["python-docx", "python-pptx", "pillow", "pymupdf", "formulas", "openpyxl"].filter { missing.contains($0) }
+        let pipPackages = ["python-docx", "python-pptx", "pillow", "pypdfium2", "formulas", "openpyxl"].filter { missing.contains($0) }
         // Python packages: ONE job building Briglia's private venv from the
         // reviewed lock (security plan v24 §7.9.4); never the shared pip.
         let pythonEnvJob = SetupJobRunner.Spec(row: "toolchain", command: [AgentMailService.brigliaPath(), "python-env", "install"],
@@ -174,11 +174,21 @@ struct QuickSetupEnvironment {
         // first, needs no Homebrew and no password, and the menu checks again
         // afterwards (the same run, MenuWorkflow.installTools).
         if !status.doctorRan, packPythonApplies() { jobs.append(pythonEnvJob) }
+        // The requirement-based tools check (toolchain §33.6) names the
+        // python pack itself: the same one job, once, needing no Homebrew.
+        if missing.contains("python"), !jobs.contains(where: { $0.command == pythonEnvJob.command }) { jobs.append(pythonEnvJob) }
+        // Every other missing pack the skills need (toolchain §33.6; e.g. the
+        // fonts Linux ffmpeg depends on): `briglia toolchain install`, never
+        // a package manager; with or without a running assistant.
+        var packRows = status.mandatoryMissing.filter { $0 != "python" && packApplies($0) }
         #if os(macOS)
         // Layer 1 and the rest of the setup layer from Briglia's own packs
         // (toolchain §4.4, M3): no Homebrew, no password. The fonts pack
         // comes with ffmpeg (its dependency).
-        jobs += setupPackJobs(status.packsMissing)
+        packRows = status.packsMissing + packRows.filter { !status.packsMissing.contains($0) }
+        #endif
+        jobs += setupPackJobs(packRows)
+        #if os(macOS)
         guard let brew = ToolchainService.brewPath() else { return jobs }
         // The tools check could not run at all (no working Python 3 anywhere)
         // and no usable 3.11–3.<max>: Homebrew's python@3.<max> first; the

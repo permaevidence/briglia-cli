@@ -1697,6 +1697,7 @@ actor BackgroundProcessRegistry {
         // Briglia's private Python (security plan v24 §7.9.4): skills call
         // `briglia-python`; scripts may use this absolute path.
         env["BRIGLIA_PYTHON"] = RuntimePaths.binDir.appendingPathComponent("briglia-python").path
+        BashTools.applyToolchainEnv(&env)
         BashTools.applyNonInteractiveEnv(&env)
         for (k, v) in perCommandEnv { env[k] = v }
         process.environment = env
