@@ -163,6 +163,11 @@ extension PackStore {
         var st = PackStoreStatus(generations: gens, reservations: reservations(), refusedPins: refused, parked: parked)
         let legacy = PythonPack.retiredLegacyBytes(table)
         if legacy > 0 { st.extraOld[PythonPack.id] = legacy }
+        // M2b: previous user Python environments left by a rebuild.
+        if PythonPack.applies(table) {
+            let envs = PythonUserEnv.oldBytes()
+            if envs > 0 { st.extraOld[PythonPack.id, default: 0] += envs }
+        }
         return st
     }
 }

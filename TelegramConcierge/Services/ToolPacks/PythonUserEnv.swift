@@ -83,6 +83,8 @@ enum PythonUserEnv {
     static var currentLink: URL { root.appendingPathComponent("current") }
     static var lockFile: URL { root.appendingPathComponent(".lock") }
     static var stateFile: URL { root.appendingPathComponent("state.json") }
+    /// Shared by every package change (pip), exclusive during a rebuild.
+    static var changeLockFile: URL { root.appendingPathComponent(".change.lock") }
     /// The agent's PATH entry for console scripts installed with pip.
     static var currentBin: URL { currentLink.appendingPathComponent("bin", isDirectory: true) }
     static func envDir(_ id: String) -> URL { versionsDir.appendingPathComponent(id, isDirectory: true) }
@@ -171,14 +173,34 @@ enum PythonUserEnv {
             let key = PackPythonRecipe.normalise(name)
             var line = "\(name)==\(version)"
             if let du = FileManager.default.contents(atPath: d.appendingPathComponent("direct_url.json").path),
-               let o = (try? JSONSerialization.jsonObject(with: du)) as? [String: Any], let url = o["url"] as? String,
-               !url.contains(where: { $0 == " " || $0 == "\n" }) {
-                let editable = ((o["dir_info"] as? [String: Any])?["editable"] as? Bool) == true
-                line = editable ? "-e \(url)" : "\(name) @ \(url)"
+               let o = (try? JSONSerialization.jsonObject(with: du)) as? [String: Any], let direct = directRequirement(name: name, o) {
+                line = direct
             }
             out[key] = line
         }
         return out.keys.sorted().map { out[$0]! }
+    }
+
+    /// A PEP 610 `direct_url.json` as a pip requirement line: VCS installs
+    /// keep their scheme and commit (`name @ git+URL@commit`), archives and
+    /// VCS keep `#subdirectory=`, a local folder joins its subdirectory,
+    /// editable folders are `-e`. nil for anything unusable (the plain
+    /// `name==version` line is used instead).
+    static func directRequirement(name: String, _ o: [String: Any]) -> String? {
+        guard let url = o["url"] as? String, !url.isEmpty, !url.contains(where: { $0 == " " || $0 == "\n" || $0 == "#" }) else { return nil }
+        let sub = (o["subdirectory"] as? String).flatMap { s -> String? in
+            s.isEmpty || s.contains(where: { $0 == " " || $0 == "\n" || $0 == "#" || $0 == "&" }) ? nil : s
+        }
+        if let vcs = o["vcs_info"] as? [String: Any], let kind = vcs["vcs"] as? String, ["git", "hg", "svn", "bzr"].contains(kind) {
+            var ref = ""
+            if let c = vcs["commit_id"] as? String, !c.isEmpty, c.allSatisfy({ $0.isLetter || $0.isNumber }) { ref = "@" + c }
+            return "\(name) @ \(kind)+\(url)\(ref)" + (sub.map { "#subdirectory=\($0)" } ?? "")
+        }
+        if let dir = o["dir_info"] as? [String: Any] {
+            let path = sub.map { url.hasSuffix("/") ? url + $0 : url + "/" + $0 } ?? url
+            return (dir["editable"] as? Bool) == true ? "-e \(path)" : "\(name) @ \(path)"
+        }
+        return "\(name) @ \(url)" + (sub.map { "#subdirectory=\($0)" } ?? "")
     }
 
     static func bytes(_ env: Env) -> Int64 { PackFS.diskBytes(env.dir) }
@@ -215,6 +237,34 @@ enum PythonUserEnv {
         return real.hasPrefix(root + "/")
     }
 
+    /// The module `-m` runs (after interpreter options), or nil.
+    static func module(_ args: [String]) -> String? {
+        let withValue: Set<Character> = ["X", "W"]
+        var i = 0
+        while i < args.count {
+            let a = args[i]
+            guard a.hasPrefix("-"), a != "-", a != "--" else { return nil }
+            if a.hasPrefix("--") { i += 1; continue }
+            var chars = Array(a.dropFirst())
+            while let c = chars.first {
+                chars.removeFirst()
+                if c == "c" { return nil }
+                if c == "m" { return chars.isEmpty ? (i + 1 < args.count ? args[i + 1] : nil) : String(chars) }
+                if withValue.contains(c) {
+                    if chars.isEmpty { i += 1 }
+                    chars = []
+                }
+            }
+            i += 1
+        }
+        return nil
+    }
+
+    /// A run that changes packages: `pip`/`pip3`, or `-m pip`.
+    static func changesPackages(_ command: String, _ args: [String]) -> Bool {
+        isPip(command) || module(args) == "pip"
+    }
+
     /// `<executable dir>/<resource bundle>/BundledSkills` (never through
     /// `Bundle.module`, which traps when the bundle is missing).
     static func bundledSkillsRoot() -> String? {
@@ -239,7 +289,17 @@ enum PythonUserEnv {
     /// generation: made on first use; an env on an older generation keeps
     /// serving (its base admitted with its own use lock) while the assistant
     /// is asked to rebuild it.
-    static func target(selected: PackGenRef, selectedDir: String) -> Target {
+    static func target(selected: PackGenRef, selectedDir: String, pip: Bool = false) -> Target {
+        // A package change (pip, `python -m pip`) holds the environment's
+        // change lock shared for its whole run; a rebuild takes it exclusively
+        // from reading the user's packages until it switches (round 1, R1).
+        var change: [AnyObject] = []
+        if pip {
+            guard let c = UserEnvLock.take(changeLockFile, exclusive: false, timeout: 3, inheritable: true) else {
+                return .unavailable("your Python environment is being moved to the new Python (Briglia reinstalls your packages there); try again in a few minutes")
+            }
+            change = [c]
+        }
         for _ in 0..<3 {
             guard let env = current() else {
                 switch create(base: selected, baseDir: selectedDir, lockTimeout: 10) {
@@ -247,11 +307,10 @@ enum PythonUserEnv {
                 case .failed(let why): return .unavailable(why)
                 }
             }
-            var locks: [AnyObject] = []
+            var locks: [AnyObject] = change
             if env.info.base != selected {
                 requestRebuild()
-                let use = PackStorePaths.genSidecar(env.info.base.pin, env.info.base.generation, "use")
-                guard case .locked(let f) = PackFlock.take(use, mode: .shared, create: false, inheritable: true) else {
+                guard let f = admitBase(env.info.base, inheritable: true) else {
                     return .unavailable("your Python environment is being rebuilt for the new Python version")
                 }
                 locks.append(f)
@@ -297,7 +356,7 @@ enum PythonUserEnv {
 
     /// A new complete env on `base` with `requirements` installed (those
     /// that failed are returned). Caller holds `.lock`.
-    static func build(base: PackGenRef, baseDir: String, requirements: [String],
+    static func build(base: PackGenRef, baseDir: String, requirements: [String], previous: URL? = nil,
                       log: (String) -> Void = { _ in }) -> BuildOutcome {
         removeIncomplete()
         let id = nextID()
@@ -321,6 +380,10 @@ enum PythonUserEnv {
             if !pipInstall(dir, requirements, id: id) {
                 // One at a time, to name exactly what cannot be reinstalled.
                 for r in requirements where !pipInstall(dir, [r], id: id) { failed.append(r) }
+                // Later installs can replace what earlier ones put in (round 1,
+                // R5): every requested version must be the one installed, and
+                // pip's dependency check may not report anything new.
+                failed += retryProblems(dir: dir, requirements: requirements, already: failed, previous: previous, id: id)
             }
         }
         PackSeams.crash("user-env-before-complete")
@@ -333,6 +396,58 @@ enum PythonUserEnv {
             return .failed("\(error)")
         }
         return .built(Env(id: id, dir: dir, info: info), failed: failed)
+    }
+
+    /// After one-at-a-time installs: requirements whose installed version
+    /// differs from the requested one, and packages `pip check` newly
+    /// reports (compared with the previous environment when it can run).
+    static func retryProblems(dir: URL, requirements: [String], already: [String], previous: URL?, id: String) -> [String] {
+        var out: [String] = []
+        let have = Dictionary(userLayer(dir).compactMap { l -> (String, String)? in
+            guard let r = pinned(l) else { return nil }
+            return (r.name, r.version)
+        }, uniquingKeysWith: { a, _ in a })
+        for r in requirements where !already.contains(r) {
+            guard let want = pinned(r) else { continue }
+            if have[want.name] != want.version { out.append(r) }
+        }
+        let now = pipCheck(dir, id: id)
+        let before = previous.map { pipCheck($0, id: id) } ?? []
+        let fresh = Set(now).subtracting(before)
+        for line in fresh.sorted() {
+            let name = PackPythonRecipe.normalise(String(line.split(separator: " ").first ?? ""))
+            if let r = requirements.first(where: { pinned($0)?.name == name || PackPythonRecipe.normalise(directName($0)) == name }) {
+                if !already.contains(r) && !out.contains(r) { out.append(r) }
+            } else if !name.isEmpty, !out.contains(name) {
+                out.append(name)
+            }
+        }
+        return out
+    }
+
+    /// `name==version` → (normalised name, version).
+    static func pinned(_ line: String) -> (name: String, version: String)? {
+        guard !line.hasPrefix("-"), !line.contains(" @ ") else { return nil }
+        let parts = line.components(separatedBy: "==")
+        guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else { return nil }
+        return (PackPythonRecipe.normalise(parts[0]), parts[1])
+    }
+
+    static func directName(_ line: String) -> String {
+        if let r = line.range(of: " @ ") { return String(line[..<r.lowerBound]) }
+        return ""
+    }
+
+    /// `python -m pip check` problem lines of an env ([] when it is clean or
+    /// cannot run).
+    static func pipCheck(_ dir: URL, id: String) -> [String] {
+        let log = root.appendingPathComponent(".\(id)-check.log")
+        defer { unlink(log.path) }
+        let r = runLogged([dir.appendingPathComponent("bin/python").path, "-m", "pip", "check", "--disable-pip-version-check"],
+                          env: userPipEnv(ProcessInfo.processInfo.environment), deadline: 120, log: log)
+        if r.ok { return [] }
+        let text = FileManager.default.contents(atPath: log.path).map { String(decoding: $0.prefix(256 * 1024), as: UTF8.self) } ?? ""
+        return text.split(separator: "\n").map(String.init).filter { $0.contains(" requires ") || $0.contains(" has requirement ") }
     }
 
     static func pipInstall(_ dir: URL, _ requirements: [String], id: String) -> Bool {
@@ -369,9 +484,29 @@ enum PythonUserEnv {
         return true
     }
 
-    static func cleanupOld() {
+    /// Complete environments that are not `current` (left by a rebuild):
+    /// never deleted automatically (§4.1: nothing proves no process still
+    /// runs from one, e.g. a console script started through PATH); listed
+    /// as old and removed by `briglia-toolchain remove python --old`.
+    static func oldEnvs() -> [Env] {
         let cur = current()?.id
-        for id in ids() where id != cur { deleteEnv(id) }
+        return ids().filter { $0 != cur }.compactMap { id in info(id).map { Env(id: id, dir: envDir(id), info: $0) } }
+    }
+
+    static func oldBytes() -> Int64 { oldEnvs().reduce(0) { $0 + bytes($1) } }
+
+    /// `remove python --old`: deletes the old environments no run holds
+    /// (their records go with them, so their Python versions can become
+    /// old); one a run still holds is kept and named.
+    static func removeOld() -> (removed: [(id: String, bytes: Int64)], inUse: [String]) {
+        guard RuntimeFS.kind(root.path) == .directory, let lock = UserEnvLock.take(lockFile, exclusive: true, timeout: 10) else { return ([], []) }
+        defer { lock.release() }
+        var removed: [(id: String, bytes: Int64)] = [], inUse: [String] = []
+        for e in oldEnvs() {
+            let b = bytes(e)
+            if deleteEnv(e.id) { removed.append((e.id, b)) } else { inUse.append(e.id) }
+        }
+        return (removed, inUse)
     }
 
     /// The interpreter's environment for `-m venv`: no PYTHON* variables.
@@ -466,10 +601,15 @@ enum PythonUserEnv {
         defer { lease.release() }
         guard let sel = lease.selections[PythonPack.id], let selDir = lease.paths[PythonPack.id] else { return .packNotReady }
         if cur.info.base == sel.gen { saveState(nil); return .upToDate }
-        if !force, let s = loadState(), s.base == sel.gen, Date().timeIntervalSince(s.failedAt) < failureHoldSeconds { return .held }
-        let oldUsable = baseUsable(cur.info.base) && cur.info.base != sel.gen
+        let oldUsable = baseUsable(cur.info.base)
+        // The hold only spares a still-working environment repeated attempts;
+        // one whose Python is gone is always rebuilt (round 1, R7).
+        if !force, oldUsable, let s = loadState(), s.base == sel.gen, Date().timeIntervalSince(s.failedAt) < failureHoldSeconds { return .held }
+        // No package change runs from here until the switch (round 1, R1).
+        guard let change = UserEnvLock.take(changeLockFile, exclusive: true) else { return .busy }
+        defer { change.release() }
         let reqs = userLayer(cur.dir)
-        switch build(base: sel.gen, baseDir: selDir, requirements: reqs, log: log) {
+        switch build(base: sel.gen, baseDir: selDir, requirements: reqs, previous: oldUsable ? cur.dir : nil, log: log) {
         case .failed(let why):
             let first = loadState()
             saveState(State(failedAt: Date(), base: sel.gen, failed: reqs, notified: true))
@@ -492,12 +632,18 @@ enum PythonUserEnv {
                     try? PrivateStorage.writeAtomically(data, to: env.dir.appendingPathComponent(completeName), mode: 0o600)
                 }
             }
+            // A change that bypassed the lock (the env's own bin/python run
+            // directly): nothing is switched; the next trigger starts again.
+            PackSeams.pause("user-env-before-switch")
+            guard userLayer(cur.dir) == reqs else {
+                deleteEnv(env.id)
+                return .busy
+            }
             do { try RuntimeFS.switchLink(currentLink, to: "v/\(env.id)") } catch {
                 deleteEnv(env.id)
                 return .failed("\(error)")
             }
             saveState(nil)
-            cleanupOld()
             if !failed.isEmpty {
                 notify("⚠️ Your Python environment moved to the new Python without \(names(failed)), which could not be reinstalled; install \(failed.count == 1 ? "it" : "them") again with pip when possible.")
                 return .switchedWithout(failed)
@@ -506,11 +652,25 @@ enum PythonUserEnv {
         }
     }
 
-    /// The generation still exists and can be admitted (not removed).
-    static func baseUsable(_ g: PackGenRef) -> Bool {
+    /// The exact generation admitted like `PackStore.admit` admits one: its
+    /// `.use` lock shared, then, under it, a complete marker for this pin, no
+    /// removal in progress and its interpreter present (round 1, R3: the
+    /// lock file alone survives a removal interrupted after the payload).
+    static func admitBase(_ g: PackGenRef, inheritable: Bool = false) -> PackFlock? {
         let use = PackStorePaths.genSidecar(g.pin, g.generation, "use")
-        if case .locked(let f) = PackFlock.take(use, mode: .shared, create: false) { f.release(); return true }
-        return false
+        guard case .locked(let f) = PackFlock.take(use, mode: .shared, create: false, inheritable: inheritable) else { return nil }
+        guard let info = PackStore.generations(of: g.pin).first(where: { $0.generation == g.generation }),
+              info.dir == .directory, info.hasComplete, info.markerProblem == nil, info.marker?.pinDigest == g.digest, !info.removing,
+              RuntimeFS.kind(PackStorePaths.genDir(g.pin, g.generation).appendingPathComponent(PackPythonRecipe.interpreter).path) == .regular
+        else { f.release(); return nil }
+        return f
+    }
+
+    /// The generation can still run an environment (admitted, then released).
+    static func baseUsable(_ g: PackGenRef) -> Bool {
+        guard let f = admitBase(g) else { return false }
+        f.release()
+        return true
     }
 
     static func names(_ reqs: [String]) -> String {
@@ -630,6 +790,9 @@ enum PythonUserEnv {
         var out = ["  your Python environment: \(n) package\(n == 1 ? "" : "s") you installed, \(PackStatusText.mb(bytes(env))), on python \(env.info.base.version) g\(env.info.base.generation)"]
         out.append(systemPythonLine)
         if let m = env.info.missing, !m.isEmpty { out.append("  not reinstalled after the last Python update: \(names(m))") }
+        for o in oldEnvs() {
+            out.append("  old: your previous Python environment (\(PackStatusText.mb(bytes(o))), python g\(o.info.base.generation)); `briglia-toolchain remove python --old` deletes it")
+        }
         if let s = loadState() {
             out.append("  ⚠️ moving it to python g\(s.base.generation) failed for \(names(s.failed)): `briglia-toolchain python-env rebuild` tries again (`--accept-missing` switches without them)")
         } else if let sel = PythonPack.readySelection(table), sel.gen != env.info.base {

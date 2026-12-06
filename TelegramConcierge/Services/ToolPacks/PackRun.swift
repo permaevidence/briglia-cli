@@ -271,9 +271,10 @@ enum PackRun {
         var held: [AnyObject] = []
         if inv.pack == PythonPack.id, PythonUserEnv.runsUserEnv(inv.command) {
             let pip = PythonUserEnv.isPip(inv.command)
+            let changes = PythonUserEnv.changesPackages(inv.command, inv.args)
             if pip { args = ["-m", "pip"] + args }
             if pip || !PythonUserEnv.isBrigliaSkillRun(inv.args) {
-                switch PythonUserEnv.target(selected: sel.gen, selectedDir: dir) {
+                switch PythonUserEnv.target(selected: sel.gen, selectedDir: dir, pip: changes) {
                 case .env(let env, let locks):
                     path = env.python
                     venvBase = env.info.base
@@ -281,7 +282,7 @@ enum PackRun {
                     setenv("PIP_DISABLE_PIP_VERSION_CHECK", "1", 1)
                     if getenv("PIP_DEFAULT_TIMEOUT").map({ String(cString: $0).isEmpty }) ?? true { setenv("PIP_DEFAULT_TIMEOUT", "15", 1) }
                 case .unavailable(let why):
-                    if pip {
+                    if changes {
                         printErr("pip: \(why).")
                         exit(exitInstalling)
                     }

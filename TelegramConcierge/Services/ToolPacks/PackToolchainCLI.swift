@@ -337,6 +337,21 @@ enum PackToolchainCLI {
                 break
             }
         }
+        // M2b: previous user Python environments go first, so their records no
+        // longer keep the Python versions they ran on.
+        if pack == PythonPack.id, PythonPack.applies(table) {
+            let r = PythonUserEnv.removeOld()
+            for e in r.removed {
+                legacyRemoved = true
+                emit("✔ removed your previous Python environment \(e.id) (\(PackStatusText.mb(e.bytes)))")
+            }
+            for id in r.inUse {
+                legacyRefused = true
+                emit("✖ " + PackFailureReport.make(pack, step: .removal, cause: .busy_in_use,
+                                                    details: ["reason": "a running program still uses your previous Python environment \(id)"],
+                                                    next: ["briglia-toolchain remove python --old"]).json)
+            }
+        }
         guard RuntimeFS.kind(PackStorePaths.packDir(pack).path) == .directory else {
             if !pending && !legacyRemoved && !legacyRefused { emit("Nothing of \(pack) is installed.") }
             if legacyRefused { return PackRun.exitFailure }
