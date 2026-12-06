@@ -328,6 +328,13 @@ final class HTMLPDFHarness {
                   && absText?.replacingOccurrences(of: "<dir>/s/fonts/4.1-g1</dir>", with: PackFontsConfig.relativeDir) == packText
                   && written.hasSuffix("runfc/fonts.conf") && writtenText.contains("<dir>\(fdir.path)</dir>")
                   && PackFontsConfig.absoluteText(packText: "<fontconfig/>", fontsDir: "/x") == nil, written)
+            var fst = stat()
+            let statOK = lstat(written, &fst) == 0
+            let twice = packText + PackFontsConfig.relativeDir
+            let odd = PackFontsConfig.absoluteText(packText: packText, fontsDir: "/s/a&b<c>\"d'e")
+            check("HP34b", "the copy is 0600; two relative folders are refused; XML-special characters in the folder are escaped",
+                  statOK && (fst.st_mode & 0o777) == 0o600 && PackFontsConfig.absoluteText(packText: twice, fontsDir: "/x") == nil
+                  && odd?.contains("<dir>/s/a&amp;b&lt;c&gt;&quot;d&apos;e</dir>") == true, "\(String(fst.st_mode & 0o777, radix: 8))")
             check("HP33", "the child's environment is built, not inherited: no BRIGLIA_*, no proxy variables; FONTCONFIG_FILE on Linux",
                   env["BRIGLIA_SECRET_X"] == nil && env["HTTPS_PROXY"] == nil && env["TMPDIR"] == "/r/" && env["PATH"] == "/usr/bin:/bin" && fc, "\(env)")
         }
