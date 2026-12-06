@@ -700,8 +700,24 @@ def _guarded(cmd, timeout):
     macOS, the Homebrew folder comparison (plan v7.11 §34.5)."""
     shims = os.path.join(REPO_ROOT, "scripts", "test_tool_shims.py")
     env = dict(os.environ, BRIGLIA_REPO_ROOT=REPO_ROOT)
-    return run_selftest([sys.executable, shims, "run", "--"] + cmd, capture_output=True, text=True,
-                        timeout=timeout, env=env, cwd=REPO_ROOT)
+    full = [sys.executable, shims, "run", "--"] + cmd
+    home = None
+    if PLATFORM == "linux" and os.geteuid() == 0:
+        # The Linux release jobs run as root in the Swift container; the
+        # toolchain suites check permission refusals, which root bypasses.
+        # Run them as an unprivileged user with a private home.
+        home = tempfile.mkdtemp(prefix="smoke-unpriv-")
+        for sub in ("", "tmp", ".config", ".local/share"):
+            os.makedirs(os.path.join(home, sub), exist_ok=True)
+            os.chown(os.path.join(home, sub), 65534, 65534)
+        env.update(HOME=home, XDG_CONFIG_HOME=os.path.join(home, ".config"),
+                   XDG_DATA_HOME=os.path.join(home, ".local", "share"), TMPDIR=os.path.join(home, "tmp") + "/")
+        full = ["setpriv", "--reuid=65534", "--regid=65534", "--clear-groups", "--"] + full
+    try:
+        return run_selftest(full, capture_output=True, text=True, timeout=timeout, env=env, cwd=REPO_ROOT)
+    finally:
+        if home:
+            shutil.rmtree(home, ignore_errors=True)
 
 
 @section("packs")
