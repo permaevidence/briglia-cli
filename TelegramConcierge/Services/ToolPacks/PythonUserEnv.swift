@@ -331,9 +331,19 @@ enum PythonUserEnv {
             version = meta.get("Version") if meta is not None else None
             if not name or not version:
                 sys.exit("no name or version in the metadata of " + where)
-            # pip writes RECORD last: without it the install was cut short.
-            if where.endswith(".dist-info") and not os.path.exists(os.path.join(where, "RECORD")):
-                sys.exit("an incomplete installation (no RECORD) at " + where)
+            # An installer finishes by writing INSTALLER and then the installed
+            # RECORD, which lists INSTALLER (pip, uv). A wheel's own RECORD,
+            # copied during extraction, never does: without that row the
+            # installation was cut short (round 13).
+            if where.endswith(".dist-info"):
+                try:
+                    with open(os.path.join(where, "RECORD"), encoding="utf-8") as f:
+                        rows = f.read().splitlines()
+                except FileNotFoundError:
+                    sys.exit("an incomplete installation (no RECORD) at " + where)
+                mark = os.path.basename(where) + "/INSTALLER,"
+                if not os.path.exists(os.path.join(where, "INSTALLER")) or not any(r.startswith(mark) for r in rows):
+                    sys.exit("an incomplete installation (not finished by its installer) at " + where)
             # Read directly: Distribution.read_text hides a PermissionError.
             try:
                 with open(os.path.join(where, "direct_url.json"), encoding="utf-8") as f:
@@ -686,37 +696,50 @@ enum PythonUserEnv {
             try? RuntimeFS.removeTree(dir)
             return .failed("python -m venv failed: \(made.tail)")
         }
-        var failed: [String] = []
         if !requirements.isEmpty {
             log("reinstalling \(requirements.count) package\(requirements.count == 1 ? "" : "s")")
             if !pipInstall(dir, requirements, id: id) {
                 // One at a time, to name exactly what cannot be reinstalled.
-                for r in requirements where !pipInstall(dir, [r], id: id) { failed.append(r) }
+                for r in requirements { _ = pipInstall(dir, [r], id: id) }
             }
         }
         // Always (round 3, R1): every recorded project must be installed as
         // recorded, and pip's dependency check may report nothing new — the
         // new base's own packages can break a user package's requirements.
-        if !requirements.isEmpty {
-            // Round 12: the candidate's own listing must succeed (a failure is
-            // a failed build, never "nothing installed"), and a project present
-            // as something other than what was recorded is removed again, so
-            // an accepted omission never carries a different version or build.
-            switch validate(dir: dir, entries: entries, already: failed, previous: previous, id: id) {
-            case .failure(let f):
-                try? RuntimeFS.removeTree(dir)
-                return .failed("the packages of the new environment cannot be read (\(f.reason))")
-            case .success(let v):
-                for e in v.mismatched where !pipUninstall(dir, e.name, id: id) {
-                    try? RuntimeFS.removeTree(dir)
-                    return .failed("\(e.name) was installed as a different version or build and could not be removed again")
+        // Round 12/13, always (also with nothing to reinstall): the candidate's
+        // own listing must succeed; a project present as something other than
+        // what was recorded is removed again; a final listing confirms what is
+        // published; pip's dependency check runs on that final state.
+        func fail(_ why: String) -> BuildOutcome { try? RuntimeFS.removeTree(dir); return .failed(why) }
+        let v: Validation
+        switch validate(dir: dir, entries: entries) {
+        case .failure(let f): return fail("the packages of the new environment cannot be read (\(f.reason))")
+        case .success(let x): v = x
+        }
+        for e in v.mismatched where !pipUninstall(dir, e.name, id: id) {
+            return fail("\(e.name) was installed as a different version or build and could not be removed again")
+        }
+        let fin: Validation
+        switch validate(dir: dir, entries: entries) {
+        case .failure(let f): return fail("the packages of the new environment cannot be read after the reinstall (\(f.reason))")
+        case .success(let x): fin = x
+        }
+        if let left = fin.mismatched.first { return fail("\(left.name) was installed as a different version or build and is still there") }
+        var failed = fin.missing
+        switch pipCheck(dir, id: id) {
+        case .failure(let f): return fail(f.reason)
+        case .success(let now):
+            var old: [String] = []
+            if let previous {
+                switch pipCheck(previous, id: id) {
+                case .failure(let f): return fail("the previous environment's \(f.reason)")
+                case .success(let o): old = o
                 }
-                if !v.mismatched.isEmpty, case .success(let again) = listing(dir, python: dir.appendingPathComponent("bin/python").path),
-                   let left = v.mismatched.first(where: { m in again.entries.contains { $0.name == m.name } }) {
-                    try? RuntimeFS.removeTree(dir)
-                    return .failed("\(left.name) was installed as a different version or build and is still there")
-                }
-                failed += v.failed
+            }
+            for line in Set(now).subtracting(old).sorted() {
+                let name = PackPythonRecipe.normalise(String(line.split(separator: " ").first ?? ""))
+                let r = entries.first { $0.name == name }?.line ?? name
+                if !r.isEmpty, !failed.contains(r) { failed.append(r) }
             }
         }
         PackSeams.crash("user-env-before-complete")
@@ -734,47 +757,42 @@ enum PythonUserEnv {
     /// Requirements not installed exactly as recorded, and the projects
     /// `pip check` newly reports in `dir` (compared with `previous` when it
     /// can run; `before` when the caller already has that list).
-    struct Validation { var failed: [String]; var mismatched: [LayerEntry] }
+    struct Validation { var missing: [String]; var mismatched: [LayerEntry] }
 
-    /// Requirements not installed exactly as recorded (absent, or present with
-    /// another version or source: `mismatched`), and the projects `pip check`
-    /// newly reports in `dir` (compared with `previous` when it can run;
-    /// `before` when the caller already has that list). A listing failure of
-    /// `dir` is returned as such (round 12).
-    static func validate(dir: URL, entries: [LayerEntry], already: [String], previous: URL?, before: [String]? = nil,
-                         id: String) -> Result<Validation, ListFailure> {
+    /// Every recorded project compared with the candidate's own listing (round
+    /// 13: also those whose pip command failed, which may have half-installed
+    /// another version): `missing` are not installed as recorded, `mismatched`
+    /// are present as another version or source. A listing failure is
+    /// returned as such.
+    static func validate(dir: URL, entries: [LayerEntry]) -> Result<Validation, ListFailure> {
         let have: [String: LayerEntry]
         switch listing(dir, python: dir.appendingPathComponent("bin/python").path) {
         case .failure(let f): return .failure(f)
         case .success(let l): have = Dictionary(l.entries.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
         }
-        var out: [String] = []
+        var missing: [String] = []
         var mismatched: [LayerEntry] = []
-        for e in entries where !already.contains(e.line) {
-            guard let h = have[e.name] else { out.append(e.line); continue }
-            if h.line != e.line || h.ident != e.ident { out.append(e.line); mismatched.append(h) }
+        for e in entries {
+            guard let h = have[e.name] else { missing.append(e.line); continue }
+            if h.line != e.line || h.ident != e.ident { missing.append(e.line); mismatched.append(h) }
         }
-        let now = pipCheck(dir, id: id)
-        let old = before ?? (previous.map { pipCheck($0, id: id) } ?? [])
-        for line in Set(now).subtracting(old).sorted() {
-            let name = PackPythonRecipe.normalise(String(line.split(separator: " ").first ?? ""))
-            let r = entries.first { $0.name == name }?.line ?? name
-            if !r.isEmpty, !already.contains(r), !out.contains(r) { out.append(r) }
-        }
-        return .success(Validation(failed: out, mismatched: mismatched))
+        return .success(Validation(missing: missing, mismatched: mismatched))
     }
 
 
     /// `python -m pip check` problem lines of an env ([] when it is clean or
     /// cannot run).
-    static func pipCheck(_ dir: URL, id: String) -> [String] {
+    static func pipCheck(_ dir: URL, id: String) -> Result<[String], ListFailure> {
         let log = root.appendingPathComponent(".\(id)-check.log")
         defer { unlink(log.path) }
         let r = runLogged([dir.appendingPathComponent("bin/python").path, "-m", "pip", "check", "--disable-pip-version-check"],
                           env: userPipEnv(ProcessInfo.processInfo.environment), deadline: 120, log: log)
-        if r.ok { return [] }
+        if r.ok { return .success([]) }
         let text = FileManager.default.contents(atPath: log.path).map { String(decoding: $0.prefix(256 * 1024), as: UTF8.self) } ?? ""
-        return text.split(separator: "\n").map(String.init).filter { $0.contains(" requires ") || $0.contains(" has requirement ") }
+        let lines = text.split(separator: "\n").map(String.init).filter { $0.contains(" requires ") || $0.contains(" has requirement ") }
+        // Round 13: a check that failed without naming a problem (it could not
+        // start, its log could not be written) is an unknown result, not "clean".
+        return lines.isEmpty ? .failure(ListFailure(reason: "pip check could not run (\(r.tail))")) : .success(lines)
     }
 
     static func pipUninstall(_ dir: URL, _ name: String, id: String) -> Bool {
@@ -1090,18 +1108,41 @@ enum PythonUserEnv {
         case .failed(let why): return .unknown(why)
         }
         defer { f.release() }
-        guard let info = PackStore.generations(of: g.pin).first(where: { $0.generation == g.generation }) else { return .gone }
-        if info.removing || info.dir == .absent || !info.hasComplete { return .gone }
-        guard info.dir == .directory else { return .unknown("its Python's folder is not a folder") }
-        if let problem = info.markerProblem { return .unknown("its Python's record cannot be read (\(problem))") }
-        guard info.marker?.pinDigest == g.digest else { return .gone }
-        let interp = PackStorePaths.genDir(g.pin, g.generation).appendingPathComponent(PackPythonRecipe.interpreter).path
-        var st = stat()
-        if lstat(interp, &st) != 0 {
+        // Round 13: the generation's own known paths, each read with its error
+        // kept (a folder listing that fails is never "no generation").
+        enum Seen { case present(stat), absent, error(String) }
+        func look(_ path: String) -> Seen {
+            var st = stat()
+            if lstat(path, &st) == 0 { return .present(st) }
             let e = errno
-            return (e == ENOENT || e == ENOTDIR) ? .gone : .unknown("\(interp): \(String(cString: strerror(e)))")
+            return (e == ENOENT || e == ENOTDIR) ? .absent : .error("\(path): \(String(cString: strerror(e)))")
         }
-        return (st.st_mode & S_IFMT) == S_IFREG ? .usable : .gone
+        let dir = PackStorePaths.genDir(g.pin, g.generation)
+        switch look(dir.path) {
+        case .absent: return .gone
+        case .error(let why): return .unknown(why)
+        case .present(let st): if (st.st_mode & S_IFMT) != S_IFDIR { return .unknown("its Python's folder is not a folder") }
+        }
+        switch look(PackStorePaths.genSidecar(g.pin, g.generation, "removing").path) {
+        case .present: return .gone
+        case .error(let why): return .unknown(why)
+        case .absent: break
+        }
+        let complete = PackStorePaths.genSidecar(g.pin, g.generation, "complete")
+        switch look(complete.path) {
+        case .absent: return .gone
+        case .error(let why): return .unknown(why)
+        case .present: break
+        }
+        do {
+            guard let m = try PackStore.readMarker(complete, headerOnly: true) else { return .unknown("its Python's record is empty") }
+            if m.pinDigest != g.digest || m.generation != g.generation { return .gone }
+        } catch { return .unknown("its Python's record cannot be read (\(error))") }
+        switch look(dir.appendingPathComponent(PackPythonRecipe.interpreter).path) {
+        case .absent: return .gone
+        case .error(let why): return .unknown(why)
+        case .present(let st): return (st.st_mode & S_IFMT) == S_IFREG ? .usable : .gone
+        }
     }
 
     static func baseUsable(_ g: PackGenRef) -> Bool { baseState(g) == .usable }
