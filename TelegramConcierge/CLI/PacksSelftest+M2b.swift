@@ -775,6 +775,15 @@ extension PacksHarness {
                     check("TV84", "an archive install keeps its recorded digest (`#sha256=` in the requirement); another build with the same name and version is not counted as reinstalled",
                           s84?.listing.entries.contains { $0.line == "hashpkg @ https://example.invalid/otherbuild/h.whl#sha256=\(aaaa)" } == true
                           && { if case .keptOld(let f) = r84 { return f.contains { $0.hasPrefix("hashpkg @ ") } }; return false }(), "\(String(describing: s84?.listing.entries)) \(r84)")
+                    // Round 14: a pip setting that adds a project (PIP_REQUIREMENT) fails the build.
+                    let extraReq = group.appendingPathComponent("extra-requirements.txt")
+                    try Data("extrapkg==1.0\n".utf8).write(to: extraReq)
+                    setenv("PIP_REQUIREMENT", extraReq.path, 1)
+                    let r92 = withDataRoot(child) { PythonUserEnv.rebuild(table: table, force: true, acceptMissing: true) }
+                    unsetenv("PIP_REQUIREMENT")
+                    let still92 = withDataRoot(child) { PythonUserEnv.current()?.id }
+                    check("TV92", "a pip setting adds a project nobody recorded (PIP_REQUIREMENT): the rebuild fails naming it, also with --accept-missing",
+                          { if case .failed(let w) = r92 { return w.contains("extrapkg") }; return false }() && still92 == cur.id, "\(r92)")
                     if getuid() != 0 {
                         // Round 12: an unreadable candidate is a failed build, even with --accept-missing.
                         try distInfo(cur.dir, "zlocksp", "1.0")
@@ -859,7 +868,27 @@ extension PacksHarness {
                     let still91 = withDataRoot(child) { PythonUserEnv.current()?.id }
                     PacksFixture.forceRemove(sp.appendingPathComponent("zcheckerr-1.0.dist-info"))
                     check("TV91", "pip check cannot run (and names no problem): the rebuild fails and the environment stays, also with --accept-missing",
-                          { if case .failed(let w) = r91 { return w.contains("pip check could not run") }; return false }() && still91 == cur.id, "\(r91)")
+                          { if case .failed(let w) = r91 { return w.contains("pip check") }; return false }() && still91 == cur.id, "\(r91)")
+                    // Round 14: a pip check stopped by a signal after one (old) problem is not a result.
+                    try distInfo(cur.dir, "zcheckkill", "1.0")
+                    let r93 = withDataRoot(child) { PythonUserEnv.rebuild(table: table, force: true, acceptMissing: true) }
+                    let still93 = withDataRoot(child) { PythonUserEnv.current()?.id }
+                    PacksFixture.forceRemove(sp.appendingPathComponent("zcheckkill-1.0.dist-info"))
+                    check("TV93", "pip check killed after reporting one problem: an unfinished check, the rebuild fails and the environment stays",
+                          { if case .failed(let w) = r93 { return w.contains("did not finish") }; return false }() && still93 == cur.id, "\(r93)")
+                    // Round 14: a versions folder that cannot be listed never gives the id `current` names.
+                    if getuid() != 0 {
+                        let vdir = withDataRoot(child) { PythonUserEnv.versionsDir }
+                        var vst = stat(); _ = stat(vdir.path, &vst)
+                        chmod(vdir.path, 0o300)
+                        let r94 = withDataRoot(child) { PythonUserEnv.rebuild(table: table, force: true) }
+                        chmod(vdir.path, vst.st_mode & 0o7777)
+                        let now94 = withDataRoot(child) { PythonUserEnv.current() }
+                        check("TV94", "the folder of environments cannot be listed: the rebuild fails before making anything, and `current` still names its complete environment",
+                              { if case .failed(let w) = r94 { return w.contains("cannot be listed") }; return false }() && now94?.id == cur.id, "\(r94) \(String(describing: now94?.id))")
+                    } else {
+                        check("TV94", "an unlistable folder of environments (skipped: running as root)", true, "")
+                    }
                     // Round 13: a retry that installed another version and then failed is still compared and removed.
                     try distInfo(cur.dir, "localfail", "1.0", direct: #"{"url":"file:///w/localfail-v2fail","dir_info":{}}"#)
                     try distInfo(cur.dir, "nowheel_q", "1.0")

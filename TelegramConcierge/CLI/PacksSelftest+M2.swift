@@ -55,6 +55,8 @@ extension PacksHarness {
         base=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
         # zcheckerr: pip check cannot run and names no problem (M2b round 13).
         ls -d "$here"/lib/python3.14/site-packages/zcheckerr-*.dist-info >/dev/null 2>&1 && { echo "cannot run" >&2; exit 2; }
+        # zcheckkill: a check killed after reporting one problem (M2b round 14).
+        ls -d "$here"/lib/python3.14/site-packages/zcheckkill-*.dist-info >/dev/null 2>&1 && { echo "oldapp 1.0 requires gone-dep, which is not installed."; kill -9 $$; }
         if [ -e "$base/dep-2" ] && ls -d "$here"/lib/python3.14/site-packages/app-*.dist-info >/dev/null 2>&1; then
           echo "app 1.0 has requirement dep<2, but you have dep 2.0."; exit 1
         fi
@@ -77,6 +79,8 @@ extension PacksHarness {
           elif [ "$prev" != "--progress-bar" ]; then case "$a" in -*) ;; *) reqs="$reqs $a";; esac; fi
           prev="$a"
         done
+        # Like pip: PIP_REQUIREMENT adds the requirements of that file (M2b round 14).
+        [ -n "${PIP_REQUIREMENT-}" ] && reqs="$reqs $(grep -v '^#' "$PIP_REQUIREMENT" | tr '\n' ' ')"
         echo "pip-ran prefix=$here timeout=${PIP_DEFAULT_TIMEOUT-} check=${PIP_DISABLE_PIP_VERSION_CHECK-}"
         for r in $reqs; do case "$r" in nowheel*|*==0.0) echo "ERROR: No matching distribution found for $r" >&2; exit 1;; esac; done
         at=""; last=""
