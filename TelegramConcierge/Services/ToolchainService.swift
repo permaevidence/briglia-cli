@@ -30,6 +30,9 @@ enum ToolchainService {
         /// §33.6): installed on first use, never mandatory, never installed
         /// in bulk by setup.
         var firstUse: Bool = false
+        /// Shown instead of "installed on first use" (the Linux LibreOffice
+        /// pack installed but lacking system libraries, §32.4).
+        var state: String? = nil
     }
 
     /// How to install one doctor entry. Detection comes from skills_doctor.py;
@@ -400,7 +403,9 @@ enum ToolchainService {
     static func requirementDoctor(table: PackPinTable = PackPinTable.compiled,
                                   usable: ((String) -> Bool)? = nil,
                                   macAppValid: ((MacAppID) -> Bool)? = nil,
-                                  missingComponent: ((String) -> String?)? = nil) -> (present: [DoctorEntry], missing: [DoctorEntry]) {
+                                  missingComponent: ((String) -> String?)? = nil,
+                                  officeLibrariesMissing: (() -> [String])? = nil,
+                                  packageManager: (() -> String?)? = nil) -> (present: [DoctorEntry], missing: [DoctorEntry]) {
         let skills = requirementSkillsForTesting
             ?? SkillsRegistry.bundledSkills().map { (name: $0.name, raw: $0.requiresRaw) }
         let rows = SkillRequirements.rows(
@@ -413,11 +418,37 @@ enum ToolchainService {
             if case .notReady(let dep, _) = PackStore.resolveClosure(p, table: table), dep != p { return dep }
             return nil
         }
+        // The LibreOffice pack (Linux): its own state also depends on the
+        // system libraries it loads (§32.4): installs on first use, ready,
+        // or installed but missing system libraries. Never the distro's
+        // LibreOffice package.
+        let officeMissing: [String] = {
+            guard let p = table.platform, p != .macosArm64, table.pin(OfficePack.id)?.platform(p)?.provider == .private else { return [] }
+            return (officeLibrariesMissing ?? { OfficeLinuxLibraries.missingHere(platform: p) })()
+        }()
+        let officeLine = officeMissing.isEmpty ? nil
+            : OfficeLinuxLibraries.installLine(missing: officeMissing, manager: (packageManager ?? { LinuxPackageMap.detectManager() })())
         var present: [DoctorEntry] = [], missing: [DoctorEntry] = []
         for row in rows where row.offered {
             let what = row.scope == .load ? "needed by" : (row.scope == .render ? "page rendering in" : "optional in")
             var e = DoctorEntry(name: row.id, kind: row.kind, install: row.install,
                                 impact: "\(what) \(row.skills.joined(separator: ", "))", firstUse: row.scope != .load)
+            if row.id == OfficePack.id, row.kind != "app", !officeMissing.isEmpty {
+                let libs = officeMissing.joined(separator: ", ")
+                if row.present {
+                    // Installed, but it cannot start here. Still never a setup
+                    // item of its own: the setup step adds these libraries
+                    // once a LibreOffice need has appeared (§32.4).
+                    let fix = officeLine.map { "run `\($0)`" } ?? "install them with the package manager (sudo)"
+                    var m = DoctorEntry(name: row.id, kind: row.kind, install: officeLine ?? "",
+                                        impact: e.impact, firstUse: true)
+                    m.state = "installed, but missing system libraries (\(libs)): \(fix)"
+                    missing.append(m)
+                    continue
+                }
+                e = DoctorEntry(name: e.name, kind: e.kind, install: e.install,
+                                impact: "\(e.impact); will also need system libraries (\(libs))", firstUse: e.firstUse)
+            }
             if row.present { present.append(e); continue }
             if row.kind != "app", let dep = component(row.id) {
                 e = DoctorEntry(name: dep, kind: "pack", install: "briglia-toolchain install \(dep)",

@@ -804,6 +804,30 @@ final class SkillsRequiresHarness: @unchecked Sendable {
         check("SR74", "Linux ffmpeg is a distro row: the exact apt-get line, or the generic package-manager text without a manager",
               apt.first { $0.id == "ffmpeg" }?.kind == "distro" && apt.first { $0.id == "ffmpeg" }?.install.contains("sudo apt-get install -y ffmpeg") == true
                 && none.first { $0.id == "ffmpeg" }?.install.contains("package manager") == true, "\(apt) / \(none)")
+        // The Linux LibreOffice pack row (coordinator, after the M5b merge):
+        // first use, ready, or installed but missing system libraries; never
+        // the distribution's LibreOffice package.
+        ToolchainService.requirementSkillsForTesting = [("docx", "[python, libreoffice@render]")]
+        func office(installed: Bool, libs: [String]) -> (present: [ToolchainService.DoctorEntry], missing: [ToolchainService.DoctorEntry]) {
+            ToolchainService.requirementDoctor(table: linux, usable: { $0 == "python" || (installed && $0 == OfficePack.id) },
+                                               macAppValid: { _ in false }, missingComponent: { _ in nil },
+                                               officeLibrariesMissing: { libs }, packageManager: { "apt-get" })
+        }
+        let first = office(installed: false, libs: []), ready = office(installed: true, libs: [])
+        let lacking = office(installed: true, libs: ["libcups.so.2"]), firstLacking = office(installed: false, libs: ["libcups.so.2"])
+        let lo = { (r: (present: [ToolchainService.DoctorEntry], missing: [ToolchainService.DoctorEntry])) in r.missing.first { $0.name == OfficePack.id } }
+        let all = [first, ready, lacking, firstLacking].flatMap { $0.present + $0.missing }
+        let distro = all.contains { $0.install.range(of: #"install( -y)? libreoffice\b"#, options: .regularExpression) != nil
+                                    || ($0.state ?? "").contains("install -y libreoffice") }
+        check("SR77", "Linux LibreOffice pack row: installs on first use / ready / installed but missing system libraries (the exact library line), never the distro package",
+              lo(first)?.firstUse == true && lo(first)?.state == nil
+                && ready.present.contains { $0.name == OfficePack.id } && lo(ready) == nil
+                && lo(lacking)?.state?.contains("missing system libraries (libcups.so.2)") == true && lo(lacking)?.state?.contains("sudo apt-get install -y libcups2") == true
+                && lo(lacking)?.firstUse == true && !lacking.present.contains { $0.name == OfficePack.id }
+                && lo(firstLacking)?.state == nil && lo(firstLacking)?.impact.contains("will also need system libraries") == true
+                && !distro && ToolchainService.displayName(for: lo(first)!) != "libreoffice",
+              "\(lo(first).map { "\($0)" } ?? "nil") | \(lo(lacking).map { "\($0)" } ?? "nil")")
+        ToolchainService.requirementSkillsForTesting = skills
     }
 
     // MARK: setup callers

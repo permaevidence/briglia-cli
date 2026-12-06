@@ -413,6 +413,10 @@ struct Doctor: AsyncParsableCommand {
                 note("missing: \(ToolchainService.displayName(for: entry)) — \(entry.impact)")
             }
             for entry in report.missing where entry.firstUse {
+                if let state = entry.state {
+                    note("\(ToolchainService.displayName(for: entry)) — \(state) (\(entry.impact))")
+                    continue
+                }
                 print("  · \(ToolchainService.displayName(for: entry)) — installed on first use (\(entry.impact))")
             }
             // Toolchain plan §33.6: skills whose `requires:` line is unknown or
