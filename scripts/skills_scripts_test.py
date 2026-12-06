@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+"""Behaviour tests of the skill scripts against fake Briglia engines (toolchain
+plan §33.10): render_pdf.py, render_doc_pages.py and office_convert.py with a
+fake `$BRIGLIA_BIN` answering `__html-pdf` / `__office-convert`, and the
+renderer's bridge-interval message. No network, no real engine.
+
+Usage: skills_scripts_test.py --python PY   (Briglia's python pack: PIL, pypdfium2)
+Exit 0 when every check passes.
+"""
+import argparse
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+SKILLS = os.path.join(ROOT, "TelegramConcierge", "Resources", "BundledSkills")
+sys.path.insert(0, HERE)
+import skills_pdf_fixtures as fx  # noqa: E402
+
+FAILS = []
+TOTAL = [0]
+
+
+def check(cid, text, ok, detail=""):
+    TOTAL[0] += 1
+    if ok:
+        print(f"✔ {cid} {text}")
+    else:
+        FAILS.append(cid)
+        print(f"✖ {cid} {text} — {str(detail)[:500]}")
+
+
+# The fake engine: one Python file standing in for the Briglia binary.
+FAKE = r'''#!PYTHON
+import json, os, sys, time, signal
+log = os.environ["FAKE_LOG"]
+mode = os.environ.get("FAKE_MODE", "ok")
+pdf_bytes = open(os.environ["FAKE_PDF"], "rb").read()
+def note(o):
+    with open(log, "a") as f: f.write(json.dumps(o) + "\n")
+argv = sys.argv[1:]
+cmd = argv[0]
+if cmd in ("__html-pdf", "__office-convert"):
+    src, out = argv[1], argv[2]
+    note({"cmd": cmd, "src": src, "out": out, "out_existed": os.path.exists(out), "argv": argv})
+    count_file = log + ".count"
+    n = int(open(count_file).read()) if os.path.exists(count_file) else 0
+    open(count_file, "w").write(str(n + 1))
+    if mode.startswith("installing"):
+        k = int(mode.split(":")[1])
+        if n < k:
+            print(json.dumps({"ok": False, "error": "engine_installing", "pack_status": "installing 40 %"})); sys.exit(1)
+        mode = "ok"
+    if mode == "touch":
+        print(json.dumps({"ok": False, "error": "engine_unavailable", "cause": "not_on_this_platform", "detail": "no engine here"})); sys.exit(1)
+    if mode == "fail":
+        print(json.dumps({"ok": False, "error": "render_failed", "cause": "x", "detail": "boom"})); sys.exit(1)
+    if mode == "existing" and os.path.exists(out):
+        print(json.dumps({"ok": False, "error": "bad_request", "cause": "output_exists"})); sys.exit(1)
+    if mode == "sleep":
+        def term(sig, frame):
+            note({"signal": sig}); sys.exit(128 + sig)
+        signal.signal(signal.SIGTERM, term)
+        time.sleep(30); sys.exit(0)
+    if mode == "okbutnofile":
+        print(json.dumps({"ok": True, "engine": "chrome-headless-shell", "pdf": out})); sys.exit(0)
+    with open(out, "wb") as f: f.write(pdf_bytes)
+    if cmd == "__html-pdf":
+        print(json.dumps({"ok": True, "engine": "chrome-headless-shell", "engine_version": "158.0.8127.107", "pdf": out, "pages": 1,
+                          "limitations": ["page JavaScript does not run"]}))
+    else:
+        print(json.dumps({"ok": True, "engine": "libreoffice", "engine_version": "26.8.3.1", "source": "pack", "output": out, "pages": 1}))
+    sys.exit(0)
+print("unknown command", file=sys.stderr); sys.exit(64)
+'''
+
+RUN_MODULE = r'''
+import runpy, sys, os
+script = sys.argv[1]
+if os.environ.get("NO_PDFIUM") == "1":
+    sys.modules["pypdfium2"] = None
+sys.argv = [script] + sys.argv[2:]
+g = runpy.run_path(script, run_name="briglia_test")
+for k in ("INSTALL_WAIT_SECONDS", "INSTALL_POLL_SECONDS"):
+    if k in g and os.environ.get("T_" + k):
+        g[k] = float(os.environ["T_" + k])
+        g["main"].__globals__[k] = g[k]
+        for f in ("office_convert", "html_pdf"):
+            if f in g: g[f].__globals__[k] = g[k]
+sys.exit(g["main"]())
+'''
+
+
+class World:
+    def __init__(self, py, tmp):
+        self.py = py
+        self.tmp = tmp
+        self.fake = os.path.join(tmp, "fake-briglia")
+        with open(self.fake, "w") as f:
+            f.write(FAKE.replace("PYTHON", py))
+        os.chmod(self.fake, 0o755)
+        self.pdf = os.path.join(tmp, "fixture.pdf")
+        with open(self.pdf, "wb") as f:
+            f.write(fx.doc([(b"/MediaBox [0 0 612 792]", fx.boxes_content(fx.BOXES))]))
+        self.bin = os.path.join(tmp, "bin")
+        os.makedirs(self.bin, exist_ok=True)
+        self.soffice_log = os.path.join(tmp, "soffice.log")
+        for name in ("soffice", "libreoffice", "pdftoppm", "weasyprint", "chromium", "google-chrome"):
+            p = os.path.join(self.bin, name)
+            with open(p, "w") as f:
+                f.write(f"#!/bin/sh\necho {name} \"$@\" >> {self.soffice_log}\nexit 0\n")
+            os.chmod(p, 0o755)
+        self.n = 0
+
+    def run(self, script, args, mode="ok", env_extra=None, wait=None, timeout=120):
+        self.n += 1
+        log = os.path.join(self.tmp, f"log{self.n}")
+        env = dict(os.environ, BRIGLIA_BIN=self.fake, FAKE_LOG=log, FAKE_MODE=mode, FAKE_PDF=self.pdf,
+                   PATH=self.bin + os.pathsep + "/usr/bin:/bin")
+        if wait:
+            env["T_INSTALL_WAIT_SECONDS"], env["T_INSTALL_POLL_SECONDS"] = str(wait[0]), str(wait[1])
+        env.update(env_extra or {})
+        p = subprocess.run([self.py, "-c", RUN_MODULE, script] + args, capture_output=True, text=True, env=env, timeout=timeout)
+        calls = [json.loads(l) for l in open(log)] if os.path.exists(log) else []
+        return p.returncode, p.stdout, p.stderr, calls
+
+
+def jload(s):
+    try:
+        return json.loads(s)
+    except ValueError:
+        for line in reversed(s.strip().splitlines()):
+            try:
+                return json.loads(line)
+            except ValueError:
+                continue
+    return {}
+
+
+def render_pdf_tests(w):
+    rp = os.path.join(SKILLS, "pdf", "render_pdf.py")
+    html = os.path.join(w.tmp, "in.html")
+    with open(html, "w") as f:
+        f.write("<!doctype html><meta charset=utf-8><link rel=stylesheet href='https://cdn.example/x.css'>"
+                "<style>@import 'https://cdn.example/y.css'; body{background:url(//img.example/bg.png)}</style>"
+                "<img srcset='https://img.example/a.png 1x, local.png 2x'><a href='https://link.example/page'>link</a>"
+                "<img src='images/local.png'><p>text</p>")
+    out = os.path.join(w.tmp, "new", "deep", "out.pdf")
+    rc, so, se, calls = w.run(rp, [html, out])
+    a = jload(so)
+    check("RP1", "missing parent folders are created and the PDF is published", rc == 0 and os.path.isfile(out), (rc, so, se))
+    check("RP2", "success reports the published path and keeps the engine fields",
+          os.path.realpath(a.get("pdf", "")) == os.path.realpath(out) and a.get("engine") == "chrome-headless-shell" and a.get("engine_version") and a.get("limitations"), a)
+    check("RP3", "the engine never receives an existing path", calls and not calls[0]["out_existed"]
+          and os.path.realpath(calls[0]["out"]) != os.path.realpath(out), calls)
+    check("RP4", "remote references listed (link, @import, url(//…), srcset), never <a href>",
+          sorted(a.get("remote_resources_not_loaded", [])) == sorted(["https://cdn.example/x.css", "https://cdn.example/y.css", "//img.example/bg.png", "https://img.example/a.png"]),
+          a.get("remote_resources_not_loaded"))
+    with open(out, "wb") as f:
+        f.write(b"OLD")
+    rc, so, se, calls = w.run(rp, [html, out], mode="existing")
+    check("RP5", "an existing output is replaced (through a fresh name the engine accepts)", rc == 0 and open(out, "rb").read() != b"OLD", (rc, so))
+    left = [n for n in os.listdir(os.path.dirname(out)) if n.startswith(".briglia-render-")]
+    check("RP6", "no temporary file left after success", not left, left)
+    with open(out, "wb") as f:
+        f.write(b"OLD")
+    rc, so, se, calls = w.run(rp, [html, out], mode="fail")
+    left = [n for n in os.listdir(os.path.dirname(out)) if n.startswith(".briglia-render-")]
+    check("RP7", "a failed render keeps the previous PDF, removes the temporary file, passes the answer through",
+          rc == 1 and open(out, "rb").read() == b"OLD" and not left and jload(so).get("error") == "render_failed", (rc, so, left))
+    blocked = os.path.join(w.tmp, "blocked.pdf")
+    os.makedirs(os.path.join(blocked, "inner"))
+    rc, so, se, calls = w.run(rp, [html, blocked])
+    left = [n for n in os.listdir(w.tmp) if n.startswith(".briglia-render-")]
+    check("RP8", "a failed replacement → publish_failed, the existing entry untouched, temporary file removed",
+          rc == 1 and jload(so).get("error") == "publish_failed" and os.path.isdir(os.path.join(blocked, "inner")) and not left, (rc, so, left))
+    rc, so, se, calls = w.run(rp, [html, out], mode="okbutnofile")
+    check("RP9", "'ok' without a file is a failure", rc == 1 and jload(so).get("error") == "render_failed", so)
+    rc, so, se, calls = w.run(rp, [html, out], mode="installing:2", wait=(10, 0.05))
+    check("RP10", "engine_installing → asked again until ready", rc == 0 and len(calls) == 3, (rc, len(calls)))
+    t0 = time.time()
+    rc, so, se, calls = w.run(rp, [html, out], mode="installing:1000", wait=(0.6, 0.05))
+    check("RP11", "the installing wait is bounded and answers engine_installing", rc == 1 and jload(so).get("error") == "engine_installing" and time.time() - t0 < 10, (rc, so))
+    rc, so, se, calls = w.run(rp, [html, out], mode="touch")
+    a = jload(so)
+    check("RP12", "Ubuntu Touch: the structured refusal is passed through cleanly", rc == 1 and a.get("cause") == "not_on_this_platform" and "Traceback" not in se, (so, se))
+    rc, so, se, calls = w.run(rp, [html, out, "--engine", "weasyprint", "--timeout", "5"])
+    check("RP13", "old --engine/--timeout: warning on stderr only, JSON clean", rc == 0 and "warning:" in se and "warnings" not in jload(so), (so, se))
+    bad = os.path.join(w.tmp, "bad.html")
+    with open(bad, "wb") as f:
+        f.write(b"<p>\xff\xfe not utf-8 <img src='https://x.example/i.png'></p>")
+    rc, so, se, calls = w.run(rp, [bad, out])
+    check("RP14", "an undecodable input never crashes the pre-scan", "Traceback" not in se and jload(so).get("ok") is True, se[-300:])
+    # Signals reach the running engine; the script exits 128 + signal.
+    log = os.path.join(w.tmp, "sig.log")
+    env = dict(os.environ, BRIGLIA_BIN=w.fake, FAKE_LOG=log, FAKE_MODE="sleep", FAKE_PDF=w.pdf, PATH=w.bin + ":/usr/bin:/bin")
+    p = subprocess.Popen([w.py, rp, html, out], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    time.sleep(1.5)
+    p.send_signal(signal.SIGTERM)
+    so, se = p.communicate(timeout=20)
+    notes = [json.loads(l) for l in open(log)] if os.path.exists(log) else []
+    left = [n for n in os.listdir(os.path.dirname(out)) if n.startswith(".briglia-render-")]
+    check("RP15", "SIGTERM is forwarded to the engine and the script exits 143", p.returncode == 143 and any(n.get("signal") == 15 for n in notes) and not left,
+          (p.returncode, notes, left))
+    check("RP16", "no stand-in engine on PATH was ever started", not os.path.exists(w.soffice_log), open(w.soffice_log).read() if os.path.exists(w.soffice_log) else "")
+    rc, so, se, calls = w.run(rp, [html, out], env_extra={"BRIGLIA_BIN": "", "PATH": "/usr/bin:/bin"})
+    check("RP17", "no Briglia anywhere → briglia_not_found", rc == 1 and jload(so).get("error") == "briglia_not_found", so)
+
+
+def doc_tests(w):
+    for skill in ("docx", "pptx"):
+        rd = os.path.join(SKILLS, skill, "render_doc_pages.py")
+        doc = os.path.join(w.tmp, f"t.{skill}")
+        with open(doc, "wb") as f:
+            f.write(b"PK\x03\x04 fake")
+        out = os.path.join(w.tmp, f"{skill}-qa")
+        rc, so, se, calls = w.run(rd, [doc, "--out-dir", out, "--sheet"])
+        check(f"RD1-{skill}", "converted through __office-convert and rendered with PDFium",
+              rc == 0 and calls and calls[0]["cmd"] == "__office-convert" and os.path.isfile(os.path.join(out, "page-1.png"))
+              and "PDFium" in so and os.path.isfile(os.path.join(out, "contact_sheet.png")), (rc, so, se))
+        check(f"RD2-{skill}", "asked for PDF, into a private temporary folder", calls and calls[0]["argv"][-2:] == ["--to", "pdf"]
+              and not calls[0]["out"].startswith(out), calls)
+        rc, so, se, calls = w.run(rd, [doc, "--out-dir", out], mode="fail")
+        check(f"RD3-{skill}", "a failure is passed through verbatim", rc == 1 and jload(so).get("error") == "render_failed" and jload(so).get("detail") == "boom", so)
+        rc, so, se, calls = w.run(rd, [doc, "--out-dir", out], mode="touch")
+        check(f"RD4-{skill}", "Ubuntu Touch: refusal passed through, LibreOffice never started", rc == 1 and jload(so).get("cause") == "not_on_this_platform"
+              and not os.path.exists(w.soffice_log), so)
+        rc, so, se, calls = w.run(rd, [doc, "--out-dir", out], mode="installing:1000", wait=(0.5, 0.05))
+        check(f"RD5-{skill}", "engine_installing wait bounded", rc == 1 and jload(so).get("error") == "engine_installing", so)
+        rc, so, se, calls = w.run(rd, [doc, "--out-dir", out], mode="okbutnofile")
+        check(f"RD6-{skill}", "'ok' without a PDF is a failure", rc == 1 and jload(so).get("error") in ("conversion_failed",), so)
+    oc = os.path.join(SKILLS, "xlsx", "office_convert.py")
+    book = os.path.join(w.tmp, "b.xlsx")
+    with open(book, "wb") as f:
+        f.write(b"PK\x03\x04 fake")
+    rc, so, se, calls = w.run(oc, [book, os.path.join(w.tmp, "x", "b.pdf")])
+    check("OC1", "office_convert: PDF view through __office-convert", rc == 0 and calls and calls[0]["argv"][-1] == "pdf" and jload(so).get("ok"), (so, calls))
+    rc, so, se, calls = w.run(oc, [book, os.path.join(w.tmp, "r.xlsx"), "--to", "xlsx"])
+    check("OC2", "office_convert: recalculation asks for xlsx", rc == 0 and calls and calls[0]["argv"][-1] == "xlsx", calls)
+    rc, so, se, calls = w.run(oc, [book, os.path.join(w.tmp, "r.weird")])
+    check("OC3", "office_convert: an unknown format is a bad_request before any run", rc == 2 and not calls, (so, calls))
+    rc, so, se, calls = w.run(oc, [book, os.path.join(w.tmp, "t.pdf")], mode="touch")
+    check("OC4", "office_convert: Ubuntu Touch refusal passed through, no LibreOffice started", rc == 1 and jload(so).get("cause") == "not_on_this_platform"
+          and not os.path.exists(w.soffice_log), so)
+
+
+def renderer_tests(w):
+    rpp = os.path.join(SKILLS, "pdf", "render_pdf_pages.py")
+    out = os.path.join(w.tmp, "pages")
+    rc, so, se, _ = w.run(rpp, [w.pdf, "--out-dir", out], env_extra={"NO_PDFIUM": "1"})
+    check("RR1", "bridge interval: no pypdfium2 → the 'still being set up' line, exit 1, no traceback",
+          rc == 1 and "briglia-toolchain wait python" in se and "Traceback" not in se and se.strip().count("\n") == 0, se)
+    audit = os.path.join(SKILLS, "pdf", "audit_pdf.py")
+    rc, so, se, _ = w.run(audit, [w.pdf], env_extra={"NO_PDFIUM": "1"})
+    check("RR2", "audit in the bridge interval says the same", rc == 1 and "briglia-toolchain wait python" in se and "Traceback" not in se, se)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--python", required=True)
+    a = ap.parse_args()
+    with tempfile.TemporaryDirectory(prefix="skills-scripts-") as tmp:
+        w = World(a.python, tmp)
+        render_pdf_tests(w)
+        doc_tests(w)
+        renderer_tests(w)
+    print(f"\n{TOTAL[0] - len(FAILS)}/{TOTAL[0]} skill-script checks passed")
+    sys.exit(1 if FAILS else 0)
+
+
+if __name__ == "__main__":
+    main()

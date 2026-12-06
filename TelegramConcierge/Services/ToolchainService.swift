@@ -1,15 +1,11 @@
 import Foundation
 
 /// Toolchain for the bundled document/media skills (docx, pdf, pptx, xlsx,
-/// video-edit): small free programs and Python packages the skill scripts
-/// rely on (poppler, python-docx, python-pptx, pillow, pymupdf, formulas,
-/// openpyxl, ffmpeg, pandoc) plus the optional LibreOffice render backend.
-///
-/// The onboarding "Strumenti" step uses this service to make the machine
-/// self-sufficient ONCE, so the agent can later install anything else by
-/// itself instead of degrading or asking the user. Detection is delegated to
-/// the skills' own `skills_doctor.py` (single source of truth for what the
-/// skills need); this service only knows HOW to install each entry.
+/// video-edit). Where Briglia's own toolchain applies, what the skills need
+/// comes from their `requires:` declarations (toolchain plan §33.6) and is
+/// installed as Briglia's packs; on a platform without packs (Ubuntu Touch)
+/// the check is `PythonEnv/legacy_doctor.py`. This service only knows HOW to
+/// install each entry.
 enum ToolchainService {
 
     // MARK: - Types
@@ -49,11 +45,8 @@ enum ToolchainService {
 
     /// Curated install recipes keyed by the doctor entry `name`. Kept
     /// deliberately explicit (no parsing of the doctor's free-text hints).
-    /// Deliberate exclusions:
-    /// - "html-to-pdf engine": pip-installing weasyprint on macOS without the
-    ///   native pango libs produces a BROKEN install; Chrome covers the
-    ///   fallback well enough, so the UI shows guidance instead.
-    /// - "libreoffice": ~600 MB — installed only from its own explicit card.
+    /// Briglia's own packs are installed through `installPack` (see
+    /// `privatePack`), never through these recipes.
     private static let installSpecs: [String: InstallSpec] = [
         "ffmpeg":      InstallSpec(manager: "brewFormula", package: "ffmpeg", timeoutSeconds: 900),
         "ffprobe":     InstallSpec(manager: "brewFormula", package: "ffmpeg", timeoutSeconds: 900),
@@ -265,10 +258,8 @@ enum ToolchainService {
         return out == "True" ? .externallyManaged : .ok
     }
 
-    /// The exact mandatory set of the desktop quick setup (plan §4.7):
-    /// every doctor entry except the html-to-pdf engine (weasyprint on
-    /// macOS without pango is a broken install; Chrome covers it), plus
-    /// LibreOffice. `nil` when the doctor could not run.
+    /// Names never mandatory for the desktop quick setup (the old HTML-to-PDF
+    /// row of earlier doctors; toolchain plan §33.6 marks first-use rows itself).
     static let doctorExclusions: Set<String> = ["html-to-pdf engine"]
 
     struct DesktopStatus: Equatable {

@@ -41,7 +41,10 @@ def open_pdf(pdf: Path):
     try:
         import pypdfium2 as pdfium
     except ImportError as error:
-        raise AuditError("pypdfium2 is not available in this Python; run this script with briglia-python") from error
+        raise AuditError(
+            "pypdfium2 is not available in this Python. Run this script with briglia-python; if you did, "
+            "Briglia's Python is still being set up: run `briglia-toolchain wait python`, then run this again."
+        ) from error
     try:
         if pdf.stat().st_size == 0:
             raise AuditError(f"cannot open {pdf}: the file is empty")
