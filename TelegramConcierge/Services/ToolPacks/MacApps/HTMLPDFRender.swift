@@ -124,6 +124,11 @@ enum HTMLPDFRender {
         #if os(Linux)
         LinuxChromiumSystem.recordNeed("html-pdf")      // the Layer-1 step adds the libraries (§31.7)
         #endif
+        // Development builds only: a stand-in engine for the process-level
+        // cancellation test (inert in release builds; PacksSelftest.seamKeys).
+        if let exe = PackSeams.env("BRIGLIA_PACK_TEST_HTMLPDF_ENGINE") {
+            return (.ready(HTMLPDFEngine(executable: exe, version: "test", generation: "test", digest: "test", fontsDir: nil, fontsConf: nil)), nil)
+        }
         guard let platform = table.platform, let pin = table.pin(pack), let pp = pin.platform(platform), pp.provider == .private else {
             return (.unusable(reason: "Briglia's PDF engine is not available on this computer",
                               failure: HTMLPDFFailure(error: "render_unavailable", cause: "unsupported_platform")), nil)
@@ -228,6 +233,14 @@ enum HTMLPDFRender {
         let destination = URL(fileURLWithPath: folder).appendingPathComponent(name)
         guard RuntimeFS.kind(destination.path) == .absent else { return fail("bad_request", "output_exists", output.path) }
         guard paper == "a4" || paper == "letter" else { return fail("bad_request", "paper", paper) }
+        // The content rules apply whatever engine prints (§31.4; round-1
+        // review, P2): checked before the engine is chosen.
+        guard let content = FileManager.default.contents(atPath: input.path) else { return fail("bad_request", "input_missing", input.path) }
+        if let why = HTMLPrintCopy.check(content) {
+            var r = fail("bad_request", why.rawValue, refusalDetail(why))
+            r.at = Date()
+            return r
+        }
         var lease: PackUseLease?
         var facts: HTMLPDFFacts
         if let given { facts = given } else {
@@ -288,14 +301,14 @@ enum HTMLPDFRender {
         #endif
         switch HeadlessShellPDF.printPage(executable: e.executable, input: input, output: staged, paper: paper,
                                           fontsDir: e.fontsDir, fontsConf: e.fontsConf, part2: part2) {
-        case .refused(let why): r.error = "bad_request"; r.cause = why.rawValue
-            r.detail = why == .encoding ? "save the page as UTF-8 (and declare no other encoding)" : "remove <meta http-equiv> tags other than content-type, content-language, x-ua-compatible, content-security-policy and default-style"
+        case .refused(let why): r.error = "bad_request"; r.cause = why.rawValue; r.detail = refusalDetail(why)
         case .folderNotWritable(let d): r.error = "bad_request"; r.cause = "input_folder_not_writable"; r.detail = d
         case .inputUnreadable(let d): r.error = "bad_request"; r.cause = "input_missing"; r.detail = d
         case .done(let o):
             switch o {
             case .pdf(let pages, _): r.ok = true; r.pages = pages; r.limitations = limitations
             case .timedOut: r.error = "timeout"; r.cause = "deadline"
+            case .cancelled: r.error = "cancelled"
             case .sandboxUnavailable(let d):
                 r.error = "render_isolation_unavailable"; r.cause = "sandbox_unavailable"; r.detail = d
                 #if os(Linux)
@@ -310,6 +323,11 @@ enum HTMLPDFRender {
             }
         }
         return r
+    }
+
+    static func refusalDetail(_ why: HTMLPrintCopy.Refusal) -> String {
+        why == .encoding ? "save the page as UTF-8 (and declare no other encoding)"
+            : "remove <meta http-equiv> tags other than content-type, content-language, x-ua-compatible, content-security-policy and default-style"
     }
 
     static func isDirectory(_ path: String) -> Bool {
@@ -372,6 +390,9 @@ enum HTMLPDFRender {
         let version = obj["engine_version"] as? String ?? WebKitIsolation.build
         if r.end == .timedOut {
             return HTMLPDFResult(ok: false, engine: "webkit", engineVersion: version, reason: reason, error: "timeout", cause: "deadline")
+        }
+        if r.end == .cancelled {
+            return HTMLPDFResult(ok: false, engine: "webkit", engineVersion: version, reason: reason, error: "cancelled")
         }
         guard obj["ok"] as? Bool == true, let pages = HeadlessShellPDF.validPDF(staged) else {
             let cause = obj["cause"] as? String ?? "helper_failed"

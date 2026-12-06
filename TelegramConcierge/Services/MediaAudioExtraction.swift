@@ -221,6 +221,8 @@ enum AVAudioExtractor {
             return .success(output)
         case .timedOut:
             return fail("it did not finish within \(Int(timeout)) s")
+        case .cancelled:
+            return fail("it was cancelled")
         case .exited:
             let why = String(decoding: r.stderr, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
                 .split(separator: "\n").last.map(String.init)

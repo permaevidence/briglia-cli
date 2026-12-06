@@ -91,6 +91,19 @@ enum LinuxChromiumSystem {
 
     static func profilePath(uid: UInt32) -> String { "/etc/apparmor.d/briglia-chromium-\(uid)" }
 
+    /// Whether setup must (re)install and load the profile (round-1 review,
+    /// P2): the file is missing or names another store (a relocated root),
+    /// or Briglia has no record that this exact text was loaded (an
+    /// install whose `apparmor_parser -r` failed is retried).
+    static func profileNeedsInstall(desired: String, existing: String?, loadedSha256: String?) -> Bool {
+        existing != desired || loadedSha256 != PackCanonicalJSON.sha256Hex(.string(desired))
+    }
+
+    /// `macapps/apparmor-loaded.json`: the text Briglia last loaded.
+    static var loadedRecord: URL { MacAppRecords.dir.appendingPathComponent("apparmor-loaded.json") }
+    static func loadedSha256() -> String? { (try? PackFS.readJSON([String: String].self, loadedRecord))?["sha256"] }
+    static func recordLoaded(_ text: String) { try? PackFS.writeJSON(["sha256": PackCanonicalJSON.sha256Hex(.string(text))], loadedRecord) }
+
     /// AppArmor's glob for the two patterns above (`*` = any characters but
     /// `/`, `[0-9]` = one digit), used by the selftests to prove which paths
     /// the profile attaches to.
@@ -133,6 +146,13 @@ enum LinuxChromiumSystem {
             path = (path as NSString).deletingLastPathComponent
             if path.isEmpty { path = "/" }
         }
+    }
+
+    /// The one-line command (root-owned, 0644, then loaded), for a person.
+    static func profileCommand(_ text: String, uid: UInt32) -> String {
+        let escaped = text.replacingOccurrences(of: "'", with: "'\\''")
+        let dest = profilePath(uid: uid)
+        return "t=$(mktemp) && printf '%s' '\(escaped)' > \"$t\" && sudo install -m 0644 -o root -g root \"$t\" \(dest) && sudo apparmor_parser -r \(dest); rm -f \"$t\""
     }
 
     #if os(Linux)
@@ -196,9 +216,10 @@ enum LinuxChromiumSystem {
         let manager = LinuxPackageMap.detectManager() ?? "apt-get"
         let pkgs = missingSonames(chromiumSonames).isEmpty ? [] : packages(manager: manager, t64: t64)
         var profile: String?
-        if restrictedUserNamespaces, RuntimeFS.kind(profilePath(uid: getuid())) == .absent,
-           let root = PackStore.realPath(PackStorePaths.root.path), rootIsProtected(root, uid: getuid()),
-           case .success(let text) = profileText(root: root, uid: getuid()) {
+        if restrictedUserNamespaces, let root = PackStore.realPath(PackStorePaths.root.path), rootIsProtected(root, uid: getuid()),
+           case .success(let text) = profileText(root: root, uid: getuid()),
+           profileNeedsInstall(desired: text, existing: try? String(contentsOfFile: profilePath(uid: getuid()), encoding: .utf8),
+                               loadedSha256: loadedSha256()) {
             profile = text
         }
         return (pkgs, profile)
@@ -220,8 +241,7 @@ enum LinuxChromiumSystem {
         case .failure(let p):
             return "Ubuntu's AppArmor setting blocks Chromium's sandbox, and Briglia's tool folder \(root) cannot be named in a profile (\(p)). Set XDG_DATA_HOME to a plain path."
         case .success(let text):
-            let escaped = text.replacingOccurrences(of: "'", with: "'\\''")
-            return "Ubuntu's AppArmor setting blocks Chromium's sandbox. Run Briglia's setup again, or install Briglia's profile once with: printf '%s' '\(escaped)' | sudo tee \(profilePath(uid: uid)) >/dev/null && sudo apparmor_parser -r \(profilePath(uid: uid))"
+            return "Ubuntu's AppArmor setting blocks Chromium's sandbox. Run Briglia's setup again, or install Briglia's profile once with: \(profileCommand(text, uid: uid))"
         }
     }
     #endif

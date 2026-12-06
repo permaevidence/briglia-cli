@@ -1,5 +1,10 @@
 import ArgumentParser
 import Foundation
+#if canImport(Glibc)
+import Glibc
+#else
+import Darwin
+#endif
 
 /// `briglia __macapp-detect chrome|libreoffice [--fresh]`: the detection
 /// result as JSON (diagnostics, launchers and skills later). Reads only.
@@ -89,11 +94,16 @@ struct HTMLPDFCommand: ParsableCommand {
         func abs(_ p: String) -> URL {
             URL(fileURLWithPath: p, relativeTo: URL(fileURLWithPath: FileManager.default.currentDirectoryPath)).standardizedFileURL
         }
+        // Cancellation (round-1 review, P2): TERM/INT/HUP stop the engine's
+        // process group and reap it, the print copy and the run folder are
+        // removed and the pack lease is released before this exits 128+sig.
+        let caught = HTMLPDFCancellation.install()
         let result = HTMLPDFRender.render(input: abs(input), output: abs(output), paper: paper.lowercased())
         let enc = JSONEncoder()
         enc.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         enc.dateEncodingStrategy = .iso8601
         print(String(decoding: try enc.encode(result), as: UTF8.self))
+        if let sig = caught.received { throw ExitCode(128 + sig) }
         if !result.ok { throw ExitCode(1) }
     }
 }
@@ -160,3 +170,30 @@ struct WebKitMatrixCommand: ParsableCommand {
         #endif
     }
 }
+
+/// The signals that cancel an HTML→PDF render, as dispatch sources (the
+/// default actions are ignored so the cleanup runs).
+final class HTMLPDFCancellation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var caughtSignal: Int32?
+    private var sources: [DispatchSourceSignal] = []
+    var received: Int32? { lock.lock(); defer { lock.unlock() }; return caughtSignal }
+
+    static func install() -> HTMLPDFCancellation {
+        let c = HTMLPDFCancellation()
+        for sig in [SIGTERM, SIGINT, SIGHUP] {
+            htmlPDFIgnoreSignal(sig)
+            let src = DispatchSource.makeSignalSource(signal: sig, queue: .global(qos: .userInitiated))
+            src.setEventHandler { [weak c] in
+                c?.lock.lock(); if c?.caughtSignal == nil { c?.caughtSignal = sig }; c?.lock.unlock()
+                GroupProcess.cancelRequested = true
+            }
+            src.resume()
+            c.sources.append(src)
+        }
+        return c
+    }
+}
+
+private func htmlPDFIgnoreSignal(_ sig: Int32) { signal(sig, SIG_IGN) }
+

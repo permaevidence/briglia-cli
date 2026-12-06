@@ -166,7 +166,9 @@ enum ToolchainService {
         case let other: return "installing \(dest) failed: \(other)"
         }
         switch runThroughTerminal(executable: sudo, arguments: [parser, "-r", dest]) {
-        case .exited(0): return nil
+        case .exited(0):
+            LinuxChromiumSystem.recordLoaded(text)       // a failed load is retried by the next setup
+            return nil
         case let other: return "loading \(dest) failed: \(other)"
         }
     }

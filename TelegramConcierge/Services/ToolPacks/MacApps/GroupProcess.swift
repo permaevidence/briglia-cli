@@ -15,7 +15,7 @@ import Darwin
 /// WebKit helper (§26.4, §27.2).
 enum GroupProcess {
     struct Result {
-        enum End: Equatable { case exited(Int32), signaled(Int32), timedOut, notStarted(String), refused(String) }
+        enum End: Equatable { case exited(Int32), signaled(Int32), timedOut, cancelled, notStarted(String), refused(String) }
         var end: End
         var seconds: Double
         var stdout: Data
@@ -89,22 +89,33 @@ enum GroupProcess {
         return Result(end: end, seconds: Date().timeIntervalSince(t0), stdout: read(outPath), stderr: read(errPath))
     }
 
+    /// Set from a signal source of the command (`__html-pdf`): a running
+    /// group is stopped and reaped like at the deadline, then the caller
+    /// cleans up and exits (round-1 review, P2: cancellation).
+    private static let cancelLock = NSLock()
+    nonisolated(unsafe) private static var cancelFlag = false
+    static var cancelRequested: Bool {
+        get { cancelLock.lock(); defer { cancelLock.unlock() }; return cancelFlag }
+        set { cancelLock.lock(); cancelFlag = newValue; cancelLock.unlock() }
+    }
+
     private static func wait(_ pid: pid_t, until deadline: Date) -> Result.End {
         var status: Int32 = 0
         while true {
             let r = waitpid(pid, &status, WNOHANG)
             if r == pid { return decode(status) }
             if r < 0 && errno != EINTR { return .exited(-1) }
-            if Date() >= deadline {
+            let cancelled = cancelRequested
+            if cancelled || Date() >= deadline {
                 killpg(pid, SIGTERM)
                 let hard = Date().addingTimeInterval(5)
                 while Date() < hard {
-                    if waitpid(pid, &status, WNOHANG) == pid { return .timedOut }
+                    if waitpid(pid, &status, WNOHANG) == pid { return cancelled ? .cancelled : .timedOut }
                     usleep(50_000)
                 }
                 killpg(pid, SIGKILL)
                 while waitpid(pid, &status, 0) < 0 && errno == EINTR {}
-                return .timedOut
+                return cancelled ? .cancelled : .timedOut
             }
             usleep(20_000)
         }

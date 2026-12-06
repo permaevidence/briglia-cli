@@ -29,8 +29,16 @@ struct HTMLPDFMatrixRecord: Codable, Equatable, Sendable {
     var pack: String
     var version: String
     var platform: String
+    /// The pinned artifact this evidence is for (§31.5; round-1 review,
+    /// P2): its SHA-256 and the platform pin digest.
+    var artifactSha256: String
+    var pinDigest: String
     var isolationConfigId: String
     var executable: String
+    /// Where it ran: OS, version, kernel/machine, Briglia version.
+    var runner: [String: String]
+    /// Own addresses not tested (link-local), recorded as a limitation.
+    var excludedDestinations: [String]
     var at: Date
     var cases: [HTMLPDFMatrixCase]
     var passed: Bool
@@ -66,16 +74,26 @@ enum HTMLPDFMatrix {
         ]
     }
 
-    /// Cases recorded but not required: the M5a measurement found that the
-    /// headless shell opens no `<link rel=preconnect>` connection even with
-    /// every protection off (reported for review; a leak would still fail).
+    /// Cases recorded but not required, each an explicitly unexercised
+    /// control (round-1 review: acceptable per pin when production traffic
+    /// still fails and every later pin repeats the determination): the M5a
+    /// measurement found that the headless shell opens no `<link
+    /// rel=preconnect>` connection even with every protection off.
     static let informational: Set<String> = ["preconnect"]
 
+    /// What a verdict means for the aggregate.
+    static func accepted(_ verdict: String) -> Bool {
+        verdict == "pass" || verdict == "refused-as-expected" || verdict.hasPrefix("informational")
+    }
+
     /// The machine's own addresses (loopback first), from getifaddrs.
-    static func destinations() -> [String] {
+    static func destinations() -> [String] { addresses().tested }
+
+    static func addresses() -> (tested: [String], excluded: [String]) {
         var out = ["127.0.0.1"]
+        var excluded: [String] = []
         var ifap: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&ifap) == 0, let first = ifap else { return out }
+        guard getifaddrs(&ifap) == 0, let first = ifap else { return (out, excluded) }
         defer { freeifaddrs(ifap) }
         var p: UnsafeMutablePointer<ifaddrs>? = first
         var v6loop = false
@@ -93,26 +111,40 @@ enum HTMLPDFMatrix {
             } else { continue }
             let s = String(cString: buf)
             if s == "::1" { v6loop = true; continue }
-            if s == "127.0.0.1" || s.hasPrefix("fe80:") || s.hasPrefix("169.254.") || out.contains(s) { continue }
+            if s.hasPrefix("fe80:") || s.hasPrefix("169.254.") { if !excluded.contains(s) { excluded.append(s) }; continue }
+            if s == "127.0.0.1" || out.contains(s) { continue }
             out.append(s)
         }
         if v6loop { out.insert("::1", at: 1) }
-        return out
+        return (out, excluded)
     }
 
-    static func run(_ e: HTMLPDFEngine, platform: String, settle: TimeInterval = 1.5, log: (String) -> Void = { _ in }) -> HTMLPDFMatrixRecord {
+    static func runner() -> [String: String] {
+        var u = utsname()
+        uname(&u)
+        func field<T>(_ v: T) -> String { withUnsafeBytes(of: v) { String(decoding: $0.prefix(while: { $0 != 0 }), as: UTF8.self) } }
+        return ["os": field(u.sysname), "release": field(u.release), "machine": field(u.machine),
+                "osVersion": ProcessInfo.processInfo.operatingSystemVersionString, "briglia": adaCLIVersion]
+    }
+
+    /// `hosts`: selftests limit the destinations; production takes them all.
+    static func run(_ e: HTMLPDFEngine, platform: String, settle: TimeInterval = 1.5, hosts only: [String]? = nil,
+                    log: (String) -> Void = { _ in }) -> HTMLPDFMatrixRecord {
         var rows: [HTMLPDFMatrixCase] = []
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("briglia-chs-matrix-\(UUID().uuidString)", isDirectory: true)
         try? PrivateStorage.ensureDirectory(dir)
         defer { HeadlessShellPDF.removeRunFolder(dir) }
         guard let delay = try? LoopbackCanary() else {
-            return HTMLPDFMatrixRecord(pack: HeadlessShellPDF.pack, version: e.version, platform: platform,
-                                       isolationConfigId: HeadlessShellPDF.isolationConfigId, executable: e.executable, at: Date(),
+            return HTMLPDFMatrixRecord(pack: HeadlessShellPDF.pack, version: e.version, platform: platform, artifactSha256: "", pinDigest: e.digest,
+                                       isolationConfigId: HeadlessShellPDF.isolationConfigId, executable: e.executable,
+                                       runner: runner(), excludedDestinations: [], at: Date(),
                                        cases: [HTMLPDFMatrixCase(destination: "-", name: "*", controlTcp: 0, controlUdp: 0, productionTcp: 0,
                                                                  productionUdp: 0, verdict: "error: no delay canary")], passed: false)
         }
         defer { delay.stop() }
-        for host in destinations() {
+        var (hosts, excluded) = addresses()
+        if let only { hosts = only }
+        for host in hosts {
             guard let canary = try? LoopbackCanary(host: host) else {
                 rows.append(HTMLPDFMatrixCase(destination: host, name: "*", controlTcp: 0, controlUdp: 0, productionTcp: 0, productionUdp: 0,
                                               verdict: "error: canary cannot listen on \(host)"))
@@ -162,10 +194,18 @@ enum HTMLPDFMatrix {
                                             fontsDir: e.fontsDir, fontsConf: e.fontsConf)
         rows.append(HTMLPDFMatrixCase(destination: "-", name: "meta-refresh", controlTcp: 0, controlUdp: 0, productionTcp: 0, productionUdp: 0,
                                       verdict: rr == .refused(.metaRefresh) ? "refused-as-expected" : "error: \(rr)"))
-        let passed = !rows.isEmpty && rows.allSatisfy { $0.verdict == "pass" || $0.verdict == "refused-as-expected" || $0.verdict.hasPrefix("not-applicable") || $0.verdict.hasPrefix("informational") }
+        // DNS prefetch: a lookup is not observable by this runner (it has no
+        // resolver of its own); production maps every host name to NOTFOUND
+        // (--host-resolver-rules). Recorded as a documented exception.
+        rows.append(HTMLPDFMatrixCase(destination: "-", name: "dns-prefetch", controlTcp: 0, controlUdp: 0, productionTcp: 0, productionUdp: 0,
+                                      verdict: "informational: DNS lookups are not observable by this runner; production maps every host to NOTFOUND"))
+        let passed = !rows.isEmpty && rows.allSatisfy { accepted($0.verdict) }
+        let tablePin = PackPinTable.compiled.pin(HeadlessShellPDF.pack)
+        let pp = PackPinTable.compiled.platform.flatMap { tablePin?.platform($0) }
         return HTMLPDFMatrixRecord(pack: HeadlessShellPDF.pack, version: e.version, platform: platform,
-                                   isolationConfigId: HeadlessShellPDF.isolationConfigId, executable: e.executable, at: Date(),
-                                   cases: rows, passed: passed)
+                                   artifactSha256: pp?.artifacts.first?.sha256 ?? "", pinDigest: e.digest,
+                                   isolationConfigId: HeadlessShellPDF.isolationConfigId, executable: e.executable,
+                                   runner: runner(), excludedDestinations: excluded, at: Date(), cases: rows, passed: passed)
     }
 
     /// Production with proxy variables pointing at the canary; the control
@@ -178,23 +218,28 @@ enum HTMLPDFMatrix {
         let saved = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]
         HeadlessShellPDF.extraEnvironmentForTesting = Dictionary(uniqueKeysWithValues: saved.map { ($0, proxy) })
         defer { HeadlessShellPDF.extraEnvironmentForTesting = [:] }
-        func once(_ isolated: Bool) -> (Int, Int) {
+        func once(_ isolated: Bool) -> (Int, Int, HeadlessShellPDF.Print) {
             canary.reset()
             let out = dir.appendingPathComponent("proxy-\(UUID().uuidString).pdf")
-            _ = HeadlessShellPDF.printPage(executable: e.executable, input: page, output: out, paper: "a4",
-                                           fontsDir: e.fontsDir, fontsConf: e.fontsConf, isolated: isolated, part2: false)
+            let r = HeadlessShellPDF.printPage(executable: e.executable, input: page, output: out, paper: "a4",
+                                               fontsDir: e.fontsDir, fontsConf: e.fontsConf, isolated: isolated, part2: false)
             Thread.sleep(forTimeInterval: settle)
             unlink(out.path)
-            return (canary.counts.tcpAccepts, canary.counts.udpPackets)
+            return (canary.counts.tcpAccepts, canary.counts.udpPackets, r)
         }
-        let (ct, cu) = once(false)
-        let (pt, pu) = once(true)
-        var verdict = (pt > 0 || pu > 0) ? "leak" : (ct > 0 ? "pass" : "inconclusive")
-        // The headless shell did not use these variables in the control
-        // (measured on macOS and Linux); production builds the engine's
-        // environment without them (§31.3 item 8, HP33). A build that starts
-        // honouring them must keep production silent (else "leak").
-        if verdict == "inconclusive" { verdict = "not-applicable: the engine ignored the proxy variables; production passes none" }
+        let (ct, cu, cr) = once(false)
+        let (pt, pu, pr) = once(true)
+        var verdict: String
+        if case .done(.pdf) = cr, case .done(.pdf) = pr {
+            verdict = (pt > 0 || pu > 0) ? "leak" : (ct > 0 ? "pass" : "inconclusive")
+            // An unexercised control (round-1 review, P2): the engine did not
+            // use these variables even with every protection off, and
+            // production builds its environment without them (§31.3 item 8,
+            // HP33). Recorded as such; production traffic would still fail.
+            if verdict == "inconclusive" { verdict = "informational: unexercised control: the engine did not use the proxy variables; production passes none" }
+        } else {
+            verdict = "error: control \(cr), production \(pr)"
+        }
         log("\(canary.host) proxy-variables: control \(ct)/\(cu) production \(pt)/\(pu) → \(verdict)")
         return HTMLPDFMatrixCase(destination: canary.host, name: "proxy-variables", controlTcp: ct, controlUdp: cu, productionTcp: pt, productionUdp: pu, verdict: verdict)
     }

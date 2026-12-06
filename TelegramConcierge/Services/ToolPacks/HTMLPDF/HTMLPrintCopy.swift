@@ -40,11 +40,7 @@ enum HTMLPrintCopy {
     static func prepare(_ original: Data, paper: String, fontFaceCSS: String?) -> Result<Data, Refusal> {
         var b = [UInt8](original)
         if b.starts(with: utf8BOM) { b.removeFirst(3) }
-        guard !b.contains(0), String(bytes: b, encoding: .utf8) != nil else { return .failure(.encoding) }
-        let tags = metaTags(b)
-        for t in tags {
-            if let r = refusal(t) { return .failure(r) }
-        }
+        if let r = check(b) { return .failure(r) }
         let at = insertionOffset(b)
         var block = "<meta http-equiv=\"Content-Security-Policy\" content=\"\(csp)\">"
         block += "<style>@page { size: \(paper == "letter" ? "Letter" : "A4") }</style>"
@@ -54,6 +50,24 @@ enum HTMLPrintCopy {
         out.append(Data(block.utf8))
         out.append(contentsOf: b[at...])
         return .success(out)
+    }
+
+    /// The request-level content rules, for every engine and every pack
+    /// state (§31.4: checked before the engine is chosen; round-1 review,
+    /// P2): strict UTF-8, no NUL, no other declared encoding, no navigating
+    /// `<meta http-equiv>`.
+    static func check(_ b: [UInt8]) -> Refusal? {
+        guard !b.contains(0), String(bytes: b, encoding: .utf8) != nil else { return .encoding }
+        for t in metaTags(b) {
+            if let r = refusal(t) { return r }
+        }
+        return nil
+    }
+
+    static func check(_ data: Data) -> Refusal? {
+        var b = [UInt8](data)
+        if b.starts(with: utf8BOM) { b.removeFirst(3) }
+        return check(b)
     }
 
     /// Why one `<meta>` tag is refused, if it is.
@@ -178,10 +192,11 @@ enum HTMLPrintCopy {
             if b[i] == 0x3C, Array(b[i..<(i + open.count)]).map(lowerASCII) == open {
                 let k = i + open.count
                 if k >= b.count || isHTMLSpace(b[k]) || b[k] == 0x2F || b[k] == 0x3E {
-                    let (attrs, next) = attributes(b, from: k)
-                    tags.append(MetaTag(attributes: attrs))
-                    i = max(next, i + 1)
-                    continue
+                    // Every `<meta` start is examined on its own: a false
+                    // candidate (in a comment, script or style text) must
+                    // never hide a real tag inside its quoted "value"
+                    // (round-1 review, P1).
+                    tags.append(MetaTag(attributes: attributes(b, from: k).0))
                 }
             }
             i += 1

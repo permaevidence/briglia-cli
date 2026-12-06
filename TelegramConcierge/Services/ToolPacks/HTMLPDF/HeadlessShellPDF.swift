@@ -41,7 +41,8 @@ enum HeadlessShellPDF {
     ]
 
     /// Version of the print-copy rules (§31.3 item 2); part of the id.
-    static let injectionFormat: Int64 = 1
+    /// 2: every `<meta` candidate is checked on its own (M5a round 1).
+    static let injectionFormat: Int64 = 2
 
     /// The admitted configuration: flags, CSP and injection rules, hashed. A
     /// change is a new configuration that the matrix and the per-generation
@@ -81,6 +82,8 @@ enum HeadlessShellPDF {
     enum Outcome: Equatable {
         case pdf(pages: Int, seconds: Double)
         case timedOut
+        /// The command was asked to stop: the group is gone, files removed.
+        case cancelled
         /// Chromium's sandbox could not start (Linux; report B.4).
         case sandboxUnavailable(String)
         /// The dynamic linker named a missing library (Linux).
@@ -115,6 +118,9 @@ enum HeadlessShellPDF {
         case .timedOut:
             discardPartial(output)
             return .timedOut
+        case .cancelled:
+            discardPartial(output)
+            return .cancelled
         case .exited, .signaled:
             if let pages = validPDF(output) { return .pdf(pages: pages, seconds: r.seconds) }
             discardPartial(output)
