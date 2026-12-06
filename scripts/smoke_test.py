@@ -780,7 +780,12 @@ def _section_toolchain_pins():
         ("skills toolchain scan", [sys.executable, "scripts/skills_toolchain_scan.py"]),
         ("html-pdf flags scan", [sys.executable, "scripts/html_pdf_flags_scan.py"]),
     ]:
-        result = run_selftest(cmd, capture_output=True, text=True, timeout=900, cwd=REPO_ROOT)
+        # Under the refusing shims and the Homebrew comparison like every
+        # toolchain suite (round-1 note); the shims' own self-test runs bare.
+        if label == "test tool shims selftest":
+            result = run_selftest(cmd, capture_output=True, text=True, timeout=900, cwd=REPO_ROOT)
+        else:
+            result = _guarded(cmd, 900)
         check(label, result.returncode == 0, (result.stdout + result.stderr)[-1500:])
 
 

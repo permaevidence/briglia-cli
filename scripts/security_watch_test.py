@@ -20,6 +20,7 @@ import http.server
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -995,13 +996,33 @@ def main():
     src = open(SCRIPT, encoding="utf-8").read()
     caught = 0
     tmp = tempfile.mkdtemp(prefix="secwatch-breaks-")
+    here = os.path.dirname(os.path.abspath(SCRIPT))
+
+    def staged(text):
+        """The watch in a repository-shaped copy (its imports and the reviewed
+        LibreOffice series beside it), a fresh folder each time so no cached
+        bytecode of another copy is reused (round-1 review 9)."""
+        root = tempfile.mkdtemp(dir=tmp)
+        os.makedirs(os.path.join(root, "scripts"))
+        os.makedirs(os.path.join(root, "security"))
+        for dep in ("advisory_toolpacks.py", "advisory_node.py"):
+            shutil.copy(os.path.join(here, dep), os.path.join(root, "scripts", dep))
+        shutil.copy(os.path.join(os.path.dirname(here), "security", "libreoffice-series.json"), os.path.join(root, "security"))
+        path = os.path.join(root, "scripts", "security_watch.py")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        return path
+
+    control = [r for r in safe_scenarios(staged(src)) if not r[1]]
+    if control:
+        print(f"✖ the unchanged watch fails in the mutation layout ({control[0][0]}): breaks would prove nothing")
+        return 1
+    print("✔ the unchanged watch passes every scenario in the mutation layout")
     for label, old, new in BREAKS:
         if src.count(old) != 1:
             print(f"✖ break {label!r}: anchor not found exactly once")
             return 1
-        path = os.path.join(tmp, "security_watch.py")
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(src.replace(old, new))
+        path = staged(src.replace(old, new))
         bad = [r[0] for r in safe_scenarios(path) if not r[1]]
         print(f"{'✔' if bad else '✖'} break caught: {label}" + (f" ({bad[0]})" if bad else " — NOT caught"))
         caught += bool(bad)

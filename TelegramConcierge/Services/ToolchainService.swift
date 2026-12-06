@@ -372,6 +372,14 @@ enum ToolchainService {
     /// Run the bundled skills_doctor.py and split its report into
     /// present/missing entries. Returns nil when the report can't be produced
     /// (python3 missing, script failed to launch, malformed output).
+    /// The doctor's Toolchain list without the LibreOffice requirement row
+    /// when the "Office conversion" line reports LibreOffice (§34.7: one line).
+    static func doctorPresentation(_ r: (present: [DoctorEntry], missing: [DoctorEntry]), officeLineShown: Bool)
+        -> (present: [DoctorEntry], missing: [DoctorEntry]) {
+        guard officeLineShown else { return r }
+        return (r.present.filter { $0.name != OfficePack.id }, r.missing.filter { $0.name != OfficePack.id })
+    }
+
     static func runDoctor() -> (present: [DoctorEntry], missing: [DoctorEntry])? {
         // Toolchain plan §33.6: where Briglia's toolchain applies, the report
         // comes from the bundled skills' `requires:` (local files only).

@@ -407,7 +407,11 @@ struct Doctor: AsyncParsableCommand {
         #endif
 
         print("\nToolchain")
-        if let report = ToolchainService.runDoctor() {
+        if let full = ToolchainService.runDoctor() {
+            // LibreOffice has one doctor line, "Office conversion" under Tool
+            // packs (plan v7.11 §34.7): its requirement row is left out here
+            // whenever that line is shown (setup keeps the requirement).
+            let report = ToolchainService.doctorPresentation(full, officeLineShown: OfficeStatus.line(forStatus: false) != nil)
             for entry in report.present { print("  ✔ \(ToolchainService.displayName(for: entry))") }
             for entry in report.missing where !entry.firstUse {
                 note("missing: \(ToolchainService.displayName(for: entry)) — \(entry.impact)")

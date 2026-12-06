@@ -33,6 +33,62 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 NAME = "briglia-tc-nightly"
 LINUX = sys.platform.startswith("linux")
+sys.path.insert(0, HERE)
+
+
+def platform_id():
+    import platform as _p
+    m = _p.machine().lower()
+    if sys.platform == "darwin":
+        return "macos-arm64"
+    return "linux-arm64" if m in ("aarch64", "arm64") else "linux-x64"
+
+
+PACKS = json.load(open(os.path.join(ROOT, "packs", "packs.json"), encoding="utf-8"))
+PLATFORM = platform_id()
+
+
+def provider(pack):
+    p = next((x for x in PACKS["packs"] if x["id"] == pack), None)
+    return ((p or {}).get("platforms") or {}).get(PLATFORM, {}).get("provider")
+
+
+def generation(store, pack):
+    """The installed generation folder of the pinned version (highest number)."""
+    p = next(x for x in PACKS["packs"] if x["id"] == pack)
+    gens = [d for d in glob.glob(os.path.join(store, pack, f"{p['version']}-*-g*")) if os.path.isdir(d)]
+    return max(gens, key=lambda d: int(d.rsplit("-g", 1)[1]) if d.rsplit("-g", 1)[1].isdigit() else -1) if gens else None
+
+
+def command(store, pack, name):
+    """The pinned member behind a pack command (round-1 review 8): never a
+    host copy found on PATH. A distro-provided pack resolves on PATH."""
+    if provider(pack) == "distro":
+        return shutil.which(name)
+    p = next(x for x in PACKS["packs"] if x["id"] == pack)
+    cmd = next((c for c in p["platforms"][PLATFORM].get("commands", []) if c["name"] == name), None)
+    gen = generation(store, pack)
+    if cmd is None or gen is None:
+        return None
+    path = os.path.join(gen, cmd["member"])
+    return path if os.path.isfile(path) and os.access(path, os.X_OK) else None
+
+
+C3_CHECK = r"""
+import json, sys
+sys.path.insert(0, "scripts")
+import isolation_records as iso, toolchain_pins as tp
+rec_path, plat = sys.argv[1:3]
+rec = json.load(open(rec_path))
+src = json.load(open("packs/packs.json"))
+doc = json.load(open(iso.REL))
+p = next(x for x in src["packs"] if x["id"] == iso.PACK)
+want = {"pack": iso.PACK, "version": p["version"], "platform": plat, "artifactSha256": p["platforms"][plat]["artifacts"][0]["sha256"],
+        "pinDigest": tp.pin_digest(p, plat), "isolationConfigId": doc["configIds"][plat]}
+why = iso.record_problem(rec, want, doc["cases"])
+print("record satisfies C3" if why is None else "record refused by C3: " + why)
+sys.exit(0 if why is None else 1)
+"""
 
 
 def stated_command(out):
@@ -86,9 +142,10 @@ def main():
         os.makedirs(home)
         env = {k: v for k, v in os.environ.items() if not k.startswith(("BRIGLIA_", "ADA_", "SM_", "PLAYWRIGHT_"))}
         env.update(HOME=home, CFFIXED_USER_HOME=home, XDG_CONFIG_HOME=os.path.join(home, "c"), XDG_DATA_HOME=os.path.join(home, "d"))
-        packs = ["ripgrep", "python", "fonts", "ffmpeg", "chrome-headless-shell", "pandoc"] + (["libreoffice"] if LINUX else [])
-        if LINUX:
-            packs.remove("ffmpeg")      # the distribution's ffmpeg (provider distro), installed by the job
+        # Every pack this platform's pin makes private (round-1 review 8):
+        # Linux adds chromium and LibreOffice; ffmpeg is the distribution's there.
+        packs = [x["id"] for x in PACKS["packs"] if provider(x["id"]) == "private"]
+        report["packs"] = packs
         for pk in packs:
             before = ok
             rc, out = step(f"install {pk}", [exe, "toolchain", "install", pk], env, timeout=1800)
@@ -101,9 +158,8 @@ def main():
                 step(f"system step for {pk}, as Briglia states it ({cmd.split()[0]} …)", ["bash", "-c", cmd], env, timeout=900)
                 step(f"install {pk} (again)", [exe, "toolchain", "install", pk], env, timeout=1800)
         store = os.path.join(home, "d", "briglia-packs")
-        py = (glob.glob(os.path.join(store, "python", "*-g*", "python", "bin", "python3")) or [None])[0]
-        # generation folders only (their .complete/.use sidecars sit beside them)
-        fonts = (sorted(d for d in glob.glob(os.path.join(store, "fonts", "*-g*")) if os.path.isdir(d)) or [None])[-1]
+        py = command(store, "python", "briglia-python")
+        fonts = generation(store, "fonts")
 
         if LINUX:
             # The Layer-1 additions exactly as Briglia states them in its own
@@ -145,6 +201,15 @@ def main():
         step("HTML→PDF network-off matrix (production configuration)", [exe, "__html-pdf-matrix", "--json", mx], env, timeout=1800)
         if a.matrix and os.path.exists(mx):
             report["matrix"] = os.path.basename(mx)
+        # The record must satisfy the release gate's own C3 rule, not only the
+        # matrix's exit code (a loopback-only run can pass and still not count).
+        step("the matrix record satisfies C3 (scripts/isolation_records.py)",
+             [sys.executable, "-c", C3_CHECK, mx, PLATFORM], env, timeout=120)
+        if LINUX:
+            step("LibreOffice fetches nothing (office canary, loopback and own address)",
+                 [sys.executable, "scripts/office_canary_test.py", exe, "--store", os.path.join(home, "d")]
+                 + (["--python", py] if py else []) + ["--json", os.path.join(os.path.dirname(os.path.abspath(a.out)), "office-canary.json")],
+                 env, timeout=3600)
         if py:
             step("skill scripts with the pack's Python", [sys.executable, "scripts/skills_scripts_test.py", "--python", py], env, timeout=1800)
             groups = ["pdf", "html", "media", "pandoc"] + (["office"] if LINUX else [])
@@ -152,14 +217,13 @@ def main():
                   "--groups", ",".join(groups), "--require", ",".join(groups), "--work", os.path.join(work, "kt")]
             if fonts:
                 kt += ["--fonts-dir", os.path.join(fonts, "fonts") if os.path.isdir(os.path.join(fonts, "fonts")) else fonts]
-            ff = (glob.glob(os.path.join(store, "ffmpeg", "*-g*", "bin", "ffmpeg")) or [shutil.which("ffmpeg")])[0]
-            fp = (glob.glob(os.path.join(store, "ffmpeg", "*-g*", "bin", "ffprobe")) or [shutil.which("ffprobe")])[0]
+            ff, fp = command(store, "ffmpeg", "ffmpeg"), command(store, "ffmpeg", "ffprobe")
             if ff and fp:
                 kt += ["--ffmpeg", ff, "--ffprobe", fp]
             report["engines"] = {"python": py, "fonts": fonts, "ffmpeg": ff, "ffprobe": fp}
-            launchers = [os.path.join(home, "d", "briglia", "bin")] + sorted(
-                {os.path.dirname(p) for p in glob.glob(os.path.join(store, "pandoc", "*-g*", "**", "pandoc"), recursive=True)
-                 if os.path.isfile(p) and os.access(p, os.X_OK)})
+            pd = command(store, "pandoc", "pandoc")
+            report["engines"]["pandoc"] = pd
+            launchers = [os.path.join(home, "d", "briglia", "bin")] + ([os.path.dirname(pd)] if pd else [])
             kenv = dict(env, PATH=os.pathsep.join(launchers + [env.get("PATH", "")]))
             step("known-truth groups " + ",".join(groups), kt, kenv, timeout=3600)
         else:

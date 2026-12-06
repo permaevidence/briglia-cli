@@ -106,15 +106,31 @@ def cft_blockers(pin, stable):
 
 # ---------------------------------------------------------------- ffmpeg
 
-def ffmpeg_sections(raw):
-    """→ {line "N.M": {release: [CVE, …]}} from the security page."""
+def _heading_text(s):
+    """The visible text of a heading element (attributes and inner tags dropped)."""
+    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", "", s))).strip()
+
+
+H2_RE = re.compile(r"<h2\b[^>]*>(.*?)</h2\s*>", re.I | re.S)
+H3_RE = re.compile(r"<h3\b[^>]*>(.*?)</h3\s*>", re.I | re.S)
+
+
+def ffmpeg_sections(raw, master=None):
+    """→ {line "N.M": {release: [CVE, …]}} from the security page. `master`, a
+    list, receives the CVEs fixed on git master and not yet in a release
+    (reported, never a blocker)."""
     text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
-    parts = re.split(r"<h2>\s*([^<]*?)\s*</h2>", text)
+    if not re.search(r"</html\s*>\s*$", text, re.I):
+        # A cut-off answer can parse cleanly and drop the oldest lines (round-1 review 3).
+        raise FeedError("ffmpeg security page: incomplete (no closing </html>)")
+    parts = H2_RE.split(text)
     out = {}
     for head, body in zip(parts[1::2], parts[2::2]):
-        head = html.unescape(head)
+        head = _heading_text(head)
         if head == "FFmpeg git master":
-            continue                          # fixes not in any release yet (reported, never a blocker)
+            if master is not None:
+                master.extend(sorted(set(CVE_RE.findall(body))))
+            continue
         m = re.fullmatch(r"FFmpeg (\d{1,3}\.\d{1,3})", head)
         if not m:
             # Completeness (plan v7.11 §34.3): an unrecognised section could
@@ -124,9 +140,9 @@ def ffmpeg_sections(raw):
         if line in out:
             raise FeedError(f"ffmpeg security page: line {line} listed twice")
         releases = {}
-        subs = re.split(r"<h3>\s*([^<]*?)\s*</h3>", body)
+        subs = H3_RE.split(body)
         for rel, rbody in zip(subs[1::2], subs[2::2]):
-            rel = html.unescape(rel)
+            rel = _heading_text(rel)
             if not FF_VERSION_RE.match(rel) or not (rel == line or rel.startswith(line + ".")):
                 raise FeedError(f"ffmpeg security page: release heading {rel!r} under line {line}")
             if rel in releases:
@@ -148,6 +164,10 @@ def ffmpeg_blockers(pin, sections):
         raise FeedError(f"ffmpeg pin {pin!r} is not N.M[.P]")
     p = nums(pin)
     line = ".".join(str(x) for x in p[:2])
+    if line not in sections and sections and p[:2] < min(nums(x) for x in sections):
+        # The page lists lines newest first; one older than every line shown
+        # may have been cut off, so its absence proves nothing.
+        raise FeedError(f"ffmpeg security page: the pinned line {line} is older than every line listed")
     newer = [rel for rel in sections.get(line, {}) if nums(rel) + (0,) * (3 - len(nums(rel))) > p + (0,) * (3 - len(p))]
     if not newer:
         return []
@@ -191,6 +211,8 @@ def _field(block, names):
 
 
 CLEAR_TEXTS = ("All versions of LibreOffice", "Not a Bug")   # explicit vendor dispositions
+# Another product's fix (a bundled library): each item "<name> <version>".
+OTHER_ITEM_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+._-]*\s+v?\d{1,4}(?:\.\d{1,4}){1,3}$")
 
 
 def line_sha(line):
@@ -246,8 +268,11 @@ def libreoffice_page(raw):
                 # bare version numbers ("6.2.5").
                 product = "libreoffice"
                 fixed = [tuple(int(m.group(x)) for x in (1, 2, 3)) for m in VERSION3_RE.finditer(fixtext) if not m.group(5)]
-            else:
+            elif all(OTHER_ITEM_RE.match(x.strip()) for x in re.split(r",|\band\b|\bor\b", fixtext) if x.strip()):
                 product = "other"                 # e.g. "libvisio 0.1.11": a bundled library's version
+            # else: unreadable ("Under investigation", a changed layout):
+            # product stays None, the block is unparsed and no reviewed
+            # disposition may clear it (round-1 review 4).
         at_least = [tuple(int(x) for x in m.groups())
                     for m in re.finditer(r"LibreOffice\s*>=\s*(\d{1,3})\.(\d{1,3})\.(\d{1,3})", "\n".join(block))]
         rec = {"announced": announced, "fixed": sorted(set(fixed)), "product": product, "atLeast": sorted(set(at_least)),
@@ -359,7 +384,12 @@ class Feeds:
         return self._once("cft", lambda: cft_stable(self.get(self.urls["cft"])))
 
     def ffmpeg(self):
-        return self._once("ffmpeg", lambda: ffmpeg_sections(self.get(self.urls["ffmpeg"])))
+        def parse():
+            master = []
+            sec = ffmpeg_sections(self.get(self.urls["ffmpeg"]), master)
+            self.ffmpeg_master = master
+            return sec
+        return self._once("ffmpeg", parse)
 
     def libreoffice(self):
         return self._once("lo", lambda: libreoffice_page(self.get(self.urls["tdf"])))
@@ -374,8 +404,10 @@ class Feeds:
                     "evidence": f"Chrome for Testing Stable {st['version']} (JSON timestamp {st['timestamp']}, sha256 {st['sha256']})"}
         if w == "ffmpeg-security":
             sec = self.ffmpeg()
+            master = getattr(self, "ffmpeg_master", [])
             return {"tokens": ffmpeg_blockers(v, sec), "unknown": [],
-                    "evidence": f"ffmpeg security page: {len(sec)} release lines"}
+                    "evidence": f"ffmpeg security page: {len(sec)} release lines; git master lists {len(master)} CVE(s) not yet in a release"
+                                + (f" ({', '.join(master[:8])}{' …' if len(master) > 8 else ''})" if master else "")}
         if w == "libreoffice-tdf":
             if self.series is None:
                 raise FeedError("LibreOffice: the reviewed security/libreoffice-series.json was not supplied")

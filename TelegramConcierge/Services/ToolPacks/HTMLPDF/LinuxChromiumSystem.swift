@@ -127,8 +127,10 @@ enum LinuxChromiumSystem {
     /// The store root must keep the default store's protection (§31.7
     /// round-2 note): owned by this user, not writable by group or others,
     /// and the same for every ancestor except root-owned sticky folders.
-    static func rootIsProtected(_ root: String, uid: UInt32, privateGroup: ((UInt32, UInt32) -> Bool)? = nil) -> Bool {
+    static func rootIsProtected(_ root: String, uid: UInt32, privateGroup: ((UInt32, UInt32) -> Bool)? = nil,
+                                extendedACL: ((String) -> Bool)? = nil) -> Bool {
         let isPrivate = privateGroup ?? userPrivateGroup
+        let hasACL = extendedACL ?? hasExtendedAccessACL
         var path = root
         var first = true
         while true {
@@ -139,7 +141,9 @@ enum LinuxChromiumSystem {
             // Group write is no write by other users when the folder's group
             // is this user's private group (Ubuntu's default umask 002 makes
             // ~/.local and its folders 0775; plan v7.11, M6a finding).
-            let groupOK = mode & 0o020 == 0 || (owner == uid && isPrivate(UInt32(st.st_gid), uid))
+            // With an access ACL the group bits are the ACL mask, which can
+            // let a named other user write (round-1 review 7): no exception then.
+            let groupOK = mode & 0o020 == 0 || (owner == uid && isPrivate(UInt32(st.st_gid), uid) && !hasACL(path))
             if first {
                 guard owner == uid, mode & 0o002 == 0, groupOK else { return false }
             } else {
@@ -151,6 +155,22 @@ enum LinuxChromiumSystem {
             path = (path as NSString).deletingLastPathComponent
             if path.isEmpty { path = "/" }
         }
+    }
+
+    /// True when the folder carries a POSIX access ACL (or it cannot be told):
+    /// then its group bits are the ACL mask, not the owning group's rights.
+    static func hasExtendedAccessACL(_ path: String) -> Bool {
+        #if os(Linux)
+        // <sys/xattr.h> is not in Swift's Glibc module: lgetxattr by symbol,
+        // as OfficeConvert reaches renameat2. Not found → assume an ACL.
+        typealias Fn = @convention(c) (UnsafePointer<CChar>, UnsafePointer<CChar>, UnsafeMutableRawPointer?, Int) -> Int
+        guard let handle = dlopen(nil, RTLD_NOW), let sym = dlsym(handle, "lgetxattr") else { return true }
+        let n = unsafeBitCast(sym, to: Fn.self)(path, "system.posix_acl_access", nil, 0)
+        if n >= 0 { return true }
+        return !(errno == ENODATA || errno == ENOTSUP || errno == EOPNOTSUPP)
+        #else
+        return false
+        #endif
     }
 
     /// A user-private group: the user's own primary group, named like the

@@ -597,7 +597,7 @@ extension PacksHarness {
         }
         check("TO58", "every conversion profile carries the network-off, macro-off settings (0600) before LibreOffice starts; the result says links are not fetched",
               withProfile.ok && xcuMode == "600"
-              && xcuHas("/org.openoffice.Inet/Settings", "ooInetProxyType", "1") && xcuHas("/org.openoffice.Inet/Settings", "ooInetHTTPProxyName", "127.0.0.1")
+              && xcuHas("/org.openoffice.Inet/Settings", "ooInetProxyType", "2") && xcuHas("/org.openoffice.Inet/Settings", "ooInetHTTPProxyName", "127.0.0.1")
               && xcuHas("/org.openoffice.Inet/Settings", "ooInetHTTPProxyPort", "9") && xcuHas("/org.openoffice.Inet/Settings", "ooInetHTTPSProxyName", "127.0.0.1")
               && xcuHas("/org.openoffice.Inet/Settings", "ooInetHTTPSProxyPort", "9") && xcuHas("/org.openoffice.Inet/Settings", "ooInetNoProxy", "")
               && xcuHas("/org.openoffice.Office.Common/Security/Scripting", "BlockUntrustedRefererLinks", "true")
@@ -612,6 +612,12 @@ extension PacksHarness {
               doc.contains { $0.hasPrefix("· libreoffice ") && $0.hasSuffix("see “Office conversion” below") }
               && doc.contains { $0.contains("Office conversion: LibreOffice") }, doc.joined(separator: "\n"))
         #endif
+        let lo = ToolchainService.DoctorEntry(name: OfficePack.id, kind: "app", install: "", impact: "x", firstUse: true)
+        let ff = ToolchainService.DoctorEntry(name: "ffmpeg", kind: "binary", install: "", impact: "y")
+        let shown = ToolchainService.doctorPresentation((present: [ff], missing: [lo]), officeLineShown: true)
+        let silent = ToolchainService.doctorPresentation((present: [ff], missing: [lo]), officeLineShown: false)
+        check("TO61", "doctor: the Toolchain list leaves out the LibreOffice requirement when “Office conversion” reports it, and keeps it otherwise",
+              shown.present == [ff] && shown.missing.isEmpty && silent.missing == [lo], "\(shown) \(silent)")
         let started = group.appendingPathComponent("started.marker")
         setenv("BRIGLIA_PACK_TEST_OFFICE_PROFILE_FAIL", "1", 1)
         let refused = OfficeConvert.runOne(try fakeEngine("touch \"\(started.path)\"; " + Self.goodBody), source: src,

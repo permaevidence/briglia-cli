@@ -4,47 +4,92 @@
 fresh-Mac VM check): documents that reference a canary on loopback and on a
 non-loopback own address are converted
 
-  * by the CONTROL: the same LibreOffice with a fresh profile and no settings
-    file (it must reach the canary, otherwise the case proves nothing and is
+  * by the CONTROL: the same LibreOffice with a profile that turns every
+    network-reaching setting on (no proxy, links always updated, recalculation
+    on load) (it must reach the canary, otherwise the case proves nothing and is
     recorded as not covered);
   * by PRODUCTION: `briglia __office-convert` (must convert and reach nothing).
 
 Any production traffic fails the run (and so the release gate).
 
-  office_canary_test.py <briglia> --store <XDG_DATA_HOME of a ready libreoffice pack> [--json OUT]
+  office_canary_test.py <briglia> --store <XDG_DATA_HOME of a ready libreoffice pack>
+      [--python <the python pack's python3>] [--json OUT] [--loopback-only]
+
+Every TCP connection to a canary counts, per destination, case and phase; a
+row is covered only when both conversions succeeded and the control reached
+the canary; a connection outside any conversion window fails the run.
 """
 import argparse
 import glob
 import http.server
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import zipfile
 
 PNG = bytes.fromhex("89504e470d0a1a0a0000000d4948445200000001000000010806000000"
                     "1f15c4890000000d49444154789c6360000002000154a24f5d0000000049454e44ae426082")
-HITS = {}
+WINDOW = {"key": None}            # (host, who, case) while that conversion runs
+HITS = {}                          # (host, who, case) -> connections, any method
+STRAY = {}                         # host -> connections outside any window
 LOCK = threading.Lock()
 
 
-class Canary(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        with LOCK:
-            HITS[self.path] = HITS.get(self.path, 0) + 1
-        body = PNG if self.path.endswith(".png") else b"42"
-        self.send_response(200)
-        self.send_header("Content-Type", "image/png" if self.path.endswith(".png") else "text/plain")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+def canary_for(host):
+    class Canary(http.server.BaseHTTPRequestHandler):
+        def setup(self):
+            super().setup()
+            with LOCK:                 # every TCP connection counts, request or not
+                k = WINDOW["key"]
+                if k is not None and k[0] == host:
+                    HITS[k] = HITS.get(k, 0) + 1
+                else:
+                    STRAY[host] = STRAY.get(host, 0) + 1
 
-    def log_message(self, *a):
-        pass
+        def answer(self):
+            body = PNG if self.path.endswith(".png") else b"42"
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png" if self.path.endswith(".png") else "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        do_GET = do_HEAD = do_POST = do_PUT = do_OPTIONS = do_PROPFIND = answer
+
+        def log_message(self, *a):
+            pass
+    return Canary
+
+
+# The positive control's settings: everything that lets a document reach the
+# network turned on, so a silent control means the document cannot, not that
+# the defaults hid it (round-2 work: a fresh default profile stayed silent).
+CONTROL_SETTINGS = [
+    ("/org.openoffice.Inet/Settings", "ooInetProxyType", "0"),
+    ("/org.openoffice.Office.Common/Security/Scripting", "BlockUntrustedRefererLinks", "false"),
+    ("/org.openoffice.Office.Writer/Content/Update", "Link", "0"),        # always
+    ("/org.openoffice.Office.Calc/Content/Update", "Link", "0"),          # always
+    ("/org.openoffice.Office.Calc/Formula/Load", "OOXMLRecalcMode", "0"),  # always recalculate
+    ("/org.openoffice.Office.Calc/Formula/Load", "ODFRecalcMode", "0"),
+]
+
+
+def control_profile(work):
+    prof = tempfile.mkdtemp(prefix="ctl-profile-", dir=work)
+    os.makedirs(os.path.join(prof, "user"))
+    items = "".join(f'<item oor:path="{p}"><prop oor:name="{n}" oor:op="fuse"><value>{v}</value></prop></item>\n' for p, n, v in CONTROL_SETTINGS)
+    with open(os.path.join(prof, "user", "registrymodifications.xcu"), "w") as f:
+        f.write('<?xml version="1.0" encoding="UTF-8"?>\n<oor:items xmlns:oor="http://openoffice.org/2001/registry" '
+                'xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">\n' + items + "</oor:items>\n")
+    return prof
 
 
 def own_address():
@@ -89,6 +134,10 @@ def documents(d, base, tag):
 <office:body><office:spreadsheet><table:table table:name="S"><table:table-row>
 <table:table-cell table:formula="of:=WEBSERVICE(&quot;{base}/{tag}-ods-webservice&quot;)" office:value-type="string"><text:p>x</text:p></table:table-cell>
 </table:table-row></table:table></office:spreadsheet></office:body></office:document>''')
+    out["html-remote-image"] = os.path.join(d, f"{tag}-html.html")
+    with open(out["html-remote-image"], "w") as f:
+        f.write(f'<!doctype html><html><body><p>remote image</p><img src="{img("html-remote-image")}" width="20" height="20">'
+                f'<link rel="stylesheet" href="{base}/{tag}-html-remote-image.css"></body></html>')
     out["docx-external-image"] = os.path.join(d, f"{tag}-docx.docx")
     with zipfile.ZipFile(out["docx-external-image"], "w") as z:
         z.writestr("[Content_Types].xml", '<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
@@ -110,63 +159,136 @@ def documents(d, base, tag):
     return out
 
 
+OOXML_BUILD = r"""
+import sys
+from pptx import Presentation
+from pptx.util import Inches
+from openpyxl import Workbook
+png, pptx_out, xlsx_out = sys.argv[1:4]
+prs = Presentation()
+s = prs.slides.add_slide(prs.slide_layouts[6])
+s.shapes.add_picture(png, Inches(1), Inches(1), Inches(1), Inches(1))
+prs.save(pptx_out)
+wb = Workbook()
+wb.active["A1"] = "=WEBSERVICE(\"@URL@\")"
+wb.save(xlsx_out)
+"""
+
+
+def ooxml_documents(d, base, tag, python):
+    """{case: path} for pptx (picture linked to the canary) and xlsx
+    (WEBSERVICE to the canary), built with the pack's python-pptx/openpyxl."""
+    if not python:
+        return {}
+    png = os.path.join(d, "one.png")
+    with open(png, "wb") as f:
+        f.write(PNG)
+    raw_p, raw_x = os.path.join(d, f"{tag}-raw.pptx"), os.path.join(d, f"{tag}-raw.xlsx")
+    script = OOXML_BUILD.replace("@URL@", f"{base}/{tag}-xlsx-webservice")
+    r = subprocess.run([python, "-I", "-c", script, png, raw_p, raw_x], capture_output=True, text=True, timeout=120)
+    if r.returncode != 0:
+        raise SystemExit(f"✖ cannot build the PPTX/XLSX fixtures with {python}: {r.stderr[-400:]}")
+    out = {}
+    pptx = os.path.join(d, f"{tag}-pptx.pptx")
+    with zipfile.ZipFile(raw_p) as zi, zipfile.ZipFile(pptx, "w", zipfile.ZIP_DEFLATED) as zo:
+        for it in zi.infolist():
+            data = zi.read(it.filename)
+            if it.filename == "ppt/slides/_rels/slide1.xml.rels":
+                data = re.sub(rb'Target="\.\./media/image1\.png"', f'Target="{base}/{tag}-pptx-linked-image.png" TargetMode="External"'.encode(), data)
+            elif it.filename == "ppt/slides/slide1.xml":
+                data = data.replace(b"r:embed=", b"r:link=")
+            zo.writestr(it, data)
+    out["pptx-linked-image"] = pptx
+    xlsx = os.path.join(d, f"{tag}-xlsx.xlsx")
+    shutil.copy(raw_x, xlsx)
+    out["xlsx-webservice"] = xlsx
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("briglia")
     ap.add_argument("--store", required=True, help="XDG_DATA_HOME with a ready libreoffice pack")
+    ap.add_argument("--python", help="the python pack's interpreter (builds the PPTX/XLSX cases)")
     ap.add_argument("--json")
+    ap.add_argument("--loopback-only", action="store_true", help="accept a machine without a non-loopback address")
     a = ap.parse_args()
     soffice = (glob.glob(os.path.join(a.store, "briglia-packs", "libreoffice", "*-g*", "**", "program", "soffice"), recursive=True) or [None])[0]
     if not soffice:
         print("✖ no LibreOffice pack in the store")
         return 1
+    other = own_address()
+    if other is None and not a.loopback_only:
+        print("✖ no non-loopback address found: the canary would test loopback alone (pass --loopback-only to accept that)")
+        return 1
+    hosts = ["127.0.0.1"] + ([other] if other else [])
     work = tempfile.mkdtemp(prefix="office-canary-")
-    hosts = ["127.0.0.1"] + ([own_address()] if own_address() else [])
-    servers = []
-    rows, ok = [], True
+    servers, rows, ok = [], [], True
+    cases = ["odt-linked-image", "odp-linked-image", "ods-webservice", "html-remote-image", "docx-external-image"] + \
+            (["pptx-linked-image", "xlsx-webservice"] if a.python else [])
     try:
         for host in hosts:
-            srv = http.server.ThreadingHTTPServer((host, 0), Canary)
+            srv = http.server.ThreadingHTTPServer((host, 0), canary_for(host))
             threading.Thread(target=srv.serve_forever, daemon=True).start()
             servers.append(srv)
             base = f"http://{host}:{srv.server_address[1]}"
             for who in ("control", "production"):
-                docs = documents(work, base, who)
+                docs = dict(documents(work, base, who), **ooxml_documents(work, base, who, a.python))
                 for case, path in docs.items():
-                    out = os.path.join(work, f"{who}-{case}-{host}")
+                    out = os.path.join(work, f"{who}-{case}-{len(servers)}")
                     os.makedirs(out, exist_ok=True)
-                    if who == "control":
-                        prof = tempfile.mkdtemp(prefix="ctl-profile-", dir=work)
-                        p = subprocess.run([soffice, f"-env:UserInstallation=file://{prof}", "--headless", "--norestore",
-                                            "--convert-to", "pdf", "--outdir", out, path], capture_output=True, text=True, timeout=300)
-                    else:
-                        env = dict(os.environ, XDG_DATA_HOME=a.store)
-                        p = subprocess.run([a.briglia, "__office-convert", path, os.path.join(out, "out.pdf")],
-                                           capture_output=True, text=True, timeout=600, env=env)
-                    produced = bool(glob.glob(os.path.join(out, "*.pdf")))
-                    key = [k for k in HITS if f"/{who}-{case}" in k]
-                    rows.append({"host": host, "case": case, "who": who, "rc": p.returncode, "pdf": produced,
-                                 "hits": sum(HITS[k] for k in key), "tail": (p.stdout + p.stderr)[-400:]})
+                    key = (host, who, case)
+                    with LOCK:
+                        WINDOW["key"] = key
+                    try:
+                        if who == "control":
+                            prof = control_profile(work)
+                            p = subprocess.run([soffice, f"-env:UserInstallation=file://{prof}", "--headless", "--norestore",
+                                                "--convert-to", "pdf", "--outdir", out, path], capture_output=True, text=True, timeout=300)
+                        else:
+                            env = dict(os.environ, XDG_DATA_HOME=a.store)
+                            p = subprocess.run([a.briglia, "__office-convert", path, os.path.join(out, "out.pdf")],
+                                               capture_output=True, text=True, timeout=600, env=env)
+                        time.sleep(1.0)                    # late connections still land in this window
+                    finally:
+                        with LOCK:
+                            WINDOW["key"] = None
+                    rows.append({"destination": "loopback" if host == "127.0.0.1" else "non-loopback", "case": case, "who": who,
+                                 "rc": p.returncode, "pdf": bool(glob.glob(os.path.join(out, "*.pdf"))), "hits": HITS.get(key, 0),
+                                 "tail": (p.stdout + p.stderr)[-400:]})
         verdicts = []
-        for host in hosts:
-            for case in ("odt-linked-image", "odp-linked-image", "ods-webservice", "docx-external-image"):
-                c = next(r for r in rows if r["host"] == host and r["case"] == case and r["who"] == "control")
-                pr = next(r for r in rows if r["host"] == host and r["case"] == case and r["who"] == "production")
+        for dest in sorted({r["destination"] for r in rows}):
+            for case in cases:
+                c = next(r for r in rows if r["destination"] == dest and r["case"] == case and r["who"] == "control")
+                pr = next(r for r in rows if r["destination"] == dest and r["case"] == case and r["who"] == "production")
                 if pr["hits"]:
                     v = "LEAK"
                 elif not pr["pdf"] or pr["rc"] != 0:
                     v = "production conversion failed"
+                elif not c["pdf"] or c["rc"] != 0:
+                    v = "not covered (the control conversion failed)"
                 elif c["hits"] == 0:
                     v = "not covered (the control stayed silent)"
                 else:
                     v = "covered"
                 bad = v in ("LEAK", "production conversion failed")
                 ok &= not bad
-                verdicts.append({"host": host, "case": case, "control": c["hits"], "production": pr["hits"], "verdict": v})
-                print(f"{'✖' if bad else '✔'} {host} {case}: control {c['hits']} production {pr['hits']} → {v}")
+                verdicts.append({"destination": dest, "case": case, "control": c["hits"], "production": pr["hits"], "verdict": v})
+                print(f"{'✖' if bad else '✔'} {dest} {case}: control {c['hits']} production {pr['hits']} → {v}")
+        stray = sum(STRAY.values())
+        if stray:
+            ok = False
+            print(f"✖ {stray} connection(s) reached a canary outside any conversion window")
+        covered = sum(v["verdict"] == "covered" for v in verdicts)
+        print(f"  {covered}/{len(verdicts)} rows covered by a positive control")
+        for dest in sorted({v["destination"] for v in verdicts}):
+            if not any(v["verdict"] == "covered" for v in verdicts if v["destination"] == dest):
+                ok = False             # a canary that never fired proves nothing
+                print(f"✖ {dest}: no case reached the canary even in the control; the run proves nothing")
         if a.json:
             with open(a.json, "w") as f:
-                json.dump({"verdicts": verdicts, "rows": rows}, f, indent=1)
+                # Destinations as classes only: the JSON may be uploaded from CI.
+                json.dump({"verdicts": verdicts, "rows": rows, "stray": stray, "covered": covered}, f, indent=1)
     finally:
         for s in servers:
             s.shutdown()

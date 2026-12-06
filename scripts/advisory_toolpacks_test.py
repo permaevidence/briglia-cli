@@ -86,6 +86,18 @@ def checks(path):
           fails(t.ffmpeg_sections, (FF[:i] + "<h3>8.1.2</h3><p>none</p>" + FF[j + 6:]).encode()))
     check("ffmpeg: a truncated page (fewer than five lines) fails the feed", fails(t.ffmpeg_sections, FF[:FF.index("<h2>FFmpeg 7.1</h2>")].encode()))
     check("ffmpeg: a pin that is not N.M[.P] fails", fails(t.ffmpeg_blockers, "9.1-static", s))
+    attr = t.ffmpeg_sections(FF.replace("<h3>8.1.2</h3>", '<h3 id="release-8.1.2">8.1.2</h3>', 1)
+                             .replace("<h2>FFmpeg 8.1</h2>", '<h2 class="line">FFmpeg <a name="81">8.1</a></h2>', 1).encode())
+    check("ffmpeg: headings with attributes or inner tags parse the same (round-1 review 3)",
+          attr == s and t.ffmpeg_blockers("8.1.1", attr) == ["ffmpeg-behind:8.1.2"])
+    cut = FF[:FF.index("<h2>FFmpeg 6.0</h2>")]
+    check("ffmpeg: a response cut off before </html> fails the feed", fails(t.ffmpeg_sections, cut.encode()))
+    closed = t.ffmpeg_sections((cut + "</body></html>").encode())
+    check("ffmpeg: a pinned line older than every line listed is not cleared by its absence",
+          "6.0" not in closed and fails(t.ffmpeg_blockers, "6.0", closed) and t.ffmpeg_blockers("6.0", s) != [])
+    master = []
+    t.ffmpeg_sections(FF.encode(), master)
+    check("ffmpeg: the git-master fixes are collected for the report", len(master) > 0 and all(x.startswith("CVE-") for x in master), master[:3])
 
     # LibreOffice
     with open(SERIES, encoding="utf-8") as f:
@@ -119,6 +131,11 @@ def checks(path):
     pb = t.libreoffice_page(broken.encode())
     check("TDF: a changed fix field on a CVE with a disposition is unknown (parse before disposition)",
           "CVE-2026-106535" in t.libreoffice_blockers("26.8.3.1", pb, series)[1], pb["advisories"]["CVE-2026-106535"])
+    for text in ("Under investigation", "the next libvisio release", "libvisio"):
+        pv = t.libreoffice_page(TDF.replace("<p><strong>Fixed in</strong>: libvisio 0.1.11</p>", f"<p><strong>Fixed in</strong>: {text}</p>").encode())
+        check(f"TDF: an unreadable fix value ({text!r}) under a known label is unparsed and keeps its CVE (round-1 review 4)",
+              not pv["advisories"]["CVE-2026-106535"]["parsed"] and "CVE-2026-106535" in t.libreoffice_blockers("26.8.3.1", pv, series)[1],
+              pv["advisories"]["CVE-2026-106535"])
     mut = TDF.replace("Stack-buffer-overflow in locale key construction", "Stack overflow in locale keys")
     mut = mut.replace("LibreOffice 26.8.0.0.alpha0+</p>", "</p>")
     unk = t.libreoffice_blockers("26.8.3.1", t.libreoffice_page(mut.encode()), series)[1]
@@ -172,6 +189,12 @@ BREAKS = [
     ("P609 LibreOffice behind on series ignored", '''            if above:
                 behind.append(max(above))''', '''            if False:
                 behind.append(max(above))'''),
+    ("P636 ffmpeg release headings with attributes skipped", 'H3_RE = re.compile(r"<h3\\b[^>]*>(.*?)</h3\\s*>", re.I | re.S)',
+     'H3_RE = re.compile(r"<h3>(.*?)</h3\\s*>", re.I | re.S)'),
+    ("P637 ffmpeg cut-off answer accepted", '        raise FeedError("ffmpeg security page: incomplete (no closing </html>)")', "        pass"),
+    ("P638 ffmpeg absent old line cleared", '        raise FeedError(f"ffmpeg security page: the pinned line {line} is older than every line listed")', "        pass"),
+    ("P639 LibreOffice any other text counts as another product", '            elif all(OTHER_ITEM_RE.match(x.strip()) for x in re.split(r",|\\band\\b|\\bor\\b", fixtext) if x.strip()):',
+     "            elif True:"),
     ("P610 Feeds failure cached as clear", '''        if st == "failed":
             raise v''', '''        if st == "failed":
             return {}'''),
@@ -196,7 +219,9 @@ def main():
         if src.count(old) != 1:
             print(f"✖ break {label!r}: anchor not found exactly once")
             return 1
-        path = os.path.join(tmp, "advisory_toolpacks.py")
+        # A fresh folder per mutant: two mutants of the same size written in
+        # the same second would otherwise reuse the first one's cached bytecode.
+        path = os.path.join(tempfile.mkdtemp(dir=tmp), "advisory_toolpacks.py")
         with open(path, "w", encoding="utf-8") as f:
             f.write(src.replace(old, new))
         try:

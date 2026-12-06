@@ -142,7 +142,7 @@ def command_digest_entry(c):
 
 # MARK: validation
 
-def validate(src, need_recorded):
+def validate(src, need_recorded, isolation=True):
     problems = []
     packs = src.get("packs")
     if src.get("format") != 1 or not isinstance(packs, list):
@@ -284,9 +284,22 @@ def validate(src, need_recorded):
                     m = members.get(c["member"])
                     if pid != "python" and not digest_mode and (m is None or m["type"] != "file"):
                         problems.append(f"{pid}/{p}: command {c['name']} names {c['member']}, which is not a file member")
-    if need_recorded:
+    if need_recorded and isolation:
         problems += isolation_problems(src)
     return problems
+
+
+def generation_problems(src):
+    """What blocks --generate: everything but C3. A pin bump must be able to
+    build the binary whose matrix produces its new isolation records (round-1
+    review 2); --check and the release gate still require them."""
+    return validate(src, True, isolation=False)
+
+
+def isolation_records_problems(src, iso_doc):
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import isolation_records
+    return isolation_records.problems(src, json.dumps(iso_doc), pin_digest)
 
 
 def isolation_problems(src):
@@ -615,14 +628,20 @@ def list_archive(kind, blob, rules=None):
     elif kind == "zip":
         with zipfile.ZipFile(io.BytesIO(blob)) as z:
             for i in z.infolist():
-                mode = (i.external_attr >> 16) & 0o170000
+                # The installer's rule (PackArchive.swift): the Unix type bits
+                # count only when the entry was made on Unix; any type other
+                # than file, directory or symlink is refused (round-1 note).
+                unix = (i.external_attr >> 16) if i.create_system == 3 else 0
+                mode = unix & 0o170000
                 name = i.filename.rstrip("/")
-                if i.filename.endswith("/"):
+                if i.filename.endswith("/") or mode == 0o040000:
                     out.append(Entry(name, "dir"))
                 elif mode == 0o120000:
                     out.append(Entry(name, "symlink", link=z.read(i).decode()))
+                elif mode in (0, 0o100000):
+                    out.append(Entry(name, "file", i.file_size, z.read(i), perm=unix & 0o7777))
                 else:
-                    out.append(Entry(name, "file", i.file_size, z.read(i), perm=(i.external_attr >> 16) & 0o7777))
+                    die(f"zip member {name}: special file type {mode:o} (the installer refuses it)")
     elif kind == "deb-tarball":
         return list_deb_tarball(blob, rules or [])[0]
     else:
@@ -1475,6 +1494,18 @@ def self_test():
         zi.external_attr = (0o100000 | 0o755) << 16
         z.writestr(zi, b"font")
     check("inertCheck: a member with an execute bit is not inert (P625)", inert_check(fart, list_archive("zip", xbuf.getvalue())) is None)
+    sbuf = io.BytesIO()
+    with zipfile.ZipFile(sbuf, "w") as z:
+        zi = zipfile.ZipInfo("fonts/odd")
+        zi.create_system = 3
+        zi.external_attr = (0o010644 << 16)          # a FIFO
+        z.writestr(zi, b"")
+    try:
+        list_archive("zip", sbuf.getvalue())
+        special_refused = False
+    except SystemExit:
+        special_refused = True
+    check("zip: a special-file entry is refused at pin time, as the installer refuses it", special_refused)
     lbuf = io.BytesIO()
     with tarfile.open(fileobj=lbuf, mode="w:gz") as tz:
         ti = tarfile.TarInfo("f/link")
@@ -1509,11 +1540,51 @@ def self_test():
           mutated(lambda r: next(c for c in r["cases"] if c["name"] == "fetch").__setitem__("controlTcp", 0)))
     check("isolation record: a missing case on a destination fails it",
           mutated(lambda r: r.__setitem__("cases", [c for c in r["cases"] if not (c["name"] == "xhr" and c["destination"] == "127.0.0.1")])))
+    # P634 on the committed linux-x64 record: it keeps other labelled
+    # destinations, so only the raw-address rule itself can refuse it.
+    xrec = next(r for r in iso_doc["records"] if r["platform"] == "linux-x64")
+    xwant = {"pack": iso.PACK, "version": chs["version"], "platform": "linux-x64",
+             "artifactSha256": chs["platforms"]["linux-x64"]["artifacts"][0]["sha256"],
+             "pinDigest": pin_digest(chs, "linux-x64"), "isolationConfigId": iso_doc["configIds"]["linux-x64"]}
+
+    def xmut(fn):
+        r = json.loads(json.dumps(xrec))
+        fn(r)
+        return iso.record_problem(r, xwant, spec)
+
+    def relabel(r, to, cls="public-ipv4"):
+        d = next(c["destination"] for c in r["cases"] if c["destination"].startswith(cls + ":"))
+        for c in r["cases"]:
+            if c["destination"] == d:
+                c["destination"] = to
+    check("isolation record: a raw non-loopback address, a raw excluded address or an absolute executable path does not count (P634)",
+          xmut(lambda r: None) is None
+          and xmut(lambda r: relabel(r, "192.0.2.7")) and xmut(lambda r: relabel(r, "2001:db8::7", "public-ipv6"))
+          and xmut(lambda r: r.__setitem__("excludedDestinations", ["fe80::1"]))
+          and xmut(lambda r: r.__setitem__("executable", "/Users/someone/x/chrome-headless-shell"))
+          and xmut(lambda r: relabel(r, "public-ipv4:" + "a" * 16)) is None)
     check("isolation record: only loopback destinations fail it",
           mutated(lambda r: r.__setitem__("cases", [c for c in r["cases"] if c["destination"] in ("127.0.0.1", "::1", "-")])))
     check("isolation record: an informational case may pass with a positive control, or be informational with a silent one",
           mutated(lambda r: next(c for c in r["cases"] if c["name"] == "preconnect").update(verdict="pass", controlTcp=1)) is None
           and mutated(lambda r: next(c for c in r["cases"] if c["name"] == "preconnect").update(verdict="informational: x", controlTcp=2)) is not None)
+
+    # A pin bump (round-1 review 2): generation still works, --check and the
+    # gate refuse until the new records are committed, and they then clear it.
+    bumped = json.loads(json.dumps(src))
+    bchs = next(x for x in bumped["packs"] if x["id"] == "chrome-headless-shell")
+    bchs["version"] = "158.0.8127.108"
+    for plat, pp in bchs["platforms"].items():
+        if pp.get("provider") == "private":
+            pp["artifacts"][0]["sha256"] = hashlib.sha256(plat.encode()).hexdigest()
+    stale = isolation_records_problems(bumped, iso_doc)
+    renewed = json.loads(json.dumps(iso_doc))
+    for r in renewed["records"]:
+        bp = bchs["platforms"][r["platform"]]
+        r.update(version=bchs["version"], artifactSha256=bp["artifacts"][0]["sha256"], pinDigest=pin_digest(bchs, r["platform"]))
+    check("pin bump: --generate is not blocked by C3, --check is, and the new records clear it (P635)",
+          not any("isolation" in p for p in generation_problems(bumped)) and len(stale) == 3
+          and isolation_records_problems(bumped, renewed) == [])
 
     lwant = dict(want, platform="linux-x64")
     lrec = dict(json.loads(json.dumps(mac)), platform="linux-x64")
@@ -1524,6 +1595,27 @@ def self_test():
           lprob({"usernsRestriction": "0", "apparmorProfile": "absent"}) and lprob({}) is not None
           and lprob({"usernsRestriction": "1", "apparmorProfile": "absent"})
           and lprob({"usernsRestriction": "1", "apparmorProfile": "present"}) is None and lprob({"usernsRestriction": "absent"}) is None)
+
+    # --verify-upstream (round-1 review 10), offline through its hooks.
+    vu = json.loads(json.dumps(src))
+    fnt = next(x for x in vu["packs"] if x["id"] == "fonts")
+    plats = [pl for pl, v in fnt["platforms"].items() if v.get("provider") == "private"]
+    linux = next(pl for pl in plats if pl.startswith("linux"))
+    fnt["platforms"][linux]["artifacts"][0]["urls"] = list(fnt["platforms"][linux]["artifacts"][0]["urls"]) + ["https://mirror.example/linux-only/fonts.zip"]
+    asked = []
+
+    def fake_probe(url):
+        asked.append(url)
+        return 200, next(a["size"] for pk in vu["packs"] for v in pk["platforms"].values() for a in v.get("artifacts", []) if url in a.get("urls", []))
+    fake_up = lambda pack, a, cache: (a["sha256"], "fake")      # noqa: E731
+    vnotes = []
+    probs = verify_upstream(vu, False, None, probe=fake_probe, upstream=fake_up, pypi=lambda n: None, latest=lambda: "159.0.1.2", notes_out=vnotes)
+    check("upstream: every distinct address is probed, a platform-only mirror of a shared file too (P642)",
+          "https://mirror.example/linux-only/fonts.zip" in asked)
+    check("upstream: a mistyped --only is a problem, never \"every pin still matches\" (P643)",
+          verify_upstream(vu, False, "chromuim", probe=fake_probe, upstream=fake_up, latest=lambda: "x") != [])
+    check("upstream: a Chromium-family pin behind Chrome for Testing Stable is reported",
+          any("Chrome for Testing Stable is 159.0.1.2" in n for n in vnotes))
 
     class _Resp:
         def __init__(self, status, headers):
@@ -1624,11 +1716,19 @@ def stream_digests(url, dest_dir):
         raise
 
 
-def verify_upstream(src, full, only=None):
-    """Every pinned artifact still served, with its pinned size and upstream
-    value; with `full`, every artifact re-downloaded and re-hashed and TDF's
-    signatures re-verified. Returns the list of problems."""
+def verify_upstream(src, full, only=None, probe=None, upstream=None, pypi=None, latest=None, notes_out=None):
+    """Every pinned artifact still served at every pinned address, with its
+    pinned size and upstream value; with `full`, every artifact re-downloaded
+    and re-hashed and TDF's signatures re-verified. Returns the list of
+    problems. The keyword hooks are for the self-test."""
+    probe = probe or probe_size
+    upstream = upstream or upstream_value
+    pypi = pypi or pypi_sha256
     problems, notes = [], []
+    known = {pk["id"] for pk in src["packs"]}
+    if only and only not in known:
+        # A mistyped selection must not report "every pin still matches" (round-1 review 10).
+        return [f"--only {only!r}: no such pack (known: {', '.join(sorted(known))})"]
     gh_cache = {}
     work = tempfile.mkdtemp(prefix="pins-verify-")
     try:
@@ -1645,29 +1745,38 @@ def verify_upstream(src, full, only=None):
         if not only or only == "libreoffice":
             items.append(({"id": "macapp:libreoffice", "upstream": {"type": "tdf-mirrorlist"},
                            "gpg": next((x["gpg"] for x in src["packs"] if x["id"] == "libreoffice"), None)}, "macos-arm64", mac_libreoffice_artifact()))
-        seen = set()
+        # Every distinct address with the size pinned there, before any
+        # de-duplication by content (a platform-only mirror of a shared file
+        # is still probed; round-1 review 10).
+        probed = set()
         for pack, plat, a in items:
-            key = (a["sha256"], a["name"])
-            if key in seen:
-                continue                    # the same file pinned for several platforms
-            seen.add(key)
             where = f"{pack['id']}/{plat} {a['name']}"
             for url in a["urls"]:
+                if (url, a["size"]) in probed:
+                    continue
+                probed.add((url, a["size"]))
                 try:
-                    status, size = probe_size(url)
+                    status, size = probe(url)
                 except Exception as e:      # noqa: BLE001 — a dead address is the finding
                     problems.append(f"{where}: {url} does not answer ({type(e).__name__}: {e})")
                     continue
                 if size != a["size"]:
                     problems.append(f"{where}: {url} answers {status} with size {size}, pinned {a['size']}")
+        seen = set()
+        for pack, plat, a in items:
+            key = (a["sha256"], a["name"])
+            if key in seen:
+                continue                    # the same file pinned for several platforms: one content check
+            seen.add(key)
+            where = f"{pack['id']}/{plat} {a['name']}"
             kind = pack.get("upstream", {}).get("type")
             try:
                 if a.get("kind") == "wheel":
-                    got = pypi_sha256(a["name"])
+                    got = pypi(a["name"])
                     if got != a["sha256"]:
                         problems.append(f"{where}: PyPI publishes SHA-256 {got}, pinned {a['sha256']}")
                 elif kind in ("github-digest", "sha256-file", "tdf-mirrorlist"):
-                    expected, how = upstream_value(pack, a, gh_cache)
+                    expected, how = upstream(pack, a, gh_cache)
                     if (expected or "").lower() != a["sha256"]:
                         problems.append(f"{where}: {how} says {expected}, pinned {a['sha256']}")
             except SystemExit:
@@ -1693,8 +1802,21 @@ def verify_upstream(src, full, only=None):
                             problems.append(f"{where}: TDF's signature does not verify with key {pack['gpg']['fingerprint']}")
                 finally:
                     path.unlink(missing_ok=True)
+        # Chromium-family pins against Chrome for Testing Stable (§34.10):
+        # the release gate refuses a move, the nightly reports it early.
+        fam = [pk for pk in src["packs"] if pk["id"] in CHROMIUM_FAMILY and (not only or only == pk["id"])]
+        if fam:
+            try:
+                stable = (latest or _cft_stable)()
+                for pk in fam:
+                    if pk["version"] != stable:
+                        notes.append(f"{pk['id']}: pinned {pk['version']}, Chrome for Testing Stable is {stable} (the release gate refuses until the pin moves)")
+            except Exception as e:          # noqa: BLE001 — information only
+                notes.append(f"Chrome for Testing Stable not read ({type(e).__name__})")
         for pack in src["packs"]:
             up = pack.get("upstream", {})
+            if latest is not None:
+                break                       # self-test: no network
             if up.get("type") == "github-digest" and (not only or only == pack["id"]):
                 try:
                     req = urllib.request.Request(f"https://api.github.com/repos/{up['repo']}/releases/latest",
@@ -1710,7 +1832,15 @@ def verify_upstream(src, full, only=None):
         shutil.rmtree(work, ignore_errors=True)
     for n in notes:
         print(f"  · {n}")
+    if notes_out is not None:
+        notes_out.extend(notes)
     return problems
+
+
+def _cft_stable():
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import advisory_toolpacks
+    return advisory_toolpacks.cft_stable(advisory_toolpacks.fetch(advisory_toolpacks.CFT_URL))["version"]
 
 
 def gpg_verify_file(artifact, path, key_file, fingerprint, work):
@@ -1775,7 +1905,7 @@ def main():
         SOURCE.write_text(json.dumps(src, indent=2, ensure_ascii=False) + "\n")
         print(f"✔ recorded {a.bump}; now run --generate")
         return 0
-    problems = validate(src, True)
+    problems = generation_problems(src) if a.generate else validate(src, True)
     if problems:
         die("; ".join(problems))
     text = render(src)

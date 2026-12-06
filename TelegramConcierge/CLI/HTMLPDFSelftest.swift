@@ -687,6 +687,24 @@ final class HTMLPDFHarness {
                   rec.pinDigest == e.digest && rec.runner["briglia"] == adaCLIVersion && rec.runner["machine"]?.isEmpty == false
                   && rec.cases.contains { $0.name == "dns-prefetch" && $0.verdict.hasPrefix("informational") }
                   && rec.cases.contains { $0.name == "preload" } && (rec.artifactSha256.count == 64 || PackPinTable.compiled.platform == nil), "\(rec.runner) \(rec.artifactSha256)")
+            let lab = HTMLPDFMatrix.AddressLabeler(key: Array(repeating: 7, count: 32))
+            let otherLab = HTMLPDFMatrix.AddressLabeler(key: Array(repeating: 8, count: 32))
+            // Invented addresses only (documentation ranges where one exists).
+            let classes: [(String, String)] = [("203.0.113.9", "public-ipv4"), ("192.168.77.1", "private-ipv4"), ("172.16.5.4", "private-ipv4"),
+                                               ("10.1.2.3", "private-ipv4"), ("100.64.0.9", "private-ipv4"), ("169.254.3.4", "link-local-ipv4"),
+                                               ("2001:db8::5", "public-ipv6"), ("fd00::5", "private-ipv6"), ("fe80::1", "link-local-ipv6"),
+                                               ("fe80::1%en0", "link-local-ipv6")]
+            let labelled = classes.allSatisfy { host, cls in
+                let l = lab.label(host)
+                return l.hasPrefix(cls + ":") && !l.contains(host) && l.count == cls.count + 17
+                    && l.dropFirst(cls.count + 1).allSatisfy { "0123456789abcdef".contains($0) }
+            }
+            check("HP127", "records and logs carry no raw address: loopback as is, every other address as its class and a keyed id (distinct per address, unlinkable across runs); the executable inside the pack store",
+                  labelled && lab.label("127.0.0.1") == "127.0.0.1" && lab.label("::1") == "::1" && lab.label("-") == "-"
+                  && lab.label("203.0.113.9") != lab.label("198.51.100.4") && lab.label("203.0.113.9") != otherLab.label("203.0.113.9")
+                  && HTMLPDFMatrix.storeRelative("/home/u/.local/share/briglia-packs/chrome-headless-shell/v-g1/chs/chrome-headless-shell") == "chrome-headless-shell/v-g1/chs/chrome-headless-shell"
+                  && !rec.executable.hasPrefix("/") && rec.excludedDestinations.allSatisfy { !$0.contains(":") || $0.hasPrefix("link-local-") },
+                  "\(classes.map { lab.label($0.0) }) \(rec.executable)")
         }
     }
 
@@ -857,9 +875,13 @@ final class HTMLPDFHarness {
             chmod(mine.path, 0o770)
             let viaPrivate = LinuxChromiumSystem.rootIsProtected(PackStore.realPath(mine.path) ?? mine.path, uid: getuid(), privateGroup: { _, _ in true })
             let viaShared = LinuxChromiumSystem.rootIsProtected(PackStore.realPath(mine.path) ?? mine.path, uid: getuid(), privateGroup: { _, _ in false })
+            let viaACL = LinuxChromiumSystem.rootIsProtected(PackStore.realPath(mine.path) ?? mine.path, uid: getuid(), privateGroup: { _, _ in true },
+                                                            extendedACL: { $0 == (PackStore.realPath(mine.path) ?? mine.path) })
             chmod(mine.path, 0o700)
             check("HP126", "group write by the user's private group (Ubuntu's umask 002) is not write by others; a shared group's is",
                   (viaPrivate || isTmpChainWritable()) && !viaShared, "\(viaPrivate) \(viaShared)")
+            check("HP128", "…but not when the folder has an access ACL (its group bits are then the ACL mask, which can admit another user)",
+                  !viaACL && (viaPrivate || isTmpChainWritable()), "\(viaACL)")
             let user = LinuxBrowse.environment(userChrome: "/usr/bin/google-chrome", packExecutable: "/p/chrome", fontsConf: "/f.conf")
             let packEnv = LinuxBrowse.environment(userChrome: nil, packExecutable: "/p/chrome", fontsConf: "/f.conf")
             let none = LinuxBrowse.environment(userChrome: nil, packExecutable: nil, fontsConf: nil)

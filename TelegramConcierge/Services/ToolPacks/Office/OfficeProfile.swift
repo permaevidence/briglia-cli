@@ -25,7 +25,9 @@ enum OfficeProfile {
 
     /// (component path, property, XML value) in file order.
     static var settings: [(String, String, String)] {
-        [("/org.openoffice.Inet/Settings", "ooInetProxyType", "1"),
+        // ooInetProxyType: 0 none, 1 automatic (asks the system first), 2 manual
+        // (LibreOffice 26.8.3.1 Inet.xcs): manual, so only the dead proxy is used.
+        [("/org.openoffice.Inet/Settings", "ooInetProxyType", "2"),
          ("/org.openoffice.Inet/Settings", "ooInetHTTPProxyName", deadProxyHost),
          ("/org.openoffice.Inet/Settings", "ooInetHTTPProxyPort", "\(deadProxyPort)"),
          ("/org.openoffice.Inet/Settings", "ooInetHTTPSProxyName", deadProxyHost),
