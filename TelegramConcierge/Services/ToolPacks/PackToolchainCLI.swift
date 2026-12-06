@@ -105,14 +105,7 @@ enum PackToolchainCLI {
             let accept = args.count == 2
             switch PythonUserEnv.rebuild(table: table, force: true, acceptMissing: accept, notify: { emit($0) }, log: { emit($0) }) {
             case .noEnv: emit("There is no Python environment yet: the first python3, pip or briglia-python run makes it."); return 0
-            case .upToDate:
-                switch PythonUserEnv.syncLate(notify: { emit($0) }) {
-                case .applied(let l): emit("Applied \(l.count) later change(s) from your previous Python environment.")
-                case .failed, .stateUnsaved: return 1
-                case .busy: emit("Your Python environment is being changed by another run; try again in a moment."); return PackRun.exitInstalling
-                case .none: emit("Your Python environment already runs on the selected Python.")
-                }
-                return 0
+            case .upToDate: emit("Your Python environment already runs on the selected Python."); return 0
             case .packNotReady: emit("Briglia's Python is not installed: `briglia-toolchain install python`."); return 1
             case .busy: emit("Your Python environment is being changed by another run; try again in a moment."); return PackRun.exitInstalling
             case .held: return 0

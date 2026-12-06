@@ -101,17 +101,12 @@ enum PythonUserEnv {
     }
 
     /// `v/e<N>/.briglia-env-state.json`, beside the completion record. An
-    /// unreadable state only disables late changes and the "missing" line;
-    /// it never makes the environment incomplete.
+    /// unreadable state only hides the "missing" line; it never makes the
+    /// environment incomplete.
     struct EnvState: Codable, Equatable {
         /// Packages a rebuild could not reinstall and that the user accepted
         /// to lose (named in a notice; shown by status).
         var missing: [String]?
-        /// Per previous environment still kept (this one's predecessor and,
-        /// carried over, theirs): the last handled requirement line per
-        /// project. A change that bypassed the launcher and ended after a
-        /// switch shows there as a difference and is applied here.
-        var sources: [String: [String: String]]?
     }
     static let stateName = ".briglia-env-state.json"
     /// The state file's limit (a test lowers it).
@@ -123,6 +118,58 @@ enum PythonUserEnv {
         if RuntimeFS.kind(f.path) == .absent { return EnvState() }
         guard let data = FileManager.default.contents(atPath: f.path), data.count <= stateMaxBytes else { return nil }
         return try? coding.decoder.decode(EnvState.self, from: data)
+    }
+
+    // MARK: the change generation (the one rule, round 8)
+    //
+    // Every change to the user environment holds ONE per-profile lock,
+    // `.change.lock`: launcher pip runs (shared, for their whole run; each
+    // bumps the environment's generation first), and exclusively a rebuild's
+    // snapshot, the switch of `current` and the removal of old environments.
+    // A rebuild snapshots (generation + package metadata) under the lock,
+    // builds without it, and re-takes it to switch only if the snapshot is
+    // unchanged; otherwise it starts again from a fresh snapshot. Nothing is
+    // ever merged afterwards: a change made outside the launchers (the env's
+    // own pip) is caught only by that metadata check, and one that finishes
+    // after the switch stays in the previous environment, which is kept and
+    // which status compares with the current one.
+
+    static func generationFile(_ id: String) -> URL { envDir(id).appendingPathComponent(".briglia-generation") }
+    static var generationLockFile: URL { root.appendingPathComponent(".generation.lock") }
+
+    static func generation(_ id: String) -> Int {
+        FileManager.default.contents(atPath: generationFile(id).path).flatMap { Int(String(decoding: $0, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 0
+    }
+
+    /// A launcher package change, before it runs (under the change lock).
+    @discardableResult
+    static func bumpGeneration(_ id: String) -> Bool {
+        guard let g = UserEnvLock.take(generationLockFile, exclusive: true, timeout: 5) else { return false }
+        defer { g.release() }
+        return (try? PrivateStorage.writeAtomically(Data("\(generation(id) + 1)\n".utf8), to: generationFile(id), mode: 0o600)) != nil
+    }
+
+    /// The generation and the package metadata (every dist-info folder's
+    /// name and modification time): what a rebuild's snapshot must still be.
+    static func fingerprint(_ env: Env) -> String {
+        var parts = ["g\(generation(env.id))"]
+        if let sp = sitePackages(env.dir) {
+            var st = stat()
+            if stat(sp.path, &st) == 0 { parts.append("sp \(mtime(st))") }
+            for n in PackFS.namesAnywhere(sp) where n.hasSuffix(".dist-info") {
+                var d = stat()
+                parts.append(stat(sp.appendingPathComponent(n).path, &d) == 0 ? "\(n) \(mtime(d))" : "\(n) ?")
+            }
+        }
+        return parts.joined(separator: "\n")
+    }
+
+    static func mtime(_ st: stat) -> String {
+        #if os(Linux)
+        return "\(st.st_mtim.tv_sec).\(st.st_mtim.tv_nsec)"
+        #else
+        return "\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec)"
+        #endif
     }
 
     static func writeState(_ id: String, _ st: EnvState) throws {
@@ -368,6 +415,12 @@ enum PythonUserEnv {
             // Re-check under the use lock: a cleanup deletes an old env only
             // holding its use lock exclusively, completion file first.
             guard info(env.id) != nil else { u.release(); continue }
+            // A launcher package change moves the generation before it runs,
+            // so a rebuild that snapshotted before it does not switch.
+            if pip, !bumpGeneration(env.id) {
+                u.release()
+                return .unavailable("your Python environment's change counter could not be updated")
+            }
             return .env(env, locks + [u])
         }
         return .unavailable("your Python environment is changing; try again")
@@ -547,6 +600,8 @@ enum PythonUserEnv {
         // A rebuild holds the lock (round 2, R3): reported, never "nothing to remove".
         guard let lock = UserEnvLock.take(lockFile, exclusive: true, timeout: 10) else { return ([], [], true) }
         defer { lock.release() }
+        guard let change = UserEnvLock.take(changeLockFile, exclusive: true, timeout: 10) else { return ([], [], true) }
+        defer { change.release() }
         var removed: [(id: String, bytes: Int64)] = [], inUse: [String] = []
         for e in oldEnvs() {
             let b = bytes(e)
@@ -651,59 +706,61 @@ enum PythonUserEnv {
         // The hold only spares a still-working environment repeated attempts;
         // one whose Python is gone is always rebuilt (round 1, R7).
         if !force, oldUsable, let s = loadState(), s.base == sel.gen, Date().timeIntervalSince(s.failedAt) < failureHoldSeconds { return .held }
-        // No package change runs from here until the switch (round 1, R1).
-        guard let change = UserEnvLock.take(changeLockFile, exclusive: true) else { return .busy }
-        defer { change.release() }
-        let entries = layer(cur.dir)
-        let reqs = entries.map(\.line)
-        switch build(base: sel.gen, baseDir: selDir, entries: entries, previous: oldUsable ? cur.dir : nil, log: log) {
-        case .failed(let why):
-            let first = loadState()
-            saveState(State(failedAt: Date(), base: sel.gen, failed: reqs, notified: true))
-            if first?.base != sel.gen { notify("⚠️ Your Python environment could not be moved to the new Python (\(why)); it stays as it is. `briglia-toolchain python-env rebuild` tries again.") }
-            return .failed(why)
-        case .built(var env, let failed):
-            if !failed.isEmpty && oldUsable && !acceptMissing {
-                deleteEnv(env.id)
+        for _ in 0..<3 {
+            // The snapshot, under the change lock: no launcher change runs.
+            guard let snap = UserEnvLock.take(changeLockFile, exclusive: true) else { return .busy }
+            let mark = fingerprint(cur)
+            let entries = layer(cur.dir)
+            snap.release()
+            let reqs = entries.map(\.line)
+            switch build(base: sel.gen, baseDir: selDir, entries: entries, previous: oldUsable ? cur.dir : nil, log: log) {
+            case .failed(let why):
                 let first = loadState()
-                saveState(State(failedAt: Date(), base: sel.gen, failed: failed, notified: true))
-                if first?.base != sel.gen || first?.failed != failed {
-                    notify("⚠️ Python was updated, but \(names(failed)) could not be reinstalled for it, so your Python environment stays on the previous Python. "
-                           + "`briglia-toolchain python-env rebuild` tries again; `briglia-toolchain python-env rebuild --accept-missing` switches without \(failed.count == 1 ? "it" : "them").")
+                saveState(State(failedAt: Date(), base: sel.gen, failed: reqs, notified: true))
+                if first?.base != sel.gen { notify("⚠️ Your Python environment could not be moved to the new Python (\(why)); it stays as it is. `briglia-toolchain python-env rebuild` tries again.") }
+                return .failed(why)
+            case .built(var env, let failed):
+                if !failed.isEmpty && oldUsable && !acceptMissing {
+                    deleteEnv(env.id)
+                    let first = loadState()
+                    saveState(State(failedAt: Date(), base: sel.gen, failed: failed, notified: true))
+                    if first?.base != sel.gen || first?.failed != failed {
+                        notify("⚠️ Python was updated, but \(names(failed)) could not be reinstalled for it, so your Python environment stays on the previous Python. "
+                               + "`briglia-toolchain python-env rebuild` tries again; `briglia-toolchain python-env rebuild --accept-missing` switches without \(failed.count == 1 ? "it" : "them").")
+                    }
+                    return .keptOld(failed: failed)
                 }
-                return .keptOld(failed: failed)
+                PackSeams.pause("user-env-before-switch")
+                // The switch, under the change lock again, only from the same
+                // snapshot; otherwise the whole rebuild starts again.
+                guard let change = UserEnvLock.take(changeLockFile, exclusive: true, timeout: 10) else {
+                    deleteEnv(env.id)
+                    return .busy
+                }
+                defer { change.release() }
+                guard fingerprint(cur) == mark else {
+                    deleteEnv(env.id)
+                    log("your Python environment changed while it was being rebuilt; starting again")
+                    continue
+                }
+                env.info.from = cur.id
+                do {
+                    try writeState(env.id, EnvState(missing: failed.isEmpty ? nil : failed))
+                    try PrivateStorage.writeAtomically(try coding.encoder.encode(env.info), to: env.dir.appendingPathComponent(completeName), mode: 0o600)
+                    try RuntimeFS.switchLink(currentLink, to: "v/\(env.id)")
+                } catch {
+                    deleteEnv(env.id)
+                    return .failed("\(error)")
+                }
+                saveState(nil)
+                if !failed.isEmpty {
+                    notify("⚠️ Your Python environment moved to the new Python without \(names(failed)), which could not be reinstalled; install \(failed.count == 1 ? "it" : "them") again with pip when possible.")
+                    return .switchedWithout(failed)
+                }
+                return .rebuilt(reinstalled: reqs.count)
             }
-            env.info.from = cur.id
-            // The predecessor's layer as read now, plus the states carried from
-            // its own predecessors still kept (round 3, R2: a change finishing
-            // in an older one is still found after another switch).
-            var sources = (envState(cur.id)?.sources ?? [:]).filter { info($0.key) != nil }
-            sources[cur.id] = Dictionary(entries.map { ($0.name, $0.line) }, uniquingKeysWith: { a, _ in a })
-            do {
-                try writeState(env.id, EnvState(missing: failed.isEmpty ? nil : failed, sources: sources))
-                try PrivateStorage.writeAtomically(try coding.encoder.encode(env.info), to: env.dir.appendingPathComponent(completeName), mode: 0o600)
-            } catch {
-                deleteEnv(env.id)
-                return .failed("\(error)")
-            }
-            // A change that bypassed the lock (the env's own bin/python run
-            // directly): nothing is switched; the next trigger starts again.
-            PackSeams.pause("user-env-before-switch")
-            guard layer(cur.dir) == entries else {
-                deleteEnv(env.id)
-                return .busy
-            }
-            do { try RuntimeFS.switchLink(currentLink, to: "v/\(env.id)") } catch {
-                deleteEnv(env.id)
-                return .failed("\(error)")
-            }
-            saveState(nil)
-            if !failed.isEmpty {
-                notify("⚠️ Your Python environment moved to the new Python without \(names(failed)), which could not be reinstalled; install \(failed.count == 1 ? "it" : "them") again with pip when possible.")
-                return .switchedWithout(failed)
-            }
-            return .rebuilt(reinstalled: reqs.count)
         }
+        return .busy
     }
 
     /// The exact generation admitted like `PackStore.admit` admits one: its
@@ -737,90 +794,6 @@ enum PythonUserEnv {
         return n.prefix(5).joined(separator: ", ") + " and \(n.count - 5) more"
     }
 
-    // MARK: late changes in the previous environment (round 2, R1)
-
-    enum LateOutcome: Equatable { case none, busy, applied([String]), failed([String]), stateUnsaved(String) }
-
-    /// A package change that bypassed the launcher (the previous
-    /// environment's own bin/python) can still be running when a rebuild
-    /// switches. What the previous environment holds beyond the layer read at
-    /// the switch is applied here; what cannot be is named once. Runs at
-    /// start-up, a while after each switch, and with `python-env rebuild`.
-    static func syncLate(notify: (String) -> Void = { _ in }) -> LateOutcome {
-        guard RuntimeFS.kind(root.path) == .directory, let lock = UserEnvLock.take(lockFile, exclusive: true) else { return .busy }
-        defer { lock.release() }
-        // An unreadable state is reported by status and left alone.
-        guard let cur = current(), var st = envState(cur.id), var sources = st.sources, !sources.isEmpty else { return .none }
-        let saved = st
-        guard let change = UserEnvLock.take(changeLockFile, exclusive: true) else { return .busy }
-        defer { change.release() }
-        // The final intended state per project first (round 4, R3): oldest
-        // source first, so a newer environment's change wins over an older
-        // one's; only that outcome is applied and validated. Per project,
-        // against the last state handled from each source (a change back to
-        // an earlier version is a change too).
-        enum Want { case install(String, expected: String?), remove(expected: String) }
-        var want: [String: Want] = [:]
-        var seen: [String: [String: String]] = [:]
-        for id in sources.keys.sorted(by: { (Int($0.dropFirst()) ?? 0) < (Int($1.dropFirst()) ?? 0) }) {
-            guard info(id) != nil else { sources[id] = nil; continue }          // removed explicitly
-            let handled = sources[id] ?? [:]
-            let now = layerMap(envDir(id))
-            seen[id] = now
-            for name in now.keys.sorted() where now[name] != handled[name] { want[name] = .install(now[name]!, expected: handled[name]) }
-            for name in handled.keys.sorted() where now[name] == nil { want[name] = .remove(expected: handled[name]!) }
-        }
-        let here = layerMap(cur.dir)
-        var installs: [LayerEntry] = [], removes: [String] = []
-        for name in want.keys.sorted() {
-            switch want[name]! {
-            case .install(let line, let expected):
-                // Only over what came from there (or nothing, for a new
-                // project): an installation the user changed here is never
-                // replaced (round 6), also after a state that could not be saved.
-                if here[name] != line, here[name] == expected { installs.append(LayerEntry(name: name, line: line)) }
-            case .remove(let expected):
-                // Only what came from there (round 4, R2): a different
-                // installation here (the user's own, newer) is never removed.
-                if here[name] == expected { removes.append(name) }
-            }
-        }
-        for (id, now) in seen { sources[id] = now }                      // handled once per state
-        st.sources = sources
-        // The new handled states are saved BEFORE anything is applied, and
-        // also when nothing needs applying (round 6: an unsaved advance would
-        // later replay an old change over the user's newer one). If they
-        // cannot be saved (too large, a write error), nothing is applied and
-        // the reason is reported each time this runs.
-        if st != saved {
-            do { try writeState(cur.id, st) } catch {
-                notify("⚠️ Changes made in your previous Python environment after it moved to the new Python were not carried over: their record could not be saved (\(error)).")
-                return .stateUnsaved("\(error)")
-            }
-        }
-        guard !installs.isEmpty || !removes.isEmpty else { return .none }
-        let before = pipCheck(cur.dir, id: cur.id)
-        var done: [String] = [], failed: [String] = [], installed: [LayerEntry] = []
-        if !installs.isEmpty {
-            if pipInstall(cur.dir, installs.map(\.line), id: cur.id) { done += installs.map(\.line); installed = installs } else {
-                for e in installs {
-                    if pipInstall(cur.dir, [e.line], id: cur.id) { done.append(e.line); installed.append(e) } else { failed.append(e.line) }
-                }
-            }
-        }
-        // Removals by distribution name (editable installs too).
-        for name in removes {
-            if pipUninstall(cur.dir, name, id: cur.id) { done.append("-" + name) } else { failed.append("removing " + name) }
-        }
-        // What was added must still fit together.
-        failed += validate(dir: cur.dir, entries: installed, already: failed, previous: nil, before: before, id: cur.id)
-        if !failed.isEmpty {
-            notify("⚠️ Changes made in your previous Python environment after it moved to the new Python could not all be carried over: \(names(failed)); fix \(failed.count == 1 ? "it" : "them") with pip in the current one.")
-            return .failed(failed)
-        }
-        return .applied(done)
-    }
-
     // MARK: the assistant's side
 
     private static let queue = DispatchQueue(label: "briglia.python-user-env.rebuild", qos: .utility)
@@ -839,19 +812,10 @@ enum PythonUserEnv {
         running = true
         runLock.unlock()
         queue.async {
-            let r = rebuild(table: table, notify: { noticeSink?($0) })
+            _ = rebuild(table: table, notify: { noticeSink?($0) })
             runLock.lock(); running = false; runLock.unlock()
-            // A change still running in the previous environment ends later.
-            if case .rebuilt = r { scheduleLateSync() }
-            if case .switchedWithout = r { scheduleLateSync() }
         }
         return true
-    }
-
-    static let lateSyncDelay: TimeInterval = 600
-
-    static func scheduleLateSync() {
-        queue.asyncAfter(deadline: .now() + lateSyncDelay) { _ = syncLate(notify: { noticeSink?($0) }) }
     }
 
     // MARK: the computer's own Python (agent PATH only)
@@ -937,11 +901,19 @@ enum PythonUserEnv {
         let n = userLayer(env.dir).count
         var out = ["  your Python environment: \(n) package\(n == 1 ? "" : "s") you installed, \(PackStatusText.mb(bytes(env))), on python \(env.info.base.version) g\(env.info.base.generation)"]
         out.append(systemPythonLine)
+        // Never merged (round 8): what the previous environment has that this
+        // one lacks (changed there after the move) is shown, for the user to
+        // install again if wanted.
+        if let from = env.info.from, info(from) != nil {
+            let here = layerMap(env.dir), there = layer(envDir(from))
+            let only = there.filter { here[$0.name] == nil }.map(\.line)
+            if !only.isEmpty { out.append("  only in your previous Python environment (changed there after the move; `pip install` them again if you need them): \(names(only))") }
+        }
         switch envState(env.id) {
         case .some(let st):
             if let m = st.missing, !m.isEmpty { out.append("  not reinstalled after the last Python update: \(names(m))") }
         case .none:
-            out.append("  ⚠️ the record of later package changes (\(stateName)) cannot be read; late changes from previous environments are not applied")
+            out.append("  ⚠️ the record of this environment (\(stateName)) cannot be read")
         }
         for o in oldEnvs() {
             out.append("  old: your previous Python environment (\(PackStatusText.mb(bytes(o))), python g\(o.info.base.generation)); `briglia-toolchain remove python --old` deletes it")
