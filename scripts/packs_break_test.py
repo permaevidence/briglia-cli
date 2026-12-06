@@ -679,8 +679,8 @@ MUTATIONS = [
      [("            if let f = OfficeSelfTest.run(engine, cancel: cancel) { return f }\n",
        "            if let f = OfficeSelfTest.run(engine, cancel: cancel) { OfficeRecords.recordPass(engine); return f }\n")]),
     ("P429", "the self-test record ignores the font configuration", "TO33", "m5b conversion runs", OEN,
-     [('    static func selfTestKey(_ e: OfficeEngine) -> String { "\\(e.identity)|fonts:\\(e.fontsKey)|v1" }',
-       '    static func selfTestKey(_ e: OfficeEngine) -> String { "\\(e.identity)|fonts:any|v1" }')]),
+     [('    static func selfTestKey(_ e: OfficeEngine) -> String { "\\(e.identity)|fonts:\\(e.fontsKey)|\\(selfTestVersion)" }',
+       '    static func selfTestKey(_ e: OfficeEngine) -> String { "\\(e.identity)|fonts:any|\\(selfTestVersion)" }')]),
     ("P430", "the Inter check is never run", "TO33", "m5b conversion runs", OST5,
      [('    static func usesBrigliaFonts(_ e: OfficeEngine) -> Bool { e.source == "pack" || e.fontsDir != nil }',
        "    static func usesBrigliaFonts(_ e: OfficeEngine) -> Bool { false }")]),
@@ -762,6 +762,9 @@ MUTATIONS = [
      [("            if let stream = bodies[key], streamBytes(stream) > 0 { return true }\n", "            _ = key; return true\n")]),
     ("P462", "the shims read -s as a simulation for every tool (brew install -s is a source build)", "TO46", "m5b test shims", TTS,
      [('            -s|--simulate|--just-print|--no-act|--recon) case "$tool" in apt|apt-get) sim=yes ;; esac ;;\n', '            -s|--simulate|--just-print|--no-act|--recon) sim=yes ;;\n')]),
+    # --- M5b round 6 (Codex r5) ---
+    ("P463", "a self-test pass recorded before the embedded-font check still counts", "TO56", "m5b conversion runs", OEN,
+     [('    static let selfTestVersion = "v2"', '    static let selfTestVersion = "v1"')]),
 ]
 
 
