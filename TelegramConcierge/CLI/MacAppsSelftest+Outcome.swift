@@ -77,8 +77,9 @@ extension MacAppsHarness {
                 try writeInstallSeam([fixtureSource(.libreoffice, server: s, dmg: empty)])
                 let r = installApp(.libreoffice, env: outcomeEnv(cooldownMs: 0))
                 let rec = record(.libreoffice)
-                check("MO8", "refusal: a pinned image without the app is an established property — refused, image dropped, one notice",
-                      r.report?.cause == .archive_unsafe && rec?.kind == .refused && !kept(.libreoffice) && r.refusalNotice != nil,
+                check("MO8", "refusal: a pinned image without the app is an established property — refused, image dropped, one notice, `retry` as the next step",
+                      r.report?.cause == .archive_unsafe && rec?.kind == .refused && !kept(.libreoffice) && r.refusalNotice != nil
+                        && rec?.report.nextActions == ["briglia toolchain retry libreoffice"],
                       "\(describe(r)) \(String(describing: rec))")
                 let again = installApp(.libreoffice, env: outcomeEnv(cooldownMs: 0))
                 check("MO9", "refusal: no automatic retry and no second notice", again.blocked == true && again.refusalNotice == nil
@@ -123,6 +124,70 @@ extension MacAppsHarness {
                       legacy.blocked == true && legacy.report?.cause == .hash_mismatch_repeated, describe(legacy))
             }
         }
+        run("install outcome migration") {
+            try withAppServer { s in
+                let good = try makeAppImage(.libreoffice, version: "26.8.3.1")
+                s.set("/lo-current.dmg", .init(body: good))
+                try writeInstallSeam([fixtureSource(.libreoffice, server: s, dmg: good)])
+                let src = MacAppSource.compiled(.libreoffice)
+                // A newer assistant recorded a transient failure; an older one then refused by fingerprint.
+                _ = MacAppOutcome.recordFailure(.libreoffice, source: src, report: .make("libreoffice", step: .install, cause: .user_app_conflict, details: [:]))
+                try PackFS.writeJSON(PackRefusal(pinDigest: src.digest, actualSha256: ["x"], urls: [], at: Date()),
+                                     PackStorePaths.pinFile(MacAppInstallRef.ref(.libreoffice), "refused"))
+                let r = installApp(.libreoffice, env: outcomeEnv(cooldownMs: 0))
+                check("MO34", "migration: a legacy fingerprint refusal replaces a transient record of the same pin (never discarded)",
+                      r.blocked == true && r.report?.cause == .hash_mismatch_repeated && record(.libreoffice)?.kind == .refused
+                        && s.hits("/lo-current.dmg") == 0, describe(r))
+            }
+        }
+        run("install outcome unsupported") {
+            try withAppServer { s in
+                let good = try makeAppImage(.libreoffice, version: "26.8.3.1")
+                s.set("/lo-current.dmg", .init(body: good))
+                try writeInstallSeam([fixtureSource(.libreoffice, server: s, dmg: good)], architecture: "x86_64")
+                let first = installApp(.libreoffice, env: outcomeEnv(cooldownMs: 0))
+                let second = installApp(.libreoffice, env: outcomeEnv(cooldownMs: 0))
+                check("MO36", "unsupported: a Mac the pin does not cover is a recorded refusal with one notice; the next request gets the same refusal, no download, no second notice",
+                      first.recorded == true && record(.libreoffice)?.kind == .refused && first.refusalNotice != nil
+                        && second.report?.details["unsupported"] == "1" && second.refusalNotice == nil && s.hits("/lo-current.dmg") == 0,
+                      "\(describe(first)) | \(describe(second))")
+            }
+        }
+        run("install outcome kept remove") {
+            try withAppServer { s in
+                let good = try makeAppImage(.libreoffice, version: "26.8.3.1")
+                s.set("/lo-current.dmg", .init(body: good))
+                try writeInstallSeam([fixtureSource(.libreoffice, server: s, dmg: good, notarization: "identifier \"org.briglia.not-notarized\"")])
+                _ = installApp(.libreoffice, env: outcomeEnv(cooldownMs: 0))
+                // An image left without its record (a stop between the two writes).
+                let src = MacAppSource.compiled(.libreoffice)
+                let orphan = PackStorePaths.packDir(MacAppInstallRef.ref(.libreoffice).pack)
+                    .appendingPathComponent(MacAppInstallRef.ref(.libreoffice).stem + ".kept-0123456789abcdef.dmg")
+                try Data(repeating: 7, count: 1000).write(to: orphan)
+                let before = MacAppOutcome.keptBytes(.libreoffice)
+                let status = MacAppStatus.toolchainLines().joined(separator: "\n")
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: selfBinary)
+                p.arguments = ["toolchain", "remove", "libreoffice"]
+                p.environment = installEnvironment()
+                let out = Pipe(); p.standardOutput = out; p.standardError = out
+                try p.run(); p.waitUntilExit()
+                let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                check("MO35", "kept: status counts kept downloads (incomplete pairs too); `briglia toolchain remove libreoffice` deletes them all",
+                      before > 1000 && status.contains("kept download") && p.terminationStatus == 0 && text.contains("Removed")
+                        && MacAppOutcome.keptDigests(.libreoffice).isEmpty && RuntimeFS.kind(orphan.path) == .absent, "\(before) \(text)")
+                _ = src
+            }
+        }
+        run("install outcome memory") {
+            let rep = PackFailureReport.make("libreoffice", step: .install, cause: .store_error, details: ["reason": "the installer could not start"])
+            MacAppInstallOwner.publishMemory(.libreoffice, (rep, Date().addingTimeInterval(120)))
+            try FileManager.default.createDirectory(at: PackStorePaths.root, withIntermediateDirectories: true)
+            let lines = MacAppStatus.statusLines().joined(separator: "\n")
+            MacAppInstallOwner.publishMemory(.libreoffice, nil)
+            check("MO37", "status: a failure only the owner remembers (supervisor never ran) is shown with its cause and retry time",
+                  lines.contains("the installer could not start") && lines.contains("tries again after"), lines)
+        }
         run("install outcome unreadable") {
             try withAppServer { s in
                 let good = try makeAppImage(.libreoffice, version: "26.8.3.1")
@@ -151,8 +216,10 @@ extension MacAppsHarness {
                   legacy.error == "engine_unavailable" && legacy.cause == "release_mismatch", "\(legacy)")
             let live = OfficeEngine.requestInstall(reason: "convert", installing: "downloading, 40 %", post: { _ in .noAssistant })
             let accepted = OfficeEngine.requestInstall(reason: "convert", installing: nil, post: { _ in .started })
-            check("MO16", "answers: installing only for a live or just-accepted install",
-                  live.error == "engine_installing" && accepted.error == "engine_installing" && accepted.launcherExit == 75)
+            let ready = OfficeEngine.requestInstall(reason: "convert", installing: nil, post: { _ in .ready })
+            check("MO16", "answers: installing only for a live or just-accepted install; `ready` without a usable app is unavailable, never installing",
+                  live.error == "engine_installing" && accepted.error == "engine_installing" && accepted.launcherExit == 75
+                    && ready.error == "engine_unavailable" && ready.launcherExit == 69, "\(ready)")
             var v2ok = false
             let offline = PackFailureReport.make("libreoffice", step: .verify, cause: .offline)
             let encoded = (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(offline))) ?? [:]
@@ -173,9 +240,10 @@ extension MacAppsHarness {
                 s.set("/lo-current.dmg", .init(body: good))
                 try writeInstallSeam([fixtureSource(.libreoffice, server: s, dmg: good, notarization: "identifier \"org.briglia.not-notarized\"")])
                 let offline = installApp(.libreoffice, env: outcomeEnv(cooldownMs: 0).merging(["BRIGLIA_PACK_TEST_ASSESS": "accept-developer-id"]) { $1 })
-                check("MO21", "notarization: when the requirement fails a Gatekeeper assessment runs; a plain Developer ID answer (offline) is a cool-down that says to check the internet",
+                check("MO21", "notarization: when the requirement fails a Gatekeeper assessment runs; a plain Developer ID answer (as offline) is a cool-down naming connectivity as a possible cause, nothing for the user to do",
                       offline.report?.cause == .notarization_unconfirmed && offline.report?.details["assessment_source"] == "Developer ID"
-                        && offline.report?.userAction?.contains("internet") == true && record(.libreoffice)?.kind == .cooldown, describe(offline))
+                        && offline.report?.details["hint"]?.contains("could not reach Apple") == true && offline.report?.userMustAct == false
+                        && record(.libreoffice)?.kind == .cooldown, describe(offline))
                 let labelOnly = installApp(.libreoffice, env: outcomeEnv(cooldownMs: 0).merging(["BRIGLIA_PACK_TEST_ASSESS": "accept"]) { $1 })
                 check("MO22", "notarization: a 'Notarized' assessment label alone never admits the app; the requirement decides",
                       labelOnly.report?.cause == .notarization_unconfirmed && labelOnly.report?.details["assessment_source"] == "Notarized Developer ID"
@@ -189,6 +257,22 @@ extension MacAppsHarness {
                 check("MO24", "notarization: a requirement that passes needs no assessment (the reject seam is never consulted)",
                       ok.outcome == .installed, describe(ok))
             }
+        }
+        run("install outcome assessment wait") {
+            let slow: @Sendable (String, Date) -> MacGatekeeper.Assessment = { _, s in
+                Thread.sleep(forTimeInterval: 5); return MacGatekeeper.Assessment(end: .answered, verdict: true, source: "x", seconds: Date().timeIntervalSince(s))
+            }
+            let t0 = Date()
+            let timed = MacGatekeeper.assess("/nonexistent", timeout: 0.3, cancelled: { false }, worker: slow)
+            let t1 = Date()
+            let start = Date()
+            let cancelled = MacGatekeeper.assess("/nonexistent", timeout: 30, cancelled: { Date().timeIntervalSince(start) > 0.2 }, worker: slow)
+            let t2 = Date()
+            check("MO32", "assessment: the production wait ends at its deadline (timedOut) without waiting for the worker",
+                  timed.end == .timedOut && t1.timeIntervalSince(t0) < 2, "\(timed) \(t1.timeIntervalSince(t0))")
+            check("MO33", "assessment: a cancellation during the wait ends it at once (cancelled; cancelled attempts record nothing)",
+                  cancelled.end == .cancelled && t2.timeIntervalSince(t1) < 2
+                    && MacAppOutcome.classify(.make("libreoffice", step: .verify, cause: .cancelled), app: .libreoffice) == nil, "\(cancelled)")
         }
         run("browse no gui") {
             let token = "0123456789abcdef"
@@ -241,6 +325,24 @@ extension MacAppsHarness {
             check("MO31", "quiet launch: Chrome's crash database goes to Briglia's folder, never the default Chrome folder",
                   reviewed["BREAKPAD_DUMP_LOCATION"] == root.appendingPathComponent("browser-crashpad").path
                     && RuntimeFS.kind(root.appendingPathComponent("browser-crashpad").path) == .directory)
+        }
+        run("browse freshness") {
+            let bundle = group.appendingPathComponent("fresh/Google Chrome.app")
+            try FileManager.default.createDirectory(at: bundle.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+            let plist = bundle.appendingPathComponent("Contents/Info.plist")
+            try Data("<plist>158</plist>".utf8).write(to: plist)
+            let s1 = ManagedBrowseRuntime.stamp(bundle.path)
+            let replacement = group.appendingPathComponent("fresh/new-Info.plist")
+            try Data("<plist>161</plist>".utf8).write(to: replacement)
+            _ = rename(replacement.path, plist.path)
+            let s2 = ManagedBrowseRuntime.stamp(bundle.path)
+            let bad = group.appendingPathComponent("fresh-bad")
+            try FileManager.default.createDirectory(at: bad, withIntermediateDirectories: true)
+            try Data("x".utf8).write(to: bad.appendingPathComponent("browse"))
+            let failed = ManagedBrowseRuntime.quietLaunch(major: 158, dataRoot: bad)
+            check("MO38", "browse: Chrome replaced in place changes the bundle stamp (the server is respawned); a launch config that cannot be written is never silent",
+                  s1 != nil && s2 != nil && s1 != s2 && failed[ManagedBrowseRuntime.policyKey] == ManagedBrowseRuntime.failedPolicy
+                    && failed["PLAYWRIGHT_MCP_CONFIG"] == nil, "\(String(describing: s1)) \(String(describing: s2)) \(failed)")
         }
         run("toolchain status mac") {
             check("MO27", "status: lines for the user say `briglia toolchain`, lines for the agent keep `briglia-toolchain`",
