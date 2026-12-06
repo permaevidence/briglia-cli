@@ -47,8 +47,11 @@ extension HTMLPDFHarness {
         let r = HTMLPDFRender.render(input: page, output: a4, paper: "a4")
         check("HE2", "a real print: engine, version, two pages", r.ok && r.engine == HeadlessShellPDF.pack && r.engineVersion == e.version && r.pages == 2, "\(r)")
         let bytes = FileManager.default.contents(atPath: a4.path) ?? Data()
-        check("HE3", "the pack's Inter is embedded (fonts pack: fontconfig on Linux, injected @font-face on macOS)",
-              HeadlessShellPDF.contains([UInt8](bytes), "Inter"), "\(bytes.count) bytes")
+        // A subset font named after Inter (`/BaseFont /ABCDEF+Inter…`): the
+        // pack's font was found and embedded, not a system substitute.
+        let fontNames = baseFonts(bytes)
+        check("HE3", "the pack's Inter is the embedded font (fonts pack: absolute fontconfig on Linux, injected @font-face on macOS)",
+              fontNames.contains { $0.contains("+Inter") }, "embedded: \(fontNames)")
         let letter = dir.appendingPathComponent("letter.pdf")
         let rl = HTMLPDFRender.render(input: page, output: letter, paper: "letter")
         let lb = [UInt8](FileManager.default.contents(atPath: letter.path) ?? Data())
@@ -112,6 +115,19 @@ extension HTMLPDFHarness {
         for (k, v) in before.diff(after) { check("HE11", "macOS side effects unchanged: \(k)", false, v) }
         if before.diff(after).isEmpty { check("HE11", "macOS side effects unchanged: LaunchServices, keychain, com.google.* preferences, Application Support/Google, Launch Agents", true) }
         #endif
+    }
+
+    /// Every `/BaseFont /Name` in a PDF (font dictionaries are not compressed
+    /// in Chromium's output).
+    func baseFonts(_ data: Data) -> [String] {
+        let text = String(decoding: data, as: UTF8.self)
+        var out: [String] = []
+        var rest = text[...]
+        while let r = rest.range(of: "/BaseFont /") {
+            out.append(String(rest[r.upperBound...].prefix(while: { !" /\n\r>".contains($0) })))
+            rest = rest[r.upperBound...]
+        }
+        return Array(Set(out)).sorted()
     }
 
     func enginesLeft(_ exe: String) -> Int {

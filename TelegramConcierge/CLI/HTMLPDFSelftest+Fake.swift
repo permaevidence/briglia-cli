@@ -63,6 +63,10 @@ enum FakeHeadlessShell {
         try? Data("\(getpid())".utf8).write(to: dir.appendingPathComponent("pid"))
         try? Data(args.joined(separator: " ").utf8).write(to: dir.appendingPathComponent("last-args"))
         try? Data(ProcessInfo.processInfo.environment.keys.sorted().joined(separator: "\n").utf8).write(to: dir.appendingPathComponent("last-env"))
+        if let fc = ProcessInfo.processInfo.environment["FONTCONFIG_FILE"] {
+            try? Data(fc.utf8).write(to: dir.appendingPathComponent("last-fontconfig"))
+            try? Data(contentsOf: URL(fileURLWithPath: fc)).write(to: dir.appendingPathComponent("last-fontconfig-text"))
+        }
         var out = "", isolated = false, page = ""
         for a in args {
             if a.hasPrefix("--print-to-pdf=") { out = String(a.dropFirst("--print-to-pdf=".count)) }

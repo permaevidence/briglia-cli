@@ -316,6 +316,18 @@ final class HTMLPDFHarness {
             #else
             let fc = env["FONTCONFIG_FILE"] == nil
             #endif
+            let packText = PackPinTable.compiled.pin("fonts")?.platform(.linuxX64)?.generated.first { $0.path == "fonts.conf" }?.text ?? ""
+            let absText = PackFontsConfig.absoluteText(packText: packText, fontsDir: "/s/fonts/4.1-g1")
+            let fdir = group.appendingPathComponent("fontsgen", isDirectory: true)
+            try FileManager.default.createDirectory(at: fdir, withIntermediateDirectories: true)
+            try Data(packText.utf8).write(to: fdir.appendingPathComponent("fonts.conf"))
+            let written = PackFontsConfig.write(packConf: fdir.appendingPathComponent("fonts.conf").path, into: group.appendingPathComponent("runfc"))
+            let writtenText = (try? String(contentsOfFile: written, encoding: .utf8)) ?? ""
+            check("HP34", "the Chromium consumers get the fonts pack's fonts.conf with its folder absolute (fontconfig 2.13.1 reads the relative <dir> against the current folder)",
+                  !packText.isEmpty && absText?.contains("<dir>/s/fonts/4.1-g1</dir>") == true && absText?.contains("prefix=\"relative\"") == false
+                  && absText?.replacingOccurrences(of: "<dir>/s/fonts/4.1-g1</dir>", with: PackFontsConfig.relativeDir) == packText
+                  && written.hasSuffix("runfc/fonts.conf") && writtenText.contains("<dir>\(fdir.path)</dir>")
+                  && PackFontsConfig.absoluteText(packText: "<fontconfig/>", fontsDir: "/x") == nil, written)
             check("HP33", "the child's environment is built, not inherited: no BRIGLIA_*, no proxy variables; FONTCONFIG_FILE on Linux",
                   env["BRIGLIA_SECRET_X"] == nil && env["HTTPS_PROXY"] == nil && env["TMPDIR"] == "/r/" && env["PATH"] == "/usr/bin:/bin" && fc, "\(env)")
         }
@@ -408,6 +420,19 @@ final class HTMLPDFHarness {
                   { if case .pdf = blink { return true }; return false }() && FakeHeadlessShell.lastArgs(chs).contains("--proxy-server"))
             let env = (try? String(contentsOf: chs.appendingPathComponent("last-env"), encoding: .utf8)) ?? ""
             check("HP50", "the engine's environment carries no BRIGLIA_* or proxy variable", !env.contains("BRIGLIA_") && !env.lowercased().contains("proxy"), env)
+            #if os(Linux)
+            let fgen = group.appendingPathComponent("fonts-g1", isDirectory: true)
+            try FileManager.default.createDirectory(at: fgen, withIntermediateDirectories: true)
+            let packText = PackPinTable.compiled.pin("fonts")?.platform(.linuxX64)?.generated.first { $0.path == "fonts.conf" }?.text ?? ""
+            try Data(packText.utf8).write(to: fgen.appendingPathComponent("fonts.conf"))
+            _ = HeadlessShellPDF.printPage(executable: exe, input: input, output: out("fc.pdf"), paper: "a4", fontsDir: fgen.path,
+                                           fontsConf: fgen.appendingPathComponent("fonts.conf").path)
+            let usedPath = (try? String(contentsOf: chs.appendingPathComponent("last-fontconfig"), encoding: .utf8)) ?? ""
+            let usedText = (try? String(contentsOf: chs.appendingPathComponent("last-fontconfig-text"), encoding: .utf8)) ?? ""
+            check("HP35", "Linux: the engine's FONTCONFIG_FILE is a run-folder copy naming the fonts folder absolutely, never the pack's relative file",
+                  usedPath.hasSuffix("/fonts.conf") && !usedPath.hasPrefix(fgen.path) && usedText.contains("<dir>\(fgen.path)</dir>")
+                  && !usedText.contains("prefix=\"relative\""), "\(usedPath)")
+            #endif
             #if os(macOS)
             let q = gen.appendingPathComponent("q")
             try FileManager.default.createDirectory(at: q, withIntermediateDirectories: true)
