@@ -504,6 +504,8 @@ extension PacksHarness {
                 let q2 = try runTool(py, ["-X", "dev", "-m", "pip", "install", "bar"])
                 let q3 = try runTool(py, ["-c", "x", "-m", "pip"])
                 let q4 = try runTool(py, ["-Ibm", "pip", "install", "bar"])
+                let q5 = try runTool(py, ["-m", "ensurepip", "--upgrade"])
+                let q6 = try runTool(py, ["-m", "ensurepip.__main__", "--upgrade"])
                 rebuilding?.release()
                 check("TV44", "while a rebuild holds the change lock, pip, `python3 -m pip` and `python3 --check-hash-based-pycs always -m pip` exit 75 with the reason; python3 still runs",
                       rebuilding != nil && p1.status == PackRun.exitInstalling && p1.err.contains("being moved") && p2.status == PackRun.exitInstalling
@@ -512,7 +514,7 @@ extension PacksHarness {
                 let units: [([String], Bool)] = [
                     (["-m", "pip"], true), (["-mpip"], true), (["-Ibm", "pip"], true), (["-Wignore", "-m", "pip"], true),
                     (["-W", "ignore", "-m", "pip"], true), (["-X", "dev", "-mpip"], true), (["--check-hash-based-pycs", "always", "-m", "pip"], true),
-                    (["-m", "ensurepip"], true), (["-m", "pip._internal.cli.main"], true), (["-m", "pip3"], true),
+                    (["-m", "ensurepip"], true), (["-m", "ensurepip.__main__", "--upgrade"], true), (["-m", "pip.__main__"], true), (["-m", "pip._internal.cli.main"], true), (["-m", "pip3"], true),
                     (["-Z", "-m", "json.tool"], true), (["--bogus", "tool.py"], true), (["-Iq", "-J"], true),
                     (["tool.py", "-m", "pip"], false), (["-c", "x", "-m", "pip"], false), (["-Ic", "x", "-m", "pip"], false),
                     (["-", "-m", "pip"], false), (["--", "-m", "pip"], false), (["-m", "pipx"], false), (["-m", "json.tool", "-m", "pip"], false),
@@ -521,8 +523,9 @@ extension PacksHarness {
                 let wrong = units.filter { PythonUserEnv.changesPackages("python3", $0.0) != $0.1 }.map { "\($0.0)" }
                 check("TV74", "interpreter options read like CPython's: only pip modules in interpreter position (or an unknown option) are a package change; a script's or -c code's `-m pip` arguments run normally during a rebuild",
                       wrong.isEmpty && q1.status == 0 && q1.out.contains("fakepy tool.py -m pip") && q3.status == 0 && q3.out.contains("fakepy -c x -m pip")
-                      && q2.status == PackRun.exitInstalling && q4.status == PackRun.exitInstalling,
-                      "\(wrong) q1=\(q1.status) q2=\(q2.status) q3=\(q3.status) q4=\(q4.status) \(q1.err) \(q3.err)")
+                      && q2.status == PackRun.exitInstalling && q4.status == PackRun.exitInstalling
+                      && q5.status == PackRun.exitInstalling && q6.status == PackRun.exitInstalling,
+                      "\(wrong) q1=\(q1.status) q2=\(q2.status) q3=\(q3.status) q4=\(q4.status) q5=\(q5.status) q6=\(q6.status) \(q1.err) \(q3.err)")
                 // A package change running (change lock shared): a rebuild does not start.
                 var fx2 = try pythonPin(server: s)
                 fx2.pin.version = "3.14.11"
@@ -665,6 +668,51 @@ extension PacksHarness {
                     try? FileManager.default.removeItem(at: sib)
                     check("TV75", "an empty sibling lib/python3.13 beside the real site-packages: the snapshot reads the same, non-empty layer status shows",
                           snap != nil && snap?.entries == layer && layer.contains { $0.name == "demo" }, "\(String(describing: snap?.entries)) \(layer)")
+                }
+                // Round 10: METADATA read through the end of its header block.
+                if let cur = withDataRoot(child, { PythonUserEnv.current() }), let sp = PythonUserEnv.sitePackages(cur.dir) {
+                    let big = sp.appendingPathComponent("bigdesc-2.0.dist-info", isDirectory: true)
+                    try FileManager.default.createDirectory(at: big, withIntermediateDirectories: true)
+                    try Data(("Metadata-Version: 2.1\nName: bigdesc\nVersion: 2.0\n\n" + String(repeating: "d", count: PythonUserEnv.metadataMax + 4096)).utf8)
+                        .write(to: big.appendingPathComponent("METADATA"))
+                    let s1 = withDataRoot(child) { PythonUserEnv.snapshot(cur) }
+                    let cut = sp.appendingPathComponent("cutpkg-1.23.dist-info", isDirectory: true)
+                    try FileManager.default.createDirectory(at: cut, withIntermediateDirectories: true)
+                    let head = "Metadata-Version: 2.1\nName: cutpkg\nX-Pad: "
+                    let tail = "\nVersion: 1.2"
+                    let pad = String(repeating: "p", count: PythonUserEnv.metadataMax - head.utf8.count - tail.utf8.count)
+                    try Data((head + pad + tail + "3\n\ndescription").utf8).write(to: cut.appendingPathComponent("METADATA"))
+                    let s2 = withDataRoot(child) { PythonUserEnv.snapshot(cur) }
+                    let lay2 = PythonUserEnv.layer(cur.dir)
+                    PacksFixture.forceRemove(big)
+                    PacksFixture.forceRemove(cut)
+                    check("TV76", "METADATA is read through the end of its headers: a long description after them is fine; headers cut by the read limit fail the snapshot (never cutpkg==1.2)",
+                          s1?.entries.contains { $0.line == "bigdesc==2.0" } == true && s2 == nil && !lay2.contains { $0.line == "cutpkg==1.2" },
+                          "\(String(describing: s1?.entries.map(\.line))) \(String(describing: s2)) \(lay2.map(\.line))")
+                    // A stray file named like a project folder is not a project.
+                    let ghost = sp.appendingPathComponent("ghost-1.0.dist-info")
+                    FileManager.default.createFile(atPath: ghost.path, contents: Data())
+                    let s3 = withDataRoot(child) { PythonUserEnv.snapshot(cur) }
+                    let lay3 = PythonUserEnv.layer(cur.dir)
+                    try? FileManager.default.removeItem(at: ghost)
+                    check("TV77", "a regular file named ghost-1.0.dist-info never becomes a requirement (snapshot and status)",
+                          s3 != nil && !(s3?.entries.contains { $0.name == "ghost" } ?? true) && !lay3.contains { $0.name == "ghost" },
+                          "\(String(describing: s3?.entries.map(\.line))) \(lay3.map(\.line))")
+                    // An unreadable change counter never reads as 0.
+                    if getuid() != 0 {
+                        _ = try runTool(pip, ["--version"])
+                        let gf = withDataRoot(child) { PythonUserEnv.generationFile(cur.id) }
+                        chmod(gf.path, 0o000)
+                        let s4 = withDataRoot(child) { PythonUserEnv.snapshot(cur) }
+                        let bump = try runTool(pip, ["--version"])
+                        chmod(gf.path, 0o600)
+                        let g4 = withDataRoot(child) { try? PythonUserEnv.generationChecked(cur.id) }
+                        check("TV78", "an unreadable change counter: the snapshot fails and a launcher pip run is refused; the counter is never restarted from 0",
+                              s4 == nil && bump.status == PackRun.exitInstalling && bump.err.contains("change counter") && (g4 ?? 0) >= 1,
+                              "\(String(describing: s4)) \(bump.status) \(bump.err) \(String(describing: g4))")
+                    } else {
+                        check("TV78", "an unreadable change counter (skipped: running as root)", true, "")
+                    }
                 }
                 // Round 8: a failure after the rename (the folder sync) keeps the new environment.
                 let (proc6, out6) = try startChild(["--op", "user-env-rebuild"], env: ["BRIGLIA_PACK_TEST_USER_ENV_FSYNC_FAIL": "1"])
