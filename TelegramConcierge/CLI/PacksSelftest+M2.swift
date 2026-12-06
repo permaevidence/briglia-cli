@@ -93,6 +93,40 @@ extension PacksHarness {
         mkdir -p "$here/lib/python3.14/__pycache__"
         : > "$here/lib/python3.14/__pycache__/os.cpython-314.pyc"
         exit 0 ;;
+      "-I -S -c")
+        # The package listing (M2b round 12): what importlib.metadata reports, for the fixtures.
+        env="$5"; out="$6"; lib="$env/lib"; sp=""; n=0
+        if [ -e "$lib" ]; then
+          ls "$lib" > /dev/null || exit 3
+          for d in "$lib"/python3.*; do
+            [ -e "$d" ] || continue
+            [ -x "$d" ] || { echo "PermissionError: $d" >&2; exit 3; }
+            if [ -d "$d/site-packages" ]; then sp="$d/site-packages"; n=$((n+1)); fi
+          done
+        fi
+        [ $n -gt 1 ] && { echo "more than one site-packages" >&2; exit 4; }
+        {
+          printf '{"dists": ['
+          first=1
+          if [ -n "$sp" ]; then
+            ls "$sp" > /dev/null || exit 3
+            for di in "$sp"/*.dist-info; do
+              [ -e "$di" ] || continue
+              [ -d "$di" ] || { echo "not a project folder: $di" >&2; exit 5; }
+              if [ -e "$di/METADATA" ] && [ ! -r "$di/METADATA" ]; then echo "PermissionError: $di/METADATA" >&2; exit 3; fi
+              name=$(sed -n '/^$/q; s/^Name: //p' "$di/METADATA" 2>/dev/null | head -n 1)
+              ver=$(sed -n '/^$/q; s/^Version: //p' "$di/METADATA" 2>/dev/null | head -n 1)
+              if [ -z "$name" ] || [ -z "$ver" ]; then echo "no name or version in the metadata of $di" >&2; exit 6; fi
+              du=null
+              if [ -e "$di/direct_url.json" ]; then du=$(cat "$di/direct_url.json") || exit 3; fi
+              [ $first = 1 ] || printf ', '
+              first=0
+              printf '{"name": "%s", "version": "%s", "path": "%s", "direct_url": %s}' "$name" "$ver" "$di" "$du"
+            done
+          fi
+          printf '], "site_packages": "%s"}' "$sp"
+        } > "$out" || exit 3
+        exit 0 ;;
       "-I -c"*)
         echo "briglia-python 3.14.10"; echo briglia-stdlib-ok; echo briglia-probe-ok
         exit 0 ;;

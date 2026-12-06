@@ -236,31 +236,29 @@ extension PacksHarness {
             let rel = PythonUserEnv.isBrigliaSkillRun(["audit_pdf.py"], skillsRoot: root, cwd: skills.appendingPathComponent("pdf").path)
             check("TV1", "routing: only a script inside Briglia's BundledSkills (real path, after interpreter options) runs the bare pack",
                   bad.isEmpty && rel, "\(bad) rel=\(rel)")
-            // The user layer is read from the env's dist-info, without Python.
-            let env = group.appendingPathComponent("env", isDirectory: true)
-            let sp = env.appendingPathComponent("lib/python3.14/site-packages", isDirectory: true)
-            func dist(_ dir: String, _ meta: String?, direct: String? = nil) throws {
-                let d = sp.appendingPathComponent(dir, isDirectory: true)
-                try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
-                if let meta { try Data(meta.utf8).write(to: d.appendingPathComponent("METADATA")) }
-                if let direct { try Data(direct.utf8).write(to: d.appendingPathComponent("direct_url.json")) }
+            // Round 12: requirements come from Python's own metadata reader; a
+            // recorded source pip cannot install again exactly is named, not guessed.
+            func req(_ d: Any?) -> String {
+                switch PythonUserEnv.requirement(name: "demo", version: "1.0", direct: d) {
+                case .success(let l): return l
+                case .failure(let f): return "NO: " + f.reason
+                }
             }
-            try dist("Requests-2.32.0.dist-info", "Metadata-Version: 2.1\nName: Requests\nVersion: 2.32.0\n\nbody Name: x\n")
-            try dist("tiny_pkg-0.1.dist-info", nil)
-            try dist("mylib-1.0.dist-info", "Name: mylib\nVersion: 1.0\n\n", direct: #"{"url":"file:///w/mylib","dir_info":{"editable":true}}"#)
-            try dist("gitpkg-2.0.dist-info", "Name: gitpkg\nVersion: 2.0\n\n", direct: #"{"url":"https://example.invalid/gitpkg.zip"}"#)
-            // Round 1, R4: VCS (scheme, commit, subdirectory), archive subdirectory, local folder subdirectory.
-            try dist("demo-1.0.dist-info", "Name: demo\nVersion: 1.0\n\n",
-                     direct: #"{"url":"https://example.invalid/repo.git","vcs_info":{"vcs":"git","commit_id":"0123456789012345678901234567890123456789"},"subdirectory":"python"}"#)
-            try dist("arch-2.0.dist-info", "Name: arch\nVersion: 2.0\n\n", direct: #"{"url":"https://example.invalid/a.zip","archive_info":{},"subdirectory":"pkg"}"#)
-            try dist("localpkg-0.3.dist-info", "Name: localpkg\nVersion: 0.3\n\n", direct: #"{"url":"file:///w/repo","dir_info":{},"subdirectory":"sub"}"#)
-            try FileManager.default.createDirectory(at: sp.appendingPathComponent("requests"), withIntermediateDirectories: true)
-            let layer = PythonUserEnv.userLayer(env)
-            check("TV2", "user layer: name==version from METADATA (or the folder name), `-e` for editable installs, `name @ url` for direct URLs",
-                  layer == ["arch @ https://example.invalid/a.zip#subdirectory=pkg",
-                            "demo @ git+https://example.invalid/repo.git@0123456789012345678901234567890123456789#subdirectory=python",
-                            "gitpkg @ https://example.invalid/gitpkg.zip", "localpkg @ file:///w/repo/sub", "-e file:///w/mylib",
-                            "Requests==2.32.0", "tiny_pkg==0.1"], "\(layer)")
+            func obj(_ j: String) -> Any? { try? JSONSerialization.jsonObject(with: Data(j.utf8)) }
+            let reqCases: [(Any?, String)] = [
+                (nil, "demo==1.0"), (NSNull(), "demo==1.0"),
+                (obj(#"{"url":"https://example.invalid/gitpkg.zip","archive_info":{}}"#), "demo @ https://example.invalid/gitpkg.zip"),
+                (obj(#"{"url":"file:///w/repo","dir_info":{}}"#), "demo @ file:///w/repo"),
+                (obj(#"{"url":"https://example.invalid/repo.git","vcs_info":{"vcs":"git","commit_id":"0123456789abcdef0123456789abcdef01234567"}}"#),
+                 "demo @ git+https://example.invalid/repo.git@0123456789abcdef0123456789abcdef01234567"),
+                (obj(#"{"url":"file:///w/mylib","dir_info":{"editable":true}}"#), "NO: an editable install"),
+                (obj(#"{"url":"https://example.invalid/a.zip","archive_info":{},"subdirectory":"pkg"}"#), "NO: installed from a subdirectory"),
+                (obj(#"{"url":"https://example.invalid/repo.git","vcs_info":{"vcs":"git"}}"#), "NO: installed from version control without a recorded commit"),
+                (obj(#"{"url":"x y"}"#), "NO: its recorded source cannot be read"), (obj(#"[1]"#), "NO: its recorded source cannot be read"),
+            ]
+            let reqBad = reqCases.enumerated().filter { req($0.element.0) != $0.element.1 }.map { "\($0.offset): \(req($0.element.0))" }
+            check("TV2", "requirements: name==version, `name @ url` for an archive or folder, `name @ vcs+url@commit`; editable, subdirectory, VCS without commit and unusable sources are refused by name",
+                  reqBad.isEmpty, "\(reqBad)")
             check("TV3", "env IDs: e<N> only", PythonUserEnv.validID("e1") && PythonUserEnv.validID("e42") && !PythonUserEnv.validID("e")
                   && !PythonUserEnv.validID("x1") && !PythonUserEnv.validID("e1/..") && !PythonUserEnv.validID("e-1"))
             check("TV4", "notice names: at most five, then a count",
@@ -579,13 +577,13 @@ extension PacksHarness {
                 _ = try install(PythonPack.id)
                 let gate3 = group.appendingPathComponent("switch-gate3").path
                 let before3 = withDataRoot(child) { PythonUserEnv.current() }
-                let meta0 = before3.flatMap { e in withDataRoot(child) { PythonUserEnv.snapshot(e)?.meta } }
+                let meta0 = before3.flatMap { e in withDataRoot(child) { try? PythonUserEnv.snapshot(e, python: e.python).get().listing } }
                 let (proc3, out3) = try startChild(["--op", "user-env-rebuild"], env: ["BRIGLIA_PACK_TEST_PAUSE": "user-env-before-switch:\(gate3)"])
                 let reached3 = waitFor(30) { FileManager.default.fileExists(atPath: gate3 + ".reached") }
                 // The retry pauses at the same point again: it recreates `.reached`.
                 try? FileManager.default.removeItem(atPath: gate3 + ".reached")
                 let genOnly = try runTool(pip, ["--version"])
-                let meta1 = before3.flatMap { e in withDataRoot(child) { PythonUserEnv.snapshot(e)?.meta } }
+                let meta1 = before3.flatMap { e in withDataRoot(child) { try? PythonUserEnv.snapshot(e, python: e.python).get().listing } }
                 // The retry pauses again at the same point: let it through.
                 FileManager.default.createFile(atPath: gate3, contents: Data())
                 let res3 = childResult(proc3, out3)
@@ -660,66 +658,58 @@ extension PacksHarness {
                     check("TV71a", "a package listing that cannot be read completely (skipped: running as root, where permissions do not block reading)", true, "")
                 }
                 // Round 9: an empty sibling `lib/python3.*` does not hide the real site-packages.
+                func snapOf(_ e: PythonUserEnv.Env) -> Result<PythonUserEnv.Snapshot, PythonUserEnv.ListFailure> {
+                    withDataRoot(child) { PythonUserEnv.snapshot(e, python: e.python) }
+                }
+                func refusal(_ r: Result<PythonUserEnv.Snapshot, PythonUserEnv.ListFailure>) -> String? {
+                    if case .failure(let f) = r { return f.reason }
+                    return nil
+                }
                 if let cur = withDataRoot(child, { PythonUserEnv.current() }) {
                     let sib = cur.dir.appendingPathComponent("lib/python3.13", isDirectory: true)
                     try FileManager.default.createDirectory(at: sib, withIntermediateDirectories: true)
-                    let snap = withDataRoot(child) { PythonUserEnv.snapshot(cur) }
+                    let snap = try? snapOf(cur).get()
                     let layer = PythonUserEnv.layer(cur.dir)
                     try? FileManager.default.removeItem(at: sib)
-                    check("TV75", "an empty sibling lib/python3.13 beside the real site-packages: the snapshot reads the same, non-empty layer status shows",
-                          snap != nil && snap?.entries == layer && layer.contains { $0.name == "demo" }, "\(String(describing: snap?.entries)) \(layer)")
+                    check("TV75", "an empty sibling lib/python3.13 beside the real site-packages: the listing reads the same, non-empty layer status shows",
+                          snap != nil && snap?.listing.entries == layer && layer.contains { $0.name == "demo" }, "\(String(describing: snap?.listing.entries)) \(layer)")
                 }
-                // Round 10: METADATA read through the end of its header block.
+                // Round 12: states the environment's own metadata reader reports as
+                // incomplete or inconsistent are refused cleanly, by name.
                 if let cur = withDataRoot(child, { PythonUserEnv.current() }), let sp = PythonUserEnv.sitePackages(cur.dir) {
-                    let big = sp.appendingPathComponent("bigdesc-2.0.dist-info", isDirectory: true)
-                    try FileManager.default.createDirectory(at: big, withIntermediateDirectories: true)
-                    try Data(("Metadata-Version: 2.1\nName: bigdesc\nVersion: 2.0\n\n" + String(repeating: "d", count: PythonUserEnv.metadataMax + 4096)).utf8)
-                        .write(to: big.appendingPathComponent("METADATA"))
-                    let s1 = withDataRoot(child) { PythonUserEnv.snapshot(cur) }
-                    let cut = sp.appendingPathComponent("cutpkg-1.23.dist-info", isDirectory: true)
-                    try FileManager.default.createDirectory(at: cut, withIntermediateDirectories: true)
-                    let head = "Metadata-Version: 2.1\nName: cutpkg\nX-Pad: "
-                    let tail = "\nVersion: 1.2"
-                    let pad = String(repeating: "p", count: PythonUserEnv.metadataMax - head.utf8.count - tail.utf8.count)
-                    try Data((head + pad + tail + "3\n\ndescription").utf8).write(to: cut.appendingPathComponent("METADATA"))
-                    let s2 = withDataRoot(child) { PythonUserEnv.snapshot(cur) }
-                    let lay2 = PythonUserEnv.layer(cur.dir)
-                    PacksFixture.forceRemove(cut)
-                    // Round 11: a header line whose LF is the window's last byte is
-                    // not the blank line; CRLF headers end at their CRLF blank line.
-                    try FileManager.default.createDirectory(at: cut, withIntermediateDirectories: true)
-                    let head5 = "Name: cutpkg\nX-Pad: "
-                    let pad5 = String(repeating: "p", count: PythonUserEnv.metadataMax - head5.utf8.count - 1)
-                    try Data((head5 + pad5 + "\nVersion: 1.23\n\ndescription").utf8).write(to: cut.appendingPathComponent("METADATA"))
-                    let s5 = withDataRoot(child) { PythonUserEnv.snapshot(cur) }
-                    PacksFixture.forceRemove(cut)
-                    try Data(("Metadata-Version: 2.1\r\nName: bigdesc\r\nVersion: 2.0\r\n\r\n" + String(repeating: "d", count: PythonUserEnv.metadataMax + 4096)).utf8)
-                        .write(to: big.appendingPathComponent("METADATA"))
-                    let s6 = withDataRoot(child) { PythonUserEnv.snapshot(cur) }
-                    PacksFixture.forceRemove(big)
-                    check("TV76", "METADATA is read through the end of its headers (LF or CRLF): a long description after them is fine; headers cut by the read limit, even right after a newline, fail the snapshot",
-                          s1?.entries.contains { $0.line == "bigdesc==2.0" } == true && s2 == nil && !lay2.contains { $0.line == "cutpkg==1.2" }
-                          && s5 == nil && s6?.entries.contains { $0.line == "bigdesc==2.0" } == true,
-                          "\(String(describing: s1?.entries.map(\.line))) \(String(describing: s2)) \(lay2.map(\.line)) s5=\(String(describing: s5?.entries.map(\.line))) s6=\(String(describing: s6?.entries.map(\.line)))")
-                    // Round 11: two metadata folders for one project fail the snapshot.
+                    // A project folder without its METADATA (a pip interrupted mid-install).
+                    let half = sp.appendingPathComponent("halfdone-1.0.dist-info", isDirectory: true)
+                    try FileManager.default.createDirectory(at: half, withIntermediateDirectories: true)
+                    let s1 = snapOf(cur)
+                    let r1 = withDataRoot(child) { PythonUserEnv.rebuild(table: table, force: true) }
+                    let still1 = withDataRoot(child) { PythonUserEnv.current()?.id }
+                    PacksFixture.forceRemove(half)
+                    check("TV76", "a project folder without METADATA (an interrupted install): the listing fails naming it, the rebuild fails and `current` stays",
+                          refusal(s1)?.contains("halfdone") == true && { if case .failed(let w) = r1 { return w.contains("halfdone") }; return false }() && still1 == cur.id,
+                          "\(s1) \(r1)")
+                    // Two metadata folders for one project.
                     try distInfo(cur.dir, "twin", "1.0")
                     try distInfo(cur.dir, "twin", "2.0")
-                    let s7 = withDataRoot(child) { PythonUserEnv.snapshot(cur) }
+                    let s7 = snapOf(cur)
                     PacksFixture.forceRemove(sp.appendingPathComponent("twin-1.0.dist-info"))
                     PacksFixture.forceRemove(sp.appendingPathComponent("twin-2.0.dist-info"))
-                    check("TV79", "two metadata folders for one project (twin 1.0 and 2.0): the snapshot fails instead of choosing one", s7 == nil,
-                          "\(String(describing: s7?.entries.map(\.line)))")
-                    // Round 11: a recorded subdirectory is never dropped.
+                    check("TV79", "two metadata folders for one project (twin 1.0 and 2.0): the listing fails naming it instead of choosing one",
+                          refusal(s7)?.contains("twin") == true, "\(s7)")
+                    // Sources pip cannot install again exactly: named, never guessed.
                     try distInfo(cur.dir, "subpkg", "1.0", direct: #"{"url":"file:///w/repo","dir_info":{},"subdirectory":"packages/core"}"#)
-                    let s8 = withDataRoot(child) { PythonUserEnv.snapshot(cur) }
-                    try Data(#"{"url":"file:///w/repo","dir_info":{},"subdirectory":"packages/R&D"}"#.utf8)
-                        .write(to: sp.appendingPathComponent("subpkg-1.0.dist-info/direct_url.json"))
-                    let s9 = withDataRoot(child) { PythonUserEnv.snapshot(cur) }
+                    try distInfo(cur.dir, "edpkg", "1.0", direct: #"{"url":"file:///w/ed","dir_info":{"editable":true}}"#)
+                    let s8 = try? snapOf(cur).get()
+                    let r8 = withDataRoot(child) { PythonUserEnv.rebuild(table: table, force: true) }
+                    let still8 = withDataRoot(child) { PythonUserEnv.current()?.id }
                     PacksFixture.forceRemove(sp.appendingPathComponent("subpkg-1.0.dist-info"))
-                    check("TV80", "a direct install's subdirectory is kept (packages/core); one that cannot be written into the requirement (packages/R&D) fails the snapshot",
-                          s8?.entries.contains { $0.line == "subpkg @ file:///w/repo/packages/core" } == true && s9 == nil,
-                          "\(String(describing: s8?.entries.map(\.line))) \(String(describing: s9?.entries.map(\.line)))")
-                    // Round 11: the counter must end within its limit, and its increment cannot overflow.
+                    PacksFixture.forceRemove(sp.appendingPathComponent("edpkg-1.0.dist-info"))
+                    check("TV80", "an editable install and one from a subdirectory are not requirements; the listing names them, and the rebuild keeps the environment naming them as not reinstalled",
+                          s8 != nil && !(s8?.listing.entries.contains { $0.name == "subpkg" || $0.name == "edpkg" } ?? true)
+                          && s8?.listing.unreproducible == ["edpkg (an editable install)", "subpkg (installed from a subdirectory)"]
+                          && { if case .keptOld(let f) = r8 { return f.contains("edpkg (an editable install)") && f.contains("subpkg (installed from a subdirectory)") }; return false }()
+                          && still8 == cur.id,
+                          "\(String(describing: s8?.listing)) \(r8)")
+                    // The counter must end within its limit, and its increment cannot overflow.
                     let gfile = withDataRoot(child) { PythonUserEnv.generationFile(cur.id) }
                     let saved = FileManager.default.contents(atPath: gfile.path)
                     try Data(("1" + String(repeating: " ", count: 16 * 1024) + "x").utf8).write(to: gfile)
@@ -730,27 +720,25 @@ extension PacksHarness {
                     if let saved { try saved.write(to: gfile) } else { try? FileManager.default.removeItem(at: gfile) }
                     check("TV81", "a counter that does not end within its limit is unreadable (never a prefix); an increment at the largest value fails instead of trapping",
                           padded == nil && !atMax && stillMax == Int.max, "\(String(describing: padded)) \(atMax) \(String(describing: stillMax))")
-                    // A stray file named like a project folder is not a project.
+                    // A stray file named like a project folder.
                     let ghost = sp.appendingPathComponent("ghost-1.0.dist-info")
                     FileManager.default.createFile(atPath: ghost.path, contents: Data())
-                    let s3 = withDataRoot(child) { PythonUserEnv.snapshot(cur) }
-                    let lay3 = PythonUserEnv.layer(cur.dir)
+                    let s3 = snapOf(cur)
                     try? FileManager.default.removeItem(at: ghost)
-                    check("TV77", "a regular file named ghost-1.0.dist-info never becomes a requirement (snapshot and status)",
-                          s3 != nil && !(s3?.entries.contains { $0.name == "ghost" } ?? true) && !lay3.contains { $0.name == "ghost" },
-                          "\(String(describing: s3?.entries.map(\.line))) \(lay3.map(\.line))")
+                    check("TV77", "a regular file named ghost-1.0.dist-info: the listing fails naming it (never a requirement)",
+                          refusal(s3)?.contains("ghost") == true, "\(s3)")
                     // An unreadable change counter never reads as 0.
                     if getuid() != 0 {
                         _ = try runTool(pip, ["--version"])
                         let gf = withDataRoot(child) { PythonUserEnv.generationFile(cur.id) }
                         chmod(gf.path, 0o000)
-                        let s4 = withDataRoot(child) { PythonUserEnv.snapshot(cur) }
+                        let s4 = snapOf(cur)
                         let bump = try runTool(pip, ["--version"])
                         chmod(gf.path, 0o600)
                         let g4 = withDataRoot(child) { try? PythonUserEnv.generationChecked(cur.id) }
                         check("TV78", "an unreadable change counter: the snapshot fails and a launcher pip run is refused; the counter is never restarted from 0",
-                              s4 == nil && bump.status == PackRun.exitInstalling && bump.err.contains("change counter") && (g4 ?? 0) >= 1,
-                              "\(String(describing: s4)) \(bump.status) \(bump.err) \(String(describing: g4))")
+                              refusal(s4)?.contains("change counter") == true && bump.status == PackRun.exitInstalling && bump.err.contains("change counter") && (g4 ?? 0) >= 1,
+                              "\(s4) \(bump.status) \(bump.err) \(String(describing: g4))")
                     } else {
                         check("TV78", "an unreadable change counter (skipped: running as root)", true, "")
                     }
