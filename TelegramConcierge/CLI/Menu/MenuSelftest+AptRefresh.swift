@@ -373,9 +373,15 @@ extension MenuSelftestContext {
         #else
         if ToolchainService.brewPath() != nil {
             // Without Briglia's pandoc and LibreOffice (another pin table): the
-            // Homebrew jobs as before. With them (toolchain M5b): neither.
+            // Homebrew jobs as before. With them (toolchain M5b): the pandoc
+            // pack job only, no Homebrew. Hermetic: the planner runs against
+            // its own empty pack store, whatever the lab's store holds.
             let st = ToolchainService.DesktopStatus(doctorRan: true, missing: ["pandoc"], libreOffice: false, mandatoryMissing: ["pandoc"])
             let savedApplies = QuickSetupEnvironment.packApplies, savedOffice = QuickSetupEnvironment.officeFromBriglia
+            let savedRoot = PackStorePaths.rootOverride
+            let emptyStore = FileManager.default.temporaryDirectory.appendingPathComponent("briglia-aptrefresh-store-" + UUID().uuidString, isDirectory: true)
+            try? FileManager.default.createDirectory(at: emptyStore, withIntermediateDirectories: true)
+            PackStorePaths.rootOverride = emptyStore
             QuickSetupEnvironment.packApplies = { _ in false }
             QuickSetupEnvironment.officeFromBriglia = { false }
             let jobs = QuickSetupEnvironment.defaultToolchainJobs(st)
@@ -383,9 +389,17 @@ extension MenuSelftestContext {
             QuickSetupEnvironment.officeFromBriglia = { true }
             let withPacks = QuickSetupEnvironment.defaultToolchainJobs(st)
             QuickSetupEnvironment.packApplies = savedApplies; QuickSetupEnvironment.officeFromBriglia = savedOffice
+            PackStorePaths.rootOverride = savedRoot
+            try? FileManager.default.removeItem(at: emptyStore)
             check("apt refresh: macOS unchanged — brew jobs only, nothing best effort, no update step",
                   jobs.map(\.label) == ["brew install pandoc", "brew install --cask libreoffice"] && !jobs.contains { $0.bestEffort }
-                  && withPacks.isEmpty, "\(jobs.map(\.label)) \(withPacks.map(\.label))")
+                  && !jobs.contains { $0.label.hasSuffix(" update") || $0.command.last == "update" },
+                  "\(jobs.map(\.label))")
+            check("apt refresh: macOS with Briglia's pandoc and Office — the pandoc pack job only, no brew, nothing best effort, no update step",
+                  withPacks.map(\.label) == ["briglia toolchain install pandoc"]
+                  && withPacks.first?.command.suffix(3) == ["toolchain", "install", "pandoc"]
+                  && !withPacks.contains { $0.bestEffort || $0.label.hasPrefix("brew ") || $0.command.last == "update" },
+                  "\(withPacks.map(\.label)) \(withPacks.map(\.command))")
         } else {
             check("apt refresh: Homebrew on this Mac (row skipped otherwise)", true)
         }
