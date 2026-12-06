@@ -190,6 +190,7 @@ final class PacksHarness {
         runM1c()
         runM2()
         runM3()
+        runM5b()
     }
 
     // MARK: Children (cross-process and crash cases)
@@ -369,6 +370,8 @@ enum PacksSelftestOps {
             m3Parent(pack ?? "")
         case "m3-child":
             m3Child(pack ?? "")
+        case let o where o.hasPrefix("m5b-"):
+            m5bOp(o, pack ?? "")
         case "hold-use":
             guard case .admitted(let lease) = PackStore.admit(pack ?? "", table: table) else { print("NOT-ADMITTED"); throw ExitCode(5) }
             print("READY"); fflush(stdout)
