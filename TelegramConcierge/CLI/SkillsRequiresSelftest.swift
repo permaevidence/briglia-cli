@@ -825,7 +825,9 @@ final class SkillsRequiresHarness: @unchecked Sendable {
                 && lo(lacking)?.state?.contains("missing system libraries (libcups.so.2)") == true && lo(lacking)?.state?.contains("sudo apt-get install -y libcups2") == true
                 && lo(lacking)?.firstUse == true && !lacking.present.contains { $0.name == OfficePack.id }
                 && lo(firstLacking)?.state == nil && lo(firstLacking)?.impact.contains("will also need system libraries") == true
-                && !distro && ToolchainService.displayName(for: lo(first)!) != "libreoffice",
+                && !distro
+                // The display name follows this host's pins (on a Mac LibreOffice is the app, not a pack).
+                && (PackPinTable.compiled.platform == .macosArm64 || ToolchainService.displayName(for: lo(first)!) != "libreoffice"),
               "\(lo(first).map { "\($0)" } ?? "nil") | \(lo(lacking).map { "\($0)" } ?? "nil")")
         ToolchainService.requirementSkillsForTesting = skills
     }
