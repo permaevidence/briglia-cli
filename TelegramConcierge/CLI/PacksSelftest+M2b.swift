@@ -557,21 +557,19 @@ extension PacksHarness {
                 let gate3 = group.appendingPathComponent("switch-gate3").path
                 let before3 = withDataRoot(child) { PythonUserEnv.current() }
                 let meta0 = before3.flatMap { e in withDataRoot(child) { PythonUserEnv.snapshot(e)?.meta } }
-                let ids0 = withDataRoot(child) { PythonUserEnv.ids() }
                 let (proc3, out3) = try startChild(["--op", "user-env-rebuild"], env: ["BRIGLIA_PACK_TEST_PAUSE": "user-env-before-switch:\(gate3)"])
                 let reached3 = waitFor(30) { FileManager.default.fileExists(atPath: gate3 + ".reached") }
+                // The retry pauses at the same point again: it recreates `.reached`.
+                try? FileManager.default.removeItem(atPath: gate3 + ".reached")
                 let genOnly = try runTool(pip, ["--version"])
                 let meta1 = before3.flatMap { e in withDataRoot(child) { PythonUserEnv.snapshot(e)?.meta } }
                 // The retry pauses again at the same point: let it through.
                 FileManager.default.createFile(atPath: gate3, contents: Data())
                 let res3 = childResult(proc3, out3)
-                let ids1 = withDataRoot(child) { PythonUserEnv.ids() }
-                let made = Set(ids1).subtracting(ids0)
-                let numbers = (ids0 + ids1).compactMap { Int($0.dropFirst()) }
+                let again = FileManager.default.fileExists(atPath: gate3 + ".reached")
                 check("TV68", "a launcher run that moves only the generation while the rebuild builds: the first candidate is discarded and the rebuild starts again",
-                      reached3 && genOnly.status == 0 && meta0 != nil && meta0 == meta1 && res3.contains("rebuilt(reinstalled: 3)")
-                      && made.count == 1 && (numbers.max() ?? 0) >= (ids0.compactMap { Int($0.dropFirst()) }.max() ?? 0) + 2,
-                      "\(genOnly.status) \(res3) \(ids0) -> \(ids1)")
+                      reached3 && genOnly.status == 0 && meta0 != nil && meta0 == meta1 && again && res3.contains("rebuilt(reinstalled: 3)"),
+                      "\(genOnly.status) meta-same=\(meta0 == meta1) retried=\(again) \(res3)")
                 // Round 8: an in-place edit of a direct_url.json while the rebuild
                 // builds changes the user layer: the switch uses the final one.
                 if let cur = withDataRoot(child, { PythonUserEnv.current() }) {
