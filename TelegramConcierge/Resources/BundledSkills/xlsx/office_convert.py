@@ -25,7 +25,8 @@ from pathlib import Path
 # script never starts LibreOffice itself. While a conversion runs, SIGTERM,
 # SIGINT and SIGHUP are passed to `__office-convert` (which stops its
 # LibreOffice and cleans up) and no further attempt starts; the previous
-# handlers are restored when the conversion ends. `stop_on_signal()` turns
+# handlers are restored when the conversion ends, before the outcome is
+# decided. `stop_on_signal()` turns
 # these signals into OfficeCancelled for work that follows (page rendering).
 
 INSTALL_WAIT_SECONDS = 100
@@ -97,18 +98,21 @@ def office_convert(source, target, fmt):
             }
             if answer.get("error") != "engine_installing" or _office_state["stopped"]:
                 break
-            pause_until = time.monotonic() + INSTALL_POLL_SECONDS
+            pause_until = min(time.monotonic() + INSTALL_POLL_SECONDS, deadline)
             while not _office_state["stopped"] and time.monotonic() < pause_until:
                 time.sleep(0.1)
-            if time.monotonic() > deadline:   # checked right before another attempt
+            if time.monotonic() >= deadline:  # checked right before another attempt
                 break
-        if _office_state["stopped"]:
-            sig = _office_state["stopped"]
-            return 128 + sig, {"ok": False, "error": "cancelled", "detail": f"stopped by signal {sig}"}
-        return code, answer
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
+    # Decided only once the previous handlers are back: a signal that reached
+    # _office_signal at any point is seen here; a later one is the caller's.
+    if _office_state["stopped"]:
+        sig = _office_state["stopped"]
+        return 128 + sig, {"ok": False, "error": "cancelled", "detail": f"stopped by signal {sig}"}
+    return code, answer
+
 
 class OfficeCancelled(BaseException):
     """Raised inside `stop_on_signal()` when TERM, INT or HUP arrives."""

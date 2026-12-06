@@ -96,6 +96,32 @@ if os.environ.get("T_SIGNAL_IN_POPEN"):
             _tm.sleep(0.8)             # the child is up (and records signals)
             os.kill(os.getpid(), _sg.SIGTERM)
     _sp.Popen = _LatePopen
+if os.environ.get("T_SIGNAL_BEFORE_RESTORE"):
+    # Deterministic "a signal at the conversion-to-rendering handoff": SIGTERM
+    # right before the first handler restoration after the conversion.
+    import signal as _sg2
+    _real_signal, _st = _sg2.signal, {"armed": False, "fired": False}
+    def _hooked_signal(sig, handler):
+        if getattr(handler, "__name__", "") == "_office_signal":
+            _st["armed"] = True
+        elif _st["armed"] and not _st["fired"]:
+            _st["fired"] = True
+            os.kill(os.getpid(), _sg2.SIGTERM)
+        return _real_signal(sig, handler)
+    _sg2.signal = _hooked_signal
+if os.environ.get("T_SIGNAL_IN_COPY"):
+    # Deterministic "a signal while the kept PDF is being copied": half the
+    # bytes written, then SIGTERM.
+    import shutil as _sh, signal as _sg3
+    def _half_copy(src, dst, *a, **k):
+        data = open(src, "rb").read()
+        with open(dst, "wb") as f:
+            f.write(data[:len(data) // 2])
+            f.flush()
+            os.kill(os.getpid(), _sg3.SIGTERM)
+            f.write(data[len(data) // 2:])
+        return dst
+    _sh.copyfile = _half_copy
 if os.environ.get("T_CLOCK_JUMP"):
     # Deterministic "the process resumed late": after the first sleep the
     # monotonic clock is T_CLOCK_JUMP seconds further on.
@@ -270,8 +296,11 @@ def render_pdf_tests(w):
     check("RP18", "SIGTERM between attempts: no further attempt, previous PDF kept, no temporary file, exit 143",
           rc == 143 and len(calls) == 1 and open(out, "rb").read() == b"OLD" and not left and jload(so).get("error") == "cancelled",
           (rc, len(calls), so[-200:], left))
-    rc, so, se, calls = w.run(rp, [html, out], mode="installing:1000", wait=(1.0, 0.8), timeout=30)
-    check("RP19", "no attempt starts past the deadline (1 s wait, 0.8 s pause → 2 attempts)", rc == 1 and len(calls) == 2, (rc, len(calls)))
+    t0 = time.time()
+    rc, so, se, calls = w.run(rp, [html, out], mode="installing:1000", wait=(2.0, 1.8), timeout=30)
+    took = time.time() - t0
+    check("RP19", "no attempt starts past the deadline, and the last pause ends at it (2 s wait, 1.8 s pause → 2 attempts, < 3.2 s)",
+          rc == 1 and len(calls) == 2 and took < 3.2, (rc, len(calls), round(took, 2)))
     rc, so, se, calls = w.run(rp, [html, out], mode="installing:1000", env_extra={"T_CLOCK_JUMP": "200"}, timeout=30)
     check("RP20", "resumed past the deadline during the pause: no further attempt, the last engine_installing answer stands",
           rc == 1 and len(calls) == 1 and jload(so).get("error") == "engine_installing", (rc, len(calls), so[-200:]))
@@ -322,13 +351,16 @@ def doc_tests(w):
         with open(many, "wb") as f:
             f.write(fx.doc([(b"/MediaBox [0 0 612 792]", fx.boxes_content(fx.BOXES))] * 40))
         qa = os.path.join(w.tmp, "sigqa3")
+        os.makedirs(qa, exist_ok=True)
+        with open(os.path.join(qa, "contact_sheet.png"), "wb") as f:
+            f.write(b"EARLIER SHEET")
         tmpdir = os.path.join(w.tmp, "rd8tmp")
         os.makedirs(tmpdir, exist_ok=True)
         saved = w.pdf
         w.pdf = many
         os.environ["TMPDIR"], old_tmp = tmpdir, os.environ.get("TMPDIR")
         try:
-            rc, so, se, calls = popen_between_attempts(w, rd, [os.path.join(w.tmp, f"t.{skill}"), "--out-dir", qa, "--sheet", "--dpi", "200"],
+            rc, so, se, calls = popen_between_attempts(w, rd, [os.path.join(w.tmp, f"t.{skill}"), "--out-dir", qa, "--dpi", "200"],
                                                        mode="ok", wait_for=os.path.join(qa, "page-01.png"))
         finally:
             w.pdf = saved
@@ -337,8 +369,29 @@ def doc_tests(w):
             else:
                 os.environ["TMPDIR"] = old_tmp
         left = sorted(os.listdir(qa)) if os.path.isdir(qa) else []
+        left = [n for n in left if n != "contact_sheet.png"]
         check("RD8", "render_doc_pages.py: SIGTERM while pages render → exit 143, cancelled, no pages or sheet left, temporary folder gone",
               rc == 143 and jload(so).get("error") == "cancelled" and not left and not os.listdir(tmpdir), (rc, so[-200:], left, os.listdir(tmpdir)))
+        check("RD8b", "…and an earlier contact sheet in that folder (no --sheet this run) is left alone",
+              os.path.isfile(os.path.join(qa, "contact_sheet.png")) and open(os.path.join(qa, "contact_sheet.png"), "rb").read() == b"EARLIER SHEET")
+        # Cancelled half-way through copying the kept PDF: no partial PDF is left.
+        qa2 = os.path.join(w.tmp, "sigqa4")
+        rc, so, se, calls = w.run(rd, [os.path.join(w.tmp, f"t.{skill}"), "--out-dir", qa2, "--keep-pdf"], env_extra={"T_SIGNAL_IN_COPY": "1"})
+        left = sorted(os.listdir(qa2)) if os.path.isdir(qa2) else []
+        check("RD8c", "SIGTERM while the kept PDF is copied → exit 143, cancelled, no partial PDF or staging file left",
+              rc == 143 and jload(so).get("error") == "cancelled" and not left, (rc, so[-200:], left))
+        qa4 = os.path.join(w.tmp, "keepqa")
+        rc, so, se, calls = w.run(rd, [os.path.join(w.tmp, f"t.{skill}"), "--out-dir", qa4, "--keep-pdf", "--sheet"])
+        left = sorted(os.listdir(qa4)) if os.path.isdir(qa4) else []
+        check("RD12", "--keep-pdf --sheet: the PDF and the sheet are published under their names, no staging names left",
+              rc == 0 and f"t.pdf" in left and "contact_sheet.png" in left and not [n for n in left if n.startswith(".briglia-doc-")]
+              and f"PDF: {os.path.join(os.path.realpath(qa4), 't.pdf')}" in so, (rc, left, so[-300:]))
+        # A signal at the handoff (right before the conversion's handlers are restored).
+        qa3 = os.path.join(w.tmp, "sigqa5")
+        rc, so, se, calls = w.run(rd, [os.path.join(w.tmp, f"t.{skill}"), "--out-dir", qa3, "--sheet"], env_extra={"T_SIGNAL_BEFORE_RESTORE": "1"})
+        left = sorted(os.listdir(qa3)) if os.path.isdir(qa3) else []
+        check("RD10", "SIGTERM right before the conversion's handlers are restored → cancelled, exit 143, no pages rendered",
+              rc == 143 and jload(so).get("error") == "cancelled" and not left, (rc, so[-200:], left))
     oc = os.path.join(SKILLS, "xlsx", "office_convert.py")
     book = os.path.join(w.tmp, "b.xlsx")
     with open(book, "wb") as f:
@@ -351,14 +404,20 @@ def doc_tests(w):
     check("OC3", "office_convert: an unknown format is a bad_request before any run", rc == 2 and not calls, (so, calls))
     rc, so, se, calls = popen_between_attempts(w, oc, [book, os.path.join(w.tmp, "sig.pdf")])
     check("OC5", "office_convert: SIGTERM between attempts → no further attempt, exit 143", rc == 143 and len(calls) == 1, (rc, len(calls), so[-200:]))
-    rc, so, se, calls = w.run(oc, [book, os.path.join(w.tmp, "t2.pdf")], mode="installing:1000", wait=(1.0, 0.8), timeout=30)
-    check("OC6", "office_convert: no attempt past the deadline", rc == 1 and len(calls) == 2, (rc, len(calls)))
+    t0 = time.time()
+    rc, so, se, calls = w.run(oc, [book, os.path.join(w.tmp, "t2.pdf")], mode="installing:1000", wait=(2.0, 1.8), timeout=30)
+    took = time.time() - t0
+    check("OC6", "office_convert: no attempt past the deadline, the last pause ends at it (< 3.2 s)",
+          rc == 1 and len(calls) == 2 and took < 3.2, (rc, len(calls), round(took, 2)))
     rc, so, se, calls = w.run(oc, [book, os.path.join(w.tmp, "t3.pdf")], mode="installing:1000", env_extra={"T_CLOCK_JUMP": "200"}, timeout=30)
     check("OC8", "office_convert: resumed past the deadline during the pause → one attempt, engine_installing stands",
           rc == 1 and len(calls) == 1 and jload(so).get("error") == "engine_installing", (rc, len(calls), so[-200:]))
     t0 = time.time()
     rc, so, se, calls = w.run(oc, [book, os.path.join(w.tmp, "t4.pdf")], mode="sleep", env_extra={"T_SIGNAL_IN_POPEN": "1"}, timeout=60)
     notes = [json.loads(l) for l in open(os.path.join(w.tmp, f"log{w.n}"))] if os.path.exists(os.path.join(w.tmp, f"log{w.n}")) else []
+    rc, so, se, calls = w.run(oc, [book, os.path.join(w.tmp, "t5.pdf")], env_extra={"T_SIGNAL_BEFORE_RESTORE": "1"})
+    check("OC10", "office_convert: SIGTERM right before the handlers are restored → cancelled, exit 143",
+          rc == 143 and jload(so).get("error") == "cancelled", (rc, so[-200:]))
     check("OC9", "office_convert: a signal while __office-convert is being started still reaches it: exit 143 at once",
           rc == 143 and time.time() - t0 < 20 and any(n.get("signal") == 15 for n in notes), (rc, round(time.time() - t0, 1), notes))
     rc, so, se, calls = popen_between_attempts(w, oc, [book, os.path.join(w.tmp, "sig2.pdf")], signal_after=1.5, mode="sleep")

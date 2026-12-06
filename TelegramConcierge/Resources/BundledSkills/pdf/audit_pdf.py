@@ -91,6 +91,7 @@ def form_values(doc, page) -> str:
 
 _MAX_STREAM = 32 * 1024 * 1024
 _MAX_SECTIONS = 256
+_MAX_ENTRIES = 1_000_000
 
 
 def _png_unpredict(data: bytes, columns: int) -> bytes:
@@ -152,6 +153,8 @@ def _active_root(data: bytes) -> bytes | None:
                 for k, e in enumerate(re.findall(rb"(\d{10}) \d{5} ([nf])", sub.group(3))):
                     if e[1] == b"n":
                         entries.setdefault(first + k, ("plain", int(e[0])))
+                if len(entries) > _MAX_ENTRIES:
+                    return None
             trailer = data[t:data.find(b"startxref", t) if data.find(b"startxref", t) > 0 else t + 4096]
         else:
             head, body = _stream_bytes(data, off)
@@ -173,6 +176,8 @@ def _active_root(data: bytes) -> bytes | None:
                         entries.setdefault(nums[j] + k, ("plain", f[1]))
                     elif f[0] == 2:
                         entries.setdefault(nums[j] + k, ("packed", f[1], f[2]))
+                if len(entries) > _MAX_ENTRIES:
+                    return None
             trailer = head
         if root is None:
             m = re.search(rb"/Root\s+(\d+)\s+\d+\s+R", trailer)
@@ -195,85 +200,117 @@ def _active_root(data: bytes) -> bytes | None:
     return body[first + offsets[k]:first + offsets[k + 1] if k + 1 < len(offsets) else len(body)]
 
 
-def _catalog_version(body: bytes) -> tuple | None:
-    """The catalog dictionary's own top-level /Version (a name), read with PDF
-    token and nesting awareness: a /Version inside a nested dictionary, an
-    array or a string is not the catalog's."""
-    i, n = body.find(b"<<"), len(body)
-    if i < 0:
-        return None
-    i += 2
+_MAX_TOKENS = 200_000
+_MAX_DEPTH = 64
+
+
+def _pdf_tokens(body: bytes):
+    """PDF tokens of `body`, the same rules at every nesting level: comments
+    are skipped; strings (escapes, balanced parentheses), hex strings, names,
+    `<<`, `>>`, `[`, `]` and other words are single tokens. At most
+    _MAX_TOKENS tokens (then ValueError)."""
     space, delims = b" \t\r\n\x0c\x00", b"()<>[]{}/%"
-
-    def ws(i):
-        while i < n:
-            if body[i] in space:
-                i += 1
-            elif body[i:i + 1] == b"%":
-                while i < n and body[i] not in b"\r\n":
-                    i += 1
-            else:
-                break
-        return i
-
-    def token(i):
-        j = i
-        while j < n and body[j] not in space and body[j] not in delims:
-            j += 1
-        return body[i:j], j
-
-    def value(i):                           # returns the index after one value
-        i = ws(i)
-        if body[i:i + 2] == b"<<":
-            depth, i = 1, i + 2
-            while i < n and depth:
-                if body[i:i + 2] == b"<<":
-                    depth, i = depth + 1, i + 2
-                elif body[i:i + 2] == b">>":
-                    depth, i = depth - 1, i + 2
-                elif body[i:i + 1] == b"(":
-                    i = value(i)
-                else:
-                    i += 1
-            return i
-        c = body[i:i + 1]
-        if c == b"[":
-            i += 1
-            while i < n:
-                i = ws(i)
-                if body[i:i + 1] == b"]":
-                    return i + 1
-                i = value(i)
-            return i
-        if c == b"(":
-            depth, i = 1, i + 1
-            while i < n and depth:
-                if body[i:i + 1] == b"\\":
-                    i += 2
-                    continue
-                depth += 1 if body[i:i + 1] == b"(" else -1 if body[i:i + 1] == b")" else 0
-                i += 1
-            return i
-        if c == b"<":
-            return body.find(b">", i) + 1 or n
-        if c == b"/":
-            return token(i + 1)[1]
-        tok, j = token(i)
-        m = re.match(rb"\s+\d+\s+R(?![^\s()<>\[\]{}/%])", body[j:j + 32]) if tok.isdigit() else None
-        return j + m.end() if m else max(j, i + 1)
-
+    i, n, count = 0, len(body), 0
     while i < n:
-        i = ws(i)
-        if body[i:i + 2] == b">>" or body[i:i + 1] != b"/":
+        c = body[i:i + 1]
+        if c in (b" ", b"\t", b"\r", b"\n", b"\x0c", b"\x00"):
+            i += 1
+            continue
+        if c == b"%":
+            while i < n and body[i] not in b"\r\n":
+                i += 1
+            continue
+        count += 1
+        if count > _MAX_TOKENS:
+            raise ValueError("too many tokens")
+        if body[i:i + 2] in (b"<<", b">>"):
+            yield body[i:i + 2]
+            i += 2
+        elif c in (b"[", b"]", b"{", b"}"):
+            yield c
+            i += 1
+        elif c == b"(":
+            depth, j = 1, i + 1
+            while j < n and depth:
+                if body[j:j + 1] == b"\\":
+                    j += 2
+                    continue
+                depth += 1 if body[j:j + 1] == b"(" else -1 if body[j:j + 1] == b")" else 0
+                j += 1
+            yield b"(string)"
+            i = j
+        elif c == b"<":
+            j = body.find(b">", i)
+            j = n if j < 0 else j + 1
+            yield b"<hex>"
+            i = j
+        else:
+            j = i + 1 if c == b"/" else i
+            while j < n and body[j] not in space and body[j] not in delims:
+                j += 1
+            yield body[i:max(j, i + 1)]
+            i = max(j, i + 1)
+
+
+def _catalog_version(body: bytes) -> tuple | None:
+    """The catalog dictionary's own top-level /Version (a name such as
+    /1.7). Only keys of the outermost dictionary count: a /Version inside a
+    nested dictionary, an array, a string or a comment is not the catalog's.
+    Unreadable, too deep or too long → None (the header's version stands)."""
+    try:
+        m = re.match(rb"\s*\d+\s+\d+\s+obj", body)     # "1 0 obj" before a plain object's dictionary
+        toks = _pdf_tokens(body[m.end():] if m else body)
+        if next(toks, None) != b"<<":
             return None
-        key, i = token(i + 1)
-        i = ws(i)
-        if key == b"Version" and body[i:i + 1] == b"/":
-            name, _ = token(i + 1)
-            m = re.fullmatch(rb"(\d+)\.(\d+)", name)
-            return (int(m.group(1)), int(m.group(2))) if m else None
-        i = value(i)
-    return None
+        depth = 1                       # 1 = inside the catalog dictionary
+        expecting_key = True
+        key = None
+        pending = []                    # a number that may start "n g R"
+        for t in toks:
+            if depth == 1 and pending:
+                if len(pending) == 1:
+                    if re.fullmatch(rb"\d+", t):
+                        pending.append(t)   # maybe "n g R"
+                        continue
+                    pending = []            # a plain number value: t is what follows it
+                    expecting_key = True
+                else:
+                    pending = []
+                    if t == b"R":
+                        expecting_key = True
+                        continue
+                    return None             # "n g" not followed by R: not a dictionary
+            if t in (b"<<", b"["):
+                depth += 1
+                if depth > _MAX_DEPTH:
+                    return None
+                continue
+            if t in (b">>", b"]"):
+                depth -= 1
+                if depth == 0:
+                    return None         # end of the catalog: no /Version
+                if depth == 1:
+                    expecting_key = True
+                continue
+            if depth > 1:
+                continue
+            if expecting_key:
+                if not t.startswith(b"/"):
+                    return None
+                key, expecting_key = t[1:], False
+                continue
+            # A value at the catalog's top level.
+            if key == b"Version" and t.startswith(b"/"):
+                m = re.fullmatch(rb"(\d+)\.(\d+)", t[1:])
+                return (int(m.group(1)), int(m.group(2))) if m else None
+            if re.fullmatch(rb"[+-]?\d+", t):
+                pending = [t]           # maybe "n g R"
+                expecting_key = False
+                continue
+            expecting_key = True
+        return None
+    except (ValueError, RecursionError):
+        return None
 
 
 def pdf_version(pdf: Path) -> str | None:
@@ -286,9 +323,9 @@ def pdf_version(pdf: Path) -> str | None:
     best = (int(head.group(1)), int(head.group(2))) if head else None
     try:
         root = _active_root(data)
+        found = _catalog_version(root) if root else None
     except Exception:
-        root = None
-    found = _catalog_version(root) if root else None
+        found = None
     if found and (best is None or found > best):
         best = found
     return f"{best[0]}.{best[1]}" if best else None

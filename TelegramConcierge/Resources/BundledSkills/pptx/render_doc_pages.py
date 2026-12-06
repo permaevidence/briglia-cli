@@ -17,9 +17,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import sys
+import signal
 import tempfile
+import uuid
 from pathlib import Path
 
 
@@ -204,7 +207,8 @@ def build_contact_sheet(pages, out_dir, cols):
 # script never starts LibreOffice itself. While a conversion runs, SIGTERM,
 # SIGINT and SIGHUP are passed to `__office-convert` (which stops its
 # LibreOffice and cleans up) and no further attempt starts; the previous
-# handlers are restored when the conversion ends. `stop_on_signal()` turns
+# handlers are restored when the conversion ends, before the outcome is
+# decided. `stop_on_signal()` turns
 # these signals into OfficeCancelled for work that follows (page rendering).
 
 INSTALL_WAIT_SECONDS = 100
@@ -276,18 +280,21 @@ def office_convert(source, target, fmt):
             }
             if answer.get("error") != "engine_installing" or _office_state["stopped"]:
                 break
-            pause_until = time.monotonic() + INSTALL_POLL_SECONDS
+            pause_until = min(time.monotonic() + INSTALL_POLL_SECONDS, deadline)
             while not _office_state["stopped"] and time.monotonic() < pause_until:
                 time.sleep(0.1)
-            if time.monotonic() > deadline:   # checked right before another attempt
+            if time.monotonic() >= deadline:  # checked right before another attempt
                 break
-        if _office_state["stopped"]:
-            sig = _office_state["stopped"]
-            return 128 + sig, {"ok": False, "error": "cancelled", "detail": f"stopped by signal {sig}"}
-        return code, answer
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
+    # Decided only once the previous handlers are back: a signal that reached
+    # _office_signal at any point is seen here; a later one is the caller's.
+    if _office_state["stopped"]:
+        sig = _office_state["stopped"]
+        return 128 + sig, {"ok": False, "error": "cancelled", "detail": f"stopped by signal {sig}"}
+    return code, answer
+
 
 class OfficeCancelled(BaseException):
     """Raised inside `stop_on_signal()` when TERM, INT or HUP arrives."""
@@ -343,7 +350,12 @@ def main() -> int:
     for old_png in out_dir.glob("page-*.png"):
         old_png.unlink()
 
-    written = []
+    # Files this run creates: its page images (the folder's earlier ones were
+    # removed above) and hidden staging names for the kept PDF and the sheet,
+    # renamed into place only at the end. Cancellation removes only these.
+    stage_id = f".briglia-doc-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    staged = []
+    published = False
     try:
         with stop_on_signal():
             with tempfile.TemporaryDirectory(prefix="briglia-doc-pages-") as tmp:
@@ -355,37 +367,68 @@ def main() -> int:
                     print(json.dumps(answer))
                     return code or 1
                 engine = f"{answer.get('engine', 'libreoffice')} {answer.get('engine_version', '')}".strip()
+                moves = []
                 if args.keep_pdf:
-                    kept = out_dir / pdf.name
-                    shutil.copyfile(pdf, kept)
-                    written.append(kept)
-                    print(f"PDF: {kept}")
+                    part = out_dir / f"{stage_id}.pdf"
+                    staged.append(part)                 # before the copy opens it
+                    shutil.copyfile(pdf, part)
+                    moves.append((part, out_dir / pdf.name))
                 try:
                     pages = render_pages(pdf, out_dir, args.dpi)
                 except PageRenderError as error:
                     print(f"error: {error}", file=sys.stderr)
+                    for path in staged:
+                        _unlink_quietly(path)
                     return 1
-
-            print(f"Converted with {engine}; rendered {len(pages)} page(s) with {renderer_name()}:")
-            for page in pages:
-                print(page)
-            for note in answer.get("limitations") or []:
-                print(f"note: {note}")
-
+            result = None
             if args.sheet is not None:
-                result = build_contact_sheet(pages, out_dir, args.sheet)
-                print(f"Contact sheet ({result['grid']}, {result['pages']} pages): {result['image']}")
-            return 0
-    except OfficeCancelled as stop:
-        # Stopped while rendering: nothing half-done is left behind (the
-        # folder's earlier page images were removed at the start).
-        for path in written + sorted(out_dir.glob("page-*.png")) + [out_dir / "contact_sheet.png"]:
+                sheet_dir = out_dir / stage_id
+                staged.append(sheet_dir)
+                sheet_dir.mkdir()
+                result = build_contact_sheet(pages, sheet_dir, args.sheet)
+                moves.append((Path(result["image"]), out_dir / Path(result["image"]).name))
+            # The final renames run with these signals held back, so a signal
+            # either stops the run before them or arrives after a complete result.
+            held = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+            signal.pthread_sigmask(signal.SIG_BLOCK, held)
             try:
-                path.unlink()
-            except OSError:
-                pass
+                for src, dst in moves:
+                    os.replace(src, dst)
+                published = True
+            finally:
+                if published:
+                    _unlink_quietly(out_dir / stage_id)
+                    staged.clear()
+        # (stop_on_signal has restored the previous handlers; a held signal now
+        # meets them, after the result is complete.)
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, held)
+    except OfficeCancelled as stop:
+        # Stopped: only this run's files go (its pages and staging names).
+        for path in sorted(out_dir.glob("page-*.png")) + staged:
+            _unlink_quietly(path)
         print(json.dumps({"ok": False, "error": "cancelled", "detail": f"stopped by signal {stop.signum}"}))
         return 128 + stop.signum
+
+    if args.keep_pdf:
+        print(f"PDF: {out_dir / pdf.name}")
+    print(f"Converted with {engine}; rendered {len(pages)} page(s) with {renderer_name()}:")
+    for page in pages:
+        print(page)
+    for note in answer.get("limitations") or []:
+        print(f"note: {note}")
+    if result is not None:
+        print(f"Contact sheet ({result['grid']}, {result['pages']} pages): {out_dir / Path(result['image']).name}")
+    return 0
+
+
+def _unlink_quietly(path):
+    try:
+        if path.is_dir():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+    except OSError:
+        pass
 
 if __name__ == "__main__":
     raise SystemExit(main())

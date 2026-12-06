@@ -313,6 +313,9 @@ def fixtures():
     # A catalog whose nested dictionary mentions "/Version /2.0" inside a string: not the catalog's own entry.
     labels = b" /PageLabels << /Nums [0 << /P (draft /Version /2.0) >>] >>"
     F.append(("k27_nested_version_text.pdf", doc([(letter, boxes_content(BOXES))], catalog_extra=labels), dict(base, pdf_version="1.7")))
+    # A comment inside a nested dictionary hides ">>" and "/Version /2.0" until the line ends.
+    cmt = b" /ViewerPreferences << % >> /Version /2.0\n/DisplayDocTitle true >>"
+    F.append(("k29_comment_in_nested_dict.pdf", doc([(letter, boxes_content(BOXES))], catalog_extra=cmt), dict(base, pdf_version="1.7")))
     # A blank page with a HIDDEN text field holding a long value: no page text.
     hidden = (b"<< /Type /Annot /Subtype /Widget /FT /Tx /T (h) /V (HIDDEN FIELD VALUE THAT IS NOT ON THE PAGE) "
               b"/Rect [60 150 400 200] /F 2 /DA (/F1 24 Tf 0 0 1 rg) /P 5 0 R >>")

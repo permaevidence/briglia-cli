@@ -178,10 +178,10 @@ def main() -> int:
             # never after a cancellation (checked again after the pause).
             if answer.get("error") != "engine_installing" or _stopped:
                 break
-            pause_until = time.monotonic() + INSTALL_POLL_SECONDS
+            pause_until = min(time.monotonic() + INSTALL_POLL_SECONDS, deadline)
             while not _stopped and time.monotonic() < pause_until:
                 time.sleep(0.1)
-            if time.monotonic() > deadline:   # checked right before another attempt; the last answer stands
+            if time.monotonic() >= deadline:  # checked right before another attempt; the last answer stands
                 break
         code = answer.pop("_exit", 1)
         if _stopped:
