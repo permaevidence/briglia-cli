@@ -94,12 +94,8 @@ enum ToolchainService {
 
     /// Absolute path to the brew binary, or nil when Homebrew is absent.
     static func brewPath() -> String? {
-        // Selftests and break runners point every Homebrew lookup at a
-        // refusing shim (TestToolShims; dev builds only, listed in the
-        // release-configuration check).
-        if let shim = PackSeams.env("BRIGLIA_PACK_TEST_BREW") {
-            return FileManager.default.isExecutableFile(atPath: shim) ? shim : nil
-        }
+        // Test runs: only the refusing shim (PackageManagerGuard, dev builds).
+        if let guarded = PackageManagerGuard.lookup("brew") { return guarded }
         let candidates = ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"]
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
     }

@@ -57,6 +57,7 @@ enum PlatformOS {
 /// Foundation offers no cross-platform `which`; this is deliberately simple.
 enum PlatformBinary {
     static func find(_ name: String) -> String? {
+        if let guarded = PackageManagerGuard.lookup(name) { return guarded }
         var candidates: [String] = []
         if let pathVar = ProcessInfo.processInfo.environment["PATH"] {
             candidates += pathVar.split(separator: ":").map { "\($0)/\(name)" }
@@ -102,5 +103,24 @@ enum PlatformBinary {
             return nil
         }
         return process.terminationStatus == 0 ? output : nil
+    }
+}
+
+/// Test runs never reach a host package manager (2026-12-05: a planted bug's
+/// `brew install ffmpeg` relinked the developer's Homebrew). Under the
+/// dev-only seam BRIGLIA_PACK_TEST_SHIMS (TestToolShims, the break runners;
+/// listed in the release-configuration check) `brew`, `apt-get`, `apt`,
+/// `dnf`, `pacman` and `sudo` resolve only to the refusing shims there,
+/// never to a copy on PATH or in a fixed location. A shipped build ignores it.
+enum PackageManagerGuard {
+    static let names: Set<String> = ["brew", "apt-get", "apt", "dnf", "pacman", "sudo"]
+
+    /// .none: not guarded for `name` (a shipped build, no seam, another
+    /// tool). Otherwise the shim's path, or `.some(nil)` when the shim is
+    /// missing (the lookup then finds nothing rather than a host copy).
+    static func lookup(_ name: String) -> String?? {
+        guard names.contains(name), let dir = PackSeams.env("BRIGLIA_PACK_TEST_SHIMS") else { return .none }
+        let p = dir + "/" + name
+        return .some(FileManager.default.isExecutableFile(atPath: p) ? p : nil)
     }
 }

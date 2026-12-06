@@ -297,7 +297,11 @@ enum OfficeConvert {
             }
             if problem == nil { if let f = fault("fsync") { problem = f } else if fsync(fd) != 0 { problem = errno } }
             if problem == nil { if let f = fault("fchmod") { problem = f } else if fchmod(fd, mode) != 0 { problem = errno } }
-            close(fd)
+            // A delayed write error can surface at close (Codex r2): it fails
+            // the staging like any other, the earlier error kept first.
+            let closeErr: Int32 = close(fd) == 0 ? 0 : errno
+            let closed: Int32 = fault("close") ?? closeErr
+            if problem == nil, closed != 0 { problem = closed }
             guard let problem else { return nil }
             unlink(path)
             return String(cString: strerror(problem))

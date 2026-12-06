@@ -125,8 +125,13 @@ struct OfficeRunFolder {
     }
 
     /// (engine, unreadable) from a run folder's `engine.json`.
+    /// Only a record proven absent (ENOENT) counts as none; any other
+    /// lookup failure (a folder without search permission, an I/O error) is
+    /// unreadable, so the folder is kept (Codex implementation review r2).
     static func readEngineRecord(_ rec: URL) -> (OfficeChildIdentity?, Bool) {
-        guard RuntimeFS.kind(rec.path) != .absent else { return (nil, false) }
+        var st = stat()
+        if lstat(rec.path, &st) != 0 { return (nil, errno != ENOENT) }
+        guard (st.st_mode & S_IFMT) == S_IFREG else { return (nil, true) }
         if let d = FileManager.default.contents(atPath: rec.path), let e = try? JSONDecoder().decode(OfficeChildIdentity.self, from: d) {
             return (e, false)
         }
