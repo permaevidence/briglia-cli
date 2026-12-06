@@ -44,8 +44,10 @@ extension PacksHarness {
                     if pp.installedBytes <= 0 || pp.peakBytes <= 0 || pp.artifacts.isEmpty { bad.append("\(pin.id)/\(p.rawValue) sizes") }
                     // The python pack's members are recorded at install (§4.2):
                     // its commands name a safe path its lock-bound payload has.
+                    // A members-digest pin (M5b, §32.3) carries no list: its
+                    // commands name a safe path; the pin script checked them.
                     for c in pp.commands where !PackCommand.validName(c.name)
-                        || (pp.lockSha256 == nil ? !pp.members.contains(where: { $0.path == c.member && $0.type == .file })
+                        || (pp.lockSha256 == nil && pp.membersDigest == nil ? !pp.members.contains(where: { $0.path == c.member && $0.type == .file })
                                                  : !(PackStore.safeRelative(c.member) && pp.members.isEmpty)) {
                         bad.append("\(pin.id)/\(p.rawValue) command \(c.name)")
                     }

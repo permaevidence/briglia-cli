@@ -269,14 +269,27 @@ extension PacksHarness {
         let env = OfficeConvert.environment(run: run, engine: e, inherited: ["LANG": "it_IT.UTF-8", "BRIGLIA_X": "1", "HTTPS_PROXY": "p", "PATH": "/opt/x"])
         let joined = args.joined(separator: " ")
         #if os(Linux)
-        let wantKeys: Set<String> = ["HOME", "PATH", "TMPDIR", "LANG", "SAL_USE_VCLPLUGIN"]
+        let wantKeys: Set<String> = ["HOME", "PATH", "TMPDIR", "LANG", "SAL_USE_VCLPLUGIN", "PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX"]
         #else
-        let wantKeys: Set<String> = ["HOME", "PATH", "TMPDIR", "LANG"]
+        let wantKeys: Set<String> = ["HOME", "PATH", "TMPDIR", "LANG", "PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX"]
         #endif
         check("TO20", "conversion: the run's own profile, headless; environment exactly HOME, PATH, TMPDIR, LANG (+ the headless plug-in on Linux)",
               args.first == "-env:UserInstallation=file:///r/run/profile/" && args.contains("--headless") && args.contains("--norestore")
               && !joined.contains(".config/libreoffice") && !joined.contains("Application Support/LibreOffice")
-              && Set(env.keys) == wantKeys && env["PATH"] == "/usr/bin:/bin" && env["TMPDIR"] == "/r/run/", "\(args) \(env)")
+              && Set(env.keys) == wantKeys && env["PATH"] == "/usr/bin:/bin" && env["TMPDIR"] == "/r/run/"
+              && env["PYTHONDONTWRITEBYTECODE"] == "1" && env["PYTHONPYCACHEPREFIX"] == "/r/run/pycache", "\(args) \(env)")
+        #if os(macOS)
+        check("TO45", "installed-app seal: only __pycache__/*.pyc may be added or altered; a missing file or any other change still fails",
+              MacCodeCheck.deviationProblem(added: ["Contents/Resources/__pycache__/uno.cpython-313.pyc"],
+                                            altered: ["lib/python3.13/re/__pycache__/_parser.cpython-313.pyc"], missing: []) == nil
+              && MacCodeCheck.deviationProblem(added: [], altered: ["lib/python3.13/re/_parser.py"], missing: []) != nil
+              && MacCodeCheck.deviationProblem(added: ["Contents/Resources/evil.pyc"], altered: [], missing: []) != nil
+              && MacCodeCheck.deviationProblem(added: ["Contents/__pycache__/x.so"], altered: [], missing: []) != nil
+              && MacCodeCheck.deviationProblem(added: [], altered: [], missing: ["Contents/Resources/__pycache__/a.pyc"]) != nil
+              && MacCodeCheck.deviationProblem(added: [], altered: [], missing: []) != nil
+              && !MacCodeCheck.isBytecode("__pycache__/.pyc") && !MacCodeCheck.isBytecode("a/../__pycache__/b.pyc")
+              && MacCodeCheck.isBytecode("a/__pycache__/b.cpython-313.pyc"))
+        #endif
     }
 
     // MARK: output checks (§32.5)
