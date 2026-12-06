@@ -750,6 +750,11 @@ MUTATIONS = [
      [("            if problem == nil, closed != 0 { problem = closed }\n", "")]),
     ("P457", "an incomplete shim folder is reused", "TO46", "m5b test shims", TTS,
      [("        return names.allSatisfy { RuntimeFS.kind(dir + \"/\" + $0)", "        return [\"brew\"].allSatisfy { RuntimeFS.kind(dir + \"/\" + $0)")]),
+    # --- M5b round 4 (Codex r3) ---
+    ("P458", "a run named without a start time counts its live owner as gone", "TO54", "m5b run folders", ORF,
+     [("        if o.start == 0 { return true }\n", "")]),
+    ("P459", "the sudo shim classifies its own arguments, not the wrapped tool's", "TO46", "m5b test shims", TTS,
+     [('              */brew|brew|*/apt-get|apt-get|*/apt|apt|*/dnf|dnf|*/pacman|pacman) tool=$(basename "$a") ;;\n', "")]),
 ]
 
 
