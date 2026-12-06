@@ -259,6 +259,18 @@ enum PythonUserEnv {
 
     static func nextID() -> String { "e\((ids().compactMap { Int($0.dropFirst()) }.max() ?? 0) + 1)" }
 
+    /// The next id from a listing whose errors are kept (round 14): a
+    /// versions folder that cannot be listed never looks empty, so a new
+    /// environment can never reuse the id `current` names.
+    static func nextIDChecked() throws -> String {
+        let names: [String]
+        do { names = try FileManager.default.contentsOfDirectory(atPath: versionsDir.path) }
+        catch { throw RuntimeError("the folder of your Python environments cannot be listed (\(versionsDir.path)): \(error.localizedDescription)") }
+        var top = names.filter(validID).compactMap { Int($0.dropFirst()) }.max() ?? 0
+        if let cur = currentID(), let n = Int(cur.dropFirst()) { top = max(top, n) }
+        return "e\(top + 1)"
+    }
+
     // MARK: what the user installed
 
     /// `site-packages` of an env (one `lib/python3.*`); tests and fixtures.
@@ -284,7 +296,7 @@ enum PythonUserEnv {
     /// reinstalled exactly; `unreproducible` names the projects whose recorded
     /// source pip cannot install again exactly ("name (editable install)", …);
     /// a rebuild treats those like packages that failed to reinstall.
-    struct Listing: Equatable { var digest: String; var entries: [LayerEntry]; var unreproducible: [String] }
+    struct Listing: Equatable { var digest: String; var entries: [LayerEntry]; var unreproducible: [String]; var names: [String] = [] }
     struct ListFailure: Error, Equatable { var reason: String }
 
     /// Run by an interpreter with `-I -S`: lists the distributions of the
@@ -392,7 +404,8 @@ enum PythonUserEnv {
         }
         return .success(Listing(digest: RuntimeFS.sha256(data),
                                 entries: lines.keys.sorted().map { LayerEntry(name: $0, line: lines[$0]!, ident: idents[$0] ?? "") },
-                                unreproducible: unrepro.keys.sorted().map { unrepro[$0]! }))
+                                unreproducible: unrepro.keys.sorted().map { unrepro[$0]! },
+                                names: seen.keys.sorted()))
     }
 
     /// The requirement that installs exactly what PEP 610 `direct_url.json`
@@ -681,12 +694,20 @@ enum PythonUserEnv {
                       log: (String) -> Void = { _ in }) -> BuildOutcome {
         let requirements = entries.map(\.line)
         removeIncomplete()
-        let id = nextID()
-        let dir = envDir(id)
+        let id: String
+        let dir: URL
         do {
             try RuntimeFS.ensureDir(versionsDir)
-            // Recorded BEFORE it is made (§4.2): its base is never old.
-            try PackStore.recordDerivedEnvironment(path: dir.path, base: base)
+            id = try nextIDChecked()
+            dir = envDir(id)
+            // Round 14: the candidate's folder is reserved with an exclusive
+            // mkdir, so its cleanup only ever removes a folder this build made.
+            guard mkdir(dir.path, 0o700) == 0 else {
+                throw RuntimeError("could not reserve \(dir.path): \(String(cString: strerror(errno)))")
+            }
+            // Recorded BEFORE it is filled (§4.2): its base is never old.
+            do { try PackStore.recordDerivedEnvironment(path: dir.path, base: base) }
+            catch { rmdir(dir.path); throw error }
         } catch { return .failed("\(error)") }
         PackSeams.crash("user-env-recorded")
         let interp = baseDir + "/" + PackPythonRecipe.interpreter
@@ -716,6 +737,9 @@ enum PythonUserEnv {
         case .failure(let f): return fail("the packages of the new environment cannot be read (\(f.reason))")
         case .success(let x): v = x
         }
+        if !v.unexpected.isEmpty {
+            return fail("the reinstall added \(v.unexpected.joined(separator: ", ")), which your environment did not have (a pip setting such as PIP_REQUIREMENT or a requirement in pip's configuration?)")
+        }
         for e in v.mismatched where !pipUninstall(dir, e.name, id: id) {
             return fail("\(e.name) was installed as a different version or build and could not be removed again")
         }
@@ -725,6 +749,7 @@ enum PythonUserEnv {
         case .success(let x): fin = x
         }
         if let left = fin.mismatched.first { return fail("\(left.name) was installed as a different version or build and is still there") }
+        if !fin.unexpected.isEmpty { return fail("the new environment has \(fin.unexpected.joined(separator: ", ")), which your environment did not have") }
         var failed = fin.missing
         switch pipCheck(dir, id: id) {
         case .failure(let f): return fail(f.reason)
@@ -757,7 +782,7 @@ enum PythonUserEnv {
     /// Requirements not installed exactly as recorded, and the projects
     /// `pip check` newly reports in `dir` (compared with `previous` when it
     /// can run; `before` when the caller already has that list).
-    struct Validation { var missing: [String]; var mismatched: [LayerEntry] }
+    struct Validation { var missing: [String]; var mismatched: [LayerEntry]; var unexpected: [String] = [] }
 
     /// Every recorded project compared with the candidate's own listing (round
     /// 13: also those whose pip command failed, which may have half-installed
@@ -766,9 +791,12 @@ enum PythonUserEnv {
     /// returned as such.
     static func validate(dir: URL, entries: [LayerEntry]) -> Result<Validation, ListFailure> {
         let have: [String: LayerEntry]
+        let all: [String]
         switch listing(dir, python: dir.appendingPathComponent("bin/python").path) {
         case .failure(let f): return .failure(f)
-        case .success(let l): have = Dictionary(l.entries.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
+        case .success(let l):
+            have = Dictionary(l.entries.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
+            all = l.names
         }
         var missing: [String] = []
         var mismatched: [LayerEntry] = []
@@ -776,7 +804,10 @@ enum PythonUserEnv {
             guard let h = have[e.name] else { missing.append(e.line); continue }
             if h.line != e.line || h.ident != e.ident { missing.append(e.line); mismatched.append(h) }
         }
-        return .success(Validation(missing: missing, mismatched: mismatched))
+        // Round 14: the complete set of installed projects, not only the
+        // expected ones (a pip setting such as PIP_REQUIREMENT can add more).
+        let expected = Set(entries.map(\.name))
+        return .success(Validation(missing: missing, mismatched: mismatched, unexpected: all.filter { !expected.contains($0) }))
     }
 
 
@@ -788,7 +819,14 @@ enum PythonUserEnv {
         let r = runLogged([dir.appendingPathComponent("bin/python").path, "-m", "pip", "check", "--disable-pip-version-check"],
                           env: userPipEnv(ProcessInfo.processInfo.environment), deadline: 120, log: log)
         if r.ok { return .success([]) }
-        let text = FileManager.default.contents(atPath: log.path).map { String(decoding: $0.prefix(256 * 1024), as: UTF8.self) } ?? ""
+        // Round 14: only pip's own "problems found" exit (1) is a result; a
+        // signal, the deadline or any other status is an unknown check. The
+        // whole report is read, never a prefix.
+        guard r.status == 1 else { return .failure(ListFailure(reason: "pip check did not finish (\(r.tail))")) }
+        guard let data = try? readChecked(log.path, max: 64 * 1024 * 1024) else {
+            return .failure(ListFailure(reason: "pip check's report could not be read completely"))
+        }
+        let text = String(decoding: data, as: UTF8.self)
         let lines = text.split(separator: "\n").map(String.init).filter { $0.contains(" requires ") || $0.contains(" has requirement ") }
         // Round 13: a check that failed without naming a problem (it could not
         // start, its log could not be written) is an unknown result, not "clean".
@@ -908,7 +946,9 @@ enum PythonUserEnv {
         return env
     }
 
-    struct RunResult { var ok: Bool; var tail: String }
+    /// `status`: the exit status of a normal exit; nil after a signal or the
+    /// deadline (round 14: an interrupted run is never read as a result).
+    struct RunResult { var ok: Bool; var tail: String; var status: Int32? = nil }
 
     /// Output goes to a log file (no pipe can fill); the tail is returned.
     static func runLogged(_ argv: [String], env: [String: String], deadline: TimeInterval, log: URL) -> RunResult {
@@ -938,7 +978,9 @@ enum PythonUserEnv {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let tail = String(text.split(separator: "\n").last ?? "")
         if timedOut { return RunResult(ok: false, tail: "timed out after \(Int(deadline)) s") }
-        return RunResult(ok: p.terminationReason == .exit && p.terminationStatus == 0, tail: tail)
+        let exited = p.terminationReason == .exit
+        return RunResult(ok: exited && p.terminationStatus == 0, tail: exited ? tail : "stopped by signal \(p.terminationStatus)",
+                         status: exited ? p.terminationStatus : nil)
     }
 
     // MARK: rebuild (the assistant, or `briglia-toolchain python-env rebuild`)
