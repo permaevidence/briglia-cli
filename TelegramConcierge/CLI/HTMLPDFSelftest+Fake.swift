@@ -59,6 +59,7 @@ enum FakeHeadlessShell {
         let mode = ((try? String(contentsOf: dir.appendingPathComponent(modeFile), encoding: .utf8)) ?? "honest")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         append(dir.appendingPathComponent("runs"), "x\n")
+        try? Data("\(getpid())".utf8).write(to: dir.appendingPathComponent("pid"))
         try? Data(args.joined(separator: " ").utf8).write(to: dir.appendingPathComponent("last-args"))
         try? Data(ProcessInfo.processInfo.environment.keys.sorted().joined(separator: "\n").utf8).write(to: dir.appendingPathComponent("last-env"))
         var out = "", isolated = false, page = ""

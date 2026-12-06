@@ -56,6 +56,12 @@ extension HTMLPDFHarness {
               rl.ok && HeadlessShellPDF.contains(lb, "/MediaBox [0 0 612 792]") && HeadlessShellPDF.contains([UInt8](bytes), "/MediaBox [0 0 594.95996 841.91998]"), "")
         let copies = (try? FileManager.default.contentsOfDirectory(atPath: dir.path))?.filter { $0.hasPrefix(".briglia-print-") } ?? ["?"]
         check("HE5", "no print copy is left next to the input", copies.isEmpty, "\(copies)")
+        let trick = dir.appendingPathComponent("trick.html")
+        try? Data("<!doctype html><!-- <meta x=\" -->\n<meta http-equiv=refresh content='0;url=next.html'>\n\"><p>first</p>".utf8).write(to: trick)
+        try? Data("<!doctype html><p id=n>NEXT</p><script>document.getElementById('n').textContent='SCRIPT-RAN'</script>".utf8).write(to: dir.appendingPathComponent("next.html"))
+        let tr = HTMLPDFRender.render(input: trick, output: dir.appendingPathComponent("trick.pdf"), paper: "a4")
+        check("HE12", "a refresh hidden behind a false <meta candidate in a comment is refused before any engine runs",
+              tr.error == "bad_request" && tr.cause == "meta_refresh" && RuntimeFS.kind(dir.appendingPathComponent("trick.pdf").path) == .absent, "\(tr)")
         #if os(macOS)
         if let doc = PDFDocument(url: a4) {
             let text = doc.string ?? ""
@@ -79,8 +85,9 @@ extension HTMLPDFHarness {
         // The full local matrix (§31.5): every control fires, production silent.
         let platform = PackPinTable.compiled.platform?.rawValue ?? "?"
         let m = HTMLPDFMatrix.run(e, platform: platform, settle: 1.0, log: { print("    \($0)") })
-        let bad = m.cases.filter { $0.verdict != "pass" && $0.verdict != "refused-as-expected" && !$0.verdict.hasPrefix("not-applicable") && !$0.verdict.hasPrefix("informational") }
-        check("HE8", "the full matrix passes on every own address (\(Set(m.cases.map(\.destination)).count) destinations, \(m.cases.count) rows)", m.passed,
+        let bad = m.cases.filter { !HTMLPDFMatrix.accepted($0.verdict) }
+        check("HE8", "the full matrix passes on every own address (\(Set(m.cases.map(\.destination)).count) destinations, \(m.cases.count) rows); the record names the pinned artifact and the runner",
+              m.passed && m.artifactSha256.count == 64 && m.pinDigest == e.digest && m.runner["briglia"] != nil,
               bad.map { "\($0.destination) \($0.name): \($0.verdict)" }.joined(separator: "; "))
         if let out = ProcessInfo.processInfo.environment["HTMLPDF_E2E_MATRIX_OUT"] {
             let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]; enc.dateEncodingStrategy = .iso8601

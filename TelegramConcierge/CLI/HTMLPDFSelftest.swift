@@ -155,6 +155,7 @@ final class HTMLPDFHarness {
         runCopyFiles()
         runArgs()
         runFakeEngine()
+        runCancelProcess()
         runSelfTest()
         runDecision()
         runRender()
@@ -230,6 +231,13 @@ final class HTMLPDFHarness {
                   && refused("<script>document.write('<meta http-equiv=refresh content=0>')</script>") == .metaRefresh)
             check("HP16", "harmless pragmas and other meta tags pass",
                   refused("<meta name=viewport content=width=device-width><meta http-equiv=X-UA-Compatible content=IE=edge><meta http-equiv=content-language content=it><meta http-equiv=default-style content=x><meta http-equiv=content-security-policy content=\"img-src 'self'\"><metadata>") == nil)
+            check("HP17", "a false <meta candidate cannot hide a real one inside its quoted value (comment, script and style text)",
+                  refused("<!-- <meta x=\" -->\n<meta http-equiv=refresh content='0;url=next.html'>\n\">") == .metaRefresh
+                  && refused("<script>var s='<meta x=\"';</script><meta http-equiv=refresh content=0><script>'\"'</script>") == .metaRefresh
+                  && refused("<style>/* <meta x=' */</style><meta http-equiv=refresh content=0><style>/* ' */</style>") == .metaRefresh)
+            check("HP18", "the content check is the same function the request runs before choosing an engine",
+                  HTMLPrintCopy.check(Data("<meta http-equiv=refresh content=0>".utf8)) == .metaRefresh
+                  && HTMLPrintCopy.check(Data([0xC3, 0x28])) == .encoding && HTMLPrintCopy.check(Data("<p>ok</p>".utf8)) == nil)
         }
     }
 
@@ -330,12 +338,33 @@ final class HTMLPDFHarness {
             for (mode, id) in [("hang", "HP45"), ("ignoreterm", "HP46")] {
                 try FakeHeadlessShell.setMode(chs, mode)
                 let start = Date()
-                let hung = HeadlessShellPDF.printPage(executable: exe, input: input, output: out("\(mode).pdf"), paper: "a4", fontsDir: nil, fontsConf: nil, deadline: 2)
+                // Bounded from outside: a broken stop path must fail this
+                // check, not hang the suite (round-1 review, H20).
+                let hung = bounded(25, chs: chs) {
+                    HeadlessShellPDF.printPage(executable: exe, input: input, output: out("\(mode).pdf"), paper: "a4", fontsDir: nil, fontsConf: nil, deadline: 2)
+                }
                 Thread.sleep(forTimeInterval: 0.5)
                 let left = sleepers()
                 check(id, "\(mode): stopped at the deadline (timeout), the whole group gone (its child too), the copy removed",
-                      hung == .done(.timedOut) && left == 0 && copies().isEmpty && Date().timeIntervalSince(start) < 15, "\(hung) left \(left)")
+                      hung == .done(.timedOut) && left == 0 && copies().isEmpty && Date().timeIntervalSince(start) < 15, "\(String(describing: hung)) left \(left)")
+                if left > 0 { killSleepers() }
             }
+            // Cancellation (round-1 review, P2): the command's signal source
+            // sets the flag; the group is stopped and reaped, files removed.
+            try FakeHeadlessShell.setMode(chs, "hang")
+            let started = DispatchSemaphore(value: 0)
+            DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) { GroupProcess.cancelRequested = true; started.signal() }
+            let t1 = Date()
+            let cancelled = bounded(25, chs: chs) {
+                HeadlessShellPDF.printPage(executable: exe, input: input, output: out("cancel.pdf"), paper: "a4", fontsDir: nil, fontsConf: nil, deadline: 60)
+            }
+            started.wait()
+            GroupProcess.cancelRequested = false
+            Thread.sleep(forTimeInterval: 0.5)
+            let leftC = sleepers()
+            check("HP52", "a cancelled render stops and reaps the engine's whole group, removes the print copy and reports cancelled",
+                  cancelled == .done(.cancelled) && leftC == 0 && copies().isEmpty && Date().timeIntervalSince(t1) < 15, "\(String(describing: cancelled)) left \(leftC)")
+            if leftC > 0 { killSleepers() }
             try FakeHeadlessShell.setMode(chs, "nosandbox")
             check("HP47", "Chromium's 'No usable sandbox' is reported as such (never retried without the sandbox)",
                   { if case .done(.sandboxUnavailable) = HeadlessShellPDF.printPage(executable: exe, input: input, output: out("d.pdf"), paper: "a4", fontsDir: nil, fontsConf: nil) { return true }; return false }()
@@ -357,6 +386,66 @@ final class HTMLPDFHarness {
             _ = setxattr(qexe.path, "com.apple.quarantine", "0081;00000000;test;", 19, 0, 0)
             check("HP51", "a quarantined engine file is recognised (it is never started)", HeadlessShellPDF.isQuarantined(qexe.path) && !HeadlessShellPDF.isQuarantined(exe))
             #endif
+        }
+    }
+
+    /// Runs `body` on another thread for at most `seconds`; on overrun the
+    /// stand-in's process group is killed so the suite goes on (nil = hung).
+    func bounded<T>(_ seconds: Double, chs: URL, _ body: @escaping () -> T) -> T? {
+        let done = DispatchSemaphore(value: 0)
+        let box = HTMLPDFBox<T>()
+        Thread.detachNewThread { box.value = body(); done.signal() }
+        if done.wait(timeout: .now() + seconds) == .timedOut {
+            if let pidText = try? String(contentsOf: chs.appendingPathComponent("pid"), encoding: .utf8), let pid = Int32(pidText) {
+                killpg(pid, SIGKILL)
+            }
+            killSleepers()
+            _ = done.wait(timeout: .now() + 10)
+            return nil
+        }
+        return box.value
+    }
+
+    func killSleepers() {
+        let r = GroupProcess.run("/usr/bin/pkill", ["-KILL", "-f", "^/bin/sleep 297$"], env: ["PATH": "/usr/bin:/bin"], cwd: group.path, deadline: 10, outputDir: group)
+        _ = r
+    }
+
+    /// The command itself (`__html-pdf`, a child of this selftest under its
+    /// private name) receives SIGTERM while the stand-in hangs.
+    func runCancelProcess() {
+        run("cancel process") {
+            let gen = group.appendingPathComponent("gen")
+            let exe = try FakeHeadlessShell.make(gen: gen, mode: "hang")
+            let chs = gen.appendingPathComponent("chs")
+            let input = group.appendingPathComponent("page.html")
+            try Data("<!doctype html><p>hello</p>".utf8).write(to: input)
+            var env = ProcessInfo.processInfo.environment
+            env["BRIGLIA_PACK_TEST_HTMLPDF_ENGINE"] = exe
+            let me = URL(fileURLWithPath: ProcessInfo.processInfo.arguments[0]).resolvingSymlinksInPath().path
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: me)
+            p.arguments = ["__html-pdf", input.path, group.appendingPathComponent("o.pdf").path]
+            p.environment = env
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            try p.run()
+            let until = Date().addingTimeInterval(20)
+            while Date() < until, FakeHeadlessShell.runs(chs) == 0 { usleep(100_000) }
+            usleep(500_000)
+            func copies() -> [String] { (try? FileManager.default.contentsOfDirectory(atPath: group.path))?.filter { $0.hasPrefix(".briglia-print-") } ?? ["?"] }
+            let copyWhileRunning = copies().count
+            kill(p.processIdentifier, SIGTERM)
+            let t0 = Date()
+            while p.isRunning, Date().timeIntervalSince(t0) < 15 { usleep(100_000) }
+            let ended = !p.isRunning
+            if !ended { p.terminate() }
+            Thread.sleep(forTimeInterval: 0.5)
+            let left = sleepers()
+            check("HP53", "SIGTERM to __html-pdf: exit 128+15 within seconds, the engine's group gone, the print copy removed",
+                  copyWhileRunning == 1 && ended && p.terminationStatus == 143 && left == 0 && copies().isEmpty,
+                  "copy \(copyWhileRunning) ended \(ended) status \(ended ? p.terminationStatus : -1) left \(left) copies \(copies())")
+            if left > 0 { killSleepers() }
         }
     }
 
@@ -417,6 +506,20 @@ final class HTMLPDFHarness {
                   && HTMLPDFIsolationSelfTest.cached(digest) == nil && HTMLPDFIsolationSelfTest.cached(e, configId: String(repeating: "0", count: 64)) == nil)
             try FakeHeadlessShell.setMode(chs, "leak")
             check("HP67", "a failing self-test is not cached", HTMLPDFIsolationSelfTest.admit(other) != .passed && HTMLPDFIsolationSelfTest.cached(other) == nil)
+            // The matrix runner with the stand-in (round-1 review, P2).
+            try FakeHeadlessShell.setMode(chs, "nopdf")
+            let canary = try LoopbackCanary()
+            defer { canary.stop() }
+            let failed = HTMLPDFMatrix.proxyCase(e, canary: canary, dir: group, settle: 0.1, log: { _ in })
+            try FakeHeadlessShell.setMode(chs, "honest")
+            let quiet = HTMLPDFMatrix.proxyCase(e, canary: canary, dir: group, settle: 0.1, log: { _ in })
+            check("HP68", "the proxy row is an error when a render fails, and an unexercised control is recorded as informational, never as a pass",
+                  failed.verdict.hasPrefix("error") && quiet.verdict.hasPrefix("informational: unexercised control") && !HTMLPDFMatrix.accepted(failed.verdict))
+            let rec = HTMLPDFMatrix.run(e, platform: "test", settle: 0.05, hosts: ["127.0.0.1"])
+            check("HP69", "the matrix record names the pin digest, the runner and the excluded addresses, and carries the DNS-prefetch exception row",
+                  rec.pinDigest == e.digest && rec.runner["briglia"] == adaCLIVersion && rec.runner["machine"]?.isEmpty == false
+                  && rec.cases.contains { $0.name == "dns-prefetch" && $0.verdict.hasPrefix("informational") }
+                  && rec.cases.contains { $0.name == "preload" } && (rec.artifactSha256.count == 64 || PackPinTable.compiled.platform == nil), "\(rec.runner) \(rec.artifactSha256)")
         }
     }
 
@@ -465,7 +568,14 @@ final class HTMLPDFHarness {
             let refresh = group.appendingPathComponent("refresh.html")
             try Data("<meta http-equiv=refresh content=0><p>x</p>".utf8).write(to: refresh)
             let rr = HTMLPDFRender.render(input: refresh, output: group.appendingPathComponent("x.pdf"), paper: "a4", facts: facts(.ready(e), wk: true))
-            check("HP82", "a request error (meta refresh) is a bad_request, never a fallback", rr.error == "bad_request" && rr.cause == "meta_refresh" && rr.engine == "chrome-headless-shell", "\(rr)")
+            let unusable = facts(.unusable(reason: "r", failure: HTMLPDFFailure(error: "render_isolation_unavailable")), wk: true)
+            let rw = HTMLPDFRender.render(input: refresh, output: group.appendingPathComponent("x2.pdf"), paper: "a4", facts: unusable)
+            let bad = group.appendingPathComponent("bad.html")
+            try Data([0x3C, 0x70, 0x3E, 0xC3, 0x28]).write(to: bad)
+            let ri = HTMLPDFRender.render(input: bad, output: group.appendingPathComponent("x3.pdf"), paper: "a4", facts: facts(.installing("x")))
+            check("HP82", "content errors (meta refresh, encoding) are bad_request in every pack state, checked before an engine is chosen (never WebKit, never engine_installing)",
+                  rr.error == "bad_request" && rr.cause == "meta_refresh" && rw.error == "bad_request" && rw.engine == nil
+                  && ri.error == "bad_request" && ri.cause == "encoding", "\(rr) | \(rw) | \(ri)")
             let again = HTMLPDFRender.render(input: page, output: group.appendingPathComponent("r.pdf"), paper: "a4", facts: facts(.ready(e)))
             check("HP83", "an existing output and an unknown paper are refused before anything runs",
                   again.cause == "output_exists" && HTMLPDFRender.render(input: page, output: group.appendingPathComponent("y.pdf"), paper: "a3", facts: facts(.ready(e))).cause == "paper")
@@ -544,6 +654,19 @@ final class HTMLPDFHarness {
                       && LinuxChromiumSystem.profileText(root: "/h/{a,b}", uid: 1) == .failure(.specialCharacter("{"))
                       && LinuxChromiumSystem.profileText(root: "rel/x", uid: 1) == .failure(.notAbsolute))
             } else { check("HP104", "a root with a space is accepted", false) }
+            if case .success(let desired) = LinuxChromiumSystem.profileText(root: root, uid: 1000),
+               case .success(let stale) = LinuxChromiumSystem.profileText(root: "/old/store", uid: 1000) {
+                let sha = PackCanonicalJSON.sha256Hex(.string(desired))
+                check("HP103b", "setup reinstalls a missing or stale profile (relocated store) and retries one whose load was never recorded; a loaded current one is left alone",
+                      LinuxChromiumSystem.profileNeedsInstall(desired: desired, existing: nil, loadedSha256: nil)
+                      && LinuxChromiumSystem.profileNeedsInstall(desired: desired, existing: stale, loadedSha256: PackCanonicalJSON.sha256Hex(.string(stale)))
+                      && LinuxChromiumSystem.profileNeedsInstall(desired: desired, existing: desired, loadedSha256: nil)
+                      && !LinuxChromiumSystem.profileNeedsInstall(desired: desired, existing: desired, loadedSha256: sha))
+                let cmd = LinuxChromiumSystem.profileCommand(desired, uid: 1000)
+                check("HP104b", "the person's command installs root-owned 0644 from a private temp file, then loads it",
+                      cmd.hasPrefix("t=$(mktemp) && ") && cmd.contains("sudo install -m 0644 -o root -g root \"$t\" /etc/apparmor.d/briglia-chromium-1000")
+                      && cmd.contains("sudo apparmor_parser -r /etc/apparmor.d/briglia-chromium-1000") && !cmd.contains("tee"), cmd)
+            } else { check("HP103b", "profile texts build", false) }
             let A = { LinuxChromiumSystem.attaches($0, root: root) }
             check("HP105", "the attachment covers real generations g1 and a repaired g2 of both packs",
                   A("\(root)/chrome-headless-shell/158.0.8127.107-3db42a4533b7001f39c690f65bb13648-g1/chs/chrome-headless-shell")
@@ -600,6 +723,9 @@ final class HTMLPDFHarness {
             let badOff = text.replacingOccurrences(of: "startxref\n", with: "startxref\n1")
             check("HP112", "a missing or corrupt cross-reference pointer fails",
                   HeadlessShellPDF.structuralPages(Data(noXref.utf8)) == nil && HeadlessShellPDF.structuralPages(Data(badOff.utf8)) == nil)
+            let wrongPlace = text.replacingOccurrences(of: #"startxref\n\d+"#, with: "startxref\n3", options: .regularExpression)
+            check("HP112b", "a cross-reference pointer inside the file but not at xref or an object fails", HeadlessShellPDF.structuralPages(Data(wrongPlace.utf8)) == nil
+                  && wrongPlace != text)
             let orphan = text.replacingOccurrences(of: "/Count 3", with: "/Count 0")
             let pagesOnly = text.replacingOccurrences(of: "/Type /Page /Parent", with: "/Type /Pagex /Parent")
             check("HP113", "page objects without a page tree that counts them (orphans) and a /Pages-only file fail",
@@ -627,3 +753,7 @@ final class HTMLPDFHarness {
         }
     }
 }
+
+/// A result slot shared with a worker thread (selftests).
+final class HTMLPDFBox<T>: @unchecked Sendable { var value: T?; init() {} }
+

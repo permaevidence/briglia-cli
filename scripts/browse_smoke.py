@@ -63,7 +63,10 @@ def watch():
         except Exception:
             break
         for line in ps.splitlines():
-            if udd in line and "chrome" in line.lower() and "--type=" not in line:
+            parts = line.strip().split(None, 2)
+            # Only the browser itself: its program is a chrome binary (never a
+            # shell or this script whose own command line names the folder).
+            if len(parts) == 3 and parts[1].lower().endswith("chrome") and udd in parts[2] and "--type=" not in parts[2]:
                 cmdlines.append(line.strip())
         time.sleep(0.3)
 

@@ -46,8 +46,8 @@ MUTATIONS = [
     ("H4", "the copy carries no UTF-8 BOM", "HP1", "print copy", COPY,
      [("        var out = Data(utf8BOM)\n", "        var out = Data()\n")], ANY),
     ("H5", "invalid UTF-8 is accepted", "HP10", "print copy", COPY,
-     [("guard !b.contains(0), String(bytes: b, encoding: .utf8) != nil else { return .failure(.encoding) }",
-       "guard !b.contains(0) else { return .failure(.encoding) }")], ANY),
+     [("guard !b.contains(0), String(bytes: b, encoding: .utf8) != nil else { return .encoding }",
+       "guard !b.contains(0) else { return .encoding }")], ANY),
     ("H6", "a declared non-UTF-8 charset is accepted", "HP11", "print copy", COPY,
      [("            if !utf8Labels.contains(trimHTMLSpace(cs).lowercased()) { return .encoding }\n", "")], ANY),
     ("H7", "`<!-->` does not end a comment", "HP4", "print copy", COPY,
@@ -81,10 +81,10 @@ MUTATIONS = [
      [('        var env = ["HOME": NSHomeDirectory(), "PATH": "/usr/bin:/bin", "TMPDIR": run.path + "/"]',
        '        var env = ProcessInfo.processInfo.environment; env["TMPDIR"] = run.path + "/"')], ANY),
     ("H19", "only the leader is signalled at the deadline", "HP45", "engine process", GROUP,
-     [("            if Date() >= deadline {\n                killpg(pid, SIGTERM)", "            if Date() >= deadline {\n                kill(pid, SIGTERM)")], ANY),
+     [("            if cancelled || Date() >= deadline {\n                killpg(pid, SIGTERM)", "            if cancelled || Date() >= deadline {\n                kill(pid, SIGTERM)")], ANY),
     ("H20", "no KILL after TERM at the deadline", "HP46", "engine process", GROUP,
-     [("                killpg(pid, SIGKILL)\n                while waitpid(pid, &status, 0) < 0 && errno == EINTR {}\n                return .timedOut",
-       "                while waitpid(pid, &status, 0) < 0 && errno == EINTR {}\n                return .timedOut")], ANY),
+     [("                killpg(pid, SIGKILL)\n                while waitpid(pid, &status, 0) < 0 && errno == EINTR {}\n                return cancelled ? .cancelled : .timedOut",
+       "                while waitpid(pid, &status, 0) < 0 && errno == EINTR {}\n                return cancelled ? .cancelled : .timedOut")], ANY),
     ("H21", "'No usable sandbox' is not recognised", "HP47", "engine process", ENG,
      [('        if stderr.contains("No usable sandbox") { return .sandboxUnavailable(String(stderr.suffix(400))) }\n', "")], ANY),
     ("H22", "a missing library is not recognised", "HP48", "engine process", ENG,
@@ -145,8 +145,23 @@ MUTATIONS = [
     ("H45", "page objects are counted without the page tree", "HP113", "pdf checks", ENG,
      [("              let count = integer(after: \"/Count\", in: pages), count >= 1 else { return nil }",
        "              let count = integer(after: \"/Count\", in: pages) else { return nil }")], ANY),
-    ("H46", "the startxref pointer is not checked", "HP112", "pdf checks", ENG,
-     [("        guard digits > 0, off < sx else { return nil }", "        guard digits >= 0 else { return nil }")], ANY),
+    ("H46", "the startxref pointer's target is not checked", "HP112b", "pdf checks", ENG,
+     [('        guard at.starts(with: Array("xref".utf8)) || objectHeader(at) != nil else { return nil }',
+       '        guard at.starts(with: Array("xref".utf8)) || objectHeader(at) != nil || true else { return nil }')], ANY),
+    ("H48", "every <meta candidate is not checked on its own (a false one hides a real one)", "HP17", "print copy", COPY,
+     [("                    tags.append(MetaTag(attributes: attributes(b, from: k).0))\n                }",
+       "                    let (attrs, next) = attributes(b, from: k)\n                    tags.append(MetaTag(attributes: attrs))\n                    i = max(next, i + 1)\n                    continue\n                }")], ANY),
+    ("H49", "content errors are checked only on the pack path", "HP82", "render request", RENDER,
+     [("        if let why = HTMLPrintCopy.check(content) {", "        if let why = HTMLPrintCopy.check(content), false {")], ANY),
+    ("H50", "cancellation is not honoured while the engine runs", "HP52", "engine process", GROUP,
+     [("            let cancelled = cancelRequested\n", "            let cancelled = false\n")], ANY),
+    ("H51", "the command installs no cancellation handler", "HP53", "cancel process", "TelegramConcierge/CLI/MacAppCommands.swift",
+     [("        let caught = HTMLPDFCancellation.install()\n", "        let caught = HTMLPDFCancellation()\n")], ANY),
+    ("H52", "a stale or unloaded AppArmor profile is not reinstalled", "HP103b", "linux pure", LIN,
+     [("        existing != desired || loadedSha256 != PackCanonicalJSON.sha256Hex(.string(desired))", "        existing == nil")], ANY),
+    ("H53", "the proxy row trusts a failed render", "HP68", "isolation self-test", H + "HTMLPDFMatrix.swift",
+     [("        if case .done(.pdf) = cr, case .done(.pdf) = pr {\n            verdict = (pt > 0 || pu > 0) ? \"leak\" : (ct > 0 ? \"pass\" : \"inconclusive\")\n            // An unexercised",
+       "        if true {\n            verdict = (pt > 0 || pu > 0) ? \"leak\" : (ct > 0 ? \"pass\" : \"inconclusive\")\n            // An unexercised")], ANY),
     # Status (§31.8)
     ("H47", "the status names the wrong engine", "HP120", "status", STATUS,
      [('engine = "Briglia\'s Chrome headless shell"', 'engine = "Google Chrome"')], ANY),
@@ -159,11 +174,24 @@ def build():
 
 
 def selftest(group):
+    """A hanging run is stopped (its whole session) and judged inconclusive,
+    never left to abort the suite (round-1 review, H20)."""
     with tempfile.TemporaryDirectory() as tmp:
         env = {k: v for k, v in os.environ.items() if not k.startswith(("BRIGLIA_", "ADA_", "SM_"))}
         env.update(HOME=tmp, XDG_CONFIG_HOME=f"{tmp}/c", XDG_DATA_HOME=f"{tmp}/d")
-        r = subprocess.run([str(BIN), "__htmlpdf-selftest", "--only", group], capture_output=True, text=True, env=env, timeout=900)
-        return r.returncode, r.stdout + r.stderr
+        p = subprocess.Popen([str(BIN), "__htmlpdf-selftest", "--only", group], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             text=True, env=env, start_new_session=True)
+        try:
+            out, _ = p.communicate(timeout=600)
+            return p.returncode, out
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(p.pid, 9)
+            except ProcessLookupError:
+                pass
+            out, _ = p.communicate()
+            subprocess.run(["pkill", "-KILL", "-f", "^/bin/sleep 297$"])
+            return -9, (out or "") + "\n(selftest timed out after 600 s)"
 
 
 def apply(path, pairs):
@@ -223,9 +251,12 @@ def main():
             else:
                 missed.append(mid)
                 print(f"✖ {mid} {verdict.upper()}: {label} (witness {witness})", flush=True)
+        except Exception as e:  # noqa: BLE001 — one broken bug must not skip the restore build
+            missed.append(mid)
+            print(f"✖ {mid} ERROR: {label}: {e!r}", flush=True)
         finally:
             path.write_text(original)
-    ok, _ = build()
+    ok, _ = build()        # always runs: every exception above is caught per bug
     print(f"\n{caught}/{total} planted bugs caught; restored tree {'builds' if ok else 'DOES NOT BUILD'}"
           + (f"; missed: {','.join(missed)}" if missed else ""))
     return 0 if caught == total and ok else 1
