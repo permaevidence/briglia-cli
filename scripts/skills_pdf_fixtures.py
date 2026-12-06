@@ -182,7 +182,7 @@ def fixtures():
              b" /F 4 /DA (/F1 24 Tf 0 0 1 rg) /P 5 0 R >>")
     acro = b" /AcroForm << /Fields [4 0 R] /NeedAppearances true /DR << /Font << /F1 3 0 R >> >> /DA (/F1 0 Tf 0 g) >>"
     pdf = doc([(letter + b" /Annots [4 0 R]", boxes_content(BOXES))], catalog_extra=acro, extra_objs=[field])
-    F.append(("k09_form_noap.pdf", pdf, dict(base, form_pixels=(60, 150, 400, 200))))
+    F.append(("k09_form_noap.pdf", pdf, dict(base, form_pixels=(60, 150, 400, 200), text=["SENTINEL 7731", "FORMVALUE 42"])))
     # Catalog /Version above the header's.
     F.append(("k10_catalog_version.pdf", doc([(letter, boxes_content(BOXES))], catalog_extra=b" /Version /2.0"),
               dict(base, pdf_version="2.0")))

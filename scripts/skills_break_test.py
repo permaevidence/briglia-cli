@@ -59,6 +59,8 @@ MUTATIONS = [
     ("P509", "a damaged file gives a traceback, not one error line", "[pdf] k20_truncated.pdf: refused", "truth", REND,
      [("    except PageRenderError:\n        raise\n    except Exception as error:  # pypdfium2.PdfiumError and OS errors\n        raise PageRenderError(f\"cannot open {path}: {error}\") from error\n",
        "    except PageRenderError:\n        raise\n")]),
+    ("P523", "form field values left out of the audit text", "[pdf] k09_form_noap.pdf: sentinel 'FORMVALUE 42'", "truth", AUDIT,
+     [('        return text + ("\\n" + fields if fields else "")', "        return text")]),
     ("P518", "the bridge-interval message is lost", "RR1", "scripts", REND,
      [("            \"Briglia's Python is still being set up: run `briglia-toolchain wait python`, then run this again.\"\n", "            \"\"\n")]),
     # render_pdf.py

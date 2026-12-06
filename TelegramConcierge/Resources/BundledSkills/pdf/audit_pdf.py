@@ -48,11 +48,42 @@ def open_pdf(pdf: Path):
     try:
         if pdf.stat().st_size == 0:
             raise AuditError(f"cannot open {pdf}: the file is empty")
-        return pdfium.PdfDocument(str(pdf))
+        doc = pdfium.PdfDocument(str(pdf))
     except AuditError:
         raise
     except Exception as error:
         raise AuditError(f"cannot open {pdf}: {error}") from error
+    try:
+        doc.init_forms()  # form field values count as page text, as pdftotext shows them
+    except Exception:
+        pass
+    return doc
+
+
+def form_values(doc, page) -> str:
+    """The values of the form fields on `page` (pdftotext prints them as page text)."""
+    import ctypes
+    import pypdfium2.raw as raw
+    env = getattr(doc, "formenv", None)
+    if env is None:
+        return ""
+    handle = getattr(env, "raw", env)
+    values = []
+    for i in range(raw.FPDFPage_GetAnnotCount(page.raw)):
+        annot = raw.FPDFPage_GetAnnot(page.raw, i)
+        if not annot:
+            continue
+        try:
+            if raw.FPDFAnnot_GetSubtype(annot) != raw.FPDF_ANNOT_WIDGET:
+                continue
+            size = raw.FPDFAnnot_GetFormFieldValue(handle, annot, None, 0)
+            if size > 2:
+                buf = ctypes.create_string_buffer(size)
+                raw.FPDFAnnot_GetFormFieldValue(handle, annot, ctypes.cast(buf, ctypes.POINTER(raw.FPDF_WCHAR)), size)
+                values.append(buf.raw[: size - 2].decode("utf-16-le", errors="ignore"))
+        finally:
+            raw.FPDFPage_CloseAnnot(annot)
+    return " ".join(v for v in values if v)
 
 
 def pdf_version(pdf: Path) -> str | None:
@@ -106,9 +137,11 @@ def page_text(doc, index: int) -> str:
     try:
         textpage = page.get_textpage()
         try:
-            return textpage.get_text_bounded()
+            text = textpage.get_text_bounded()
         finally:
             textpage.close()
+        fields = form_values(doc, page)
+        return text + ("\n" + fields if fields else "")
     finally:
         page.close()
 
