@@ -334,4 +334,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(test_tool_shims.guarded(main))
+    sys.exit(test_tool_shims.guarded(main, strict=True))

@@ -100,6 +100,7 @@ def build(tree, scratch):
 
 def test(kind, binary, workdir):
     env = {k: v for k, v in os.environ.items() if not k.startswith("BRIGLIA_")}
+    test_tool_shims.carry(env)   # children record install attempts in this runner's shim log
     env["XDG_CONFIG_HOME"] = str(Path(workdir) / "outer-config")
     env["XDG_DATA_HOME"] = str(Path(workdir) / "outer-data")
     if kind == "lv":

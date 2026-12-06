@@ -37,16 +37,23 @@ enum TestToolShims {
         #!/bin/sh
         # Briglia test shim: never the real package manager (scripts/test_tool_shims.py, TestToolShims.swift).
         name=$(basename "$0")
+        tool=$name
         kind=read-only
         sim=no
         for a in "$@"; do
+          if [ "$name" = sudo ] && [ "$tool" = sudo ]; then
+            case "$a" in
+              */brew|brew|*/apt-get|apt-get|*/apt|apt|*/dnf|dnf|*/pacman|pacman) tool=$(basename "$a") ;;
+            esac
+            continue
+          fi
           case "$a" in
             -s|--simulate|--dry-run|--just-print|--no-act|--recon|-n) sim=yes ;;
             \(mutatingVerbs.sorted().joined(separator: "|"))) kind=MUTATING ;;
-            -S|-S[!sigl]*|-R*|-U*) if [ "$name" = pacman ]; then kind=MUTATING; fi ;;
+            -S|-S[!sigl]*|-R*|-U*) if [ "$tool" = pacman ]; then kind=MUTATING; fi ;;
           esac
         done
-        if [ "$sim" = yes ] && [ "$name" != sudo ]; then kind=read-only; fi
+        if [ "$sim" = yes ]; then kind=read-only; fi
         line="\(marker) $kind refused: $name $*"
         printf '%s\\n' "$line" >&2
         printf '%s\\n' "$line" >> '\(log)'

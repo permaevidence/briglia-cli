@@ -69,16 +69,23 @@ MUTATING = {
 SHIM_SCRIPT = r"""#!/bin/sh
 # Briglia test shim: never the real package manager (scripts/test_tool_shims.py, TestToolShims.swift).
 name=$(basename "$0")
+tool=$name
 kind=read-only
 sim=no
 for a in "$@"; do
+  if [ "$name" = sudo ] && [ "$tool" = sudo ]; then
+    case "$a" in
+      */brew|brew|*/apt-get|apt-get|*/apt|apt|*/dnf|dnf|*/pacman|pacman) tool=$(basename "$a") ;;
+    esac
+    continue
+  fi
   case "$a" in
     -s|--simulate|--dry-run|--just-print|--no-act|--recon|-n) sim=yes ;;
     {verbs}) kind=MUTATING ;;
-    -S|-S[!sigl]*|-R*|-U*) if [ "$name" = pacman ]; then kind=MUTATING; fi ;;
+    -S|-S[!sigl]*|-R*|-U*) if [ "$tool" = pacman ]; then kind=MUTATING; fi ;;
   esac
 done
-if [ "$sim" = yes ] && [ "$name" != sudo ]; then kind=read-only; fi
+if [ "$sim" = yes ]; then kind=read-only; fi
 line="{marker} $kind refused: $name $*"
 printf '%s\n' "$line" >&2
 printf '%s\n' "$line" >> '{log}'
@@ -247,7 +254,7 @@ def expect_none(label: str) -> list:
     return GUARD.expect_none(label) if GUARD else []
 
 
-def guarded(main) -> int:
+def guarded(main, strict: bool = False) -> int:
     """A runner's entry point: shims on for everything it starts, the
     Homebrew folders compared before and after, positive controls checked
     through take()/expect_none(). Selftests the runner starts with BRIGLIA_*
@@ -255,13 +262,20 @@ def guarded(main) -> int:
     attempt (TestToolShims.swift)."""
     global GUARD
     GUARD = Guard.install()
+    owned = GUARD.owned
     try:
         try:
             rc = main()
         except SystemExit as e:
             rc = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
     finally:
-        hits = GUARD.take()
+        # strict (an end-to-end script): run on its own, every install
+        # attempt fails it; under a runner the calls stay in the runner's
+        # log for its own interval check.
+        hits = GUARD.take() if owned or not strict else []
+        if strict and owned:
+            GUARD.unexpected += [f"{sys.argv[0]}: {h}" for h in hits]
+            hits = []
         problems = GUARD.finish()
         GUARD = None
         for h in hits:
@@ -315,6 +329,8 @@ def cmd_selftest() -> int:
         ("apt-get", ["install", "-y", "x"], "MUTATING"), ("apt", ["upgrade"], "MUTATING"), ("dnf", ["upgrade"], "MUTATING"),
         ("pacman", ["-Ss", "x"], "read-only"), ("pacman", ["-Syu"], "MUTATING"), ("pacman", ["-S", "x"], "MUTATING"),
         ("sudo", ["-n", "true"], "read-only"), ("sudo", ["/x/apt-get", "install", "-y", "x"], "MUTATING"),
+        ("sudo", ["/fixture/pacman", "-S", "--noconfirm", "--needed", "ffmpeg"], "MUTATING"),
+        ("sudo", ["-n", "/x/apt-get", "-s", "dist-upgrade"], "read-only"), ("sudo", ["-n", "/x/apt-get", "install", "x"], "MUTATING"),
     ]
     for name, args, kind in cases:
         p = subprocess.run([name] + args, env=env, capture_output=True, text=True)
@@ -365,6 +381,8 @@ def cmd_selftest() -> int:
         for d in ("bin", "Cellar/ffmpeg", "Cellar/dav1d", "opt", "Caskroom"):
             (root / d).mkdir(parents=True)
         (root / "bin" / "brew").write_text("")
+        for d in ("bin", "Cellar/ffmpeg", "Cellar/dav1d", "opt", "Caskroom", "Cellar"):
+            os.utime(root / d, (1_000_000, 1_000_000))   # a past time: coarse file-system clocks still see the change
         real_platform = sys.platform
         sys.platform = "darwin"
         try:
@@ -408,6 +426,36 @@ def cmd_selftest() -> int:
         p = subprocess.run([sys.executable, "-I", str(runner)], capture_output=True, text=True)
         check("guarded(): an install attempt inside a positive control fails the run; one outside is a note",
               p.returncode == 3 and "positive control" in p.stdout and "note:" in p.stdout and "install y" in p.stdout, p.stdout + p.stderr)
+
+    with tempfile.TemporaryDirectory() as t:
+        me = str(pathlib.Path(__file__).resolve())
+        e2e = pathlib.Path(t) / "e2e.py"
+        e2e.write_text(
+            "import subprocess, sys\n"
+            f"sys.path.insert(0, {str(pathlib.Path(me).parent)!r})\n"
+            "import test_tool_shims as s\n"
+            "def main():\n"
+            "    subprocess.run(['brew', 'install', 'x'], capture_output=True)\n"
+            "    return 0\n"
+            "sys.exit(s.guarded(main, strict=True))\n")
+        p = subprocess.run([sys.executable, "-I", str(e2e)], capture_output=True, text=True)
+        check("guarded(strict): an end-to-end script run on its own fails on an install attempt", p.returncode == 3, p.stdout + p.stderr)
+        parent = pathlib.Path(t) / "parent.py"
+        parent.write_text(
+            "import os, subprocess, sys\n"
+            f"sys.path.insert(0, {str(pathlib.Path(me).parent)!r})\n"
+            "import test_tool_shims as s\n"
+            "def main():\n"
+            "    s.take()\n"
+            "    env = {k: v for k, v in os.environ.items() if not k.startswith('BRIGLIA_')}\n"
+            "    s.carry(env)\n"
+            f"    r = subprocess.run([sys.executable, '-I', {str(e2e)!r}], env=env, capture_output=True)\n"
+            "    s.expect_none('positive control (e2e)')\n"
+            "    return r.returncode\n"
+            "sys.exit(s.guarded(main))\n")
+        p = subprocess.run([sys.executable, "-I", str(parent)], capture_output=True, text=True)
+        check("a runner carrying its shims sees an e2e child's install attempt in its positive control",
+              p.returncode == 3 and "positive control (e2e)" in p.stdout, p.stdout + p.stderr)
 
     print(f"\n{'All' if failures == 0 else failures} test-tool shim check(s) {'passed' if failures == 0 else 'FAILED'}")
     return 1 if failures else 0
