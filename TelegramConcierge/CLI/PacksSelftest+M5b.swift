@@ -7,7 +7,7 @@ import Darwin
 
 // MARK: - M5b (plan §32): the members digest, the Linux library preflight,
 // setup surfaces, `__office-convert`'s run hygiene, the raw launchers and
-// the engine decisions (TO1–TO53). Fake engines only: no LibreOffice runs.
+// the engine decisions (TO1–TO54). Fake engines only: no LibreOffice runs.
 
 extension PacksHarness {
     func runM5b() {
@@ -72,6 +72,8 @@ extension PacksHarness {
             ("apt-get", ["install", "-y", "x"], "MUTATING"), ("dnf", ["upgrade"], "MUTATING"),
             ("pacman", ["-Ss", "x"], "read-only"), ("pacman", ["-Syu"], "MUTATING"), ("pacman", ["-S", "x"], "MUTATING"),
             ("sudo", ["-n", "true"], "read-only"), ("sudo", ["/x/apt-get", "install", "-y", "x"], "MUTATING"),
+            ("sudo", ["/fixture/pacman", "-S", "--noconfirm", "--needed", "ffmpeg"], "MUTATING"),
+            ("sudo", ["-n", "/x/apt-get", "-s", "dist-upgrade"], "read-only"), ("sudo", ["-n", "/x/apt-get", "install", "x"], "MUTATING"),
         ]
         for (n, args, kind) in cases {
             let (rc, text) = call(n, args)
@@ -683,6 +685,14 @@ extension PacksHarness {
         let racing = m5bSweepRace()
         check("TO49", "stale-folder sweep: an engine recorded just before its owner died keeps the folder while the engine's group lives",
               racing.kept, racing.detail)
+        // Codex r3: a run of this live process named without a start time.
+        let unnamedDir = (try? OfficeRunFolder.ensureBase())?.appendingPathComponent(OfficeRunFolder.ownerName(pid: getpid(), start: nil), isDirectory: true)
+        if let d = unnamedDir { try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true) }
+        _ = OfficeRunFolder.sweep()
+        let unnamedKept = unnamedDir.map { RuntimeFS.kind($0.path) == .directory } ?? false
+        if let d = unnamedDir { try? FileManager.default.removeItem(at: d) }
+        check("TO54", "stale-folder sweep: a live process's run named without a start time is kept (the real liveness check)",
+              unnamedKept && OfficeRunFolder.ownerAlive(.init(pid: getpid(), start: 0)) && !OfficeRunFolder.ownerAlive(.init(pid: 999_999, start: 0)))
         let locked = m5bSweepLocked()
         check("TO53", "stale-folder sweep: an engine record that cannot be looked up (a folder without search permission) keeps the folder",
               locked.kept, locked.detail)

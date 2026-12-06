@@ -353,9 +353,14 @@ extension MenuSelftestContext {
         if let manager = ToolchainService.linuxPackageManager(), let sudo = PlatformBinary.find("sudo"),
            let path = PlatformBinary.find(manager.name) {
             let saved = QuickSetupEnvironment.venvPackageNeeded
+            // A pin table without Briglia's pandoc (toolchain M5b): the
+            // distribution package stays in the plan.
+            let savedApplies = QuickSetupEnvironment.packApplies
             QuickSetupEnvironment.venvPackageNeeded = { nil }
+            QuickSetupEnvironment.packApplies = { _ in false }
             let jobs = QuickSetupEnvironment.defaultToolchainJobs(.init(doctorRan: true, missing: ["pandoc"], libreOffice: true, mandatoryMissing: ["pandoc"]))
             QuickSetupEnvironment.venvPackageNeeded = saved
+            QuickSetupEnvironment.packApplies = savedApplies
             let pandoc = LinuxPackageMap.package("pandoc", manager: manager.name)
             var expected: [[String]] = []
             if manager.name == "apt-get" { expected.append([sudo, path, "update"]) }
