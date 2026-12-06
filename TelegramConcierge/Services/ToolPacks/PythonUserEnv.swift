@@ -97,11 +97,13 @@ enum PythonUserEnv {
         /// Packages a rebuild could not reinstall and that the user accepted
         /// to lose (named in a notice; shown by status).
         var missing: [String]?
-        /// The environment this one was rebuilt from and the user layer read
-        /// there (round 2, R1: a change that bypassed the launcher and ended
-        /// after the switch is found later and applied here).
+        /// The environment this one was rebuilt from.
         var from: String?
-        var migrated: [String]?
+        /// Per previous environment still kept (this one's predecessor and,
+        /// carried over, theirs): the last handled requirement line per
+        /// project (round 3). A change that bypassed the launcher and ended
+        /// after a switch shows there as a difference and is applied here.
+        var sources: [String: [String: String]]?
     }
 
     struct Env: Equatable {
@@ -156,7 +158,14 @@ enum PythonUserEnv {
     /// The env's own packages as requirement lines (`name==version`, or
     /// `name @ url` for a direct URL), read from its `*.dist-info` without
     /// running Python, so it works even when the old Python is gone.
-    static func userLayer(_ dir: URL) -> [String] {
+    static func userLayer(_ dir: URL) -> [String] { layer(dir).map(\.line) }
+
+    /// One installed project of the user layer: its normalised distribution
+    /// name (from its own metadata) and its requirement line.
+    struct LayerEntry: Equatable { var name: String; var line: String }
+
+    /// The user layer by project, sorted by name.
+    static func layer(_ dir: URL) -> [LayerEntry] {
         guard let sp = sitePackages(dir) else { return [] }
         var out: [String: String] = [:]
         for n in PackFS.namesAnywhere(sp) where n.hasSuffix(".dist-info") {
@@ -183,7 +192,11 @@ enum PythonUserEnv {
             }
             out[key] = line
         }
-        return out.keys.sorted().map { out[$0]! }
+        return out.keys.sorted().map { LayerEntry(name: $0, line: out[$0]!) }
+    }
+
+    static func layerMap(_ dir: URL) -> [String: String] {
+        Dictionary(layer(dir).map { ($0.name, $0.line) }, uniquingKeysWith: { a, _ in a })
     }
 
     /// A PEP 610 `direct_url.json` as a pip requirement line: VCS installs
@@ -348,7 +361,7 @@ enum PythonUserEnv {
         }
         defer { lock.release() }
         if current() != nil { return .made }
-        switch build(base: base, baseDir: baseDir, requirements: []) {
+        switch build(base: base, baseDir: baseDir, entries: []) {
         case .built(let env, _):
             do { try RuntimeFS.switchLink(currentLink, to: "v/\(env.id)") } catch { return .failed("\(error)") }
             return .made
@@ -361,8 +374,9 @@ enum PythonUserEnv {
 
     /// A new complete env on `base` with `requirements` installed (those
     /// that failed are returned). Caller holds `.lock`.
-    static func build(base: PackGenRef, baseDir: String, requirements: [String], previous: URL? = nil,
+    static func build(base: PackGenRef, baseDir: String, entries: [LayerEntry], previous: URL? = nil,
                       log: (String) -> Void = { _ in }) -> BuildOutcome {
+        let requirements = entries.map(\.line)
         removeIncomplete()
         let id = nextID()
         let dir = envDir(id)
@@ -385,11 +399,13 @@ enum PythonUserEnv {
             if !pipInstall(dir, requirements, id: id) {
                 // One at a time, to name exactly what cannot be reinstalled.
                 for r in requirements where !pipInstall(dir, [r], id: id) { failed.append(r) }
-                // Later installs can replace what earlier ones put in (round 1,
-                // R5): every requested version must be the one installed, and
-                // pip's dependency check may not report anything new.
-                failed += retryProblems(dir: dir, requirements: requirements, already: failed, previous: previous, id: id)
             }
+        }
+        // Always (round 3, R1): every recorded project must be installed as
+        // recorded, and pip's dependency check may report nothing new — the
+        // new base's own packages can break a user package's requirements.
+        if !requirements.isEmpty {
+            failed += validate(dir: dir, entries: entries, already: failed, previous: previous, id: id)
         }
         PackSeams.crash("user-env-before-complete")
         let info = Info(id: id, base: base, createdAt: Date(), missing: nil)
@@ -403,45 +419,23 @@ enum PythonUserEnv {
         return .built(Env(id: id, dir: dir, info: info), failed: failed)
     }
 
-    /// After one-at-a-time installs: requirements whose installed version
-    /// differs from the requested one, and packages `pip check` newly
-    /// reports (compared with the previous environment when it can run).
-    static func retryProblems(dir: URL, requirements: [String], already: [String], previous: URL?, id: String) -> [String] {
+    /// Requirements not installed exactly as recorded, and the projects
+    /// `pip check` newly reports in `dir` (compared with `previous` when it
+    /// can run; `before` when the caller already has that list).
+    static func validate(dir: URL, entries: [LayerEntry], already: [String], previous: URL?, before: [String]? = nil, id: String) -> [String] {
         var out: [String] = []
-        let have = Dictionary(userLayer(dir).compactMap { l -> (String, String)? in
-            guard let r = pinned(l) else { return nil }
-            return (r.name, r.version)
-        }, uniquingKeysWith: { a, _ in a })
-        for r in requirements where !already.contains(r) {
-            guard let want = pinned(r) else { continue }
-            if have[want.name] != want.version { out.append(r) }
-        }
+        let have = layerMap(dir)
+        for e in entries where !already.contains(e.line) && have[e.name] != e.line { out.append(e.line) }
         let now = pipCheck(dir, id: id)
-        let before = previous.map { pipCheck($0, id: id) } ?? []
-        let fresh = Set(now).subtracting(before)
-        for line in fresh.sorted() {
+        let old = before ?? (previous.map { pipCheck($0, id: id) } ?? [])
+        for line in Set(now).subtracting(old).sorted() {
             let name = PackPythonRecipe.normalise(String(line.split(separator: " ").first ?? ""))
-            if let r = requirements.first(where: { pinned($0)?.name == name || PackPythonRecipe.normalise(directName($0)) == name }) {
-                if !already.contains(r) && !out.contains(r) { out.append(r) }
-            } else if !name.isEmpty, !out.contains(name) {
-                out.append(name)
-            }
+            let r = entries.first { $0.name == name }?.line ?? name
+            if !r.isEmpty, !already.contains(r), !out.contains(r) { out.append(r) }
         }
         return out
     }
 
-    /// `name==version` → (normalised name, version).
-    static func pinned(_ line: String) -> (name: String, version: String)? {
-        guard !line.hasPrefix("-"), !line.contains(" @ ") else { return nil }
-        let parts = line.components(separatedBy: "==")
-        guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else { return nil }
-        return (PackPythonRecipe.normalise(parts[0]), parts[1])
-    }
-
-    static func directName(_ line: String) -> String {
-        if let r = line.range(of: " @ ") { return String(line[..<r.lowerBound]) }
-        return ""
-    }
 
     /// `python -m pip check` problem lines of an env ([] when it is clean or
     /// cannot run).
@@ -453,13 +447,6 @@ enum PythonUserEnv {
         if r.ok { return [] }
         let text = FileManager.default.contents(atPath: log.path).map { String(decoding: $0.prefix(256 * 1024), as: UTF8.self) } ?? ""
         return text.split(separator: "\n").map(String.init).filter { $0.contains(" requires ") || $0.contains(" has requirement ") }
-    }
-
-    /// The normalised project name of a requirement line.
-    static func lineName(_ line: String) -> String {
-        if let p = pinned(line) { return p.name }
-        if line.hasPrefix("-e ") { return line }
-        return PackPythonRecipe.normalise(directName(line))
     }
 
     static func pipUninstall(_ dir: URL, _ name: String, id: String) -> Bool {
@@ -632,8 +619,9 @@ enum PythonUserEnv {
         // No package change runs from here until the switch (round 1, R1).
         guard let change = UserEnvLock.take(changeLockFile, exclusive: true) else { return .busy }
         defer { change.release() }
-        let reqs = userLayer(cur.dir)
-        switch build(base: sel.gen, baseDir: selDir, requirements: reqs, previous: oldUsable ? cur.dir : nil, log: log) {
+        let entries = layer(cur.dir)
+        let reqs = entries.map(\.line)
+        switch build(base: sel.gen, baseDir: selDir, entries: entries, previous: oldUsable ? cur.dir : nil, log: log) {
         case .failed(let why):
             let first = loadState()
             saveState(State(failedAt: Date(), base: sel.gen, failed: reqs, notified: true))
@@ -652,7 +640,12 @@ enum PythonUserEnv {
             }
             env.info.missing = failed.isEmpty ? nil : failed
             env.info.from = cur.id
-            env.info.migrated = reqs
+            // The predecessor's layer as read now, plus the states carried from
+            // its own predecessors still kept (round 3, R2: a change finishing
+            // in an older one is still found after another switch).
+            var sources = (cur.info.sources ?? [:]).filter { info($0.key) != nil }
+            sources[cur.id] = Dictionary(entries.map { ($0.name, $0.line) }, uniquingKeysWith: { a, _ in a })
+            env.info.sources = sources
             do {
                 try PrivateStorage.writeAtomically(try coding.encoder.encode(env.info), to: env.dir.appendingPathComponent(completeName), mode: 0o600)
             } catch {
@@ -662,7 +655,7 @@ enum PythonUserEnv {
             // A change that bypassed the lock (the env's own bin/python run
             // directly): nothing is switched; the next trigger starts again.
             PackSeams.pause("user-env-before-switch")
-            guard userLayer(cur.dir) == reqs else {
+            guard layer(cur.dir) == entries else {
                 deleteEnv(env.id)
                 return .busy
             }
@@ -703,6 +696,7 @@ enum PythonUserEnv {
     static func names(_ reqs: [String]) -> String {
         let n = reqs.map { r -> String in
             if r.hasPrefix("-e ") { return String(r.dropFirst(3)) }
+            if r.hasPrefix("removing ") { return String(r.dropFirst(9)) + " (removal)" }
             return String(r.split(separator: "=").first ?? Substring(r)).split(separator: " ").first.map(String.init) ?? r
         }
         if n.count <= 5 { return n.joined(separator: ", ") }
@@ -721,33 +715,66 @@ enum PythonUserEnv {
     static func syncLate(notify: (String) -> Void = { _ in }) -> LateOutcome {
         guard RuntimeFS.kind(root.path) == .directory, let lock = UserEnvLock.take(lockFile, exclusive: true) else { return .busy }
         defer { lock.release() }
-        guard var cur = current(), let from = cur.info.from, let migrated = cur.info.migrated, let old = info(from) else { return .none }
-        _ = old
+        guard var cur = current(), var sources = cur.info.sources, !sources.isEmpty else { return .none }
         guard let change = UserEnvLock.take(changeLockFile, exclusive: true) else { return .busy }
         defer { change.release() }
-        let oldLayer = userLayer(envDir(from))
-        let late = oldLayer.filter { !migrated.contains($0) }
-        // Removed there after the switch (and not reinstalled at another version).
-        let oldNames = Set(oldLayer.map(lineName))
-        let gone = migrated.filter { !oldNames.contains(lineName($0)) && userLayer(cur.dir).contains($0) }
-        guard !late.isEmpty || !gone.isEmpty else { return .none }
-        var done: [String] = [], failed: [String] = []
-        if !late.isEmpty {
-            if pipInstall(cur.dir, late, id: cur.id) { done = late } else {
-                for r in late { if pipInstall(cur.dir, [r], id: cur.id) { done.append(r) } else { failed.append(r) } }
+        var done: [String] = [], failed: [String] = [], installed: [LayerEntry] = []
+        // Oldest first: a later change in a newer environment wins.
+        struct Plan { var id: String; var now: [String: String]; var changed: [LayerEntry]; var removed: [String] }
+        var plans: [Plan] = []
+        for id in sources.keys.sorted(by: { (Int($0.dropFirst()) ?? 0) < (Int($1.dropFirst()) ?? 0) }) {
+            guard info(id) != nil else { sources[id] = nil; continue }          // removed explicitly
+            let handled = sources[id] ?? [:]
+            let now = layerMap(envDir(id))
+            // Per project, against the last state handled from that
+            // environment (round 3, R3: a change back to an earlier version
+            // is a change too).
+            let changed = now.keys.sorted().filter { now[$0] != handled[$0] }.map { LayerEntry(name: $0, line: now[$0]!) }
+            let removed = handled.keys.sorted().filter { now[$0] == nil }
+            if !changed.isEmpty || !removed.isEmpty { plans.append(Plan(id: id, now: now, changed: changed, removed: removed)) }
+        }
+        guard !plans.isEmpty else {
+            if sources != cur.info.sources { cur.info.sources = sources; writeInfo(cur) }
+            return .none
+        }
+        let before = pipCheck(cur.dir, id: cur.id)
+        for plan in plans {
+            let changed = plan.changed, removed = plan.removed, id = plan.id, now = plan.now
+            if !changed.isEmpty {
+                let lines = changed.map(\.line)
+                if pipInstall(cur.dir, lines, id: cur.id) { done += lines; installed += changed } else {
+                    for e in changed {
+                        if pipInstall(cur.dir, [e.line], id: cur.id) { done.append(e.line); installed.append(e) } else { failed.append(e.line) }
+                    }
+                }
             }
+            // Removals by distribution name (round 3, R4: editable installs too).
+            for name in removed where layerMap(cur.dir)[name] != nil {
+                if pipUninstall(cur.dir, name, id: cur.id) { done.append("-" + name) } else { failed.append("removing " + name) }
+            }
+            // Handled once per state: applied, or named and left.
+            sources[id] = now
         }
-        for g in gone {
-            if pipUninstall(cur.dir, lineName(g), id: cur.id) { done.append("-" + g) } else { failed.append(g) }
+        if done.isEmpty && failed.isEmpty {
+            cur.info.sources = sources
+            writeInfo(cur)
+            return .none
         }
-        // Each line is handled once: applied, or named and left.
-        cur.info.migrated = migrated.filter { !gone.contains($0) } + late
-        try? PrivateStorage.writeAtomically(try coding.encoder.encode(cur.info), to: cur.dir.appendingPathComponent(completeName), mode: 0o600)
+        // What was added must still fit together (round 3, R1).
+        failed += validate(dir: cur.dir, entries: installed, already: failed, previous: nil, before: before, id: cur.id)
+        cur.info.sources = sources
+        writeInfo(cur)
         if !failed.isEmpty {
-            notify("⚠️ \(names(failed)) changed in your previous Python environment after it moved to the new Python and could not be added to the new one; install \(failed.count == 1 ? "it" : "them") again with pip.")
+            notify("⚠️ Changes made in your previous Python environment after it moved to the new Python could not all be carried over: \(names(failed)); fix \(failed.count == 1 ? "it" : "them") with pip in the current one.")
             return .failed(failed)
         }
         return .applied(done)
+    }
+
+    static func writeInfo(_ env: Env) {
+        if let data = try? coding.encoder.encode(env.info) {
+            try? PrivateStorage.writeAtomically(data, to: env.dir.appendingPathComponent(completeName), mode: 0o600)
+        }
     }
 
     // MARK: the assistant's side
