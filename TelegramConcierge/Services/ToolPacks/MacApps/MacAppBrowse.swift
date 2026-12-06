@@ -97,7 +97,12 @@ enum LinuxBrowse {
         let table = owner.table
         if case .admitted(let lease) = PackStore.admit(LinuxBrowsePack.pack, table: table), let dir = lease.paths[LinuxBrowsePack.pack] {
             let exe = dir + "/" + LinuxBrowsePack.member
-            let fonts = lease.paths["fonts"].map { $0 + "/fonts.conf" }
+            // An absolute copy per fonts generation (fontconfig 2.13.1 reads
+            // the pack's relative <dir> against the server's folder).
+            let fonts = lease.paths["fonts"].map { dir in
+                PackFontsConfig.write(packConf: dir + "/fonts.conf", into: MacAppRecords.dir.appendingPathComponent("fontconfig", isDirectory: true),
+                                      name: URL(fileURLWithPath: dir).lastPathComponent + ".conf")
+            }
             return Spawn(env: environment(userChrome: nil, packExecutable: exe, fontsConf: fonts), lease: lease, withoutBrowser: false,
                          describe: "browser: Briglia's Chromium \(table.pin(LinuxBrowsePack.pack)?.version ?? "?") at \(exe)")
         }

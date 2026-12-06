@@ -109,7 +109,11 @@ enum HeadlessShellPDF {
             exe = unshare
         }
         #endif
-        let r = GroupProcess.run(exe, args, env: environment(run: run, fontsConf: fontsConf), cwd: run.path,
+        // Linux: an absolute copy of the fonts pack's fonts.conf in the run
+        // folder (fontconfig 2.13.1 reads the pack's relative <dir> against
+        // the current folder; M5b finding).
+        let conf = fontsConf.map { PackFontsConfig.write(packConf: $0, into: run) }
+        let r = GroupProcess.run(exe, args, env: environment(run: run, fontsConf: conf), cwd: run.path,
                                  deadline: deadline, outputDir: run)
         let err = String(decoding: r.stderr.suffix(4000), as: UTF8.self)
         switch r.end {
