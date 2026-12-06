@@ -577,9 +577,8 @@ MUTATIONS = [
      [("        guard let lock = UserEnvLock.take(lockFile, exclusive: true, timeout: 10) else { return ([], [], true) }",
        "        guard let lock = UserEnvLock.take(lockFile, exclusive: true, timeout: 10) else { return ([], [], false) }")]),
     # --- M2b round 3 ---
-    ("P332", "a successful reinstall is not validated", "TV53", "m2b python env sources", PUE,
-     [("        if !requirements.isEmpty {\n            // Round 12: the candidate's own listing", "        if false {\n            // Round 12: the candidate's own listing")]),
-    # --- M2b round 4 ---
+    ("P332", "a successful reinstall is not validated", "TV53", "m2b python env changes", PUE,
+     [("        let v: Validation\n        switch validate(dir: dir, entries: entries) {", "        let v = Validation(missing: [], mismatched: [])\n        switch Result<Validation, ListFailure>.success(v) {")]),
     ("P336", "an unreadable completion record counts as never finished (the current environment deleted)", "TV57b", "m2b python env sources", PUE,
      [("        for id in ids() where id != cur && RuntimeFS.kind(envDir(id).appendingPathComponent(completeName).path) == .absent { deleteEnv(id) }",
        "        for id in ids() where info(id) == nil { deleteEnv(id) }")]),
@@ -637,7 +636,7 @@ MUTATIONS = [
     ("P377", "an installed project's version/source identity is ignored by validation", "TV83", "m2b python env changes", PUE,
      [("            if h.line != e.line || h.ident != e.ident {", "            if h.line != e.line {")]),
     ("P378", "a project present as another version is not removed before an accepted omission", "TV87", "m2b python env changes", PUE,
-     [("                for e in v.mismatched where !pipUninstall(dir, e.name, id: id) {", "                for e in [LayerEntry]() where !pipUninstall(dir, e.name, id: id) {")]),
+     [("        for e in v.mismatched where !pipUninstall(dir, e.name, id: id) {", "        for e in [LayerEntry]() where !pipUninstall(dir, e.name, id: id) {")]),
     ("P379", "a new environment whose listing fails is validated as nothing installed", "TV85", "m2b python env changes", PUE,
      [("        case .failure(let f): return .failure(f)\n        case .success(let l): have =", "        case .failure: return .success(Validation(failed: entries.map(\\.line), mismatched: []))\n        case .success(let l): have =")]),
     ("P380", "an error checking the old Python counts as its removal", "TV86", "m2b python env changes", PUE,
@@ -646,6 +645,15 @@ MUTATIONS = [
      [("        if let h = archiveHash(o) { return .success(\"\\(name) @ \\(url)#\\(h.alg)=\\(h.hex)\") }\n", "")]),
     ("P382", "status counts only the reinstallable projects", "TV80", "m2b python env changes", PUE,
      [("        return l.entries.count + l.unreproducible.count", "        return l.entries.count")]),
+    # --- M2b round 14 (round-13 review) ---
+    ("P383", "validation skips the projects whose pip command failed", "TV88", "m2b python env changes", PUE,
+     [("        for e in entries {\n            guard let h = have[e.name] else { missing.append(e.line); continue }", "        for e in entries {\n            guard let h = have[e.name], !e.line.contains(\"fail\") else { missing.append(e.line); continue }")]),
+    ("P384", "the final listing after removals is skipped", "TV89", "m2b python env changes", PUE,
+     [("        case .failure(let f): return fail(\"the packages of the new environment cannot be read after the reinstall (\\(f.reason))\")\n        case .success(let x): fin = x", "        case .failure: fin = v\n        case .success(let x): fin = x")]),
+    ("P385", "the old Python's state read from the folder listing", "TV90", "m2b python env changes", PUE,
+     [("        switch look(dir.path) {\n        case .absent: return .gone", "        if !PackStore.generations(of: g.pin).contains(where: { $0.generation == g.generation }) { return .gone }\n        switch look(dir.path) {\n        case .absent: return .gone")]),
+    ("P386", "a pip check that cannot run counts as clean", "TV91", "m2b python env changes", PUE,
+     [("        return lines.isEmpty ? .failure(ListFailure(reason: \"pip check could not run (\\(r.tail))\")) : .success(lines)", "        return .success(lines)")]),
     # --- M2b round 10 (coordinator): interpreter options read like CPython's ---
     ("P356", "`-m pip` anywhere in the arguments counts (a script's own arguments take the lock)", "TV74", "m2b python env changes", PUE,
      [("        case .code, .script, .stdin, .nothing: return false\n", "        case .code, .script, .stdin, .nothing: return args.contains(\"pip\")\n")]),
