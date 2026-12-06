@@ -7,7 +7,7 @@ import Darwin
 
 // MARK: - M5b (plan §32): the members digest, the Linux library preflight,
 // setup surfaces, `__office-convert`'s run hygiene, the raw launchers and
-// the engine decisions (TO1–TO55). Fake engines only: no LibreOffice runs.
+// the engine decisions (TO1–TO57). Fake engines only: no LibreOffice runs.
 
 extension PacksHarness {
     func runM5b() {
@@ -636,6 +636,21 @@ extension PacksHarness {
         let st3 = OfficeConvert.prepare(withFonts, cancel: cancel)
         check("TO33", "a pass with system fonts does not cover Briglia's fonts: with them in use the Inter check runs (and the fake PDF fails it)",
               !OfficeRecords.passed(withFonts) && st3?.error == "engine_selftest_failed" && st3?.detail?.contains("Inter") == true, "\(String(describing: st3))")
+        // Codex r5: a pass recorded by the earlier check (key v1) must not skip the
+        // stricter one after an upgrade. The engine's PDF names Inter without embedding it.
+        let nameOnlyPDF = Self.m5bPDF + "\n4 0 obj\n<</Type/FontDescriptor/FontName/BAAAAA+Inter-Regular/Flags 4>>\nendobj\n"
+        let nameOnly = try fakeEngine("cat > \"$out\" <<'PDFEOF'\n\(nameOnlyPDF)PDFEOF\nexit 0", identity: "st-\(RuntimeFS.randomHex(3))", source: "app")
+        let upgraded = OfficeEngine(executable: nameOnly.executable, version: nameOnly.version, source: "app", identity: nameOnly.identity, env: [:],
+                                    fontsDir: group.path, fontsKey: "abc-g2", verify: nil, needsLaunchCheck: false, leases: [])
+        OfficeRecords.add(OfficeRecords.selfTests, "\(upgraded.identity)|fonts:abc-g2|v1")
+        let st4 = OfficeConvert.prepare(upgraded, cancel: cancel)
+        check("TO56", "after an upgrade, a self-test pass recorded under v1 does not skip the embedded-font check: a name-only Inter PDF fails it",
+              OfficeRecords.selfTestVersion != "v1" && st4?.error == "engine_selftest_failed" && !OfficeRecords.passed(upgraded),
+              "\(String(describing: st4))")
+        let blob = String(repeating: "x", count: 40)
+        let tight = "%PDF-1.7\n9 0 obj\n<</Type/FontDescriptor/FontName/BAAAAA+InterTight-Regular/FontFile2 7 0 R>>\nendobj\n7 0 obj\n<</Length 40>>\nstream\n\(blob)\nendstream\nendobj\n%%EOF\n"
+        check("TO57", "font family match: InterTight is not Inter", !OfficePDF.embedsFont(Data(tight.utf8), family: "Inter")
+              && OfficePDF.embedsFont(Data(tight.replacingOccurrences(of: "InterTight", with: "Inter").utf8), family: "Inter"))
     }
 
     // MARK: run folders (§32.5)
