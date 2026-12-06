@@ -143,7 +143,7 @@ enum PythonUserEnv {
     /// unreadable or garbled counter throws, so neither a snapshot nor an
     /// increment ever starts again from 0.
     static func generationChecked(_ id: String) throws -> Int {
-        guard let data = try readChecked(generationFile(id).path, max: 64) else { return 0 }
+        guard let data = try readChecked(generationFile(id).path, max: 64) else { return 0 }          // must end within 64 bytes
         guard let n = Int(String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)), n >= 0 else {
             throw LayerReadError(path: generationFile(id).path, errno: EINVAL)
         }
@@ -156,7 +156,9 @@ enum PythonUserEnv {
         guard let g = UserEnvLock.take(generationLockFile, exclusive: true, timeout: 5) else { return false }
         defer { g.release() }
         guard let n = try? generationChecked(id) else { return false }
-        return (try? PrivateStorage.writeAtomically(Data("\(n + 1)\n".utf8), to: generationFile(id), mode: 0o600)) != nil
+        let (next, overflow) = n.addingReportingOverflow(1)
+        guard !overflow else { return false }
+        return (try? PrivateStorage.writeAtomically(Data("\(next)\n".utf8), to: generationFile(id), mode: 0o600)) != nil
     }
 
     /// What a rebuild's snapshot must still be at the switch: the generation,
@@ -194,7 +196,11 @@ enum PythonUserEnv {
     }
 
     /// A small file: nil only when confirmed missing; a read failure throws.
-    static func readChecked(_ path: String, max: Int) throws -> Data? {
+    /// Reads at most `max + 1` bytes. `mustEnd` (the default): the file must
+    /// end within `max` bytes, confirmed by reading its end, or the read
+    /// throws (round 11: a prefix is never taken for the whole file).
+    /// Without it, a result longer than `max` means "cut by the limit".
+    static func readChecked(_ path: String, max: Int, mustEnd: Bool = true) throws -> Data? {
         let fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
         if fd < 0 {
             let e = errno
@@ -204,12 +210,15 @@ enum PythonUserEnv {
         defer { close(fd) }
         var out = Data()
         var buf = [UInt8](repeating: 0, count: 16 * 1024)
-        while out.count < max {
-            let n = read(fd, &buf, buf.count)
+        var eof = false
+        while out.count <= max {
+            let want = Swift.min(buf.count, max + 1 - out.count)
+            let n = read(fd, &buf, want)
             if n < 0 { if errno == EINTR { continue }; throw LayerReadError(path: path, errno: errno) }
-            if n == 0 { break }
+            if n == 0 { eof = true; break }
             out.append(contentsOf: buf[0..<n])
         }
+        if !eof && mustEnd { throw LayerReadError(path: path, errno: EFBIG) }
         return out
     }
 
@@ -339,23 +348,37 @@ enum PythonUserEnv {
                 meta.append("\(n) \(mtime(ds))")
                 guard ds.st_mode & S_IFMT == S_IFDIR else { continue }
             }
-            func small(_ f: String, _ max: Int) throws -> Data? {
-                strict ? try readChecked(d.appendingPathComponent(f).path, max: max)
+            func small(_ f: String, _ max: Int, mustEnd: Bool = true) throws -> Data? {
+                strict ? try readChecked(d.appendingPathComponent(f).path, max: max, mustEnd: mustEnd)
                        : FileManager.default.contents(atPath: d.appendingPathComponent(f).path)
             }
             var name = "", version = ""
-            if let data = try small("METADATA", metadataMax + 1) {
-                // The header block ends at the first blank line (or at the end
-                // of the file). A file cut short by the limit inside the header
-                // block is never read as a shorter header (round 10).
+            if let data = try small("METADATA", metadataMax, mustEnd: false) {
+                // The header block ends at the first blank line (LF or CRLF),
+                // which must itself be inside the first `metadataMax` bytes, or
+                // at a confirmed end of the file (round 11). Lines are read as
+                // bytes: only a line whose own newline is in the window counts,
+                // and a trailing CR belongs to the newline.
                 let complete = data.count <= metadataMax
-                let lines = String(decoding: data.prefix(metadataMax), as: UTF8.self).split(separator: "\n", omittingEmptySubsequences: false)
+                let window = Array(data.prefix(metadataMax))
                 var ended = false
-                for (k, line) in lines.enumerated() {
-                    if line.isEmpty { ended = true; break }
-                    if !complete && k == lines.count - 1 { break }                  // the last, possibly partial, line
+                var start = 0
+                func header(_ bytes: ArraySlice<UInt8>) {
+                    var b = bytes
+                    if b.last == 0x0D { b = b.dropLast() }
+                    let line = String(decoding: b, as: UTF8.self)
                     if line.hasPrefix("Name: ") { name = String(line.dropFirst(6)).trimmingCharacters(in: .whitespaces) }
                     if line.hasPrefix("Version: ") { version = String(line.dropFirst(9)).trimmingCharacters(in: .whitespaces) }
+                }
+                while start < window.count {
+                    guard let nl = window[start...].firstIndex(of: 0x0A) else {
+                        if complete { header(window[start...]) }          // the file's last line, without a newline
+                        break
+                    }
+                    let raw = window[start..<nl]
+                    if raw.isEmpty || (raw.count == 1 && raw.first == 0x0D) { ended = true; break }
+                    header(raw)
+                    start = nl + 1
                 }
                 if !ended && !complete {
                     if strict { throw LayerReadError(path: d.appendingPathComponent("METADATA").path, errno: EFBIG) }
@@ -371,13 +394,18 @@ enum PythonUserEnv {
             let key = PackPythonRecipe.normalise(name)
             var line = "\(name)==\(version)"
             if let du = try small("direct_url.json", 1024 * 1024) {
-                if let o = (try? JSONSerialization.jsonObject(with: du)) as? [String: Any], let direct = directRequirement(name: name, o) {
+                if let o = (try? JSONSerialization.jsonObject(with: du)) as? [String: Any], let direct = directRequirement(name: name, o, exact: strict) {
                     line = direct
                 } else if strict {
                     // A direct install whose source cannot be understood is not
                     // silently reinstalled from the index under its version.
                     throw LayerReadError(path: d.appendingPathComponent("direct_url.json").path, errno: EINVAL)
                 }
+            }
+            // Two metadata folders for one project (round 11): a strict
+            // snapshot never picks one of two different requirements.
+            if strict, let other = out[key], other != line {
+                throw LayerReadError(path: sp.appendingPathComponent(n).path, errno: EEXIST)
             }
             out[key] = line
         }
@@ -393,8 +421,13 @@ enum PythonUserEnv {
     /// VCS keep `#subdirectory=`, a local folder joins its subdirectory,
     /// editable folders are `-e`. nil for anything unusable (the plain
     /// `name==version` line is used instead).
-    static func directRequirement(name: String, _ o: [String: Any]) -> String? {
+    /// `exact` (a strict snapshot, round 11): nil, instead of dropping it, when
+    /// a recorded subdirectory cannot be written into the requirement.
+    static func directRequirement(name: String, _ o: [String: Any], exact: Bool = false) -> String? {
         guard let url = o["url"] as? String, !url.isEmpty, !url.contains(where: { $0 == " " || $0 == "\n" || $0 == "#" }) else { return nil }
+        if exact, let raw = o["subdirectory"], !(raw is NSNull) {
+            guard let s = raw as? String, !s.isEmpty, !s.contains(where: { $0 == " " || $0 == "\n" || $0 == "#" || $0 == "&" }) else { return nil }
+        }
         let sub = (o["subdirectory"] as? String).flatMap { s -> String? in
             s.isEmpty || s.contains(where: { $0 == " " || $0 == "\n" || $0 == "#" || $0 == "&" }) ? nil : s
         }
