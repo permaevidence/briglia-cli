@@ -751,6 +751,7 @@ enum PythonUserEnv {
         defer { lock.release() }
         // An unreadable state is reported by status and left alone.
         guard let cur = current(), var st = envState(cur.id), var sources = st.sources, !sources.isEmpty else { return .none }
+        let saved = st
         guard let change = UserEnvLock.take(changeLockFile, exclusive: true) else { return .busy }
         defer { change.release() }
         // The final intended state per project first (round 4, R3): oldest
@@ -758,7 +759,7 @@ enum PythonUserEnv {
         // one's; only that outcome is applied and validated. Per project,
         // against the last state handled from each source (a change back to
         // an earlier version is a change too).
-        enum Want { case install(String), remove(expected: String) }
+        enum Want { case install(String, expected: String?), remove(expected: String) }
         var want: [String: Want] = [:]
         var seen: [String: [String: String]] = [:]
         for id in sources.keys.sorted(by: { (Int($0.dropFirst()) ?? 0) < (Int($1.dropFirst()) ?? 0) }) {
@@ -766,15 +767,18 @@ enum PythonUserEnv {
             let handled = sources[id] ?? [:]
             let now = layerMap(envDir(id))
             seen[id] = now
-            for name in now.keys.sorted() where now[name] != handled[name] { want[name] = .install(now[name]!) }
+            for name in now.keys.sorted() where now[name] != handled[name] { want[name] = .install(now[name]!, expected: handled[name]) }
             for name in handled.keys.sorted() where now[name] == nil { want[name] = .remove(expected: handled[name]!) }
         }
         let here = layerMap(cur.dir)
         var installs: [LayerEntry] = [], removes: [String] = []
         for name in want.keys.sorted() {
             switch want[name]! {
-            case .install(let line):
-                if here[name] != line { installs.append(LayerEntry(name: name, line: line)) }
+            case .install(let line, let expected):
+                // Only over what came from there (or nothing, for a new
+                // project): an installation the user changed here is never
+                // replaced (round 6), also after a state that could not be saved.
+                if here[name] != line, here[name] == expected { installs.append(LayerEntry(name: name, line: line)) }
             case .remove(let expected):
                 // Only what came from there (round 4, R2): a different
                 // installation here (the user's own, newer) is never removed.
@@ -783,18 +787,18 @@ enum PythonUserEnv {
         }
         for (id, now) in seen { sources[id] = now }                      // handled once per state
         st.sources = sources
-        guard !installs.isEmpty || !removes.isEmpty else {
-            try? writeState(cur.id, st)                                  // nothing applied: a lost write only repeats this no-op
-            return .none
+        // The new handled states are saved BEFORE anything is applied, and
+        // also when nothing needs applying (round 6: an unsaved advance would
+        // later replay an old change over the user's newer one). If they
+        // cannot be saved (too large, a write error), nothing is applied and
+        // the reason is reported each time this runs.
+        if st != saved {
+            do { try writeState(cur.id, st) } catch {
+                notify("⚠️ Changes made in your previous Python environment after it moved to the new Python were not carried over: their record could not be saved (\(error)).")
+                return .stateUnsaved("\(error)")
+            }
         }
-        // The new handled states are saved BEFORE anything is applied (round
-        // 5): if they cannot be (too large, a write error), nothing is
-        // applied, so nothing can be replayed over a later change of the
-        // user's; the reason is reported each time this runs.
-        do { try writeState(cur.id, st) } catch {
-            notify("⚠️ Changes made in your previous Python environment after it moved to the new Python were not carried over: their record could not be saved (\(error)).")
-            return .stateUnsaved("\(error)")
-        }
+        guard !installs.isEmpty || !removes.isEmpty else { return .none }
         let before = pipCheck(cur.dir, id: cur.id)
         var done: [String] = [], failed: [String] = [], installed: [LayerEntry] = []
         if !installs.isEmpty {

@@ -210,6 +210,10 @@ enum PackRun {
     /// The next `python3`/`pip`… on PATH after Briglia's own folders (a real
     /// program, never a Briglia script); returns only when there is none.
     static func systemFallback(_ inv: Invocation) {
+        // Development builds (selftests, planted bugs) never reach the
+        // computer's own python3/pip unless a test asks for it with its own
+        // fake on PATH: no test may install into a system or Homebrew Python.
+        if PackSeams.isDev, PackSeams.env("BRIGLIA_PACK_TEST_SYSTEM_FALLBACK") != "1" { return }
         let own = Set([RuntimePaths.binDir.path, RuntimePaths.fallbackBinDir.path, PythonUserEnv.currentBin.path])
         let path = getenv("PATH").map { String(cString: $0) } ?? "/usr/bin:/bin"
         #if os(macOS)
