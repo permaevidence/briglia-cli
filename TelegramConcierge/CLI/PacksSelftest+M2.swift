@@ -79,13 +79,29 @@ extension PacksHarness {
         for r in $reqs; do
           # `name @ url` (M2b round 8): the url goes into the project's direct_url.json.
           if [ "$r" = "@" ]; then at=1; continue; fi
-          if [ -n "$at" ]; then at=""; printf '{"url":"%s"}' "$r" > "$sp/$last-1.0.dist-info/direct_url.json"; continue; fi
+          if [ -n "$at" ]; then
+            at=""; base=${r%%#*}; frag=""; [ "$base" != "$r" ] && frag=${r#*#}
+            dv="$sp/$last-1.0.dist-info"
+            # A url naming "-v2" builds version 2.0 (a local project that moved on, M2b round 12).
+            case "$base" in *-v2*) mv "$dv" "$sp/$last-2.0.dist-info"; dv="$sp/$last-2.0.dist-info"; printf 'Metadata-Version: 2.1\nName: %s\nVersion: 2.0\n\n' "$last" > "$dv/METADATA";; esac
+            if [ -n "$frag" ]; then
+              alg=${frag%%=*}; hex=${frag#*=}
+              case "$base" in *otherbuild*) hex=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb;; esac
+              printf '{"url":"%s","archive_info":{"hashes":{"%s":"%s"}}}' "$base" "$alg" "$hex" > "$dv/direct_url.json"
+            else
+              printf '{"url":"%s"}' "$base" > "$dv/direct_url.json"
+            fi
+            continue
+          fi
           n=${r%%==*}; v=${r#*==}; [ "$v" = "$r" ] && v=1.0; last=$n
           # zbumper's install replaces foo (a dependency moving on, M2b R5).
-          [ "$n" = "zbumper" ] && rm -rf "$sp"/foo-*.dist-info && mkdir -p "$sp/foo-9.9.dist-info" && printf 'Name: foo\nVersion: 9.9\n\n' > "$sp/foo-9.9.dist-info/METADATA"
+          [ "$n" = "zbumper" ] && rm -rf "$sp"/foo-*.dist-info && mkdir -p "$sp/foo-9.9.dist-info" && printf 'Name: foo\nVersion: 9.9\n\n' > "$sp/foo-9.9.dist-info/METADATA" && : > "$sp/foo-9.9.dist-info/RECORD"
           rm -rf "$sp/$n"-*.dist-info          # like pip: the installed version goes first
           mkdir -p "$sp/$n-$v.dist-info"
           printf 'Metadata-Version: 2.1\nName: %s\nVersion: %s\n\n' "$n" "$v" > "$sp/$n-$v.dist-info/METADATA"
+          : > "$sp/$n-$v.dist-info/RECORD"
+          # zlocksp leaves the new environment's packages unlistable (M2b round 12).
+          [ "$n" = "zlocksp" ] && chmod 311 "$sp"
         done
         exit 0 ;;
       "-I -m compileall")
@@ -104,7 +120,7 @@ extension PacksHarness {
             if [ -d "$d/site-packages" ]; then sp="$d/site-packages"; n=$((n+1)); fi
           done
         fi
-        [ $n -gt 1 ] && { echo "more than one site-packages" >&2; exit 4; }
+        [ $n -ne 1 ] && { echo "expected one site-packages, found $n" >&2; exit 4; }
         {
           printf '{"dists": ['
           first=1
@@ -113,6 +129,7 @@ extension PacksHarness {
             for di in "$sp"/*.dist-info; do
               [ -e "$di" ] || continue
               [ -d "$di" ] || { echo "not a project folder: $di" >&2; exit 5; }
+              [ -e "$di/RECORD" ] || { echo "an incomplete installation (no RECORD) at $di" >&2; exit 7; }
               if [ -e "$di/METADATA" ] && [ ! -r "$di/METADATA" ]; then echo "PermissionError: $di/METADATA" >&2; exit 3; fi
               name=$(sed -n '/^$/q; s/^Name: //p' "$di/METADATA" 2>/dev/null | head -n 1)
               ver=$(sed -n '/^$/q; s/^Version: //p' "$di/METADATA" 2>/dev/null | head -n 1)
@@ -144,7 +161,7 @@ extension PacksHarness {
       # Run from a venv (the user's environment, M2b), home is the BASE
       # interpreter's folder, as sys._base_executable gives CPython.
       base=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
-      mkdir -p "$d/bin" && printf 'home = %s\n' "$base/bin" > "$d/pyvenv.cfg"
+      mkdir -p "$d/bin" "$d/lib/python3.14/site-packages" && printf 'home = %s\n' "$base/bin" > "$d/pyvenv.cfg"
       for a in "$@"; do [ "$a" = "--system-site-packages" ] && echo "include-system-site-packages = true" >> "$d/pyvenv.cfg"; done
       [ -e "$d/bin/python" ] || [ -L "$d/bin/python" ] || ln -s "$base/bin/python3.14" "$d/bin/python"
     fi

@@ -59,6 +59,7 @@ extension PacksHarness {
         try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
         try Data("Name: \(name)\nVersion: \(version)\n\n".utf8).write(to: d.appendingPathComponent("METADATA"))
         if let direct { try Data(direct.utf8).write(to: d.appendingPathComponent("direct_url.json")) }
+        try Data().write(to: d.appendingPathComponent("RECORD"))           // pip writes it last (round 12)
     }
 
     /// Validation of successful reinstalls (round 3, R1), the small
@@ -382,10 +383,7 @@ extension PacksHarness {
                 check("TV32", "the launcher then runs the new environment", b.out.contains("prefix=\(now?.dir.path ?? "-")"), b.out)
                 // A package that cannot be reinstalled: the old environment stays, one notice.
                 let sp = now.flatMap { PythonUserEnv.sitePackages($0.dir) }
-                if let sp {
-                    try FileManager.default.createDirectory(at: sp.appendingPathComponent("nowheel_thing-1.0.dist-info"), withIntermediateDirectories: true)
-                    try Data("Name: nowheel_thing\nVersion: 1.0\n\n".utf8).write(to: sp.appendingPathComponent("nowheel_thing-1.0.dist-info/METADATA"))
-                }
+                if sp != nil { try distInfo(now?.dir, "nowheel_thing", "1.0") }
                 var fx3 = try pythonPin(server: s)
                 fx3.pin.version = "3.14.12"
                 use([fx3.pin])
@@ -540,10 +538,7 @@ extension PacksHarness {
                 let gate = group.appendingPathComponent("switch-gate").path
                 let (proc, out) = try startChild(["--op", "user-env-rebuild"], env: ["BRIGLIA_PACK_TEST_PAUSE": "user-env-before-switch:\(gate)"])
                 let reached = waitFor(30) { FileManager.default.fileExists(atPath: gate + ".reached") }
-                if let cur = withDataRoot(child, { PythonUserEnv.current() }), let sp = PythonUserEnv.sitePackages(cur.dir) {
-                    try FileManager.default.createDirectory(at: sp.appendingPathComponent("sneaky-1.0.dist-info"), withIntermediateDirectories: true)
-                    try Data("Name: sneaky\nVersion: 1.0\n\n".utf8).write(to: sp.appendingPathComponent("sneaky-1.0.dist-info/METADATA"))
-                }
+                if let cur = withDataRoot(child, { PythonUserEnv.current() }) { try distInfo(cur.dir, "sneaky", "1.0") }
                 FileManager.default.createFile(atPath: gate, contents: Data())
                 let res = childResult(proc, out)
                 let after = withDataRoot(child) { PythonUserEnv.current() }
@@ -699,6 +694,7 @@ extension PacksHarness {
                     try distInfo(cur.dir, "subpkg", "1.0", direct: #"{"url":"file:///w/repo","dir_info":{},"subdirectory":"packages/core"}"#)
                     try distInfo(cur.dir, "edpkg", "1.0", direct: #"{"url":"file:///w/ed","dir_info":{"editable":true}}"#)
                     let s8 = try? snapOf(cur).get()
+                    let count8 = PythonUserEnv.installedCount(cur.dir)
                     let r8 = withDataRoot(child) { PythonUserEnv.rebuild(table: table, force: true) }
                     let still8 = withDataRoot(child) { PythonUserEnv.current()?.id }
                     PacksFixture.forceRemove(sp.appendingPathComponent("subpkg-1.0.dist-info"))
@@ -707,7 +703,7 @@ extension PacksHarness {
                           s8 != nil && !(s8?.listing.entries.contains { $0.name == "subpkg" || $0.name == "edpkg" } ?? true)
                           && s8?.listing.unreproducible == ["edpkg (an editable install)", "subpkg (installed from a subdirectory)"]
                           && { if case .keptOld(let f) = r8 { return f.contains("edpkg (an editable install)") && f.contains("subpkg (installed from a subdirectory)") }; return false }()
-                          && still8 == cur.id,
+                          && still8 == cur.id && count8 == (s8?.listing.entries.count ?? -9) + 2,
                           "\(String(describing: s8?.listing)) \(r8)")
                     // The counter must end within its limit, and its increment cannot overflow.
                     let gfile = withDataRoot(child) { PythonUserEnv.generationFile(cur.id) }
@@ -742,6 +738,60 @@ extension PacksHarness {
                     } else {
                         check("TV78", "an unreadable change counter (skipped: running as root)", true, "")
                     }
+                    // Round 12: a pip install cut off after METADATA but before RECORD.
+                    let cutoff = sp.appendingPathComponent("cutoff-1.0.dist-info", isDirectory: true)
+                    try FileManager.default.createDirectory(at: cutoff, withIntermediateDirectories: true)
+                    try Data("Metadata-Version: 2.1\nName: cutoff\nVersion: 1.0\n\n".utf8).write(to: cutoff.appendingPathComponent("METADATA"))
+                    let s82 = snapOf(cur)
+                    let r82 = withDataRoot(child) { PythonUserEnv.rebuild(table: table, force: true) }
+                    let still82 = withDataRoot(child) { PythonUserEnv.current()?.id }
+                    PacksFixture.forceRemove(cutoff)
+                    check("TV82", "an install cut off after METADATA (no RECORD): the listing refuses naming it; the rebuild fails and `current` stays",
+                          refusal(s82)?.contains("cutoff") == true && refusal(s82)?.contains("RECORD") == true
+                          && { if case .failed(let w) = r82 { return w.contains("cutoff") }; return false }() && still82 == cur.id, "\(s82) \(r82)")
+                    // Round 12: a local project that moved on to 2.0 is not "reinstalled" as 1.0.
+                    try distInfo(cur.dir, "localpkg", "1.0", direct: #"{"url":"file:///w/localpkg-v2","dir_info":{}}"#)
+                    let r83 = withDataRoot(child) { PythonUserEnv.rebuild(table: table, force: true) }
+                    let still83 = withDataRoot(child) { PythonUserEnv.current()?.id }
+                    PacksFixture.forceRemove(sp.appendingPathComponent("localpkg-1.0.dist-info"))
+                    check("TV83", "a direct install whose source now builds another version: not counted as reinstalled; the environment stays, naming it",
+                          { if case .keptOld(let f) = r83 { return f.contains("localpkg @ file:///w/localpkg-v2") }; return false }() && still83 == cur.id, "\(r83)")
+                    // Round 12: the recorded archive digest is enforced.
+                    let aaaa = String(repeating: "a", count: 64)
+                    try distInfo(cur.dir, "hashpkg", "1.0", direct: #"{"url":"https://example.invalid/otherbuild/h.whl","archive_info":{"hashes":{"sha256":""# + aaaa + #""}}}"#)
+                    let s84 = try? snapOf(cur).get()
+                    let r84 = withDataRoot(child) { PythonUserEnv.rebuild(table: table, force: true) }
+                    PacksFixture.forceRemove(sp.appendingPathComponent("hashpkg-1.0.dist-info"))
+                    check("TV84", "an archive install keeps its recorded digest (`#sha256=` in the requirement); another build with the same name and version is not counted as reinstalled",
+                          s84?.listing.entries.contains { $0.line == "hashpkg @ https://example.invalid/otherbuild/h.whl#sha256=\(aaaa)" } == true
+                          && { if case .keptOld(let f) = r84 { return f.contains { $0.hasPrefix("hashpkg @ ") } }; return false }(), "\(String(describing: s84?.listing.entries)) \(r84)")
+                    if getuid() != 0 {
+                        // Round 12: an unreadable candidate is a failed build, even with --accept-missing.
+                        try distInfo(cur.dir, "zlocksp", "1.0")
+                        let r85 = withDataRoot(child) { PythonUserEnv.rebuild(table: table, force: true, acceptMissing: true) }
+                        let still85 = withDataRoot(child) { PythonUserEnv.current()?.id }
+                        PacksFixture.forceRemove(sp.appendingPathComponent("zlocksp-1.0.dist-info"))
+                        for id in withDataRoot(child, { PythonUserEnv.ids() }) {
+                            if let csp = withDataRoot(child, { PythonUserEnv.sitePackages(PythonUserEnv.envDir(id)) }) { chmod(csp.path, 0o755) }
+                            let lib = withDataRoot(child) { PythonUserEnv.envDir(id).appendingPathComponent("lib/python3.14/site-packages") }
+                            chmod(lib.path, 0o755)
+                        }
+                        check("TV85", "a new environment whose packages cannot be listed is a failed build (never published as \"nothing installed\"), also with --accept-missing",
+                              { if case .failed(let w) = r85 { return w.contains("cannot be read") }; return false }() && still85 == cur.id, "\(r85)")
+                        // Round 12: an error checking the old Python is not a confirmed removal.
+                        let use = PackStorePaths.genSidecar(cur.info.base.pin, cur.info.base.generation, "use")
+                        try distInfo(cur.dir, "edpkg2", "1.0", direct: #"{"url":"file:///w/ed2","dir_info":{"editable":true}}"#)
+                        chmod(use.path, 0o000)
+                        let r86 = withDataRoot(child) { PythonUserEnv.rebuild(table: table, force: true) }
+                        chmod(use.path, 0o600)
+                        let still86 = withDataRoot(child) { PythonUserEnv.current()?.id }
+                        PacksFixture.forceRemove(sp.appendingPathComponent("edpkg2-1.0.dist-info"))
+                        check("TV86", "the old Python's lock cannot be opened: the rebuild fails naming the check and keeps the environment (never drops the editable project)",
+                              { if case .failed(let w) = r86 { return w.contains("could not be checked") }; return false }() && still86 == cur.id, "\(r86)")
+                    } else {
+                        check("TV85", "an unreadable new environment (skipped: running as root)", true, "")
+                        check("TV86", "an unreadable old-Python lock (skipped: running as root)", true, "")
+                    }
                 }
                 // Round 8: a failure after the rename (the folder sync) keeps the new environment.
                 let (proc6, out6) = try startChild(["--op", "user-env-rebuild"], env: ["BRIGLIA_PACK_TEST_USER_ENV_FSYNC_FAIL": "1"])
@@ -749,6 +799,20 @@ extension PacksHarness {
                 let now6 = withDataRoot(child) { PythonUserEnv.current() }
                 check("TV72", "the switch is published but the folder sync fails: `current` still names a complete environment on the new Python",
                       res6.contains("rebuilt(") && now6 != nil && now6?.info.base == PythonPack.readySelection(table)?.gen, "\(res6) \(String(describing: now6?.id))")
+                // Round 12: with --accept-missing, a project present as another version is removed, not published.
+                var fx9 = try pythonPin(server: s)
+                fx9.pin.version = "3.14.19"
+                use([fx9.pin])
+                _ = try install(PythonPack.id)
+                if let cur = withDataRoot(child, { PythonUserEnv.current() }) {
+                    try distInfo(cur.dir, "localpkg", "1.0", direct: #"{"url":"file:///w/localpkg-v2","dir_info":{}}"#)
+                }
+                let r87 = withDataRoot(child) { PythonUserEnv.rebuild(table: table, force: true, acceptMissing: true) }
+                let now87 = withDataRoot(child) { PythonUserEnv.current() }
+                let have87 = now87.map { PythonUserEnv.layer($0.dir).map(\.name) } ?? ["?"]
+                check("TV87", "--accept-missing with a project that rebuilt as another version: it is removed from the new environment and named, never published as 2.0",
+                      { if case .switchedWithout(let f) = r87 { return f.contains("localpkg @ file:///w/localpkg-v2") }; return false }() && !have87.contains("localpkg")
+                      && now87?.info.base == PythonPack.readySelection(table)?.gen, "\(r87) \(have87)")
                 // One-at-a-time installs that undo each other are not a success.
                 var fx4 = try pythonPin(server: s)
                 fx4.pin.version = "3.14.13"
@@ -757,10 +821,7 @@ extension PacksHarness {
                 if let cur = withDataRoot(child, { PythonUserEnv.current() }), let sp = PythonUserEnv.sitePackages(cur.dir) {
                     PacksFixture.forceRemove(sp.appendingPathComponent("mid-1.0.dist-info"))
                     PacksFixture.forceRemove(sp.appendingPathComponent("sneaky-1.0.dist-info"))
-                    for (n, v) in [("zbumper", "1.0"), ("nowheel_x", "1.0")] {
-                        try FileManager.default.createDirectory(at: sp.appendingPathComponent("\(n)-\(v).dist-info"), withIntermediateDirectories: true)
-                        try Data("Name: \(n)\nVersion: \(v)\n\n".utf8).write(to: sp.appendingPathComponent("\(n)-\(v).dist-info/METADATA"))
-                    }
+                    for (n, v) in [("zbumper", "1.0"), ("nowheel_x", "1.0")] { try distInfo(cur.dir, n, v) }
                 }
                 var notices: [String] = []
                 let k = withDataRoot(child) { PythonUserEnv.rebuild(table: table, force: true, notify: { notices.append($0) }) }
