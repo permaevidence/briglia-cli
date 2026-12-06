@@ -74,7 +74,7 @@ extension PacksHarness {
           prev="$a"
         done
         echo "pip-ran prefix=$here timeout=${PIP_DEFAULT_TIMEOUT-} check=${PIP_DISABLE_PIP_VERSION_CHECK-}"
-        for r in $reqs; do case "$r" in nowheel*) echo "ERROR: No matching distribution found for $r" >&2; exit 1;; esac; done
+        for r in $reqs; do case "$r" in nowheel*|*==0.0) echo "ERROR: No matching distribution found for $r" >&2; exit 1;; esac; done
         for r in $reqs; do
           n=${r%%==*}; v=${r#*==}; [ "$v" = "$r" ] && v=1.0
           # zbumper's install replaces foo (a dependency moving on, M2b R5).
