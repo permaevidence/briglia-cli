@@ -664,6 +664,11 @@ MUTATIONS = [
     # --- M2b round 16 (round-15 review, final round) ---
     ("P390", "an expected project installed only as an editable copy is not removed", "TV95", "m2b python env changes", PUE,
      [("                if present.contains(e.name) { mismatched.append(", "                if false, present.contains(e.name) { mismatched.append(")]),
+    # --- M2b round 16b (round-16 review, diff-only) ---
+    ("P391", "the cleanup uninstall reads the user's pip settings", "TV95", "m2b python env changes", PUE,
+     [("\"-m\", \"pip\", \"uninstall\", \"--isolated\", \"-y\",", "\"-m\", \"pip\", \"uninstall\", \"-y\",")]),
+    ("P392", "the switch notice says an installed project with broken dependencies was left out", "TV96", "m2b python env sources", PUE,
+     [("                    let omitted = failed.filter { !broken.contains($0) }\n                    var parts", "                    let omitted = failed\n                    var parts")]),
     # --- M2b round 10 (coordinator): interpreter options read like CPython's ---
     ("P356", "`-m pip` anywhere in the arguments counts (a script's own arguments take the lock)", "TV74", "m2b python env changes", PUE,
      [("        case .code, .script, .stdin, .nothing: return false\n", "        case .code, .script, .stdin, .nothing: return args.contains(\"pip\")\n")]),
