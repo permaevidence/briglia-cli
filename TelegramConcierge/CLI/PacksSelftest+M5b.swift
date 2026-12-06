@@ -402,6 +402,7 @@ extension PacksHarness {
               && MacCodeCheck.deviationProblem(added: ["Contents/Resources/evil.pyc"], altered: [], missing: []) != nil
               && MacCodeCheck.deviationProblem(added: ["Contents/__pycache__/x.so"], altered: [], missing: []) != nil
               && MacCodeCheck.deviationProblem(added: [], altered: [], missing: ["Contents/Resources/__pycache__/a.pyc"]) != nil
+              && MacCodeCheck.deviationProblem(added: ["Contents/Resources/__pycache__/a.cpython-313.pyc"], altered: [], missing: ["Contents/Resources/a.py"]) != nil
               && MacCodeCheck.deviationProblem(added: [], altered: [], missing: []) != nil
               && !MacCodeCheck.isBytecode("__pycache__/.pyc") && !MacCodeCheck.isBytecode("a/../__pycache__/b.pyc")
               && MacCodeCheck.isBytecode("a/__pycache__/b.cpython-313.pyc"))
@@ -556,9 +557,10 @@ extension PacksHarness {
         let src = try input("report.docx")
         let argsFile = group.appendingPathComponent("args.txt")
         setenv("FAKE_ARGS_FILE", argsFile.path, 1)
-        let good = try fakeEngine(Self.goodBody)
         let out1 = outDir.appendingPathComponent("report.pdf")
-        let r1 = OfficeConvert.runOne(good, source: src, output: out1, format: "pdf", cancel: cancel)
+        // The engine writes into the file it is given, as LibreOffice may: only the scratch copy may change.
+        let toucher = try fakeEngine("echo touched-by-engine >> \"$input\"\n" + Self.goodBody)
+        let r1 = OfficeConvert.runOne(toucher, source: src, output: out1, format: "pdf", cancel: cancel)
         unsetenv("FAKE_ARGS_FILE")
         check("TO25", "a conversion: a one-page PDF published, the input copied (never converted in place), the run folder removed",
               r1.ok && r1.pages == 1 && FileManager.default.contents(atPath: out1.path) == Data(Self.m5bPDF.utf8)
