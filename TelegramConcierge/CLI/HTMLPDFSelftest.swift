@@ -511,6 +511,7 @@ final class HTMLPDFHarness {
                 env["BRIGLIA_PACK_TEST_HTMLPDF_ENGINE"] = exe
                 let me = URL(fileURLWithPath: ProcessInfo.processInfo.arguments[0]).resolvingSymlinksInPath().path
                 func scratch() -> [String] { (try? FileManager.default.contentsOfDirectory(atPath: FileManager.default.temporaryDirectory.path))?.filter { $0.hasPrefix("briglia-chs-") } ?? ["?"] }
+                let before = Set(scratch())                    // folders of other runs are not this run's leftovers
                 let p = Process()
                 p.executableURL = URL(fileURLWithPath: me)
                 p.arguments = ["__html-pdf", input.path, group.appendingPathComponent("o-\(mode).pdf").path]
@@ -531,7 +532,7 @@ final class HTMLPDFHarness {
                 let gone = engineGone(chs)
                 Thread.sleep(forTimeInterval: 0.3)
                 let left = sleepers()
-                let leftover = scratch()
+                let leftover = scratch().filter { !before.contains($0) }
                 killEngine(chs)                               // unconditional: never leave the stand-in behind
                 check(id, "SIGTERM during the first-use self-test (\(mode == "hang" ? "production" : "control") run): exit 143, the engine's group gone, its scratch folders removed, no fallback started",
                       runsSeen == want && ended && p.terminationStatus == 143 && gone && left == 0 && leftover.isEmpty,
