@@ -38,6 +38,7 @@ O = T + "Office/"
 MDG, OLL, OPR, ORF, OEN, OCV, OPD, OST5, ORW = (T + "PackMembersDigest.swift", O + "OfficeLinuxLibraries.swift", O + "OfficeProcess.swift",
                                               O + "OfficeRunFolder.swift", O + "OfficeEngine.swift", O + "OfficeConvert.swift",
                                               O + "OfficePDF.swift", O + "OfficeSelfTest.swift", O + "OfficeRaw.swift")
+MCC = T + "MacApps/MacCodeCheck.swift"
 TCS = "TelegramConcierge/Services/ToolchainService.swift"
 GEN, MAE, GIT, LPM, SCH, REP = (T + "PackGeneratedFiles.swift", "TelegramConcierge/Services/MediaAudioExtraction.swift",
                                 "TelegramConcierge/Services/GitCheckpoint.swift", "TelegramConcierge/Services/LinuxPackageMap.swift",
@@ -701,6 +702,15 @@ MUTATIONS = [
      [("        var env = environment\n", "        engine.release()\n        var env = environment\n")]),
     ("P438", "macOS gets no soffice/libreoffice launchers", "TO42", "m5b compiled pins", LCH,
      [("        if c.table.platform == .macosArm64 {\n            for name in OfficePack.commands", "        if c.table.platform == nil {\n            for name in OfficePack.commands")]),
+    ("P439", "LibreOffice may write bytecode into the app (no bytecode environment)", "TO20", "m5b request checks", OCV,
+     [("        for (k, v) in bytecodeEnv(run) { env[k] = v }\n", "")]),
+    ("P440", "any altered sealed file of an installed app is tolerated", "TO45", "m5b request checks", MCC,
+     [("        if let a = altered.first(where: { !isBytecode($0) }) { return \"a sealed file was modified: \\(a)\" }\n", "")]),
+    ("P441", "a missing sealed file is tolerated", "TO45", "m5b request checks", MCC,
+     [("        if let m = missing.first { return \"a sealed file is missing: \\(m)\" }\n", "")]),
+    ("P442", "any .pyc counts as bytecode, outside __pycache__ too", "TO45", "m5b request checks", MCC,
+     [('        guard parts.count >= 2, parts[parts.count - 2] == "__pycache__", let last = parts.last,',
+       '        guard parts.count >= 2, let last = parts.last,')]),
 ]
 
 
