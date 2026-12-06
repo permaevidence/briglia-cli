@@ -253,7 +253,7 @@ final class SkillsRequiresHarness: @unchecked Sendable {
         let spent = w.clock.timeIntervalSince(start)
         check("SR34", "one 100 s deadline for the whole load (not one per requirement)", spent >= 100 && spent <= 101.5, "\(spent) s")
         check("SR35", "still installing → one line with a clause per requirement and the wait command",
-              line?.components(separatedBy: "still installing").count == 3 && line?.contains("briglia-toolchain wait python") == true
+              line?.components(separatedBy: "still installing").count == 3 && line?.contains("\n") == false && line?.contains("briglia-toolchain wait python") == true
                 && line?.contains("briglia-toolchain wait fonts") == true, line ?? "nil")
 
         // Cancellation ends the wait (real clock), never the job.

@@ -125,9 +125,13 @@ class World:
         if wait:
             env["T_INSTALL_WAIT_SECONDS"], env["T_INSTALL_POLL_SECONDS"] = str(wait[0]), str(wait[1])
         env.update(env_extra or {})
-        p = subprocess.run([self.py, "-c", RUN_MODULE, script] + args, capture_output=True, text=True, env=env, timeout=timeout)
+        try:
+            p = subprocess.run([self.py, "-c", RUN_MODULE, script] + args, capture_output=True, text=True, env=env, timeout=timeout)
+            rc, so, se = p.returncode, p.stdout, p.stderr
+        except subprocess.TimeoutExpired as e:
+            rc, so, se = -9, (e.stdout or b"").decode() if isinstance(e.stdout, bytes) else (e.stdout or ""), "(timed out)"
         calls = [json.loads(l) for l in open(log)] if os.path.exists(log) else []
-        return p.returncode, p.stdout, p.stderr, calls
+        return rc, so, se, calls
 
 
 def jload(s):
@@ -171,8 +175,9 @@ def render_pdf_tests(w):
         f.write(b"OLD")
     rc, so, se, calls = w.run(rp, [html, out], mode="fail")
     left = [n for n in os.listdir(os.path.dirname(out)) if n.startswith(".briglia-render-")]
+    kept = open(out, "rb").read() if os.path.isfile(out) else None
     check("RP7", "a failed render keeps the previous PDF, removes the temporary file, passes the answer through",
-          rc == 1 and open(out, "rb").read() == b"OLD" and not left and jload(so).get("error") == "render_failed", (rc, so, left))
+          rc == 1 and kept == b"OLD" and not left and jload(so).get("error") == "render_failed", (rc, so, left, kept))
     blocked = os.path.join(w.tmp, "blocked.pdf")
     os.makedirs(os.path.join(blocked, "inner"))
     rc, so, se, calls = w.run(rp, [html, blocked])
@@ -184,7 +189,7 @@ def render_pdf_tests(w):
     rc, so, se, calls = w.run(rp, [html, out], mode="installing:2", wait=(10, 0.05))
     check("RP10", "engine_installing → asked again until ready", rc == 0 and len(calls) == 3, (rc, len(calls)))
     t0 = time.time()
-    rc, so, se, calls = w.run(rp, [html, out], mode="installing:1000", wait=(0.6, 0.05))
+    rc, so, se, calls = w.run(rp, [html, out], mode="installing:1000", wait=(0.6, 0.05), timeout=30)
     check("RP11", "the installing wait is bounded and answers engine_installing", rc == 1 and jload(so).get("error") == "engine_installing" and time.time() - t0 < 10, (rc, so))
     rc, so, se, calls = w.run(rp, [html, out], mode="touch")
     a = jload(so)
@@ -202,7 +207,11 @@ def render_pdf_tests(w):
     p = subprocess.Popen([w.py, rp, html, out], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     time.sleep(1.5)
     p.send_signal(signal.SIGTERM)
-    so, se = p.communicate(timeout=20)
+    try:
+        so, se = p.communicate(timeout=40)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        so, se = p.communicate()
     notes = [json.loads(l) for l in open(log)] if os.path.exists(log) else []
     left = [n for n in os.listdir(os.path.dirname(out)) if n.startswith(".briglia-render-")]
     check("RP15", "SIGTERM is forwarded to the engine and the script exits 143", p.returncode == 143 and any(n.get("signal") == 15 for n in notes) and not left,
@@ -230,7 +239,7 @@ def doc_tests(w):
         rc, so, se, calls = w.run(rd, [doc, "--out-dir", out], mode="touch")
         check(f"RD4-{skill}", "Ubuntu Touch: refusal passed through, LibreOffice never started", rc == 1 and jload(so).get("cause") == "not_on_this_platform"
               and not os.path.exists(w.soffice_log), so)
-        rc, so, se, calls = w.run(rd, [doc, "--out-dir", out], mode="installing:1000", wait=(0.5, 0.05))
+        rc, so, se, calls = w.run(rd, [doc, "--out-dir", out], mode="installing:1000", wait=(0.5, 0.05), timeout=30)
         check(f"RD5-{skill}", "engine_installing wait bounded", rc == 1 and jload(so).get("error") == "engine_installing", so)
         rc, so, se, calls = w.run(rd, [doc, "--out-dir", out], mode="okbutnofile")
         check(f"RD6-{skill}", "'ok' without a PDF is a failure", rc == 1 and jload(so).get("error") in ("conversion_failed",), so)
@@ -260,6 +269,20 @@ def renderer_tests(w):
     check("RR2", "audit in the bridge interval says the same", rc == 1 and "briglia-toolchain wait python" in se and "Traceback" not in se, se)
 
 
+NORMALIZE = r'''
+import sys
+sys.path.insert(0, sys.argv[1])
+import audit_pdf
+print(repr(audit_pdf.normalize("Ligature \ufb01 Café — 42, ÉTÉ!")))
+'''
+
+
+def normalize_tests(w):
+    p = subprocess.run([w.py, "-c", NORMALIZE, os.path.join(SKILLS, "pdf")], capture_output=True, text=True)
+    check("RR3", "audit's normalize is unchanged (§2.4): ligatures folded, accents dropped, [a-z0-9] kept",
+          p.stdout.strip() == repr("ligature fi cafe 42 ete"), p.stdout + p.stderr)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--python", required=True)
@@ -269,6 +292,7 @@ def main():
         render_pdf_tests(w)
         doc_tests(w)
         renderer_tests(w)
+        normalize_tests(w)
     print(f"\n{TOTAL[0] - len(FAILS)}/{TOTAL[0]} skill-script checks passed")
     sys.exit(1 if FAILS else 0)
 
