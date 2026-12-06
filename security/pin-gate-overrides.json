@@ -2,12 +2,12 @@
   "schema": 1,
   "overrides": [
     {
-      "component": "vendored:boringssl:swift-nio-ssl",
-      "blocker": "GHSA-9556-94c5-c3j8",
-      "reason": "2019 swift-nio-ssl Executable Stack advisory, fixed in 2.4.1; we ship 2.37.6. Upstream range text '2.0.0<=2.4.0' is malformed, so the gate cannot evaluate it. Owner approval: Telegram msg 8955, 2026-12-02 17:57 EST.",
+      "component": "toolpack:python",
+      "blocker": "CVE-2026-124249",
+      "reason": "CPython http.cookiejar: a site can delete other sites' cookies in a shared cookie jar; no code execution or disclosure; Briglia's skills make no web requests. No fixed CPython 3.14 release exists (3.14.10 is the newest; python-build-standalone 20261201 still ships it). Ends at the first python-build-standalone build with 3.14.11 (bump the pin). Owner approval: Telegram msg 9224, 2026-12-06 15:57 EST.",
       "approvedBy": "Matteo",
-      "approvedOn": "2026-12-02",
-      "expires": "2026-12-31"
+      "approvedOn": "2026-12-06",
+      "expires": "2027-01-05"
     }
   ]
 }

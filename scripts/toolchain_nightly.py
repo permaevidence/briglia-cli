@@ -87,10 +87,13 @@ def main():
             for attempt in range(3):
                 pdf = os.path.join(work, f"sample{attempt}.pdf")
                 p = subprocess.run([exe, "__html-pdf", sample, pdf], capture_output=True, text=True, env=env, timeout=600)
-                try:
-                    res_json = json.loads(p.stdout.strip().splitlines()[-1]) if p.stdout.strip() else {}
-                except ValueError:
-                    res_json = {}
+                res_json = {}
+                for cand in (p.stdout.strip(), (p.stdout.strip().splitlines() or [""])[-1]):
+                    try:
+                        res_json = json.loads(cand)
+                        break
+                    except ValueError:
+                        continue
                 cmd = None
                 if res_json.get("error") == "missing_system_libraries" and res_json.get("next"):
                     cmd = res_json["next"][0]
