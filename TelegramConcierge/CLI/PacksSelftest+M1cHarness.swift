@@ -149,7 +149,9 @@ extension PacksHarness {
         p.executableURL = URL(fileURLWithPath: path)
         p.arguments = args
         var env = try childEnv(extra)
-        env["PATH"] = "/usr/bin:/bin"
+        if extra["PATH"] == nil { env["PATH"] = "/usr/bin:/bin" }
+        // An activated venv of whoever runs the selftest is not the test's (M2b).
+        if extra["VIRTUAL_ENV"] == nil { env.removeValue(forKey: "VIRTUAL_ENV") }
         p.environment = env
         let out = Pipe(), err = Pipe()
         p.standardOutput = out

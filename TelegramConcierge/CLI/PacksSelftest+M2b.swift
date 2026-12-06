@@ -22,6 +22,34 @@ extension PacksHarness {
         runM2bChanges()
         runM2bLate()
         runM2bSources()
+        runM2bFallback()
+    }
+
+    /// Before the pack is installed, python3/pip are the computer's own; in a
+    /// development build only with the test switch, so no test can reach a
+    /// real system or Homebrew Python (coordinator rule 2026-12-05).
+    func runM2bFallback() {
+        run("m2b python env fallback") {
+            try withServer { s in
+                let fx = try pythonPin(server: s)
+                use([fx.pin])                                   // not installed
+                let sys = group.appendingPathComponent("sysbin", isDirectory: true)
+                try FileManager.default.createDirectory(at: sys, withIntermediateDirectories: true)
+                for n in ["python3", "pip"] {
+                    try Data("#!/bin/sh\necho \"fake-system-\(n) $*\"\n".utf8).write(to: sys.appendingPathComponent(n))
+                    chmod(sys.appendingPathComponent(n).path, 0o755)
+                }
+                let path = sys.path + ":/usr/bin:/bin"
+                let py = try launcher(PythonPack.id, "python3")
+                let pip = try launcher(PythonPack.id, "pip")
+                let off = try runTool(py, ["x"], env: ["PATH": path])
+                let offPip = try runTool(pip, ["install", "y"], env: ["PATH": path])
+                let on = try runTool(py, ["x"], env: ["PATH": path, "BRIGLIA_PACK_TEST_SYSTEM_FALLBACK": "1"])
+                check("TV62", "until the pack is installed python3 is the computer's own (with the test switch, a fake); a development build without it never runs a system python3 or pip",
+                      !off.out.contains("fake-system") && !offPip.out.contains("fake-system") && off.status != 0 && offPip.status != 0
+                      && on.out.contains("fake-system-python3 x"), off.out + off.err + offPip.out + on.out + on.err)
+            }
+        }
     }
 
     func distInfo(_ env: URL?, _ name: String, _ version: String, direct: String? = nil) throws {
@@ -230,6 +258,20 @@ extension PacksHarness {
                 let final = cur.map { PythonUserEnv.userLayer($0.dir) } ?? []
                 check("TV60b", "once saved, the change is applied once and never replayed over the user's later install",
                       ok == .applied(["lim==1.0"]) && again2 == .none && final.contains("lim==3.0"), "\(ok) \(again2) \(final)")
+                // Round 6: a source change with nothing to apply (the same version already here) is saved too, or reported.
+                if let sp = e1.flatMap({ PythonUserEnv.sitePackages($0.dir) }) { PacksFixture.forceRemove(sp.appendingPathComponent("lim-1.0.dist-info")) }
+                try distInfo(e1?.dir, "lim", "3.0")                    // e1 moves to 3.0; here is already 3.0
+                if let c = cur { chmod(c.dir.path, 0o555) }
+                var n6: [String] = []
+                let noop = withDataRoot(child) { PythonUserEnv.syncLate(notify: { n6.append($0) }) }
+                if let c = cur { chmod(c.dir.path, 0o755) }
+                if let sp = cur.flatMap({ PythonUserEnv.sitePackages($0.dir) }) { PacksFixture.forceRemove(sp.appendingPathComponent("lim-3.0.dist-info")) }
+                try distInfo(cur?.dir, "lim", "4.0")                    // the user's own newer install here
+                let next = withDataRoot(child) { PythonUserEnv.syncLate() }   // e1's 3.0 is not applied over the user's 4.0
+                let l6 = cur.map { PythonUserEnv.userLayer($0.dir) } ?? []
+                check("TV61", "an unsaved advance with nothing to apply is reported (stateUnsaved, a notice), not reported as reconciled",
+                      { if case .stateUnsaved = noop { return true }; return false }() && n6.count == 1
+                      && next == .none && l6.contains("lim==4.0"), "\(noop) \(n6) \(next) \(l6)")
             }
         }
     }
