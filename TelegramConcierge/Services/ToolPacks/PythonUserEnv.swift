@@ -275,7 +275,10 @@ enum PythonUserEnv {
 
     /// One installed project of the user layer: its normalised distribution
     /// name and its requirement line.
-    struct LayerEntry: Equatable { var name: String; var line: String }
+    /// `ident` is what exactly is installed (round 12): the version plus,
+    /// for a direct install, its URL, commit and archive hash. A candidate
+    /// counts as reinstalled only when its identity matches.
+    struct LayerEntry: Equatable { var name: String; var line: String; var ident: String = "" }
 
     /// The environment's own packages as Python reports them. `entries` can be
     /// reinstalled exactly; `unreproducible` names the projects whose recorded
@@ -310,8 +313,8 @@ enum PythonUserEnv {
         if not os.path.isdir(sp):
             sys.exit("not a folder: " + sp)
         sps.append(sp)
-    if len(sps) > 1:
-        sys.exit("more than one site-packages: " + ", ".join(sps))
+    if len(sps) != 1:
+        sys.exit("expected one site-packages in " + lib + ", found " + str(len(sps)))
     dists = []
     if sps:
         for entry in sorted(os.listdir(sps[0])):
@@ -328,6 +331,9 @@ enum PythonUserEnv {
             version = meta.get("Version") if meta is not None else None
             if not name or not version:
                 sys.exit("no name or version in the metadata of " + where)
+            # pip writes RECORD last: without it the install was cut short.
+            if where.endswith(".dist-info") and not os.path.exists(os.path.join(where, "RECORD")):
+                sys.exit("an incomplete installation (no RECORD) at " + where)
             # Read directly: Distribution.read_text hides a PermissionError.
             try:
                 with open(os.path.join(where, "direct_url.json"), encoding="utf-8") as f:
@@ -356,6 +362,7 @@ enum PythonUserEnv {
             return .failure(ListFailure(reason: "the package listing could not be read"))
         }
         var lines: [String: String] = [:]
+        var idents: [String: String] = [:]
         var unrepro: [String: String] = [:]
         var seen: [String: String] = [:]
         for d in dists {
@@ -369,12 +376,12 @@ enum PythonUserEnv {
             }
             seen[key] = version
             switch requirement(name: name, version: version, direct: d["direct_url"]) {
-            case .success(let line): lines[key] = line
+            case .success(let line): lines[key] = line; idents[key] = "\(version)|\(sourceIdentity(d["direct_url"]))"
             case .failure(let why): unrepro[key] = "\(name) (\(why.reason))"
             }
         }
         return .success(Listing(digest: RuntimeFS.sha256(data),
-                                entries: lines.keys.sorted().map { LayerEntry(name: $0, line: lines[$0]!) },
+                                entries: lines.keys.sorted().map { LayerEntry(name: $0, line: lines[$0]!, ident: idents[$0] ?? "") },
                                 unreproducible: unrepro.keys.sorted().map { unrepro[$0]! }))
     }
 
@@ -402,7 +409,31 @@ enum PythonUserEnv {
         if let dir = o["dir_info"] as? [String: Any], (dir["editable"] as? Bool) == true {
             return .failure(ListFailure(reason: "an editable install"))
         }
+        if let h = archiveHash(o) { return .success("\(name) @ \(url)#\(h.alg)=\(h.hex)") }
         return .success("\(name) @ \(url)")
+    }
+
+    /// The archive digest PEP 610 recorded (`hashes`, or the older `hash`).
+    static func archiveHash(_ o: [String: Any]) -> (alg: String, hex: String)? {
+        guard let a = o["archive_info"] as? [String: Any] else { return nil }
+        let ok = { (s: String) in !s.isEmpty && s.allSatisfy { $0.isHexDigit } }
+        if let hs = a["hashes"] as? [String: String] {
+            for alg in ["sha256", "sha384", "sha512", "sha224", "sha1", "md5"] { if let v = hs[alg], ok(v) { return (alg, v.lowercased()) } }
+        }
+        if let h = a["hash"] as? String, let eq = h.firstIndex(of: "=") {
+            let alg = String(h[..<eq]), v = String(h[h.index(after: eq)...])
+            if ["sha256", "sha384", "sha512", "sha224", "sha1", "md5"].contains(alg), ok(v) { return (alg, v.lowercased()) }
+        }
+        return nil
+    }
+
+    /// What a direct install came from, for comparison: URL, commit, digest.
+    static func sourceIdentity(_ direct: Any?) -> String {
+        guard let o = direct as? [String: Any], let url = o["url"] as? String else { return "index" }
+        var parts = [url]
+        if let vcs = o["vcs_info"] as? [String: Any], let c = vcs["commit_id"] as? String { parts.append("commit=\(c)") }
+        if let h = archiveHash(o) { parts.append("\(h.alg)=\(h.hex)") }
+        return parts.joined(separator: " ")
     }
 
     /// Best effort (status, validation of a new environment): the entries, or
@@ -410,6 +441,11 @@ enum PythonUserEnv {
     static func layer(_ dir: URL, python: String? = nil) -> [LayerEntry] {
         guard case .success(let l) = listing(dir, python: python ?? dir.appendingPathComponent("bin/python").path) else { return [] }
         return l.entries
+    }
+    /// Every project the user installed, reinstallable or not (round 12).
+    static func installedCount(_ dir: URL) -> Int {
+        guard case .success(let l) = listing(dir, python: dir.appendingPathComponent("bin/python").path) else { return 0 }
+        return l.entries.count + l.unreproducible.count
     }
     static func userLayer(_ dir: URL, python: String? = nil) -> [String] { layer(dir, python: python).map(\.line) }
     static func layerMap(_ dir: URL, python: String? = nil) -> [String: String] {
@@ -662,7 +698,26 @@ enum PythonUserEnv {
         // recorded, and pip's dependency check may report nothing new — the
         // new base's own packages can break a user package's requirements.
         if !requirements.isEmpty {
-            failed += validate(dir: dir, entries: entries, already: failed, previous: previous, id: id)
+            // Round 12: the candidate's own listing must succeed (a failure is
+            // a failed build, never "nothing installed"), and a project present
+            // as something other than what was recorded is removed again, so
+            // an accepted omission never carries a different version or build.
+            switch validate(dir: dir, entries: entries, already: failed, previous: previous, id: id) {
+            case .failure(let f):
+                try? RuntimeFS.removeTree(dir)
+                return .failed("the packages of the new environment cannot be read (\(f.reason))")
+            case .success(let v):
+                for e in v.mismatched where !pipUninstall(dir, e.name, id: id) {
+                    try? RuntimeFS.removeTree(dir)
+                    return .failed("\(e.name) was installed as a different version or build and could not be removed again")
+                }
+                if !v.mismatched.isEmpty, case .success(let again) = listing(dir, python: dir.appendingPathComponent("bin/python").path),
+                   let left = v.mismatched.first(where: { m in again.entries.contains { $0.name == m.name } }) {
+                    try? RuntimeFS.removeTree(dir)
+                    return .failed("\(left.name) was installed as a different version or build and is still there")
+                }
+                failed += v.failed
+            }
         }
         PackSeams.crash("user-env-before-complete")
         let info = Info(id: id, base: base, createdAt: Date())
@@ -679,10 +734,26 @@ enum PythonUserEnv {
     /// Requirements not installed exactly as recorded, and the projects
     /// `pip check` newly reports in `dir` (compared with `previous` when it
     /// can run; `before` when the caller already has that list).
-    static func validate(dir: URL, entries: [LayerEntry], already: [String], previous: URL?, before: [String]? = nil, id: String) -> [String] {
+    struct Validation { var failed: [String]; var mismatched: [LayerEntry] }
+
+    /// Requirements not installed exactly as recorded (absent, or present with
+    /// another version or source: `mismatched`), and the projects `pip check`
+    /// newly reports in `dir` (compared with `previous` when it can run;
+    /// `before` when the caller already has that list). A listing failure of
+    /// `dir` is returned as such (round 12).
+    static func validate(dir: URL, entries: [LayerEntry], already: [String], previous: URL?, before: [String]? = nil,
+                         id: String) -> Result<Validation, ListFailure> {
+        let have: [String: LayerEntry]
+        switch listing(dir, python: dir.appendingPathComponent("bin/python").path) {
+        case .failure(let f): return .failure(f)
+        case .success(let l): have = Dictionary(l.entries.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
+        }
         var out: [String] = []
-        let have = layerMap(dir)
-        for e in entries where !already.contains(e.line) && have[e.name] != e.line { out.append(e.line) }
+        var mismatched: [LayerEntry] = []
+        for e in entries where !already.contains(e.line) {
+            guard let h = have[e.name] else { out.append(e.line); continue }
+            if h.line != e.line || h.ident != e.ident { out.append(e.line); mismatched.append(h) }
+        }
         let now = pipCheck(dir, id: id)
         let old = before ?? (previous.map { pipCheck($0, id: id) } ?? [])
         for line in Set(now).subtracting(old).sorted() {
@@ -690,7 +761,7 @@ enum PythonUserEnv {
             let r = entries.first { $0.name == name }?.line ?? name
             if !r.isEmpty, !already.contains(r), !out.contains(r) { out.append(r) }
         }
-        return out
+        return .success(Validation(failed: out, mismatched: mismatched))
     }
 
 
@@ -893,7 +964,14 @@ enum PythonUserEnv {
         defer { lease.release() }
         guard let sel = lease.selections[PythonPack.id], let selDir = lease.paths[PythonPack.id] else { return .packNotReady }
         if cur.info.base == sel.gen { saveState(nil); return .upToDate }
-        let oldUsable = baseUsable(cur.info.base)
+        // Round 12: only a confirmed removal of the old Python lets a rebuild
+        // drop packages without --accept-missing; an error checking it keeps
+        // the environment as it is.
+        let oldState = baseState(cur.info.base)
+        if case .unknown(let why) = oldState {
+            return .failed("the previous Python of your environment could not be checked (\(why)); it stays as it is")
+        }
+        let oldUsable = oldState == .usable
         // The hold only spares a still-working environment repeated attempts;
         // one whose Python is gone is always rebuilt (round 1, R7).
         if !force, oldUsable, let s = loadState(), s.base == sel.gen, Date().timeIntervalSince(s.failedAt) < failureHoldSeconds { return .held }
@@ -997,11 +1075,36 @@ enum PythonUserEnv {
     }
 
     /// The generation can still run an environment (admitted, then released).
-    static func baseUsable(_ g: PackGenRef) -> Bool {
-        guard let f = admitBase(g) else { return false }
-        f.release()
-        return true
+    /// The old base, decided (round 12): `gone` only when its removal is
+    /// confirmed (no use sidecar, no generation, a removal underway, or no
+    /// interpreter file); a lock or file error is `unknown`, never "gone".
+    enum BaseState: Equatable { case usable, gone, unknown(String) }
+
+    static func baseState(_ g: PackGenRef) -> BaseState {
+        let use = PackStorePaths.genSidecar(g.pin, g.generation, "use")
+        let f: PackFlock
+        switch PackFlock.take(use, mode: .shared, create: false) {
+        case .locked(let l): f = l
+        case .absent: return .gone
+        case .busy: return .unknown("its Python is being changed right now")
+        case .failed(let why): return .unknown(why)
+        }
+        defer { f.release() }
+        guard let info = PackStore.generations(of: g.pin).first(where: { $0.generation == g.generation }) else { return .gone }
+        if info.removing || info.dir == .absent || !info.hasComplete { return .gone }
+        guard info.dir == .directory else { return .unknown("its Python's folder is not a folder") }
+        if let problem = info.markerProblem { return .unknown("its Python's record cannot be read (\(problem))") }
+        guard info.marker?.pinDigest == g.digest else { return .gone }
+        let interp = PackStorePaths.genDir(g.pin, g.generation).appendingPathComponent(PackPythonRecipe.interpreter).path
+        var st = stat()
+        if lstat(interp, &st) != 0 {
+            let e = errno
+            return (e == ENOENT || e == ENOTDIR) ? .gone : .unknown("\(interp): \(String(cString: strerror(e)))")
+        }
+        return (st.st_mode & S_IFMT) == S_IFREG ? .usable : .gone
     }
+
+    static func baseUsable(_ g: PackGenRef) -> Bool { baseState(g) == .usable }
 
     static func names(_ reqs: [String], limit: Int? = 5) -> String {
         let n = reqs.map { r -> String in
@@ -1109,7 +1212,7 @@ enum PythonUserEnv {
 
     static func statusLine() -> String? {
         guard let env = current() else { return nil }
-        let n = userLayer(env.dir).count
+        let n = installedCount(env.dir)
         return "🐍 Your Python environment: \(n) package\(n == 1 ? "" : "s") you installed, \(PackStatusText.mb(bytes(env)))"
     }
 
@@ -1117,7 +1220,7 @@ enum PythonUserEnv {
         guard let env = current() else {
             return ["  your Python environment: not made yet (the first python3, pip or briglia-python run makes it)", systemPythonLine]
         }
-        let n = userLayer(env.dir).count
+        let n = installedCount(env.dir)
         var out = ["  your Python environment: \(n) package\(n == 1 ? "" : "s") you installed, \(PackStatusText.mb(bytes(env))), on python \(env.info.base.version) g\(env.info.base.generation)"]
         out.append(systemPythonLine)
         // Never merged (round 8): what the previous environment has that this
