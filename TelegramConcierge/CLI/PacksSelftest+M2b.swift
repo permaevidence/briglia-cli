@@ -85,7 +85,20 @@ extension PacksHarness {
                 check("TV53", "a reinstall that succeeds but leaves a dependency the new Python breaks is not a success (pip check, compared with before)",
                       k == .keptOld(failed: ["app==1.0"]) && notices.count == 1 && notices.first?.contains("app") == true, "\(k) \(notices)")
                 let e1 = withDataRoot(child) { PythonUserEnv.current() }
-                if let sp = e1.flatMap({ PythonUserEnv.sitePackages($0.dir) }) { PacksFixture.forceRemove(sp.appendingPathComponent("app-1.0.dist-info")) }
+                // Round 16b: with --accept-missing, app stays installed with a broken dependency, and the notice says so.
+                var notices96: [String] = []
+                let k96 = withDataRoot(child) { PythonUserEnv.rebuild(table: table, force: true, acceptMissing: true, notify: { notices96.append($0) }) }
+                let now96 = withDataRoot(child) { PythonUserEnv.current() }
+                let lay96 = now96.map { PythonUserEnv.userLayer($0.dir) } ?? []
+                check("TV96", "--accept-missing with a project whose dependency the new Python breaks: it stays installed and the notice says its dependencies no longer fit (never \"without\" it)",
+                      k96 == .switchedWithout(["app==1.0"]) && lay96.contains("app==1.0") && notices96.count == 1
+                      && notices96.first?.contains("dependencies no longer fit") == true && notices96.first?.contains("without app") == false,
+                      "\(k96) \(lay96) \(notices96)")
+                if let sp = now96.flatMap({ PythonUserEnv.sitePackages($0.dir) }) { PacksFixture.forceRemove(sp.appendingPathComponent("app-1.0.dist-info")) }
+                var fx3 = try pythonPin(server: s)
+                fx3.pin.version = "3.14.12"
+                use([fx3.pin])
+                _ = try install(PythonPack.id)
                 // The completion record stays small however many packages there are, and an
                 // unreadable one for `current` is never replaced or deleted.
                 let many = (0..<120).map { "pkg_with_a_rather_long_name_for_the_record_test_\($0)==1.0" }
@@ -907,15 +920,17 @@ extension PacksHarness {
                 _ = try install(PythonPack.id)
                 if let cur = withDataRoot(child, { PythonUserEnv.current() }) {
                     try distInfo(cur.dir, "edsame", "1.0")
+                    try distInfo(cur.dir, "keepme", "1.0")
                     let edReq = group.appendingPathComponent("editable-requirements.txt")
-                    try Data("editable:edsame\n".utf8).write(to: edReq)
+                    try Data("editable:edsame\nkeepme==1.0\n".utf8).write(to: edReq)
                     setenv("PIP_REQUIREMENT", edReq.path, 1)
                     let r95 = withDataRoot(child) { PythonUserEnv.rebuild(table: table, force: true, acceptMissing: true) }
                     unsetenv("PIP_REQUIREMENT")
                     let now95 = withDataRoot(child) { PythonUserEnv.current() }
                     let names95: [String] = now95.flatMap { e in (try? PythonUserEnv.listing(e.dir, python: e.python).get())?.names } ?? ["?"]
                     check("TV95", "a pip setting installs an editable copy of a recorded project: with --accept-missing it is removed and named, never published while reported omitted",
-                          { if case .switchedWithout(let f) = r95 { return f.contains("edsame==1.0") }; return false }() && !names95.contains("edsame")
+                          { if case .switchedWithout(let f) = r95 { return f.contains("edsame==1.0") && !f.contains("keepme==1.0") }; return false }() && !names95.contains("edsame")
+                          && names95.contains("keepme")
                           && now95?.info.base == PythonPack.readySelection(table)?.gen, "\(r95) \(names95)")
                 }
                 // One-at-a-time installs that undo each other are not a success.

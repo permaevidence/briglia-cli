@@ -64,6 +64,11 @@ extension PacksHarness {
         exit 0 ;;
       "-m pip uninstall")
         shift 3
+        # Like pip: without --isolated, PIP_REQUIREMENT adds the names of that file (M2b round 16b).
+        iso=""; for a in "$@"; do [ "$a" = "--isolated" ] && iso=1; done
+        if [ -z "$iso" ] && [ -n "${PIP_REQUIREMENT-}" ]; then
+          for q in $(grep -v '^#' "$PIP_REQUIREMENT" | sed 's/[=<>].*//; s/^editable://'); do rm -rf "$here/lib/python3.14/site-packages/$q"-*.dist-info; done
+        fi
         for a in "$@"; do case "$a" in -*) ;; *) rm -rf "$here/lib/python3.14/site-packages/$a"-*.dist-info
           # zlockun leaves the packages unlistable after its removal (M2b round 13).
           [ "$a" = "zlockun" ] && chmod 311 "$here/lib/python3.14/site-packages";; esac; done
