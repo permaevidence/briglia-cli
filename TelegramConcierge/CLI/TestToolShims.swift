@@ -48,7 +48,8 @@ enum TestToolShims {
             continue
           fi
           case "$a" in
-            -s|--simulate|--dry-run|--just-print|--no-act|--recon|-n) sim=yes ;;
+            -s|--simulate|--just-print|--no-act|--recon) case "$tool" in apt|apt-get) sim=yes ;; esac ;;
+            --dry-run|-n) case "$tool" in apt|apt-get|brew) sim=yes ;; esac ;;
             \(mutatingVerbs.sorted().joined(separator: "|"))) kind=MUTATING ;;
             -S|-S[!sigl]*|-R*|-U*) if [ "$tool" = pacman ]; then kind=MUTATING; fi ;;
           esac

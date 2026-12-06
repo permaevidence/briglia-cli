@@ -80,7 +80,8 @@ for a in "$@"; do
     continue
   fi
   case "$a" in
-    -s|--simulate|--dry-run|--just-print|--no-act|--recon|-n) sim=yes ;;
+    -s|--simulate|--just-print|--no-act|--recon) case "$tool" in apt|apt-get) sim=yes ;; esac ;;
+    --dry-run|-n) case "$tool" in apt|apt-get|brew) sim=yes ;; esac ;;
     {verbs}) kind=MUTATING ;;
     -S|-S[!sigl]*|-R*|-U*) if [ "$tool" = pacman ]; then kind=MUTATING; fi ;;
   esac
@@ -325,6 +326,7 @@ def cmd_selftest() -> int:
           env["PATH"].split(":")[0] == str(g.folder) and env[DIR_VAR] == str(g.folder), env["PATH"])
     cases = [
         ("brew", ["install", "ffmpeg"], "MUTATING"), ("brew", ["--prefix"], "read-only"),
+        ("brew", ["install", "-s", "ffmpeg"], "MUTATING"), ("brew", ["install", "--dry-run", "ffmpeg"], "read-only"),
         ("apt-get", ["-s", "-o", "Debug::NoLocking=true", "dist-upgrade"], "read-only"),
         ("apt-get", ["install", "-y", "x"], "MUTATING"), ("apt", ["upgrade"], "MUTATING"), ("dnf", ["upgrade"], "MUTATING"),
         ("pacman", ["-Ss", "x"], "read-only"), ("pacman", ["-Syu"], "MUTATING"), ("pacman", ["-S", "x"], "MUTATING"),
