@@ -669,6 +669,9 @@ MUTATIONS = [
      [("\"-m\", \"pip\", \"uninstall\", \"--isolated\", \"-y\",", "\"-m\", \"pip\", \"uninstall\", \"-y\",")]),
     ("P392", "the switch notice says an installed project with broken dependencies was left out", "TV96", "m2b python env sources", PUE,
      [("                    let omitted = failed.filter { !broken.contains($0) }\n                    var parts", "                    let omitted = failed\n                    var parts")]),
+    # --- M2b final-review fix (round 16b): pip's configuration file ---
+    ("P393", "the cleanup uninstall reads pip's configuration file", "TV97", "m2b python env changes", PUE,
+     [("        env[\"PIP_CONFIG_FILE\"] = \"/dev/null\"\n", "")]),
     # --- M2b round 10 (coordinator): interpreter options read like CPython's ---
     ("P356", "`-m pip` anywhere in the arguments counts (a script's own arguments take the lock)", "TV74", "m2b python env changes", PUE,
      [("        case .code, .script, .stdin, .nothing: return false\n", "        case .code, .script, .stdin, .nothing: return args.contains(\"pip\")\n")]),
