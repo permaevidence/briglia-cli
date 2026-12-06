@@ -29,6 +29,7 @@ Rules kept here, not by hand:
   a `from` ending in `/` maps a folder's contents, otherwise one member.
 """
 import argparse
+import base64
 import hashlib
 import io
 import json
@@ -442,13 +443,46 @@ def upstream_value(pack, artifact, cache):
         return (text[0].lower() if text else None), "published .sha256"
     if kind == "none":
         return None, "none published (trust on first fetch)"
+    if kind == "gcs-md5":
+        # Chrome for Testing publishes no hash; Google Cloud Storage answers
+        # every object with `x-goog-hash: md5=<base64>` (plan §25.2, §31.2).
+        return gcs_md5(artifact["urls"][0]), "Google Cloud Storage x-goog-hash MD5"
     die(f"{pack['id']}: unknown upstream type {kind!r}")
 
 
-def upstream_decision(kind, expected, digest, how, allow_tofu):
+def gcs_md5(url):
+    if not url.startswith("https://storage.googleapis.com/"):
+        die(f"refusing a gcs-md5 check for an address outside storage.googleapis.com: {url}")
+    req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "briglia-toolchain-pins"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        hashes = r.headers.get_all("x-goog-hash") or []
+    for h in hashes:
+        for part in h.split(","):
+            k, _, v = part.strip().partition("=")
+            if k == "md5" and v:
+                return v
+    return None
+
+
+def md5_b64(blob):
+    return base64.b64encode(hashlib.md5(blob).digest()).decode()
+
+
+def upstream_decision(kind, expected, digest, how, allow_tofu, md5=None):
     """(accepted, what was checked). A declared independent value must be
     found and match; trust on first fetch only for `upstream: none` with
-    --allow-tofu, and then it says so (never as a verified upstream value)."""
+    --allow-tofu, and then it says so (never as a verified upstream value).
+    `gcs-md5` compares Google's MD5 header with the download's MD5 (`md5`,
+    base64) and, being MD5 only, still needs --allow-tofu: the SHA-256 pin is
+    trusted on first fetch until a second network agrees (§5.2, §31.2)."""
+    if kind == "gcs-md5":
+        if expected is None:
+            return False, f"no upstream value found ({how})"
+        if md5 is None or expected != md5:
+            return False, f"MD5 {md5} does not match the upstream value {expected} ({how})"
+        if not allow_tofu:
+            return False, f"the {how} matches, but MD5 alone does not pin the file; rerun with --allow-tofu after a second network agreed (§5.2)"
+        return True, f"{how} matches; SHA-256 TRUSTED ON FIRST FETCH (needs a second network's agreement)"
     if kind != "none":
         if expected is None:
             return False, f"no upstream value found ({how}); --allow-tofu does not cover a missing declared value"
@@ -676,7 +710,8 @@ def bump(src, pack_id, cache_dir, allow_tofu, codesign=None):
             blob = path.read_bytes()
             digest = sha256_hex(blob)
             expected, how = upstream_value(pack, a, ucache)
-            ok, how = upstream_decision(pack.get("upstream", {}).get("type"), expected, digest, how, allow_tofu)
+            ok, how = upstream_decision(pack.get("upstream", {}).get("type"), expected, digest, how, allow_tofu,
+                                        md5=md5_b64(blob))
             if not ok:
                 die(f"{a['name']}: {how}")
             print(f"  {a['name']}: {digest} ({len(blob)} B) — {how}")
@@ -941,6 +976,15 @@ def self_test():
     ok, how = upstream_decision("none", None, "a" * 64, "none", True)
     check("trust on first fetch only for upstream none, and disclosed", ok and "TRUST ON FIRST FETCH" in how
           and upstream_decision("none", None, "a" * 64, "none", False)[0] is False)
+    # gcs-md5 (Chrome for Testing, §31.2): the MD5 header must match, and the
+    # SHA-256 pin still needs --allow-tofu (a second network).
+    m = md5_b64(b"briglia")
+    ok, how = upstream_decision("gcs-md5", m, "a" * 64, "GCS", True, md5=m)
+    check("gcs-md5: a matching MD5 is accepted only with --allow-tofu, and disclosed",
+          ok and "TRUSTED ON FIRST FETCH" in how and upstream_decision("gcs-md5", m, "a" * 64, "GCS", False, md5=m)[0] is False)
+    check("gcs-md5: a different or missing MD5 is refused",
+          upstream_decision("gcs-md5", m, "a" * 64, "GCS", True, md5=md5_b64(b"other"))[0] is False
+          and upstream_decision("gcs-md5", None, "a" * 64, "GCS", True, md5=m)[0] is False)
     # The python pack (M2): pip's wheel choice per platform, the lock.
     wr = wheel_rank
     check("wheel choice: cp314 macOS arm64 and universal2 wheels fit macOS 14; newer macOS, free-threaded and other CPUs do not",
