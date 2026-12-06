@@ -125,7 +125,7 @@ enum HTMLPDFMatrix {
                 // delay canary (a print waits for the load event), so
                 // asynchronous requests have time to leave in the control.
                 let keep = "<img src=\"\(delay.origin)/slow-\(name).png\">"
-                try? Data("<!doctype html><html><head><meta charset=\"utf-8\"></head><body><p>case \(name)</p>\(body)\(keep)</body></html>".utf8).write(to: page)
+                try? PrivateStorage.writeAtomically(Data("<!doctype html><html><head><meta charset=\"utf-8\"></head><body><p>case \(name)</p>\(body)\(keep)</body></html>".utf8), to: page, mode: 0o600)
                 func once(_ isolated: Bool) -> (Int, Int, HeadlessShellPDF.Print) {
                     canary.reset()
                     let out = dir.appendingPathComponent("\(name)-\(isolated ? "p" : "c")-\(UUID().uuidString).pdf")
@@ -157,7 +157,7 @@ enum HTMLPDFMatrix {
         }
         // A page that would navigate itself without script is refused before any spawn.
         let refresh = dir.appendingPathComponent("refresh.html")
-        try? Data("<!doctype html><meta http-equiv=\"refresh\" content=\"0;url=x.html\"><p>r</p>".utf8).write(to: refresh)
+        try? PrivateStorage.writeAtomically(Data("<!doctype html><meta http-equiv=\"refresh\" content=\"0;url=x.html\"><p>r</p>".utf8), to: refresh, mode: 0o600)
         let rr = HeadlessShellPDF.printPage(executable: e.executable, input: refresh, output: dir.appendingPathComponent("r.pdf"), paper: "a4",
                                             fontsDir: e.fontsDir, fontsConf: e.fontsConf)
         rows.append(HTMLPDFMatrixCase(destination: "-", name: "meta-refresh", controlTcp: 0, controlUdp: 0, productionTcp: 0, productionUdp: 0,
@@ -173,7 +173,7 @@ enum HTMLPDFMatrix {
     static func proxyCase(_ e: HTMLPDFEngine, canary: LoopbackCanary, dir: URL, settle: TimeInterval, log: (String) -> Void) -> HTMLPDFMatrixCase {
         let target = "http://192.0.2.1:9/x.png"        // TEST-NET-1: only a proxy can answer
         let page = dir.appendingPathComponent("proxy.html")
-        try? Data("<!doctype html><html><head><meta charset=\"utf-8\"></head><body><img src=\"\(target)\"></body></html>".utf8).write(to: page)
+        try? PrivateStorage.writeAtomically(Data("<!doctype html><html><head><meta charset=\"utf-8\"></head><body><img src=\"\(target)\"></body></html>".utf8), to: page, mode: 0o600)
         let proxy = canary.origin
         let saved = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]
         HeadlessShellPDF.extraEnvironmentForTesting = Dictionary(uniqueKeysWithValues: saved.map { ($0, proxy) })
