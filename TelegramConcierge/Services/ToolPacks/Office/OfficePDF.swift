@@ -48,7 +48,7 @@ enum OfficePDF {
             bodies["\(ns.substring(with: m.range(at: 1))) \(ns.substring(with: m.range(at: 2)))"] = ns.substring(with: m.range(at: 3))
         }
         let fam = NSRegularExpression.escapedPattern(for: family)
-        guard let nameRE = try? NSRegularExpression(pattern: #"/FontName\s*/(?:[A-Z]{6}\+)?"# + fam + #"(?:[^\s/<>\[\]()]*)"#),
+        guard let nameRE = try? NSRegularExpression(pattern: #"/FontName\s*/(?:[A-Z]{6}\+)?"# + fam + #"(?:-[^\s/<>\[\]()]*)?(?![^\s/<>\[\]()])"#),
               let fileRE = try? NSRegularExpression(pattern: #"/FontFile[23]?\s+(\d+)\s+(\d+)\s+R"#),
               let typeRE = try? NSRegularExpression(pattern: #"/Type\s*/FontDescriptor\b"#) else { return false }
         for body in bodies.values {

@@ -297,7 +297,10 @@ enum OfficeRecords {
 
     static func hasLaunched(_ identity: String) -> Bool { contains(launched, identity) }
     static func recordLaunch(_ identity: String) { add(launched, identity) }
-    static func selfTestKey(_ e: OfficeEngine) -> String { "\(e.identity)|fonts:\(e.fontsKey)|v1" }
+    /// v2: the Inter check now needs an embedded font stream (Codex
+    /// implementation review r5), so a v1 pass no longer counts.
+    static let selfTestVersion = "v2"
+    static func selfTestKey(_ e: OfficeEngine) -> String { "\(e.identity)|fonts:\(e.fontsKey)|\(selfTestVersion)" }
     static func passed(_ e: OfficeEngine) -> Bool { contains(selfTests, selfTestKey(e)) }
     static func recordPass(_ e: OfficeEngine) { add(selfTests, selfTestKey(e)) }
 }
