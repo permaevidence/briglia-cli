@@ -169,13 +169,18 @@ def pdf_group(a, work):
         try:
             rep = json.loads(so)
         except ValueError:
-            rep = {}
-        check(g, f"{name}: audit page count {truth['pages']}", rep.get("pages") == truth["pages"], rep.get("pages"))
-        check(g, f"{name}: audit page size '{truth['page_size']}' (pdfinfo's string)", rep.get("page_size") == truth["page_size"], rep.get("page_size"))
-        check(g, f"{name}: audit pdf_version {truth['pdf_version']}", rep.get("pdf_version") == truth["pdf_version"], rep.get("pdf_version"))
-        if "chars" in truth:
-            got = [p["text_chars"] for p in rep.get("per_page_text_chars", [])]
-            check(g, f"{name}: audit text characters {truth['chars']}", got[:1] == [truth["chars"]], got)
+            rep = None
+        # The audit's own checks count only on a report the audit produced
+        # (a crash must not pass as a wrong value).
+        if rc != 0 or not isinstance(rep, dict) or "pages" not in rep:
+            check(g, f"{name}: audit ran and produced its report", False, (rc, so[-200:], se[-300:]))
+        else:
+            check(g, f"{name}: audit page count {truth['pages']}", rep.get("pages") == truth["pages"], rep.get("pages"))
+            check(g, f"{name}: audit page size '{truth['page_size']}' (pdfinfo's string)", rep.get("page_size") == truth["page_size"], rep.get("page_size"))
+            check(g, f"{name}: audit pdf_version {truth['pdf_version']}", rep.get("pdf_version") == truth["pdf_version"], rep.get("pdf_version"))
+            if "chars" in truth:
+                got = [p["text_chars"] for p in rep.get("per_page_text_chars", [])]
+                check(g, f"{name}: audit text characters {truth['chars']}", got[:1] == [truth["chars"]], got)
         if truth.get("text") or truth.get("letters"):
             rc, so, se = run([a.python, "-c", PAGE_TEXT, os.path.join(SKILLS, "pdf"), path])
             text = json.loads(so)[0] if rc == 0 else ""

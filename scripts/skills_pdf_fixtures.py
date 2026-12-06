@@ -313,6 +313,9 @@ def fixtures():
     # A catalog whose nested dictionary mentions "/Version /2.0" inside a string: not the catalog's own entry.
     labels = b" /PageLabels << /Nums [0 << /P (draft /Version /2.0) >>] >>"
     F.append(("k27_nested_version_text.pdf", doc([(letter, boxes_content(BOXES))], catalog_extra=labels), dict(base, pdf_version="1.7")))
+    # "endobj" inside a comment before the real /Version: the catalog goes on to its own ">>".
+    F.append(("k30_endobj_in_comment.pdf", doc([(letter, boxes_content(BOXES))], catalog_extra=b" % endobj\n /Version /2.0"),
+              dict(base, pdf_version="2.0")))
     # A comment inside a nested dictionary hides ">>" and "/Version /2.0" until the line ends.
     cmt = b" /ViewerPreferences << % >> /Version /2.0\n/DisplayDocTitle true >>"
     F.append(("k29_comment_in_nested_dict.pdf", doc([(letter, boxes_content(BOXES))], catalog_extra=cmt), dict(base, pdf_version="1.7")))

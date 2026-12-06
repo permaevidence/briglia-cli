@@ -122,6 +122,22 @@ if os.environ.get("T_SIGNAL_IN_COPY"):
             f.write(data[len(data) // 2:])
         return dst
     _sh.copyfile = _half_copy
+if os.environ.get("T_FOLDER_AT_SECOND_PUBLISH") or os.environ.get("T_SIGNAL_BETWEEN_RENAMES"):
+    # Publication hooks: after the first rename into the output folder,
+    # either a folder takes the next destination's name or SIGTERM arrives.
+    import os as _os2, signal as _sg4
+    _real_replace, _seen = _os2.replace, {"n": 0}
+    def _hooked_replace(src, dst, *a, **k):
+        out = _real_replace(src, dst, *a, **k)
+        if ".briglia-doc-" not in str(dst) and ".briglia-doc-" in str(src):
+            _seen["n"] += 1
+            if _seen["n"] == 1:
+                if os.environ.get("T_FOLDER_AT_SECOND_PUBLISH"):
+                    _os2.makedirs(_os2.path.join(_os2.path.dirname(str(dst)), "contact_sheet.png"), exist_ok=True)
+                else:
+                    _os2.kill(_os2.getpid(), _sg4.SIGTERM)
+        return out
+    _os2.replace = _hooked_replace
 if os.environ.get("T_CLOCK_JUMP"):
     # Deterministic "the process resumed late": after the first sleep the
     # monotonic clock is T_CLOCK_JUMP seconds further on.
@@ -191,9 +207,10 @@ def popen_between_attempts(w, script, args, signal_after=1.0, mode="installing:1
     env = dict(os.environ, BRIGLIA_BIN=w.fake, FAKE_LOG=log, FAKE_MODE=mode, FAKE_PDF=w.pdf,
                PATH=w.bin + os.pathsep + "/usr/bin:/bin", T_INSTALL_WAIT_SECONDS="60", T_INSTALL_POLL_SECONDS="3")
     p = subprocess.Popen([w.py, "-c", RUN_MODULE, script] + args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    if wait_for:                       # signal as soon as this file exists
+    if wait_for:                       # signal as soon as a file matching this pattern exists
+        import glob as _glob
         end = time.time() + 30
-        while not os.path.exists(wait_for) and time.time() < end and p.poll() is None:
+        while not _glob.glob(wait_for) and time.time() < end and p.poll() is None:
             time.sleep(0.005)
     else:
         time.sleep(signal_after)
@@ -361,7 +378,7 @@ def doc_tests(w):
         os.environ["TMPDIR"], old_tmp = tmpdir, os.environ.get("TMPDIR")
         try:
             rc, so, se, calls = popen_between_attempts(w, rd, [os.path.join(w.tmp, f"t.{skill}"), "--out-dir", qa, "--dpi", "200"],
-                                                       mode="ok", wait_for=os.path.join(qa, "page-01.png"))
+                                                       mode="ok", wait_for=os.path.join(qa, ".briglia-doc-*", "page-01.png"))
         finally:
             w.pdf = saved
             if old_tmp is None:
@@ -376,16 +393,41 @@ def doc_tests(w):
               os.path.isfile(os.path.join(qa, "contact_sheet.png")) and open(os.path.join(qa, "contact_sheet.png"), "rb").read() == b"EARLIER SHEET")
         # Cancelled half-way through copying the kept PDF: no partial PDF is left.
         qa2 = os.path.join(w.tmp, "sigqa4")
+        os.makedirs(qa2, exist_ok=True)
+        with open(os.path.join(qa2, "page-1.png"), "wb") as f:
+            f.write(b"ANOTHER RUN'S PAGE")
         rc, so, se, calls = w.run(rd, [os.path.join(w.tmp, f"t.{skill}"), "--out-dir", qa2, "--keep-pdf"], env_extra={"T_SIGNAL_IN_COPY": "1"})
         left = sorted(os.listdir(qa2)) if os.path.isdir(qa2) else []
-        check("RD8c", "SIGTERM while the kept PDF is copied → exit 143, cancelled, no partial PDF or staging file left",
-              rc == 143 and jload(so).get("error") == "cancelled" and not left, (rc, so[-200:], left))
+        check("RD8c", "SIGTERM while the kept PDF is copied → exit 143, cancelled, no partial PDF or staging left, a page this run did not write untouched",
+              rc == 143 and jload(so).get("error") == "cancelled" and left == ["page-1.png"]
+              and open(os.path.join(qa2, "page-1.png"), "rb").read() == b"ANOTHER RUN'S PAGE", (rc, so[-200:], left))
         qa4 = os.path.join(w.tmp, "keepqa")
         rc, so, se, calls = w.run(rd, [os.path.join(w.tmp, f"t.{skill}"), "--out-dir", qa4, "--keep-pdf", "--sheet"])
         left = sorted(os.listdir(qa4)) if os.path.isdir(qa4) else []
         check("RD12", "--keep-pdf --sheet: the PDF and the sheet are published under their names, no staging names left",
               rc == 0 and f"t.pdf" in left and "contact_sheet.png" in left and not [n for n in left if n.startswith(".briglia-doc-")]
               and f"PDF: {os.path.join(os.path.realpath(qa4), 't.pdf')}" in so, (rc, left, so[-300:]))
+        # Publication fails half-way (the sheet's name is taken by a folder after the PDF moved): all or nothing.
+        qa5 = os.path.join(w.tmp, "pubfail")
+        os.makedirs(qa5, exist_ok=True)
+        for n, data in (("t.pdf", b"PREVIOUS PDF"), ("page-1.png", b"PREVIOUS PAGE")):
+            with open(os.path.join(qa5, n), "wb") as f:
+                f.write(data)
+        rc, so, se, calls = w.run(rd, [os.path.join(w.tmp, f"t.{skill}"), "--out-dir", qa5, "--keep-pdf", "--sheet"],
+                                  env_extra={"T_FOLDER_AT_SECOND_PUBLISH": "1"})
+        left = sorted(os.listdir(qa5))
+        check("RD13", "a failed second rename → output_failed, the earlier PDF and page back in place, no staging left",
+              rc == 1 and jload(so).get("error") == "output_failed" and left == ["contact_sheet.png", "page-1.png", "t.pdf"]
+              and open(os.path.join(qa5, "t.pdf"), "rb").read() == b"PREVIOUS PDF"
+              and open(os.path.join(qa5, "page-1.png"), "rb").read() == b"PREVIOUS PAGE"
+              and os.path.isdir(os.path.join(qa5, "contact_sheet.png")), (rc, so[-300:], left))
+        # SIGTERM between two renames: held back until the result is complete.
+        qa6 = os.path.join(w.tmp, "pubsig")
+        rc, so, se, calls = w.run(rd, [os.path.join(w.tmp, f"t.{skill}"), "--out-dir", qa6, "--keep-pdf", "--sheet"],
+                                  env_extra={"T_SIGNAL_BETWEEN_RENAMES": "1"})
+        left = sorted(os.listdir(qa6)) if os.path.isdir(qa6) else []
+        check("RD14", "SIGTERM between the final renames → the result is complete (page, PDF, sheet), no staging left, then the signal ends the run",
+              rc in (-15, 143) and left == ["contact_sheet.png", "page-1.png", "t.pdf"], (rc, so[-200:], left))
         # A signal at the handoff (right before the conversion's handlers are restored).
         qa3 = os.path.join(w.tmp, "sigqa5")
         rc, so, se, calls = w.run(rd, [os.path.join(w.tmp, f"t.{skill}"), "--out-dir", qa3, "--sheet"], env_extra={"T_SIGNAL_BEFORE_RESTORE": "1"})
@@ -415,11 +457,11 @@ def doc_tests(w):
     t0 = time.time()
     rc, so, se, calls = w.run(oc, [book, os.path.join(w.tmp, "t4.pdf")], mode="sleep", env_extra={"T_SIGNAL_IN_POPEN": "1"}, timeout=60)
     notes = [json.loads(l) for l in open(os.path.join(w.tmp, f"log{w.n}"))] if os.path.exists(os.path.join(w.tmp, f"log{w.n}")) else []
+    check("OC9", "office_convert: a signal while __office-convert is being started still reaches it: exit 143 at once",
+          rc == 143 and time.time() - t0 < 20 and any(n.get("signal") == 15 for n in notes), (rc, round(time.time() - t0, 1), notes))
     rc, so, se, calls = w.run(oc, [book, os.path.join(w.tmp, "t5.pdf")], env_extra={"T_SIGNAL_BEFORE_RESTORE": "1"})
     check("OC10", "office_convert: SIGTERM right before the handlers are restored → cancelled, exit 143",
           rc == 143 and jload(so).get("error") == "cancelled", (rc, so[-200:]))
-    check("OC9", "office_convert: a signal while __office-convert is being started still reaches it: exit 143 at once",
-          rc == 143 and time.time() - t0 < 20 and any(n.get("signal") == 15 for n in notes), (rc, round(time.time() - t0, 1), notes))
     rc, so, se, calls = popen_between_attempts(w, oc, [book, os.path.join(w.tmp, "sig2.pdf")], signal_after=1.5, mode="sleep")
     notes = [json.loads(l) for l in open(os.path.join(w.tmp, f"log{w.n}"))] if os.path.exists(os.path.join(w.tmp, f"log{w.n}")) else []
     check("OC7", "office_convert: SIGTERM while __office-convert runs reaches it; exit 143",
@@ -467,6 +509,35 @@ def upgrade_fixture_tests(w):
               r.returncode == 1 and "briglia-toolchain wait python" in r.stderr and "Traceback" not in r.stderr, (r.returncode, r.stderr[-300:]))
 
 
+LIMIT = r'''
+import sys, json
+sys.path.insert(0, sys.argv[1])
+import audit_pdf
+from pathlib import Path
+out = {}
+for name in sys.argv[2:]:
+    audit_pdf._MAX_ENTRIES = 1_000_000
+    full = audit_pdf.pdf_version(Path(name))
+    audit_pdf._MAX_ENTRIES = 3
+    small = audit_pdf.pdf_version(Path(name))
+    out[name] = [full, small]
+print(json.dumps(out))
+'''
+
+
+def limit_tests(w):
+    plain = os.path.join(w.tmp, "lim-plain.pdf")
+    with open(plain, "wb") as f:
+        f.write(fx.doc([(b"/MediaBox [0 0 612 792]", fx.boxes_content(fx.BOXES))], catalog_extra=b" /Version /2.0"))
+    packed = os.path.join(w.tmp, "lim-packed.pdf")
+    with open(packed, "wb") as f:
+        f.write(fx.compressed_root_pdf())
+    p = subprocess.run([w.py, "-c", LIMIT, os.path.join(SKILLS, "pdf"), plain, packed], capture_output=True, text=True)
+    got = json.loads(p.stdout) if p.returncode == 0 else {}
+    check("RR5", "cross-reference entry limit (3 here): the reader stops and the header's version stands (classic table and xref stream)",
+          got.get(plain) == ["2.0", "1.7"] and got.get(packed) == ["2.0", "1.7"], (got, p.stderr[-300:]))
+
+
 def normalize_tests(w):
     p = subprocess.run([w.py, "-c", NORMALIZE, os.path.join(SKILLS, "pdf")], capture_output=True, text=True)
     check("RR3", "audit's normalize is unchanged (§2.4): ligatures folded, accents dropped, [a-z0-9] kept",
@@ -483,6 +554,7 @@ def main():
         doc_tests(w)
         renderer_tests(w)
         normalize_tests(w)
+        limit_tests(w)
         upgrade_fixture_tests(w)
     print(f"\n{TOTAL[0] - len(FAILS)}/{TOTAL[0]} skill-script checks passed")
     sys.exit(1 if FAILS else 0)

@@ -92,6 +92,7 @@ def form_values(doc, page) -> str:
 _MAX_STREAM = 32 * 1024 * 1024
 _MAX_SECTIONS = 256
 _MAX_ENTRIES = 1_000_000
+_MAX_OBJECT = 4 * 1024 * 1024
 
 
 def _png_unpredict(data: bytes, columns: int) -> bytes:
@@ -150,11 +151,11 @@ def _active_root(data: bytes) -> bytes | None:
             t = data.index(b"trailer", off)
             for sub in re.finditer(rb"(\d+) (\d+)\s*[\r\n]+((?:\d{10} \d{5} [nf]\s*[\r\n]+)+)", data[off:t]):
                 first = int(sub.group(1))
-                for k, e in enumerate(re.findall(rb"(\d{10}) \d{5} ([nf])", sub.group(3))):
-                    if e[1] == b"n":
-                        entries.setdefault(first + k, ("plain", int(e[0])))
-                if len(entries) > _MAX_ENTRIES:
-                    return None
+                for k, e in enumerate(re.finditer(rb"(\d{10}) \d{5} ([nf])", sub.group(3))):
+                    if e.group(2) == b"n" and first + k not in entries:
+                        if len(entries) >= _MAX_ENTRIES:
+                            return None
+                        entries[first + k] = ("plain", int(e.group(1)))
             trailer = data[t:data.find(b"startxref", t) if data.find(b"startxref", t) > 0 else t + 4096]
         else:
             head, body = _stream_bytes(data, off)
@@ -172,12 +173,10 @@ def _active_root(data: bytes) -> bytes | None:
                         break
                     f = [int.from_bytes(body[pos + sum(w[:c]):pos + sum(w[:c + 1])], "big") if w[c] else (1 if c == 0 else 0) for c in range(3)]
                     pos += step
-                    if f[0] == 1:
-                        entries.setdefault(nums[j] + k, ("plain", f[1]))
-                    elif f[0] == 2:
-                        entries.setdefault(nums[j] + k, ("packed", f[1], f[2]))
-                if len(entries) > _MAX_ENTRIES:
-                    return None
+                    if f[0] in (1, 2) and nums[j] + k not in entries:
+                        if len(entries) >= _MAX_ENTRIES:
+                            return None
+                        entries[nums[j] + k] = ("plain", f[1]) if f[0] == 1 else ("packed", f[1], f[2])
             trailer = head
         if root is None:
             m = re.search(rb"/Root\s+(\d+)\s+\d+\s+R", trailer)
@@ -190,8 +189,9 @@ def _active_root(data: bytes) -> bytes | None:
     if where is None:
         return None
     if where[0] == "plain":
-        end = data.find(b"endobj", where[1])
-        return data[where[1]:end if end > 0 else where[1] + 4096]
+        # The tokenizer reads the dictionary to its own closing ">>" (an
+        # "endobj" inside a comment or a string does not end it).
+        return data[where[1]:where[1] + _MAX_OBJECT]
     head, body = _stream_bytes(data, entries[where[1]][1])
     first = int(re.search(rb"/First\s+(\d+)", head).group(1))
     pairs = [int(v) for v in body[:first].split()]

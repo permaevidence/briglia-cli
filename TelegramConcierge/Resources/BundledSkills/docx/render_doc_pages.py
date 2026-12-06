@@ -347,17 +347,18 @@ def main() -> int:
         return 2
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    for old_png in out_dir.glob("page-*.png"):
-        old_png.unlink()
 
-    # Files this run creates: its page images (the folder's earlier ones were
-    # removed above) and hidden staging names for the kept PDF and the sheet,
-    # renamed into place only at the end. Cancellation removes only these.
-    stage_id = f".briglia-doc-{os.getpid()}-{uuid.uuid4().hex[:8]}"
-    staged = []
-    published = False
+    # Everything this run writes goes into its own hidden folder inside the
+    # output folder (pages, the kept PDF, the sheet) and is published at the
+    # end in one step, signals held back. A stop, an error or a failed
+    # publication removes that folder only: nothing else in the output folder
+    # is touched unless publication succeeds.
+    stage = out_dir / f".briglia-doc-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    held = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+    old_mask = None
     try:
         with stop_on_signal():
+            stage.mkdir()
             with tempfile.TemporaryDirectory(prefix="briglia-doc-pages-") as tmp:
                 pdf = Path(tmp) / (doc.stem + ".pdf")
                 code, answer = office_convert(doc, pdf, "pdf")
@@ -367,48 +368,39 @@ def main() -> int:
                     print(json.dumps(answer))
                     return code or 1
                 engine = f"{answer.get('engine', 'libreoffice')} {answer.get('engine_version', '')}".strip()
-                moves = []
                 if args.keep_pdf:
-                    part = out_dir / f"{stage_id}.pdf"
-                    staged.append(part)                 # before the copy opens it
-                    shutil.copyfile(pdf, part)
-                    moves.append((part, out_dir / pdf.name))
+                    shutil.copyfile(pdf, stage / pdf.name)
                 try:
-                    pages = render_pages(pdf, out_dir, args.dpi)
+                    staged_pages = render_pages(pdf, stage, args.dpi)
                 except PageRenderError as error:
                     print(f"error: {error}", file=sys.stderr)
-                    for path in staged:
-                        _unlink_quietly(path)
                     return 1
             result = None
             if args.sheet is not None:
-                sheet_dir = out_dir / stage_id
-                staged.append(sheet_dir)
+                sheet_dir = stage / "sheet"
                 sheet_dir.mkdir()
-                result = build_contact_sheet(pages, sheet_dir, args.sheet)
+                result = build_contact_sheet(staged_pages, sheet_dir, args.sheet)
+            moves = [(p, out_dir / p.name) for p in staged_pages]
+            if args.keep_pdf:
+                moves.append((stage / pdf.name, out_dir / pdf.name))
+            if result is not None:
                 moves.append((Path(result["image"]), out_dir / Path(result["image"]).name))
-            # The final renames run with these signals held back, so a signal
-            # either stops the run before them or arrives after a complete result.
-            held = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
-            signal.pthread_sigmask(signal.SIG_BLOCK, held)
-            try:
-                for src, dst in moves:
-                    os.replace(src, dst)
-                published = True
-            finally:
-                if published:
-                    _unlink_quietly(out_dir / stage_id)
-                    staged.clear()
-        # (stop_on_signal has restored the previous handlers; a held signal now
-        # meets them, after the result is complete.)
-        signal.pthread_sigmask(signal.SIG_UNBLOCK, held)
+            old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, held)
+            _publish(moves, out_dir, stage)
     except OfficeCancelled as stop:
-        # Stopped: only this run's files go (its pages and staging names).
-        for path in sorted(out_dir.glob("page-*.png")) + staged:
-            _unlink_quietly(path)
         print(json.dumps({"ok": False, "error": "cancelled", "detail": f"stopped by signal {stop.signum}"}))
         return 128 + stop.signum
+    except OSError as error:
+        print(json.dumps({"ok": False, "error": "output_failed", "detail": str(error)[-500:]}))
+        return 1
+    finally:
+        # Cleanup with the signals held back too, then the original mask: a
+        # held signal meets the previous handlers once everything is settled.
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, held)
+        shutil.rmtree(stage, ignore_errors=True)
+        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask if old_mask is not None else mask)
 
+    pages = [out_dir / p.name for p in staged_pages]
     if args.keep_pdf:
         print(f"PDF: {out_dir / pdf.name}")
     print(f"Converted with {engine}; rendered {len(pages)} page(s) with {renderer_name()}:")
@@ -421,14 +413,44 @@ def main() -> int:
     return 0
 
 
-def _unlink_quietly(path):
+def _publish(moves, out_dir, stage):
+    """Moves the staged outputs into `out_dir` as one unit: the folder's
+    earlier page images and the files being replaced are first set aside in
+    the stage, and put back if any move fails (OSError is raised). A
+    destination that is a folder refuses the whole publication up front."""
+    for _src, dst in moves:
+        if dst.is_dir() and not dst.is_symlink():
+            raise OSError(f"{dst} is a folder; nothing was published")
+    aside = stage / "previous"
+    aside.mkdir()
+    targets = {dst for _src, dst in moves}
+    replaced = []                                  # (path, its set-aside copy or None, newly placed)
     try:
-        if path.is_dir():
-            shutil.rmtree(path)
-        else:
-            path.unlink()
+        # The folder's earlier page images go too (another page count may
+        # have used other names); they come back if publication fails.
+        for old in sorted(out_dir.glob("page-*.png")):
+            if old not in targets and not (old.is_dir() and not old.is_symlink()):
+                os.replace(old, aside / old.name)
+                replaced.append((old, aside / old.name, False))
+        for src, dst in moves:
+            keep = None
+            if os.path.lexists(dst):
+                if dst.is_dir() and not dst.is_symlink():   # appeared meanwhile: never moved or replaced
+                    raise OSError(f"{dst} is a folder; nothing was published")
+                keep = aside / ("kept-" + dst.name)
+                os.replace(dst, keep)
+            replaced.append((dst, keep, True))
+            os.replace(src, dst)
     except OSError:
-        pass
+        for dst, keep, is_new in reversed(replaced):
+            try:
+                if is_new and os.path.lexists(dst):
+                    os.unlink(dst)
+                if keep is not None:
+                    os.replace(keep, dst)
+            except OSError:
+                pass
+        raise
 
 if __name__ == "__main__":
     raise SystemExit(main())
