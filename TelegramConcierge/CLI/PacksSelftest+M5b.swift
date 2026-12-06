@@ -645,7 +645,8 @@ extension PacksHarness {
         OfficeRecords.add(OfficeRecords.selfTests, "\(upgraded.identity)|fonts:abc-g2|v1")
         let st4 = OfficeConvert.prepare(upgraded, cancel: cancel)
         check("TO56", "after an upgrade, a self-test pass recorded under v1 does not skip the embedded-font check: a name-only Inter PDF fails it",
-              OfficeRecords.selfTestVersion != "v1" && st4?.error == "engine_selftest_failed" && !OfficeRecords.passed(upgraded),
+              OfficeRecords.selfTestVersion != "v1" && st4?.error == "engine_selftest_failed" && st4?.detail == "the PDF does not embed Briglia's Inter font"
+              && !OfficeRecords.passed(upgraded),
               "\(String(describing: st4))")
         let blob = String(repeating: "x", count: 40)
         let tight = "%PDF-1.7\n9 0 obj\n<</Type/FontDescriptor/FontName/BAAAAA+InterTight-Regular/FontFile2 7 0 R>>\nendobj\n7 0 obj\n<</Length 40>>\nstream\n\(blob)\nendstream\nendobj\n%%EOF\n"
