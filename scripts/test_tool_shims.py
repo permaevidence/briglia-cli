@@ -440,7 +440,8 @@ def cmd_selftest() -> int:
             "    subprocess.run(['brew', 'install', 'x'], capture_output=True)\n"
             "    return 0\n"
             "sys.exit(s.guarded(main, strict=True))\n")
-        p = subprocess.run([sys.executable, "-I", str(e2e)], capture_output=True, text=True)
+        alone = {k: v for k, v in os.environ.items() if k != DIR_VAR}   # "on its own": not under an outer guard
+        p = subprocess.run([sys.executable, "-I", str(e2e)], capture_output=True, text=True, env=alone)
         check("guarded(strict): an end-to-end script run on its own fails on an install attempt", p.returncode == 3, p.stdout + p.stderr)
         parent = pathlib.Path(t) / "parent.py"
         parent.write_text(
@@ -455,7 +456,7 @@ def cmd_selftest() -> int:
             "    s.expect_none('positive control (e2e)')\n"
             "    return r.returncode\n"
             "sys.exit(s.guarded(main))\n")
-        p = subprocess.run([sys.executable, "-I", str(parent)], capture_output=True, text=True)
+        p = subprocess.run([sys.executable, "-I", str(parent)], capture_output=True, text=True, env=alone)
         check("a runner carrying its shims sees an e2e child's install attempt in its positive control",
               p.returncode == 3 and "positive control (e2e)" in p.stdout, p.stdout + p.stderr)
 
