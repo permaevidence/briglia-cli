@@ -134,9 +134,8 @@ enum SkillRequirements {
         var request: (String, PackOwner.Origin) -> PackOwner.Answer
         var status: (String) -> PackOwner.Answer
         var macAppValid: (MacAppID) -> Bool
-        /// The deferred background request (`MacAppPrefetch`): starts when
-        /// the network is cheap, never waits.
-        /// Records a background request before returning; any start is detached.
+        /// The deferred background request (`MacAppPrefetch`): recorded before
+        /// it returns; any start is detached (cheap network only), never waited for.
         var macAppPrefetch: (MacAppID) async -> Void
         var macAppEnsure: @Sendable (MacAppID) async -> MacAppInstallResult
         /// The private packs of `pack`'s closure that are not usable now (what

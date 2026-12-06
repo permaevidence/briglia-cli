@@ -56,8 +56,10 @@ final class MacAppPrefetch: @unchecked Sendable {
 
     /// Records the request (the newest stamp wins).
     func register(_ app: MacAppID) async {
-        guard !hooks.valid(app) else { drop(app); return }
-        guard let stamp = await hooks.stamp(app) else { drop(app); return }   // an install runs: it serves this
+        // A valid app, or an install already running (it serves this load):
+        // nothing to record, and nothing else's entry is touched (a pass
+        // removes entries only by the stamp it processed).
+        guard !hooks.valid(app), let stamp = await hooks.stamp(app) else { return }
         record(app, stamp)
     }
 
@@ -85,7 +87,7 @@ final class MacAppPrefetch: @unchecked Sendable {
         guard !snapshot.isEmpty else { return }
         let cheap = !hooks.constrained()
         for (app, stamp) in snapshot.sorted(by: { $0.key.rawValue < $1.key.rawValue }) {
-            if hooks.valid(app) { drop(app); continue }
+            if hooks.valid(app) { drop(app, ifStamp: stamp); continue }
             if cheap {
                 drop(app, ifStamp: stamp)
                 _ = await hooks.startIfNoAttempt(app, stamp)
@@ -94,10 +96,6 @@ final class MacAppPrefetch: @unchecked Sendable {
             }
         }
         scheduleIfPending()
-    }
-
-    private func drop(_ app: MacAppID) {
-        lock.lock(); pending[app] = nil; lock.unlock()
     }
 
     /// Removes the entry only if it still holds `stamp` (a newer load's entry stays).

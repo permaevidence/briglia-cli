@@ -168,7 +168,7 @@ final class SkillsRequiresHarness: @unchecked Sendable {
         if wants("doctor") { doctor() }
         if wants("setup") { setup() }
         if wants("shell") { shell() }
-        if wants("entry") { await entry(); await providerCount(); upgradeFixture() }
+        if wants("entry") { await entry(); await providerCount(); await upgradeFixture() }
         if wants("bundled") { bundled() }
     }
 
@@ -395,6 +395,9 @@ final class SkillsRequiresHarness: @unchecked Sendable {
             /// Runs once, inside the next stamp read (a load arriving mid-pass).
             var duringStampRead: (@Sendable () async -> Void)?
             func takeHook() -> (@Sendable () async -> Void)? { lock.lock(); defer { lock.unlock() }; let h = duringStampRead; duringStampRead = nil; return h }
+            /// Runs once, after the next stamp read computed its answer (the caller resumes later).
+            var afterStampRead: (@Sendable () async -> Void)?
+            func takeAfter() -> (@Sendable () async -> Void)? { lock.lock(); defer { lock.unlock() }; let h = afterStampRead; afterStampRead = nil; return h }
             func startAttempt() { lock.lock(); attempts += 1; announcements += 1; running = true; lock.unlock() }
             func finish(valid v: Bool) { lock.lock(); running = false; valid = v; lock.unlock() }
         }
@@ -404,7 +407,9 @@ final class SkillsRequiresHarness: @unchecked Sendable {
                 constrained: { o.lock.lock(); defer { o.lock.unlock() }; return o.constrained },
                 stamp: { _ in
                     if let h = o.takeHook() { await h() }
-                    o.lock.lock(); defer { o.lock.unlock() }; return o.running ? nil : o.attempts
+                    let answer: Int? = { o.lock.lock(); defer { o.lock.unlock() }; return o.running ? nil : o.attempts }()
+                    if let h = o.takeAfter() { await h() }
+                    return answer
                 },
                 startIfNoAttempt: { _, stamp in
                     o.lock.lock()
@@ -454,6 +459,15 @@ final class SkillsRequiresHarness: @unchecked Sendable {
         check("SR69k", "a pass on stamp 0 keeps the fresh load's entry (stamp 1)", p.pendingApps == [.libreoffice] && o.attempts == 1)
         o.constrained = false; await p.tick()
         check("SR69l", "…which the next cheap tick serves with one attempt", o.attempts == 2 && p.pendingApps.isEmpty)
+        // Load A reads "an install runs" (nil); before A resumes, that install fails and load B records stamp 1.
+        o = Owner(); p = make(o)
+        o.startAttempt()                                  // an explicit conversion's install
+        let b = p
+        o.afterStampRead = { o.finish(valid: false); await b.register(.libreoffice) }
+        await p.register(.libreoffice)                    // load A
+        check("SR69m", "a load served by a running install leaves a newer load's entry alone", p.pendingApps == [.libreoffice] && o.attempts == 1)
+        o.constrained = false; await p.tick()
+        check("SR69n", "…which the next cheap tick serves with one new attempt", o.attempts == 2 && p.pendingApps.isEmpty)
         // A stale tick decision cannot start a second attempt: the owner checks the stamp itself.
         o = Owner(); p = make(o)
         await p.request(.libreoffice)
@@ -633,7 +647,7 @@ final class SkillsRequiresHarness: @unchecked Sendable {
     /// venv without pypdfium2) and no python pack. The real `briglia-python`
     /// launcher serves that venv, and a skill script run through it prints
     /// the bridge-interval line (§33.5 item 7).
-    func upgradeFixture() {
+    func upgradeFixture() async {
         print("\n— upgrade fixture")
         guard let real = realPython else {
             print("· SR118 not run: no --real-python given")
@@ -697,6 +711,55 @@ final class SkillsRequiresHarness: @unchecked Sendable {
                       served && rc == 1 && err.contains("briglia-toolchain wait python") && !err.contains("Traceback"),
                       "served \(served) (\(prefix.prefix(200))) rc \(rc) err \(err.suffix(300))")
             }
+            // The skill load in that same interval: the production usability
+            // check (the legacy venv is not the python pack), a recording owner
+            // held at "installing" while the launcher serves a script, then released.
+            final class Held: @unchecked Sendable {
+                let lock = NSLock()
+                var requests: [(String, PackOwner.Origin)] = []
+                var released = false, loadReturned = false
+                var scriptDuringHold: (Int32, String)?
+                var loadPendingDuringScript = false
+            }
+            let held = Held()
+            var env = SkillRequirements.Env.live(table: PackPinTable.compiled)
+            env.request = { p, o in
+                held.lock.lock(); held.requests.append((p, o)); held.lock.unlock()
+                return PackOwner.Answer(state: .installing, pack: p, startedNow: true)
+            }
+            env.status = { p in
+                held.lock.lock(); defer { held.lock.unlock() }
+                return PackOwner.Answer(state: held.released ? .ready : .installing, pack: p)
+            }
+            env.macAppValid = { _ in true }
+            env.macAppPrefetch = { _ in }
+            env.poll = 0.1
+            env.deadline = 30
+            let auditArgs = [pdfSkill.appendingPathComponent("audit_pdf.py").path, pdf.path]
+            Thread.detachNewThread {
+                let end = Date().addingTimeInterval(10)
+                while Date() < end {
+                    held.lock.lock(); let asked = held.requests.contains { $0.0 == PythonPack.id }; held.lock.unlock()
+                    if asked { break }
+                    Thread.sleep(forTimeInterval: 0.02)
+                }
+                let (rc, _, err) = run(auditArgs)
+                held.lock.lock()
+                held.scriptDuringHold = (rc, err)
+                held.loadPendingDuringScript = !held.loadReturned
+                held.released = true
+                held.lock.unlock()
+            }
+            let out = await ToolExecutor.loadSkillOutput(name: "pdf", table: PackPinTable.compiled, env: env)
+            held.lock.lock(); held.loadReturned = true; let h = (held.requests, held.scriptDuringHold, held.loadPendingDuringScript); held.lock.unlock()
+            let body = SkillsRegistry.skill(named: "pdf").map(ToolExecutor.skillBody) ?? "?"
+            let first = out.components(separatedBy: "\n").first ?? ""
+            let pythonName = PackPinTable.compiled.pin(PythonPack.id)?.names["en"] ?? "Python"
+            check("SR120", "bridge interval: the pdf skill load asks for the python pack (the legacy venv does not satisfy it) and waits while briglia-python serves a script from that venv",
+                  h.0.contains { $0.0 == PythonPack.id && $0.1 == .explicit } && h.2 && h.1?.0 == 1 && h.1?.1.contains("briglia-toolchain wait python") == true,
+                  "requests \(h.0.map { "\($0.0):\($0.1)" }) pending \(h.2) script \(String(describing: h.1).suffix(200))")
+            check("SR121", "…and once the pack is ready the load completes: one line naming it, then the unchanged skill",
+                  first.hasPrefix("Briglia: ") && first.contains("installed \(pythonName)") && out == first + "\n" + body, String(out.prefix(300)))
         } catch { check("SETUP-SR118", "the upgrade fixture", false, "\(error)") }
     }
 
