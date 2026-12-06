@@ -121,7 +121,11 @@ enum HTMLPDFMatrix {
             defer { canary.stop() }
             for (name, udp, body) in cases(origin: canary.origin, host: host, tcp: canary.tcpPort, udp: canary.udpPort, slow: delay.origin) {
                 let page = dir.appendingPathComponent("\(name).html")
-                try? Data("<!doctype html><html><head><meta charset=\"utf-8\"></head><body><p>case \(name)</p>\(body)</body></html>".utf8).write(to: page)
+                // Every case keeps the page loading for a moment through the
+                // delay canary (a print waits for the load event), so
+                // asynchronous requests have time to leave in the control.
+                let keep = "<img src=\"\(delay.origin)/slow-\(name).png\">"
+                try? Data("<!doctype html><html><head><meta charset=\"utf-8\"></head><body><p>case \(name)</p>\(body)\(keep)</body></html>".utf8).write(to: page)
                 func once(_ isolated: Bool) -> (Int, Int, HeadlessShellPDF.Print) {
                     canary.reset()
                     let out = dir.appendingPathComponent("\(name)-\(isolated ? "p" : "c")-\(UUID().uuidString).pdf")
@@ -186,12 +190,11 @@ enum HTMLPDFMatrix {
         let (ct, cu) = once(false)
         let (pt, pu) = once(true)
         var verdict = (pt > 0 || pu > 0) ? "leak" : (ct > 0 ? "pass" : "inconclusive")
-        #if os(macOS)
-        // Chromium on macOS takes proxies from the system settings, never from
-        // these variables, and production builds the engine's environment
-        // without them (§31.3 item 8): the control cannot fire by design.
-        if verdict == "inconclusive" { verdict = "not-applicable: macOS Chromium ignores proxy variables; production passes none" }
-        #endif
+        // The headless shell did not use these variables in the control
+        // (measured on macOS and Linux); production builds the engine's
+        // environment without them (§31.3 item 8, HP33). A build that starts
+        // honouring them must keep production silent (else "leak").
+        if verdict == "inconclusive" { verdict = "not-applicable: the engine ignored the proxy variables; production passes none" }
         log("\(canary.host) proxy-variables: control \(ct)/\(cu) production \(pt)/\(pu) → \(verdict)")
         return HTMLPDFMatrixCase(destination: canary.host, name: "proxy-variables", controlTcp: ct, controlUdp: cu, productionTcp: pt, productionUdp: pu, verdict: verdict)
     }

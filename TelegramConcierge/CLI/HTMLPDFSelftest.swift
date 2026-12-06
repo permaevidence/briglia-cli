@@ -27,6 +27,9 @@ struct HTMLPDFSelftest: ParsableCommand {
     @Option(name: .long, help: .hidden) var only: String?
     @Flag(name: .long, help: .hidden) var e2e = false
     @Flag(name: .customLong("release-config"), help: .hidden) var releaseConfig = false
+    /// `<root> <uid>`: print the AppArmor profile Briglia would install (the
+    /// gate loads it on an Ubuntu 24.04 server to prove the attachment).
+    @Option(name: .customLong("print-apparmor-profile"), parsing: .upToNextOption, help: .hidden) var printProfile: [String] = []
     @Option(name: .customLong("e2e-store"), help: .hidden) var e2eStore: String?
 
     static let linkName = "briglia-mw-htmlpdf-selftest"
@@ -34,6 +37,12 @@ struct HTMLPDFSelftest: ParsableCommand {
     func run() throws {
         setvbuf(stdout, nil, _IOLBF, 0)
         if releaseConfig { try Self.releaseConfigCheck(); return }
+        if printProfile.count == 2, let uid = UInt32(printProfile[1]) {
+            switch LinuxChromiumSystem.profileText(root: printProfile[0], uid: uid) {
+            case .success(let t): print(t, terminator: ""); return
+            case .failure(let p): print("✖ \(p)"); throw ExitCode(1)
+            }
+        }
         guard adaCLIVersion.hasSuffix("-dev") else { print("✖ development build required"); throw ExitCode(1) }
         guard child else { try Self.reexecIsolated(only: only, e2e: e2e, store: e2eStore); return }
         SelftestChild.watchParent()
