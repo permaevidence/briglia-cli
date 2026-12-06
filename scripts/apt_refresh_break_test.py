@@ -153,8 +153,9 @@ def main():
     failures = executed = 0
     try:
         binary = build(tree, scratch)
+        test_tool_shims.take()
         r = test(binary, work)
-        ok = r.returncode == 0
+        ok = r.returncode == 0 and not test_tool_shims.expect_none("positive control")
         print(("✔" if ok else "✖") + " positive control: the unmodified tree passes", flush=True)
         if not ok:
             print((r.stdout + r.stderr)[-3000:])

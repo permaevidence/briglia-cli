@@ -147,8 +147,9 @@ def main():
     try:
         binary = build(tree, scratch)
         for kind in ("selftest", "e2e"):
+            test_tool_shims.take()
             r = test(kind, binary, tree, work)
-            ok = r.returncode == 0
+            ok = r.returncode == 0 and not test_tool_shims.expect_none(f"positive control ({kind})")
             print(("✔" if ok else "✖") + f" positive control ({kind}): the unmodified copy passes", flush=True)
             if not ok:
                 print((r.stdout + r.stderr)[-3000:])

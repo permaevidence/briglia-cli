@@ -28,6 +28,9 @@ import re
 import shutil
 import subprocess
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import test_tool_shims  # noqa: E402
 import tempfile
 import threading
 import time
@@ -107,6 +110,7 @@ def make_env(base, home, extra=None):
                 "BRIGLIA_IGNORE_LEGACY_SETUP_FLAG": "1", "BRIGLIA_DEV_QUICKSETUP_STUBS": "1",
                 "BRIGLIA_DEV_QUICKSETUP_NO_START": "1", "BRIGLIA_QUICKSETUP_NO_BROWSER": "1",
                 "BRIGLIA_DEV_PROBE_BASE": base, "BRIGLIA_OPENROUTER_API_BASE": base})
+    test_tool_shims.carry(env)   # the shims and the seam survive the BRIGLIA_* clean-up
     env.pop("SSH_CONNECTION", None)
     env.pop("SSH_TTY", None)
     os.makedirs(home + "/tmp", exist_ok=True)
@@ -330,4 +334,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(test_tool_shims.guarded(main))

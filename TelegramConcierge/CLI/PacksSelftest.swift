@@ -61,8 +61,8 @@ struct PacksSelftest: ParsableCommand {
                            "BRIGLIA_PACK_TEST_WEBKIT_WATCHDOG",
                            // M3: transcription's AVFoundation helper stalls at a stage.
                            "BRIGLIA_PACK_TEST_AV_STALL",
-                           // Test runs: the refusing Homebrew shim (TestToolShims).
-                           "BRIGLIA_PACK_TEST_BREW"]
+                           // Test runs: package managers resolve only to the refusing shims.
+                           "BRIGLIA_PACK_TEST_SHIMS"]
 
     /// Seams that are honoured for `version`, given each one set to "1".
     static func honouredSeams(version: String) -> [String] {
@@ -124,6 +124,7 @@ struct PacksSelftest: ParsableCommand {
         env["TMPDIR"] = root.appendingPathComponent("tmp").path + "/"
         env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
         for k in env.keys where k.hasPrefix("BRIGLIA_") || k.hasPrefix("ADA_") || k.hasPrefix("SM_") { env.removeValue(forKey: k) }
+        TestToolShims.carry(into: &env)
         let source = URL(fileURLWithPath: ProcessInfo.processInfo.arguments[0]).resolvingSymlinksInPath()
         let linked = root.appendingPathComponent(linkName)
         if link(source.path, linked.path) != 0 { try fm.copyItem(at: source, to: linked) }

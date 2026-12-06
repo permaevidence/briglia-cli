@@ -148,8 +148,9 @@ def main():
     try:
         binary = build(tree, scratch)
         for kind in ("rt", "qs", "menu", "lv"):
+            test_tool_shims.take()
             r = test(kind, binary, work)
-            ok = r.returncode == 0
+            ok = r.returncode == 0 and not test_tool_shims.expect_none(f"positive control ({kind})")
             print(("✔" if ok else "✖") + f" positive control ({kind}): the unmodified tree passes", flush=True)
             if not ok:
                 print((r.stdout + r.stderr)[-3000:])
