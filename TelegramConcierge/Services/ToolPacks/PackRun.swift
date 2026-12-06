@@ -76,14 +76,24 @@ enum PackRun {
         guard selectProfile(inv.profile) else {
             fail(.make(inv.pack, step: .admission, cause: .store_error, details: ["reason": "the launcher names an invalid profile \(inv.profile)"]))
         }
+        // M2b: an activated project venv wins over Briglia's python3/pip
+        // (VIRTUAL_ENV is the user's; it is never set or replaced here).
+        if inv.pack == PythonPack.id, PythonUserEnv.aliases.contains(inv.command), let prog = PythonUserEnv.activatedVenvProgram(inv.command) {
+            var cargs: [UnsafeMutablePointer<CChar>?] = (prog + inv.args).map { strdup($0) }
+            cargs.append(nil)
+            execv(prog[0], cargs)
+        }
         let table = PackPinTable.compiled
         // A launcher written by another release of the binary at this path:
         // this binary still runs only its own pins (it is what a fresh
         // launcher would run), but never asks for an install on the old
         // release's behalf.
         let sameRelease = inv.pins == table.digest
+        // python3, python, pip and pip3 are the python pack's briglia-python
+        // command running the user's environment (M2b).
+        let cmdName = inv.pack == PythonPack.id && PythonUserEnv.aliases.contains(inv.command) ? PythonPack.command : inv.command
         guard let platform = table.platform, let pin = table.pin(inv.pack), let pp = pin.platform(platform),
-              let cmd = pp.commands.first(where: { $0.name == inv.command }) else {
+              let cmd = pp.commands.first(where: { $0.name == cmdName }) else {
             fail(.make(inv.pack, step: .admission, cause: sameRelease ? .store_error : .release_mismatch,
                        details: ["reason": "this Briglia has no command \(inv.command) in pack \(inv.pack)"],
                        next: ["restart Briglia (it rewrites its launchers)", "briglia-toolchain status"]))
@@ -100,7 +110,10 @@ enum PackRun {
                 // §9 item 3: until the python pack is complete, the
                 // profile's venv of earlier releases keeps serving
                 // briglia-python; the assistant is asked to install the pack.
-                if inv.pack == PythonPack.id, sameRelease { legacyBridge(inv) }
+                if inv.pack == PythonPack.id, sameRelease, inv.command == PythonPack.command { legacyBridge(inv) }
+                // Until Briglia's Python is installed, python3/pip are this
+                // computer's own (as before the pack existed), when it has them.
+                if inv.pack == PythonPack.id, PythonUserEnv.aliases.contains(inv.command) { systemFallback(inv) }
                 // Answers that need no assistant: reported here.
                 if let rep = localReport(inv.pack, missing: p, r) { fail(rep) }
                 guard sameRelease else {
@@ -194,6 +207,27 @@ enum PackRun {
         execv(python, cargs)
     }
 
+    /// The next `python3`/`pip`… on PATH after Briglia's own folders (a real
+    /// program, never a Briglia script); returns only when there is none.
+    static func systemFallback(_ inv: Invocation) {
+        let own = Set([RuntimePaths.binDir.path, RuntimePaths.fallbackBinDir.path, PythonUserEnv.currentBin.path])
+        let path = getenv("PATH").map { String(cString: $0) } ?? "/usr/bin:/bin"
+        #if os(macOS)
+        // Apple's /usr/bin placeholders open an install dialog (§6.7).
+        let placeholders = PackCLT.toolsMissing()
+        #else
+        let placeholders = false
+        #endif
+        for d in path.split(separator: ":").map(String.init) where !d.isEmpty && !own.contains(d) {
+            if placeholders && d == "/usr/bin" { continue }
+            let f = d + "/" + inv.command
+            guard access(f, X_OK) == 0, PackLaunchers.header(of: f) == nil else { continue }
+            var cargs: [UnsafeMutablePointer<CChar>?] = ([f] + inv.args).map { strdup($0) }
+            cargs.append(nil)
+            execv(f, cargs)
+        }
+    }
+
     /// Best effort, short: the assistant drops its cached readiness.
     static func notifyOwner(_ object: [String: Any]) {
         _ = try? OwnerSocket.request(object, timeout: 1)
@@ -216,7 +250,7 @@ enum PackRun {
                        details: ["reason": "\(cmd.member) is not a file of the selected version", "generation": "g\(sel.gen.generation)"],
                        next: ["briglia-toolchain fix \(inv.pack)"]))
         }
-        let path = dir + "/" + cmd.member
+        var path = dir + "/" + cmd.member
         func substituted(_ v: String) -> String {
             var value = v
             for (p, d) in lease.paths { value = value.replacingOccurrences(of: "{gen:\(p)}", with: d) }
@@ -229,17 +263,43 @@ enum PackRun {
         // it is made, with the generation it is based on, so that version is
         // never classified old while the venv exists. A record whose folder
         // never appears is ignored by the classification.
-        if inv.pack == PythonPack.id, let dirs = PythonPack.venvTargets(inv.args) {
+        // M2b: python3/python/pip/pip3/briglia-python run the user's
+        // environment (made on first use); Briglia's own skill scripts run
+        // the bare pack, so a package the user installed cannot break them.
+        var args = inv.args
+        var venvBase = sel.gen
+        var held: [AnyObject] = []
+        if inv.pack == PythonPack.id, PythonUserEnv.runsUserEnv(inv.command) {
+            let pip = PythonUserEnv.isPip(inv.command)
+            if pip { args = ["-m", "pip"] + args }
+            if pip || !PythonUserEnv.isBrigliaSkillRun(inv.args) {
+                switch PythonUserEnv.target(selected: sel.gen, selectedDir: dir) {
+                case .env(let env, let locks):
+                    path = env.python
+                    venvBase = env.info.base
+                    held = locks
+                    setenv("PIP_DISABLE_PIP_VERSION_CHECK", "1", 1)
+                    if getenv("PIP_DEFAULT_TIMEOUT").map({ String(cString: $0).isEmpty }) ?? true { setenv("PIP_DEFAULT_TIMEOUT", "15", 1) }
+                case .unavailable(let why):
+                    if pip {
+                        printErr("pip: \(why).")
+                        exit(exitInstalling)
+                    }
+                    printErr("note: \(why); this run uses Briglia's Python without the packages you installed.")
+                }
+            }
+        }
+        if inv.pack == PythonPack.id, let dirs = PythonPack.venvTargets(args) {
             for d in dirs {
-                do { try PackStore.recordDerivedEnvironment(path: PythonPack.absolute(d), base: sel.gen) } catch {
+                do { try PackStore.recordDerivedEnvironment(path: PythonPack.absolute(d), base: venvBase) } catch {
                     fail(.make(inv.pack, ref: sel.gen.pin, step: .admission, cause: .store_error,
                                details: ["reason": "could not record the virtual environment \(d) (\(error)); nothing was created"]))
                 }
             }
         }
-        var cargs: [UnsafeMutablePointer<CChar>?] = ([path] + inv.args).map { strdup($0) }
+        var cargs: [UnsafeMutablePointer<CChar>?] = ([path] + args).map { strdup($0) }
         cargs.append(nil)
-        execv(path, cargs)
+        withExtendedLifetime(held) { _ = execv(path, cargs) }
         let e = String(cString: strerror(errno))
         fail(.make(inv.pack, ref: sel.gen.pin, step: .admission, cause: .store_error, details: ["reason": "could not start \(cmd.member): \(e)"]))
     }

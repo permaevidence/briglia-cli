@@ -30,7 +30,9 @@ enum PackLaunchers {
     static let hintHeader = "# briglia-hint v1"
     static let toolchainCommand = "briglia-toolchain"
     /// §6.6: hint commands in fallbackBinDir.
-    static let hintNames = ["pdftoppm", "pdftotext", "pdfinfo", "magick", "convert", "weasyprint", "brew", "pip", "pip3"]
+    /// (pip and pip3 are launchers in binDir since M2b: they install into
+    /// the user's Python environment.)
+    static let hintNames = ["pdftoppm", "pdftotext", "pdfinfo", "magick", "convert", "weasyprint", "brew"]
 
     // MARK: script text
 
@@ -54,9 +56,9 @@ enum PackLaunchers {
     static func placeholderLine(_ name: String) -> String {
         switch name {
         case "python3":
-            return "python3 here is Apple's placeholder for the developer tools, which this Mac does not have; nothing was opened. Use briglia-python, Briglia's own Python (briglia-python -m venv .venv makes a virtual environment)."
+            return "python3 here is Apple's placeholder for the developer tools, which this Mac does not have; nothing was opened. Use briglia-python, Briglia's own Python (pip install adds packages to your Python environment)."
         case "pip3":
-            return "pip3 here is Apple's placeholder for the developer tools, which this Mac does not have; nothing was opened. Make a virtual environment with briglia-python -m venv .venv, then use .venv/bin/pip."
+            return "pip3 here is Apple's placeholder for the developer tools, which this Mac does not have; nothing was opened. Use briglia-python -m pip install <package>."
         case let n where n == "git" || n.hasPrefix("git-"):
             return "git is not installed on this Mac: it comes with Apple's Command Line Tools, which only the user can install (Apple shows an install window). Nothing was opened; ask the user if git is needed."
         default:
@@ -74,8 +76,6 @@ enum PackLaunchers {
             return "WeasyPrint is not installed on this computer. Briglia makes PDFs from HTML through the pdf skill (load the pdf skill)."
         case "brew":
             return "Homebrew is not installed, and Briglia does not need it: briglia-toolchain status lists the tools Briglia installs itself. Installing Homebrew would need the user's password."
-        case "pip", "pip3":
-            return "\(name) is not on this computer's PATH. Make a virtual environment first: briglia-python -m venv .venv, then use .venv/bin/pip."
         default:
             return "\(name) is not installed on this computer."
         }
@@ -167,11 +167,14 @@ enum PackLaunchers {
             for name in PackCLT.placeholderNames {
                 out[name] = lineScript(header: placeholderHeader, line: placeholderLine(name))
             }
-            // §6.7: on a Mac without Apple's developer tools, `python3` is the
-            // python pack itself (a real Python, not a hint).
-            if let platform = c.table.platform, let pp = c.table.pin(PythonPack.id)?.platform(platform), pp.provider == .private,
-               pp.commands.contains(where: { $0.name == PythonPack.command }) {
-                out["python3"] = packLauncher(binary: c.binary, pack: PythonPack.id, command: PythonPack.command, profile: c.profile, pins: pins)
+        }
+        // M2b: python3, python, pip and pip3 run the user's Python environment
+        // (on every platform with the python pack; on a Mac without Apple's
+        // developer tools they also replace the placeholders, §6.7).
+        if let platform = c.table.platform, let pp = c.table.pin(PythonPack.id)?.platform(platform), pp.provider == .private,
+           pp.commands.contains(where: { $0.name == PythonPack.command }) {
+            for name in PythonUserEnv.aliases {
+                out[name] = packLauncher(binary: c.binary, pack: PythonPack.id, command: name, profile: c.profile, pins: pins)
             }
         }
         if let platform = c.table.platform {
@@ -223,6 +226,10 @@ enum PackLaunchers {
         }
         apply(desiredFront(c), dir: c.binDir, ownHeaders: [launcherHeader, placeholderHeader])
         apply(desiredHints(), dir: c.fallbackDir, ownHeaders: [hintHeader])
+        // M2b: which python3 Briglia's now shadows on the agent's PATH.
+        if desiredFront(c)["python3"]?.contains("__pack-run") == true {
+            PythonUserEnv.recordSystemPython(c, agentPath: BashTools.augmentedPath(ProcessInfo.processInfo.environment["PATH"]))
+        }
         return r
     }
 

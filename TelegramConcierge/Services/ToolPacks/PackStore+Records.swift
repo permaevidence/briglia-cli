@@ -122,6 +122,14 @@ extension PackStore {
         try PackFS.writeJSON(PackDerivedRecord(path: path, base: base, createdAt: Date(), previous: previous), url)
     }
 
+    /// Drops the record of an environment Briglia itself deleted (the
+    /// user's Python environment, M2b). Nothing else calls this.
+    static func forgetDerivedEnvironment(path rawPath: String) {
+        let path = URL(fileURLWithPath: rawPath).standardizedFileURL.path
+        let key = SHA256.hash(data: Data(path.utf8)).map { String(format: "%02x", $0) }.joined()
+        try? PackFS.unlinkFile(PackStorePaths.derivedDir.appendingPathComponent("\(key).json"))
+    }
+
     /// The generations a recorded venv may run on: the one its own
     /// `pyvenv.cfg` names (`home = <generation>/python/bin`) when it can be
     /// read and names a listed python generation; otherwise every base the

@@ -156,9 +156,12 @@ enum BashTools {
         // of the user's wins.
         let brigliaBin = RuntimePaths.binDir.path
         let fallback = RuntimePaths.fallbackBinDir.path
-        parts.removeAll { $0 == brigliaBin || $0 == fallback }
+        // M2b: console scripts the user installed with pip (black, …) run
+        // from the user's Python environment, right after Briglia's own.
+        let userBin = PythonPack.applies() ? [PythonUserEnv.currentBin.path] : []
+        parts.removeAll { $0 == brigliaBin || $0 == fallback || userBin.contains($0) }
         let missing = prepend.filter { !parts.contains($0) }
-        return ([brigliaBin, localBin] + missing + parts + [fallback]).joined(separator: ":")
+        return ([brigliaBin] + userBin + [localBin] + missing + parts + [fallback]).joined(separator: ":")
     }
 
     /// Attached execution (foreground-only subagents and internal script
@@ -248,6 +251,16 @@ enum BashTools {
     /// first and the Node fallback shims last again. The directories travel
     /// in the environment, so the command text itself is unchanged.
     static let loginPathPrefix = "export PATH=\"${BRIGLIA_PATH_FRONT:+$BRIGLIA_PATH_FRONT:}$PATH${BRIGLIA_PATH_BACK:+:$BRIGLIA_PATH_BACK}\"; "
+
+    /// Briglia's private Python (security plan v24 §7.9.4): skills call
+    /// `briglia-python`; scripts may use `$BRIGLIA_PYTHON`. M2b: python3 in
+    /// agent shells is Briglia's (the user's environment); the computer's own
+    /// interpreter stays reachable as `$BRIGLIA_SYSTEM_PYTHON`.
+    static func pythonAgentEnv() -> [String: String] {
+        var env = ["BRIGLIA_PYTHON": RuntimePaths.binDir.appendingPathComponent("briglia-python").path]
+        if PythonPack.applies(), let sys = PythonUserEnv.systemPython() { env["BRIGLIA_SYSTEM_PYTHON"] = sys }
+        return env
+    }
 
     /// Non-interactive hints for agent-spawned shells: with no tty to prompt
     /// on, tools that would otherwise try should fail fast with a readable
@@ -1692,11 +1705,11 @@ actor BackgroundProcessRegistry {
         // (owner decision, 2026-09-02).
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = BashTools.augmentedPath(env["PATH"])
-        env["BRIGLIA_PATH_FRONT"] = RuntimePaths.binDir.path
+        env["BRIGLIA_PATH_FRONT"] = ([RuntimePaths.binDir.path] + (PythonPack.applies() ? [PythonUserEnv.currentBin.path] : [])).joined(separator: ":")
         env["BRIGLIA_PATH_BACK"] = RuntimePaths.fallbackBinDir.path
         // Briglia's private Python (security plan v24 §7.9.4): skills call
         // `briglia-python`; scripts may use this absolute path.
-        env["BRIGLIA_PYTHON"] = RuntimePaths.binDir.appendingPathComponent("briglia-python").path
+        for (k, v) in BashTools.pythonAgentEnv() { env[k] = v }
         BashTools.applyNonInteractiveEnv(&env)
         for (k, v) in perCommandEnv { env[k] = v }
         process.environment = env
