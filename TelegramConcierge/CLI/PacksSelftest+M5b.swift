@@ -7,7 +7,7 @@ import Darwin
 
 // MARK: - M5b (plan §32): the members digest, the Linux library preflight,
 // setup surfaces, `__office-convert`'s run hygiene, the raw launchers and
-// the engine decisions (TO1–TO54). Fake engines only: no LibreOffice runs.
+// the engine decisions (TO1–TO55). Fake engines only: no LibreOffice runs.
 
 extension PacksHarness {
     func runM5b() {
@@ -68,6 +68,7 @@ extension PacksHarness {
         }
         let cases: [(String, [String], String)] = [
             ("brew", ["install", "ffmpeg"], "MUTATING"), ("brew", ["--prefix"], "read-only"),
+            ("brew", ["install", "-s", "ffmpeg"], "MUTATING"), ("brew", ["install", "--dry-run", "ffmpeg"], "read-only"),
             ("apt-get", ["-s", "-o", "Debug::NoLocking=true", "dist-upgrade"], "read-only"),
             ("apt-get", ["install", "-y", "x"], "MUTATING"), ("dnf", ["upgrade"], "MUTATING"),
             ("pacman", ["-Ss", "x"], "read-only"), ("pacman", ["-Syu"], "MUTATING"), ("pacman", ["-S", "x"], "MUTATING"),
@@ -486,10 +487,22 @@ extension PacksHarness {
         check("TO21", "structural PDF check: pages counted; truncated, no cross-reference or /Pages-only files refused",
               OfficePDF.structuralPages(good) == 1 && OfficePDF.structuralPages(truncated) == nil && OfficePDF.structuralPages(noXref) == nil
               && OfficePDF.structuralPages(pagesOnly) == nil && OfficePDF.structuralPages(Data("hello".utf8)) == nil)
-        check("TO22", "font check: a subset or full Inter name counts; another family does not",
-              OfficePDF.embedsFont(Data("/BaseFont /ABCDEF+Inter-Regular".utf8), family: "Inter")
-              && OfficePDF.embedsFont(Data("/FontName/Inter-Bold".utf8), family: "Inter")
-              && !OfficePDF.embedsFont(Data("/BaseFont /ABCDEF+DejaVuSans".utf8), family: "Inter"))
+        // Codex r4: a name alone never counts; the descriptor must point to a non-empty font stream.
+        func fontPDF(_ name: String, fontFile: String?, stream: String?) -> Data {
+            var t = "%PDF-1.7\n5 0 obj\n<</Type/Font/Subtype/TrueType/BaseFont/\(name)/FontDescriptor 9 0 R>>\nendobj\n"
+            t += "9 0 obj\n<</Type/FontDescriptor/FontName/\(name)\n/Flags 4\n" + (fontFile.map { "/\($0) 7 0 R\n" } ?? "") + ">>\nendobj\n"
+            if let stream { t += "7 0 obj\n<</Length \(stream.utf8.count)>>\nstream\n\(stream)\nendstream\nendobj\n" }
+            return Data((t + "trailer\n<<>>\n%%EOF\n").utf8)
+        }
+        let blob = String(repeating: "x", count: 40)
+        check("TO22", "font check: only a descriptor naming Inter (subset or full) with a non-empty embedded font stream counts; a name alone, a missing or empty stream, or another family does not",
+              OfficePDF.embedsFont(fontPDF("BAAAAA+Inter-Regular", fontFile: "FontFile2", stream: blob), family: "Inter")
+              && OfficePDF.embedsFont(fontPDF("Inter-Bold", fontFile: "FontFile3", stream: blob), family: "Inter")
+              && !OfficePDF.embedsFont(fontPDF("BAAAAA+Inter-Regular", fontFile: nil, stream: nil), family: "Inter")
+              && !OfficePDF.embedsFont(fontPDF("BAAAAA+Inter-Regular", fontFile: "FontFile2", stream: nil), family: "Inter")
+              && !OfficePDF.embedsFont(fontPDF("BAAAAA+Inter-Regular", fontFile: "FontFile2", stream: ""), family: "Inter")
+              && !OfficePDF.embedsFont(fontPDF("BAAAAA+DejaVuSans", fontFile: "FontFile2", stream: blob), family: "Inter")
+              && !OfficePDF.embedsFont(Data("/BaseFont /ABCDEF+Inter-Regular /FontName/Inter-Bold".utf8), family: "Inter"))
         check("TO23", "output magic: PDF and ZIP-based formats are checked, empty output refused",
               OfficePDF.formatProblem(good, format: "pdf") == nil && OfficePDF.formatProblem(Data("PK\u{3}\u{4}x".utf8), format: "docx") == nil
               && OfficePDF.formatProblem(Data("hello".utf8), format: "pdf") != nil && OfficePDF.formatProblem(Data("hello".utf8), format: "xlsx") != nil
@@ -693,6 +706,14 @@ extension PacksHarness {
         if let d = unnamedDir { try? FileManager.default.removeItem(at: d) }
         check("TO54", "stale-folder sweep: a live process's run named without a start time is kept (the real liveness check)",
               unnamedKept && OfficeRunFolder.ownerAlive(.init(pid: getpid(), start: 0)) && !OfficeRunFolder.ownerAlive(.init(pid: 999_999, start: 0)))
+        // Codex r4: only ESRCH or a confirmed start-time mismatch proves the owner gone.
+        let o = OfficeRunFolder.Owner(pid: 4242, start: 77)
+        check("TO55", "stale-folder owner: a denied probe (EPERM) with an unreadable start time is alive; ESRCH or another start time is gone; the same start time is alive",
+              OfficeRunFolder.ownerAlive(o, probe: { _ in EPERM }, startTime: { _ in nil })
+              && OfficeRunFolder.ownerAlive(o, probe: { _ in 0 }, startTime: { _ in nil })
+              && !OfficeRunFolder.ownerAlive(o, probe: { _ in ESRCH }, startTime: { _ in 77 })
+              && !OfficeRunFolder.ownerAlive(o, probe: { _ in EPERM }, startTime: { _ in 78 })
+              && OfficeRunFolder.ownerAlive(o, probe: { _ in EPERM }, startTime: { _ in 77 }))
         let locked = m5bSweepLocked()
         check("TO53", "stale-folder sweep: an engine record that cannot be looked up (a folder without search permission) keeps the folder",
               locked.kept, locked.detail)
