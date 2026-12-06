@@ -161,39 +161,28 @@ enum PythonUserEnv {
         return (try? PrivateStorage.writeAtomically(Data("\(next)\n".utf8), to: generationFile(id), mode: 0o600)) != nil
     }
 
-    /// What a rebuild's snapshot must still be at the switch: the generation,
-    /// the package metadata (site-packages' and every dist-info folder's
-    /// modification time) and the parsed user layer, both read from ONE
-    /// checked listing of the environment's single site-packages (round 9).
-    /// nil when anything that exists cannot be read: a folder that cannot be
-    /// listed or searched, a METADATA or direct_url.json that cannot be read,
-    /// two candidate site-packages. Only a confirmed missing path is empty.
+    /// What a rebuild's snapshot must still be at the switch (round 12): the
+    /// generation and a hash of the authoritative package listing, the JSON
+    /// the environment's metadata gives Python's own `importlib.metadata`
+    /// (`listScript`), from which the requirements are derived. Taken and
+    /// rechecked under the change lock; nil when the listing fails.
     ///
     /// The final snapshot is a scan, not an instant: a change made outside
     /// the launchers that overlaps it (or finishes after it) may stay in the
     /// previous environment, which status then names.
-    struct Snapshot: Equatable { var generation: Int; var meta: [String]; var entries: [LayerEntry] }
+    struct Snapshot: Equatable { var generation: Int; var listing: Listing }
 
-    static func snapshot(_ env: Env) -> Snapshot? {
-        guard let gen = try? generationChecked(env.id), let scan = try? readLayer(env.dir, strict: true) else { return nil }
-        return Snapshot(generation: gen, meta: scan.meta, entries: scan.entries)
+    static func snapshot(_ env: Env, python: String) -> Result<Snapshot, ListFailure> {
+        guard let gen = try? generationChecked(env.id) else {
+            return .failure(ListFailure(reason: "its change counter (\(generationFile(env.id).path)) cannot be read"))
+        }
+        switch listing(env.dir, python: python) {
+        case .success(let l): return .success(Snapshot(generation: gen, listing: l))
+        case .failure(let f): return .failure(f)
+        }
     }
 
     struct LayerReadError: Error { let path: String; let errno: Int32 }
-
-    /// `lstat` of a path: nil only when it is confirmed missing (ENOENT,
-    /// ENOTDIR); any other failure (EACCES on a parent, …) throws.
-    static func probe(_ path: String) throws -> stat? {
-        var st = stat()
-        if lstat(path, &st) == 0 { return st }
-        let e = errno
-        if e == ENOENT || e == ENOTDIR { return nil }
-        throw LayerReadError(path: path, errno: e)
-    }
-
-    static func listChecked(_ path: String) throws -> [String] {
-        do { return try FileManager.default.contentsOfDirectory(atPath: path) } catch { throw LayerReadError(path: path, errno: EIO) }
-    }
 
     /// A small file: nil only when confirmed missing; a read failure throws.
     /// Reads at most `max + 1` bytes. `mustEnd` (the default): the file must
@@ -222,37 +211,6 @@ enum PythonUserEnv {
         return out
     }
 
-    /// The env's single `lib/python3.*/site-packages`. Strict: an unreadable
-    /// `lib`, an unsearchable `python3.*` or two site-packages throw; only a
-    /// missing path is "none".
-    static func resolveSitePackages(_ dir: URL, strict: Bool) throws -> URL? {
-        let lib = dir.appendingPathComponent("lib", isDirectory: true)
-        guard strict else {
-            for n in PackFS.namesAnywhere(lib).sorted() where n.hasPrefix("python3.") {
-                let sp = lib.appendingPathComponent(n).appendingPathComponent("site-packages", isDirectory: true)
-                if RuntimeFS.kind(sp.path) == .directory { return sp }
-            }
-            return nil
-        }
-        guard try probe(lib.path) != nil else { return nil }
-        var found: [URL] = []
-        for n in try listChecked(lib.path).sorted() where n.hasPrefix("python3.") {
-            let sp = lib.appendingPathComponent(n).appendingPathComponent("site-packages", isDirectory: true)
-            guard let st = try probe(sp.path) else { continue }
-            guard st.st_mode & S_IFMT == S_IFDIR else { throw LayerReadError(path: sp.path, errno: ENOTDIR) }
-            found.append(sp)
-        }
-        if found.count > 1 { throw LayerReadError(path: lib.path, errno: EEXIST) }
-        return found.first
-    }
-
-    static func mtime(_ st: stat) -> String {
-        #if os(Linux)
-        return "\(st.st_mtim.tv_sec).\(st.st_mtim.tv_nsec)"
-        #else
-        return "\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec)"
-        #endif
-    }
 
     static func writeState(_ id: String, _ st: EnvState) throws {
         let data = try coding.encoder.encode(st)
@@ -303,144 +261,159 @@ enum PythonUserEnv {
 
     // MARK: what the user installed
 
-    /// `site-packages` of an env (one `lib/python3.*`).
-    static func sitePackages(_ dir: URL) -> URL? { (try? resolveSitePackages(dir, strict: false)) ?? nil }
+    /// `site-packages` of an env (one `lib/python3.*`); tests and fixtures.
+    static func sitePackages(_ dir: URL) -> URL? {
+        let lib = dir.appendingPathComponent("lib", isDirectory: true)
+        for n in PackFS.namesAnywhere(lib).sorted() where n.hasPrefix("python3.") {
+            let sp = lib.appendingPathComponent(n).appendingPathComponent("site-packages", isDirectory: true)
+            if RuntimeFS.kind(sp.path) == .directory { return sp }
+        }
+        return nil
+    }
 
-    /// The env's own packages as requirement lines (`name==version`, or
-    /// `name @ url` for a direct URL), read from its `*.dist-info` without
-    /// running Python, so it works even when the old Python is gone.
-    static func userLayer(_ dir: URL) -> [String] { layer(dir).map(\.line) }
+    // MARK: what the user installed (round 12: Python's own metadata reader)
 
     /// One installed project of the user layer: its normalised distribution
-    /// name (from its own metadata) and its requirement line.
+    /// name and its requirement line.
     struct LayerEntry: Equatable { var name: String; var line: String }
 
-    /// The user layer by project, sorted by name (best effort: status,
-    /// validation of a new environment).
-    static func layer(_ dir: URL) -> [LayerEntry] { (try? readLayer(dir, strict: false))?.entries ?? [] }
+    /// The environment's own packages as Python reports them. `entries` can be
+    /// reinstalled exactly; `unreproducible` names the projects whose recorded
+    /// source pip cannot install again exactly ("name (editable install)", …);
+    /// a rebuild treats those like packages that failed to reinstall.
+    struct Listing: Equatable { var digest: String; var entries: [LayerEntry]; var unreproducible: [String] }
+    struct ListFailure: Error, Equatable { var reason: String }
 
-    /// One listing of site-packages: the package metadata and the user layer.
-    /// Strict (a rebuild's snapshot, round 9): every existing file must be
-    /// readable, so an unreadable METADATA or direct_url.json never turns a
-    /// project into another requirement; best effort skips them as before.
-    /// How much of a METADATA file is read: its header block must end within it.
-    nonisolated(unsafe) static var metadataMax = 1024 * 1024
+    /// Run by an interpreter with `-I -S`: lists the distributions of the
+    /// environment's single site-packages with `importlib.metadata` (what pip
+    /// itself reads) and writes them as JSON to the file named by argv[2].
+    /// Every read error, a second site-packages, a `*.dist-info` that is not a
+    /// folder, or a distribution without a name or version fails the run.
+    static let listScript = #"""
+    import json, os, sys
+    from importlib import metadata
+    env, out = sys.argv[1], sys.argv[2]
+    lib = os.path.join(env, "lib")
+    try:
+        names = sorted(os.listdir(lib))
+    except FileNotFoundError:
+        names = []
+    sps = []
+    for n in names:
+        if not n.startswith("python3."):
+            continue
+        sp = os.path.join(lib, n, "site-packages")
+        try:
+            os.stat(sp)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        if not os.path.isdir(sp):
+            sys.exit("not a folder: " + sp)
+        sps.append(sp)
+    if len(sps) > 1:
+        sys.exit("more than one site-packages: " + ", ".join(sps))
+    dists = []
+    if sps:
+        for entry in sorted(os.listdir(sps[0])):
+            p = os.path.join(sps[0], entry)
+            if entry.endswith(".dist-info") and not os.path.isdir(p):
+                sys.exit("not a project folder: " + p)
+        for d in metadata.distributions(path=sps):
+            where = getattr(d, "_path", None)
+            if where is None:
+                sys.exit("a distribution without a folder in " + sps[0])
+            where = str(where)
+            meta = d.metadata
+            name = meta.get("Name") if meta is not None else None
+            version = meta.get("Version") if meta is not None else None
+            if not name or not version:
+                sys.exit("no name or version in the metadata of " + where)
+            # Read directly: Distribution.read_text hides a PermissionError.
+            try:
+                with open(os.path.join(where, "direct_url.json"), encoding="utf-8") as f:
+                    du = f.read()
+            except FileNotFoundError:
+                du = None
+            dists.append({"name": name, "version": version, "path": where,
+                          "direct_url": json.loads(du) if du is not None else None})
+    dists.sort(key=lambda x: (x["name"].lower(), x["version"], x["path"]))
+    with open(out, "w", encoding="utf-8") as f:
+        json.dump({"site_packages": sps[0] if sps else None, "dists": dists}, f, sort_keys=True)
+    """#
 
-    static func readLayer(_ dir: URL, strict: Bool) throws -> (meta: [String], entries: [LayerEntry]) {
-        guard let sp = try resolveSitePackages(dir, strict: strict) else { return ([], []) }
-        let names: [String]
-        if strict { names = try listChecked(sp.path) } else { names = PackFS.namesAnywhere(sp) }
-        var meta: [String] = []
-        var st = stat()
-        if stat(sp.path, &st) == 0 { meta.append("sp \(mtime(st))") } else if strict { throw LayerReadError(path: sp.path, errno: errno) }
-        var out: [String: String] = [:]
-        for n in names.sorted() where n.hasSuffix(".dist-info") {
-            let d = sp.appendingPathComponent(n)
-            // Only a folder is a project (round 10): a stray file named
-            // `*.dist-info` never becomes a requirement.
-            if strict {
-                guard let ds = try probe(d.path) else { meta.append("\(n) ?"); continue }     // removed while scanning
-                meta.append("\(n) \(mtime(ds))")
-                guard ds.st_mode & S_IFMT == S_IFDIR else { continue }
-            } else {
-                var ds = stat()
-                guard lstat(d.path, &ds) == 0 else { meta.append("\(n) ?"); continue }
-                meta.append("\(n) \(mtime(ds))")
-                guard ds.st_mode & S_IFMT == S_IFDIR else { continue }
+    /// The authoritative listing of `dir`, read by `python` (any interpreter of
+    /// the pack, or the environment's own). Failures carry their reason.
+    static func listing(_ dir: URL, python: String) -> Result<Listing, ListFailure> {
+        let tag = RuntimeFS.randomHex(6)
+        let out = root.appendingPathComponent(".list-\(tag).json")
+        let log = root.appendingPathComponent(".list-\(tag).log")
+        defer { unlink(out.path); unlink(log.path) }
+        let r = runLogged([python, "-I", "-S", "-c", listScript, dir.path, out.path], env: cleanEnv(), deadline: 120, log: log)
+        guard r.ok else { return .failure(ListFailure(reason: r.tail.isEmpty ? "the package listing failed" : r.tail)) }
+        guard let data = try? readChecked(out.path, max: 64 * 1024 * 1024),
+              let top = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let dists = top["dists"] as? [[String: Any]] else {
+            return .failure(ListFailure(reason: "the package listing could not be read"))
+        }
+        var lines: [String: String] = [:]
+        var unrepro: [String: String] = [:]
+        var seen: [String: String] = [:]
+        for d in dists {
+            guard let name = d["name"] as? String, let version = d["version"] as? String, !name.isEmpty, !version.isEmpty,
+                  !name.contains(where: { $0 == " " || $0 == "\n" }), !version.contains(where: { $0 == " " || $0 == "\n" }) else {
+                return .failure(ListFailure(reason: "a project in the listing has no usable name or version"))
             }
-            func small(_ f: String, _ max: Int, mustEnd: Bool = true) throws -> Data? {
-                strict ? try readChecked(d.appendingPathComponent(f).path, max: max, mustEnd: mustEnd)
-                       : FileManager.default.contents(atPath: d.appendingPathComponent(f).path)
-            }
-            var name = "", version = ""
-            if let data = try small("METADATA", metadataMax, mustEnd: false) {
-                // The header block ends at the first blank line (LF or CRLF),
-                // which must itself be inside the first `metadataMax` bytes, or
-                // at a confirmed end of the file (round 11). Lines are read as
-                // bytes: only a line whose own newline is in the window counts,
-                // and a trailing CR belongs to the newline.
-                let complete = data.count <= metadataMax
-                let window = Array(data.prefix(metadataMax))
-                var ended = false
-                var start = 0
-                func header(_ bytes: ArraySlice<UInt8>) {
-                    var b = bytes
-                    if b.last == 0x0D { b = b.dropLast() }
-                    let line = String(decoding: b, as: UTF8.self)
-                    if line.hasPrefix("Name: ") { name = String(line.dropFirst(6)).trimmingCharacters(in: .whitespaces) }
-                    if line.hasPrefix("Version: ") { version = String(line.dropFirst(9)).trimmingCharacters(in: .whitespaces) }
-                }
-                while start < window.count {
-                    guard let nl = window[start...].firstIndex(of: 0x0A) else {
-                        if complete { header(window[start...]) }          // the file's last line, without a newline
-                        break
-                    }
-                    let raw = window[start..<nl]
-                    if raw.isEmpty || (raw.count == 1 && raw.first == 0x0D) { ended = true; break }
-                    header(raw)
-                    start = nl + 1
-                }
-                if !ended && !complete {
-                    if strict { throw LayerReadError(path: d.appendingPathComponent("METADATA").path, errno: EFBIG) }
-                    name = ""; version = ""
-                }
-            }
-            if name.isEmpty || version.isEmpty {
-                let stem = n.dropLast(".dist-info".count)
-                guard let dash = stem.firstIndex(of: "-") else { continue }
-                name = String(stem[..<dash]); version = String(stem[stem.index(after: dash)...])
-            }
-            guard !name.isEmpty, !version.isEmpty, !name.contains(where: { $0 == " " || $0 == "\n" }) else { continue }
             let key = PackPythonRecipe.normalise(name)
-            var line = "\(name)==\(version)"
-            if let du = try small("direct_url.json", 1024 * 1024) {
-                if let o = (try? JSONSerialization.jsonObject(with: du)) as? [String: Any], let direct = directRequirement(name: name, o, exact: strict) {
-                    line = direct
-                } else if strict {
-                    // A direct install whose source cannot be understood is not
-                    // silently reinstalled from the index under its version.
-                    throw LayerReadError(path: d.appendingPathComponent("direct_url.json").path, errno: EINVAL)
-                }
+            if let other = seen[key] {
+                return .failure(ListFailure(reason: "two versions of \(name) are installed (\(other) and \(version))"))
             }
-            // Two metadata folders for one project (round 11): a strict
-            // snapshot never picks one of two different requirements.
-            if strict, let other = out[key], other != line {
-                throw LayerReadError(path: sp.appendingPathComponent(n).path, errno: EEXIST)
+            seen[key] = version
+            switch requirement(name: name, version: version, direct: d["direct_url"]) {
+            case .success(let line): lines[key] = line
+            case .failure(let why): unrepro[key] = "\(name) (\(why.reason))"
             }
-            out[key] = line
         }
-        return (meta, out.keys.sorted().map { LayerEntry(name: $0, line: out[$0]!) })
+        return .success(Listing(digest: RuntimeFS.sha256(data),
+                                entries: lines.keys.sorted().map { LayerEntry(name: $0, line: lines[$0]!) },
+                                unreproducible: unrepro.keys.sorted().map { unrepro[$0]! }))
     }
 
-    static func layerMap(_ dir: URL) -> [String: String] {
-        Dictionary(layer(dir).map { ($0.name, $0.line) }, uniquingKeysWith: { a, _ in a })
+    /// The requirement that installs exactly what PEP 610 `direct_url.json`
+    /// recorded (round 12): `name==version` without one; `name @ url` for an
+    /// archive or a local folder; `name @ vcs+url@commit` for VCS. Anything pip
+    /// could not install again exactly fails with its reason: an editable
+    /// install, a subdirectory, VCS without a commit, an unusable URL.
+    static func requirement(name: String, version: String, direct: Any?) -> Result<String, ListFailure> {
+        guard let direct, !(direct is NSNull) else { return .success("\(name)==\(version)") }
+        guard let o = direct as? [String: Any], let url = o["url"] as? String, !url.isEmpty,
+              !url.contains(where: { $0 == " " || $0 == "\n" || $0 == "#" }) else {
+            return .failure(ListFailure(reason: "its recorded source cannot be read"))
+        }
+        if let sub = o["subdirectory"], !(sub is NSNull) { return .failure(ListFailure(reason: "installed from a subdirectory")) }
+        if let vcs = o["vcs_info"] as? [String: Any] {
+            guard let kind = vcs["vcs"] as? String, ["git", "hg", "svn", "bzr"].contains(kind) else {
+                return .failure(ListFailure(reason: "its version control system is not known"))
+            }
+            guard let c = vcs["commit_id"] as? String, !c.isEmpty, c.allSatisfy({ $0.isLetter || $0.isNumber }) else {
+                return .failure(ListFailure(reason: "installed from version control without a recorded commit"))
+            }
+            return .success("\(name) @ \(kind)+\(url)@\(c)")
+        }
+        if let dir = o["dir_info"] as? [String: Any], (dir["editable"] as? Bool) == true {
+            return .failure(ListFailure(reason: "an editable install"))
+        }
+        return .success("\(name) @ \(url)")
     }
 
-    /// A PEP 610 `direct_url.json` as a pip requirement line: VCS installs
-    /// keep their scheme and commit (`name @ git+URL@commit`), archives and
-    /// VCS keep `#subdirectory=`, a local folder joins its subdirectory,
-    /// editable folders are `-e`. nil for anything unusable (the plain
-    /// `name==version` line is used instead).
-    /// `exact` (a strict snapshot, round 11): nil, instead of dropping it, when
-    /// a recorded subdirectory cannot be written into the requirement.
-    static func directRequirement(name: String, _ o: [String: Any], exact: Bool = false) -> String? {
-        guard let url = o["url"] as? String, !url.isEmpty, !url.contains(where: { $0 == " " || $0 == "\n" || $0 == "#" }) else { return nil }
-        if exact, let raw = o["subdirectory"], !(raw is NSNull) {
-            guard let s = raw as? String, !s.isEmpty, !s.contains(where: { $0 == " " || $0 == "\n" || $0 == "#" || $0 == "&" }) else { return nil }
-        }
-        let sub = (o["subdirectory"] as? String).flatMap { s -> String? in
-            s.isEmpty || s.contains(where: { $0 == " " || $0 == "\n" || $0 == "#" || $0 == "&" }) ? nil : s
-        }
-        if let vcs = o["vcs_info"] as? [String: Any], let kind = vcs["vcs"] as? String, ["git", "hg", "svn", "bzr"].contains(kind) {
-            var ref = ""
-            if let c = vcs["commit_id"] as? String, !c.isEmpty, c.allSatisfy({ $0.isLetter || $0.isNumber }) { ref = "@" + c }
-            return "\(name) @ \(kind)+\(url)\(ref)" + (sub.map { "#subdirectory=\($0)" } ?? "")
-        }
-        if let dir = o["dir_info"] as? [String: Any] {
-            let path = sub.map { url.hasSuffix("/") ? url + $0 : url + "/" + $0 } ?? url
-            return (dir["editable"] as? Bool) == true ? "-e \(path)" : "\(name) @ \(path)"
-        }
-        return "\(name) @ \(url)" + (sub.map { "#subdirectory=\($0)" } ?? "")
+    /// Best effort (status, validation of a new environment): the entries, or
+    /// [] when the listing fails. `python` defaults to the environment's own.
+    static func layer(_ dir: URL, python: String? = nil) -> [LayerEntry] {
+        guard case .success(let l) = listing(dir, python: python ?? dir.appendingPathComponent("bin/python").path) else { return [] }
+        return l.entries
+    }
+    static func userLayer(_ dir: URL, python: String? = nil) -> [String] { layer(dir, python: python).map(\.line) }
+    static func layerMap(_ dir: URL, python: String? = nil) -> [String: String] {
+        Dictionary(layer(dir, python: python).map { ($0.name, $0.line) }, uniquingKeysWith: { a, _ in a })
     }
 
     static func bytes(_ env: Env) -> Int64 { PackFS.diskBytes(env.dir) }
@@ -924,15 +897,24 @@ enum PythonUserEnv {
         // The hold only spares a still-working environment repeated attempts;
         // one whose Python is gone is always rebuilt (round 1, R7).
         if !force, oldUsable, let s = loadState(), s.base == sel.gen, Date().timeIntervalSince(s.failedAt) < failureHoldSeconds { return .held }
+        // The selected pack's interpreter reads the old environment's metadata
+        // (round 12), so the listing works even when the old Python is gone.
+        let selPython = selDir + "/" + PackPythonRecipe.interpreter
         for _ in 0..<3 {
             // The snapshot, under the change lock: no launcher change runs.
             guard let snap = UserEnvLock.take(changeLockFile, exclusive: true) else { return .busy }
-            guard let mark = snapshot(cur) else {
-                snap.release()
-                return .failed("the packages of your Python environment cannot be read completely (\(cur.dir.path)); it stays as it is")
-            }
+            let taken = snapshot(cur, python: selPython)
             snap.release()
-            let entries = mark.entries
+            guard case .success(let mark) = taken else {
+                let why: String
+                if case .failure(let f) = taken { why = f.reason } else { why = "" }
+                let text = "the packages of your Python environment cannot be read completely (\(why)); it stays as it is"
+                let first = loadState()
+                saveState(State(failedAt: Date(), base: sel.gen, failed: [], notified: true))
+                if first?.base != sel.gen { notify("⚠️ Your Python environment could not be moved to the new Python: \(text). `briglia-toolchain python-env rebuild` tries again.") }
+                return .failed(text)
+            }
+            let entries = mark.listing.entries
             let reqs = entries.map(\.line)
             let outcome = build(base: sel.gen, baseDir: selDir, entries: entries, previous: oldUsable ? cur.dir : nil, log: log)
             PackSeams.pause("user-env-before-switch")
@@ -946,7 +928,7 @@ enum PythonUserEnv {
                 return .busy
             }
             defer { change.release() }
-            guard snapshot(cur) == mark else {
+            guard case .success(let again) = snapshot(cur, python: selPython), again == mark else {
                 if case .built(let env, _) = outcome { deleteEnv(env.id) }
                 log("your Python environment changed while it was being rebuilt; starting again")
                 continue
@@ -957,7 +939,10 @@ enum PythonUserEnv {
                 saveState(State(failedAt: Date(), base: sel.gen, failed: reqs, notified: true))
                 if first?.base != sel.gen { notify("⚠️ Your Python environment could not be moved to the new Python (\(why)); it stays as it is. `briglia-toolchain python-env rebuild` tries again.") }
                 return .failed(why)
-            case .built(var env, let failed):
+            case .built(var env, let built):
+                // Projects whose recorded source pip cannot install again
+                // exactly count as not reinstalled (round 12), by name.
+                let failed = mark.listing.unreproducible + built
                 if !failed.isEmpty && oldUsable && !acceptMissing {
                     deleteEnv(env.id)
                     let first = loadState()
@@ -1139,7 +1124,7 @@ enum PythonUserEnv {
         // one lacks (changed there after the move) is shown, for the user to
         // install again if wanted.
         if let from = env.info.from, info(from) != nil {
-            let here = layerMap(env.dir), there = layer(envDir(from))
+            let here = layerMap(env.dir), there = layer(envDir(from), python: env.python)
             let only = there.filter { here[$0.name] == nil }.map(\.line)
             if !only.isEmpty {
                 out.append("  in your previous Python environment but not in this one (`pip install` them here if you need them): \(names(only, limit: nil))")
