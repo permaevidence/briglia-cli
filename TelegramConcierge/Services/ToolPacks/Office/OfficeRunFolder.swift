@@ -103,8 +103,18 @@ struct OfficeRunFolder {
     /// it is given).
     static func verdict(name: String, engine: OfficeChildIdentity?, engineRecordUnreadable: Bool,
                         ownerAlive: (Owner) -> Bool, groupGone: (Int32) -> Bool?) -> Verdict {
+        verdict(name: name, readEngine: { (engine, engineRecordUnreadable) }, ownerAlive: ownerAlive, groupGone: groupGone)
+    }
+
+    /// The engine record is read only after the owner is known to be gone:
+    /// an owner that records its engine and dies between an earlier read and
+    /// the liveness check would otherwise lose a live engine's folder
+    /// (Codex implementation review r1, P1).
+    static func verdict(name: String, readEngine: () -> (OfficeChildIdentity?, Bool),
+                        ownerAlive: (Owner) -> Bool, groupGone: (Int32) -> Bool?) -> Verdict {
         guard let owner = parseOwner(name) else { return .keepUnknown }
         if ownerAlive(owner) { return .keepOwnerAlive }
+        let (engine, engineRecordUnreadable) = readEngine()
         if engineRecordUnreadable { return .keepUnknown }
         guard let engine else { return .remove }        // the owner died before the engine was recorded
         switch groupGone(engine.pgid) {
@@ -114,23 +124,25 @@ struct OfficeRunFolder {
         }
     }
 
+    /// (engine, unreadable) from a run folder's `engine.json`.
+    static func readEngineRecord(_ rec: URL) -> (OfficeChildIdentity?, Bool) {
+        guard RuntimeFS.kind(rec.path) != .absent else { return (nil, false) }
+        if let d = FileManager.default.contents(atPath: rec.path), let e = try? JSONDecoder().decode(OfficeChildIdentity.self, from: d) {
+            return (e, false)
+        }
+        return (nil, true)
+    }
+
     /// Removes the stale folders it may; returns (removed, kept).
     @discardableResult
-    static func sweep() -> (removed: Int, kept: Int) {
+    static func sweep(isOwnerAlive: (Owner) -> Bool = OfficeRunFolder.ownerAlive) -> (removed: Int, kept: Int) {
         var removed = 0, kept = 0
         let b = base
         for name in PackFS.namesAnywhere(b) where !name.hasPrefix(".") {
             let dir = b.appendingPathComponent(name, isDirectory: true)
             guard RuntimeFS.kind(dir.path) == .directory else { continue }
             let rec = dir.appendingPathComponent("engine.json")
-            var engine: OfficeChildIdentity?
-            var unreadable = false
-            if RuntimeFS.kind(rec.path) != .absent {
-                if let d = FileManager.default.contents(atPath: rec.path), let e = try? JSONDecoder().decode(OfficeChildIdentity.self, from: d) {
-                    engine = e
-                } else { unreadable = true }
-            }
-            let v = verdict(name: name, engine: engine, engineRecordUnreadable: unreadable, ownerAlive: ownerAlive, groupGone: { pgid in
+            let v = verdict(name: name, readEngine: { readEngineRecord(rec) }, ownerAlive: isOwnerAlive, groupGone: { pgid in
                 switch PackProcessTable.proveGone(pgid) {
                 case .gone: return true
                 case .live: return false

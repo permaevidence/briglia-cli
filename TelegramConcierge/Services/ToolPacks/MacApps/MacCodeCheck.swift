@@ -121,13 +121,54 @@ enum MacCodeCheck {
         return true
     }
 
-    /// nil when a component's resource problems are bytecode only (pure).
-    static func deviationProblem(added: [String], altered: [String], missing: [String]) -> String? {
+    /// nil when a component's resource problems are bytecode only.
+    /// `isPlainFile` says whether a component-relative path is a regular
+    /// file reached without any symbolic link (Codex implementation review
+    /// r1, P1: a link named like bytecode could stand for something else,
+    /// and a changed source file must never be classified by a link's
+    /// target).
+    static func deviationProblem(added: [String], altered: [String], missing: [String],
+                                 isPlainFile: (String) -> Bool = { _ in true }) -> String? {
         if let m = missing.first { return "a sealed file is missing: \(m)" }
         if let a = added.first(where: { !isBytecode($0) }) { return "a file was added: \(a)" }
         if let a = altered.first(where: { !isBytecode($0) }) { return "a sealed file was modified: \(a)" }
+        if let a = (added + altered).first(where: { !isPlainFile($0) }) { return "a changed bytecode entry is not a plain file: \(a)" }
         if added.isEmpty && altered.isEmpty { return "the resource seal fails without a listed file" }
         return nil
+    }
+
+    /// `rel` (inside `base`) is a regular file and no part of the way to it
+    /// is a symbolic link.
+    static func plainFile(base: String, rel: String) -> Bool {
+        let parts = rel.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard !parts.isEmpty, !parts.contains(""), !parts.contains(".."), !parts.contains(".") else { return false }
+        var path = base
+        for (i, part) in parts.enumerated() {
+            path += "/" + part
+            let kind = RuntimeFS.kind(path)
+            if i == parts.count - 1 { return kind == .regular }
+            if kind != .directory { return false }
+        }
+        return false
+    }
+
+    /// A path the Security framework reported, relative to `component`
+    /// when it lies inside it. Only the component's own location is
+    /// normalised (`/tmp` and `/private/tmp` both match); the reported
+    /// path itself is never resolved, so a link inside the bundle keeps
+    /// its own name. One outside the component stays absolute (never
+    /// bytecode).
+    static func relative(_ reported: String, to component: String) -> String {
+        let std = URL(fileURLWithPath: component).standardizedFileURL.path
+        let resolved = URL(fileURLWithPath: component).resolvingSymlinksInPath().path
+        var bases: [String] = []
+        for b in [std, resolved] {
+            bases.append(b)
+            if b.hasPrefix("/private/") { bases.append(String(b.dropFirst("/private".count))) } else { bases.append("/private" + b) }
+        }
+        let p = URL(fileURLWithPath: reported).standardizedFileURL.path
+        for b in bases where p.hasPrefix(b + "/") { return String(p.dropFirst(b.count + 1)) }
+        return p
     }
 
     /// The app's code (main executable and every nested code object) must
@@ -175,19 +216,14 @@ enum MacCodeCheck {
                 return (failure(status, "\(component): \(error?.localizedDescription ?? "signature check failed")"), 0)
             }
             let user = (CFErrorCopyUserInfo(error) as? [String: Any]) ?? [:]
-            // The Security framework names files by their resolved paths
-            // (`/tmp` for `/private/tmp`): both sides are resolved before a
-            // path is made relative; one outside the component stays
-            // absolute and is never bytecode.
-            let base = URL(fileURLWithPath: component).resolvingSymlinksInPath().path
             func paths(_ key: CFString) -> [String] {
                 ((user[key as String] as? [Any]) ?? []).map { v -> String in
-                    let abs = ((v as? URL) ?? URL(fileURLWithPath: "\(v)")).standardizedFileURL.resolvingSymlinksInPath().path
-                    return abs.hasPrefix(base + "/") ? String(abs.dropFirst(base.count + 1)) : abs
+                    relative(((v as? URL)?.path) ?? "\(v)", to: component)
                 }
             }
             let added = paths(kSecCFErrorResourceAdded), altered = paths(kSecCFErrorResourceAltered), missing = paths(kSecCFErrorResourceMissing)
-            if let why = deviationProblem(added: added, altered: altered, missing: missing) {
+            if let why = deviationProblem(added: added, altered: altered, missing: missing,
+                                          isPlainFile: { plainFile(base: component, rel: $0) }) {
                 return (Outcome(ok: false, status: status, message: why), 0)
             }
             tolerated += added.count + altered.count

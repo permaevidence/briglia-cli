@@ -26,28 +26,33 @@ struct OfficeConvertResult: Codable, Equatable, Sendable {
     var cause: String?
     var detail: String?
     var userAction: String?
+    /// §32.4: on every failure, whether the user (not the agent) must act
+    /// first, e.g. install system libraries with sudo (Codex r1, P2).
+    var userMustAct: Bool?
     var next: [String]?
     var progress: String?
     var report: PackFailureReport?
 
     enum CodingKeys: String, CodingKey {
         case ok, engine, source, output, format, pages, seconds, limitations, error, cause, detail, next, progress, report
-        case engineVersion = "engine_version", userAction = "user_action"
+        case engineVersion = "engine_version", userAction = "user_action", userMustAct = "user_must_act"
     }
 
     static func failed(_ f: OfficeFailure) -> OfficeConvertResult {
         OfficeConvertResult(ok: false, error: f.error, cause: f.cause, detail: f.detail, userAction: f.userAction,
-                            next: f.next.isEmpty ? nil : f.next, progress: f.progress, report: f.report)
+                            userMustAct: f.userMustAct, next: f.next.isEmpty ? nil : f.next, progress: f.progress, report: f.report)
     }
 
     static func bad(_ cause: String, _ detail: String) -> OfficeConvertResult {
-        OfficeConvertResult(ok: false, error: "bad_request", cause: cause, detail: detail)
+        OfficeConvertResult(ok: false, error: "bad_request", cause: cause, detail: detail, userMustAct: false)
     }
 
     var json: String {
         let enc = JSONEncoder()
         enc.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        return (try? enc.encode(self)).map { String(decoding: $0, as: UTF8.self) } ?? #"{"ok":false,"error":"conversion_failed"}"#
+        var out = self
+        if !out.ok && out.userMustAct == nil { out.userMustAct = false }
+        return (try? enc.encode(out)).map { String(decoding: $0, as: UTF8.self) } ?? #"{"ok":false,"error":"conversion_failed","user_must_act":false}"#
     }
 }
 
@@ -255,40 +260,71 @@ enum OfficeConvert {
 
     enum Published: Equatable { case published, exists, failed(String) }
 
+    /// Test hook (dev builds only; the release-configuration check proves it
+    /// inert): an errno to fail the named publication step with.
+    nonisolated(unsafe) static var publishFaultForTesting: ((String) -> Int32?)?
+    private static func fault(_ step: String) -> Int32? {
+        guard PackSeams.isDev, let f = publishFaultForTesting else { return nil }
+        return f(step)
+    }
+
     /// A temporary file in the target's folder (O_EXCL), flushed, then
-    /// `link`ed to the target (fails if it exists); where the file system
-    /// has no hard links, an exclusive create of the target itself.
+    /// `link`ed to the target (fails if it exists). Where the file system
+    /// has no hard links, a rename that never replaces (RENAME_EXCL /
+    /// RENAME_NOREPLACE); where that is missing too, nothing is published.
+    /// The target never exists half-written, and a failed staging leaves
+    /// no temporary file (Codex implementation review r1, P2).
     static func publish(_ data: Data, to target: URL) -> Published {
         let dir = target.deletingLastPathComponent()
         let tmp = dir.appendingPathComponent(".briglia-office-\(UUID().uuidString.lowercased()).tmp")
         let mask = umask(0); umask(mask)
         let mode = mode_t(0o666) & ~mask
-        func write(_ path: String, flags: Int32) -> String? {
-            let fd = open(path, flags, mode_t(0o600))
+        func stage(_ path: String) -> String? {
+            let fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600))
             guard fd >= 0 else { return String(cString: strerror(errno)) }
-            defer { close(fd) }
-            let ok = data.withUnsafeBytes { buf -> Bool in
-                var off = 0
-                while off < buf.count {
-                    let n = Darwin_or_Glibc_write(fd, buf.baseAddress! + off, buf.count - off)
-                    if n < 0 { if errno == EINTR { continue }; return false }
-                    off += n
+            var problem: Int32?
+            if let f = fault("write") { problem = f } else {
+                let ok = data.withUnsafeBytes { buf -> Bool in
+                    var off = 0
+                    while off < buf.count {
+                        let n = Darwin_or_Glibc_write(fd, buf.baseAddress! + off, buf.count - off)
+                        if n < 0 { if errno == EINTR { continue }; return false }
+                        off += n
+                    }
+                    return true
                 }
-                return true
+                if !ok { problem = errno }
             }
-            guard ok, fsync(fd) == 0, fchmod(fd, mode) == 0 else { return String(cString: strerror(errno)) }
-            return nil
+            if problem == nil { if let f = fault("fsync") { problem = f } else if fsync(fd) != 0 { problem = errno } }
+            if problem == nil { if let f = fault("fchmod") { problem = f } else if fchmod(fd, mode) != 0 { problem = errno } }
+            close(fd)
+            guard let problem else { return nil }
+            unlink(path)
+            return String(cString: strerror(problem))
         }
-        if let e = write(tmp.path, flags: O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW) { return .failed("cannot write in \(dir.path): \(e)") }
+        if let e = stage(tmp.path) { return .failed("cannot write in \(dir.path): \(e)") }
         defer { unlink(tmp.path) }
-        if link(tmp.path, target.path) == 0 { return .published }
-        let e = errno
-        if e == EEXIST { return .exists }
-        guard e == EPERM || e == ENOTSUP || e == EOPNOTSUPP || e == EMLINK else { return .failed(String(cString: strerror(e))) }
-        if let w = write(target.path, flags: O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW) {
-            return errno == EEXIST ? .exists : .failed(w)
-        }
-        return .published
+        let linked: Int32 = fault("link") ?? (link(tmp.path, target.path) == 0 ? 0 : errno)
+        if linked == 0 { return .published }
+        if linked == EEXIST { return .exists }
+        guard linked == EPERM || linked == ENOTSUP || linked == EOPNOTSUPP || linked == EMLINK else { return .failed(String(cString: strerror(linked))) }
+        let moved: Int32 = fault("rename") ?? renameNoReplace(tmp.path, target.path)
+        if moved == 0 { return .published }
+        if moved == EEXIST { return .exists }
+        return .failed("this folder's file system cannot publish a file without risking an existing one (\(String(cString: strerror(moved))))")
+    }
+
+    /// 0, or the errno of a rename that never replaces an existing target.
+    static func renameNoReplace(_ from: String, _ to: String) -> Int32 {
+        #if os(macOS)
+        return renamex_np(from, to, UInt32(RENAME_EXCL)) == 0 ? 0 : errno
+        #else
+        typealias Fn = @convention(c) (Int32, UnsafePointer<CChar>, Int32, UnsafePointer<CChar>, UInt32) -> Int32
+        guard let handle = dlopen(nil, RTLD_NOW), let sym = dlsym(handle, "renameat2") else { return ENOTSUP }
+        let fn = unsafeBitCast(sym, to: Fn.self)
+        let RENAME_NOREPLACE: UInt32 = 1
+        return fn(AT_FDCWD, from, AT_FDCWD, to, RENAME_NOREPLACE) == 0 ? 0 : errno
+        #endif
     }
 
     // MARK: status record

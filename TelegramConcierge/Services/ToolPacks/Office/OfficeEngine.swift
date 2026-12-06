@@ -25,6 +25,9 @@ struct OfficeFailure: Equatable, Sendable {
     var progress: String?
     /// The pack's own failure report, when there is one.
     var report: PackFailureReport?
+    /// The user must act before a retry can help: a step needing them
+    /// (sudo, an app to open), or a pack report saying so.
+    var userMustAct: Bool { userAction != nil || report?.userMustAct == true }
     /// 75 (installing, try again) or 69 (a failure) for launchers.
     var launcherExit: Int32 { error == "engine_installing" ? 75 : 69 }
 }
@@ -158,7 +161,17 @@ final class OfficeEngine {
                                           detail: "the running Briglia does not know tool packs (it was updated and not restarted)",
                                           next: ["restart Briglia (send /restart)", "briglia toolchain install \(OfficePack.id)"]))
         } catch {
-            return .failure(installing(nil))
+            // The request may or may not have arrived (a lost answer, a
+            // timeout): installing is claimed only when the store or the
+            // assistant shows it (Codex implementation review r1, P2).
+            switch PackToolchainCLI.observe(OfficePack.id, table: table) {
+            case let a? where a.state == .ready: return .ready
+            case let a? where a.state == .installing: return .failure(installing(a))
+            default:
+                return .failure(OfficeFailure(error: "engine_unavailable", cause: "owner_reply_lost",
+                                              detail: "the running Briglia did not confirm the request, and nothing shows LibreOffice installing",
+                                              next: ["briglia toolchain install \(OfficePack.id)", "then run the same command again"]))
+            }
         }
         guard let a = PackOwner.Answer.decode(reply) else {
             return .failure(OfficeFailure(error: "engine_unavailable", cause: "store_error", detail: "the running Briglia gave an unreadable answer"))
