@@ -69,10 +69,19 @@ enum OfficeConvert {
         var env: [String: String] = ["HOME": NSHomeDirectory(), "PATH": "/usr/bin:/bin", "TMPDIR": run.dir.path + "/"]
         if let lang = inherited["LANG"] { env["LANG"] = lang }
         for (k, v) in engine.env { env[k] = v }
+        for (k, v) in bytecodeEnv(run) { env[k] = v }
         #if os(Linux)
         env["SAL_USE_VCLPLUGIN"] = "svp"        // headless, no display needed
         #endif
         return env
+    }
+
+    /// §32.13: LibreOffice's embedded Python never writes bytecode into the
+    /// app (an installed app's seal stays intact) and never reads the
+    /// bundle's own `__pycache__` (a tolerated deviation is never executed):
+    /// its cache is the run folder's, and nothing is written there either.
+    static func bytecodeEnv(_ run: OfficeRunFolder) -> [String: String] {
+        ["PYTHONDONTWRITEBYTECODE": "1", "PYTHONPYCACHEPREFIX": run.dir.appendingPathComponent("pycache").path]
     }
 
     // MARK: request checks (before anything runs)

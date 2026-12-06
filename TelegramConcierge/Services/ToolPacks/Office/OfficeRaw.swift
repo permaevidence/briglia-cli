@@ -99,6 +99,7 @@ enum OfficeRaw {
         for k in env.keys where k.hasPrefix("BRIGLIA_") { env.removeValue(forKey: k) }
         for (k, v) in engine.env { env[k] = v }
         for (k, v) in OfficeFonts.prepare(engine, run: folder) { env[k] = v }
+        for (k, v) in OfficeConvert.bytecodeEnv(folder) { env[k] = v }
         let r = OfficeProcess.run(engine.executable, arguments(args, profile: folder.profile), env: env,
                                   cwd: FileManager.default.currentDirectoryPath, stdio: .inherit, deadline: nil, cancel: cancel,
                                   record: folder.recordEngine, verify: engine.verify)
