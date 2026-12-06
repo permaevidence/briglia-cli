@@ -1184,7 +1184,8 @@ def run(args):
             series = None
             failures.append(f"LibreOffice series file: {e}")
             complete = False
-        tp_feeds = toolpacks.Feeds(get=getattr(args, "toolpack_get", None) or toolpacks.fetch, series=series)
+        tp_feeds = toolpacks.Feeds(get=getattr(args, "toolpack_get", None) or toolpacks.fetch, series=series,
+                                 urls={"cft": getattr(args, "cft_url", toolpacks.CFT_URL), "ffmpeg": getattr(args, "ffmpeg_url", toolpacks.FFMPEG_URL), "tdf": getattr(args, "tdf_url", toolpacks.TDF_URL)})
         for c in tps:
             try:
                 r = tp_feeds.evaluate(c)
@@ -1251,6 +1252,9 @@ def main(argv=None):
     p.add_argument("--node-wg", default=NODE_WG)
     p.add_argument("--curation", help="curation.json from advisory_fetch.py (plan v20 §9.5.10.2)")
     p.add_argument("--libreoffice-series", default=DEFAULT_LO_SERIES)
+    p.add_argument("--cft-url", default=toolpacks.CFT_URL)
+    p.add_argument("--ffmpeg-url", default=toolpacks.FFMPEG_URL)
+    p.add_argument("--tdf-url", default=toolpacks.TDF_URL)
     p.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))
     args = p.parse_args(argv)
     args.token = os.environ.get("GITHUB_TOKEN", "")

@@ -550,7 +550,9 @@ TRANSFORM_IDS = {f"T{i}" for i in range(1, 16)} - {"T8"}
 X_REASONS = {f"A{i}" for i in range(1, 8)}
 N_REASONS = {"a", "b", "c"}
 RESULTS = ("success", "failure", "cancelled", "skipped")
-BUILD_RUNS = ("swift build", "swift build -j 2")
+BUILD_RUNS = ("swift build", "swift build -j 2",
+              # plan v7.11 §34.5: the nightly toolchain jobs build in the Swift container and run on the host
+              'docker run --rm -v "$PWD:/src" -w /src swift:6.1-jammy bash -c "git config --global --add safe.directory /src && swift build --static-swift-stdlib -j 2 && chown -R $(id -u):$(id -g) .build"')
 JOB_KEYS = {"name", "runs-on", "container", "if", "continue-on-error", "needs", "permissions", "outputs", "steps"}
 
 
@@ -825,6 +827,14 @@ def check_conditions(docs, tiers):
     return errs
 
 
+# Plan v7.11 §34.5: a public CI artifact is only ever one of these report or
+# record files, never a pack payload, a pack store or any other folder.
+UPLOAD_ALLOWED = re.compile(r"^(smoke-shard-(linux|macos)-[1-9]\.json|chat-(wire|lifecycle)-reference\.json"
+                            r"|nightly-[a-z0-9-]+\.json|nightly-result\.json"
+                            r"|isolation-record-(macos-arm64|linux-x64|linux-arm64)\.json"
+                            r"|toolchain-real-(macos-arm64|linux-x64|linux-arm64)\.json)$")
+
+
 def check_prerequisites(docs):
     errs = []
     for wf, doc in docs.items():
@@ -840,9 +850,13 @@ def check_prerequisites(docs):
                 uses = s.get("uses")
                 if isinstance(uses, str) and uses.startswith("actions/upload-artifact@"):
                     path = (s.get("with") or {}).get("path")
+                    if not isinstance(path, str) or not UPLOAD_ALLOWED.match(path):
+                        errs.append(f"{jid}: upload {s.get('name')!r} path {path!r} is not an allowed report/record file")
                     if not any(path and (f"--save-reference {path}" in (p.get("run") or "")
                                          or f"--report {path}" in (p.get("run") or "")
-                                         or f"--out {path}" in (p.get("run") or "")) for p in steps[:i]):
+                                         or f"--out {path}" in (p.get("run") or "")
+                                         # plan v7.11 §34.5: toolchain_nightly.py writes the isolation record
+                                         or f"--matrix {path}" in (p.get("run") or "")) for p in steps[:i]):
                         errs.append(f"{jid}: upload {s.get('name')!r} is not after the step producing {path!r}")
     return errs
 
@@ -928,6 +942,12 @@ REVIEWED_SKIPS = {
         "mode": "release", "platform": "linux", "section": "menu",
         "labels": ["siwc menu render test", "phone menu render test"],
         "why": "Release CI installs no Node on Linux; these host-independent DOM-shim renders run in the macOS release shards.",
+    },
+    # Private toolchain plan v7.11 §34.5: the official macOS apps have no Linux code path.
+    "macos-only-macapps": {
+        "mode": "release", "platform": "linux", "section": "macapps",
+        "labels": ["macapps-selftest"],
+        "why": "The official macOS apps (detection, unattended install, WebKit) exist only on macOS; the Linux binary has no such code path.",
     },
 }
 
@@ -1443,6 +1463,9 @@ def breaks():
          I, None, _fx(lambda t: t["templates"]["aggregator"]["steps"][0].update(
              run=t["templates"]["aggregator"]["steps"][0]["run"].replace("if set(needs) != expected or bad:", "if bad:"))),
          None, "oracle"),
+        ("B66 P624 a pack store uploaded as a public artifact", I,
+         lambda t: sub_once(t, "path: isolation-record-linux-x64.json", "path: ~/briglia-nightly/home/d/briglia-packs", job="toolchain-real-linux"),
+         None, None, None, "is not an allowed report/record file"),
         # fixture integrity
         ("B60 recorded fixture tampered", I, I, _tamper_fixture, None, None, "re-derived"),
         ("B61 Build amendment widened beyond `run`", I, I, _amend_more_than_run, None, None, "replace amendment may change only"),

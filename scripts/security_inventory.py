@@ -455,20 +455,16 @@ PACK_WATCH = {
 }
 
 
+INERT_CHECK = "inert: every placed member is a regular file without an execute bit (no link, no device)"
+
+
 def pack_is_inert(pack):
-    """Only regular, non-executable member files on every private platform."""
+    """Plan v7.11 §34.2: a briglia-output pack every private artifact of
+    which carries the pin-time inertCheck of `toolchain_pins.py --bump`."""
     if pack.get("exposure") != "briglia-output":
         return False
-    for plat in (pack.get("platforms") or {}).values():
-        if plat.get("provider") != "private":
-            continue
-        members = plat.get("members")
-        if not isinstance(members, list) or not members:
-            return False
-        for m in members:
-            if m.get("type") != "file" or m.get("executable") or str(m.get("mode", "")).endswith(("1", "3", "5", "7")):
-                return False
-    return True
+    arts = [a for plat in (pack.get("platforms") or {}).values() if plat.get("provider") == "private" for a in plat.get("artifacts") or []]
+    return bool(arts) and all(a.get("inertCheck") == INERT_CHECK for a in arts)
 
 
 def toolpacks():
@@ -556,6 +552,18 @@ def macapps():
 # Hand-written entries (each with an evidence anchor in the code)
 # ---------------------------------------------------------------------------
 
+def linux_layer_one():
+    """Plan v7.11 §34.2: exactly what Linux setup installs with the package
+    manager (`LinuxPackageMap.layerOne`, consumed by Quick Setup's system jobs)."""
+    rel = f"{SRC}/Services/LinuxPackageMap.swift"
+    m = re.search(r"static let layerOne = \[([^\]]*)\]", read(rel))
+    names = re.findall(r'"([^"]+)"', m.group(1)) if m else []
+    if not names:
+        raise InventoryError(f"{rel}: layerOne not found")
+    deb = {"poppler": "poppler-utils", "xz": "xz-utils"}
+    return ", ".join(deb.get(n, n) for n in names) + " (Linux Layer 1)"
+
+
 def hand_written():
     mcp = f"{SRC}/Services/MCPRegistry.swift"
     get = "scripts/get-briglia.sh"
@@ -574,9 +582,9 @@ def hand_written():
               gap="OS-owned; covered by the distribution's security updates (doctor reports pending ones)",
               exposure="every HTTPS request Briglia makes on Linux"),
         entry(id="host:linux-media-tools", group="S2 Linux media tools installed system-wide", ecosystem=None,
-              name="poppler-utils, imagemagick, ffmpeg (Layer 1); the Chromium and LibreOffice packs' system libraries", version=None,
+              name=linux_layer_one() + "; the Chromium and LibreOffice packs' system libraries", version=None,
               pin="`sudo <apt-get|dnf|pacman> install`", pin_kind="os-repo", owner=HOST, scope="runtime-host",
-              source=need(f"{SRC}/Services/LinuxPackageMap.swift", 'static let layerOne = ["poppler", "imagemagick", "ffmpeg"'), watch="gap",
+              source=need(f"{SRC}/CLI/QuickSetup/QuickSetupEnvironment.swift", "var logical = status.layerOneMissing"), watch="gap",
               gap="OS-owned; covered by the distribution's security updates (doctor reports pending ones)",
               exposure="parses untrusted media/PDF/documents"),
         entry(id="host:os-tools", group="S4 OS tools Briglia invokes", ecosystem=None,

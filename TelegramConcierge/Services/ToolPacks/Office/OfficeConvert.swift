@@ -181,10 +181,17 @@ enum OfficeConvert {
         }
         var proven = true
         defer { run.remove(engineProvenGone: proven) }
-        var limitations = ["LibreOffice converted a copy of the input, so links relative to its folder do not resolve"]
+        // §34.7: no network, no macros; never run without the profile file.
+        if let why = OfficeProfile.write(profile: run.profile) {
+            base.error = "engine_unavailable"; base.cause = "profile_unwritable"
+            base.detail = "Briglia could not prepare LibreOffice's network-off settings (\(why)); nothing was converted"
+            return base
+        }
+        var limitations = ["LibreOffice converted a copy of the input, so links relative to its folder do not resolve",
+                           "linked images, external graphics and web formulas are not fetched (LibreOffice runs with its network off)"]
         if let fonts = engine.fontsDir {
             let user = run.profile.appendingPathComponent("user", isDirectory: true)
-            if mkdir(user.path, 0o700) != 0 || symlink(fonts, user.appendingPathComponent("fonts").path) != 0 {
+            if (mkdir(user.path, 0o700) != 0 && errno != EEXIST) || symlink(fonts, user.appendingPathComponent("fonts").path) != 0 {
                 limitations.append("Briglia's fonts could not be offered to LibreOffice; system fonts were used")
             }
         } else if engine.source == "app" {

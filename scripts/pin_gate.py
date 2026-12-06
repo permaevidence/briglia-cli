@@ -244,7 +244,8 @@ def direct_blockers(pins, args):
                 series = toolpacks.load_series(raw.decode("utf-8"))
             except toolpacks.FeedError as e:
                 raise watch.FeedError(str(e))
-        feeds = toolpacks.Feeds(get=getattr(args, "toolpack_get", None) or toolpacks.fetch, series=series)
+        feeds = toolpacks.Feeds(get=getattr(args, "toolpack_get", None) or toolpacks.fetch, series=series,
+                                 urls={"cft": getattr(args, "cft_url", toolpacks.CFT_URL), "ffmpeg": getattr(args, "ffmpeg_url", toolpacks.FFMPEG_URL), "tdf": getattr(args, "tdf_url", toolpacks.TDF_URL)})
         for c in tps:
             try:
                 r = feeds.evaluate(c)
@@ -542,6 +543,9 @@ def main(argv=None):
     p.add_argument("--node-schedule", default=watch.NODE_SCHEDULE)
     p.add_argument("--node-wg", default=watch.NODE_WG)
     p.add_argument("--issues-token-env", default="GITHUB_TOKEN")
+    p.add_argument("--cft-url", default=toolpacks.CFT_URL)
+    p.add_argument("--ffmpeg-url", default=toolpacks.FFMPEG_URL)
+    p.add_argument("--tdf-url", default=toolpacks.TDF_URL)
     p.add_argument("--now", default=None, help=argparse.SUPPRESS)
     args = p.parse_args(argv)
     args.token = os.environ.get("GITHUB_TOKEN", "")

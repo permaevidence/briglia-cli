@@ -48,11 +48,25 @@ def inventory():
     comps = inv["components"]
     ids = {c["id"] for c in comps}
     want = {"swift:swift-crypto", "npm:playwright-tree:@playwright/mcp", "github-release:agentmail-cli", "runtime:node",
-            "deb:userdata:ffmpeg", "brew:ffmpeg", "host:os-tools"}
+            "deb:userdata:ffmpeg", "host:os-tools",
+            # plan v7.11 §34.2: the toolchain packs and the macOS apps
+            "toolpack:ripgrep", "toolpack:python", "toolpack:fonts", "toolpack:ffmpeg", "toolpack:chrome-headless-shell",
+            "toolpack:chromium", "toolpack:pandoc", "toolpack:libreoffice", "macapp:libreoffice-installer",
+            "host:macapp:google-chrome", "host:macapp:libreoffice"}
     # Phase 1 (plan v24 §7.9.6): Python packages are exact entries of the private venv lock.
     venv = {i.split("==")[0] for i in ids if i.startswith("pypi:venv:")}
     check("inventory: covers every component class the plan names", want <= ids and {"pypi:venv:pillow", "pypi:venv:pypdfium2"} <= venv,
           sorted(want - ids) + sorted({"pypi:venv:pillow", "pypi:venv:pypdfium2"} - venv))
+    by = {c["id"]: c for c in comps}
+    check("inventory: toolchain watches (pandoc OSV Hackage, CPython OSV GIT, CfT, ffmpeg page, TDF page, fonts inert)",
+          by.get("toolpack:pandoc", {}).get("ecosystem") == "Hackage" and by.get("toolpack:python", {}).get("ecosystem") == "GIT"
+          and by.get("toolpack:chrome-headless-shell", {}).get("watch") == "chrome-for-testing"
+          and by.get("toolpack:ffmpeg", {}).get("watch") == "ffmpeg-security" and by.get("toolpack:libreoffice", {}).get("watch") == "libreoffice-tdf"
+          and by.get("macapp:libreoffice-installer", {}).get("watch") == "libreoffice-tdf" and by.get("toolpack:fonts", {}).get("watch") == "inert-data"
+          and any(i.startswith("pypi:pack:pandas==") for i in ids))
+    gone = sorted(i for i in ids if i.startswith("brew:") or i == "host:libreoffice-cask")
+    check("inventory: Homebrew rows and the LibreOffice cask are retired (macOS is a pack platform)", not gone, gone)
+    check("inventory: the Linux row names exactly LinuxPackageMap.layerOne", by.get("host:linux-media-tools", {}).get("name", "").startswith("poppler-utils, imagemagick, ffmpeg, zip, unzip, xz-utils (Linux Layer 1)"))
     retired = sorted(i for i in ids if i == "runtime:gws" or i.startswith("npm:whatsapp:"))
     check("inventory: the removed gws provider and WhatsApp bridge are gone (owner decision 2026-10-24)", not retired, retired)
     check("inventory: every OSV-watched entry has an exact version",
@@ -64,7 +78,14 @@ def inventory():
 
     # drift breaks on a scratch copy holding exactly the files the inventory reads
     files = {c["source"].split(":")[0] for c in comps} | {"Package.resolved", "scripts/security_inventory.py",
-                                                         "security/dependencies.json"}
+                                                         "security/dependencies.json",
+                                                         # read through evidence anchors (plan v7.11 §34.2)
+                                                         "TelegramConcierge/Services/ToolchainService.swift",
+                                                         "TelegramConcierge/CLI/QuickSetup/QuickSetupEnvironment.swift",
+                                                         "TelegramConcierge/Services/LinuxPackageMap.swift",
+                                                         "TelegramConcierge/Services/PythonRuntime.swift",
+                                                         "packs/python/macos-arm64.lock", "packs/python/linux-arm64.lock",
+                                                         "packs/python/linux-x64.lock"}
     def scratch():
         d = tempfile.mkdtemp(prefix="secinv-")
         for f in files:
@@ -92,6 +113,13 @@ def inventory():
          "    steps:\n", "    steps:\n      - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4\n"),
         ("the AgentMail pin changed", "TelegramConcierge/Services/AgentMailInstaller.swift",
          'static let pinnedVersion = "1.3.0"', 'static let pinnedVersion = "1.3.1"'),
+        ("P619 a new pack without a watch rule", "packs/packs.json", '"id": "ripgrep"', '"id": "ripgrep2"'),
+        ("P620 the fonts pack without its pin-time inertCheck", "packs/packs.json", '"inertCheck": "inert:', '"inertCheckX": "inert:'),
+        ("P621 a python pack lock entry changed without regenerating", "packs/python/linux-x64.lock", "\npandas==", "\npandas==0.0.1"),
+        ("P622 the macOS LibreOffice installer pin changed", "TelegramConcierge/Services/ToolPacks/MacApps/MacAppSource.swift",
+         'version: "26.8.3.1"', 'version: "26.8.4.1"'),
+        ("P623 the Linux Layer-1 list changed", "TelegramConcierge/Services/LinuxPackageMap.swift",
+         'static let layerOne = ["poppler", "imagemagick", "ffmpeg"', 'static let layerOne = ["imagemagick", "ffmpeg"'),
     ]
     caught = 0
     for label, rel, old, new in breaks:

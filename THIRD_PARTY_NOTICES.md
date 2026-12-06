@@ -15,6 +15,32 @@ The phone channel's packages (swift-nio, swift-nio-ssl, swift-atomics,
 swift-collections, swift-system and swift-secp256k1) are linked on both
 macOS and Linux.
 
+
+## Tools Briglia downloads on first use (not part of the binary)
+
+Briglia does not ship these tools. Each is downloaded by the user's own
+Briglia from its publisher's servers the first time it is needed, checked
+against a fingerprint compiled into Briglia (packs/packs.json), and kept
+under the user's data folder. Each keeps its own licence:
+
+| Tool | Version | Licence | Source |
+|---|---|---|---|
+| Python (python-build-standalone) | 3.14.10 | PSF-2.0, plus each locked package's own licence | github.com/astral-sh/python-build-standalone |
+| PDFium through pypdfium2 | (python pack) | BSD-3-Clause and Apache-2.0 | github.com/bblanchon/pdfium-binaries, pypi.org/project/pypdfium2 |
+| ffmpeg (macOS) | 9.1 | GPL-3.0 | Martin Riedl's static builds, ffmpeg.martin-riedl.de |
+| pandoc | 3.14 | GPL-2.0-or-later | github.com/jgm/pandoc |
+| LibreOffice (Linux) | 26.8.3.1 | MPL-2.0 (with Apache-2.0 code); LibreOffice and The Document Foundation are TDF trademarks | download.documentfoundation.org |
+| Chrome headless shell | 158.0.8127.107 | BSD-3-Clause, with the licences listed in its LICENSE file | Chrome for Testing, storage.googleapis.com |
+| Chromium (Linux Browse fallback) | 158.0.8127.107 | BSD-3-Clause, with the licences listed in its LICENSE file | Chrome for Testing, storage.googleapis.com |
+| ripgrep | 16.0.0 | MIT or Unlicense | github.com/BurntSushi/ripgrep |
+| Inter, Source Serif 4 | 4.1, 4.005R | SIL Open Font License 1.1 | github.com/rsms/inter, github.com/adobe-fonts/source-serif |
+| DejaVu fonts | 2.37 | Bitstream Vera and DejaVu licence | github.com/dejavu-fonts/dejavu-fonts |
+
+On macOS, when LibreOffice or Google Chrome is missing, Briglia installs the
+official app into `~/Applications` on the user's behalf; the publisher's own
+terms apply (for Google Chrome, Google's Terms of Service and the Chrome
+Additional Terms of Service).
+
 ---
 
 ## swift-argument-parser 1.8.2

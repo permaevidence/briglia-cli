@@ -72,6 +72,8 @@ class World:
         self.wg = {"1": {"cve": ["CVE-2020-0001"], "vulnerable": "<= 12", "patched": ">= 14.0.0",
                          "severity": "high", "affectedEnvironments": ["all"]}}   # old lines only
         self.heartbeat_writes = 0
+        # plan v7.11 §34.3: the toolchain packs' feeds (frozen 2026-12-06 captures)
+        self.toolfeeds = {k: TOOLFEEDS[k] for k in TOOLFEEDS}
         self.advisories = {}   # repo -> [advisory]
         self.fail = set()      # {"osv", "kev", "adv", "vulns", "node", "schedule"}
         self.fail_ids = set()  # OSV record ids whose GET fails
@@ -83,6 +85,14 @@ class World:
         self.lock = threading.Lock()
 
 
+def _toolfeed(name):
+    import gzip
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "toolpack-feeds", name)
+    return gzip.open(p, "rb").read() if name.endswith(".gz") else open(p, "rb").read()
+
+
+TOOLFEEDS = {"cft": _toolfeed("cft-2026-12-06.json"), "ffmpeg": _toolfeed("ffmpeg-security-2026-12-06.html.gz"),
+             "tdf": _toolfeed("tdf-advisories-2026-12-06.html.gz")}
 W = World()
 
 
@@ -171,6 +181,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if "vulns" in W.fail or vid in W.fail_ids:
                     return self._send(500, {})
                 return self._send(200, W.vulns[vid]) if vid in W.vulns else self._send(404, {})
+            m = re.match(r"^/tp/(cft|ffmpeg|tdf)$", path)
+            if m:
+                if "tp-" + m.group(1) in W.fail:
+                    return self._send(503, {})
+                raw = W.toolfeeds[m.group(1)]
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
             if path == "/kev.json":
                 if "kev" in W.fail:
                     return self._send(503, {})
@@ -231,7 +251,8 @@ def run_watch(script, inventory=None, dry=False, extra=()):
     env = dict(os.environ, GITHUB_TOKEN="test-token", GITHUB_REPOSITORY=REPO, SECURITY_WATCH_BACKOFF="0")
     cmd = [sys.executable, script, "--inventory", inv, "--osv-api", f"{BASE}/osv",
            "--github-api", f"{BASE}/gh", "--kev-url", f"{BASE}/kev.json",
-           "--node-index", f"{BASE}/node/index.json", "--node-schedule", f"{BASE}/node/schedule.json", "--node-wg", f"{BASE}/node/wg.json"] + (["--dry-run"] if dry else []) + list(extra)
+           "--node-index", f"{BASE}/node/index.json", "--node-schedule", f"{BASE}/node/schedule.json", "--node-wg", f"{BASE}/node/wg.json",
+           "--cft-url", f"{BASE}/tp/cft", "--ffmpeg-url", f"{BASE}/tp/ffmpeg", "--tdf-url", f"{BASE}/tp/tdf"] + (["--dry-run"] if dry else []) + list(extra)
     p = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=120)
     return p.returncode, p.stdout + p.stderr
 
@@ -792,6 +813,65 @@ def scenarios(script):
     check("pin: a non-LTS (Current) pinned line counts its own security releases", any("node-behind:v25.1.1" in i["body"] for i in issues("pin")),
           [i["title"] for i in W.issues])
 
+    # 9b. toolchain packs (plan v7.11 §34.3)
+    def tp_inv(chs="158.0.8127.107", ff="9.1", lo="26.8.3.1"):
+        d = tempfile.mkdtemp(prefix="secwatch-tp-")
+        path = os.path.join(d, "inv.json")
+        comps = [{"id": "toolpack:chrome-headless-shell", "name": "chrome-headless-shell", "ecosystem": None, "version": chs,
+                  "pin_kind": "exact", "watch": "chrome-for-testing", "owner": "briglia-private", "source": "packs/packs.json"},
+                 {"id": "toolpack:ffmpeg", "name": "ffmpeg", "ecosystem": None, "version": ff, "pin_kind": "exact",
+                  "watch": "ffmpeg-security", "owner": "briglia-private", "source": "packs/packs.json"},
+                 {"id": "toolpack:libreoffice", "name": "libreoffice", "ecosystem": None, "version": lo, "pin_kind": "exact",
+                  "watch": "libreoffice-tdf", "owner": "briglia-private", "source": "packs/packs.json"},
+                 {"id": "toolpack:fonts", "name": "fonts", "ecosystem": None, "version": "1", "pin_kind": "exact",
+                  "watch": "inert-data", "owner": "briglia-private", "source": "packs/packs.json", "gap": "fonts only"}]
+        with open(path, "w") as f:
+            json.dump({"schema": 1, "components": comps}, f)
+        return path
+    reset()
+    rc, out = run_watch(script, inventory=tp_inv())
+    hb = issues("heartbeat")
+    check("toolpacks: pins at Stable, on a line without a security release, on a clear series -> no pin issue, no finding",
+          rc == 0 and not issues("pin") and not issues("finding") and hb and "Toolpack toolpack:chrome-headless-shell: ok" in hb[0]["body"]
+          and "fonts only" in issues("gaps")[0]["body"], out[-600:])
+    reset()
+    rc, out = run_watch(script, inventory=tp_inv(chs="157.0.1.2", ff="8.1", lo="26.8.1.1"))
+    pins = issues("pin")
+    bodies = [i["body"] for i in pins]
+    check("toolpacks: stale pins -> one pin issue each with its blocker token",
+          len(pins) == 3 and any("cft-stable:158.0.8127.107" in b for b in bodies)
+          and any("ffmpeg-behind:8.1.2" in b for b in bodies) and any("libreoffice-behind:26.8.3" in b for b in bodies),
+          [i["title"] for i in W.issues])
+    sys.path.insert(0, os.path.dirname(os.path.abspath(script)))
+    import importlib
+    gate = importlib.import_module("pin_gate")
+    parsed = [(gate.pin_reasons(i["body"]), gate.component_section(i["body"], "pin")) for i in pins]
+    check("toolpacks: every generated pin issue round-trips through the gate's strict parsers (reasons and components)",
+          all(r and c for r, c in parsed) and sorted(r[0][0] for r in parsed) == ["cft-stable:158.0.8127.107", "ffmpeg-behind:8.1.2", "libreoffice-behind:26.8.3"],
+          parsed)
+    tampered = pins[0]["body"].replace("(blocker `", "(blocker `x", 1)
+    check("toolpacks: a reason line whose token is altered is unreadable to the gate", gate.pin_reasons(tampered) is None)
+    reset()
+    rc, out = run_watch(script, inventory=tp_inv(chs="157.0.1.2"))
+    W.writes.clear()
+    rc, out = run_watch(script, inventory=tp_inv())
+    check("toolpacks: a bumped pin closes its stale pin issue", rc == 0 and all(i["state"] == "closed" for i in issues("pin")),
+          [(i["title"], i["state"]) for i in issues("pin")])
+    reset()
+    W.fail = {"tp-ffmpeg"}
+    rc, out = run_watch(script, inventory=tp_inv())
+    check("toolpacks: a failed feed -> exit 1, health issue, never 'ok'", rc == 1 and issues("health") and "Toolpack toolpack:ffmpeg: FAILED" in issues("heartbeat")[0]["body"],
+          out[-400:])
+    reset()
+    W.toolfeeds["ffmpeg"] = W.toolfeeds["ffmpeg"].replace(b"<h2>FFmpeg 9.0</h2>", b"<h2>FFmpeg 9.0 (new layout)</h2>")
+    rc, out = run_watch(script, inventory=tp_inv())
+    check("toolpacks: an ffmpeg page in an unknown layout is a feed failure, not clear", rc == 1 and issues("health"), out[-300:])
+    reset()
+    W.toolfeeds["tdf"] = W.toolfeeds["tdf"].replace(b"<p><strong>Fixed in</strong>: libvisio 0.1.11</p>", b"<p>changed</p>")
+    rc, out = run_watch(script, inventory=tp_inv())
+    check("toolpacks: a LibreOffice advisory that no longer parses becomes a finding (applicability unknown)",
+          any("CVE-2026-106535" in i["body"] and "applicability unknown" in i["body"] for i in issues("finding")), [i["title"] for i in W.issues])
+
     # 10. config errors
     p = subprocess.run([sys.executable, script, "--repo", REPO], capture_output=True, text=True,
                        env={k: v for k, v in os.environ.items() if k != "GITHUB_TOKEN"})
@@ -860,6 +940,9 @@ BREAKS = [
     ("WG unknown read as clean", "                    verdicts.append(None)", "                    pass"),
     ("WG failure ignored", 'failures.append(f"Node Security WG: {e}")', "pass"),
     ("pinned release need not be in the index", 'raise FeedError(f"Node release index does not list the pinned release v{version} (truncated index?)")', "pass"),
+    ("P611 toolpack stale pins not posted", "            if r[\"tokens\"]:\n                pin_docs.append", "            if False:\n                pin_docs.append"),
+    ("P612 toolpack feed failure ignored", '                failures.append(f"Toolpack {c[\'id\']}: {e}")', "                pass"),
+    ("P613 LibreOffice unknown advisories dropped", "            for cve in r[\"unknown\"]:\n                raw.append(", "            for cve in []:\n                raw.append("),
     ("triage during incomplete runs", '        if not complete or it["kind"] != "finding" or it["state"] != "open":', '        if it["kind"] != "finding" or it["state"] != "open":'),
 ]
 

@@ -1,5 +1,5 @@
 {
- "_comment": "Reviewed facts for the libreoffice-tdf watch (plan v7.11 §34.3). series: the first day of the week TDF branched each LibreOffice series (an advisory announced before it was fixed on master before the series existed). dispositions: per CVE, a reviewed finding with vendor evidence that a series (or exact versions) contains the fix. containers: advisory entries without a CVE heading (pre-release discoveries), by the SHA-256 of their title line. nonAdvisories: exact lines (by SHA-256) of the TDF security page that start with a CVE ID but are not advisory headings. Change only by a reviewed commit.",
+ "_comment": "Reviewed facts for the libreoffice-tdf watch (plan v7.11 §34.3). series: the first day of the week TDF branched each LibreOffice series (an advisory announced before it was fixed on master before the series existed). dispositions: per CVE, a reviewed finding with vendor evidence that a series (or exact versions) contains the fix. containers: page entries (<details>) without exactly one CVE heading, by element id and the SHA-256 of their text (any change re-blocks). nonAdvisories: exact lines (by SHA-256) of the TDF security page that start with a CVE ID but are not advisory headings. Change only by a reviewed commit.",
  "schema": 1,
  "series": {
   "26.8": {
@@ -70,9 +70,16 @@
  },
  "containers": [
   {
-   "titleSha256": "bedd02d0d30b9c8469cc56481be2456d62baec0bf7365ba3ade06073900b1ea5",
+   "detailsId": "LO-26-1",
+   "textSha256": "058de08919c0081c22012ac6d8e9bdc9413c8ed3251981f1361ea21db22075a9",
    "title": "Stack-buffer-overflow in locale key construction",
-   "reason": "TDF's 'Highlighted Pre-release Discoveries' entry (LO-26-1): 'Addressed in LibreOffice 26.8.0.0.alpha0+', credited as detected 'during development before release'; no released LibreOffice carried it (reviewed 2026-12-06)"
+   "reason": "TDF's 'Highlighted Pre-release Discoveries' entry: 'Addressed in LibreOffice 26.8.0.0.alpha0+', detected 'during development before release'; no released LibreOffice carried it (reviewed 2026-12-06)"
+  },
+  {
+   "detailsId": "cve-2012-2149",
+   "textSha256": "258c2fa64cd2e9d7bb2e4daae1b6f799b304f1dcb20b7d91a7f08ddcb8b2ebd3",
+   "title": "CVE-2012-2149 libwpd: Memory overwrite flaw ...",
+   "reason": "third-party libwpd note: 'No version of LibreOffice is affected by this' (reviewed 2026-12-06)"
   }
  ]
 }

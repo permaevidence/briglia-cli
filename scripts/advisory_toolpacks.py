@@ -212,19 +212,21 @@ def libreoffice_page(raw):
         start = max((s for s in third if s < i), default=None)
         return start is not None and not any(start < s < i for s in stops)
 
-    # Every fix field must belong to a heading block, or be a reviewed
-    # container (pre-release discoveries have no CVE and no date).
-    in_block = set()
-    for k, h in enumerate(heads):
-        end = heads[k + 1] if k + 1 < len(heads) else len(lines)
-        cut = next((j for j in range(h, end) if lines[j] in SECTION_TITLES), end)
-        in_block.update(range(h, cut))
+    # Every advisory entry of the page (a <details> element) must hold exactly
+    # one heading block, or be a reviewed container (plan v7.11 §34.3): an
+    # entry with no CVE heading (pre-release discoveries, third-party notes)
+    # can never be skipped silently, whatever fields it has.
+    text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
+    entries = re.findall(r"<details\b([^>]*)>(.*?)</details>", text, re.S | re.I)
+    if len(re.findall(r"<details\b", text, re.I)) != len(entries) or len(re.findall(r"</details\s*>", text, re.I)) != len(entries):
+        raise FeedError("LibreOffice advisories: unbalanced <details> entries")
     containers = []
-    for i, l in enumerate(lines):
-        if i in in_block or not re.match(r"^(Fixed in|Addressed in)\s*:?\s*$", l):
-            continue
-        title = lines[i - 1] if i > 0 else ""
-        containers.append((line_sha(title), title))
+    for attrs, body in entries:
+        el = _lo_text(body)
+        nheads = sum(1 for i, l in enumerate(el) if HEAD_RE.match(l) and i + 1 < len(el) and el[i + 1].startswith("Announced"))
+        if nheads != 1:
+            m = re.search(r'\bid="([^"]{1,80})"', attrs)
+            containers.append((m.group(1) if m else "", hashlib.sha256("\n".join(el).encode("utf-8")).hexdigest(), el[0] if el else ""))
     out = {}
     for k, h in enumerate(heads):
         end = heads[k + 1] if k + 1 < len(heads) else len(lines)
@@ -296,10 +298,10 @@ def libreoffice_blockers(pin, page, series):
     for sha, line, ids in page["odd"]:
         if sha not in reviewed:
             unknown |= set(ids)
-    reviewed_c = {n.get("titleSha256") for n in (series or {}).get("containers", [])}
-    for sha, title in page.get("containers", []):
-        if sha not in reviewed_c:
-            unknown.add(f"LO-CONTAINER-{sha[:12]}")           # an advisory without a CVE heading, not reviewed
+    reviewed_c = {(n.get("detailsId"), n.get("textSha256")) for n in (series or {}).get("containers", [])}
+    for did, sha, title in page.get("containers", []):
+        if (did, sha) not in reviewed_c:
+            unknown.add(f"LO-ENTRY-{sha[:12]}")              # an entry without one CVE heading, not reviewed (or changed)
     tokens = [f"libreoffice-behind:{'.'.join(map(str, max(behind)))}"] if behind else []
     return tokens, sorted(unknown)
 
@@ -323,8 +325,9 @@ def load_series(text):
                 or not all(isinstance(s, str) and LO_PIN_RE.match(s) for s in v.get("versions", [])):
             raise FeedError(f"security/libreoffice-series.json: disposition {k!r} needs series [S.T] or versions, evidence and reviewedAt")
     for n in d.get("containers", []):
-        if not isinstance(n, dict) or not re.match(r"^[0-9a-f]{64}$", str(n.get("titleSha256"))) or not n.get("title") or not n.get("reason"):
-            raise FeedError("security/libreoffice-series.json: each containers entry needs titleSha256, title and reason")
+        if not isinstance(n, dict) or not re.match(r"^[0-9a-f]{64}$", str(n.get("textSha256"))) or not isinstance(n.get("detailsId"), str) \
+                or not n.get("title") or not n.get("reason"):
+            raise FeedError("security/libreoffice-series.json: each containers entry needs detailsId, textSha256, title and reason")
     for n in d["nonAdvisories"]:
         if not isinstance(n, dict) or not re.match(r"^[0-9a-f]{64}$", str(n.get("lineSha256"))) or not n.get("reason") \
                 or not isinstance(n.get("ids"), list) or not all(isinstance(i, str) and CVE_RE.fullmatch(i) for i in n["ids"]):
@@ -337,8 +340,9 @@ def load_series(text):
 class Feeds:
     """Each upstream fetched at most once per run; `get` replaced in tests."""
 
-    def __init__(self, get=fetch, series=None):
+    def __init__(self, get=fetch, series=None, urls=None):
         self.get, self._cache, self.series = get, {}, series
+        self.urls = dict({"cft": CFT_URL, "ffmpeg": FFMPEG_URL, "tdf": TDF_URL}, **(urls or {}))
 
     def _once(self, key, fn):
         if key not in self._cache:
@@ -352,13 +356,13 @@ class Feeds:
         return v
 
     def cft(self):
-        return self._once("cft", lambda: cft_stable(self.get(CFT_URL)))
+        return self._once("cft", lambda: cft_stable(self.get(self.urls["cft"])))
 
     def ffmpeg(self):
-        return self._once("ffmpeg", lambda: ffmpeg_sections(self.get(FFMPEG_URL)))
+        return self._once("ffmpeg", lambda: ffmpeg_sections(self.get(self.urls["ffmpeg"])))
 
     def libreoffice(self):
-        return self._once("lo", lambda: libreoffice_page(self.get(TDF_URL)))
+        return self._once("lo", lambda: libreoffice_page(self.get(self.urls["tdf"])))
 
     def evaluate(self, component):
         """→ {"tokens": [...], "unknown": [CVE...], "evidence": str} for one

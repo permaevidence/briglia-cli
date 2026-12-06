@@ -16,6 +16,15 @@
     "phone menu render test"
    ],
    "why": "Release CI installs no Node on Linux; these host-independent DOM-shim renders run in the macOS release shards."
+  },
+  "macos-only-macapps": {
+   "mode": "release",
+   "platform": "linux",
+   "section": "macapps",
+   "labels": [
+    "macapps-selftest"
+   ],
+   "why": "The official macOS apps (detection, unattended install, WebKit) exist only on macOS; the Linux binary has no such code path."
   }
  },
  "linux": [
@@ -39,7 +48,8 @@
    "refresh-settle",
    "playwright",
    "web-backend",
-   "telegram-transport"
+   "telegram-transport",
+   "packs"
   ],
   [
    "bash-jobs",
@@ -63,7 +73,8 @@
    "or-image",
    "emailcal",
    "retired-integrations",
-   "live-menu"
+   "live-menu",
+   "htmlpdf"
   ],
   [
    "media",
@@ -96,7 +107,8 @@
    "quicksetup",
    "menu",
    "chat-socket",
-   "integrated"
+   "integrated",
+   "skills-requires"
   ],
   [
    "trigger",
@@ -122,7 +134,9 @@
    "deleteuserdata",
    "mind",
    "parked-outbound",
-   "trigger-cli"
+   "trigger-cli",
+   "toolchain-pins",
+   "macapps"
   ]
  ],
  "macos": [
@@ -155,7 +169,8 @@
    "telegram-transport",
    "emailcal",
    "trigger-cli",
-   "quicksetup"
+   "quicksetup",
+   "htmlpdf"
   ],
   [
    "trigger",
@@ -194,7 +209,9 @@
    "botswitch",
    "parked-outbound",
    "service",
-   "setup-api"
+   "setup-api",
+   "packs",
+   "toolchain-pins"
   ],
   [
    "media",
@@ -227,7 +244,9 @@
    "menu",
    "live-menu",
    "chat-socket",
-   "integrated"
+   "integrated",
+   "macapps",
+   "skills-requires"
   ]
  ]
 }

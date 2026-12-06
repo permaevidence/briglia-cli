@@ -261,6 +261,9 @@ def validate(src, need_recorded):
                     problems.append(f"{pid}/{p}: artifact {a.get('name')} is not recorded (run --bump {pid})")
                 if need_recorded and len(a.get("urls", [])) > 1 and a.get("kind") != "wheel" and not a.get("addressesCheck"):
                     problems.append(f"{pid}/{p}: artifact {a.get('name')} has addresses not confirmed identical (run --bump {pid})")
+            if pack.get("exposure") == "briglia-output" and need_recorded and any(a.get("inertCheck") != INERT_CHECK for a in arts):
+                # §34.2: a data-only pack (watched as inert data) proves it at pin time.
+                problems.append(f"{pid}/{p}: a briglia-output pack needs the pin-time inertCheck on every artifact (run --bump {pid})")
             if pid in CHROMIUM_FAMILY and pp.get("acceptsPrevious"):
                 # §34.3: no release may run a Chromium build its isolation records do not cover.
                 problems.append(f"{pid}/{p}: Chromium-family packs never carry acceptsPrevious")
@@ -1461,6 +1464,196 @@ def self_test():
     return 1 if fails else 0
 
 
+# MARK: upstream check of every pin (plan v7.11 §34.4; read-only, network)
+
+MAC_LO_SOURCE = ROOT / "TelegramConcierge" / "Services" / "ToolPacks" / "MacApps" / "MacAppSource.swift"
+
+
+def mac_libreoffice_artifact():
+    """The pinned LibreOffice disk image Briglia installs on macOS."""
+    import re
+    text = MAC_LO_SOURCE.read_text(encoding="utf-8")
+    m = re.search(r"static let libreoffice = MacAppSource\((.*?)\n\n", text, re.S)
+    if not m:
+        die("MacAppSource.libreoffice not found")
+    body = m.group(1)
+    urls = re.findall(r'"(https://[^"]+\.dmg)"', body)
+    size = re.search(r"\bsize: ([0-9_]+)", body)
+    sha = re.search(r'sha256: "([0-9a-f]{64})"', body)
+    if not urls or not size or not sha:
+        die("MacAppSource.libreoffice: urls, size or sha256 missing")
+    return {"name": urls[0].rsplit("/", 1)[1], "urls": urls, "size": int(size.group(1).replace("_", "")), "sha256": sha.group(1), "kind": "dmg"}
+
+
+def probe_size(url, opener=None):
+    """(status, total size or None) from a 1-byte range request (RFC 9110:
+    206 with Content-Range */total, or 200 with Content-Length)."""
+    import re
+    req = urllib.request.Request(url, headers={"User-Agent": "briglia-toolchain-pins", "Range": "bytes=0-0"})
+    with (opener or urllib.request.urlopen)(req, timeout=60) as r:
+        status = r.status
+        if status == 206:
+            m = re.match(r"^bytes 0-0/(\d+)$", r.headers.get("Content-Range", ""))
+            return status, int(m.group(1)) if m else None
+        if status == 200:
+            cl = r.headers.get("Content-Length")
+            return status, int(cl) if cl and cl.isdigit() else None
+        return status, None
+
+
+def pypi_sha256(filename, fetch_json=None):
+    """PyPI's published SHA-256 for one wheel file name."""
+    name, version = filename.split("-")[0], filename.split("-")[1]
+    url = f"https://pypi.org/pypi/{name}/{version}/json"
+    if fetch_json is None:
+        req = urllib.request.Request(url, headers={"User-Agent": "briglia-toolchain-pins", "Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            data = json.load(r)
+    else:
+        data = fetch_json(url)
+    for f in data.get("urls", []):
+        if f.get("filename") == filename:
+            return (f.get("digests") or {}).get("sha256")
+    return None
+
+
+def stream_digests(url, dest_dir):
+    """(sha256 hex, md5 base64, size) of one download, written to a temporary
+    file that is deleted before returning (never kept, never uploaded)."""
+    h, md, n = hashlib.sha256(), hashlib.md5(), 0
+    path = Path(dest_dir) / "artifact.part"
+    req = urllib.request.Request(url, headers={"User-Agent": "briglia-toolchain-pins"})
+    try:
+        with urllib.request.urlopen(req, timeout=300) as r, open(path, "wb") as f:
+            while True:
+                chunk = r.read(1 << 20)
+                if not chunk:
+                    break
+                h.update(chunk)
+                md.update(chunk)
+                n += len(chunk)
+                f.write(chunk)
+        return h.hexdigest(), base64.b64encode(md.digest()).decode(), n, path
+    except Exception:
+        path.unlink(missing_ok=True)
+        raise
+
+
+def verify_upstream(src, full, only=None):
+    """Every pinned artifact still served, with its pinned size and upstream
+    value; with `full`, every artifact re-downloaded and re-hashed and TDF's
+    signatures re-verified. Returns the list of problems."""
+    problems, notes = [], []
+    gh_cache = {}
+    work = tempfile.mkdtemp(prefix="pins-verify-")
+    try:
+        items = []
+        for pack in src["packs"]:
+            if only and pack["id"] != only:
+                continue
+            for p in PLATFORMS:
+                pp = pack["platforms"].get(p) or {}
+                if pp.get("provider") != "private":
+                    continue
+                for a in pp.get("artifacts", []):
+                    items.append((pack, p, a))
+        if not only or only == "libreoffice":
+            items.append(({"id": "macapp:libreoffice", "upstream": {"type": "tdf-mirrorlist"},
+                           "gpg": next((x["gpg"] for x in src["packs"] if x["id"] == "libreoffice"), None)}, "macos-arm64", mac_libreoffice_artifact()))
+        seen = set()
+        for pack, plat, a in items:
+            key = (a["sha256"], a["name"])
+            if key in seen:
+                continue                    # the same file pinned for several platforms
+            seen.add(key)
+            where = f"{pack['id']}/{plat} {a['name']}"
+            for url in a["urls"]:
+                try:
+                    status, size = probe_size(url)
+                except Exception as e:      # noqa: BLE001 — a dead address is the finding
+                    problems.append(f"{where}: {url} does not answer ({type(e).__name__}: {e})")
+                    continue
+                if size != a["size"]:
+                    problems.append(f"{where}: {url} answers {status} with size {size}, pinned {a['size']}")
+            kind = pack.get("upstream", {}).get("type")
+            try:
+                if a.get("kind") == "wheel":
+                    got = pypi_sha256(a["name"])
+                    if got != a["sha256"]:
+                        problems.append(f"{where}: PyPI publishes SHA-256 {got}, pinned {a['sha256']}")
+                elif kind in ("github-digest", "sha256-file", "tdf-mirrorlist"):
+                    expected, how = upstream_value(pack, a, gh_cache)
+                    if (expected or "").lower() != a["sha256"]:
+                        problems.append(f"{where}: {how} says {expected}, pinned {a['sha256']}")
+            except SystemExit:
+                problems.append(f"{where}: the upstream value could not be read")
+            except Exception as e:          # noqa: BLE001
+                problems.append(f"{where}: the upstream value could not be read ({type(e).__name__}: {e})")
+            if full:
+                try:
+                    sha, md5, size, path = stream_digests(a["urls"][0], work)
+                except Exception as e:      # noqa: BLE001
+                    problems.append(f"{where}: download failed ({type(e).__name__}: {e})")
+                    continue
+                try:
+                    if sha != a["sha256"] or size != a["size"]:
+                        problems.append(f"{where}: downloaded SHA-256 {sha} / {size} B, pinned {a['sha256']} / {a['size']} B")
+                    if kind == "gcs-md5":
+                        live = gcs_md5(a["urls"][0])
+                        if live != md5:
+                            problems.append(f"{where}: Google's x-goog-hash MD5 {live} differs from the download's {md5}")
+                    if pack.get("gpg"):
+                        line = gpg_verify_file(a, path, pack["gpg"]["key"], pack["gpg"]["fingerprint"], work)
+                        if line is None:
+                            problems.append(f"{where}: TDF's signature does not verify with key {pack['gpg']['fingerprint']}")
+                finally:
+                    path.unlink(missing_ok=True)
+        for pack in src["packs"]:
+            up = pack.get("upstream", {})
+            if up.get("type") == "github-digest" and (not only or only == pack["id"]):
+                try:
+                    req = urllib.request.Request(f"https://api.github.com/repos/{up['repo']}/releases/latest",
+                                                 headers={"User-Agent": "briglia-toolchain-pins", "Accept": "application/vnd.github+json"})
+                    with urllib.request.urlopen(req, timeout=60) as r:
+                        latest = json.load(r).get("tag_name")
+                    if latest and latest != up["tag"]:
+                        notes.append(f"{pack['id']}: pinned {up['tag']}, newest upstream release {latest}")
+                except Exception as e:      # noqa: BLE001 — information only
+                    notes.append(f"{pack['id']}: newest upstream release not read ({type(e).__name__})")
+    finally:
+        import shutil
+        shutil.rmtree(work, ignore_errors=True)
+    for n in notes:
+        print(f"  · {n}")
+    return problems
+
+
+def gpg_verify_file(artifact, path, key_file, fingerprint, work):
+    """TDF's detached signature over a downloaded file (the §32.3 check)."""
+    import shutil
+    import subprocess
+    gpg = shutil.which("gpg")
+    if gpg is None:
+        return None
+    sig = Path(work) / "artifact.asc"
+    fetch(artifact["urls"][0] + ".asc", sig)
+    home = tempfile.mkdtemp(prefix="pins-gnupg-")
+    try:
+        os.chmod(home, 0o700)
+        env = dict(os.environ, GNUPGHOME=home, LC_ALL="C")
+        if subprocess.run([gpg, "--batch", "--quiet", "--import", str(ROOT / key_file)], env=env, capture_output=True).returncode != 0:
+            return None
+        r = subprocess.run([gpg, "--batch", "--status-fd", "1", "--verify", str(sig), str(path)], env=env, capture_output=True)
+        status = r.stdout.decode(errors="replace")
+        valid = [ln.split() for ln in status.splitlines() if ln.startswith("[GNUPG:] VALIDSIG ")]
+        if r.returncode != 0 or not valid or fingerprint not in (valid[0][2], valid[0][-1]) or "[GNUPG:] GOODSIG " not in status:
+            return None
+        return f"TDF GPG {fingerprint}: GOODSIG and VALIDSIG"
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+        sig.unlink(missing_ok=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     g = ap.add_mutually_exclusive_group(required=True)
@@ -1468,12 +1661,22 @@ def main():
     g.add_argument("--check", action="store_true")
     g.add_argument("--bump")
     g.add_argument("--self-test", action="store_true")
+    g.add_argument("--verify-upstream", action="store_true")
+    ap.add_argument("--full", action="store_true")
+    ap.add_argument("--only")
     ap.add_argument("--cache")
     ap.add_argument("--allow-tofu", action="store_true")
     a = ap.parse_args()
     if a.self_test:
         return self_test()
     src = json.loads(SOURCE.read_text())
+    if a.verify_upstream:
+        problems = verify_upstream(src, a.full, a.only)
+        for p in problems:
+            print(f"✖ {p}")
+        print("✔ every pin still matches upstream" + (" (full re-hash)" if a.full else "") if not problems
+              else f"✖ {len(problems)} upstream problem(s)")
+        return 1 if problems else 0
     if a.bump:
         problems = validate(src, False)
         if problems:

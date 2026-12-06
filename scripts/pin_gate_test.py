@@ -10,6 +10,7 @@ must fail at least one.
 Usage: pin_gate_test.py [--no-breaks]
 """
 import datetime
+import copy
 import json
 import os
 import shutil
@@ -66,7 +67,16 @@ class Repo:
     def git(self, *a):
         return subprocess.run(["git", "-C", self.dir] + list(a), capture_output=True, text=True, check=True).stdout.strip()
 
-    def commit(self, pins=PINS, overrides=None, overrides_raw=None):
+    def commit(self, pins=PINS, overrides=None, overrides_raw=None, files=None):
+        for rel, text in (files or {}).items():
+            path = os.path.join(self.dir, rel)
+            if text is None:
+                if os.path.exists(path):
+                    os.remove(path)
+                continue
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write(text)
         with open(os.path.join(self.dir, "security", "dependencies.json"), "w") as f:
             json.dump({"schema": 1, "components": pins}, f)
         path = os.path.join(self.dir, "security", "pin-gate-overrides.json")
@@ -92,7 +102,8 @@ def run(repo, mode, sha, now=NOW, record_out=None, tag_record=None, extra=(), is
     cmd = [sys.executable, gate, "--mode", mode, "--now", now,
            "--osv-api", f"{fake.BASE}/osv", "--github-api", f"{fake.BASE}/gh",
            "--node-index", f"{fake.BASE}/node/index.json", "--node-schedule", f"{fake.BASE}/node/schedule.json",
-           "--node-wg", f"{fake.BASE}/node/wg.json"]
+           "--node-wg", f"{fake.BASE}/node/wg.json",
+           "--cft-url", f"{fake.BASE}/tp/cft", "--ffmpeg-url", f"{fake.BASE}/tp/ffmpeg", "--tdf-url", f"{fake.BASE}/tp/tdf"]
     cmd += ["--issues-repo", issues_repo or fake.REPO, "--issues-token-env", "BRIGLIA_PIN_GATE_ISSUES_TOKEN"]
     if mode == "promoter":
         cmd += ["--source", f"git:{sha}"]
@@ -123,6 +134,110 @@ def finding(ids, lines, state="open", kind="finding", body=None):
 
 def line(cid, name, version):
     return f"- `{cid}` — {name} {version} · owner briglia-private · x.swift"
+
+
+TP_PINS = [
+    {"id": "toolpack:chrome-headless-shell", "name": "chrome-headless-shell", "ecosystem": None, "version": "158.0.8127.107",
+     "pin_kind": "exact", "watch": "chrome-for-testing", "owner": "briglia-private", "converges": "bundle", "source": "packs/packs.json"},
+    {"id": "toolpack:ffmpeg", "name": "ffmpeg", "ecosystem": None, "version": "9.1", "pin_kind": "exact",
+     "watch": "ffmpeg-security", "owner": "briglia-private", "converges": "bundle", "source": "packs/packs.json"},
+    {"id": "toolpack:libreoffice", "name": "libreoffice", "ecosystem": None, "version": "26.8.3.1", "pin_kind": "exact",
+     "watch": "libreoffice-tdf", "owner": "briglia-private", "converges": "bundle", "source": "packs/packs.json"},
+    {"id": "toolpack:fonts", "name": "fonts", "ecosystem": None, "version": "1", "pin_kind": "exact",
+     "watch": "inert-data", "owner": "briglia-private", "converges": "bundle", "source": "packs/packs.json"},
+]
+
+
+def toolchain_cases(gate, check):
+    """Plan v7.11 §34.3: the toolchain feeds in C1, the evidence lines, C3."""
+    root = os.path.dirname(HERE)
+    real = {rel: open(os.path.join(root, rel), encoding="utf-8").read()
+            for rel in ("packs/packs.json", "packs/isolation/chrome-headless-shell.json", "security/libreoffice-series.json")}
+    repo = Repo(gate)
+    base = PINS + TP_PINS
+    clean_world()
+    sha = repo.commit(pins=base, files=real)
+    rec = os.path.join(repo.dir, "..", os.path.basename(repo.dir) + "-tp-record.txt")
+    rc, out = run(repo, "promoter", sha, record_out=rec)
+    text = open(rec).read() if os.path.exists(rec) else ""
+    # The committed records cover macOS only until the Linux matrix records land; C3 must say so.
+    iso = json.loads(real["packs/isolation/chrome-headless-shell.json"])
+    have = sorted({r["platform"] for r in iso["records"]})
+    if have == ["linux-arm64", "linux-x64", "macos-arm64"]:
+        check("toolchain: current pins clear C1 and C3; the record carries the CfT evidence and the bound toolchain files",
+              rc == 0 and "evidence: toolpack:chrome-headless-shell 158.0.8127.107: Chrome for Testing Stable 158.0.8127.107" in text
+              and "blob packs/isolation/chrome-headless-shell.json: " in text and "blob security/libreoffice-series.json: " in text, out[-600:] + text)
+    else:
+        check("toolchain: a platform without its isolation record refuses the release (C3)", rc == 1 and "C3" in out, out[-600:])
+    # C3 against a complete, valid file: duplicate the macOS record shape for Linux is NOT valid (other config) -> refused
+    one = copy.deepcopy(iso)
+    mac = [r for r in iso["records"] if r["platform"] == "macos-arm64"][0]
+    for plat in ("linux-arm64", "linux-x64"):
+        r = copy.deepcopy(mac)
+        r["platform"] = plat
+        one["records"].append(r)
+    sha = repo.commit(pins=base, files=dict(real, **{"packs/isolation/chrome-headless-shell.json": json.dumps(one)}))
+    rc, out = run(repo, "promoter", sha)
+    check("C3: a record copied onto another platform (wrong config id, sha, pin digest) does not count", rc == 1 and "linux-x64" in out, out[-400:])
+    sha = repo.commit(pins=base, files=dict(real, **{"packs/isolation/chrome-headless-shell.json": None}))
+    rc, out = run(repo, "promoter", sha)
+    check("C3: a missing isolation file refuses the release", rc == 1 and "is missing" in out, out[-300:])
+    sha = repo.commit(pins=base, files=dict(real, **{"packs/isolation/chrome-headless-shell.json": json.dumps(one)}),
+                      overrides=[ovr("watch", "watch-stale")])
+    rc, out = run(repo, "promoter", sha)
+    check("C3: no override exists for a missing record", rc == 1 and "no override exists" in out, out[-300:])
+    # C1 toolchain feeds
+    ok_files = dict(real)
+    if have != ["linux-arm64", "linux-x64", "macos-arm64"]:
+        # a self-consistent test file: only macOS is private for the headless shell in this candidate
+        pk = json.loads(real["packs/packs.json"])
+        for p in pk["packs"]:
+            if p["id"] == "chrome-headless-shell":
+                for plat in ("linux-arm64", "linux-x64"):
+                    p["platforms"][plat] = {"provider": "unsupported"}
+        ok_files["packs/packs.json"] = json.dumps(pk)
+    clean_world()
+    fake.W.toolfeeds["cft"] = fake.W.toolfeeds["cft"].replace(b'"Stable":{"channel":"Stable","version":"158.0.8127.107"', b'"Stable":{"channel":"Stable","version":"158.0.8130.1"')
+    sha = repo.commit(pins=base, files=ok_files)
+    rc, out = run(repo, "promoter", sha)
+    moved = b"158.0.8130.1" in fake.W.toolfeeds["cft"]
+    check("C1: Chrome Stable moved past the pin -> refused with cft-stable:<observed> (overridable)",
+          moved and rc == 1 and '"blocker": "cft-stable:158.0.8130.1"' in out, out[-500:])
+    sha = repo.commit(pins=base, files=ok_files, overrides=[ovr("toolpack:chrome-headless-shell", "cft-stable:158.0.8130.1")])
+    rc, out = run(repo, "promoter", sha)
+    check("C1: an expiring owner override of exactly that token clears it", rc == 0 and "OVERRIDE APPLIED" in out, out[-500:])
+    clean_world()
+    fake.W.fail = {"tp-tdf"}
+    sha = repo.commit(pins=base, files=ok_files)
+    rc, out = run(repo, "promoter", sha)
+    check("C1: an unreachable TDF page -> exit 2, nothing overrides it", rc == 2 and "cannot verify" in out, out[-300:])
+    clean_world()
+    fake.W.toolfeeds["tdf"] = fake.W.toolfeeds["tdf"].replace(b"<p><strong>Fixed in</strong>: libvisio 0.1.11</p>", b"<p>changed</p>")
+    sha = repo.commit(pins=base, files=ok_files)
+    rc, out = run(repo, "promoter", sha)
+    check("C1: a LibreOffice advisory that no longer parses blocks as its CVE", rc == 1 and '"blocker": "CVE-2026-106535"' in out, out[-400:])
+    clean_world()
+    sha = repo.commit(pins=base, files=ok_files)
+    rc, out = run(repo, "promoter", sha, record_out=rec)
+    text = open(rec).read() if os.path.exists(rec) else ""
+    check("C1: the inert fonts pack is not a client pin to check; the clean toolchain passes and the record carries the CfT evidence",
+          rc == 0 and "toolchain feeds)" in out
+          and "evidence: toolpack:chrome-headless-shell 158.0.8127.107: Chrome for Testing Stable 158.0.8127.107 (JSON timestamp 2026-12-06T08:14:52.130Z, sha256 " in text,
+          out[-400:] + text)
+    if os.path.exists(rec):
+        os.remove(rec)
+    # the strict pin-issue grammar (C2) on the toolchain lines, against the gate under test
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("gate_under_test", gate)
+    g = importlib.util.module_from_spec(spec)
+    sys.path.insert(0, os.path.dirname(gate))
+    spec.loader.exec_module(g)
+    head = "Briglia's pinned **ffmpeg 8.1** is stale (owner requirement P, plan v21 §3.5):"
+    good = f"{head}\n\n- behind: FFmpeg published security release 8.1.2 on the pinned line (blocker `ffmpeg-behind:8.1.2`)\n\nAffected inventory components:\n"
+    lie = good.replace("security release 8.1.2 on", "security release 8.1.9 on")
+    check("C2: a toolchain reason line parses only when its text and token agree",
+          g.pin_reasons(good) == ["ffmpeg-behind:8.1.2"] and g.pin_reasons(lie) is None, (g.pin_reasons(good), g.pin_reasons(lie)))
+    shutil.rmtree(repo.dir, ignore_errors=True)
 
 
 def clean_world():
@@ -494,6 +609,7 @@ def cases(gate):
     rc, out = run(repo, "signed", sha_u, now="2026-10-25T13:00:00Z", tag_record=tagmsg)
     check("record: an override needed at signing but not disclosed in the record -> refused",
           rc == 1 and "did not disclose" in out, out[-300:])
+    toolchain_cases(gate, check)
     shutil.rmtree(repo.dir, ignore_errors=True)
     for p in (rec, tagmsg):
         try:
@@ -511,6 +627,11 @@ def safe(gate):
 
 
 BREAKS = [
+    ("P614 C3 skipped", "    c3 = isolation_problems(texts)", "    c3 = []"),
+    ("P615 toolchain C1 tokens dropped", '            for tok in r["tokens"]:', '            for tok in []:'),
+    ("P616 CfT evidence not recorded", '    lines += [f"evidence: {e}" for e in evidence]', "    pass"),
+    ("P617 pin reason text not tied to its token", " and tp.group(1) == toolpacks.describe(tp.group(2))", ""),
+    ("P618 LibreOffice unknown CVEs not blocking", '            for cve in r["unknown"]:\n                out[c["id"]].append(', '            for cve in []:\n                out[c["id"]].append('),
     ("C2 version match ignored", 'if comp is not None and version == comp["version"]:', "if comp is not None:"),
     ("health issue ignored", '            general.append({"ids": {"watch-health"}', '            pass  # ({"ids": {"watch-health"}'),
     ("stale heartbeat accepted", "elif (now - beat).total_seconds() > watch.HEARTBEAT_GAP_HOURS * 3600:", "elif False:"),

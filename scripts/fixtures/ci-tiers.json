@@ -162,7 +162,7 @@
    ]
   },
   "T12": {
-   "text": "Outcome capture in every nightly job: an `if: always()` step writing the real step outcomes (OUTCOME_<id> from steps.<id>.outcome) to nightly-<job>.json, then its `if: always()` upload (retention 7 days).",
+   "text": "Outcome capture in every nightly job: an `if: always()` step writing the real step outcomes (OUTCOME_<id> from steps.<id>.outcome) to nightly-<job>.json, then its `if: always()` upload (retention 7 days). Also the toolchain nightly jobs.",
    "pairs": [
     [
      "new:nightly-capture",
@@ -195,6 +195,22 @@
     [
      "new:nightly-capture",
      "wire-frozen-macos"
+    ],
+    [
+     "new:nightly-capture",
+     "toolchain-real-linux"
+    ],
+    [
+     "new:nightly-capture",
+     "toolchain-real-linux-arm"
+    ],
+    [
+     "new:nightly-capture",
+     "toolchain-real-macos"
+    ],
+    [
+     "new:nightly-capture",
+     "toolchain-upstream"
     ]
    ]
   },
@@ -245,7 +261,7 @@
    ]
   },
   "T15": {
-   "text": "New steps with no recorded ancestor: smoke-coverage's checking step (template, 7 producer ids), the nightly summary and its upload, the flake hunt.",
+   "text": "New steps with no recorded ancestor: smoke-coverage's checking step (template, 7 producer ids), the nightly summary and its upload, the flake hunt. Plan v7.11 §34.5 (private toolchain): the nightly real-pack jobs on the three platforms and the upstream check.",
    "pairs": [
     [
      "new:flake-hunt",
@@ -262,6 +278,22 @@
     [
      "new:smoke-coverage",
      "smoke-coverage"
+    ],
+    [
+     "new:toolchain-toolchain-real-linux",
+     "toolchain-real-linux"
+    ],
+    [
+     "new:toolchain-toolchain-real-linux-arm",
+     "toolchain-real-linux-arm"
+    ],
+    [
+     "new:toolchain-toolchain-real-macos",
+     "toolchain-real-macos"
+    ],
+    [
+     "new:toolchain-toolchain-upstream",
+     "toolchain-upstream"
     ]
    ]
   }
@@ -511,7 +543,8 @@
     "linux:Security Phase 3 (known-vulnerability check of your own tools, signed advisory list, local matching, send-once messages)",
     "linux:gws / WhatsApp removal (retirement migration selftest, wire-migration negative tests)",
     "linux:Install Python 3.11 with venv (Security Phase 1 Python environment checks)",
-    "linux:Security Phase 1 (private AgentMail / Node / Python runtimes, pin-freshness release gate)"
+    "linux:Security Phase 1 (private AgentMail / Node / Python runtimes, pin-freshness release gate)",
+    "linux:Toolchain release configuration (every development seam inert in a release build)"
    ]
   },
   "linux-smoke-1": {
@@ -688,7 +721,8 @@
     "macos:Security Phase 0 (dependency inventory, security watch, resolved Swift pins, read-only Security line)",
     "macos:Security Phase 2 (signed security metadata, release tooling, update-available notice)",
     "macos:Security Phase 3 (known-vulnerability check of your own tools, signed advisory list, local matching, send-once messages)",
-    "macos:Security Phase 1 (private AgentMail / Node / Python runtimes, pin-freshness release gate)"
+    "macos:Security Phase 1 (private AgentMail / Node / Python runtimes, pin-freshness release gate)",
+    "macos:Toolchain release configuration (every development seam inert in a release build)"
    ]
   },
   "macos-smoke-2": {
@@ -945,6 +979,63 @@
     "new:nightly-capture"
    ]
   },
+  "toolchain-real-linux": {
+   "workflow": "nightly",
+   "header": {
+    "name": "Nightly toolchain real packs (Linux x86_64)",
+    "runs-on": "ubuntu-24.04",
+    "if": "vars.CI_AUTORUN == 'true'",
+    "continue-on-error": true
+   },
+   "layout": [
+    "linux:setup:checkout",
+    "new:toolchain-toolchain-real-linux",
+    "new:nightly-capture"
+   ]
+  },
+  "toolchain-real-linux-arm": {
+   "workflow": "nightly",
+   "header": {
+    "name": "Nightly toolchain real packs (Linux arm64)",
+    "runs-on": "ubuntu-24.04-arm",
+    "if": "vars.CI_AUTORUN == 'true'",
+    "continue-on-error": true
+   },
+   "layout": [
+    "linux:setup:checkout",
+    "new:toolchain-toolchain-real-linux-arm",
+    "new:nightly-capture"
+   ]
+  },
+  "toolchain-real-macos": {
+   "workflow": "nightly",
+   "header": {
+    "name": "Nightly toolchain real packs (macOS)",
+    "runs-on": "macos-15",
+    "if": "vars.CI_AUTORUN == 'true'",
+    "continue-on-error": true
+   },
+   "layout": [
+    "macos:setup:checkout",
+    "macos:Build",
+    "new:toolchain-toolchain-real-macos",
+    "new:nightly-capture"
+   ]
+  },
+  "toolchain-upstream": {
+   "workflow": "nightly",
+   "header": {
+    "name": "Nightly toolchain upstream check (addresses, sizes, upstream values; full re-hash on Mondays)",
+    "runs-on": "ubuntu-24.04",
+    "if": "vars.CI_AUTORUN == 'true'",
+    "continue-on-error": true
+   },
+   "layout": [
+    "linux:setup:checkout",
+    "new:toolchain-toolchain-upstream",
+    "new:nightly-capture"
+   ]
+  },
   "nightly-summary": {
    "workflow": "nightly",
    "header": {
@@ -960,7 +1051,11 @@
      "playwright-live-linux",
      "playwright-live-macos",
      "flake-hunt-linux",
-     "flake-hunt-macos"
+     "flake-hunt-macos",
+     "toolchain-real-linux",
+     "toolchain-real-linux-arm",
+     "toolchain-real-macos",
+     "toolchain-upstream"
     ],
     "permissions": {
      "actions": "read",
@@ -1657,6 +1752,15 @@
     },
     "nightly-summary": {
      "transform": "identity"
+    },
+    "toolchain-real-linux": {
+     "transform": "identity"
+    },
+    "toolchain-real-linux-arm": {
+     "transform": "identity"
+    },
+    "toolchain-upstream": {
+     "transform": "identity"
     }
    },
    "tiers": [
@@ -1814,6 +1918,9 @@
      "transform": "identity"
     },
     "flake-hunt-macos": {
+     "transform": "identity"
+    },
+    "toolchain-real-macos": {
      "transform": "identity"
     }
    },
@@ -2240,6 +2347,9 @@
     },
     "flake-hunt-macos": {
      "transform": "identity"
+    },
+    "toolchain-real-macos": {
+     "transform": "identity"
     }
    },
    "tiers": [
@@ -2485,6 +2595,104 @@
        }
       }
      ]
+    },
+    "toolchain-real-linux": {
+     "transform": "T12",
+     "steps": [
+      {
+       "name": "Record the real step outcomes",
+       "if": "always()",
+       "env": {
+        "OUTCOME_TEST": "${{ steps.test.outcome }}",
+        "OUTCOME_RECORD": "${{ steps.record.outcome }}",
+        "OUTCOME_REFERENCE": "${{ steps.reference.outcome }}"
+       },
+       "run": "python3 scripts/nightly_summary.py --capture toolchain-real-linux --out nightly-toolchain-real-linux.json"
+      },
+      {
+       "name": "Preserve the nightly report",
+       "if": "always()",
+       "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+       "with": {
+        "name": "nightly-toolchain-real-linux-a${{ github.run_attempt }}",
+        "path": "nightly-toolchain-real-linux.json",
+        "retention-days": 7
+       }
+      }
+     ]
+    },
+    "toolchain-real-linux-arm": {
+     "transform": "T12",
+     "steps": [
+      {
+       "name": "Record the real step outcomes",
+       "if": "always()",
+       "env": {
+        "OUTCOME_TEST": "${{ steps.test.outcome }}",
+        "OUTCOME_RECORD": "${{ steps.record.outcome }}",
+        "OUTCOME_REFERENCE": "${{ steps.reference.outcome }}"
+       },
+       "run": "python3 scripts/nightly_summary.py --capture toolchain-real-linux-arm --out nightly-toolchain-real-linux-arm.json"
+      },
+      {
+       "name": "Preserve the nightly report",
+       "if": "always()",
+       "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+       "with": {
+        "name": "nightly-toolchain-real-linux-arm-a${{ github.run_attempt }}",
+        "path": "nightly-toolchain-real-linux-arm.json",
+        "retention-days": 7
+       }
+      }
+     ]
+    },
+    "toolchain-real-macos": {
+     "transform": "T12",
+     "steps": [
+      {
+       "name": "Record the real step outcomes",
+       "if": "always()",
+       "env": {
+        "OUTCOME_TEST": "${{ steps.test.outcome }}",
+        "OUTCOME_RECORD": "${{ steps.record.outcome }}",
+        "OUTCOME_REFERENCE": "${{ steps.reference.outcome }}"
+       },
+       "run": "python3 scripts/nightly_summary.py --capture toolchain-real-macos --out nightly-toolchain-real-macos.json"
+      },
+      {
+       "name": "Preserve the nightly report",
+       "if": "always()",
+       "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+       "with": {
+        "name": "nightly-toolchain-real-macos-a${{ github.run_attempt }}",
+        "path": "nightly-toolchain-real-macos.json",
+        "retention-days": 7
+       }
+      }
+     ]
+    },
+    "toolchain-upstream": {
+     "transform": "T12",
+     "steps": [
+      {
+       "name": "Record the real step outcomes",
+       "if": "always()",
+       "env": {
+        "OUTCOME_TEST": "${{ steps.test.outcome }}"
+       },
+       "run": "python3 scripts/nightly_summary.py --capture toolchain-upstream --out nightly-toolchain-upstream.json"
+      },
+      {
+       "name": "Preserve the nightly report",
+       "if": "always()",
+       "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+       "with": {
+        "name": "nightly-toolchain-upstream-a${{ github.run_attempt }}",
+        "path": "nightly-toolchain-upstream.json",
+        "retention-days": 7
+       }
+      }
+     ]
     }
    },
    "tiers": [
@@ -2503,7 +2711,7 @@
        "env": {
         "GH_TOKEN": "${{ github.token }}"
        },
-       "run": "python3 scripts/nightly_summary.py --summarize --repo \"$GITHUB_REPOSITORY\" --run-id \"$GITHUB_RUN_ID\" --run-attempt \"$GITHUB_RUN_ATTEMPT\" --jobs wire-frozen-linux,wire-frozen-macos,linux-lifecycle-frozen,macos-lifecycle-frozen,playwright-live-linux,playwright-live-macos,flake-hunt-linux,flake-hunt-macos --out nightly-result.json"
+       "run": "python3 scripts/nightly_summary.py --summarize --repo \"$GITHUB_REPOSITORY\" --run-id \"$GITHUB_RUN_ID\" --run-attempt \"$GITHUB_RUN_ATTEMPT\" --jobs wire-frozen-linux,wire-frozen-macos,linux-lifecycle-frozen,macos-lifecycle-frozen,playwright-live-linux,playwright-live-macos,flake-hunt-linux,flake-hunt-macos,toolchain-real-linux,toolchain-real-linux-arm,toolchain-real-macos,toolchain-upstream --out nightly-result.json"
       },
       {
        "name": "Preserve the nightly result",
@@ -2536,6 +2744,193 @@
    ],
    "new": true,
    "setup": true
+  },
+  "linux:Toolchain release configuration (every development seam inert in a release build)": {
+   "jobs": {
+    "linux-checks": {
+     "transform": "identity"
+    }
+   },
+   "tiers": [
+    "R"
+   ]
+  },
+  "macos:Toolchain release configuration (every development seam inert in a release build)": {
+   "jobs": {
+    "macos-smoke-1": {
+     "transform": "identity"
+    }
+   },
+   "tiers": [
+    "R"
+   ]
+  },
+  "new:toolchain-toolchain-real-linux": {
+   "jobs": {
+    "toolchain-real-linux": {
+     "transform": "T15",
+     "steps": [
+      {
+       "name": "Build",
+       "run": "docker run --rm -v \"$PWD:/src\" -w /src swift:6.1-jammy bash -c \"git config --global --add safe.directory /src && swift build --static-swift-stdlib -j 2 && chown -R $(id -u):$(id -g) .build\""
+      },
+      {
+       "name": "Install the distribution's ffmpeg (the Linux ffmpeg provider)",
+       "run": "sudo apt-get update && sudo apt-get install -y ffmpeg"
+      },
+      {
+       "name": "Real pack installs, HTML to PDF isolation matrix, skill scripts and known truth",
+       "id": "test",
+       "run": "python3 scripts/toolchain_nightly.py .build/debug/briglia --out toolchain-real-linux-x64.json --matrix isolation-record-linux-x64.json",
+       "env": {
+        "PYTHONUNBUFFERED": "1"
+       }
+      },
+      {
+       "name": "Preserve the isolation record (candidate for packs/isolation)",
+       "id": "record",
+       "if": "${{ !cancelled() }}",
+       "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+       "with": {
+        "name": "isolation-record-linux-x64-a${{ github.run_attempt }}",
+        "path": "isolation-record-linux-x64.json",
+        "retention-days": 7
+       }
+      },
+      {
+       "name": "Preserve the toolchain report",
+       "id": "reference",
+       "if": "${{ !cancelled() }}",
+       "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+       "with": {
+        "name": "toolchain-real-linux-x64-a${{ github.run_attempt }}",
+        "path": "toolchain-real-linux-x64.json",
+        "retention-days": 7
+       }
+      }
+     ]
+    }
+   },
+   "tiers": [
+    "N"
+   ],
+   "new": true,
+   "n_reason": "a"
+  },
+  "new:toolchain-toolchain-real-linux-arm": {
+   "jobs": {
+    "toolchain-real-linux-arm": {
+     "transform": "T15",
+     "steps": [
+      {
+       "name": "Build",
+       "run": "docker run --rm -v \"$PWD:/src\" -w /src swift:6.1-jammy bash -c \"git config --global --add safe.directory /src && swift build --static-swift-stdlib -j 2 && chown -R $(id -u):$(id -g) .build\""
+      },
+      {
+       "name": "Install the distribution's ffmpeg (the Linux ffmpeg provider)",
+       "run": "sudo apt-get update && sudo apt-get install -y ffmpeg"
+      },
+      {
+       "name": "Real pack installs, HTML to PDF isolation matrix, skill scripts and known truth",
+       "id": "test",
+       "run": "python3 scripts/toolchain_nightly.py .build/debug/briglia --out toolchain-real-linux-arm64.json --matrix isolation-record-linux-arm64.json",
+       "env": {
+        "PYTHONUNBUFFERED": "1"
+       }
+      },
+      {
+       "name": "Preserve the isolation record (candidate for packs/isolation)",
+       "id": "record",
+       "if": "${{ !cancelled() }}",
+       "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+       "with": {
+        "name": "isolation-record-linux-arm64-a${{ github.run_attempt }}",
+        "path": "isolation-record-linux-arm64.json",
+        "retention-days": 7
+       }
+      },
+      {
+       "name": "Preserve the toolchain report",
+       "id": "reference",
+       "if": "${{ !cancelled() }}",
+       "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+       "with": {
+        "name": "toolchain-real-linux-arm64-a${{ github.run_attempt }}",
+        "path": "toolchain-real-linux-arm64.json",
+        "retention-days": 7
+       }
+      }
+     ]
+    }
+   },
+   "tiers": [
+    "N"
+   ],
+   "new": true,
+   "n_reason": "a"
+  },
+  "new:toolchain-toolchain-real-macos": {
+   "jobs": {
+    "toolchain-real-macos": {
+     "transform": "T15",
+     "steps": [
+      {
+       "name": "Real pack installs, HTML to PDF isolation matrix, skill scripts and known truth",
+       "id": "test",
+       "run": "python3 scripts/toolchain_nightly.py .build/debug/briglia --out toolchain-real-macos-arm64.json --matrix isolation-record-macos-arm64.json",
+       "env": {
+        "PYTHONUNBUFFERED": "1"
+       }
+      },
+      {
+       "name": "Preserve the isolation record (candidate for packs/isolation)",
+       "id": "record",
+       "if": "${{ !cancelled() }}",
+       "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+       "with": {
+        "name": "isolation-record-macos-arm64-a${{ github.run_attempt }}",
+        "path": "isolation-record-macos-arm64.json",
+        "retention-days": 7
+       }
+      },
+      {
+       "name": "Preserve the toolchain report",
+       "id": "reference",
+       "if": "${{ !cancelled() }}",
+       "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+       "with": {
+        "name": "toolchain-real-macos-arm64-a${{ github.run_attempt }}",
+        "path": "toolchain-real-macos-arm64.json",
+        "retention-days": 7
+       }
+      }
+     ]
+    }
+   },
+   "tiers": [
+    "N"
+   ],
+   "new": true,
+   "n_reason": "a"
+  },
+  "new:toolchain-toolchain-upstream": {
+   "jobs": {
+    "toolchain-upstream": {
+     "transform": "T15",
+     "steps": [
+      {
+       "name": "Every pinned artifact against its upstream",
+       "id": "test",
+       "run": "python3 scripts/toolchain_pins.py --verify-upstream $(if [ \"$(date -u +%u)\" = 1 ]; then echo --full; fi)"
+      }
+     ]
+    }
+   },
+   "tiers": [
+    "N"
+   ],
+   "new": true,
+   "n_reason": "a"
   }
  }
 }

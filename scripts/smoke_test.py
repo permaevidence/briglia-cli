@@ -695,6 +695,66 @@ def _section_toolchain():
           (result.stdout + result.stderr)[-1500:])
 
 
+def _guarded(cmd, timeout):
+    """A toolchain suite under the refusing package-manager shims and, on
+    macOS, the Homebrew folder comparison (plan v7.11 §34.5)."""
+    shims = os.path.join(REPO_ROOT, "scripts", "test_tool_shims.py")
+    env = dict(os.environ, BRIGLIA_REPO_ROOT=REPO_ROOT)
+    return run_selftest([sys.executable, shims, "run", "--"] + cmd, capture_output=True, text=True,
+                        timeout=timeout, env=env, cwd=REPO_ROOT)
+
+
+@section("packs")
+def _section_packs():
+    # Private toolchain pack store, downloads, use layer, python pack, fonts,
+    # ffmpeg, pandoc, LibreOffice (fakes and loopback only; plan §11.3).
+    result = _guarded([ADA, "__packs-selftest"], 3600)
+    check("packs-selftest", result.returncode == 0, (result.stdout + result.stderr)[-1500:])
+
+
+@section("macapps")
+def _section_macapps():
+    # The official macOS apps: detection, unattended install (scratch
+    # folders), WebKit fallback (plan §26–§28). macOS only.
+    if PLATFORM != "macos":
+        permitted_skip("macos-only-macapps", ["macapps-selftest"])
+        return
+    result = _guarded([ADA, "__macapps-selftest"], 2400)
+    check("macapps-selftest", result.returncode == 0, (result.stdout + result.stderr)[-1500:])
+
+
+@section("htmlpdf")
+def _section_htmlpdf():
+    # The pinned HTML→PDF engine: print copy, flags, isolation self-test,
+    # engine order, committed isolation config (plan §31, §34.3).
+    result = _guarded([ADA, "__htmlpdf-selftest"], 1800)
+    check("htmlpdf-selftest", result.returncode == 0, (result.stdout + result.stderr)[-1500:])
+
+
+@section("skills-requires")
+def _section_skills_requires():
+    # Skill requirements, load waiting, prefetch, doctor rows (plan §33).
+    result = _guarded([ADA, "__skills-requires-selftest"], 1800)
+    check("skills-requires-selftest", result.returncode == 0, (result.stdout + result.stderr)[-1500:])
+
+
+@section("toolchain-pins")
+def _section_toolchain_pins():
+    # Compiled pins, isolation records, the shims' own self-test and the
+    # toolchain scanners (plan §5.1, §34.3).
+    for label, cmd in [
+        ("toolchain pins --check", [sys.executable, "scripts/toolchain_pins.py", "--check"]),
+        ("toolchain pins --self-test", [sys.executable, "scripts/toolchain_pins.py", "--self-test"]),
+        ("test tool shims selftest", [sys.executable, "scripts/test_tool_shims.py", "selftest"]),
+        ("toolchain feeds (frozen captures)", [sys.executable, "scripts/advisory_toolpacks_test.py", "--no-breaks"]),
+        ("pack seams scan", [sys.executable, "scripts/pack_seams_scan.py"]),
+        ("skills toolchain scan", [sys.executable, "scripts/skills_toolchain_scan.py"]),
+        ("html-pdf flags scan", [sys.executable, "scripts/html_pdf_flags_scan.py"]),
+    ]:
+        result = run_selftest(cmd, capture_output=True, text=True, timeout=900, cwd=REPO_ROOT)
+        check(label, result.returncode == 0, (result.stdout + result.stderr)[-1500:])
+
+
 @section("migration")
 def _section_migration():
     # 3c1c. identity-migration engine (RENAME_PLAN Stage 3): journaled

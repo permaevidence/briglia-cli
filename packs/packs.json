@@ -1423,7 +1423,8 @@
               ],
               "sha256": "9883fdd4a49d4fb66bd8177ba6625ef9a64aa45899767dde3d36aa425756b11e",
               "size": 33707794,
-              "upstreamCheck": "TRUST ON FIRST FETCH: no upstream value is published (needs a second network's agreement)"
+              "upstreamCheck": "TRUST ON FIRST FETCH: no upstream value is published (needs a second network's agreement)",
+              "inertCheck": "inert: every placed member is a regular file without an execute bit (no link, no device)"
             },
             {
               "name": "source-serif-4.005_Desktop.zip",
@@ -1455,7 +1456,8 @@
               ],
               "sha256": "549fdb8f9a682bd06944298621404969f6de77c2e422ff3b8244a1dcd6a0c425",
               "size": 17634695,
-              "upstreamCheck": "TRUST ON FIRST FETCH: no upstream value is published (needs a second network's agreement)"
+              "upstreamCheck": "TRUST ON FIRST FETCH: no upstream value is published (needs a second network's agreement)",
+              "inertCheck": "inert: every placed member is a regular file without an execute bit (no link, no device)"
             },
             {
               "name": "dejavu-fonts-ttf-2.37.zip",
@@ -1503,7 +1505,8 @@
               ],
               "sha256": "7576310b219e04159d35ff61dd4a4ec4cdba4f35c00e002a136f00e96a908b0a",
               "size": 5522795,
-              "upstreamCheck": "TRUST ON FIRST FETCH: no upstream value is published (needs a second network's agreement)"
+              "upstreamCheck": "TRUST ON FIRST FETCH: no upstream value is published (needs a second network's agreement)",
+              "inertCheck": "inert: every placed member is a regular file without an execute bit (no link, no device)"
             }
           ],
           "generated": [
@@ -1671,7 +1674,8 @@
               ],
               "sha256": "9883fdd4a49d4fb66bd8177ba6625ef9a64aa45899767dde3d36aa425756b11e",
               "size": 33707794,
-              "upstreamCheck": "TRUST ON FIRST FETCH: no upstream value is published (needs a second network's agreement)"
+              "upstreamCheck": "TRUST ON FIRST FETCH: no upstream value is published (needs a second network's agreement)",
+              "inertCheck": "inert: every placed member is a regular file without an execute bit (no link, no device)"
             },
             {
               "name": "source-serif-4.005_Desktop.zip",
@@ -1703,7 +1707,8 @@
               ],
               "sha256": "549fdb8f9a682bd06944298621404969f6de77c2e422ff3b8244a1dcd6a0c425",
               "size": 17634695,
-              "upstreamCheck": "TRUST ON FIRST FETCH: no upstream value is published (needs a second network's agreement)"
+              "upstreamCheck": "TRUST ON FIRST FETCH: no upstream value is published (needs a second network's agreement)",
+              "inertCheck": "inert: every placed member is a regular file without an execute bit (no link, no device)"
             },
             {
               "name": "dejavu-fonts-ttf-2.37.zip",
@@ -1751,7 +1756,8 @@
               ],
               "sha256": "7576310b219e04159d35ff61dd4a4ec4cdba4f35c00e002a136f00e96a908b0a",
               "size": 5522795,
-              "upstreamCheck": "TRUST ON FIRST FETCH: no upstream value is published (needs a second network's agreement)"
+              "upstreamCheck": "TRUST ON FIRST FETCH: no upstream value is published (needs a second network's agreement)",
+              "inertCheck": "inert: every placed member is a regular file without an execute bit (no link, no device)"
             }
           ],
           "generated": [
@@ -1919,7 +1925,8 @@
               ],
               "sha256": "9883fdd4a49d4fb66bd8177ba6625ef9a64aa45899767dde3d36aa425756b11e",
               "size": 33707794,
-              "upstreamCheck": "TRUST ON FIRST FETCH: no upstream value is published (needs a second network's agreement)"
+              "upstreamCheck": "TRUST ON FIRST FETCH: no upstream value is published (needs a second network's agreement)",
+              "inertCheck": "inert: every placed member is a regular file without an execute bit (no link, no device)"
             },
             {
               "name": "source-serif-4.005_Desktop.zip",
@@ -1951,7 +1958,8 @@
               ],
               "sha256": "549fdb8f9a682bd06944298621404969f6de77c2e422ff3b8244a1dcd6a0c425",
               "size": 17634695,
-              "upstreamCheck": "TRUST ON FIRST FETCH: no upstream value is published (needs a second network's agreement)"
+              "upstreamCheck": "TRUST ON FIRST FETCH: no upstream value is published (needs a second network's agreement)",
+              "inertCheck": "inert: every placed member is a regular file without an execute bit (no link, no device)"
             },
             {
               "name": "dejavu-fonts-ttf-2.37.zip",
@@ -1999,7 +2007,8 @@
               ],
               "sha256": "7576310b219e04159d35ff61dd4a4ec4cdba4f35c00e002a136f00e96a908b0a",
               "size": 5522795,
-              "upstreamCheck": "TRUST ON FIRST FETCH: no upstream value is published (needs a second network's agreement)"
+              "upstreamCheck": "TRUST ON FIRST FETCH: no upstream value is published (needs a second network's agreement)",
+              "inertCheck": "inert: every placed member is a regular file without an execute bit (no link, no device)"
             }
           ],
           "generated": [
