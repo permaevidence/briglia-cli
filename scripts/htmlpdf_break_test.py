@@ -163,7 +163,7 @@ MUTATIONS = [
      [("        if prodOut == .done(.cancelled) || prodOut == .refused(.cancelled) || GroupProcess.cancelRequested { return .cancelled }\n", "")], ANY),
     ("H55", "cancellation in the control run reads as a failed test", "HP54b", "engine process", ST,
      [("        if ctlOut == .done(.cancelled) || GroupProcess.cancelRequested { return .cancelled }\n", "")], ANY),
-    ("H56", "the <meta scan has no work budget", "HP19", "print copy", COPY,
+    ("H56", "the <meta scan has no work budget", "HP19b", "print copy", COPY,
      [("                    guard let end else { return MetaScan(tags: tags, exhausted: true, cancelled: false) }\n                    left -= end - k",
        "                    guard let end else { return MetaScan(tags: tags, exhausted: false, cancelled: false) }\n                    left = Int.max")], ANY),
     ("H57", "a render cancelled during admission still tries WebKit", "HP75", "decision", RENDER,

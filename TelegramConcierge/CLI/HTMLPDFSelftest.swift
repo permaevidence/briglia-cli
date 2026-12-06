@@ -240,8 +240,15 @@ final class HTMLPDFHarness {
                   && HTMLPrintCopy.check(Data([0xC3, 0x28])) == .encoding && HTMLPrintCopy.check(Data("<p>ok</p>".utf8)) == nil)
             let flood = "<!-- " + String(repeating: "<meta a ", count: 100_000) + "--><p>hello</p>"
             let t0 = Date()
-            let fr = refused(flood)
+            // Bounded from outside (round-3 note): a quadratic scan must fail
+            // this check, not run into the planted-bug supervisor's timeout.
+            let fr = boundedPure(10) { refused(flood) } ?? nil
             let many = String(repeating: "<meta name=x content=y>", count: 20_000) + "<p>ok</p>"
+            let small = Array("<!-- <meta a <meta b <meta c x='y'> -->".utf8)
+            let tight = HTMLPrintCopy.metaTags(small, budget: 12)
+            let roomy = HTMLPrintCopy.metaTags(small, budget: 1 << 20)
+            check("HP19b", "the budget is shared and fail-closed: a small budget is exhausted deterministically, a large one is not",
+                  tight.exhausted && !tight.cancelled && !roomy.exhausted && roomy.tags.count == 3, "\(tight.exhausted) \(roomy.tags.count)")
             check("HP19", "overlapping unterminated <meta candidates are refused within the parse budget (no quadratic scan); many ordinary tags pass",
                   fr == .metaTooComplex && Date().timeIntervalSince(t0) < 3 && refused(many) == nil, "\(String(describing: fr)) \(Date().timeIntervalSince(t0)) s")
         }
@@ -424,6 +431,15 @@ final class HTMLPDFHarness {
             return nil
         }
         return box.value
+    }
+
+    /// `body` on another thread for at most `seconds` (nil on overrun; the
+    /// thread is abandoned and ends with the process).
+    func boundedPure<T>(_ seconds: Double, _ body: @escaping () -> T) -> T? {
+        let done = DispatchSemaphore(value: 0)
+        let box = HTMLPDFBox<T>()
+        Thread.detachNewThread { box.value = body(); done.signal() }
+        return done.wait(timeout: .now() + seconds) == .timedOut ? nil : box.value
     }
 
     /// The stand-in's recorded group (it leads its own), and its sleeper.
