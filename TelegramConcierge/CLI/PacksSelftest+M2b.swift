@@ -498,11 +498,31 @@ extension PacksHarness {
                 // Round 8: an interpreter option that takes a value before `-m pip`.
                 let p4 = try runTool(py, ["--check-hash-based-pycs", "always", "-m", "pip", "install", "bar"])
                 let p5 = try runTool(py, ["-X", "dev", "--unknown-long", "x", "-m", "pip", "install", "bar"])
+                // Round 10 (coordinator): interpreter options read like CPython's;
+                // a script's or `-c` code's own `-m pip` arguments are not pip.
+                let q1 = try runTool(py, ["tool.py", "-m", "pip"])
+                let q2 = try runTool(py, ["-X", "dev", "-m", "pip", "install", "bar"])
+                let q3 = try runTool(py, ["-c", "x", "-m", "pip"])
+                let q4 = try runTool(py, ["-Ibm", "pip", "install", "bar"])
                 rebuilding?.release()
                 check("TV44", "while a rebuild holds the change lock, pip, `python3 -m pip` and `python3 --check-hash-based-pycs always -m pip` exit 75 with the reason; python3 still runs",
                       rebuilding != nil && p1.status == PackRun.exitInstalling && p1.err.contains("being moved") && p2.status == PackRun.exitInstalling
                       && p4.status == PackRun.exitInstalling && p5.status == PackRun.exitInstalling
                       && p3.status == 0 && p3.out.contains("fakepy ok"), p1.err + p2.err + p3.out + p4.out + p4.err + p5.out + p5.err)
+                let units: [([String], Bool)] = [
+                    (["-m", "pip"], true), (["-mpip"], true), (["-Ibm", "pip"], true), (["-Wignore", "-m", "pip"], true),
+                    (["-W", "ignore", "-m", "pip"], true), (["-X", "dev", "-mpip"], true), (["--check-hash-based-pycs", "always", "-m", "pip"], true),
+                    (["-m", "ensurepip"], true), (["-m", "pip._internal.cli.main"], true), (["-m", "pip3"], true),
+                    (["-Z", "-m", "json.tool"], true), (["--bogus", "tool.py"], true), (["-Iq", "-J"], true),
+                    (["tool.py", "-m", "pip"], false), (["-c", "x", "-m", "pip"], false), (["-Ic", "x", "-m", "pip"], false),
+                    (["-", "-m", "pip"], false), (["--", "-m", "pip"], false), (["-m", "pipx"], false), (["-m", "json.tool", "-m", "pip"], false),
+                    (["-W", "-m", "x.py"], false), ([], false), (["-I"], false), (["--version"], false),
+                ]
+                let wrong = units.filter { PythonUserEnv.changesPackages("python3", $0.0) != $0.1 }.map { "\($0.0)" }
+                check("TV74", "interpreter options read like CPython's: only pip modules in interpreter position (or an unknown option) are a package change; a script's or -c code's `-m pip` arguments run normally during a rebuild",
+                      wrong.isEmpty && q1.status == 0 && q1.out.contains("fakepy tool.py -m pip") && q3.status == 0 && q3.out.contains("fakepy -c x -m pip")
+                      && q2.status == PackRun.exitInstalling && q4.status == PackRun.exitInstalling,
+                      "\(wrong) q1=\(q1.status) q2=\(q2.status) q3=\(q3.status) q4=\(q4.status) \(q1.err) \(q3.err)")
                 // A package change running (change lock shared): a rebuild does not start.
                 var fx2 = try pythonPin(server: s)
                 fx2.pin.version = "3.14.11"
@@ -619,14 +639,32 @@ extension PacksHarness {
                 use([fx8.pin])
                 _ = try install(PythonPack.id)
                 if getuid() != 0, let cur = withDataRoot(child, { PythonUserEnv.current() }), let sp = PythonUserEnv.sitePackages(cur.dir) {
-                    chmod(sp.path, 0o311)
-                    let r8 = withDataRoot(child) { PythonUserEnv.rebuild(table: table, force: true) }
-                    let still = withDataRoot(child) { PythonUserEnv.current()?.id }
-                    chmod(sp.path, 0o755)
-                    check("TV71", "a site-packages that cannot be listed: the rebuild fails and the environment stays as it is (never an empty one)",
-                          { if case .failed(let w) = r8 { return w.contains("cannot be listed") }; return false }() && still == cur.id, "\(r8) \(String(describing: still))")
+                    // Each case: the rebuild fails, says why, and `current` stays.
+                    func refused(_ what: String, _ path: String, _ mode: mode_t, _ restore: mode_t) {
+                        chmod(path, mode)
+                        let r = withDataRoot(child) { PythonUserEnv.rebuild(table: table, force: true) }
+                        let still = withDataRoot(child) { PythonUserEnv.current()?.id }
+                        chmod(path, restore)
+                        check("TV71\(what)", "a package listing that cannot be read completely (\(what)): the rebuild fails and the environment stays as it is (never an empty or changed one)",
+                              { if case .failed(let w) = r { return w.contains("cannot be read completely") }; return false }() && still == cur.id,
+                              "\(r) \(String(describing: still))")
+                    }
+                    refused("a", sp.path, 0o311, 0o755)                                                    // site-packages not listable
+                    refused("b", sp.deletingLastPathComponent().path, 0o600, 0o755)                         // its parent not searchable
+                    let du = sp.appendingPathComponent("demo-1.0.dist-info/direct_url.json").path
+                    refused("c", du, 0o000, 0o600)                                                          // a direct_url.json not readable
                 } else {
-                    check("TV71", "a site-packages that cannot be listed (skipped: running as root, where permissions do not block reading)", true, "")
+                    check("TV71a", "a package listing that cannot be read completely (skipped: running as root, where permissions do not block reading)", true, "")
+                }
+                // Round 9: an empty sibling `lib/python3.*` does not hide the real site-packages.
+                if let cur = withDataRoot(child, { PythonUserEnv.current() }) {
+                    let sib = cur.dir.appendingPathComponent("lib/python3.13", isDirectory: true)
+                    try FileManager.default.createDirectory(at: sib, withIntermediateDirectories: true)
+                    let snap = withDataRoot(child) { PythonUserEnv.snapshot(cur) }
+                    let layer = PythonUserEnv.layer(cur.dir)
+                    try? FileManager.default.removeItem(at: sib)
+                    check("TV75", "an empty sibling lib/python3.13 beside the real site-packages: the snapshot reads the same, non-empty layer status shows",
+                          snap != nil && snap?.entries == layer && layer.contains { $0.name == "demo" }, "\(String(describing: snap?.entries)) \(layer)")
                 }
                 // Round 8: a failure after the rename (the folder sync) keeps the new environment.
                 let (proc6, out6) = try startChild(["--op", "user-env-rebuild"], env: ["BRIGLIA_PACK_TEST_USER_ENV_FSYNC_FAIL": "1"])
