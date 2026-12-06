@@ -302,7 +302,7 @@ MUTATIONS = [
      [("FileManager.default.isExecutableFile(atPath: $0) && !PackLaunchers.isLineScript($0) }", "FileManager.default.isExecutableFile(atPath: $0) }")]),
     ("P100", "two requests start two jobs (neither the request nor the start joins)", "TU50", "m1c owner jobs", OWN,
      [("        if let job = jobs[pack] {\n            if !origin.waitsForCheapNetwork", "        if let job = jobs[pack], false {\n            if !origin.waitsForCheapNetwork"),
-      ("        lock.lock()\n        if let job = jobs[pack] { let a = installingAnswer(job); lock.unlock(); return a }\n        let job = Job(",
+      ("        lock.lock()\n        if let job = jobs[pack] {\n            // Joined between the first check and here: an explicit need still\n            // lifts a background job's wait for a cheap network.\n            if !origin.waitsForCheapNetwork { job.origin = origin }\n            let a = installingAnswer(job); lock.unlock(); return a\n        }\n        let job = Job(",
        "        lock.lock()\n        let job = Job(")]),
     ("P101", "publication does not drop the cached readiness", "TU51", "m1c owner jobs", OWN,
      [("    private func finish(_ job: Job, _ r: PackInstallResult) {\n        invalidate()\n", "    private func finish(_ job: Job, _ r: PackInstallResult) {\n")]),
