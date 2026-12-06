@@ -35,6 +35,22 @@ NAME = "briglia-tc-nightly"
 LINUX = sys.platform.startswith("linux")
 
 
+def stated_command(out):
+    """The `sudo …` command a structured pack failure tells the user to run."""
+    import re
+    for line in out.splitlines():
+        if "briglia_pack_failure" not in line:
+            continue
+        try:
+            f = json.loads(line)["briglia_pack_failure"]
+        except (ValueError, KeyError, TypeError):
+            continue
+        m = re.search(r"`(sudo [^`]+)`", f.get("user_action") or "")
+        if f.get("user_must_act") and m:
+            return m.group(1)
+    return None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("binary")
@@ -74,7 +90,16 @@ def main():
         if LINUX:
             packs.remove("ffmpeg")      # the distribution's ffmpeg (provider distro), installed by the job
         for pk in packs:
-            step(f"install {pk}", [exe, "toolchain", "install", pk], env, timeout=1800)
+            before = ok
+            rc, out = step(f"install {pk}", [exe, "toolchain", "install", pk], env, timeout=1800)
+            cmd = stated_command(out)
+            if rc != 0 and cmd:
+                # Briglia names the one system step it needs (e.g. unzip on a
+                # bare server): run it as stated, then install again.
+                report["steps"][-1]["ok"] = True
+                ok = before
+                step(f"system step for {pk}, as Briglia states it ({cmd.split()[0]} …)", ["bash", "-c", cmd], env, timeout=900)
+                step(f"install {pk} (again)", [exe, "toolchain", "install", pk], env, timeout=1800)
         store = os.path.join(home, "d", "briglia-packs")
         py = (glob.glob(os.path.join(store, "python", "*-g*", "python", "bin", "python3")) or [None])[0]
         fonts = (glob.glob(os.path.join(store, "fonts", "*-g*")) or [None])[0]
@@ -130,7 +155,9 @@ def main():
             fp = (glob.glob(os.path.join(store, "ffmpeg", "*-g*", "bin", "ffprobe")) or [shutil.which("ffprobe")])[0]
             if ff and fp:
                 kt += ["--ffmpeg", ff, "--ffprobe", fp]
-            launchers = glob.glob(os.path.join(home, "**", "bin"), recursive=True)
+            launchers = [os.path.join(home, "d", "briglia", "bin")] + sorted(
+                {os.path.dirname(p) for p in glob.glob(os.path.join(store, "pandoc", "*-g*", "**", "pandoc"), recursive=True)
+                 if os.path.isfile(p) and os.access(p, os.X_OK)})
             kenv = dict(env, PATH=os.pathsep.join(launchers + [env.get("PATH", "")]))
             step("known-truth groups " + ",".join(groups), kt, kenv, timeout=3600)
         else:
