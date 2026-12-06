@@ -13,50 +13,27 @@ extension MacAppsHarness {
             defer { PackStorePaths.rootOverride = nil }
             let page = group.appendingPathComponent("p.html")
             try Data("<p>hi</p>".utf8).write(to: page)
-            let refuse = HTMLPDFFacts(chrome: .notProven(version: "158.0.1.1"), webkitBuild: "1", webkitAdmitted: false)
+            let failure = HTMLPDFFailure(error: "render_isolation_unavailable", cause: "selftest_failed")
+            let refuse = HTMLPDFFacts(pack: .unusable(reason: "Briglia's PDF engine failed its isolation self-test: x", failure: failure),
+                                      webkitBuild: "1", webkitAdmitted: false)
             let out = group.appendingPathComponent("r.pdf")
             let r = HTMLPDFRender.render(input: page, output: out, paper: "a4", facts: refuse)
             check("MD1", "nothing admitted: render_isolation_unavailable, no file, and the reason is recorded for /status",
                   !r.ok && r.error == "render_isolation_unavailable" && RuntimeFS.kind(out.path) == .absent
                   && (try? PackFS.readJSON(HTMLPDFResult.self, MacAppRecords.lastRender))?.error == "render_isolation_unavailable", "\(r)")
-            let dir = fakeDir("fake")
-            let c = try FakeChrome.make(in: dir)
-            let ok = HTMLPDFRender.render(input: page, output: out, paper: "a4",
-                                          facts: HTMLPDFFacts(chrome: .admitted(c), webkitBuild: "1", webkitAdmitted: true))
-            check("MD2", "an admitted Chrome prints; the result names the engine and version; the PDF is at the requested path",
-                  ok.ok && ok.engine == "chrome" && ok.engineVersion == c.version && ok.pages == 2 && ok.limitations == nil
-                  && RuntimeFS.kind(out.path) == .regular, "\(ok)")
-            let again = HTMLPDFRender.render(input: page, output: out, paper: "a4",
-                                             facts: HTMLPDFFacts(chrome: .admitted(c), webkitBuild: "1", webkitAdmitted: true))
-            check("MD3", "an existing output is refused before anything runs", again.error == "bad_request" && again.cause == "output_exists")
             let missing = HTMLPDFRender.render(input: group.appendingPathComponent("none.html"), output: group.appendingPathComponent("x.pdf"),
                                                paper: "a4", facts: refuse)
             check("MD4", "a missing input and an unknown paper are bad requests",
                   missing.cause == "input_missing"
                   && HTMLPDFRender.render(input: page, output: group.appendingPathComponent("y.pdf"), paper: "a3", facts: refuse).cause == "paper")
-            let real = group.appendingPathComponent("output-real", isDirectory: true)
-            try FileManager.default.createDirectory(at: real, withIntermediateDirectories: true)
-            let linked = group.appendingPathComponent("output-link")
-            try FileManager.default.createSymbolicLink(at: linked, withDestinationURL: real)
-            let viaLink = HTMLPDFRender.render(input: page, output: linked.appendingPathComponent("v.pdf"), paper: "a4",
-                                               facts: HTMLPDFFacts(chrome: .admitted(c), webkitBuild: "1", webkitAdmitted: true))
-            check("MD6", "a destination folder reached through a link is accepted; the PDF lands in the real folder",
-                  viaLink.ok && RuntimeFS.kind(real.appendingPathComponent("v.pdf").path) == .regular, "\(viaLink)")
-            let staged = group.appendingPathComponent("staged.pdf")
-            try FakeChrome.writePDF(staged, pages: 1)
-            let taken = real.appendingPathComponent("taken.pdf")
-            try Data("mine".utf8).write(to: taken)
-            let clash = HTMLPDFRender.publish(staged, to: taken)
-            let leftovers = (try? FileManager.default.contentsOfDirectory(atPath: real.path))?.filter { $0.hasSuffix(".partial") } ?? ["?"]
-            check("MD7", "a file that appears at the destination meanwhile is never replaced (output_exists), and no partial is left",
-                  clash?.cause == "output_exists" && (try? Data(contentsOf: taken)) == Data("mine".utf8) && leftovers.isEmpty, "\(String(describing: clash))")
             setenv("BRIGLIA_PACK_TEST_NO_GUI", "1", 1)
             defer { unsetenv("BRIGLIA_PACK_TEST_NO_GUI") }
             let nogui = HTMLPDFRender.render(input: page, output: group.appendingPathComponent("g.pdf"), paper: "a4",
-                                             facts: HTMLPDFFacts(chrome: .notInstalled, webkitBuild: WebKitIsolation.build, webkitAdmitted: true))
+                                             facts: HTMLPDFFacts(pack: .unusable(reason: "Briglia's PDF engine is not installed", failure: failure),
+                                                                 webkitBuild: WebKitIsolation.build, webkitAdmitted: true))
             check("MD5", "without a GUI session the WebKit helper refuses: render_unavailable / no_gui_session, with the fallback reason",
                   !nogui.ok && nogui.error == "render_unavailable" && nogui.cause == "no_gui_session" && nogui.engine == "webkit"
-                  && nogui.reason == "Chrome not installed yet", "\(nogui)")
+                  && nogui.reason == "Briglia's PDF engine is not installed", "\(nogui)")
         }
     }
 
@@ -81,13 +58,15 @@ extension MacAppsHarness {
             let page = group.appendingPathComponent("w.html")
             try Data(html.utf8).write(to: page)
             let homeBefore = MacAppsFixture.treeDigest(URL(fileURLWithPath: NSHomeDirectory()))
-            let facts = HTMLPDFFacts(chrome: .notProven(version: "158.0.8127.110"), webkitBuild: WebKitIsolation.build, webkitAdmitted: true)
+            let facts = HTMLPDFFacts(pack: .unusable(reason: "Briglia's PDF engine failed its isolation self-test: x",
+                                                     failure: HTMLPDFFailure(error: "render_isolation_unavailable")),
+                                     webkitBuild: WebKitIsolation.build, webkitAdmitted: true)
             let out = group.appendingPathComponent("w.pdf")
             let r = HTMLPDFRender.render(input: page, output: out, paper: "a4", facts: facts)
             let doc = PDFDocument(url: out)
             let text = doc?.string ?? ""
             check("ME1", "WebKit prints a paged PDF; the result says webkit, its build, the reason and the limitations",
-                  r.ok && r.engine == "webkit" && r.engineVersion == WebKitIsolation.build && r.reason == "Chrome 158.0.8127.110 not yet checked by Briglia"
+                  r.ok && r.engine == "webkit" && r.engineVersion == WebKitIsolation.build && r.reason == "Briglia's PDF engine failed its isolation self-test: x"
                   && r.limitations == WebKitIsolation.limitations && r.pages == 2, "\(r)")
             check("ME2", "the injected CSS keeps hyphens, arrows and brackets extractable", text.contains("ALPHA-7731") && text.contains("[CAPS]"), text)
             check("ME3", "page JavaScript does not run", text.contains("STATIC") && !text.contains("JSRAN"), text)

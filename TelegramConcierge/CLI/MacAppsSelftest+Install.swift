@@ -512,20 +512,16 @@ extension MacAppsHarness {
             asked.clear()
             let input = group.appendingPathComponent("in.html")
             try Data("<p>x</p>".utf8).write(to: input)
-            let facts = HTMLPDFFacts(chrome: .notInstalled, webkitBuild: "1", webkitAdmitted: false)
+            // v7.8 (§31.1 item 3): Chrome no longer prints, so HTML→PDF never
+            // asks for a Chrome install (Browse still does).
+            let facts = HTMLPDFFacts(pack: .unusable(reason: "r", failure: HTMLPDFFailure(error: "render_isolation_unavailable")),
+                                     webkitBuild: "1", webkitAdmitted: false)
             let res = HTMLPDFRender.render(input: input, output: group.appendingPathComponent("out.pdf"), paper: "a4", facts: facts)
-            check("MI82", "requests: HTML→PDF with no Chrome asks the assistant to install it and says so in its result",
-                  res.installRequested == "chrome" && asked.all == ["chrome:html-pdf"], "\(res) \(asked.all)")
-            asked.clear()
-            let admitted = HTMLPDFFacts(chrome: .notProven(version: "1"), webkitBuild: "1", webkitAdmitted: false)
-            let res2 = HTMLPDFRender.render(input: input, output: group.appendingPathComponent("out2.pdf"), paper: "a4", facts: admitted)
-            check("MI83", "requests: a Chrome that is present never triggers an install request",
-                  res2.installRequested == nil && asked.sentTypes.isEmpty && asked.all.isEmpty, "\(res2)")
+            check("MI82", "requests: HTML→PDF never asks the assistant to install Chrome (v7.8)",
+                  asked.sentTypes.isEmpty && asked.all.isEmpty && res.error == "render_isolation_unavailable", "\(res) \(asked.all)")
             OwnerSocket.transportForTesting = { _ in throw OwnerSocket.Failure.unavailable }
-            let res3 = HTMLPDFRender.render(input: input, output: group.appendingPathComponent("out3.pdf"), paper: "a4", facts: facts)
-            check("MI84", "requests: with no running assistant the request is not delivered and the render still goes on",
-                  !MacAppInstallRequests.post(.chrome, reason: "html-pdf") && res3.installRequested == "chrome" && res3.error != "bad_request"
-                    && asked.all.isEmpty, "\(res3)")
+            check("MI84", "requests: with no running assistant a request is not delivered",
+                  !MacAppInstallRequests.post(.chrome, reason: "browse") && asked.all.isEmpty)
         }
     }
 
