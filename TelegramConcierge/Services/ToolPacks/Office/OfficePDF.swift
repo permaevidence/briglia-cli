@@ -40,7 +40,7 @@ enum OfficePDF {
     /// streams are not read, so such a file does not count either: the
     /// self-test then fails rather than vouching blindly.
     static func embedsFont(_ d: Data, family: String) -> Bool {
-        let text = String(decoding: d, as: Unicode.ISO8859_1.self)
+        let text = String(data: d, encoding: .isoLatin1) ?? ""
         let ns = text as NSString
         guard let objRE = try? NSRegularExpression(pattern: #"(?<![0-9])(\d+)\s+(\d+)\s+obj\b(.*?)\bendobj"#, options: [.dotMatchesLineSeparators]) else { return false }
         var bodies: [String: String] = [:]
