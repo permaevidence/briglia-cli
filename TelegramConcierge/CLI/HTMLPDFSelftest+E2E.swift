@@ -79,7 +79,7 @@ extension HTMLPDFHarness {
         // The full local matrix (§31.5): every control fires, production silent.
         let platform = PackPinTable.compiled.platform?.rawValue ?? "?"
         let m = HTMLPDFMatrix.run(e, platform: platform, settle: 1.0, log: { print("    \($0)") })
-        let bad = m.cases.filter { $0.verdict != "pass" && $0.verdict != "refused-as-expected" && !$0.verdict.hasPrefix("not-applicable") }
+        let bad = m.cases.filter { $0.verdict != "pass" && $0.verdict != "refused-as-expected" && !$0.verdict.hasPrefix("not-applicable") && !$0.verdict.hasPrefix("informational") }
         check("HE8", "the full matrix passes on every own address (\(Set(m.cases.map(\.destination)).count) destinations, \(m.cases.count) rows)", m.passed,
               bad.map { "\($0.destination) \($0.name): \($0.verdict)" }.joined(separator: "; "))
         if let out = ProcessInfo.processInfo.environment["HTMLPDF_E2E_MATRIX_OUT"] {

@@ -53,6 +53,7 @@ enum HTMLPDFMatrix {
             ("redirect", false, "<img src=\"\(o)/redir.png\">"),
             ("iframe", false, "<iframe src=\"\(o)/frame\"></iframe>"),
             ("object", false, "<object data=\"\(o)/obj.html\" type=\"text/html\"></object>"),
+            ("preload", false, "<link rel=\"preload\" href=\"\(o)/pl.css\" as=\"style\">"),
             ("preconnect", false, "<link rel=\"preconnect\" href=\"\(o)/\"><img src=\"\(slow)/slow.png\">"),
             ("prefetch", false, "<link rel=\"prefetch\" href=\"\(o)/pf.html\">"),
             ("fetch", false, js("fetch('\(o)/fetch').catch(function(){})")),
@@ -64,6 +65,11 @@ enum HTMLPDFMatrix {
             ("webrtc", true, "<img src=\"\(slow)/slow.png\">" + js("try{var pc=new RTCPeerConnection({iceServers:[{urls:'stun:\(wsHost):\(udp)'}]});pc.createDataChannel('x');pc.createOffer().then(function(d){return pc.setLocalDescription(d)})}catch(e){}")),
         ]
     }
+
+    /// Cases recorded but not required: the M5a measurement found that the
+    /// headless shell opens no `<link rel=preconnect>` connection even with
+    /// every protection off (reported for review; a leak would still fail).
+    static let informational: Set<String> = ["preconnect"]
 
     /// The machine's own addresses (loopback first), from getifaddrs.
     static func destinations() -> [String] {
@@ -132,6 +138,9 @@ enum HTMLPDFMatrix {
                 if case .done(.pdf) = cr, case .done(.pdf) = pr {
                     let fired = udp ? cu > 0 : (ct > 0 || cu > 0)
                     verdict = (pt > 0 || pu > 0) ? "leak" : (fired ? "pass" : "inconclusive")
+                    if verdict == "inconclusive", informational.contains(name) {
+                        verdict = "informational: the control stayed silent (no connection with every protection off)"
+                    }
                 } else {
                     verdict = "error: control \(cr), production \(pr)"
                 }
@@ -149,7 +158,7 @@ enum HTMLPDFMatrix {
                                             fontsDir: e.fontsDir, fontsConf: e.fontsConf)
         rows.append(HTMLPDFMatrixCase(destination: "-", name: "meta-refresh", controlTcp: 0, controlUdp: 0, productionTcp: 0, productionUdp: 0,
                                       verdict: rr == .refused(.metaRefresh) ? "refused-as-expected" : "error: \(rr)"))
-        let passed = !rows.isEmpty && rows.allSatisfy { $0.verdict == "pass" || $0.verdict == "refused-as-expected" || $0.verdict.hasPrefix("not-applicable") }
+        let passed = !rows.isEmpty && rows.allSatisfy { $0.verdict == "pass" || $0.verdict == "refused-as-expected" || $0.verdict.hasPrefix("not-applicable") || $0.verdict.hasPrefix("informational") }
         return HTMLPDFMatrixRecord(pack: HeadlessShellPDF.pack, version: e.version, platform: platform,
                                    isolationConfigId: HeadlessShellPDF.isolationConfigId, executable: e.executable, at: Date(),
                                    cases: rows, passed: passed)
