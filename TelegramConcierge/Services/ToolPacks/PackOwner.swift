@@ -325,7 +325,12 @@ final class PackOwner: @unchecked Sendable {
 
     private func start(_ pack: String, origin: Origin, retryRefusal: Bool) -> Answer {
         lock.lock()
-        if let job = jobs[pack] { let a = installingAnswer(job); lock.unlock(); return a }
+        if let job = jobs[pack] {
+            // Joined between the first check and here: an explicit need still
+            // lifts a background job's wait for a cheap network.
+            if !origin.waitsForCheapNetwork { job.origin = origin }
+            let a = installingAnswer(job); lock.unlock(); return a
+        }
         let job = Job(pack: pack, origin: origin, retryRefusal: retryRefusal)
         jobs[pack] = job
         jobsStarted += 1

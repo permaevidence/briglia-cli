@@ -160,6 +160,7 @@ final class SkillsRequiresHarness: @unchecked Sendable {
         if wants("doctor") { doctor() }
         if wants("setup") { setup() }
         if wants("shell") { shell() }
+        if wants("entry") { await entry() }
         if wants("bundled") { bundled() }
     }
 
@@ -213,9 +214,11 @@ final class SkillsRequiresHarness: @unchecked Sendable {
         check("SR24", "a platform without packs offers nothing", R.target("python", table: touch) == .notOffered)
         let sem = DispatchSemaphore(value: 0)
         var line: String? = "x"
-        Task.detached { [touch] in line = await R.prepareLive(rawRequires: "[python, fonts]", table: touch); sem.signal() }
+        let w = FakeRequirementWorld()
+        let fake = w.env(table: touch)
+        Task.detached { [touch] in line = await R.prepareLive(rawRequires: "[python, fonts]", table: touch, env: fake); sem.signal() }
         sem.wait()
-        check("SR25", "Ubuntu Touch: the layer is inert (no line)", line == nil)
+        check("SR25", "Ubuntu Touch: the layer is inert (no line, nothing asked of the owner)", line == nil && w.requests.isEmpty && w.prefetches == 0)
     }
 
     // MARK: load scope (§33.3)
@@ -340,7 +343,7 @@ final class SkillsRequiresHarness: @unchecked Sendable {
         var w = FakeRequirementWorld()
         var line = await R.prepare(reqs("[libreoffice@render]", mac), env: w.env(table: mac))
         check("SR60", "no valid app → one deferred prefetch request, no wait, no line", w.prefetches == 1 && line == nil && w.requests.isEmpty && w.ensures == 0)
-        prefetchUnit()
+        await prefetchUnit()
         w = FakeRequirementWorld(); w.macValid = true
         line = await R.prepare(reqs("[libreoffice@render]", mac), env: w.env(table: mac))
         check("SR62", "a valid app → nothing", w.prefetches == 0 && line == nil)
@@ -375,46 +378,177 @@ final class SkillsRequiresHarness: @unchecked Sendable {
         check("SR68", "a later load finding the installed app → nothing", line == nil && w.ensures == 0)
     }
 
-    /// The deferred prefetch itself (§33.3 item 4, round-2 point 2).
-    func prefetchUnit() {
-        final class S: @unchecked Sendable { var valid = false; var constrained = true; var starts = 0; var inFlight = false; var downloads = 0 }
-        func make(_ s: S) -> MacAppPrefetch {
-            let p = MacAppPrefetch(hooks: .init(valid: { _ in s.valid }, constrained: { s.constrained },
-                                                start: { _ in s.starts += 1; if !s.inFlight { s.inFlight = true; s.downloads += 1 } }))
+    /// The deferred prefetch itself (§33.3 item 4; implementation review r1, point 2).
+    func prefetchUnit() async {
+        // A stand-in install owner: attempts, a running install, a cheap/expensive network.
+        final class Owner: @unchecked Sendable {
+            let lock = NSLock()
+            var valid = false, constrained = true, running = false, attempts = 0, announcements = 0
+            func startAttempt() { lock.lock(); attempts += 1; announcements += 1; running = true; lock.unlock() }
+            func finish(valid v: Bool) { lock.lock(); running = false; valid = v; lock.unlock() }
+        }
+        func make(_ o: Owner) -> MacAppPrefetch {
+            let p = MacAppPrefetch(hooks: .init(
+                valid: { _ in o.lock.lock(); defer { o.lock.unlock() }; return o.valid },
+                constrained: { o.lock.lock(); defer { o.lock.unlock() }; return o.constrained },
+                stamp: { _ in o.lock.lock(); defer { o.lock.unlock() }; return o.running ? nil : o.attempts },
+                startIfNoAttempt: { _, stamp in
+                    o.lock.lock()
+                    guard !o.running, o.attempts == stamp else { o.lock.unlock(); return false }
+                    o.lock.unlock()
+                    o.startAttempt()
+                    return true
+                }))
             p.automaticTimer = false
             return p
         }
-        var s = S(); var p = make(s)
-        p.request(.libreoffice); p.request(.libreoffice)
-        check("SR69", "two loads on an expensive network → one pending entry, nothing started", p.pendingApps == [.libreoffice] && s.starts == 0)
-        s.constrained = false; p.tick()
-        check("SR69b", "the network turns cheap with no further load → the install starts once", s.starts == 1 && s.downloads == 1 && p.pendingApps.isEmpty)
-        p.tick()
-        check("SR69c", "later passes start nothing more", s.starts == 1)
-        s = S(); p = make(s)
-        p.request(.libreoffice); p.request(.libreoffice)
-        s.inFlight = true; s.downloads = 1       // an explicit conversion started the install (macapp_request)
-        s.constrained = false; p.tick()
-        check("SR69d", "a conversion while expensive, then cheap → the prefetch joins: one download", s.downloads == 1 && p.pendingApps.isEmpty)
-        s = S(); p = make(s)
-        p.request(.libreoffice)
-        s.valid = true; p.tick()
-        check("SR69e", "the app becomes valid → the pending entry is dropped, nothing starts", s.starts == 0 && p.pendingApps.isEmpty)
-        s = S(); s.valid = true; p = make(s)
-        p.request(.libreoffice)
-        check("SR69f", "a valid app is never marked pending", p.pendingApps.isEmpty && s.starts == 0)
-        // Round-3 point 2: a failed attempt is not retried by later ticks (either trigger).
-        s = S(); p = make(s)
-        p.request(.libreoffice)
-        s.constrained = false; p.tick()                 // prefetch trigger: one attempt...
-        s.inFlight = false                              // ...which fails (app still absent)
-        p.tick(); p.tick()
-        check("SR69g", "prefetch start, failure, two more ticks → one attempt only", s.starts == 1 && s.downloads == 1)
-        s = S(); p = make(s)
-        p.request(.libreoffice)                         // pending on an expensive network
-        p.consume(.libreoffice)                         // a conversion's ensure started (and later failed)
-        s.constrained = false; p.tick(); p.tick()
-        check("SR69h", "conversion start consumes the pending entry → later ticks start nothing", s.starts == 0 && p.pendingApps.isEmpty)
+        var o = Owner(); var p = make(o)
+        await p.request(.libreoffice); await p.request(.libreoffice)
+        check("SR69", "two loads on an expensive network → one pending request, nothing started", p.pendingApps == [.libreoffice] && o.attempts == 0)
+        o.constrained = false; await p.tick()
+        check("SR69b", "the network turns cheap with no further load → one attempt, one announcement", o.attempts == 1 && o.announcements == 1 && p.pendingApps.isEmpty)
+        o.finish(valid: false); await p.tick(); await p.tick()
+        check("SR69c", "that attempt fails; two more ticks start nothing", o.attempts == 1 && o.announcements == 1)
+        // Conversion first, then a load while it runs, then the conversion fails.
+        o = Owner(); p = make(o)
+        o.startAttempt()                                  // an explicit conversion's install
+        await p.request(.libreoffice)                     // a docx load meanwhile
+        o.finish(valid: false)
+        o.constrained = false; await p.tick(); await p.tick()
+        check("SR69d", "conversion started, load, conversion failed, cheap ticks → still one attempt", o.attempts == 1 && p.pendingApps.isEmpty)
+        // Load first (pending), then a conversion starts and fails, then the network turns cheap.
+        o = Owner(); p = make(o)
+        await p.request(.libreoffice)
+        o.startAttempt(); o.finish(valid: false)
+        o.constrained = false; await p.tick(); await p.tick()
+        check("SR69e", "load, conversion started and failed, cheap ticks → still one attempt", o.attempts == 1 && p.pendingApps.isEmpty)
+        // A stale tick decision cannot start a second attempt: the owner checks the stamp itself.
+        o = Owner(); p = make(o)
+        await p.request(.libreoffice)
+        o.startAttempt(); o.finish(valid: false)          // between the snapshot and the start
+        let started = await p.hooks.startIfNoAttempt(.libreoffice, 0)
+        check("SR69f", "the owner refuses a start whose stamp is stale", !started && o.attempts == 1)
+        o = Owner(); p = make(o)
+        await p.request(.libreoffice)
+        o.valid = true; await p.tick()
+        check("SR69g", "the app becomes valid → the pending request is dropped, nothing starts", o.attempts == 0 && p.pendingApps.isEmpty)
+        o = Owner(); o.valid = true; p = make(o)
+        await p.request(.libreoffice)
+        check("SR69h", "a valid app is never marked pending", p.pendingApps.isEmpty && o.attempts == 0)
+    }
+
+    // MARK: the executor's result and the shells (§33.3, §33.4; implementation review r1, point 7)
+
+    func entry() async {
+        print("\n— entry")
+        let w = FakeRequirementWorld()
+        w.usable = ["python", "fonts", "chrome-headless-shell"]
+        guard let skill = SkillsRegistry.skill(named: "pdf") else { check("SR110", "the bundled pdf skill is found", false); return }
+        let base = ToolExecutor.skillBody(skill)
+        let ready = await ToolExecutor.loadSkillOutput(name: "pdf", table: mac, env: w.env(table: mac))
+        check("SR110", "the skill tool's result is byte-identical when everything is usable, and nothing is asked",
+              ready == base && w.requests.isEmpty && w.statusCalls == 0)
+        let x = FakeRequirementWorld()
+        x.usable = ["fonts", "chrome-headless-shell"]
+        x.firstAnswer["python"] = PackOwner.Answer(state: .installing, pack: "python", startedNow: true)
+        x.script["python"] = [PackOwner.Answer(state: .ready, pack: "python")]
+        let one = await ToolExecutor.loadSkillOutput(name: "pdf", table: mac, env: x.env(table: mac))
+        let first = one.components(separatedBy: "\n").first ?? ""
+        check("SR111", "one install → exactly one line before the unchanged result (no blank line)",
+              first.hasPrefix("Briglia: installed ") && one == first + "\n" + base, String(one.prefix(200)))
+        let c = FakeRequirementWorld()
+        c.firstAnswer["ffmpeg"] = PackOwner.Answer(state: .installing, pack: "ffmpeg", startedNow: true)
+        c.script["ffmpeg"] = [PackOwner.Answer(state: .ready, pack: "ffmpeg")]
+        var env = c.env(table: linux)
+        env.missingComponents = { $0 == "ffmpeg" ? ["fonts"] : [] }
+        let comp = await R.prepare(reqs("[ffmpeg]", linux), env: env)
+        check("SR112", "the clause names what was installed (the fonts), not the system's ffmpeg",
+              comp?.contains(linux.pin("fonts")?.names["en"] ?? "fonts") == true && comp?.contains(linux.pin("ffmpeg")?.names["en"] ?? "?") == false, comp ?? "nil")
+        let shellEnv = (try? BackgroundProcessRegistry.shellEnvironmentForSelftest()) ?? [:]
+        check("SR113", "the real shell builder (main agent, subagents, watchers) exports BRIGLIA_BIN",
+              shellEnv["BRIGLIA_BIN"] == PackInstaller.selfPath, shellEnv["BRIGLIA_BIN"] ?? "nil")
+        check("SR114", "the real shell builder drops the stale inherited fonts variable (no fonts pack here)",
+              shellEnv["BRIGLIA_FONTS_DIR"] == nil && ProcessInfo.processInfo.environment["BRIGLIA_FONTS_DIR"] != nil)
+        profileRouting()
+    }
+
+    /// A non-default profile end to end (§33.4): `__html-pdf` started the way
+    /// a skill script starts it ("$BRIGLIA_BIN", BRIGLIA_PROFILE inherited)
+    /// asks THAT profile's assistant socket, never the default one.
+    func profileRouting() {
+        let fm = FileManager.default
+        let root = "/tmp/srp-" + String(UUID().uuidString.prefix(8))      // short: socket paths are limited
+        defer { try? fm.removeItem(atPath: root) }
+        var env: [String: String] = ["HOME": root + "/h", "CFFIXED_USER_HOME": root + "/h", "XDG_CONFIG_HOME": root + "/c", "XDG_DATA_HOME": root + "/d",
+                                     "TMPDIR": root + "/t/", "PATH": "/usr/bin:/bin", "BRIGLIA_EXPERIMENTAL_PROFILES": "1"]
+        for d in ["h", "c", "d", "t"] { try? fm.createDirectory(atPath: root + "/" + d, withIntermediateDirectories: true) }
+        // A real extra assistant, made the way a person makes one.
+        let add = Process()
+        add.executableURL = URL(fileURLWithPath: PackInstaller.selfPath)
+        add.arguments = ["profiles", "add", "work", "--name", "Work", "--home", root + "/h/w"]
+        add.environment = env
+        add.standardOutput = FileHandle.nullDevice
+        add.standardError = FileHandle.nullDevice
+        try? add.run()
+        add.waitUntilExit()
+        guard add.terminationStatus == 0 else { check("SETUP-SR115", "profiles add work", false, "exit \(add.terminationStatus)"); return }
+        let workSock = AssistantProfile.extraDataRoot("work", environment: env).appendingPathComponent("app-chat.sock").path
+        let defaultSock = root + "/d/briglia/app-chat.sock"
+        final class Counter: @unchecked Sendable { let lock = NSLock(); var hits: [String: Int] = [:] }
+        let counter = Counter()
+        var fds: [Int32] = []
+        for path in [workSock, defaultSock] {
+            try? fm.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+            unlink(path)
+            #if canImport(Glibc)
+            let fd = socket(AF_UNIX, Int32(SOCK_STREAM.rawValue), 0)
+            #else
+            let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+            #endif
+            var addr = sockaddr_un()
+            addr.sun_family = sa_family_t(AF_UNIX)
+            let bytes = path.utf8CString
+            guard bytes.count <= MemoryLayout.size(ofValue: addr.sun_path) else { check("SETUP-SR115", "socket path fits", false, path); return }
+            withUnsafeMutableBytes(of: &addr.sun_path) { dst in bytes.withUnsafeBytes { dst.copyBytes(from: $0) } }
+            let ok = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } } == 0
+            guard ok, listen(fd, 4) == 0 else { check("SETUP-SR115", "listener on \(path)", false); return }
+            fds.append(fd)
+            Thread.detachNewThread {
+                while true {
+                    let c = accept(fd, nil, nil)
+                    if c < 0 { return }
+                    counter.lock.lock(); counter.hits[path, default: 0] += 1; counter.lock.unlock()
+                    close(c)
+                }
+            }
+        }
+        defer { for fd in fds { close(fd) } }
+        let html = root + "/t/p.html"
+        try? Data("<!doctype html><meta charset=utf-8><p>profile</p>".utf8).write(to: URL(fileURLWithPath: html))
+        func run(profile: String?) -> Int32 {
+            var e = env
+            if let profile { e["BRIGLIA_PROFILE"] = profile }
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: PackInstaller.selfPath)
+            p.arguments = ["__html-pdf", html, root + "/t/o-\(profile ?? "default").pdf"]
+            p.environment = e
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            try? p.run()
+            p.waitUntilExit()
+            return p.terminationStatus
+        }
+        _ = run(profile: "work")
+        Thread.sleep(forTimeInterval: 0.3)
+        counter.lock.lock(); let afterWork = counter.hits; counter.lock.unlock()
+        _ = run(profile: nil)
+        Thread.sleep(forTimeInterval: 0.3)
+        counter.lock.lock(); let afterDefault = counter.hits; counter.lock.unlock()
+        check("SR115", "BRIGLIA_PROFILE=work: __html-pdf asks the work assistant's socket only",
+              (afterWork[workSock] ?? 0) >= 1 && (afterWork[defaultSock] ?? 0) == 0, "\(afterWork)")
+        check("SR116", "without it: the default assistant's socket only",
+              (afterDefault[defaultSock] ?? 0) >= 1 && (afterDefault[workSock] ?? 0) == (afterWork[workSock] ?? 0), "\(afterDefault)")
+        env.removeAll()
     }
 
     // MARK: doctor (§33.6)
@@ -446,10 +580,11 @@ final class SkillsRequiresHarness: @unchecked Sendable {
                                                       missingComponent: { _ in nil })
         check("SR76", "a genuinely missing ffprobe keeps the ffmpeg (Layer-1) row", gone.missing.map(\.name) == ["ffmpeg"], "\(gone.missing)")
         ToolchainService.requirementSkillsForTesting = skills
-        let linuxRows = R.rows(skills: [("video-edit", "[ffmpeg, fonts, python]")], table: linux, usable: { _ in false }, macAppValid: { _ in false })
-        check("SR74", "Linux ffmpeg is a distro row with the package-manager line", linuxRows.first { $0.id == "ffmpeg" }?.kind == "distro"
-              && ["package manager", "apt-get install", "dnf install", "pacman -S"].contains { linuxRows.first { $0.id == "ffmpeg" }?.install.contains($0) == true },
-              "\(linuxRows)")
+        let apt = R.rows(skills: [("video-edit", "[ffmpeg, fonts, python]")], table: linux, usable: { _ in false }, macAppValid: { _ in false }, manager: "apt-get")
+        let none = R.rows(skills: [("video-edit", "[ffmpeg, fonts, python]")], table: linux, usable: { _ in false }, macAppValid: { _ in false }, manager: nil)
+        check("SR74", "Linux ffmpeg is a distro row: the exact apt-get line, or the generic package-manager text without a manager",
+              apt.first { $0.id == "ffmpeg" }?.kind == "distro" && apt.first { $0.id == "ffmpeg" }?.install.contains("sudo apt-get install -y ffmpeg") == true
+                && none.first { $0.id == "ffmpeg" }?.install.contains("package manager") == true, "\(apt) / \(none)")
     }
 
     // MARK: setup callers

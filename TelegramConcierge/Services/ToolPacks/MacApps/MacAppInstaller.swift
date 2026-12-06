@@ -113,6 +113,23 @@ actor MacAppInstallOwner {
     typealias Announcer = @Sendable (String) async -> Void
     private var announcer: Announcer?
     private var inFlight: [MacAppID: Task<MacAppInstallResult, Never>] = [:]
+    /// Install attempts started per app (plan §33.3 item 4): a background
+    /// prefetch starts only if no attempt began since it was requested.
+    private var attempts: [MacAppID: Int] = [:]
+
+    /// The prefetch stamp of `app`: nil while an install runs (that install
+    /// serves the request), else the number of attempts so far.
+    func prefetchStamp(_ app: MacAppID) -> Int? {
+        inFlight[app] == nil ? attempts[app, default: 0] : nil
+    }
+
+    /// Starts a background install only when no attempt began since `stamp`
+    /// (checked and started in one actor step). Returns whether it started.
+    func ensureIfNoAttempt(since stamp: Int, _ app: MacAppID) async -> Bool {
+        guard inFlight[app] == nil, attempts[app, default: 0] == stamp else { return false }
+        _ = await ensure(app, reason: "prefetch")
+        return true
+    }
     /// Development builds only (selftests): the binary and environment of
     /// the supervisor child.
     private var childBinary: String?
@@ -128,9 +145,6 @@ actor MacAppInstallOwner {
     /// Starts (or joins) the install of `app` for a task that needs it.
     func ensure(_ app: MacAppID, reason: String) async -> MacAppInstallResult {
         #if os(macOS)
-        // Any start or join consumes a pending background prefetch of this
-        // app (plan §33.3 item 4): a failed attempt is never retried by it.
-        MacAppPrefetch.shared.consume(app)
         if let running = inFlight[app] { return await running.value }
         if let sel = MacAppDetector.cached(app).selected {
             return MacAppInstallResult(outcome: .alreadyPresent, app: app.rawValue, path: sel.bundle, version: sel.version)
@@ -160,6 +174,7 @@ actor MacAppInstallOwner {
             }
         }
         inFlight[app] = task
+        attempts[app, default: 0] += 1
         let r = await task.value
         inFlight[app] = nil
         DebugTelemetry.log(r.outcome == .failed ? .toolError : .toolStart, summary: "macapp install \(app.rawValue) (\(reason))",

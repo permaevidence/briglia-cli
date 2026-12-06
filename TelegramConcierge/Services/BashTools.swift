@@ -1666,6 +1666,12 @@ actor BackgroundProcessRegistry {
     /// the setsid trampoline, workdir validation, PATH augmentation,
     /// non-interactive env hints, and per-command secret injection. The
     /// process is NOT yet started.
+    /// The environment every agent shell gets (main agent, subagents,
+    /// watchers: this one builder), for the selftests.
+    static func shellEnvironmentForSelftest() throws -> [String: String] {
+        try buildProcess(command: "true", workdir: nil, perCommandEnv: [:]).environment ?? [:]
+    }
+
     private static func buildProcess(
         command: String, workdir: String?, perCommandEnv: [String: String]
     ) throws -> Process {

@@ -138,6 +138,9 @@ enum SkillRequirements {
         /// the network is cheap, never waits.
         var macAppPrefetch: (MacAppID) -> Void
         var macAppEnsure: @Sendable (MacAppID) async -> MacAppInstallResult
+        /// The private packs of `pack`'s closure that are not usable now (what
+        /// an install of `pack` will actually install).
+        var missingComponents: (String) -> [String] = { _ in [] }
         var now: () -> Date = { Date() }
         var sleep: (Double) async -> Void = { s in try? await Task.sleep(nanoseconds: UInt64(s * 1_000_000_000)) }
         var deadline: TimeInterval = 100
@@ -151,8 +154,16 @@ enum SkillRequirements {
                 request: { p, o in owner.request(p, pins: table.digest, origin: o) },
                 status: { p in owner.status(p) },
                 macAppValid: { a in MacAppDetector.cached(a).selected != nil },
-                macAppPrefetch: { a in MacAppPrefetch.shared.request(a) },
-                macAppEnsure: { a in await MacAppInstallOwner.shared.ensure(a, reason: "skill") })
+                macAppPrefetch: { a in Task.detached { await MacAppPrefetch.shared.request(a) } },
+                macAppEnsure: { a in await MacAppInstallOwner.shared.ensure(a, reason: "skill") },
+                missingComponents: { p in
+                    guard let platform = table.platform else { return [] }
+                    return ([p] + owner.closure(of: p).subtracting([p]).sorted()).filter { c in
+                        guard table.pin(c)?.platform(platform)?.provider == .private else { return false }
+                        if case .ok = PackStore.resolveClosure(c, table: table) { return false }
+                        return true
+                    }
+                })
         }
     }
 
@@ -178,6 +189,7 @@ enum SkillRequirements {
         var clauses: [String] = []
         var failures: [(order: Int, json: String)] = []
         var waiting: [(order: Int, pack: String)] = []
+        var components: [String: [String]] = [:]
         var appWaits: [(order: Int, app: MacAppID, box: Box)] = []
 
         func failureJSON(_ pack: String, _ a: PackOwner.Answer) -> String {
@@ -199,10 +211,13 @@ enum SkillRequirements {
                     }
                     continue
                 }
+                let missing = env.missingComponents(p)
                 let a = env.request(p, .explicit)
                 switch a.state {
                 case .ready: continue
-                case .installing: waiting.append((order, p))
+                case .installing:
+                    waiting.append((order, p))
+                    components[p] = missing
                 default: failures.append((order, failureJSON(p, a)))
                 }
             case .macApp(let app):
@@ -229,8 +244,12 @@ enum SkillRequirements {
                 switch a.state {
                 case .installing: still.append(w)
                 case .ready:
+                    // Name what was installed (Linux ffmpeg is the system's:
+                    // only its fonts may have been missing).
                     let secs = Int(env.now().timeIntervalSince(start).rounded())
-                    clauses.append("installed \(name(w.pack, t)) \(t.pin(w.pack)?.version ?? "") (\(secs) s)")
+                    let installed = (components[w.pack] ?? []).isEmpty ? [w.pack] : components[w.pack]!
+                    let what = installed.map { "\(name($0, t)) \(t.pin($0)?.version ?? "")" }.joined(separator: ", ")
+                    clauses.append("installed \(what) (\(secs) s)")
                 default: failures.append((w.order, failureJSON(w.pack, a)))
                 }
             }
@@ -262,11 +281,18 @@ enum SkillRequirements {
     }
 
     /// The live entry: the skill's raw `requires:` value, this build's pins.
-    static func prepareLive(rawRequires: String?, table: PackPinTable = PackPinTable.compiled) async -> String? {
+    static func prepareLive(rawRequires: String?, table: PackPinTable = PackPinTable.compiled, env: Env? = nil) async -> String? {
         guard table.platform != nil, let rawRequires else { return nil }
         let d = declared(raw: rawRequires, table: table)
         guard !d.requirements.isEmpty else { return nil }
-        return await prepare(d.requirements, env: .live(table: table))
+        return await prepare(d.requirements, env: env ?? .live(table: table))
+    }
+
+    /// The skill result with the requirement line (§33.3 item 6): exactly
+    /// one line before the unchanged result, or the result unchanged.
+    static func compose(line: String?, result: String) -> String {
+        guard let line else { return result }
+        return line + "\n" + result
     }
 
     // MARK: doctor rows (§33.6)
@@ -284,7 +310,8 @@ enum SkillRequirements {
     /// One row per distinct requirement of `skills` (the strongest scope wins:
     /// load before render before on-use).
     static func rows(skills: [(name: String, raw: String?)], table: PackPinTable,
-                     usable: (String) -> Bool, macAppValid: (MacAppID) -> Bool) -> [Row] {
+                     usable: (String) -> Bool, macAppValid: (MacAppID) -> Bool,
+                     manager: String? = LinuxPackageMap.detectManager()) -> [Row] {
         var order: [String] = []
         var byKey: [String: Row] = [:]
         func rank(_ s: Scope) -> Int { s == .load ? 0 : (s == .render ? 1 : 2) }
@@ -311,7 +338,7 @@ enum SkillRequirements {
                     row.present = usable(p)
                     if distro {
                         let tools = table.platform.flatMap { table.pin(p)?.platform($0) }?.distroBinaries ?? [p]
-                        row.install = PackFailureReport.distroMissing(p, tools: tools).userAction ?? "this computer's package manager"
+                        row.install = PackFailureReport.distroMissing(p, tools: tools, manager: manager).userAction ?? "this computer's package manager"
                     } else {
                         row.install = "briglia-toolchain install \(p)"
                     }

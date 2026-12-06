@@ -2437,7 +2437,14 @@ actor ToolExecutor {
               !name.isEmpty else {
             return "{\"error\": \"skill_name is required\"}"
         }
+        return await Self.loadSkillOutput(name: name)
+    }
 
+    /// The `skill` tool's result for `name` (toolchain plan §33.3): the skill
+    /// body as before, with at most one requirement line first. `env` and
+    /// `table` are the selftest's (nil = this build's live pack owner).
+    static func loadSkillOutput(name: String, table: PackPinTable = PackPinTable.compiled,
+                                env: SkillRequirements.Env? = nil) async -> String {
         guard let skill = SkillsRegistry.skill(named: name) else {
             let available = SkillsRegistry.allSkills().map { $0.name }
             let availableList = available.isEmpty
@@ -2445,7 +2452,16 @@ actor ToolExecutor {
                 : available.joined(separator: ", ")
             return "{\"error\": \"Skill '\(name)' not found. Available: \(availableList)\"}"
         }
+        let result = skillBody(skill)
+        // The skill's declared tools: nothing to report (everything usable)
+        // leaves the result byte-identical; otherwise one line comes first.
+        // No model request is made.
+        let line = await SkillRequirements.prepareLive(rawRequires: skill.requiresRaw, table: table, env: env)
+        return SkillRequirements.compose(line: line, result: result)
+    }
 
+    /// The skill's text as the `skill` tool has always returned it.
+    static func skillBody(_ skill: SkillsRegistry.Skill) -> String {
         // Match Claude Code's skill-loading contract so agentskills.io skills
         // imported from the wider ecosystem work unchanged:
         //   1. Substitute ${CLAUDE_SKILL_DIR} with the real absolute path.
@@ -2474,12 +2490,6 @@ actor ToolExecutor {
                 lines.append("- `\(asset.path)`")
             }
             result += lines.joined(separator: "\n")
-        }
-        // Toolchain plan §33.3: the skill's declared tools. Nothing to report
-        // (everything usable) leaves the result byte-identical; otherwise one
-        // line comes first. No model request is made.
-        if let line = await SkillRequirements.prepareLive(rawRequires: skill.requiresRaw) {
-            result = line + "\n\n" + result
         }
         return result
     }
