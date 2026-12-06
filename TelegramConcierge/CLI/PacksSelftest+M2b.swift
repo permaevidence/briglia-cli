@@ -385,10 +385,15 @@ extension PacksHarness {
                       { if case .keptOld(let f) = k { return f.contains("foo==1.2") && f.contains("nowheel_x==1.0") && !f.contains("zbumper==1.0") }; return false }()
                       && notices.count == 1, "\(k) \(notices)")
                 // The hold never blocks recovery when the environment's Python is gone.
+                var gone = false
                 if let base = withDataRoot(child, { PythonUserEnv.current()?.info.base }) {
                     // The payload goes but the use lock and marker stay (a removal interrupted after the payload).
-                    PacksFixture.forceRemove(PackStorePaths.genDir(base.pin, base.generation).appendingPathComponent("python/bin"))
+                    let pyDir = PackStorePaths.genDir(base.pin, base.generation).appendingPathComponent("python")
+                    chmod(pyDir.path, 0o755)          // the payload is read-only (Linux enforces it for the owner too)
+                    PacksFixture.forceRemove(pyDir.appendingPathComponent("bin"))
+                    gone = RuntimeFS.kind(pyDir.appendingPathComponent("bin/python3.14").path) == .absent
                 }
+                if !gone { setupFailed("m2b python env changes", "could not remove the old base's interpreter") }
                 let c = try runTool(py, ["hi"])
                 let pp = try runTool(pip, ["install", "zed"])
                 check("TV47", "an old base whose lock file survives but whose interpreter is gone is not admitted: python3 runs Briglia's Python with a note, pip exits 75",
