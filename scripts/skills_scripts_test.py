@@ -123,6 +123,35 @@ if os.environ.get("T_SIGNAL_IN_COPY"):
             f.write(data[len(data) // 2:])
         return dst
     _sh.copyfile = _half_copy
+if os.environ.get("T_FAIL_LSTAT"):
+    # An inspection that fails right after a rename: "aside" fails every look
+    # at a set-aside file; "staged" fails the second look at a staged output.
+    import os as _o7
+    _real_lstat7, _c7 = _o7.lstat, {"n": 0}
+    def _hooked_lstat7(path, *a, **k):
+        sp, mode = str(path), os.environ["T_FAIL_LSTAT"]
+        if mode == "aside" and "/previous/" in sp:
+            raise PermissionError(13, "injected", sp)
+        if mode == "dest" and ".briglia-doc-" not in sp and sp.endswith("/t.pdf"):
+            _c7["dest"] = _c7.get("dest", 0) + 1
+            if _c7["dest"] == 2:                    # the look just before t.pdf would be replaced
+                raise PermissionError(13, "injected", sp)
+        if mode == "placed" and ".briglia-doc-" not in sp and sp in _placed7 and not _c7.get("fired"):
+            _c7["fired"] = True
+            raise PermissionError(13, "injected", sp)
+        if mode == "staged" and ".briglia-doc-" in sp and "/previous/" not in sp and sp.endswith((".png", ".pdf")):
+            _c7["n"] += 1
+            if _c7["n"] == 2:
+                raise PermissionError(13, "injected", sp)
+        return _real_lstat7(path, *a, **k)
+    _o7.lstat = _hooked_lstat7
+    _placed7, _real_replace7 = set(), _o7.replace
+    def _hooked_replace7(src, dst, *a, **k):
+        out = _real_replace7(src, dst, *a, **k)
+        if ".briglia-doc-" in str(src) and ".briglia-doc-" not in str(dst):
+            _placed7.add(str(dst))                 # a file just moved into the output folder
+        return out
+    _o7.replace = _hooked_replace7
 if os.environ.get("T_SIGNAL_AFTER_RESTORE"):
     # SIGTERM right after stop_on_signal() gives TERM back its previous handler.
     import signal as _sg6
@@ -457,7 +486,7 @@ def doc_tests(w):
         rc, so, se, calls = w.run(rd, [os.path.join(w.tmp, f"t.{skill}"), "--out-dir", qa7, "--keep-pdf"],
                                   env_extra={"T_FOLDER_AT_ASIDE": "1"})
         a = jload(so)
-        kept = re.findall(r"is kept as (\S+?)(?:;|$)", a.get("detail", ""))
+        kept = [k.get("kept_as") for k in a.get("kept", []) if k.get("file") == "t.pdf"]
         check("RD13b", "an earlier PDF that cannot be put back is kept and named (output_failed), the folder untouched",
               rc == 1 and a.get("error") == "output_failed" and os.path.isdir(os.path.join(qa7, "t.pdf"))
               and len(kept) == 1 and os.path.isfile(kept[0]) and open(kept[0], "rb").read() == b"PREVIOUS PDF", (rc, so[-400:]))
@@ -479,6 +508,35 @@ def doc_tests(w):
         left = sorted(os.listdir(qa10)) if os.path.isdir(qa10) else []
         check("RD17", "a 251-byte kept-PDF name is replaced on a second run (no name-too-long backup)",
               r1[0] == 0 and r2[0] == 0 and stem + ".pdf" in left and not [n for n in left if n.startswith(".briglia-doc-")], (r1[0], r2[0], r2[1][-300:]))
+        # An inspection failing right after a rename (of an earlier file, or of a staged output): all earlier files back.
+        for mode, cid in (("aside", "RD19"), ("staged", "RD20")):
+            qd = os.path.join(w.tmp, f"inspect-{mode}")
+            os.makedirs(qd, exist_ok=True)
+            for n, data in (("t.pdf", b"PREVIOUS PDF"), ("page-1.png", b"PREVIOUS PAGE")):
+                with open(os.path.join(qd, n), "wb") as f:
+                    f.write(data)
+            rc, so, se, calls = w.run(rd, [os.path.join(w.tmp, f"t.{skill}"), "--out-dir", qd, "--keep-pdf"], env_extra={"T_FAIL_LSTAT": mode})
+            left = sorted(os.listdir(qd))
+            check(cid, f"a failed look after a rename ({mode}) → output_failed, the earlier PDF and page back with their bytes, nothing else left",
+                  rc == 1 and jload(so).get("error") == "output_failed" and left == ["page-1.png", "t.pdf"]
+                  and open(os.path.join(qd, "t.pdf"), "rb").read() == b"PREVIOUS PDF"
+                  and open(os.path.join(qd, "page-1.png"), "rb").read() == b"PREVIOUS PAGE", (rc, so[-300:], left))
+        # Any look at a file right after it moved in fails: publication needs none (identities are taken before).
+        qp = os.path.join(w.tmp, "inspect-placed")
+        rc, so, se, calls = w.run(rd, [os.path.join(w.tmp, f"t.{skill}"), "--out-dir", qp, "--keep-pdf", "--sheet"], env_extra={"T_FAIL_LSTAT": "placed"})
+        left = sorted(os.listdir(qp)) if os.path.isdir(qp) else []
+        check("RD21", "publication never looks at a file after moving it in (a failing look there changes nothing): all published",
+              rc == 0 and left == ["contact_sheet.png", "page-1.png", "t.pdf"], (rc, so[-300:], left))
+        # A failed look at an existing destination is an error, never "nothing there".
+        qe = os.path.join(w.tmp, "inspect-dest")
+        os.makedirs(qe, exist_ok=True)
+        with open(os.path.join(qe, "t.pdf"), "wb") as f:
+            f.write(b"PREVIOUS PDF")
+        rc, so, se, calls = w.run(rd, [os.path.join(w.tmp, f"t.{skill}"), "--out-dir", qe, "--keep-pdf"], env_extra={"T_FAIL_LSTAT": "dest"})
+        left = sorted(os.listdir(qe))
+        check("RD22", "a failed look at the earlier t.pdf → output_failed, the earlier PDF untouched, nothing else left",
+              rc == 1 and jload(so).get("error") == "output_failed" and left == ["t.pdf"]
+              and open(os.path.join(qe, "t.pdf"), "rb").read() == b"PREVIOUS PDF", (rc, so[-300:], left))
         # Two renders into one folder at once: one complete result, never a mix.
         qa8 = os.path.join(w.tmp, "pubrace")
         two = os.path.join(w.tmp, "two-boxes.pdf")

@@ -21,7 +21,6 @@ import os
 import shutil
 import sys
 import signal
-import tempfile
 import uuid
 from pathlib import Path
 
@@ -364,22 +363,25 @@ def main() -> int:
         with stop_on_signal():
             try:
                 stage.mkdir()
-                with tempfile.TemporaryDirectory(prefix="briglia-doc-pages-") as tmp:
-                    pdf = Path(tmp) / (doc.stem + ".pdf")
-                    code, answer = office_convert(doc, pdf, "pdf")
-                    if not answer.get("ok") or not pdf.is_file():
-                        if answer.get("ok"):
-                            answer = {"ok": False, "error": "conversion_failed", "detail": "the converter reported success but wrote no PDF"}
-                        print(json.dumps(answer))
-                        return code or 1
-                    engine = f"{answer.get('engine', 'libreoffice')} {answer.get('engine_version', '')}".strip()
-                    if args.keep_pdf:
-                        shutil.copyfile(pdf, stage / pdf.name)
-                    try:
-                        staged_pages = render_pages(pdf, stage, args.dpi)
-                    except PageRenderError as error:
-                        print(f"error: {error}", file=sys.stderr)
-                        return 1
+                # The intermediate PDF lives in the run's folder too, so the one
+                # cleanup below (signals held) removes it on every exit.
+                convert_dir = stage / "convert"
+                convert_dir.mkdir()
+                pdf = convert_dir / (doc.stem + ".pdf")
+                code, answer = office_convert(doc, pdf, "pdf")
+                if not answer.get("ok") or not pdf.is_file():
+                    if answer.get("ok"):
+                        answer = {"ok": False, "error": "conversion_failed", "detail": "the converter reported success but wrote no PDF"}
+                    print(json.dumps(answer))
+                    return code or 1
+                engine = f"{answer.get('engine', 'libreoffice')} {answer.get('engine_version', '')}".strip()
+                if args.keep_pdf:
+                    shutil.copyfile(pdf, stage / pdf.name)
+                try:
+                    staged_pages = render_pages(pdf, stage, args.dpi)
+                except PageRenderError as error:
+                    print(f"error: {error}", file=sys.stderr)
+                    return 1
                 result = None
                 if args.sheet is not None:
                     sheet_dir = stage / "sheet"
@@ -403,8 +405,12 @@ def main() -> int:
         print(json.dumps({"ok": False, "error": "cancelled", "detail": f"stopped by signal {stop.signum}"}))
         return 128 + stop.signum
     except OSError as error:
-        keep_previous = getattr(error, "kept", None) is not None
-        print(json.dumps({"ok": False, "error": "output_failed", "detail": str(error)[-800:]}))
+        kept = getattr(error, "kept", None) or []
+        keep_previous = bool(kept)
+        answer = {"ok": False, "error": "output_failed", "detail": str(getattr(error, "reason", error))[-500:]}
+        if kept:                                # every earlier file not put back, and where it is now
+            answer["kept"] = [{"file": name, "kept_as": path} for name, path in kept]
+        print(json.dumps(answer))
         return 1
     finally:
         signal.pthread_sigmask(signal.SIG_BLOCK, held)
@@ -447,33 +453,51 @@ def _lock_folder(folder):
 
 
 class PublishFailed(OSError):
-    """Publication failed; `kept` names the folder holding earlier files that
-    could not be put back (None when everything was restored)."""
+    """Publication failed. `reason` is the underlying error; `kept` lists
+    (original name, path now) for every earlier file that could not be put
+    back (empty when everything was restored)."""
 
-    def __init__(self, message, kept=None):
-        super().__init__(message)
-        self.kept = kept
+    def __init__(self, reason, kept=()):
+        super().__init__(str(reason))
+        self.reason = reason
+        self.kept = list(kept)
+
+
+def _real_dir(path):
+    """A folder itself (not a link to one); never follows links or raises
+    for a missing path."""
+    import stat
+
+    try:
+        return stat.S_ISDIR(os.lstat(path).st_mode)
+    except FileNotFoundError:
+        return False
 
 
 def _publish(moves, out_dir, stage):
     """Moves the staged outputs into `out_dir` as one unit. The folder's
     earlier page images and the files being replaced are first set aside in
-    the stage (short numbered names) and put back if any move fails; a file
-    this run placed is removed only if it is still that file. A destination
-    that is (or becomes) a folder is never moved or replaced."""
+    the stage (short numbered names) and put back if any step fails. Every
+    rename is recorded the moment it succeeds, before anything is inspected,
+    and a staged file's identity is taken before it moves: rollback removes
+    only what this run placed, and an earlier file is never left unrecorded.
+    A destination that is (or becomes) a folder is never moved or replaced."""
     for _src, dst in moves:
-        if dst.is_dir() and not dst.is_symlink():
+        if _real_dir(dst):
             raise PublishFailed(f"{dst} is a folder; nothing was published")
     aside = stage / "previous"
     aside.mkdir()
     targets = {dst for _src, dst in moves}
-    done = []                                  # (path, its set-aside copy or None, identity of the file placed or None)
+    done = []                                  # [path, its set-aside copy or None, identity of the file placed or None]
 
     def set_aside(path):
         keep = aside / str(len(done))
         os.replace(path, keep)
-        if keep.is_dir() and not keep.is_symlink():    # a folder appeared meanwhile: it goes back untouched
+        entry = [path, keep, None]
+        done.append(entry)                     # recorded before anything can fail
+        if _real_dir(keep):                    # a folder appeared meanwhile: it goes back untouched
             os.replace(keep, path)
+            entry[1] = None
             raise PublishFailed(f"{path} is a folder; nothing was published")
         return keep
 
@@ -481,21 +505,31 @@ def _publish(moves, out_dir, stage):
         # The folder's earlier page images go too (another page count may
         # have used other names); they come back if publication fails.
         for old in sorted(out_dir.glob("page-*.png")):
-            if old not in targets and not (old.is_dir() and not old.is_symlink()):
-                done.append((old, set_aside(old), None))
+            if old not in targets and not _real_dir(old):
+                set_aside(old)
         for src, dst in moves:
-            keep = set_aside(dst) if os.path.lexists(dst) else None
-            done.append((dst, keep, None))
+            st = os.lstat(src)                 # the identity the placed file will have
+            try:
+                os.lstat(dst)                      # a failed look is an error, never "nothing there"
+                taken = True
+            except FileNotFoundError:
+                taken = False
+            if taken:
+                set_aside(dst)
+            else:
+                done.append([dst, None, None])
+            done[-1][2] = (st.st_dev, st.st_ino)
             os.replace(src, dst)
-            st = os.lstat(dst)
-            done[-1] = (dst, keep, (st.st_dev, st.st_ino))
     except OSError as error:
         unrestored = []
         for path, keep, placed in reversed(done):
             try:
                 if placed is not None:
-                    st = os.lstat(path)
-                    if (st.st_dev, st.st_ino) == placed:
+                    try:
+                        st = os.lstat(path)
+                    except FileNotFoundError:
+                        st = None
+                    if st is not None and (st.st_dev, st.st_ino) == placed:
                         os.unlink(path)
                 if keep is not None:
                     if os.path.lexists(path):
@@ -503,9 +537,9 @@ def _publish(moves, out_dir, stage):
                     os.replace(keep, path)
             except OSError:
                 if keep is not None and os.path.lexists(keep):
-                    unrestored.append(f"{path.name} is kept as {keep}")
+                    unrestored.append((path.name, str(keep)))
         if unrestored:
-            raise PublishFailed(f"{error}; earlier files could not be put back: " + "; ".join(unrestored), kept=aside) from error
+            raise PublishFailed(error, kept=unrestored) from error
         raise
 
 if __name__ == "__main__":
