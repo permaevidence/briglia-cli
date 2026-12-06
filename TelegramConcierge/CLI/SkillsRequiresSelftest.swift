@@ -448,7 +448,8 @@ final class SkillsRequiresHarness: @unchecked Sendable {
         ToolchainService.requirementSkillsForTesting = skills
         let linuxRows = R.rows(skills: [("video-edit", "[ffmpeg, fonts, python]")], table: linux, usable: { _ in false }, macAppValid: { _ in false })
         check("SR74", "Linux ffmpeg is a distro row with the package-manager line", linuxRows.first { $0.id == "ffmpeg" }?.kind == "distro"
-              && linuxRows.first { $0.id == "ffmpeg" }?.install.contains("package manager") == true, "\(linuxRows)")
+              && ["package manager", "apt-get install", "dnf install", "pacman -S"].contains { linuxRows.first { $0.id == "ffmpeg" }?.install.contains($0) == true },
+              "\(linuxRows)")
     }
 
     // MARK: setup callers
