@@ -69,6 +69,14 @@ extension PacksHarness {
         if [ -z "$iso" ] && [ -n "${PIP_REQUIREMENT-}" ]; then
           for q in $(grep -v '^#' "$PIP_REQUIREMENT" | sed 's/[=<>].*//; s/^editable://'); do rm -rf "$here/lib/python3.14/site-packages/$q"-*.dist-info; done
         fi
+        # Like pip 26.3: --isolated still reads PIP_CONFIG_FILE (else the user's pip.conf); a `requirement = FILE` there adds its names.
+        conf="${PIP_CONFIG_FILE-}"; [ -z "$conf" ] && conf="$HOME/.config/pip/pip.conf"     # pip's user file when unset
+        if [ "$conf" != "/dev/null" ] && [ -f "$conf" ]; then
+          cf=$(sed -n 's/^requirement *= *//p' "$conf" | head -n 1)
+          if [ -n "$cf" ] && [ -f "$cf" ]; then
+            for q in $(grep -v '^#' "$cf" | sed 's/[=<>].*//; s/^editable://'); do rm -rf "$here/lib/python3.14/site-packages/$q"-*.dist-info; done
+          fi
+        fi
         for a in "$@"; do case "$a" in -*) ;; *) rm -rf "$here/lib/python3.14/site-packages/$a"-*.dist-info
           # zlockun leaves the packages unlistable after its removal (M2b round 13).
           [ "$a" = "zlockun" ] && chmod 311 "$here/lib/python3.14/site-packages";; esac; done

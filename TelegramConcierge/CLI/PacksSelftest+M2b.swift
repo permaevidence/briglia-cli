@@ -933,6 +933,35 @@ extension PacksHarness {
                           && names95.contains("keepme")
                           && now95?.info.base == PythonPack.readySelection(table)?.gen, "\(r95) \(names95)")
                 }
+                // Round 16b (final review): a requirement in pip's configuration file never widens the cleanup.
+                var fx12 = try pythonPin(server: s)
+                fx12.pin.version = "3.14.22"
+                use([fx12.pin])
+                _ = try install(PythonPack.id)
+                // Never the person's real pip.conf: on a Mac the selftest's home must be a scratch one.
+                var scratchHome = true
+                #if os(macOS)
+                if let pw = getpwuid(getuid()), NSHomeDirectory() == String(cString: pw.pointee.pw_dir) { scratchHome = false }
+                #endif
+                if !scratchHome { setupFailed("m2b python env changes", "TV97 needs a scratch home (HOME/CFFIXED_USER_HOME)") }
+                if scratchHome, let cur = withDataRoot(child, { PythonUserEnv.current() }) {
+                    try distInfo(cur.dir, "keepme2", "1.0")
+                    try distInfo(cur.dir, "cfgpkg", "1.0", direct: #"{"url":"file:///w/cfgpkg-v2","dir_info":{}}"#)
+                    let cfReq = group.appendingPathComponent("config-requirements.txt")
+                    try Data("keepme2==1.0\n".utf8).write(to: cfReq)
+                    // The user's own pip.conf (HOME is the selftest's scratch home).
+                    let confDir = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".config/pip", isDirectory: true)
+                    try FileManager.default.createDirectory(at: confDir, withIntermediateDirectories: true)
+                    let conf = confDir.appendingPathComponent("pip.conf")
+                    try Data("[global]\nrequirement = \(cfReq.path)\n".utf8).write(to: conf)
+                    let r97 = withDataRoot(child) { PythonUserEnv.rebuild(table: table, force: true, acceptMissing: true) }
+                    try? FileManager.default.removeItem(at: conf)
+                    let now97 = withDataRoot(child) { PythonUserEnv.current() }
+                    let names97: [String] = now97.flatMap { e in (try? PythonUserEnv.listing(e.dir, python: e.python).get())?.names } ?? ["?"]
+                    check("TV97", "a requirement in the user's pip configuration file never widens the cleanup: the mismatched cfgpkg is removed, keepme2 stays",
+                          { if case .switchedWithout(let f) = r97 { return f.contains("cfgpkg @ file:///w/cfgpkg-v2") && !f.contains("keepme2==1.0") }; return false }()
+                          && names97.contains("keepme2") && !names97.contains("cfgpkg"), "\(r97) \(names97)")
+                }
                 // One-at-a-time installs that undo each other are not a success.
                 var fx4 = try pythonPin(server: s)
                 fx4.pin.version = "3.14.13"
