@@ -206,6 +206,30 @@ extension PacksHarness {
                 holding?.release()
                 check("TV52", "`remove python --old` while a rebuild holds the environment lock fails (busy_in_use) instead of reporting nothing to remove",
                       holding != nil && code != 0 && lines.contains { $0.contains("busy_in_use") } && !lines.contains { $0.contains("No old versions") }, "\(lines)")
+                // Round 5: the handled states are saved before anything is applied; when they cannot be, nothing is.
+                let e1 = first
+                let cur = withDataRoot(child) { PythonUserEnv.current() }
+                try distInfo(e1?.dir, "lim", "1.0")
+                var n5: [String] = []
+                let savedLimit = PythonUserEnv.stateMaxBytes
+                PythonUserEnv.stateMaxBytes = 100
+                let big = withDataRoot(child) { PythonUserEnv.syncLate(notify: { n5.append($0) }) }
+                PythonUserEnv.stateMaxBytes = savedLimit
+                let afterBig = cur.map { PythonUserEnv.userLayer($0.dir) } ?? []
+                if let c = cur { chmod(c.dir.path, 0o555) }
+                let ro = withDataRoot(child) { PythonUserEnv.syncLate(notify: { n5.append($0) }) }
+                if let c = cur { chmod(c.dir.path, 0o755) }
+                let afterRo = cur.map { PythonUserEnv.userLayer($0.dir) } ?? []
+                check("TV60", "late changes whose state cannot be saved (over the size limit, or a write error) are not applied, and say so",
+                      { if case .stateUnsaved = big { return true }; return false }() && { if case .stateUnsaved = ro { return true }; return false }()
+                      && !afterBig.contains("lim==1.0") && !afterRo.contains("lim==1.0") && n5.count == 2, "\(big) \(ro) \(afterRo) \(n5)")
+                let ok = withDataRoot(child) { PythonUserEnv.syncLate() }
+                try distInfo(cur?.dir, "lim", "3.0")                    // the user's own newer install here
+                if let sp = cur.flatMap({ PythonUserEnv.sitePackages($0.dir) }) { PacksFixture.forceRemove(sp.appendingPathComponent("lim-1.0.dist-info")) }
+                let again2 = withDataRoot(child) { PythonUserEnv.syncLate() }
+                let final = cur.map { PythonUserEnv.userLayer($0.dir) } ?? []
+                check("TV60b", "once saved, the change is applied once and never replayed over the user's later install",
+                      ok == .applied(["lim==1.0"]) && again2 == .none && final.contains("lim==3.0"), "\(ok) \(again2) \(final)")
             }
         }
     }
