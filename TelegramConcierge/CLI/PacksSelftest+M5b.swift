@@ -590,21 +590,21 @@ extension PacksHarness {
             + "stat -c %a \"$prof/user/registrymodifications.xcu\" > \"\(xcuCopy.path).mode\" 2>/dev/null || stat -f %Lp \"$prof/user/registrymodifications.xcu\" > \"\(xcuCopy.path).mode\"; "
         let withProfile = OfficeConvert.runOne(try fakeEngine(profileProbe + Self.goodBody), source: src,
                                                output: outDir.appendingPathComponent("prof.pdf"), format: "pdf", cancel: cancel)
-        let seen = (try? String(contentsOf: xcuCopy, encoding: .utf8)) ?? ""
-        let mode = ((try? String(contentsOf: URL(fileURLWithPath: xcuCopy.path + ".mode"), encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        func has(_ path: String, _ name: String, _ value: String) -> Bool {
-            seen.contains("<item oor:path=\"\(path)\"><prop oor:name=\"\(name)\" oor:op=\"fuse\">\(value.isEmpty ? "<value/>" : "<value>\(value)</value>")</prop></item>")
+        let xcuSeen = (try? String(contentsOf: xcuCopy, encoding: .utf8)) ?? ""
+        let xcuMode = ((try? String(contentsOf: URL(fileURLWithPath: xcuCopy.path + ".mode"), encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        func xcuHas(_ path: String, _ name: String, _ value: String) -> Bool {
+            xcuSeen.contains("<item oor:path=\"\(path)\"><prop oor:name=\"\(name)\" oor:op=\"fuse\">\(value.isEmpty ? "<value/>" : "<value>\(value)</value>")</prop></item>")
         }
         check("TO58", "every conversion profile carries the network-off, macro-off settings (0600) before LibreOffice starts; the result says links are not fetched",
-              withProfile.ok && mode == "600"
-              && has("/org.openoffice.Inet/Settings", "ooInetProxyType", "1") && has("/org.openoffice.Inet/Settings", "ooInetHTTPProxyName", "127.0.0.1")
-              && has("/org.openoffice.Inet/Settings", "ooInetHTTPProxyPort", "9") && has("/org.openoffice.Inet/Settings", "ooInetHTTPSProxyName", "127.0.0.1")
-              && has("/org.openoffice.Inet/Settings", "ooInetHTTPSProxyPort", "9") && has("/org.openoffice.Inet/Settings", "ooInetNoProxy", "")
-              && has("/org.openoffice.Office.Common/Security/Scripting", "BlockUntrustedRefererLinks", "true")
-              && has("/org.openoffice.Office.Common/Security/Scripting", "DisableMacrosExecution", "true")
-              && has("/org.openoffice.Office.Common/Security/Scripting", "DisableActiveContent", "true")
-              && has("/org.openoffice.Office.Writer/Content/Update", "Link", "2") && has("/org.openoffice.Office.Calc/Content/Update", "Link", "1")
-              && withProfile.limitations?.contains { $0.contains("not fetched") } == true, "mode \(mode) \(seen.prefix(400)) \(withProfile)")
+              withProfile.ok && xcuMode == "600"
+              && xcuHas("/org.openoffice.Inet/Settings", "ooInetProxyType", "1") && xcuHas("/org.openoffice.Inet/Settings", "ooInetHTTPProxyName", "127.0.0.1")
+              && xcuHas("/org.openoffice.Inet/Settings", "ooInetHTTPProxyPort", "9") && xcuHas("/org.openoffice.Inet/Settings", "ooInetHTTPSProxyName", "127.0.0.1")
+              && xcuHas("/org.openoffice.Inet/Settings", "ooInetHTTPSProxyPort", "9") && xcuHas("/org.openoffice.Inet/Settings", "ooInetNoProxy", "")
+              && xcuHas("/org.openoffice.Office.Common/Security/Scripting", "BlockUntrustedRefererLinks", "true")
+              && xcuHas("/org.openoffice.Office.Common/Security/Scripting", "DisableMacrosExecution", "true")
+              && xcuHas("/org.openoffice.Office.Common/Security/Scripting", "DisableActiveContent", "true")
+              && xcuHas("/org.openoffice.Office.Writer/Content/Update", "Link", "2") && xcuHas("/org.openoffice.Office.Calc/Content/Update", "Link", "1")
+              && withProfile.limitations?.contains { $0.contains("not fetched") } == true, "mode \(xcuMode) \(xcuSeen.prefix(400)) \(withProfile)")
         #if os(Linux)
         OfficeStatus.register()
         let doc = PackStatusText.doctorLines(table: PackPinTable.compiled)

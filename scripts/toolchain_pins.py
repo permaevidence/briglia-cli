@@ -1460,6 +1460,81 @@ def self_test():
     probs = validate(lo2, True)
     check("an unrecorded GPG check or unconfirmed addresses fail validation",
           any("GPG" in p for p in probs) and any("addresses" in p for p in probs))
+    # Plan v7.11 §34.2–§34.4 (M6a)
+    zbuf = io.BytesIO()
+    with zipfile.ZipFile(zbuf, "w") as z:
+        for name, mode in (("f/A.ttf", 0o644), ("f/B.ttf", 0o644)):
+            zi = zipfile.ZipInfo(name)
+            zi.external_attr = (0o100000 | mode) << 16
+            z.writestr(zi, b"font")
+    fart = {"extract": [{"from": "f/", "to": ""}]}
+    check("inertCheck: plain non-executable font files are inert", inert_check(fart, list_archive("zip", zbuf.getvalue())) == INERT_CHECK)
+    xbuf = io.BytesIO()
+    with zipfile.ZipFile(xbuf, "w") as z:
+        zi = zipfile.ZipInfo("f/A.ttf")
+        zi.external_attr = (0o100000 | 0o755) << 16
+        z.writestr(zi, b"font")
+    check("inertCheck: a member with an execute bit is not inert (P625)", inert_check(fart, list_archive("zip", xbuf.getvalue())) is None)
+    lbuf = io.BytesIO()
+    with tarfile.open(fileobj=lbuf, mode="w:gz") as tz:
+        ti = tarfile.TarInfo("f/link")
+        ti.type, ti.linkname = tarfile.SYMTYPE, "A.ttf"
+        tz.addfile(ti)
+    check("inertCheck: a link is not inert", inert_check(fart, list_archive("tar.gz", lbuf.getvalue())) is None)
+    f2 = json.loads(json.dumps(src))
+    next(x for x in f2["packs"] if x["id"] == "fonts")["platforms"]["linux-x64"]["artifacts"][0].pop("inertCheck", None)
+    check("a briglia-output pack without its inertCheck fails validation", any("inertCheck" in p for p in validate(f2, True)))
+    c2 = json.loads(json.dumps(src))
+    next(x for x in c2["packs"] if x["id"] == "chrome-headless-shell")["platforms"]["macos-arm64"]["acceptsPrevious"] = [{"version": "1", "digest": "b" * 64}]
+    check("a Chromium-family pack never carries acceptsPrevious (P626)", any("acceptsPrevious" in p for p in validate(c2, True)))
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import isolation_records as iso
+    iso_doc = json.loads((ROOT / iso.REL).read_text(encoding="utf-8"))
+    mac = next(r for r in iso_doc["records"] if r["platform"] == "macos-arm64")
+    chs = next(x for x in src["packs"] if x["id"] == "chrome-headless-shell")
+    want = {"pack": iso.PACK, "version": chs["version"], "platform": "macos-arm64", "artifactSha256": chs["platforms"]["macos-arm64"]["artifacts"][0]["sha256"],
+            "pinDigest": pin_digest(chs, "macos-arm64"), "isolationConfigId": iso_doc["configIds"]["macos-arm64"]}
+    spec = iso_doc["cases"]
+    check("isolation record: the committed macOS record proves the pin", iso.record_problem(mac, want, spec) is None)
+
+    def mutated(fn):
+        r = json.loads(json.dumps(mac))
+        fn(r)
+        return iso.record_problem(r, want, spec)
+    check("isolation record: another config id, sha, version or pin digest does not count",
+          all(mutated(lambda r, k=k: r.__setitem__(k, "x")) for k in ("isolationConfigId", "artifactSha256", "version", "pinDigest")))
+    check("isolation record: a production hit anywhere fails it (P627)",
+          mutated(lambda r: next(c for c in r["cases"] if c["name"] == "image").__setitem__("productionTcp", 1)))
+    check("isolation record: a required case whose control stayed silent fails it",
+          mutated(lambda r: next(c for c in r["cases"] if c["name"] == "fetch").__setitem__("controlTcp", 0)))
+    check("isolation record: a missing case on a destination fails it",
+          mutated(lambda r: r.__setitem__("cases", [c for c in r["cases"] if not (c["name"] == "xhr" and c["destination"] == "127.0.0.1")])))
+    check("isolation record: only loopback destinations fail it",
+          mutated(lambda r: r.__setitem__("cases", [c for c in r["cases"] if c["destination"] in ("127.0.0.1", "::1", "-")])))
+    check("isolation record: an informational case may pass with a positive control, or be informational with a silent one",
+          mutated(lambda r: next(c for c in r["cases"] if c["name"] == "preconnect").update(verdict="pass", controlTcp=1)) is None
+          and mutated(lambda r: next(c for c in r["cases"] if c["name"] == "preconnect").update(verdict="informational: x", controlTcp=2)) is not None)
+
+    class _Resp:
+        def __init__(self, status, headers):
+            self.status, self.headers = status, headers
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+    check("upstream: a 206 with Content-Range gives the total size",
+          probe_size("https://x", opener=lambda req, timeout: _Resp(206, {"Content-Range": "bytes 0-0/1234"})) == (206, 1234))
+    check("upstream: a 200 with Content-Length gives the size; a malformed range gives none",
+          probe_size("https://x", opener=lambda req, timeout: _Resp(200, {"Content-Length": "77"})) == (200, 77)
+          and probe_size("https://x", opener=lambda req, timeout: _Resp(206, {"Content-Range": "bytes 0-9/x"})) == (206, None))
+    check("upstream: PyPI's published hash is matched by file name",
+          pypi_sha256("six-1.17.0-py2.py3-none-any.whl", fetch_json=lambda u: {"urls": [{"filename": "six-1.17.0.tar.gz", "digests": {"sha256": "x"}},
+                                                                                      {"filename": "six-1.17.0-py2.py3-none-any.whl", "digests": {"sha256": "y"}}]}) == "y")
+    lo_mac = mac_libreoffice_artifact()
+    check("upstream: the macOS LibreOffice installer pin is read from MacAppSource",
+          lo_mac["sha256"] and lo_mac["size"] > 100_000_000 and len(lo_mac["urls"]) == 2)
     print(f"\n{'all' if fails == 0 else fails} self-test check(s) {'passed' if fails == 0 else 'FAILED'}")
     return 1 if fails else 0
 
