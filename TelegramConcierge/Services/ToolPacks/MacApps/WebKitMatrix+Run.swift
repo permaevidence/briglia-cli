@@ -41,7 +41,7 @@ extension WebKitMatrix {
         var withRules: [String: String] = [:]
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("briglia-webkit-matrix-\(UUID().uuidString)", isDirectory: true)
         do { try PrivateStorage.ensureDirectory(root) } catch { problems.append("scratch folder: \(error)") }
-        defer { ChromeHTMLPDF.removeRunFolder(root) }
+        defer { HeadlessShellPDF.removeRunFolder(root) }
         if problems.isEmpty {
             for d in env.destinations {
                 switch destination(d, root: root, helper: helper) {

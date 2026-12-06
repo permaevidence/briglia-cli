@@ -46,6 +46,14 @@ actor MCPRegistry {
     /// One install-and-respawn per Browse server at a time; later calls join.
     private var browseRepairs: [String: Task<String?, Never>] = [:]
 
+    /// Linux Browse fallback (toolchain plan §31.7): the `chromium` pack's
+    /// `.use` lease, held while the client that runs it lives.
+    private var browseLeases: [ObjectIdentifier: PackUseLease] = [:]
+
+    private func releaseBrowseLease(_ client: MCPClient) {
+        browseLeases.removeValue(forKey: ObjectIdentifier(client))?.release()
+    }
+
     private var entries: [String: Entry] = [:]   // key = server name
     private var bootstrapTask: Task<Void, Never>?
     private var didBootstrap: Bool = false
@@ -248,6 +256,13 @@ actor MCPRegistry {
     }
 
     private func performBrowseRepair(_ name: String) async -> String? {
+        #if os(Linux)
+        if let problem = await LinuxBrowse.ensurePack() { return problem }
+        guard entries[name]?.browseWithoutChrome == true else { return nil }
+        if let problem = await respawnServer(name) { return problem }
+        if entries[name]?.browseWithoutChrome == true { return "Briglia's Chromium was installed but is not usable yet; try again" }
+        return nil
+        #else
         let r = await MacAppInstallOwner.shared.ensure(.chrome, reason: "browse")
         guard r.outcome == .installed || r.outcome == .alreadyPresent else {
             return "Browsing needs Google Chrome, which is not installed: \(MacAppInstaller.describe(r))"
@@ -257,6 +272,7 @@ actor MCPRegistry {
         if let problem = await respawnServer(name) { return problem }
         if entries[name]?.browseWithoutChrome == true { return "Google Chrome was installed but is not verified yet; try again" }
         return nil
+        #endif
     }
 
     /// Replaces one published server with a fresh spawn of its config. The
@@ -383,6 +399,7 @@ actor MCPRegistry {
 
     private func releaseDrained(_ client: MCPClient) {
         draining.removeValue(forKey: ObjectIdentifier(client))
+        releaseBrowseLease(client)
     }
 
     /// Selftests: clients whose registry-started shutdown is still draining.
@@ -443,6 +460,7 @@ actor MCPRegistry {
         // skipping it, and `reloadFromDisk` re-checks the flag on return.
         for entry in entries.values {
             await entry.client.shutdown()
+            releaseBrowseLease(entry.client)
         }
         entries.removeAll()
         didBootstrap = false
@@ -634,7 +652,7 @@ actor MCPRegistry {
         if startedIn == generation && !isShuttingDown {
             entries = spawned
         } else {
-            for entry in spawned.values { await entry.client.shutdown() }
+            for entry in spawned.values { await entry.client.shutdown(); releaseBrowseLease(entry.client) }
         }
     }
 
@@ -649,7 +667,17 @@ actor MCPRegistry {
         // spawn time, in the runtime environment only (toolchain plan §26.4);
         // the saved entry never changes.
         var browseWithoutChrome = false
+        var browseLease: PackUseLease?
         if Self.isManagedBrowse(config) {
+            #if os(Linux)
+            let s = await withCheckedContinuation { (c: CheckedContinuation<LinuxBrowse.Spawn, Never>) in
+                DispatchQueue.global(qos: .userInitiated).async { c.resume(returning: LinuxBrowse.spawn()) }
+            }
+            env = Self.managedBrowseEnvironment(base: env, runtime: s.env)
+            browseWithoutChrome = s.withoutBrowser
+            browseLease = s.lease
+            DebugTelemetry.log(.toolStart, summary: "mcp browse: \(config.name)", detail: s.describe)
+            #else
             let browse = await ManagedBrowseRuntime.spawnEnvironment()
             env = Self.managedBrowseEnvironment(base: env, runtime: browse.env)
             if let d = browse.detection {
@@ -657,12 +685,15 @@ actor MCPRegistry {
                 DebugTelemetry.log(.toolStart, summary: "mcp browse: \(config.name)",
                                    detail: ManagedBrowseRuntime.describe(browse.detection))
             }
+            #endif
         }
         let resolved = Self.resolveExecutable(config: config)
         let client = MCPClient(config: resolved, resolvedEnvironment: env)
+        if let browseLease { browseLeases[ObjectIdentifier(client)] = browseLease }
         // Owned before it is started: a terminal shutdown that lands while
         // start()/initialize() is pending finds it in `inFlight`.
         guard !isShuttingDown else {
+            releaseBrowseLease(client)
             return (config.name, Entry(client: client, config: config, failed: true, failureReason: "shutting down"))
         }
         inFlight[ObjectIdentifier(client)] = client
@@ -682,6 +713,7 @@ actor MCPRegistry {
                                        browseWithoutChrome: browseWithoutChrome))
         } catch {
             await client.shutdown()
+            releaseBrowseLease(client)
             DebugTelemetry.log(
                 .toolError,
                 summary: "mcp spawn failed: \(config.name)",

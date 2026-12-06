@@ -907,6 +907,27 @@ struct SetupWizard {
                     print("  ⚠ Skipped — install manually: \(LinuxPackageMap.installLine(tools: missing.flatMap { LinuxPackageMap.layerOneTools[$0]?.first ?? [] }) ?? "sudo apt install " + needed.joined(separator: " "))")
                 }
             }
+            // Plan §31.7 (D5): once a Chromium need appeared (PDF printing or
+            // the Browse fallback), its libraries and, on Ubuntu ≥ 23.10, the
+            // AppArmor profile join this same step.
+            #if os(Linux)
+            let chromium = LinuxChromiumSystem.setupAdditions()
+            if !chromium.packages.isEmpty || chromium.profile != nil {
+                print("⚠ Briglia's PDF printer and built-in browser need system libraries\(chromium.profile != nil ? " and an AppArmor rule" : "") on this Linux.")
+                if WizardIO.askYesNo("Install now (asks for sudo)?", default: true) {
+                    for pkg in chromium.packages {
+                        print("  installing \(pkg)…")
+                        if let failure = await ToolchainService.installLinuxPackage(pkg) { print("  ✖ \(pkg): \(failure)") } else { print("  ✔ \(pkg)") }
+                    }
+                    if let text = chromium.profile {
+                        if let failure = ToolchainService.installChromiumAppArmorProfile(text) { print("  ✖ AppArmor profile: \(failure)") }
+                        else { print("  ✔ AppArmor profile \(LinuxChromiumSystem.profilePath(uid: getuid()))") }
+                    }
+                } else {
+                    print("  ⚠ Skipped — \(LinuxChromiumSystem.sandboxUserAction())")
+                }
+            }
+            #endif
         }
         #endif
         await configureEmailCalendar()

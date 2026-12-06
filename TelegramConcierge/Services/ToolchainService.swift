@@ -150,6 +150,27 @@ enum ToolchainService {
         return linuxInstallSession.install(package, manager: manager.name, managerPath: managerPath)
     }
 
+    /// Plan §31.7: Briglia's AppArmor profile for its own Chromium packs
+    /// (Ubuntu ≥ 23.10), root-owned 0644, loaded at once. nil = installed.
+    static func installChromiumAppArmorProfile(_ text: String) -> String? {
+        guard let sudo = PlatformBinary.find("sudo") else { return "sudo not found" }
+        guard let parser = ["/sbin/apparmor_parser", "/usr/sbin/apparmor_parser"].first(where: { RuntimeFS.kind($0) == .regular }) else {
+            return "apparmor_parser not found"
+        }
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("briglia-apparmor-\(UUID().uuidString)")
+        do { try PrivateStorage.writeAtomically(Data(text.utf8), to: tmp, mode: 0o644) } catch { return "\(error)" }
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let dest = LinuxChromiumSystem.profilePath(uid: getuid())
+        switch runThroughTerminal(executable: sudo, arguments: ["install", "-m", "0644", "-o", "root", "-g", "root", tmp.path, dest]) {
+        case .exited(0): break
+        case let other: return "installing \(dest) failed: \(other)"
+        }
+        switch runThroughTerminal(executable: sudo, arguments: [parser, "-r", dest]) {
+        case .exited(0): return nil
+        case let other: return "loading \(dest) failed: \(other)"
+        }
+    }
+
     /// The process's installer run (the wizard, `briglia python-env install`).
     private static let linuxInstallSession = LinuxInstallSession(run: { argv in
         guard let sudo = PlatformBinary.find("sudo") else { return .launchFailed("sudo not found") }

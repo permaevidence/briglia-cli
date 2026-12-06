@@ -69,14 +69,15 @@ struct MacAppInstallCommand: ParsableCommand {
 }
 
 /// `briglia __html-pdf <in.html> <out.pdf> [--paper a4|letter]`: prints local
-/// HTML to PDF with the network off (macOS: Chrome when admitted, else the
-/// WebKit fallback, plan §26.4, §27). One JSON object on stdout carrying the
-/// engine, its version and, for WebKit, the reason and the limitations.
-/// Exit 0 = PDF written; 1 = structured failure.
+/// HTML to PDF with the network off (plan §31.4): Briglia's pinned
+/// `chrome-headless-shell` pack; on macOS Apple WebKit when the pack cannot be
+/// used (§27). One JSON object on stdout carrying the engine, its version,
+/// the limitations and, for WebKit, the reason. Exit 0 = PDF written;
+/// 1 = structured failure.
 struct HTMLPDFCommand: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "__html-pdf",
-        abstract: "Internal: print local HTML to PDF with the network off (macOS).",
+        abstract: "Internal: print local HTML to PDF with the network off.",
         shouldDisplay: false
     )
 
@@ -85,7 +86,6 @@ struct HTMLPDFCommand: ParsableCommand {
     @Option(name: .long) var paper = "a4"
 
     func run() throws {
-        #if os(macOS)
         func abs(_ p: String) -> URL {
             URL(fileURLWithPath: p, relativeTo: URL(fileURLWithPath: FileManager.default.currentDirectoryPath)).standardizedFileURL
         }
@@ -95,10 +95,39 @@ struct HTMLPDFCommand: ParsableCommand {
         enc.dateEncodingStrategy = .iso8601
         print(String(decoding: try enc.encode(result), as: UTF8.self))
         if !result.ok { throw ExitCode(1) }
-        #else
-        print(#"{"ok":false,"error":"render_unavailable","cause":"macos_only"}"#)
-        throw ExitCode(1)
-        #endif
+    }
+}
+
+/// `briglia __html-pdf-matrix [--json <file>]`: the full network-off matrix
+/// of the installed headless shell on this machine (plan §31.5). Pin
+/// acceptance (CI) and the M5a gate run it. Exit 0 only when every control
+/// fired and production stayed silent everywhere.
+struct HTMLPDFMatrixCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "__html-pdf-matrix",
+        abstract: "Internal: run the headless shell's network-off matrix.",
+        shouldDisplay: false
+    )
+
+    @Option(name: .long) var json: String?
+
+    func run() throws {
+        let table = PackPinTable.compiled
+        guard let platform = table.platform else { print("unsupported platform"); throw ExitCode(1) }
+        let (state, lease) = HTMLPDFRender.packFacts(table: table, askOwner: false)
+        defer { lease?.release() }
+        guard case .ready(let e) = state else {
+            print("the headless shell is not ready: \(state) (install it with: briglia toolchain install \(HeadlessShellPDF.pack))")
+            throw ExitCode(1)
+        }
+        let rec = HTMLPDFMatrix.run(e, platform: platform.rawValue, log: { print($0) })
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.sortedKeys, .prettyPrinted, .withoutEscapingSlashes]
+        enc.dateEncodingStrategy = .iso8601
+        let data = try enc.encode(rec)
+        if let json { try data.write(to: URL(fileURLWithPath: json)) } else { print(String(decoding: data, as: UTF8.self)) }
+        print(rec.passed ? "MATRIX PASSED (\(rec.cases.count) rows)" : "MATRIX FAILED")
+        if !rec.passed { throw ExitCode(1) }
     }
 }
 

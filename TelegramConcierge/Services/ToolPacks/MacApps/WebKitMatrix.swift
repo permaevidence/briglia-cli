@@ -223,7 +223,7 @@ enum MatrixTool {
     static func run(_ exe: String, _ args: [String], deadline: TimeInterval, mergeStderr: Bool = false) -> Output? {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("briglia-matrix-tool-\(UUID().uuidString)", isDirectory: true)
         guard (try? PrivateStorage.ensureDirectory(dir)) != nil else { return nil }
-        defer { ChromeHTMLPDF.removeRunFolder(dir) }
+        defer { HeadlessShellPDF.removeRunFolder(dir) }
         var pid: pid_t = 0
         let r = GroupProcess.run(exe, args, env: ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "C"], cwd: dir.path,
                                  deadline: deadline, outputDir: dir, verify: { pid = $0; return nil })

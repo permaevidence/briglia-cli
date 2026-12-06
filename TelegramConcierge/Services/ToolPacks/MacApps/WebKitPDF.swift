@@ -271,7 +271,7 @@ final class WebKitPDFJob: NSObject, WKNavigationDelegate {
 
     @objc func printed(_ op: NSPrintOperation, success: Bool, contextInfo: UnsafeMutableRawPointer?) {
         guard success else { WebKitPDFHelper.emit(["ok": false, "cause": "print_failed"], exit: 5) }
-        guard let pages = ChromeHTMLPDF.validPDF(args.output) else {
+        guard let pages = HeadlessShellPDF.validPDF(args.output) else {
             WebKitPDFHelper.emit(["ok": false, "cause": "no_valid_pdf"], exit: 5)
         }
         var out: [String: Any] = ["ok": true, "pages": pages, "isolationConfigId": WebKitIsolation.isolationConfigId,

@@ -52,3 +52,82 @@ enum ManagedBrowseRuntime {
         return s
     }
 }
+
+// MARK: - Linux Browse fallback (plan §12 M5a, §31.7)
+//
+// When no Google Chrome is installed (`google-chrome`/`google-chrome-stable`),
+// managed Browse runs Briglia's pinned `chromium` pack, chosen at spawn time
+// in the runtime environment only: the executable, `chromium` as the
+// browser, the fonts pack's fontconfig, and in both cases
+// `PLAYWRIGHT_MCP_SANDBOX=1` (0.0.80 defaults the chrome-for-testing channel
+// to `--no-sandbox` on Linux; M0 §3.4). The registry holds the pack's `.use`
+// lease while the server lives. Not installed: the assistant installs it in
+// the background and the first tool call waits for it, then respawns.
+enum LinuxBrowse {
+    static let browserKey = "PLAYWRIGHT_MCP_BROWSER"
+
+    struct Spawn {
+        var env: [String: String]
+        var lease: PackUseLease?
+        var withoutBrowser: Bool
+        var describe: String
+    }
+
+    static func userChrome(find: (String) -> String? = { PlatformBinary.find($0) }) -> String? {
+        find("google-chrome") ?? find("google-chrome-stable")
+    }
+
+    /// Pure: the runtime variables for one spawn.
+    static func environment(userChrome: String?, packExecutable: String?, fontsConf: String?) -> [String: String] {
+        if userChrome != nil { return [ManagedBrowseRuntime.sandboxKey: "1"] }
+        var env = [ManagedBrowseRuntime.executableKey: packExecutable ?? ManagedBrowseRuntime.notInstalledPath,
+                   browserKey: "chromium", ManagedBrowseRuntime.sandboxKey: "1"]
+        if let fontsConf { env["FONTCONFIG_FILE"] = fontsConf }
+        return env
+    }
+
+    static func spawn(owner: PackOwner = .shared, find: (String) -> String? = { PlatformBinary.find($0) }) -> Spawn {
+        if let c = userChrome(find: find) {
+            return Spawn(env: environment(userChrome: c, packExecutable: nil, fontsConf: nil), lease: nil, withoutBrowser: false,
+                         describe: "browser: Google Chrome at \(c)")
+        }
+        #if os(Linux)
+        LinuxChromiumSystem.recordNeed("browse")
+        #endif
+        let table = owner.table
+        if case .admitted(let lease) = PackStore.admit(LinuxBrowsePack.pack, table: table), let dir = lease.paths[LinuxBrowsePack.pack] {
+            let exe = dir + "/" + LinuxBrowsePack.member
+            let fonts = lease.paths["fonts"].map { $0 + "/fonts.conf" }
+            return Spawn(env: environment(userChrome: nil, packExecutable: exe, fontsConf: fonts), lease: lease, withoutBrowser: false,
+                         describe: "browser: Briglia's Chromium \(table.pin(LinuxBrowsePack.pack)?.version ?? "?") at \(exe)")
+        }
+        _ = owner.request(LinuxBrowsePack.pack, pins: table.digest, origin: .background)
+        return Spawn(env: environment(userChrome: nil, packExecutable: nil, fontsConf: nil), lease: nil, withoutBrowser: true,
+                     describe: "browser: none yet (Briglia's Chromium is being installed)")
+    }
+
+    /// The first tool call of a server spawned without a browser: wait for
+    /// the pack (bounded), nil when it is ready.
+    static func ensurePack(owner: PackOwner = .shared, timeout: TimeInterval = 600) async -> String? {
+        let pack = LinuxBrowsePack.pack
+        return await withCheckedContinuation { (cont: CheckedContinuation<String?, Never>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let a = owner.request(pack, pins: owner.table.digest, origin: .launcher)
+                if a.state == .ready { cont.resume(returning: nil); return }
+                if a.state != .installing {
+                    cont.resume(returning: "Browsing needs a browser: Google Chrome is not installed and Briglia's Chromium could not be installed (\(a.report?.cause.rawValue ?? a.state.rawValue))")
+                    return
+                }
+                let r = owner.waitForJob(pack, timeout: timeout)
+                if case .ok = PackStore.resolveClosure(pack, table: owner.table) { cont.resume(returning: nil); return }
+                cont.resume(returning: "Browsing needs a browser: Briglia's Chromium is not ready (\(r.map { "\($0)" } ?? "still installing"))")
+            }
+        }
+    }
+
+    /// K10 (§13): while Browse runs on the pack, `/status` and doctor say so.
+    static func statusLine(find: (String) -> String? = { PlatformBinary.find($0) }) -> String? {
+        guard userChrome(find: find) == nil, case .ok = PackStore.resolveClosure(LinuxBrowsePack.pack, table: .compiled) else { return nil }
+        return "🌐 Browse is using Briglia's built-in browser. Installing Google Chrome gives faster security updates."
+    }
+}

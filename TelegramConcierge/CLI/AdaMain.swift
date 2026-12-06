@@ -49,11 +49,12 @@ struct AdaCLI: AsyncParsableCommand {
         if CommandLine.arguments.count > 1, CommandLine.arguments[1] == "__webkit-pdf" {
             WebKitPDFHelper.main(Array(CommandLine.arguments.dropFirst(2)))
         }
-        // Development builds only: the selftest's signed stand-in for Chrome.
-        if let fake = FakeChromeMain.fixtureDir(CommandLine.arguments[0]) {
-            FakeChromeMain.run(fake, Array(CommandLine.arguments.dropFirst()))
-        }
         #endif
+        // Development builds only: the selftests' stand-in for the pinned
+        // headless shell (plan §31.9).
+        if let fake = FakeHeadlessShell.fixtureDir(CommandLine.arguments[0]) {
+            FakeHeadlessShell.run(fake, Array(CommandLine.arguments.dropFirst()))
+        }
         let arguments = ProfileBootstrap.run()
         // Member lease and entry protocol (MULTI_ASSISTANT_PLAN §4.4): before
         // ArgumentParser, before any command touches profile state.
@@ -93,7 +94,7 @@ struct AdaCLI: AsyncParsableCommand {
                       UpgradeCheck.self, UpdateCheckOnceCommand.self, UpdateNoticeSendOnceCommand.self, UpdateNoticeSelftest.self, ReleaseSecurityParseCommand.self,
                       LocalToolsSelftest.self, TestSignAdvisoryCommand.self, AdvisoryListParseCommand.self,
                       LocalToolsInventoryCommand.self, LocalToolsCheckOnceCommand.self, LocalToolsVersionCompareCommand.self,
-                      RetiredIntegrationsSelftest.self, PrivateRuntimeSelftest.self, PacksSelftest.self, MacAppsSelftest.self, MacAppDetectCommand.self, MacAppInstallCommand.self, HTMLPDFCommand.self, WebKitMatrixCommand.self,
+                      RetiredIntegrationsSelftest.self, PrivateRuntimeSelftest.self, PacksSelftest.self, MacAppsSelftest.self, MacAppDetectCommand.self, MacAppInstallCommand.self, HTMLPDFCommand.self, HTMLPDFMatrixCommand.self, HTMLPDFSelftest.self, WebKitMatrixCommand.self,
                       ProfilesCommand.self, WorktreeCommand.self, BoardProbeCommand.self, Stage3ManagerCheckCommand.self, ProfileInitCommand.self, ProfileInfoCommand.self, ProfileIsolationSelftest.self,
                       ReleaseIdentityCommand.self, MultiAssistantSelftest.self, MindExportOfflineCommand.self, MemberProbeCommand.self, ManagedBotCommand.self, ManagedBotProbeCommand.self, Stage4Selftest.self, UpgradeReadinessCheckCommand.self, SharedLoginProbeCommand.self],
         defaultSubcommand: Chat.self

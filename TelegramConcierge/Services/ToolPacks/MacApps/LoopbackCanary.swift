@@ -5,14 +5,20 @@ import Glibc
 import Darwin
 #endif
 
-// macOS only: every user (Chrome and WebKit HTML→PDF, the WebKit matrix
-// and their selftests) is macOS-only (plan §26.4, §27).
-#if os(macOS)
+// All platforms since M5a: the headless-shell HTML→PDF engine (plan §31)
+// runs on macOS and Linux.
 /// A TCP (minimal HTTP) and UDP listener that counts every
 /// connection and datagram it receives. Used by the local isolation
 /// self-tests (§26.4 item 2) and their positive controls, and by selftests.
 /// Binds 127.0.0.1 only, on ports the kernel picks; never a public address.
 final class LoopbackCanary {
+    #if os(Linux)
+    static let stream = Int32(SOCK_STREAM.rawValue), datagram = Int32(SOCK_DGRAM.rawValue)
+    static let sendFlags = Int32(MSG_NOSIGNAL)
+    #else
+    static let stream = SOCK_STREAM, datagram = SOCK_DGRAM
+    static let sendFlags: Int32 = 0
+    #endif
     let tcpPort: UInt16
     let udpPort: UInt16
     private let tcpFd: Int32
@@ -43,7 +49,7 @@ final class LoopbackCanary {
             var ok: Int32 = -1
             if v6 {
                 var one: Int32 = 1
-                setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, socklen_t(MemoryLayout<Int32>.size))
+                setsockopt(fd, Int32(IPPROTO_IPV6), IPV6_V6ONLY, &one, socklen_t(MemoryLayout<Int32>.size))
                 var addr = sockaddr_in6()
                 #if os(macOS)
                 addr.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
@@ -74,8 +80,8 @@ final class LoopbackCanary {
             _ = withUnsafeMutablePointer(to: &out) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &len) } }
             return (fd, UInt16(bigEndian: out.sin_port))
         }
-        (tcpFd, tcpPort) = try bound(SOCK_STREAM)
-        do { (udpFd, udpPort) = try bound(SOCK_DGRAM) } catch { close(tcpFd); throw error }
+        (tcpFd, tcpPort) = try bound(Self.stream)
+        do { (udpFd, udpPort) = try bound(Self.datagram) } catch { close(tcpFd); throw error }
         guard listen(tcpFd, 64) == 0 else { close(tcpFd); close(udpFd); throw PackStoreError("canary listen failed") }
         start()
     }
@@ -120,7 +126,7 @@ final class LoopbackCanary {
         let path = text.split(separator: " ").dropFirst().first.map(String.init) ?? "/"
         if path.hasPrefix("/redir"), !path.hasPrefix("/redirected") {
             let r = "HTTP/1.1 302 Found\r\nLocation: /redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            _ = r.withCString { send(c, $0, strlen($0), 0) }
+            _ = r.withCString { send(c, $0, strlen($0), Self.sendFlags) }
             return
         }
         let header = "HTTP/1.1 200 OK\r\nContent-Type: \(contentType)\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
@@ -128,7 +134,7 @@ final class LoopbackCanary {
         reply.withUnsafeBytes { raw in
             var off = 0
             while off < raw.count {
-                let n = send(c, raw.baseAddress! + off, raw.count - off, 0)
+                let n = send(c, raw.baseAddress! + off, raw.count - off, Self.sendFlags)
                 if n <= 0 { break }
                 off += n
             }
@@ -164,4 +170,3 @@ final class LoopbackCanary {
 
     deinit { stop() }
 }
-#endif

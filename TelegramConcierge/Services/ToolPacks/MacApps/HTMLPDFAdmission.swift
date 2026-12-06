@@ -1,30 +1,27 @@
 import Foundation
 
-// MARK: - Network-off admission for HTML→PDF on macOS (plan §26.4, §27.3)
+// MARK: - Network-off admission of the macOS WebKit fallback (plan §27.3, §31.1 item 5)
 //
-// A render engine may print only if the exact build actually executed and
-// the exact isolation configuration are proven:
-// - Chrome: the (version, isolationConfigId) pair is in the proven list
-//   (compiled; extended later by the signed advisory, M6) AND a local
-//   loopback self-test passed for this version, executable path and
-//   configuration.
-// - WebKit: the (build, isolationConfigId) pair is in the proven list, or a
-//   complete local matrix record exists for this build, configuration and
-//   network environment (§27.3; the local matrix is a later piece).
-// Otherwise: Chrome → the WebKit fallback; WebKit → `render_isolation_unavailable`.
+// WebKit may print only if the exact build actually loaded and its isolation
+// configuration are proven: the (build, isolationConfigId) pair is in the
+// proven list (compiled; empty, since v7.8 has no CI job for it), or a
+// complete local matrix record exists for this build, configuration and
+// network environment. Otherwise `render_isolation_unavailable`. (The
+// official Chrome no longer prints PDFs, §31.1 item 3; the pinned
+// headless shell is admitted by its per-pin matrix and the per-generation
+// self-test, §31.5.)
 
 struct HTMLPDFProven: Codable, Equatable, Sendable {
-    enum Engine: String, Codable, Sendable { case chrome, webkit }
+    enum Engine: String, Codable, Sendable { case webkit }
     var engine: Engine
-    /// Chrome: the full `CFBundleShortVersionString`; WebKit: the loaded
-    /// framework's `CFBundleVersion`.
+    /// The loaded framework's `CFBundleVersion`.
     var version: String
     var isolationConfigId: String
 }
 
 enum HTMLPDFProvenList {
-    /// Pairs for which Briglia's CI passed the full canary matrix. Empty
-    /// until that CI job exists: plan acceptance admits no build by itself.
+    /// Pairs for which a full canary matrix passed in CI. Empty: v7.8 drops
+    /// that job (§31.1 item 5); WebKit is admitted by the local matrix.
     static let compiled: [HTMLPDFProven] = []
 
     static var effective: [HTMLPDFProven] {
@@ -43,58 +40,10 @@ enum HTMLPDFConfigId {
     static func of(_ value: PackJSONValue) -> String { PackCanonicalJSON.sha256Hex(value) }
 }
 
-// MARK: - Local self-test records (cached in the shared store, §26.4 item 2)
-
-/// `briglia-packs/macapps/chrome-selftest.json`: the last PASSING local
-/// self-test. The key is the version, the executable path, the code
-/// directory hash and the isolationConfigId; a change of any one
-/// invalidates it. Failures are not
-/// cached (the next render tries again).
-struct ChromeSelfTestRecord: Codable, Equatable, Sendable {
-    var version: String
-    var executable: String
-    /// The exact code that passed (a rebuilt or replaced app with the same
-    /// version string is a different code and must pass again).
-    var cdhash: String
-    var isolationConfigId: String
-    var passedAt: Date
-    var productionTcp: Int
-    var productionUdp: Int
-    var controlTcp: Int
-    var controlUdp: Int
-}
-
-/// `briglia-packs/macapps/launched.json`: (executable, version) pairs that
-/// have started at least once. The first launch of a pair gets the 30 s start
-/// deadline (§26.4: a Gatekeeper prompt would hang the child).
-struct MacAppLaunchRecord: Codable, Equatable, Sendable {
-    var entries: [String]
-}
+// MARK: - Records in the shared store (`briglia-packs/macapps/`)
 
 enum MacAppRecords {
     static var dir: URL { PackStorePaths.root.appendingPathComponent("macapps", isDirectory: true) }
-    static var chromeSelfTest: URL { dir.appendingPathComponent("chrome-selftest.json") }
-    static var launched: URL { dir.appendingPathComponent("launched.json") }
+    /// The last HTML→PDF result, for `/status` and doctor (§27.5, §31.8).
     static var lastRender: URL { dir.appendingPathComponent("last-html-pdf.json") }
-
-    static func passingSelfTest(version: String, executable: String, cdhash: String, configId: String) -> ChromeSelfTestRecord? {
-        guard let r = try? PackFS.readJSON(ChromeSelfTestRecord.self, chromeSelfTest) else { return nil }
-        return (r.version == version && r.executable == executable && r.cdhash == cdhash && r.isolationConfigId == configId) ? r : nil
-    }
-
-    static func launchKey(_ executable: String, _ version: String) -> String { "\(version) \(executable)" }
-
-    static func hasLaunched(_ executable: String, _ version: String) -> Bool {
-        ((try? PackFS.readJSON(MacAppLaunchRecord.self, launched))?.entries ?? []).contains(launchKey(executable, version))
-    }
-
-    /// Best effort: a lost record only means the next launch gets the
-    /// shorter first-launch deadline again.
-    static func recordLaunch(_ executable: String, _ version: String) {
-        var r = (try? PackFS.readJSON(MacAppLaunchRecord.self, launched)) ?? MacAppLaunchRecord(entries: [])
-        let key = launchKey(executable, version)
-        guard !r.entries.contains(key) else { return }
-        r.entries = Array((r.entries + [key]).suffix(32))
-        try? PackFS.writeJSON(r, launched)
-    }
 }

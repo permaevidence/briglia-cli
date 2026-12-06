@@ -57,6 +57,8 @@ enum PackOwnerStartup {
         outbox.deliver()
         #if os(macOS)
         MacAppStatus.register()
+        #else
+        HTMLPDFStatus.register()             // HTML→PDF engine and Browse (plan §31.8)
         #endif
         // §6.7 (M3): a skipped git checkpoint (no Apple developer tools) is
         // noted once in /status.

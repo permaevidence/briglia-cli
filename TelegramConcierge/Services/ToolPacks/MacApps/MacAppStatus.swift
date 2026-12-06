@@ -54,20 +54,8 @@ enum MacAppStatus {
         }
     }
 
-    /// The recorded last HTML→PDF result (`macapps/last-html-pdf.json`).
-    static func lastEngine() -> String? {
-        guard let r = try? PackFS.readJSON(HTMLPDFResult.self, MacAppRecords.lastRender) else { return nil }
-        let engine: String?
-        switch r.engine {
-        case "chrome": engine = "Google Chrome" + (r.engineVersion.map { " \($0)" } ?? "")
-        case "webkit": engine = "Apple WebKit" + (r.engineVersion.map { " \($0)" } ?? "")
-        default: engine = nil
-        }
-        let why = r.reason.map { " (\($0))" } ?? ""
-        if r.ok, let engine { return engine + why }
-        if let engine { return "\(engine) failed: \(r.error ?? "render_failed")" + why }
-        return "refused: \(r.error ?? "render_failed")" + why
-    }
+    /// The recorded last HTML→PDF result (§31.8).
+    static func lastEngine() -> String? { HTMLPDFStatus.lastEngine() }
 
     private static func day(_ d: Date) -> String {
         let f = DateFormatter()

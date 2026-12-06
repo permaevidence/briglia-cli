@@ -5,9 +5,8 @@ import Glibc
 import Darwin
 #endif
 
-// macOS only: every user (Chrome and WebKit HTML→PDF, the WebKit matrix
-// and their selftests) is macOS-only (plan §26.4, §27).
-#if os(macOS)
+// All platforms since M5a: the headless-shell HTML→PDF engine (plan §31)
+// runs on macOS and Linux.
 /// Runs one program as the leader of a new process group, with stdin from
 /// /dev/null and stdout/stderr into files (no pipe can fill and stall it),
 /// bounded by a deadline after which the whole group is stopped (TERM, KILL
@@ -43,7 +42,15 @@ enum GroupProcess {
         posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0)
         posix_spawn_file_actions_addopen(&fa, 1, outPath, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
         posix_spawn_file_actions_addopen(&fa, 2, errPath, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
+        #if os(macOS)
         posix_spawn_file_actions_addchdir_np(&fa, cwd)
+        let program = exe, programArgs = args
+        #else
+        // glibc's chdir file action is not part of Swift's Glibc module on
+        // every supported release: `env -C` enters the folder, then execs
+        // the program in the same process (same pid, same group).
+        let program = "/usr/bin/env", programArgs = ["-C", cwd, "--", exe] + args
+        #endif
         posix_spawnattr_init(&attr)
         var defaultSigs = sigset_t(); sigfillset(&defaultSigs)
         var emptyMask = sigset_t(); sigemptyset(&emptyMask)
@@ -56,11 +63,11 @@ enum GroupProcess {
         if verify != nil { flags |= Int16(POSIX_SPAWN_START_SUSPENDED) }
         #endif
         posix_spawnattr_setflags(&attr, flags)
-        let argv = ([exe] + args).map { strdup($0) } + [nil]
+        let argv = ([program] + programArgs).map { strdup($0) } + [nil]
         let envp = env.map { strdup("\($0.key)=\($0.value)") } + [nil]
         defer { argv.forEach { free($0) }; envp.forEach { free($0) } }
         var pid: pid_t = 0
-        let rc = posix_spawn(&pid, exe, &fa, &attr, argv, envp)
+        let rc = posix_spawn(&pid, program, &fa, &attr, argv, envp)
         posix_spawn_file_actions_destroy(&fa)
         posix_spawnattr_destroy(&attr)
         guard rc == 0 else {
@@ -124,4 +131,3 @@ enum GroupProcess {
     /// `true` once the group has no member left.
     static func groupGone(_ pgid: pid_t) -> Bool { killpg(pgid, 0) != 0 && errno == ESRCH }
 }
-#endif
