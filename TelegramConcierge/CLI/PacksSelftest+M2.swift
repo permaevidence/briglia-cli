@@ -53,8 +53,8 @@ extension PacksHarness {
       "-m pip check")
         # The base of a venv run: dep-2 marks a pack generation whose `dep` breaks `app` (M2b round 3).
         base=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
-        # zcheckerr: pip check cannot run and names no problem (M2b round 13).
-        ls -d "$here"/lib/python3.14/site-packages/zcheckerr-*.dist-info >/dev/null 2>&1 && { echo "cannot run" >&2; exit 2; }
+        # zcheckerr: pip check exits 1 but names no problem (M2b round 13; exit 1 since round 16).
+        ls -d "$here"/lib/python3.14/site-packages/zcheckerr-*.dist-info >/dev/null 2>&1 && { echo "cannot run" >&2; exit 1; }
         # zcheckkill: a check killed after reporting one problem (M2b round 14).
         ls -d "$here"/lib/python3.14/site-packages/zcheckkill-*.dist-info >/dev/null 2>&1 && { echo "oldapp 1.0 requires gone-dep, which is not installed."; kill -9 $$; }
         if [ -e "$base/dep-2" ] && ls -d "$here"/lib/python3.14/site-packages/app-*.dist-info >/dev/null 2>&1; then
@@ -85,6 +85,15 @@ extension PacksHarness {
         for r in $reqs; do case "$r" in nowheel*|*==0.0) echo "ERROR: No matching distribution found for $r" >&2; exit 1;; esac; done
         at=""; last=""
         for r in $reqs; do
+          # editable:NAME installs NAME 1.0 as an editable copy (M2b round 16).
+          case "$r" in editable:*)
+            en=${r#editable:}; rm -rf "$sp/$en"-*.dist-info; mkdir -p "$sp/$en-1.0.dist-info"
+            printf 'Metadata-Version: 2.1\nName: %s\nVersion: 1.0\n\n' "$en" > "$sp/$en-1.0.dist-info/METADATA"
+            printf '{"url":"file:///w/%s","dir_info":{"editable":true}}' "$en" > "$sp/$en-1.0.dist-info/direct_url.json"
+            echo pip > "$sp/$en-1.0.dist-info/INSTALLER"
+            printf '%s-1.0.dist-info/INSTALLER,,\n' "$en" > "$sp/$en-1.0.dist-info/RECORD"
+            continue;;
+          esac
           # `name @ url` (M2b round 8): the url goes into the project's direct_url.json.
           if [ "$r" = "@" ]; then at=1; continue; fi
           if [ -n "$at" ]; then

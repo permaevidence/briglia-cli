@@ -899,6 +899,25 @@ extension PacksHarness {
                           { if case .switchedWithout(let f) = r88 { return f.contains("localfail @ file:///w/localfail-v2fail") && f.contains("nowheel_q==1.0") }; return false }()
                           && !have88.contains("localfail") && now88?.info.base == PythonPack.readySelection(table)?.gen, "\(r88) \(have88)")
                 }
+                // Round 16: a pip setting installs an editable copy of a recorded project; with
+                // --accept-missing it is removed, never published while reported omitted.
+                var fx11 = try pythonPin(server: s)
+                fx11.pin.version = "3.14.21"
+                use([fx11.pin])
+                _ = try install(PythonPack.id)
+                if let cur = withDataRoot(child, { PythonUserEnv.current() }) {
+                    try distInfo(cur.dir, "edsame", "1.0")
+                    let edReq = group.appendingPathComponent("editable-requirements.txt")
+                    try Data("editable:edsame\n".utf8).write(to: edReq)
+                    setenv("PIP_REQUIREMENT", edReq.path, 1)
+                    let r95 = withDataRoot(child) { PythonUserEnv.rebuild(table: table, force: true, acceptMissing: true) }
+                    unsetenv("PIP_REQUIREMENT")
+                    let now95 = withDataRoot(child) { PythonUserEnv.current() }
+                    let names95: [String] = now95.flatMap { e in (try? PythonUserEnv.listing(e.dir, python: e.python).get())?.names } ?? ["?"]
+                    check("TV95", "a pip setting installs an editable copy of a recorded project: with --accept-missing it is removed and named, never published while reported omitted",
+                          { if case .switchedWithout(let f) = r95 { return f.contains("edsame==1.0") }; return false }() && !names95.contains("edsame")
+                          && now95?.info.base == PythonPack.readySelection(table)?.gen, "\(r95) \(names95)")
+                }
                 // One-at-a-time installs that undo each other are not a success.
                 var fx4 = try pythonPin(server: s)
                 fx4.pin.version = "3.14.13"
