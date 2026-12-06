@@ -59,7 +59,9 @@ extension PacksHarness {
         try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
         try Data("Name: \(name)\nVersion: \(version)\n\n".utf8).write(to: d.appendingPathComponent("METADATA"))
         if let direct { try Data(direct.utf8).write(to: d.appendingPathComponent("direct_url.json")) }
-        try Data().write(to: d.appendingPathComponent("RECORD"))           // pip writes it last (round 12)
+        // An installer's finish (round 13): INSTALLER, then the installed RECORD listing it.
+        try Data("pip\n".utf8).write(to: d.appendingPathComponent("INSTALLER"))
+        try Data("\(name)-\(version).dist-info/INSTALLER,,\n".utf8).write(to: d.appendingPathComponent("RECORD"))
     }
 
     /// Validation of successful reinstalls (round 3, R1), the small
@@ -746,8 +748,16 @@ extension PacksHarness {
                     let r82 = withDataRoot(child) { PythonUserEnv.rebuild(table: table, force: true) }
                     let still82 = withDataRoot(child) { PythonUserEnv.current()?.id }
                     PacksFixture.forceRemove(cutoff)
+                    // Round 13: a later cutoff, the wheel's own RECORD copied but the install not finished.
+                    let late = sp.appendingPathComponent("latecut-1.0.dist-info", isDirectory: true)
+                    try FileManager.default.createDirectory(at: late, withIntermediateDirectories: true)
+                    try Data("Metadata-Version: 2.1\nName: latecut\nVersion: 1.0\n\n".utf8).write(to: late.appendingPathComponent("METADATA"))
+                    try Data("latecut/__init__.py,sha256=x,0\nlatecut-1.0.dist-info/METADATA,,\n".utf8).write(to: late.appendingPathComponent("RECORD"))
+                    let s82b = snapOf(cur)
+                    PacksFixture.forceRemove(late)
                     check("TV82", "an install cut off after METADATA (no RECORD): the listing refuses naming it; the rebuild fails and `current` stays",
                           refusal(s82)?.contains("cutoff") == true && refusal(s82)?.contains("RECORD") == true
+                          && refusal(s82b)?.contains("latecut") == true && refusal(s82b)?.contains("not finished") == true
                           && { if case .failed(let w) = r82 { return w.contains("cutoff") }; return false }() && still82 == cur.id, "\(s82) \(r82)")
                     // Round 12: a local project that moved on to 2.0 is not "reinstalled" as 1.0.
                     try distInfo(cur.dir, "localpkg", "1.0", direct: #"{"url":"file:///w/localpkg-v2","dir_info":{}}"#)
@@ -813,6 +823,53 @@ extension PacksHarness {
                 check("TV87", "--accept-missing with a project that rebuilt as another version: it is removed from the new environment and named, never published as 2.0",
                       { if case .switchedWithout(let f) = r87 { return f.contains("localpkg @ file:///w/localpkg-v2") }; return false }() && !have87.contains("localpkg")
                       && now87?.info.base == PythonPack.readySelection(table)?.gen, "\(r87) \(have87)")
+                // Round 13: the old Python checked from its known paths (a pack folder that cannot be listed is not "gone").
+                if getuid() != 0, let base = withDataRoot(child, { PythonUserEnv.current()?.info.base }) {
+                    let pdir = PackStorePaths.packDir(base.pin.pack)
+                    var st = stat(); _ = stat(pdir.path, &st)
+                    chmod(pdir.path, 0o311)
+                    let state = PythonUserEnv.baseState(base)
+                    chmod(pdir.path, st.st_mode & 0o7777)
+                    check("TV90", "the old Python's pack folder cannot be listed but its known paths can: still usable (never \"gone\")", state == .usable, "\(state)")
+                } else {
+                    check("TV90", "an unlistable pack folder (skipped: running as root)", true, "")
+                }
+                var fx10 = try pythonPin(server: s)
+                fx10.pin.version = "3.14.20"
+                use([fx10.pin])
+                _ = try install(PythonPack.id)
+                if getuid() != 0, let cur = withDataRoot(child, { PythonUserEnv.current() }), let sp = PythonUserEnv.sitePackages(cur.dir) {
+                    // Round 13: the listing after removing a mismatched project must succeed too.
+                    try distInfo(cur.dir, "zlockun", "1.0", direct: #"{"url":"file:///w/zlockun-v2","dir_info":{}}"#)
+                    let r89 = withDataRoot(child) { PythonUserEnv.rebuild(table: table, force: true, acceptMissing: true) }
+                    let still89 = withDataRoot(child) { PythonUserEnv.current()?.id }
+                    PacksFixture.forceRemove(sp.appendingPathComponent("zlockun-1.0.dist-info"))
+                    for id in withDataRoot(child, { PythonUserEnv.ids() }) {
+                        chmod(withDataRoot(child) { PythonUserEnv.envDir(id).appendingPathComponent("lib/python3.14/site-packages") }.path, 0o755)
+                    }
+                    check("TV89", "the final listing (after removing a mismatched project) fails: a failed build, never published, also with --accept-missing",
+                          { if case .failed(let w) = r89 { return w.contains("after the reinstall") }; return false }() && still89 == cur.id, "\(r89)")
+                } else {
+                    check("TV89", "an unlistable candidate after removal (skipped: running as root)", true, "")
+                }
+                if let cur = withDataRoot(child, { PythonUserEnv.current() }), let sp = PythonUserEnv.sitePackages(cur.dir) {
+                    // Round 13: a pip check that cannot run is not a clean check.
+                    try distInfo(cur.dir, "zcheckerr", "1.0")
+                    let r91 = withDataRoot(child) { PythonUserEnv.rebuild(table: table, force: true, acceptMissing: true) }
+                    let still91 = withDataRoot(child) { PythonUserEnv.current()?.id }
+                    PacksFixture.forceRemove(sp.appendingPathComponent("zcheckerr-1.0.dist-info"))
+                    check("TV91", "pip check cannot run (and names no problem): the rebuild fails and the environment stays, also with --accept-missing",
+                          { if case .failed(let w) = r91 { return w.contains("pip check could not run") }; return false }() && still91 == cur.id, "\(r91)")
+                    // Round 13: a retry that installed another version and then failed is still compared and removed.
+                    try distInfo(cur.dir, "localfail", "1.0", direct: #"{"url":"file:///w/localfail-v2fail","dir_info":{}}"#)
+                    try distInfo(cur.dir, "nowheel_q", "1.0")
+                    let r88 = withDataRoot(child) { PythonUserEnv.rebuild(table: table, force: true, acceptMissing: true) }
+                    let now88 = withDataRoot(child) { PythonUserEnv.current() }
+                    let have88 = now88.map { PythonUserEnv.layer($0.dir).map(\.name) } ?? ["?"]
+                    check("TV88", "a one-at-a-time retry that half-installed 2.0 and failed: compared anyway, removed, and named; never published as 2.0",
+                          { if case .switchedWithout(let f) = r88 { return f.contains("localfail @ file:///w/localfail-v2fail") && f.contains("nowheel_q==1.0") }; return false }()
+                          && !have88.contains("localfail") && now88?.info.base == PythonPack.readySelection(table)?.gen, "\(r88) \(have88)")
+                }
                 // One-at-a-time installs that undo each other are not a success.
                 var fx4 = try pythonPin(server: s)
                 fx4.pin.version = "3.14.13"

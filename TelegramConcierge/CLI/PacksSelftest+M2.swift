@@ -53,6 +53,8 @@ extension PacksHarness {
       "-m pip check")
         # The base of a venv run: dep-2 marks a pack generation whose `dep` breaks `app` (M2b round 3).
         base=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+        # zcheckerr: pip check cannot run and names no problem (M2b round 13).
+        ls -d "$here"/lib/python3.14/site-packages/zcheckerr-*.dist-info >/dev/null 2>&1 && { echo "cannot run" >&2; exit 2; }
         if [ -e "$base/dep-2" ] && ls -d "$here"/lib/python3.14/site-packages/app-*.dist-info >/dev/null 2>&1; then
           echo "app 1.0 has requirement dep<2, but you have dep 2.0."; exit 1
         fi
@@ -60,7 +62,9 @@ extension PacksHarness {
         exit 0 ;;
       "-m pip uninstall")
         shift 3
-        for a in "$@"; do case "$a" in -*) ;; *) rm -rf "$here/lib/python3.14/site-packages/$a"-*.dist-info;; esac; done
+        for a in "$@"; do case "$a" in -*) ;; *) rm -rf "$here/lib/python3.14/site-packages/$a"-*.dist-info
+          # zlockun leaves the packages unlistable after its removal (M2b round 13).
+          [ "$a" = "zlockun" ] && chmod 311 "$here/lib/python3.14/site-packages";; esac; done
         echo "pip-uninstalled $*"
         exit 0 ;;
       "-m pip install")
@@ -83,7 +87,7 @@ extension PacksHarness {
             at=""; base=${r%%#*}; frag=""; [ "$base" != "$r" ] && frag=${r#*#}
             dv="$sp/$last-1.0.dist-info"
             # A url naming "-v2" builds version 2.0 (a local project that moved on, M2b round 12).
-            case "$base" in *-v2*) mv "$dv" "$sp/$last-2.0.dist-info"; dv="$sp/$last-2.0.dist-info"; printf 'Metadata-Version: 2.1\nName: %s\nVersion: 2.0\n\n' "$last" > "$dv/METADATA";; esac
+            case "$base" in *-v2*) mv "$dv" "$sp/$last-2.0.dist-info"; dv="$sp/$last-2.0.dist-info"; printf 'Metadata-Version: 2.1\nName: %s\nVersion: 2.0\n\n' "$last" > "$dv/METADATA"; printf '%s-2.0.dist-info/INSTALLER,,\n' "$last" > "$dv/RECORD";; esac
             if [ -n "$frag" ]; then
               alg=${frag%%=*}; hex=${frag#*=}
               case "$base" in *otherbuild*) hex=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb;; esac
@@ -91,15 +95,18 @@ extension PacksHarness {
             else
               printf '{"url":"%s"}' "$base" > "$dv/direct_url.json"
             fi
+            # A url naming "-v2fail" installs 2.0 and then fails (an interrupted retry, M2b round 13).
+            case "$base" in *-v2fail*) exit 1;; esac
             continue
           fi
           n=${r%%==*}; v=${r#*==}; [ "$v" = "$r" ] && v=1.0; last=$n
           # zbumper's install replaces foo (a dependency moving on, M2b R5).
-          [ "$n" = "zbumper" ] && rm -rf "$sp"/foo-*.dist-info && mkdir -p "$sp/foo-9.9.dist-info" && printf 'Name: foo\nVersion: 9.9\n\n' > "$sp/foo-9.9.dist-info/METADATA" && : > "$sp/foo-9.9.dist-info/RECORD"
+          [ "$n" = "zbumper" ] && rm -rf "$sp"/foo-*.dist-info && mkdir -p "$sp/foo-9.9.dist-info" && printf 'Name: foo\nVersion: 9.9\n\n' > "$sp/foo-9.9.dist-info/METADATA" && echo pip > "$sp/foo-9.9.dist-info/INSTALLER" && printf 'foo-9.9.dist-info/INSTALLER,,\n' > "$sp/foo-9.9.dist-info/RECORD"
           rm -rf "$sp/$n"-*.dist-info          # like pip: the installed version goes first
           mkdir -p "$sp/$n-$v.dist-info"
           printf 'Metadata-Version: 2.1\nName: %s\nVersion: %s\n\n' "$n" "$v" > "$sp/$n-$v.dist-info/METADATA"
-          : > "$sp/$n-$v.dist-info/RECORD"
+          echo pip > "$sp/$n-$v.dist-info/INSTALLER"
+          printf '%s-%s.dist-info/INSTALLER,,\n' "$n" "$v" > "$sp/$n-$v.dist-info/RECORD"
           # zlocksp leaves the new environment's packages unlistable (M2b round 12).
           [ "$n" = "zlocksp" ] && chmod 311 "$sp"
         done
@@ -130,6 +137,7 @@ extension PacksHarness {
               [ -e "$di" ] || continue
               [ -d "$di" ] || { echo "not a project folder: $di" >&2; exit 5; }
               [ -e "$di/RECORD" ] || { echo "an incomplete installation (no RECORD) at $di" >&2; exit 7; }
+              { [ -e "$di/INSTALLER" ] && grep -q "^$(basename "$di")/INSTALLER," "$di/RECORD"; } || { echo "an incomplete installation (not finished by its installer) at $di" >&2; exit 7; }
               if [ -e "$di/METADATA" ] && [ ! -r "$di/METADATA" ]; then echo "PermissionError: $di/METADATA" >&2; exit 3; fi
               name=$(sed -n '/^$/q; s/^Name: //p' "$di/METADATA" 2>/dev/null | head -n 1)
               ver=$(sed -n '/^$/q; s/^Version: //p' "$di/METADATA" 2>/dev/null | head -n 1)
