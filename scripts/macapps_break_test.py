@@ -39,6 +39,10 @@ STATUS, HOOKS = T + "MacAppStatus.swift", "TelegramConcierge/Services/ToolPacks/
 HTMLSTATUS = "TelegramConcierge/Services/ToolPacks/HTMLPDF/HTMLPDFStatus.swift"
 MATRIX, MDNS, MRUN = T + "WebKitMatrix.swift", T + "WebKitMatrix+DNS.swift", T + "WebKitMatrix+Run.swift"
 ADMIT, RENDER, WK, GROUP = (T + "HTMLPDFAdmission.swift", T + "HTMLPDFRender.swift", T + "WebKitPDF.swift", T + "GroupProcess.swift")
+# M6c (plan §35): fresh-Mac gate fixes.
+OUTCOME, CODECHECK, OFFICE = T + "MacAppOutcome.swift", T + "MacCodeCheck.swift", "TelegramConcierge/Services/ToolPacks/Office/OfficeEngine.swift"
+QSRV, QCMD = "TelegramConcierge/CLI/QuickSetup/QuickSetupHTTPServer.swift", "TelegramConcierge/CLI/QuickSetup/QuickSetupCommand.swift"
+TCCMD = "TelegramConcierge/CLI/ToolchainCommand.swift"
 
 # (id, label, witness check, selftest group filter, file, [(old, new)])
 MUTATIONS = [
@@ -193,6 +197,71 @@ MUTATIONS = [
      [("        guard !isControl else { open(); return }", "        guard !isControl, false else { open(); return }")]),
     ("Q58", "an old refusal is reused forever", "MF32", "matrix admission", MRUN,
      [("if Date().timeIntervalSince(r.at) < negativeCacheSeconds {", "if true {")]),
+    # M6c (plan §35.1–§35.9; P700+)
+    ("P700", "F1: no Gatekeeper assessment when the requirement fails", "MO21", "install outcome notarization", SUP,
+     [("        if !(notarized.ok && notarized.cdhash == cdhash) {\n            progress(\"notarization\", 0, 0)",
+       "        if false {\n            progress(\"notarization\", 0, 0)")]),
+    ("P701", "F1: an assessment label 'Notarized' admits the app without the requirement", "MO22", "install outcome notarization", SUP,
+     [("            assessment = a\n            notarized = notarizationCheck()",
+       "            assessment = a\n            notarized = notarizationCheck()\n            if a.notarizedSource { notarized.ok = true; notarized.cdhash = cdhash }")]),
+    ("P702", "F1: a hung assessment is waited for without a deadline", "MO23", "install outcome notarization", CODECHECK,
+     [("            if Date().timeIntervalSince(started) >= timeout { return Assessment(end: .timedOut, seconds: Date().timeIntervalSince(started)) }",
+       "            _ = timeout"),
+      ("            while Date().timeIntervalSince(started) < limit {", "            while Date().timeIntervalSince(started) < limit * 1000 {")]),
+    ("P703", "F2: a notarization failure becomes a permanent refusal", "MO1", "install outcome cooldown", OUTCOME,
+     [("        default:\n            return Class(kind: .cooldown, dropKept: false)\n        }",
+       "        default:\n            return Class(kind: r.cause == .notarization_unconfirmed ? .refused : .cooldown, dropKept: false)\n        }")]),
+    ("P704", "F2: the verified download is not kept", "MO2", "install outcome cooldown", SUP,
+     [("                MacAppOutcome.keep(app, source: source, file: dmg, sha256: sha.lowercased(), imageIdentifier: nil)", "                _ = sha")]),
+    ("P705", "F2: a cool-down does not block the next request", "MO3", "install outcome cooldown", OUTCOME,
+     [("            guard let until = rec.retryAfter, until > now else { return nil }", "            guard let until = rec.retryAfter, until > now, false else { return nil }")]),
+    ("P706", "F2: a kept image is reused without re-verification", "MO7", "install outcome kept image", SUP,
+     [("            guard RuntimeFS.sha256(file: k.url) == sha.lowercased(), source.size == nil || source.size == k.record.size else {",
+       "            guard source.size == nil || source.size == k.record.size else {")]),
+    ("P707", "F2: a refusal is retried automatically", "MO9", "install outcome refusal", OUTCOME,
+     [("        case .refused: return Blocking(report: rec.report, kind: .refused, retryAfter: nil)", "        case .refused: return nil")]),
+    ("P708", "F2: an established image property is only a cool-down", "MO8", "install outcome refusal", OUTCOME,
+     [('            if let p = r.details["image_property"], p == "no_bundle" || p == "oversize" { return Class(kind: .refused, dropKept: true) }', "")]),
+    ("P709", "F2: records are shared across pins (digest ignored)", "MO11", "install outcome per digest", OUTCOME,
+     [('        PackStorePaths.pinFile(MacAppInstallRef.ref(app), "last-\\(digest16(digest)).json")', '        PackStorePaths.pinFile(MacAppInstallRef.ref(app), "last-shared.json")'),
+      ("guard let rec = (try? PackFS.readJSON(MacAppOutcomeRecord.self, url)) ?? nil, rec.sourceDigest == source.digest else {",
+       "guard let rec = (try? PackFS.readJSON(MacAppOutcomeRecord.self, url)) ?? nil else {")]),
+    ("P710", "F2: a legacy refusal of another pin is deleted instead of converted", "MO12", "install outcome per digest", OUTCOME,
+     [("        if RuntimeFS.kind(target.path) == .absent {\n            let rep", "        if false {\n            let rep")]),
+    ("P711", "F2: an unreadable record lets a new attempt through", "MO13", "install outcome unreadable", OUTCOME,
+     [("        guard until > now else { return nil }\n        return Blocking(report: .make(app.rawValue, ref: MacAppInstallRef.ref(app), step: .install, cause: .store_error,",
+       "        guard until > now, false else { return nil }\n        return Blocking(report: .make(app.rawValue, ref: MacAppInstallRef.ref(app), step: .install, cause: .store_error,")]),
+    ("P712", "F3: a stored failure in the owner's answer is read as installing", "MO17", "install outcome answers", OFFICE,
+     [("        default:\n            var rep: PackFailureReport?", "        default:\n            if true { return .installing }\n            var rep: PackFailureReport?")]),
+    ("P713", "F3: a pre-§35 owner's bare `started` is taken as installing", "MO15", "install outcome answers", OFFICE,
+     [("            return state == \"started\" ? .legacyStarted : .failed(", "            return state == \"started\" ? .started : .failed(")]),
+    ("P714", "F3: the owner's socket answer is not versioned", "MO18", "install outcome answers", INST,
+     [('        var out: [String: Any] = ["v": 2, "app": app.rawValue]', '        var out: [String: Any] = ["app": app.rawValue]')]),
+    ("P715", "F5: an empty error response stays untyped", "MO19", "menu responses", QSRV,
+     [("        if response.status >= 400, response.body.isEmpty,", "        if response.status >= 400, response.body.isEmpty, false,")]),
+    ("P716", "F5: a used menu link answers an empty 404", "MO20", "menu responses", QCMD,
+     [("let cookie = await workflow.exchange(token: token) else { return Self.usedLinkPage }", "let cookie = await workflow.exchange(token: token) else { return .status(404) }")]),
+    ("P717", "F9: Browse without a GUI session is forwarded", "MO25", "browse no gui", REG,
+     [("        if isManagedBrowse(config), !WebKitPDFHelper.hasGUISession() { return noGUIRefusal }", "        _ = config")]),
+    ("P718", "F11: Node's compile cache stays in the shared temp folder", "MO26", "browse environment", REG,
+     [('        env["NODE_COMPILE_CACHE"] = cache.path', '        _ = cache')]),
+    ("P719", "F6: the default assistant keeps Playwright's shared profile", "MO26", "browse environment", REG,
+     [('            env["PLAYWRIGHT_MCP_USER_DATA_DIR"] = profile.path', '            _ = profile')]),
+    ("P720", "F10: the macOS status shows the legacy poppler toolchain", "MO28", "toolchain status mac", TCCMD,
+     [("                if pack == nil {\n                    try ToolchainCommand.runPacks([\"status\"])", "                if pack == nil, false {\n                    try ToolchainCommand.runPacks([\"status\"])")]),
+    ("P721", "F10: user-facing lines keep the agent's `briglia-toolchain`", "MO27", "toolchain status mac", TCCMD,
+     [('        line.replacingOccurrences(of: "briglia-toolchain ", with: "briglia toolchain ")', '        line')]),
+
+    ("P722", "F6: --test-type passed for every Chrome major", "MO30", "browse quiet launch", BROWSE,
+     [("    static func policy(major: Int?) -> LaunchPolicy { major.map { testTypeReviewedMajors.contains($0) } == true ? .reviewed : .fallback }",
+       "    static func policy(major: Int?) -> LaunchPolicy { .reviewed }")]),
+    ("P723", "F6: Playwright's own disabled features dropped from Briglia's list", "MO29", "browse quiet launch", BROWSE,
+     [('let features = "--disable-features=" + (playwrightDisabledFeatures + quietFeatures).joined(separator: ",")',
+       'let features = "--disable-features=" + quietFeatures.joined(separator: ",")')]),
+    ("P724", "F6: Chrome's crash database left in the default Chrome folder", "MO31", "browse quiet launch", BROWSE,
+     [('var env: [String: String] = ["BREAKPAD_DUMP_LOCATION": crash.path, policyKey: p.rawValue]', 'var env: [String: String] = [policyKey: p.rawValue]')]),
+    ("P725", "F6: the quiet features are not disabled", "MO29", "browse quiet launch", BROWSE,
+     [('    static let quietFeatures = ["MacAppCodeSignClone", "NativeNotifications", "SystemNotifications"]', '    static let quietFeatures: [String] = []')]),
 ]
 
 
