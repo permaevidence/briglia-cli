@@ -41,6 +41,7 @@ MDG, OLL, OPR, ORF, OEN, OCV, OPD, OST5, ORW = (T + "PackMembersDigest.swift", O
 MCC = T + "MacApps/MacCodeCheck.swift"
 MAD = T + "MacApps/MacAppDetection.swift"
 TTS = "TelegramConcierge/CLI/TestToolShims.swift"
+PLC = "TelegramConcierge/Utilities/PlatformCompat.swift"
 TCS = "TelegramConcierge/Services/ToolchainService.swift"
 GEN, MAE, GIT, LPM, SCH, REP = (T + "PackGeneratedFiles.swift", "TelegramConcierge/Services/MediaAudioExtraction.swift",
                                 "TelegramConcierge/Services/GitCheckpoint.swift", "TelegramConcierge/Services/LinuxPackageMap.swift",
@@ -714,8 +715,8 @@ MUTATIONS = [
      [('        guard parts.count >= 2, parts[parts.count - 2] == "__pycache__", let last = parts.last,',
        '        guard parts.count >= 2, let last = parts.last,')]),
     # --- M5b round 2: the Homebrew incident (test shims) and Codex r1 ---
-    ("P443", "Homebrew lookups ignore the test shim seam", "TO46", "m5b test shims", TCS,
-     [('        if let shim = PackSeams.env("BRIGLIA_PACK_TEST_BREW") {', '        if let shim = PackSeams.env("BRIGLIA_PACK_TEST_BREW_OFF") {')]),
+    ("P443", "package-manager lookups ignore the test-shim guard", "TO46", "m5b test shims", PLC,
+     [("        if let guarded = PackageManagerGuard.lookup(name) { return guarded }\n", "")]),
     ("P444", "the test shims are not put first on PATH", "TO46", "m5b test shims", TTS,
      [('        setenv("PATH", ([dir] + rest).joined(separator: ":"), 1)\n', '        setenv("PATH", (rest + [dir]).joined(separator: ":"), 1)\n')]),
     ("P445", "a changed bytecode entry that is a link is tolerated", "TO47", "m5b request checks", MCC,
@@ -729,15 +730,26 @@ MUTATIONS = [
      [('            let v = verdict(name: name, readEngine: { readEngineRecord(rec) }, ownerAlive: isOwnerAlive, groupGone: { pgid in',
        '            let early = readEngineRecord(rec)\n            let v = verdict(name: name, readEngine: { early }, ownerAlive: isOwnerAlive, groupGone: { pgid in')]),
     ("P449", "a failed staging leaves its temporary file", "TO50", "m5b output checks", OCV,
-     [('            close(fd)\n            guard let problem else { return nil }\n            unlink(path)\n',
-       '            close(fd)\n            guard let problem else { return nil }\n')]),
+     [('            guard let problem else { return nil }\n            unlink(path)\n',
+       '            guard let problem else { return nil }\n')]),
     ("P450", "without hard links the target is created and written in place", "TO50", "m5b output checks", OCV,
      [('        let moved: Int32 = fault("rename") ?? renameNoReplace(tmp.path, target.path)',
        '        let moved: Int32 = fault("rename") ?? (stage(target.path) == nil ? 0 : EIO)')]),
-    ("P451", "a lost owner answer reported as installing", "TO51", "m5b engine decisions", OEN,
-     [('            switch PackToolchainCLI.observe(OfficePack.id, table: table) {', '            switch Optional(PackOwner.Answer(state: .installing, pack: OfficePack.id)) {')]),
+    ("P451", "a lost owner answer reported as installing without asking again", "TO51", "m5b engine decisions", OEN,
+     [("            } catch {\n                continue\n            }\n", "            } catch {\n                return .failure(installing(nil))\n            }\n")]),
     ("P452", "the conversion result drops user_must_act", "TO52", "m5b linux libraries", OCV,
      [('        if !out.ok && out.userMustAct == nil { out.userMustAct = false }\n', '        out.userMustAct = nil\n')]),
+    # --- M5b round 3 (Codex r2) ---
+    ("P453", "the absolute Homebrew lookup ignores the test-shim guard", "TO46", "m5b test shims", TCS,
+     [('        if let guarded = PackageManagerGuard.lookup("brew") { return guarded }\n', "")]),
+    ("P454", "ready but not admissible reported as installing", "TO51", "m5b engine decisions", OEN,
+     [('error: "engine_unavailable", cause: "not_ready_after_ready",', 'error: "engine_installing", cause: "not_ready_after_ready",')]),
+    ("P455", "a failed engine-record lookup counts as no record", "TO53", "m5b run folders", ORF,
+     [("        if lstat(rec.path, &st) != 0 { return (nil, errno != ENOENT) }", "        if lstat(rec.path, &st) != 0 { return (nil, false) }")]),
+    ("P456", "a close error still publishes", "TO50", "m5b output checks", OCV,
+     [("            if problem == nil, closed != 0 { problem = closed }\n", "")]),
+    ("P457", "an incomplete shim folder is reused", "TO46", "m5b test shims", TTS,
+     [("        return names.allSatisfy { RuntimeFS.kind(dir + \"/\" + $0)", "        return [\"brew\"].allSatisfy { RuntimeFS.kind(dir + \"/\" + $0)")]),
 ]
 
 
