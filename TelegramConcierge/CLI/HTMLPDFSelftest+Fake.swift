@@ -86,6 +86,20 @@ enum FakeHeadlessShell {
             let argv: [UnsafeMutablePointer<CChar>?] = [strdup("/bin/sleep"), strdup("297"), nil]
             _ = posix_spawn(&pid, "/bin/sleep", nil, nil, argv, nil)
             while true { sleep(60) }
+        case "waitchild":
+            // Like Chrome's browser process: on TERM the leader waits for its
+            // child before exiting. Only a TERM sent to the whole group lets
+            // it finish within the grace period (planted bug H19).
+            var pid: pid_t = 0
+            let argv: [UnsafeMutablePointer<CChar>?] = [strdup("/bin/sleep"), strdup("297"), nil]
+            _ = posix_spawn(&pid, "/bin/sleep", nil, nil, argv, nil)     // spawned before TERM is blocked
+            var set = sigset_t(); sigemptyset(&set); sigaddset(&set, SIGTERM)
+            pthread_sigmask(SIG_BLOCK, &set, nil)
+            var got: Int32 = 0
+            sigwait(&set, &got)
+            var st: Int32 = 0
+            while waitpid(pid, &st, 0) < 0 && errno == EINTR {}
+            exit(0)
         case "nosandbox":
             FileHandle.standardError.write(Data("[1206/0:FATAL:zygote_host_impl_linux.cc(144)] No usable sandbox! If you are running on Ubuntu 23.10+ …\n".utf8))
             exit(133)

@@ -382,6 +382,20 @@ final class HTMLPDFHarness {
                       hung == .done(.timedOut) && left == 0 && gone && copies().isEmpty && Date().timeIntervalSince(start) < 15, "\(String(describing: hung)) left \(left) engine gone \(gone)")
                 killEngine(chs)
             }
+            // The deadline TERM goes to the whole group (planted bug H19): a
+            // leader that waits for its child on TERM ends within the grace
+            // period only if the child got the TERM too; otherwise it takes
+            // the 5-second KILL path.
+            try FakeHeadlessShell.setMode(chs, "waitchild")
+            let w0 = Date()
+            let waited = bounded(25, chs: chs) {
+                HeadlessShellPDF.printPage(executable: exe, input: input, output: out("waitchild.pdf"), paper: "a4", fontsDir: nil, fontsConf: nil, deadline: 2)
+            }
+            let wElapsed = Date().timeIntervalSince(w0)
+            Thread.sleep(forTimeInterval: 0.5)
+            check("HP45b", "the deadline TERM reaches the whole group: a leader that waits for its child on TERM ends within the grace period, not by the KILL fallback",
+                  waited == .done(.timedOut) && wElapsed < 4.5 && sleepers() == 0 && engineGone(chs), "\(String(describing: waited)) \(String(format: "%.1f", wElapsed)) s")
+            killEngine(chs)
             // Cancellation (round-1 review, P2): the command's signal source
             // sets the flag; the group is stopped and reaped, files removed.
             try FakeHeadlessShell.setMode(chs, "hang")
