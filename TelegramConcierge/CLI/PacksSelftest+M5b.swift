@@ -7,7 +7,7 @@ import Darwin
 
 // MARK: - M5b (plan §32): the members digest, the Linux library preflight,
 // setup surfaces, `__office-convert`'s run hygiene, the raw launchers and
-// the engine decisions (TO1–TO44). Fake engines only: no LibreOffice runs.
+// the engine decisions (TO1–TO46). Fake engines only: no LibreOffice runs.
 
 extension PacksHarness {
     func runM5b() {
@@ -21,6 +21,36 @@ extension PacksHarness {
         run("m5b run folders") { try runM5bFolders() }
         run("m5b cancel and raw") { try runM5bChildren() }
         run("m5b compiled pins") { runM5bPins() }
+        run("m5b test shims") { runM5bShims() }
+    }
+
+    // MARK: test shims (2026-12-05 Homebrew incident)
+
+    /// Every lookup a selftest makes finds the refusing shims, never the real
+    /// package managers; a shipped build ignores the seam.
+    private func runM5bShims() {
+        let env = ProcessInfo.processInfo.environment
+        let seam = env["BRIGLIA_PACK_TEST_BREW"] ?? ""
+        let dir = env["BRIGLIA_TEST_SHIM_DIR"] ?? ""
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: seam.isEmpty ? "/usr/bin/false" : seam)
+        p.arguments = ["install", "ffmpeg"]
+        var childEnv = env
+        childEnv.removeValue(forKey: "BRIGLIA_TEST_SHIM_LOG")   // keep this deliberate call out of the guard's log
+        p.environment = childEnv
+        let err = Pipe(); p.standardError = err; p.standardOutput = FileHandle.nullDevice
+        var refused = false
+        if (try? p.run()) != nil {
+            let text = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            p.waitUntilExit()
+            refused = p.terminationStatus == TestToolShims.refusedStatus && text.contains("\(TestToolShims.marker) MUTATING")
+        }
+        check("TO46", "test shims: Homebrew lookups (absolute and on PATH) and apt-get/dnf find the refusing shims; a shipped build ignores the seam",
+              !seam.isEmpty && ToolchainService.brewPath() == seam && refused
+              && PlatformBinary.find("brew") == dir + "/brew" && PlatformBinary.find("apt-get") == dir + "/apt-get"
+              && PlatformBinary.find("dnf") == dir + "/dnf"
+              && PackSeams.env("BRIGLIA_PACK_TEST_BREW", environment: ["BRIGLIA_PACK_TEST_BREW": seam], version: "0.2.75") == nil,
+              "seam=\(seam) brewPath=\(ToolchainService.brewPath() ?? "nil") refused=\(refused)")
     }
 
     // MARK: fixtures
@@ -170,6 +200,16 @@ extension PacksHarness {
               f.error == "missing_system_libraries" && f.userAction?.contains("sudo apt-get install -y libx11-xcb1") == true
               && f.next.first?.hasPrefix("sudo apt-get install -y") == true && f.launcherExit == 69
               && OfficeRaw.report(f).cause == .missing_system_lib && OfficeRaw.report(f).userMustAct)
+        func decoded(_ r: OfficeConvertResult) -> [String: Any] {
+            (try? JSONSerialization.jsonObject(with: Data(r.json.utf8))) as? [String: Any] ?? [:]
+        }
+        let refusal = decoded(.failed(f))
+        let plain = decoded(.failed(OfficeFailure(error: "conversion_failed", cause: "engine_exit", detail: "x")))
+        let good = decoded(OfficeConvertResult(ok: true, output: "/o.pdf"))
+        check("TO52", "the conversion result itself carries user_must_act: true for missing libraries, false for other failures, absent on success",
+              refusal["user_must_act"] as? Bool == true && refusal["error"] as? String == "missing_system_libraries"
+              && plain["user_must_act"] as? Bool == false && decoded(.bad("input", "x"))["user_must_act"] as? Bool == false
+              && good["user_must_act"] == nil, "\(refusal) \(plain)")
     }
 
     // MARK: setup surfaces (§32.7)
@@ -229,7 +269,22 @@ extension PacksHarness {
         let owner = OfficeEngine.askOwner(table: table, origin: "launcher")
         OwnerSocket.transportForTesting = { _ in ["state": "installing", "pack": "libreoffice", "percent": 41, "phase": "download"] }
         let inst = OfficeEngine.askOwner(table: table, origin: "launcher")
+        // Codex r1, P2: a lost answer is installing only when a recheck shows it.
+        func lost(status: [String: Any]?) -> OfficeEngine.OwnerAnswer {
+            OwnerSocket.transportForTesting = { o in
+                if o["type"] as? String == "pack_request" { throw OwnerSocket.Failure.lost }
+                guard let status else { throw OwnerSocket.Failure.unavailable }
+                return status
+            }
+            return OfficeEngine.askOwner(table: table, origin: "launcher")
+        }
+        var lostNotes: [String] = []
+        if case .failure(let f) = lost(status: nil), f.error == "engine_unavailable", f.cause == "owner_reply_lost" {} else { lostNotes.append("no recheck answer") }
+        if case .failure(let f) = lost(status: ["state": "not_installed", "pack": "libreoffice"]), f.error == "engine_unavailable" {} else { lostNotes.append("recheck: not installed") }
+        if case .failure(let f) = lost(status: ["state": "installing", "pack": "libreoffice", "percent": 7, "phase": "download"]), f.error == "engine_installing" {} else { lostNotes.append("recheck: installing") }
         OwnerSocket.transportForTesting = nil
+        check("TO51", "a lost owner answer counts as installing only when a recheck shows the install; otherwise engine_unavailable (owner_reply_lost)",
+              lostNotes.isEmpty, lostNotes.joined(separator: "; "))
         var ownerOK = false, instOK = false
         if case .failure(let f) = owner { ownerOK = f.error == "assistant_not_running" && f.next == ["briglia toolchain install libreoffice"] }
         if case .failure(let f) = inst { instOK = f.error == "engine_installing" && f.progress == "installing 41 % (download)" }
@@ -289,8 +344,77 @@ extension PacksHarness {
               && MacCodeCheck.deviationProblem(added: [], altered: [], missing: []) != nil
               && !MacCodeCheck.isBytecode("__pycache__/.pyc") && !MacCodeCheck.isBytecode("a/../__pycache__/b.pyc")
               && MacCodeCheck.isBytecode("a/__pycache__/b.cpython-313.pyc"))
+        let probe = m5bSealProbe()
+        check("TO47", "installed-app seal on a real scratch bundle: bytecode added or altered is tolerated; a changed source file disguised as a link into __pycache__, or a bytecode name that is a link, still fails",
+              probe.ok, probe.detail)
+        check("TO48", "only LibreOffice may deviate by bytecode; Chrome keeps the strict seal",
+              MacAppDetector.toleratesBytecode(.libreoffice) && !MacAppDetector.toleratesBytecode(.chrome))
         #endif
     }
+
+    #if os(macOS)
+    /// A scratch, ad-hoc-signed bundle checked by the real Security
+    /// framework (Codex implementation review r1, P1). Nothing is installed
+    /// or registered; the folder lives in this group's scratch.
+    private func m5bSealProbe() -> (ok: Bool, detail: String) {
+        let fm = FileManager.default
+        let app = group.appendingPathComponent("seal-\(UUID().uuidString.prefix(8))/Probe.app")
+        let c = app.appendingPathComponent("Contents")
+        let res = c.appendingPathComponent("Resources")
+        let cache = res.appendingPathComponent("__pycache__")
+        let ident = "com.permaevidence.briglia.sealprobe"
+        do {
+            try fm.createDirectory(at: c.appendingPathComponent("MacOS"), withIntermediateDirectories: true)
+            try fm.createDirectory(at: cache, withIntermediateDirectories: true)
+            try fm.copyItem(atPath: "/usr/bin/true", toPath: c.appendingPathComponent("MacOS/Probe").path)
+            let plist: [String: Any] = ["CFBundleIdentifier": ident, "CFBundleExecutable": "Probe",
+                                        "CFBundleShortVersionString": "1.0", "CFBundlePackageType": "APPL"]
+            try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0).write(to: c.appendingPathComponent("Info.plist"))
+            try Data("print('sealed')\n".utf8).write(to: res.appendingPathComponent("uno.py"))
+            try Data("shipped".utf8).write(to: cache.appendingPathComponent("shipped.cpython-313.pyc"))
+        } catch { return (false, "fixture: \(error)") }
+        let sign = Process()
+        sign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        sign.arguments = ["--force", "--sign", "-", "--identifier", ident, app.path]
+        sign.standardOutput = FileHandle.nullDevice; sign.standardError = FileHandle.nullDevice
+        guard (try? sign.run()) != nil else { return (false, "codesign did not start") }
+        sign.waitUntilExit()
+        guard sign.terminationStatus == 0 else { return (false, "codesign failed \(sign.terminationStatus)") }
+        let req = "identifier \"\(ident)\""
+        func seal() -> (Bool, Int, String) {
+            let r = MacCodeCheck.validateToleratingBytecode(app.path, requirement: req)
+            return (r.0.ok, r.tolerated, r.0.message)
+        }
+        var notes: [String] = []
+        let clean = seal()
+        if !(clean.0 && clean.1 == 0) { notes.append("clean bundle: \(clean)") }
+        do {
+            try Data("rewritten".utf8).write(to: cache.appendingPathComponent("shipped.cpython-313.pyc"))
+            try Data("added".utf8).write(to: cache.appendingPathComponent("added.cpython-313.pyc"))
+        } catch { return (false, "bytecode write: \(error)") }
+        let bytecode = seal()
+        if !(bytecode.0 && bytecode.1 == 2) { notes.append("bytecode only: \(bytecode)") }
+        // A changed source file behind a link whose target is named like bytecode.
+        do {
+            try Data("print('changed')\n".utf8).write(to: cache.appendingPathComponent("payload.cpython-313.pyc"))
+            try fm.removeItem(at: res.appendingPathComponent("uno.py"))
+            try fm.createSymbolicLink(atPath: res.appendingPathComponent("uno.py").path, withDestinationPath: "__pycache__/payload.cpython-313.pyc")
+        } catch { return (false, "link fixture: \(error)") }
+        let disguised = seal()
+        if disguised.0 || !disguised.2.contains("uno.py") { notes.append("disguised source: \(disguised)") }
+        // The source restored; now a bytecode name that is itself a link.
+        do {
+            try fm.removeItem(at: res.appendingPathComponent("uno.py"))
+            try Data("print('sealed')\n".utf8).write(to: res.appendingPathComponent("uno.py"))
+            try fm.removeItem(at: cache.appendingPathComponent("payload.cpython-313.pyc"))
+            try fm.createSymbolicLink(atPath: cache.appendingPathComponent("linked.cpython-313.pyc").path, withDestinationPath: "../uno.py")
+        } catch { return (false, "second link fixture: \(error)") }
+        let linked = seal()
+        if linked.0 || !linked.2.contains("not a plain file") { notes.append("linked bytecode name: \(linked)") }
+        try? fm.removeItem(at: app.deletingLastPathComponent())
+        return (notes.isEmpty, notes.joined(separator: "; "))
+    }
+    #endif
 
     // MARK: output checks (§32.5)
 
@@ -323,6 +447,30 @@ extension PacksHarness {
         let names = PackFS.namesAnywhere(dir)
         check("TO24", "publication never replaces a file; no temporary file is left",
               first == .published && second == .exists && FileManager.default.contents(atPath: target.path) == good && names == ["o.pdf"], "\(names)")
+        // Codex r1, P2: injected I/O failures on both publication paths.
+        func pubCase(_ name: String, faults: [String: Int32], existing: Data? = nil) -> (OfficeConvert.Published, [String], Data?) {
+            let d = group.appendingPathComponent("pub-\(name)", isDirectory: true)
+            try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+            let t = d.appendingPathComponent("o.pdf")
+            if let existing { try? existing.write(to: t) }
+            OfficeConvert.publishFaultForTesting = { faults[$0] }
+            defer { OfficeConvert.publishFaultForTesting = nil }
+            let r = OfficeConvert.publish(good, to: t)
+            return (r, PackFS.namesAnywhere(d).sorted(), FileManager.default.contents(atPath: t.path))
+        }
+        var notes: [String] = []
+        for step in ["write", "fsync", "fchmod"] {
+            let r = pubCase("stage-\(step)", faults: [step: EIO])
+            if case .failed = r.0, r.1.isEmpty {} else { notes.append("\(step) failure: \(r)") }
+        }
+        let viaRename = pubCase("rename", faults: ["link": ENOTSUP])
+        if !(viaRename.0 == .published && viaRename.1 == ["o.pdf"] && viaRename.2 == good) { notes.append("no hard links: \(viaRename)") }
+        let noRename = pubCase("norename", faults: ["link": ENOTSUP, "rename": ENOTSUP])
+        if case .failed = noRename.0, noRename.1.isEmpty {} else { notes.append("neither: \(noRename)") }
+        let taken = pubCase("taken", faults: ["link": EPERM], existing: Data("theirs".utf8))
+        if !(taken.0 == .exists && taken.1 == ["o.pdf"] && taken.2 == Data("theirs".utf8)) { notes.append("existing without hard links: \(taken)") }
+        check("TO50", "publication with I/O failures: a failed staging leaves nothing; without hard links a non-replacing rename publishes whole or nothing, never over an existing file",
+              notes.isEmpty, notes.joined(separator: "; "))
     }
 
     // MARK: conversions with fake engines (§32.5)
@@ -419,6 +567,25 @@ extension PacksHarness {
 
     // MARK: run folders (§32.5)
 
+    /// The interleaving of TO49 on the real sweep: the folder starts with
+    /// no engine record; the liveness check (injected) writes one naming
+    /// this process's own live group, then reports the owner dead.
+    private func m5bSweepRace() -> (kept: Bool, detail: String) {
+        _ = officeBase()
+        guard let base = try? OfficeRunFolder.ensureBase() else { return (false, "no base") }
+        let dir = base.appendingPathComponent("999998-1-race", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let me = OfficeChildIdentity(pid: getpid(), pgid: getpgrp(), start: RuntimeProcessIdentity.startTime(pid: getpid()) ?? 0)
+        let folder = OfficeRunFolder(dir: dir)
+        _ = OfficeRunFolder.sweep(isOwnerAlive: { o in
+            if o.pid == 999998 { _ = folder.recordEngine(me) }
+            return false
+        })
+        let kept = RuntimeFS.kind(dir.path) == .directory
+        return (kept, kept ? "" : "the sweep removed a live engine's folder")
+    }
+
     private func runM5bFolders() throws {
         let alive: (OfficeRunFolder.Owner) -> Bool = { $0.pid == 1 }
         let gone: (Int32) -> Bool? = { _ in true }
@@ -432,6 +599,12 @@ extension PacksHarness {
               && OfficeRunFolder.verdict(name: "77-5-x", engine: engine, engineRecordUnreadable: false, ownerAlive: alive, groupGone: gone) == .remove
               && OfficeRunFolder.verdict(name: "77-5-x", engine: nil, engineRecordUnreadable: true, ownerAlive: alive, groupGone: gone) == .keepUnknown
               && OfficeRunFolder.verdict(name: "junk", engine: nil, engineRecordUnreadable: false, ownerAlive: { _ in false }, groupGone: gone) == .keepUnknown)
+        // Codex r1, P1: the owner records its engine and dies between a
+        // sweep's look at the folder and its liveness check. The sweep must
+        // read the record only after the owner is known gone.
+        let racing = m5bSweepRace()
+        check("TO49", "stale-folder sweep: an engine recorded just before its owner died keeps the folder while the engine's group lives",
+              racing.kept, racing.detail)
         let b = officeBase()
         _ = try OfficeRunFolder.ensureBase()
         var st = stat()

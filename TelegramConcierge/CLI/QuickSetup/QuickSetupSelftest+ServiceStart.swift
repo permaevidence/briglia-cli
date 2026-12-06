@@ -169,11 +169,14 @@ extension SelftestContext {
         let savedPack = QuickSetupEnvironment.packPythonApplies
         QuickSetupEnvironment.packPythonApplies = { false }
         // …and without the ffmpeg pack (toolchain M3: with it, no Homebrew ffmpeg).
+        // (Toolchain M5b: nor Briglia's LibreOffice, so the Homebrew cask job stays.)
         let savedApplies = QuickSetupEnvironment.packApplies
+        let savedOffice = QuickSetupEnvironment.officeFromBriglia
         QuickSetupEnvironment.packApplies = { _ in false }
+        QuickSetupEnvironment.officeFromBriglia = { false }
         defer {
             QuickSetupEnvironment.pythonFormulaNeeded = saved; QuickSetupEnvironment.packPythonApplies = savedPack
-            QuickSetupEnvironment.packApplies = savedApplies
+            QuickSetupEnvironment.packApplies = savedApplies; QuickSetupEnvironment.officeFromBriglia = savedOffice
         }
         var asked = 0
         let formula = PythonRuntime.homebrewPythonFormula
