@@ -93,6 +93,7 @@ _MAX_STREAM = 32 * 1024 * 1024
 _MAX_SECTIONS = 256
 _MAX_ENTRIES = 1_000_000
 _MAX_OBJECT = 4 * 1024 * 1024
+_entry_table = dict      # the cross-reference entry map (a test may count its peak size)
 
 
 def _png_unpredict(data: bytes, columns: int) -> bytes:
@@ -141,7 +142,7 @@ def _stream_bytes(data: bytes, at: int) -> tuple:
 def _active_root(data: bytes) -> bytes | None:
     """The body of the document catalog the newest trailer names, following
     /Prev sections and compressed object streams (newest definition wins)."""
-    entries = {}
+    entries = _entry_table()
     root = None
     off = int(list(re.finditer(rb"startxref\s+(\d+)", data))[-1].group(1))
     seen = set()

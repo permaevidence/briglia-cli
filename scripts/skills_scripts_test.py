@@ -9,6 +9,7 @@ Exit 0 when every check passes.
 """
 import argparse
 import json
+import re
 import os
 import signal
 import subprocess
@@ -122,6 +123,33 @@ if os.environ.get("T_SIGNAL_IN_COPY"):
             f.write(data[len(data) // 2:])
         return dst
     _sh.copyfile = _half_copy
+if os.environ.get("T_SIGNAL_AFTER_RESTORE"):
+    # SIGTERM right after stop_on_signal() gives TERM back its previous handler.
+    import signal as _sg6
+    _real_signal6, _getsig6 = _sg6.signal, _sg6.getsignal
+    def _hooked_signal6(sig, handler):
+        before = _getsig6(sig)
+        out = _real_signal6(sig, handler)
+        if sig == _sg6.SIGTERM and getattr(before, "__name__", "") == "_raise":
+            os.kill(os.getpid(), _sg6.SIGTERM)
+        return out
+    _sg6.signal = _hooked_signal6
+if os.environ.get("T_FOLDER_AT_ASIDE") or os.environ.get("T_PAUSE_AFTER_FIRST_PUBLISH"):
+    # Publication hooks: a folder takes t.pdf's name right after the earlier
+    # t.pdf was set aside; or a pause after the first file moves in.
+    import os as _os5, time as _tm5
+    _real_replace5, _seen5 = _os5.replace, {"n": 0}
+    def _hooked_replace5(src, dst, *a, **k):
+        out = _real_replace5(src, dst, *a, **k)
+        if os.environ.get("T_FOLDER_AT_ASIDE") and ".briglia-doc-" not in str(src) and ".briglia-doc-" in str(dst) \
+                and _os5.path.basename(str(src)) == "t.pdf":
+            _os5.makedirs(str(src))
+        if os.environ.get("T_PAUSE_AFTER_FIRST_PUBLISH") and ".briglia-doc-" in str(src) and ".briglia-doc-" not in str(dst):
+            _seen5["n"] += 1
+            if _seen5["n"] == 1:
+                _tm5.sleep(float(os.environ["T_PAUSE_AFTER_FIRST_PUBLISH"]))
+        return out
+    _os5.replace = _hooked_replace5
 if os.environ.get("T_FOLDER_AT_SECOND_PUBLISH") or os.environ.get("T_SIGNAL_BETWEEN_RENAMES"):
     # Publication hooks: after the first rename into the output folder,
     # either a folder takes the next destination's name or SIGTERM arrives.
@@ -421,6 +449,63 @@ def doc_tests(w):
               and open(os.path.join(qa5, "t.pdf"), "rb").read() == b"PREVIOUS PDF"
               and open(os.path.join(qa5, "page-1.png"), "rb").read() == b"PREVIOUS PAGE"
               and os.path.isdir(os.path.join(qa5, "contact_sheet.png")), (rc, so[-300:], left))
+        # A folder takes t.pdf's name right after the earlier t.pdf was set aside: that earlier PDF is never lost.
+        qa7 = os.path.join(w.tmp, "pubaside")
+        os.makedirs(qa7, exist_ok=True)
+        with open(os.path.join(qa7, "t.pdf"), "wb") as f:
+            f.write(b"PREVIOUS PDF")
+        rc, so, se, calls = w.run(rd, [os.path.join(w.tmp, f"t.{skill}"), "--out-dir", qa7, "--keep-pdf"],
+                                  env_extra={"T_FOLDER_AT_ASIDE": "1"})
+        a = jload(so)
+        kept = re.findall(r"is kept as (\S+?)(?:;|$)", a.get("detail", ""))
+        check("RD13b", "an earlier PDF that cannot be put back is kept and named (output_failed), the folder untouched",
+              rc == 1 and a.get("error") == "output_failed" and os.path.isdir(os.path.join(qa7, "t.pdf"))
+              and len(kept) == 1 and os.path.isfile(kept[0]) and open(kept[0], "rb").read() == b"PREVIOUS PDF", (rc, so[-400:]))
+        # A failed conversion, then SIGTERM just after the previous handlers return: the run's folder is still removed.
+        qa9 = os.path.join(w.tmp, "earlyret")
+        rc, so, se, calls = w.run(rd, [os.path.join(w.tmp, f"t.{skill}"), "--out-dir", qa9], mode="fail",
+                                  env_extra={"T_SIGNAL_AFTER_RESTORE": "1"})
+        left = sorted(os.listdir(qa9)) if os.path.isdir(qa9) else []
+        check("RD16", "early return + SIGTERM right after the handlers are restored → no staging folder left",
+              not left and rc in (1, -15, 143), (rc, left, so[-200:]))
+        # A kept PDF whose name is 251 bytes: replacing it on a second run still works (short set-aside names).
+        stem = "x" * 247
+        longdoc = os.path.join(w.tmp, stem + f".{skill}")
+        with open(longdoc, "wb") as f:
+            f.write(b"PK\x03\x04 fake")
+        qa10 = os.path.join(w.tmp, "longname")
+        r1 = w.run(rd, [longdoc, "--out-dir", qa10, "--keep-pdf"])
+        r2 = w.run(rd, [longdoc, "--out-dir", qa10, "--keep-pdf"])
+        left = sorted(os.listdir(qa10)) if os.path.isdir(qa10) else []
+        check("RD17", "a 251-byte kept-PDF name is replaced on a second run (no name-too-long backup)",
+              r1[0] == 0 and r2[0] == 0 and stem + ".pdf" in left and not [n for n in left if n.startswith(".briglia-doc-")], (r1[0], r2[0], r2[1][-300:]))
+        # Two renders into one folder at once: one complete result, never a mix.
+        qa8 = os.path.join(w.tmp, "pubrace")
+        two = os.path.join(w.tmp, "two-boxes.pdf")
+        with open(two, "wb") as f:
+            f.write(fx.doc([(b"/MediaBox [0 0 612 792]", fx.boxes_content(fx.BOXES[:1]))]))
+        refs = {}
+        for tag, src in (("A", w.pdf), ("B", two)):
+            ref = os.path.join(w.tmp, f"ref{tag}")
+            w.run(rd, [os.path.join(w.tmp, f"t.{skill}"), "--out-dir", ref, "--sheet"], env_extra={"FAKE_PDF": src})
+            refs[tag] = (open(os.path.join(ref, "page-1.png"), "rb").read(), open(os.path.join(ref, "contact_sheet.png"), "rb").read())
+        def start(tag, src, extra):
+            w.n += 1
+            env = dict(os.environ, BRIGLIA_BIN=w.fake, FAKE_LOG=os.path.join(w.tmp, f"log{w.n}"), FAKE_MODE="ok", FAKE_PDF=src,
+                       PATH=w.bin + os.pathsep + "/usr/bin:/bin", **extra)
+            return subprocess.Popen([w.py, "-c", RUN_MODULE, rd, os.path.join(w.tmp, f"t.{skill}"), "--out-dir", qa8, "--sheet"],
+                                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        pa = start("A", w.pdf, {"T_PAUSE_AFTER_FIRST_PUBLISH": "3"})
+        end = time.time() + 30
+        while not os.path.exists(os.path.join(qa8, "page-1.png")) and time.time() < end:
+            time.sleep(0.01)
+        pb = start("B", two, {})
+        pb.communicate(timeout=60)
+        pa.communicate(timeout=60)
+        got = (open(os.path.join(qa8, "page-1.png"), "rb").read(), open(os.path.join(qa8, "contact_sheet.png"), "rb").read())
+        check("RD15", "two renders publishing into one folder: the page and the sheet come from the same run",
+              pa.returncode == 0 and pb.returncode == 0 and got in (refs["A"], refs["B"]) and refs["A"] != refs["B"],
+              (pa.returncode, pb.returncode, [got[0] == refs["A"][0], got[1] == refs["A"][1]]))
         # SIGTERM between two renames: held back until the result is complete.
         qa6 = os.path.join(w.tmp, "pubsig")
         rc, so, se, calls = w.run(rd, [os.path.join(w.tmp, f"t.{skill}"), "--out-dir", qa6, "--keep-pdf", "--sheet"],
@@ -514,13 +599,20 @@ import sys, json
 sys.path.insert(0, sys.argv[1])
 import audit_pdf
 from pathlib import Path
+class Peak(dict):
+    peak = 0
+    def __setitem__(self, k, v):
+        super().__setitem__(k, v)
+        Peak.peak = max(Peak.peak, len(self))
+audit_pdf._entry_table = Peak
 out = {}
 for name in sys.argv[2:]:
     audit_pdf._MAX_ENTRIES = 1_000_000
     full = audit_pdf.pdf_version(Path(name))
     audit_pdf._MAX_ENTRIES = 3
+    Peak.peak = 0
     small = audit_pdf.pdf_version(Path(name))
-    out[name] = [full, small]
+    out[name] = [full, small, Peak.peak]
 print(json.dumps(out))
 '''
 
@@ -534,8 +626,9 @@ def limit_tests(w):
         f.write(fx.compressed_root_pdf())
     p = subprocess.run([w.py, "-c", LIMIT, os.path.join(SKILLS, "pdf"), plain, packed], capture_output=True, text=True)
     got = json.loads(p.stdout) if p.returncode == 0 else {}
-    check("RR5", "cross-reference entry limit (3 here): the reader stops and the header's version stands (classic table and xref stream)",
-          got.get(plain) == ["2.0", "1.7"] and got.get(packed) == ["2.0", "1.7"], (got, p.stderr[-300:]))
+    check("RR5", "cross-reference entry limit (3 here): never more than 3 entries held, the reader stops and the header's version stands (classic table and xref stream)",
+          got.get(plain) == ["2.0", "1.7", 3] and got.get(packed) == ["2.0", "1.7", 3], (got, p.stderr[-300:]))
+    # (the third value is the map's peak size: never above the limit, so nothing is allocated past it)
 
 
 def normalize_tests(w):

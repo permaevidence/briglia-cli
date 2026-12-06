@@ -350,55 +350,75 @@ def main() -> int:
 
     # Everything this run writes goes into its own hidden folder inside the
     # output folder (pages, the kept PDF, the sheet) and is published at the
-    # end in one step, signals held back. A stop, an error or a failed
-    # publication removes that folder only: nothing else in the output folder
-    # is touched unless publication succeeds.
+    # end as one unit: under a lock on the output folder (one publication at
+    # a time), with TERM/INT/HUP held back from the end of the work until the
+    # cleanup is done. A stop, an error or a failed publication removes that
+    # folder only (earlier files that could not be put back are kept there and
+    # named); nothing else in the output folder changes unless publication
+    # succeeds.
     stage = out_dir / f".briglia-doc-{os.getpid()}-{uuid.uuid4().hex[:8]}"
     held = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
-    old_mask = None
+    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+    keep_previous = False
     try:
         with stop_on_signal():
-            stage.mkdir()
-            with tempfile.TemporaryDirectory(prefix="briglia-doc-pages-") as tmp:
-                pdf = Path(tmp) / (doc.stem + ".pdf")
-                code, answer = office_convert(doc, pdf, "pdf")
-                if not answer.get("ok") or not pdf.is_file():
-                    if answer.get("ok"):
-                        answer = {"ok": False, "error": "conversion_failed", "detail": "the converter reported success but wrote no PDF"}
-                    print(json.dumps(answer))
-                    return code or 1
-                engine = f"{answer.get('engine', 'libreoffice')} {answer.get('engine_version', '')}".strip()
+            try:
+                stage.mkdir()
+                with tempfile.TemporaryDirectory(prefix="briglia-doc-pages-") as tmp:
+                    pdf = Path(tmp) / (doc.stem + ".pdf")
+                    code, answer = office_convert(doc, pdf, "pdf")
+                    if not answer.get("ok") or not pdf.is_file():
+                        if answer.get("ok"):
+                            answer = {"ok": False, "error": "conversion_failed", "detail": "the converter reported success but wrote no PDF"}
+                        print(json.dumps(answer))
+                        return code or 1
+                    engine = f"{answer.get('engine', 'libreoffice')} {answer.get('engine_version', '')}".strip()
+                    if args.keep_pdf:
+                        shutil.copyfile(pdf, stage / pdf.name)
+                    try:
+                        staged_pages = render_pages(pdf, stage, args.dpi)
+                    except PageRenderError as error:
+                        print(f"error: {error}", file=sys.stderr)
+                        return 1
+                result = None
+                if args.sheet is not None:
+                    sheet_dir = stage / "sheet"
+                    sheet_dir.mkdir()
+                    result = build_contact_sheet(staged_pages, sheet_dir, args.sheet)
+                moves = [(p, out_dir / p.name) for p in staged_pages]
                 if args.keep_pdf:
-                    shutil.copyfile(pdf, stage / pdf.name)
+                    moves.append((stage / pdf.name, out_dir / pdf.name))
+                if result is not None:
+                    moves.append((Path(result["image"]), out_dir / Path(result["image"]).name))
+                lock = _lock_folder(out_dir)            # waiting here can still be stopped
                 try:
-                    staged_pages = render_pages(pdf, stage, args.dpi)
-                except PageRenderError as error:
-                    print(f"error: {error}", file=sys.stderr)
-                    return 1
-            result = None
-            if args.sheet is not None:
-                sheet_dir = stage / "sheet"
-                sheet_dir.mkdir()
-                result = build_contact_sheet(staged_pages, sheet_dir, args.sheet)
-            moves = [(p, out_dir / p.name) for p in staged_pages]
-            if args.keep_pdf:
-                moves.append((stage / pdf.name, out_dir / pdf.name))
-            if result is not None:
-                moves.append((Path(result["image"]), out_dir / Path(result["image"]).name))
-            old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, held)
-            _publish(moves, out_dir, stage)
+                    signal.pthread_sigmask(signal.SIG_BLOCK, held)
+                    _publish(moves, out_dir, stage)
+                finally:
+                    os.close(lock)
+            finally:
+                # Held back before the previous handlers return (any exit).
+                signal.pthread_sigmask(signal.SIG_BLOCK, held)
     except OfficeCancelled as stop:
         print(json.dumps({"ok": False, "error": "cancelled", "detail": f"stopped by signal {stop.signum}"}))
         return 128 + stop.signum
     except OSError as error:
-        print(json.dumps({"ok": False, "error": "output_failed", "detail": str(error)[-500:]}))
+        keep_previous = getattr(error, "kept", None) is not None
+        print(json.dumps({"ok": False, "error": "output_failed", "detail": str(error)[-800:]}))
         return 1
     finally:
-        # Cleanup with the signals held back too, then the original mask: a
-        # held signal meets the previous handlers once everything is settled.
-        mask = signal.pthread_sigmask(signal.SIG_BLOCK, held)
-        shutil.rmtree(stage, ignore_errors=True)
-        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask if old_mask is not None else mask)
+        signal.pthread_sigmask(signal.SIG_BLOCK, held)
+        if keep_previous:                       # only the earlier files stay (named in the answer)
+            for child in list(stage.iterdir()) if stage.is_dir() else []:
+                if child.name == "previous":
+                    continue
+                if child.is_dir() and not child.is_symlink():
+                    shutil.rmtree(child, ignore_errors=True)
+                else:
+                    child.unlink(missing_ok=True)
+        else:
+            shutil.rmtree(stage, ignore_errors=True)
+        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
 
     pages = [out_dir / p.name for p in staged_pages]
     if args.keep_pdf:
@@ -413,43 +433,79 @@ def main() -> int:
     return 0
 
 
+def _lock_folder(folder):
+    """An exclusive lock on the output folder itself (no extra file)."""
+    import fcntl
+
+    fd = os.open(folder, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+class PublishFailed(OSError):
+    """Publication failed; `kept` names the folder holding earlier files that
+    could not be put back (None when everything was restored)."""
+
+    def __init__(self, message, kept=None):
+        super().__init__(message)
+        self.kept = kept
+
+
 def _publish(moves, out_dir, stage):
-    """Moves the staged outputs into `out_dir` as one unit: the folder's
+    """Moves the staged outputs into `out_dir` as one unit. The folder's
     earlier page images and the files being replaced are first set aside in
-    the stage, and put back if any move fails (OSError is raised). A
-    destination that is a folder refuses the whole publication up front."""
+    the stage (short numbered names) and put back if any move fails; a file
+    this run placed is removed only if it is still that file. A destination
+    that is (or becomes) a folder is never moved or replaced."""
     for _src, dst in moves:
         if dst.is_dir() and not dst.is_symlink():
-            raise OSError(f"{dst} is a folder; nothing was published")
+            raise PublishFailed(f"{dst} is a folder; nothing was published")
     aside = stage / "previous"
     aside.mkdir()
     targets = {dst for _src, dst in moves}
-    replaced = []                                  # (path, its set-aside copy or None, newly placed)
+    done = []                                  # (path, its set-aside copy or None, identity of the file placed or None)
+
+    def set_aside(path):
+        keep = aside / str(len(done))
+        os.replace(path, keep)
+        if keep.is_dir() and not keep.is_symlink():    # a folder appeared meanwhile: it goes back untouched
+            os.replace(keep, path)
+            raise PublishFailed(f"{path} is a folder; nothing was published")
+        return keep
+
     try:
         # The folder's earlier page images go too (another page count may
         # have used other names); they come back if publication fails.
         for old in sorted(out_dir.glob("page-*.png")):
             if old not in targets and not (old.is_dir() and not old.is_symlink()):
-                os.replace(old, aside / old.name)
-                replaced.append((old, aside / old.name, False))
+                done.append((old, set_aside(old), None))
         for src, dst in moves:
-            keep = None
-            if os.path.lexists(dst):
-                if dst.is_dir() and not dst.is_symlink():   # appeared meanwhile: never moved or replaced
-                    raise OSError(f"{dst} is a folder; nothing was published")
-                keep = aside / ("kept-" + dst.name)
-                os.replace(dst, keep)
-            replaced.append((dst, keep, True))
+            keep = set_aside(dst) if os.path.lexists(dst) else None
+            done.append((dst, keep, None))
             os.replace(src, dst)
-    except OSError:
-        for dst, keep, is_new in reversed(replaced):
+            st = os.lstat(dst)
+            done[-1] = (dst, keep, (st.st_dev, st.st_ino))
+    except OSError as error:
+        unrestored = []
+        for path, keep, placed in reversed(done):
             try:
-                if is_new and os.path.lexists(dst):
-                    os.unlink(dst)
+                if placed is not None:
+                    st = os.lstat(path)
+                    if (st.st_dev, st.st_ino) == placed:
+                        os.unlink(path)
                 if keep is not None:
-                    os.replace(keep, dst)
+                    if os.path.lexists(path):
+                        raise OSError(f"{path} is taken")
+                    os.replace(keep, path)
             except OSError:
-                pass
+                if keep is not None and os.path.lexists(keep):
+                    unrestored.append(f"{path.name} is kept as {keep}")
+        if unrestored:
+            raise PublishFailed(f"{error}; earlier files could not be put back: " + "; ".join(unrestored), kept=aside) from error
         raise
 
 if __name__ == "__main__":
