@@ -136,7 +136,8 @@ enum SkillRequirements {
         var macAppValid: (MacAppID) -> Bool
         /// The deferred background request (`MacAppPrefetch`): starts when
         /// the network is cheap, never waits.
-        var macAppPrefetch: (MacAppID) -> Void
+        /// Records a background request before returning; any start is detached.
+        var macAppPrefetch: (MacAppID) async -> Void
         var macAppEnsure: @Sendable (MacAppID) async -> MacAppInstallResult
         /// The private packs of `pack`'s closure that are not usable now (what
         /// an install of `pack` will actually install).
@@ -154,7 +155,7 @@ enum SkillRequirements {
                 request: { p, o in owner.request(p, pins: table.digest, origin: o) },
                 status: { p in owner.status(p) },
                 macAppValid: { a in MacAppDetector.cached(a).selected != nil },
-                macAppPrefetch: { a in Task.detached { await MacAppPrefetch.shared.request(a) } },
+                macAppPrefetch: { a in await MacAppPrefetch.shared.registerFromLoad(a) },
                 macAppEnsure: { a in await MacAppInstallOwner.shared.ensure(a, reason: "skill") },
                 missingComponents: { p in
                     guard let platform = table.platform else { return [] }
@@ -223,7 +224,7 @@ enum SkillRequirements {
             case .macApp(let app):
                 if r.item.scope == .onuse || env.macAppValid(app) { continue }
                 if r.item.scope == .render {
-                    env.macAppPrefetch(app)
+                    await env.macAppPrefetch(app)
                     continue
                 }
                 let box = Box()

@@ -22,15 +22,18 @@ struct SkillsRequiresSelftest: ParsableCommand {
 
     @Flag(name: .long, help: .hidden) var child = false
     @Option(name: .long, help: .hidden) var only: String?
+    /// A real Python 3.11+ (without pypdfium2 in its own site) for the upgrade fixture SR118.
+    @Option(name: .customLong("real-python"), help: .hidden) var realPython: String?
 
     static let linkName = "briglia-mw-skills-requires-selftest"
 
     func run() throws {
         setvbuf(stdout, nil, _IOLBF, 0)
         guard adaCLIVersion.hasSuffix("-dev") else { print("✖ development build required"); throw ExitCode(1) }
-        guard child else { try Self.reexecIsolated(only: only); return }
+        guard child else { try Self.reexecIsolated(only: only, realPython: realPython); return }
         SelftestChild.watchParent()
         let h = SkillsRequiresHarness(only: only)
+        h.realPython = realPython
         let done = DispatchSemaphore(value: 0)
         Task.detached { await h.runAll(); done.signal() }
         done.wait()
@@ -41,7 +44,7 @@ struct SkillsRequiresSelftest: ParsableCommand {
         print("\nAll \(h.total) requirement checks passed")
     }
 
-    static func reexecIsolated(only: String?) throws {
+    static func reexecIsolated(only: String?, realPython: String?) throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("briglia-skills-requires-" + UUID().uuidString)
         for sub in ["home", "home/.config", "home/.local/share", "tmp"] {
@@ -66,6 +69,7 @@ struct SkillsRequiresSelftest: ParsableCommand {
         if link(source.path, linked.path) != 0 { try fm.copyItem(at: source, to: linked) }
         var args = ["__skills-requires-selftest", "--child"]
         if let only { args += ["--only", only] }
+        if let realPython { args += ["--real-python", realPython] }
         let status = SelftestChild.run(linked.path, args, env: env)
         TestPrefsDomains.purge(linkName)
         TestPrefsDomains.finalSweep(settle: 5)
@@ -128,6 +132,7 @@ final class SkillsRequiresHarness: @unchecked Sendable {
     var failures = 0
     var total = 0
     let only: String?
+    var realPython: String?
     init(only: String?) { self.only = only }
 
     func check(_ id: String, _ text: String, _ ok: Bool, _ detail: @autoclosure () -> String = "") {
@@ -160,7 +165,7 @@ final class SkillsRequiresHarness: @unchecked Sendable {
         if wants("doctor") { doctor() }
         if wants("setup") { setup() }
         if wants("shell") { shell() }
-        if wants("entry") { await entry() }
+        if wants("entry") { await entry(); await providerCount(); upgradeFixture() }
         if wants("bundled") { bundled() }
     }
 
@@ -384,6 +389,9 @@ final class SkillsRequiresHarness: @unchecked Sendable {
         final class Owner: @unchecked Sendable {
             let lock = NSLock()
             var valid = false, constrained = true, running = false, attempts = 0, announcements = 0
+            /// Runs once, inside the next stamp read (a load arriving mid-pass).
+            var duringStampRead: (@Sendable () async -> Void)?
+            func takeHook() -> (@Sendable () async -> Void)? { lock.lock(); defer { lock.unlock() }; let h = duringStampRead; duringStampRead = nil; return h }
             func startAttempt() { lock.lock(); attempts += 1; announcements += 1; running = true; lock.unlock() }
             func finish(valid v: Bool) { lock.lock(); running = false; valid = v; lock.unlock() }
         }
@@ -391,7 +399,10 @@ final class SkillsRequiresHarness: @unchecked Sendable {
             let p = MacAppPrefetch(hooks: .init(
                 valid: { _ in o.lock.lock(); defer { o.lock.unlock() }; return o.valid },
                 constrained: { o.lock.lock(); defer { o.lock.unlock() }; return o.constrained },
-                stamp: { _ in o.lock.lock(); defer { o.lock.unlock() }; return o.running ? nil : o.attempts },
+                stamp: { _ in
+                    if let h = o.takeHook() { await h() }
+                    o.lock.lock(); defer { o.lock.unlock() }; return o.running ? nil : o.attempts
+                },
                 startIfNoAttempt: { _, stamp in
                     o.lock.lock()
                     guard !o.running, o.attempts == stamp else { o.lock.unlock(); return false }
@@ -422,6 +433,24 @@ final class SkillsRequiresHarness: @unchecked Sendable {
         o.startAttempt(); o.finish(valid: false)
         o.constrained = false; await p.tick(); await p.tick()
         check("SR69e", "load, conversion started and failed, cheap ticks → still one attempt", o.attempts == 1 && p.pendingApps.isEmpty)
+        // Load (stamp 0), a conversion starts and fails, a FRESH load (stamp 1) before any tick: the fresh request survives.
+        o = Owner(); p = make(o)
+        await p.request(.libreoffice)
+        o.startAttempt(); o.finish(valid: false)
+        await p.request(.libreoffice)
+        check("SR69i", "a fresh load after the failed attempt stays pending on the expensive network", p.pendingApps == [.libreoffice] && o.attempts == 1)
+        o.constrained = false; await p.tick(); await p.tick()
+        check("SR69j", "the next cheap tick starts exactly one new attempt (one announcement)", o.attempts == 2 && o.announcements == 2 && p.pendingApps.isEmpty)
+        // A pass that processes stamp 0 while a fresh load records stamp 1 removes only its own entry.
+        o = Owner(); p = make(o)
+        await p.request(.libreoffice)
+        o.startAttempt(); o.finish(valid: false)
+        let fresh = p
+        o.duringStampRead = { await fresh.register(.libreoffice) }
+        await p.tick()
+        check("SR69k", "a pass on stamp 0 keeps the fresh load's entry (stamp 1)", p.pendingApps == [.libreoffice] && o.attempts == 1)
+        o.constrained = false; await p.tick()
+        check("SR69l", "…which the next cheap tick serves with one attempt", o.attempts == 2 && p.pendingApps.isEmpty)
         // A stale tick decision cannot start a second attempt: the owner checks the stamp itself.
         o = Owner(); p = make(o)
         await p.request(.libreoffice)
@@ -549,6 +578,123 @@ final class SkillsRequiresHarness: @unchecked Sendable {
         check("SR116", "without it: the default assistant's socket only",
               (afterDefault[defaultSock] ?? 0) >= 1 && (afterDefault[workSock] ?? 0) == (afterWork[workSock] ?? 0), "\(afterDefault)")
         env.removeAll()
+    }
+
+    /// §33.10 "zero provider requests (counting fake)": the active provider
+    /// is a counting listener (this child runs with private folders), every
+    /// bundled skill is loaded through the executor in several requirement
+    /// states, and the listener sees nothing; then one request to the
+    /// configured endpoint proves the listener is what a model request reaches.
+    func providerCount() async {
+        print("\n— provider")
+        guard let canary = try? LoopbackCanary() else { check("SETUP-SR117", "a counting listener", false); return }
+        defer { canary.stop() }
+        do {
+            try ProviderProfiles.saveProfile(.local, apiKey: nil, baseURL: canary.origin + "/v1", model: "counting-fake",
+                                             effort: nil, textOnly: true)
+            try ProviderProfiles.activate(.local)
+        } catch { check("SETUP-SR117", "the counting provider is the active provider", false, "\(error)"); return }
+        let endpoint = ProviderProfiles.activeProfile().flatMap { ProviderProfiles.configuredEndpoint($0) }
+        let names = SkillsRegistry.bundledSkills().map(\.name)
+        for table in [mac, linux] {
+            for name in names {
+                let ready = FakeRequirementWorld()
+                ready.usable = ["python", "fonts", "chrome-headless-shell", "ffmpeg", "pandoc", "ripgrep"]
+                ready.macValid = true
+                _ = await ToolExecutor.loadSkillOutput(name: name, table: table, env: ready.env(table: table))
+                let installing = FakeRequirementWorld()
+                for pack in ["python", "fonts", "ffmpeg", "chrome-headless-shell"] {
+                    installing.firstAnswer[pack] = PackOwner.Answer(state: .installing, pack: pack, startedNow: true)
+                    installing.script[pack] = [PackOwner.Answer(state: .ready, pack: pack)]
+                }
+                _ = await ToolExecutor.loadSkillOutput(name: name, table: table, env: installing.env(table: table))
+            }
+        }
+        Thread.sleep(forTimeInterval: 0.3)
+        let during = canary.counts
+        // Positive control: what a model request to the active provider reaches.
+        var request = URLRequest(url: URL(string: (endpoint ?? "http://invalid.invalid") + "/chat/completions")!)
+        request.httpMethod = "POST"
+        request.httpBody = Data("{}".utf8)
+        request.timeoutInterval = 5
+        _ = try? await URLSession(configuration: .ephemeral).data(for: request)
+        Thread.sleep(forTimeInterval: 0.3)
+        let after = canary.counts
+        check("SR117", "zero provider requests while \(names.count) bundled skills load (counting provider active; control request reaches it)",
+              endpoint == canary.origin + "/v1" && names.count >= 5 && during.tcpAccepts == 0 && during.udpPackets == 0
+              && after.tcpAccepts == 1 && after.requests.first?.hasPrefix("POST /v1/chat/completions") == true,
+              "endpoint \(endpoint ?? "nil"); during \(during); after \(after)")
+    }
+
+    /// §33.10 upgrade fixture: a verified venv of an earlier release (a real
+    /// venv without pypdfium2) and no python pack. The real `briglia-python`
+    /// launcher serves that venv, and a skill script run through it prints
+    /// the bridge-interval line (§33.5 item 7).
+    func upgradeFixture() {
+        print("\n— upgrade fixture")
+        guard let real = realPython else {
+            print("· SR118 not run: no --real-python given")
+            return
+        }
+        let fm = FileManager.default
+        let work = StoragePaths.dataRoot.appendingPathComponent("sr118-" + UUID().uuidString.prefix(8), isDirectory: true)   // private storage (this child's folders)
+        defer { try? fm.removeItem(at: work) }
+        do {
+            // The venv of an earlier release, recorded as verified (as §9 item 3 finds it).
+            let dir = RuntimePaths.versions(.python).appendingPathComponent("t1", isDirectory: true)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let venv = Process()
+            venv.executableURL = URL(fileURLWithPath: real)
+            venv.arguments = ["-I", "-m", "venv", "--without-pip", dir.appendingPathComponent("env").path]
+            venv.environment = ["PATH": "/usr/bin:/bin"]
+            try venv.run(); venv.waitUntilExit()
+            guard venv.terminationStatus == 0 else { check("SETUP-SR118", "a real venv", false, "exit \(venv.terminationStatus)"); return }
+            let cfg = dir.appendingPathComponent("env/pyvenv.cfg")
+            let link = dir.appendingPathComponent("env/bin/python").path
+            let resolved = URL(fileURLWithPath: link).resolvingSymlinksInPath().path
+            let id = PythonRuntime.fileIdentity(resolved) ?? ""
+            let rec = RuntimeRecord(triple: "test", version: "lock1", archiveSHA256: "x", binarySHA256: RuntimeFS.sha256(file: cfg) ?? "",
+                                    directory: "v/t1", installedAt: Date(),
+                                    extra: ["pythonLink": RuntimeFS.readLink(URL(fileURLWithPath: link)) ?? link, "base": real, "baseResolved": resolved, "interpreterResolved": resolved,
+                                            "baseIdentity": id, "interpreterIdentity": id])
+            try RuntimeFS.writeJSON(RuntimeReceipt(records: [rec], verified: "v/t1"), RuntimePaths.receipt(.python))
+            try fm.createSymbolicLink(atPath: RuntimePaths.current(.python).path, withDestinationPath: "v/t1")
+            // The real launcher, as Briglia writes it.
+            let bin = work.appendingPathComponent("bin", isDirectory: true)
+            try fm.createDirectory(at: bin, withIntermediateDirectories: true)
+            let text = PackLaunchers.packLauncher(binary: PackInstaller.selfPath, pack: PythonPack.id, command: PythonPack.command,
+                                                  profile: "default", pins: PackPinTable.compiled.digest)
+            let wrote = PackLaunchers.write(text, name: PythonPack.command, in: bin)
+            guard wrote == .written else { check("SETUP-SR118", "the launcher", false, "\(wrote)"); return }
+            guard let pdfSkill = SkillsRegistry.skill(named: "pdf")?.directoryURL else { check("SETUP-SR118", "the pdf skill folder", false); return }
+            let pdf = work.appendingPathComponent("one.pdf")
+            try Data("%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n".utf8).write(to: pdf)
+            func run(_ args: [String]) -> (Int32, String, String) {
+                let p = Process()
+                p.executableURL = bin.appendingPathComponent(PythonPack.command)
+                p.arguments = args
+                var env = ProcessInfo.processInfo.environment
+                env["PATH"] = bin.path + ":/usr/bin:/bin"
+                p.environment = env
+                let out = Pipe(), err = Pipe()
+                p.standardOutput = out; p.standardError = err
+                do { try p.run() } catch { return (-1, "", "\(error)") }
+                let o = out.fileHandleForReading.readDataToEndOfFile(), e = err.fileHandleForReading.readDataToEndOfFile()
+                p.waitUntilExit()
+                return (p.terminationStatus, String(decoding: o, as: UTF8.self), String(decoding: e, as: UTF8.self))
+            }
+            let (_, prefix, _) = run(["-c", "import sys; print(sys.prefix)"])
+            let served = prefix.trimmingCharacters(in: .whitespacesAndNewlines) == dir.appendingPathComponent("env").resolvingSymlinksInPath().path
+                || prefix.trimmingCharacters(in: .whitespacesAndNewlines) == dir.appendingPathComponent("env").path
+            for script in ["render_pdf_pages.py", "audit_pdf.py"] {
+                let args = [pdfSkill.appendingPathComponent(script).path, pdf.path] + (script == "audit_pdf.py" ? [] : ["--out-dir", work.appendingPathComponent("o").path])
+                let (rc, _, err) = run(args)
+                check(script == "render_pdf_pages.py" ? "SR118" : "SR119",
+                      "upgrade fixture: briglia-python serves the earlier release's venv; \(script) prints the bridge-interval line, exit 1, no traceback",
+                      served && rc == 1 && err.contains("briglia-toolchain wait python") && !err.contains("Traceback"),
+                      "served \(served) (\(prefix.prefix(200))) rc \(rc) err \(err.suffix(300))")
+            }
+        } catch { check("SETUP-SR118", "the upgrade fixture", false, "\(error)") }
     }
 
     // MARK: doctor (§33.6)

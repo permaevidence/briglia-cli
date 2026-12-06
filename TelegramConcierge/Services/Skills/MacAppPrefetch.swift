@@ -13,8 +13,12 @@ import Foundation
 // (`ensureIfNoAttempt`). So an explicit conversion that started meanwhile,
 // whatever its outcome, consumes the request; a failed attempt is never
 // retried by the prefetch; either trigger gives one attempt and one
-// announcement. Pending requests are dropped when a valid app appears; the
-// timer stops when nothing is pending.
+// announcement. A newer load keeps the newest stamp (a load after a failed
+// attempt asks for a fresh one); a pass removes an entry only if it still
+// holds the stamp that pass processed. A skill load records its stamp before
+// it returns (`registerFromLoad`); the network check and any start run
+// detached. Pending requests are dropped when a valid app appears; the timer
+// stops when nothing is pending.
 
 final class MacAppPrefetch: @unchecked Sendable {
     static let shared = MacAppPrefetch()
@@ -50,13 +54,27 @@ final class MacAppPrefetch: @unchecked Sendable {
 
     var pendingApps: Set<MacAppID> { lock.lock(); defer { lock.unlock() }; return Set(pending.keys) }
 
-    /// A skill load asks for `app` in the background.
-    func request(_ app: MacAppID) async {
+    /// Records the request (the newest stamp wins).
+    func register(_ app: MacAppID) async {
         guard !hooks.valid(app) else { drop(app); return }
         guard let stamp = await hooks.stamp(app) else { drop(app); return }   // an install runs: it serves this
-        lock.lock()
-        if pending[app] == nil { pending[app] = stamp }
-        lock.unlock()
+        record(app, stamp)
+    }
+
+    private func record(_ app: MacAppID, _ stamp: Int) {
+        lock.lock(); pending[app] = max(pending[app] ?? stamp, stamp); lock.unlock()
+    }
+
+    /// A skill load asks for `app` in the background: registered before the
+    /// load returns, the pass itself detached.
+    func registerFromLoad(_ app: MacAppID) async {
+        await register(app)
+        Task.detached { await self.tick() }
+    }
+
+    /// Register and run one pass (selftests).
+    func request(_ app: MacAppID) async {
+        await register(app)
         await tick()
     }
 
@@ -69,10 +87,10 @@ final class MacAppPrefetch: @unchecked Sendable {
         for (app, stamp) in snapshot.sorted(by: { $0.key.rawValue < $1.key.rawValue }) {
             if hooks.valid(app) { drop(app); continue }
             if cheap {
-                drop(app)
+                drop(app, ifStamp: stamp)
                 _ = await hooks.startIfNoAttempt(app, stamp)
             } else if await hooks.stamp(app) != stamp {
-                drop(app)                       // an attempt began (or runs) since: consumed
+                drop(app, ifStamp: stamp)       // an attempt began (or runs) since: consumed
             }
         }
         scheduleIfPending()
@@ -80,6 +98,11 @@ final class MacAppPrefetch: @unchecked Sendable {
 
     private func drop(_ app: MacAppID) {
         lock.lock(); pending[app] = nil; lock.unlock()
+    }
+
+    /// Removes the entry only if it still holds `stamp` (a newer load's entry stays).
+    private func drop(_ app: MacAppID, ifStamp stamp: Int) {
+        lock.lock(); if pending[app] == stamp { pending[app] = nil }; lock.unlock()
     }
 
     private func scheduleIfPending() {
