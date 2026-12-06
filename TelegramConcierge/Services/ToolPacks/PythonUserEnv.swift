@@ -90,20 +90,44 @@ enum PythonUserEnv {
     static func envDir(_ id: String) -> URL { versionsDir.appendingPathComponent(id, isDirectory: true) }
     static func useFile(_ id: String) -> URL { versionsDir.appendingPathComponent("\(id).use") }
 
+    /// The completion record: small and fixed in size (round 4, R1); what
+    /// grows with the user's packages lives in `EnvState`.
     struct Info: Codable, Equatable {
         var id: String
         var base: PackGenRef
         var createdAt: Date
+        /// The environment this one was rebuilt from.
+        var from: String?
+    }
+
+    /// `v/e<N>/.briglia-env-state.json`, beside the completion record. An
+    /// unreadable state only disables late changes and the "missing" line;
+    /// it never makes the environment incomplete.
+    struct EnvState: Codable, Equatable {
         /// Packages a rebuild could not reinstall and that the user accepted
         /// to lose (named in a notice; shown by status).
         var missing: [String]?
-        /// The environment this one was rebuilt from.
-        var from: String?
         /// Per previous environment still kept (this one's predecessor and,
         /// carried over, theirs): the last handled requirement line per
-        /// project (round 3). A change that bypassed the launcher and ended
-        /// after a switch shows there as a difference and is applied here.
+        /// project. A change that bypassed the launcher and ended after a
+        /// switch shows there as a difference and is applied here.
         var sources: [String: [String: String]]?
+    }
+    static let stateName = ".briglia-env-state.json"
+    static let stateMaxBytes = 32 * 1024 * 1024
+
+    static func envState(_ id: String) -> EnvState? {
+        guard validID(id) else { return nil }
+        let f = envDir(id).appendingPathComponent(stateName)
+        if RuntimeFS.kind(f.path) == .absent { return EnvState() }
+        guard let data = FileManager.default.contents(atPath: f.path), data.count <= stateMaxBytes else { return nil }
+        return try? coding.decoder.decode(EnvState.self, from: data)
+    }
+
+    static func writeState(_ id: String, _ st: EnvState) throws {
+        let data = try coding.encoder.encode(st)
+        guard data.count <= stateMaxBytes else { throw RuntimeError("the record of your Python environment's packages is too large") }
+        try PrivateStorage.writeAtomically(data, to: envDir(id).appendingPathComponent(stateName), mode: 0o600)
     }
 
     struct Env: Equatable {
@@ -120,20 +144,24 @@ enum PythonUserEnv {
     static func info(_ id: String) -> Info? {
         guard validID(id) else { return nil }
         let f = envDir(id).appendingPathComponent(completeName)
-        guard let data = FileManager.default.contents(atPath: f.path), data.count < 64 * 1024,
+        guard let data = FileManager.default.contents(atPath: f.path), data.count < 1024 * 1024,
               let i = try? coding.decoder.decode(Info.self, from: data), i.id == id, i.base.pack == PythonPack.id else { return nil }
         return i
     }
 
-    /// The env `current` names, when it is complete.
-    static func current() -> Env? {
+    /// The id `current` names (complete or not).
+    static func currentID() -> String? {
         var buf = [CChar](repeating: 0, count: 256)
         let n = readlink(currentLink.path, &buf, buf.count - 1)
         guard n > 0 else { return nil }
         let target = String(decoding: buf[0..<n].map { UInt8(bitPattern: $0) }, as: UTF8.self)
         guard target.hasPrefix("v/"), validID(String(target.dropFirst(2))) else { return nil }
-        let id = String(target.dropFirst(2))
-        guard let i = info(id) else { return nil }
+        return String(target.dropFirst(2))
+    }
+
+    /// The env `current` names, when it is complete.
+    static func current() -> Env? {
+        guard let id = currentID(), let i = info(id) else { return nil }
         return Env(id: id, dir: envDir(id), info: i)
     }
 
@@ -361,6 +389,9 @@ enum PythonUserEnv {
         }
         defer { lock.release() }
         if current() != nil { return .made }
+        if let id = currentID(), RuntimeFS.kind(envDir(id).path) == .directory {
+            return .failed("the record of your Python environment (\(envDir(id).appendingPathComponent(completeName).path)) cannot be read; nothing was replaced")
+        }
         switch build(base: base, baseDir: baseDir, entries: []) {
         case .built(let env, _):
             do { try RuntimeFS.switchLink(currentLink, to: "v/\(env.id)") } catch { return .failed("\(error)") }
@@ -408,7 +439,7 @@ enum PythonUserEnv {
             failed += validate(dir: dir, entries: entries, already: failed, previous: previous, id: id)
         }
         PackSeams.crash("user-env-before-complete")
-        let info = Info(id: id, base: base, createdAt: Date(), missing: nil)
+        let info = Info(id: id, base: base, createdAt: Date())
         do {
             let data = try coding.encoder.encode(info)
             try PrivateStorage.writeAtomically(data, to: dir.appendingPathComponent(completeName), mode: 0o600)
@@ -474,7 +505,10 @@ enum PythonUserEnv {
     /// Envs without their completion file (a crash part-way) that are not
     /// `current`: deleted by the lock holder, with their store record.
     static func removeIncomplete() {
-        for id in ids() where info(id) == nil { deleteEnv(id) }
+        // Only a missing completion file means "never finished"; one that
+        // cannot be read is left alone, and `current` never goes (round 4, R1).
+        let cur = currentID()
+        for id in ids() where id != cur && RuntimeFS.kind(envDir(id).appendingPathComponent(completeName).path) == .absent { deleteEnv(id) }
     }
 
     /// Deletes an env no run holds: exclusive use lock, completion file
@@ -638,15 +672,14 @@ enum PythonUserEnv {
                 }
                 return .keptOld(failed: failed)
             }
-            env.info.missing = failed.isEmpty ? nil : failed
             env.info.from = cur.id
             // The predecessor's layer as read now, plus the states carried from
             // its own predecessors still kept (round 3, R2: a change finishing
             // in an older one is still found after another switch).
-            var sources = (cur.info.sources ?? [:]).filter { info($0.key) != nil }
+            var sources = (envState(cur.id)?.sources ?? [:]).filter { info($0.key) != nil }
             sources[cur.id] = Dictionary(entries.map { ($0.name, $0.line) }, uniquingKeysWith: { a, _ in a })
-            env.info.sources = sources
             do {
+                try writeState(env.id, EnvState(missing: failed.isEmpty ? nil : failed, sources: sources))
                 try PrivateStorage.writeAtomically(try coding.encoder.encode(env.info), to: env.dir.appendingPathComponent(completeName), mode: 0o600)
             } catch {
                 deleteEnv(env.id)
@@ -715,66 +748,65 @@ enum PythonUserEnv {
     static func syncLate(notify: (String) -> Void = { _ in }) -> LateOutcome {
         guard RuntimeFS.kind(root.path) == .directory, let lock = UserEnvLock.take(lockFile, exclusive: true) else { return .busy }
         defer { lock.release() }
-        guard var cur = current(), var sources = cur.info.sources, !sources.isEmpty else { return .none }
+        // An unreadable state is reported by status and left alone.
+        guard let cur = current(), var st = envState(cur.id), var sources = st.sources, !sources.isEmpty else { return .none }
         guard let change = UserEnvLock.take(changeLockFile, exclusive: true) else { return .busy }
         defer { change.release() }
-        var done: [String] = [], failed: [String] = [], installed: [LayerEntry] = []
-        // Oldest first: a later change in a newer environment wins.
-        struct Plan { var id: String; var now: [String: String]; var changed: [LayerEntry]; var removed: [String] }
-        var plans: [Plan] = []
+        // The final intended state per project first (round 4, R3): oldest
+        // source first, so a newer environment's change wins over an older
+        // one's; only that outcome is applied and validated. Per project,
+        // against the last state handled from each source (a change back to
+        // an earlier version is a change too).
+        enum Want { case install(String), remove(expected: String) }
+        var want: [String: Want] = [:]
+        var seen: [String: [String: String]] = [:]
         for id in sources.keys.sorted(by: { (Int($0.dropFirst()) ?? 0) < (Int($1.dropFirst()) ?? 0) }) {
             guard info(id) != nil else { sources[id] = nil; continue }          // removed explicitly
             let handled = sources[id] ?? [:]
             let now = layerMap(envDir(id))
-            // Per project, against the last state handled from that
-            // environment (round 3, R3: a change back to an earlier version
-            // is a change too).
-            let changed = now.keys.sorted().filter { now[$0] != handled[$0] }.map { LayerEntry(name: $0, line: now[$0]!) }
-            let removed = handled.keys.sorted().filter { now[$0] == nil }
-            if !changed.isEmpty || !removed.isEmpty { plans.append(Plan(id: id, now: now, changed: changed, removed: removed)) }
+            seen[id] = now
+            for name in now.keys.sorted() where now[name] != handled[name] { want[name] = .install(now[name]!) }
+            for name in handled.keys.sorted() where now[name] == nil { want[name] = .remove(expected: handled[name]!) }
         }
-        guard !plans.isEmpty else {
-            if sources != cur.info.sources { cur.info.sources = sources; writeInfo(cur) }
+        let here = layerMap(cur.dir)
+        var installs: [LayerEntry] = [], removes: [String] = []
+        for name in want.keys.sorted() {
+            switch want[name]! {
+            case .install(let line):
+                if here[name] != line { installs.append(LayerEntry(name: name, line: line)) }
+            case .remove(let expected):
+                // Only what came from there (round 4, R2): a different
+                // installation here (the user's own, newer) is never removed.
+                if here[name] == expected { removes.append(name) }
+            }
+        }
+        for (id, now) in seen { sources[id] = now }                      // handled once per state
+        st.sources = sources
+        guard !installs.isEmpty || !removes.isEmpty else {
+            try? writeState(cur.id, st)
             return .none
         }
         let before = pipCheck(cur.dir, id: cur.id)
-        for plan in plans {
-            let changed = plan.changed, removed = plan.removed, id = plan.id, now = plan.now
-            if !changed.isEmpty {
-                let lines = changed.map(\.line)
-                if pipInstall(cur.dir, lines, id: cur.id) { done += lines; installed += changed } else {
-                    for e in changed {
-                        if pipInstall(cur.dir, [e.line], id: cur.id) { done.append(e.line); installed.append(e) } else { failed.append(e.line) }
-                    }
+        var done: [String] = [], failed: [String] = [], installed: [LayerEntry] = []
+        if !installs.isEmpty {
+            if pipInstall(cur.dir, installs.map(\.line), id: cur.id) { done += installs.map(\.line); installed = installs } else {
+                for e in installs {
+                    if pipInstall(cur.dir, [e.line], id: cur.id) { done.append(e.line); installed.append(e) } else { failed.append(e.line) }
                 }
             }
-            // Removals by distribution name (round 3, R4: editable installs too).
-            for name in removed where layerMap(cur.dir)[name] != nil {
-                if pipUninstall(cur.dir, name, id: cur.id) { done.append("-" + name) } else { failed.append("removing " + name) }
-            }
-            // Handled once per state: applied, or named and left.
-            sources[id] = now
         }
-        if done.isEmpty && failed.isEmpty {
-            cur.info.sources = sources
-            writeInfo(cur)
-            return .none
+        // Removals by distribution name (editable installs too).
+        for name in removes {
+            if pipUninstall(cur.dir, name, id: cur.id) { done.append("-" + name) } else { failed.append("removing " + name) }
         }
-        // What was added must still fit together (round 3, R1).
+        // What was added must still fit together.
         failed += validate(dir: cur.dir, entries: installed, already: failed, previous: nil, before: before, id: cur.id)
-        cur.info.sources = sources
-        writeInfo(cur)
+        try? writeState(cur.id, st)
         if !failed.isEmpty {
             notify("⚠️ Changes made in your previous Python environment after it moved to the new Python could not all be carried over: \(names(failed)); fix \(failed.count == 1 ? "it" : "them") with pip in the current one.")
             return .failed(failed)
         }
         return .applied(done)
-    }
-
-    static func writeInfo(_ env: Env) {
-        if let data = try? coding.encoder.encode(env.info) {
-            try? PrivateStorage.writeAtomically(data, to: env.dir.appendingPathComponent(completeName), mode: 0o600)
-        }
     }
 
     // MARK: the assistant's side
@@ -893,7 +925,12 @@ enum PythonUserEnv {
         let n = userLayer(env.dir).count
         var out = ["  your Python environment: \(n) package\(n == 1 ? "" : "s") you installed, \(PackStatusText.mb(bytes(env))), on python \(env.info.base.version) g\(env.info.base.generation)"]
         out.append(systemPythonLine)
-        if let m = env.info.missing, !m.isEmpty { out.append("  not reinstalled after the last Python update: \(names(m))") }
+        switch envState(env.id) {
+        case .some(let st):
+            if let m = st.missing, !m.isEmpty { out.append("  not reinstalled after the last Python update: \(names(m))") }
+        case .none:
+            out.append("  ⚠️ the record of later package changes (\(stateName)) cannot be read; late changes from previous environments are not applied")
+        }
         for o in oldEnvs() {
             out.append("  old: your previous Python environment (\(PackStatusText.mb(bytes(o))), python g\(o.info.base.generation)); `briglia-toolchain remove python --old` deletes it")
         }
