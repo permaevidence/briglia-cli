@@ -684,11 +684,52 @@ extension PacksHarness {
                     try Data((head + pad + tail + "3\n\ndescription").utf8).write(to: cut.appendingPathComponent("METADATA"))
                     let s2 = withDataRoot(child) { PythonUserEnv.snapshot(cur) }
                     let lay2 = PythonUserEnv.layer(cur.dir)
-                    PacksFixture.forceRemove(big)
                     PacksFixture.forceRemove(cut)
-                    check("TV76", "METADATA is read through the end of its headers: a long description after them is fine; headers cut by the read limit fail the snapshot (never cutpkg==1.2)",
-                          s1?.entries.contains { $0.line == "bigdesc==2.0" } == true && s2 == nil && !lay2.contains { $0.line == "cutpkg==1.2" },
-                          "\(String(describing: s1?.entries.map(\.line))) \(String(describing: s2)) \(lay2.map(\.line))")
+                    // Round 11: a header line whose LF is the window's last byte is
+                    // not the blank line; CRLF headers end at their CRLF blank line.
+                    try FileManager.default.createDirectory(at: cut, withIntermediateDirectories: true)
+                    let head5 = "Name: cutpkg\nX-Pad: "
+                    let pad5 = String(repeating: "p", count: PythonUserEnv.metadataMax - head5.utf8.count - 1)
+                    try Data((head5 + pad5 + "\nVersion: 1.23\n\ndescription").utf8).write(to: cut.appendingPathComponent("METADATA"))
+                    let s5 = withDataRoot(child) { PythonUserEnv.snapshot(cur) }
+                    PacksFixture.forceRemove(cut)
+                    try Data(("Metadata-Version: 2.1\r\nName: bigdesc\r\nVersion: 2.0\r\n\r\n" + String(repeating: "d", count: PythonUserEnv.metadataMax + 4096)).utf8)
+                        .write(to: big.appendingPathComponent("METADATA"))
+                    let s6 = withDataRoot(child) { PythonUserEnv.snapshot(cur) }
+                    PacksFixture.forceRemove(big)
+                    check("TV76", "METADATA is read through the end of its headers (LF or CRLF): a long description after them is fine; headers cut by the read limit, even right after a newline, fail the snapshot",
+                          s1?.entries.contains { $0.line == "bigdesc==2.0" } == true && s2 == nil && !lay2.contains { $0.line == "cutpkg==1.2" }
+                          && s5 == nil && s6?.entries.contains { $0.line == "bigdesc==2.0" } == true,
+                          "\(String(describing: s1?.entries.map(\.line))) \(String(describing: s2)) \(lay2.map(\.line)) s5=\(String(describing: s5?.entries.map(\.line))) s6=\(String(describing: s6?.entries.map(\.line)))")
+                    // Round 11: two metadata folders for one project fail the snapshot.
+                    try distInfo(cur.dir, "twin", "1.0")
+                    try distInfo(cur.dir, "twin", "2.0")
+                    let s7 = withDataRoot(child) { PythonUserEnv.snapshot(cur) }
+                    PacksFixture.forceRemove(sp.appendingPathComponent("twin-1.0.dist-info"))
+                    PacksFixture.forceRemove(sp.appendingPathComponent("twin-2.0.dist-info"))
+                    check("TV79", "two metadata folders for one project (twin 1.0 and 2.0): the snapshot fails instead of choosing one", s7 == nil,
+                          "\(String(describing: s7?.entries.map(\.line)))")
+                    // Round 11: a recorded subdirectory is never dropped.
+                    try distInfo(cur.dir, "subpkg", "1.0", direct: #"{"url":"file:///w/repo","dir_info":{},"subdirectory":"packages/core"}"#)
+                    let s8 = withDataRoot(child) { PythonUserEnv.snapshot(cur) }
+                    try Data(#"{"url":"file:///w/repo","dir_info":{},"subdirectory":"packages/R&D"}"#.utf8)
+                        .write(to: sp.appendingPathComponent("subpkg-1.0.dist-info/direct_url.json"))
+                    let s9 = withDataRoot(child) { PythonUserEnv.snapshot(cur) }
+                    PacksFixture.forceRemove(sp.appendingPathComponent("subpkg-1.0.dist-info"))
+                    check("TV80", "a direct install's subdirectory is kept (packages/core); one that cannot be written into the requirement (packages/R&D) fails the snapshot",
+                          s8?.entries.contains { $0.line == "subpkg @ file:///w/repo/packages/core" } == true && s9 == nil,
+                          "\(String(describing: s8?.entries.map(\.line))) \(String(describing: s9?.entries.map(\.line)))")
+                    // Round 11: the counter must end within its limit, and its increment cannot overflow.
+                    let gfile = withDataRoot(child) { PythonUserEnv.generationFile(cur.id) }
+                    let saved = FileManager.default.contents(atPath: gfile.path)
+                    try Data(("1" + String(repeating: " ", count: 16 * 1024) + "x").utf8).write(to: gfile)
+                    let padded = withDataRoot(child) { try? PythonUserEnv.generationChecked(cur.id) }
+                    try Data("\(Int.max)\n".utf8).write(to: gfile)
+                    let atMax = withDataRoot(child) { PythonUserEnv.bumpGeneration(cur.id) }
+                    let stillMax = withDataRoot(child) { try? PythonUserEnv.generationChecked(cur.id) }
+                    if let saved { try saved.write(to: gfile) } else { try? FileManager.default.removeItem(at: gfile) }
+                    check("TV81", "a counter that does not end within its limit is unreadable (never a prefix); an increment at the largest value fails instead of trapping",
+                          padded == nil && !atMax && stillMax == Int.max, "\(String(describing: padded)) \(atMax) \(String(describing: stillMax))")
                     // A stray file named like a project folder is not a project.
                     let ghost = sp.appendingPathComponent("ghost-1.0.dist-info")
                     FileManager.default.createFile(atPath: ghost.path, contents: Data())
