@@ -149,19 +149,32 @@ enum PythonUserEnv {
         return (try? PrivateStorage.writeAtomically(Data("\(generation(id) + 1)\n".utf8), to: generationFile(id), mode: 0o600)) != nil
     }
 
-    /// The generation and the package metadata (every dist-info folder's
-    /// name and modification time): what a rebuild's snapshot must still be.
-    static func fingerprint(_ env: Env) -> String {
-        var parts = ["g\(generation(env.id))"]
-        if let sp = sitePackages(env.dir) {
-            var st = stat()
-            if stat(sp.path, &st) == 0 { parts.append("sp \(mtime(st))") }
-            for n in PackFS.namesAnywhere(sp) where n.hasSuffix(".dist-info") {
-                var d = stat()
-                parts.append(stat(sp.appendingPathComponent(n).path, &d) == 0 ? "\(n) \(mtime(d))" : "\(n) ?")
-            }
+    /// What a rebuild's snapshot must still be at the switch: the generation,
+    /// the package metadata (site-packages' and every dist-info folder's
+    /// modification time) and the parsed user layer itself (round 8: an
+    /// in-place edit of a direct_url.json changes the layer, not the folder
+    /// times). nil when the packages cannot be listed (round 8: never read as
+    /// "no packages").
+    struct Snapshot: Equatable { var generation: Int; var meta: [String]; var entries: [LayerEntry] }
+
+    static func snapshot(_ env: Env) -> Snapshot? {
+        let gen = generation(env.id)
+        let lib = env.dir.appendingPathComponent("lib", isDirectory: true)
+        if RuntimeFS.kind(lib.path) == .absent { return Snapshot(generation: gen, meta: [], entries: []) }
+        guard let libNames = try? FileManager.default.contentsOfDirectory(atPath: lib.path) else { return nil }
+        guard let spName = libNames.sorted().first(where: { $0.hasPrefix("python3.") }) else { return Snapshot(generation: gen, meta: [], entries: []) }
+        let sp = lib.appendingPathComponent(spName).appendingPathComponent("site-packages", isDirectory: true)
+        if RuntimeFS.kind(sp.path) == .absent { return Snapshot(generation: gen, meta: [], entries: []) }
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: sp.path) else { return nil }
+        var meta: [String] = []
+        var st = stat()
+        guard stat(sp.path, &st) == 0 else { return nil }
+        meta.append("sp \(mtime(st))")
+        for n in names.sorted() where n.hasSuffix(".dist-info") {
+            var d = stat()
+            meta.append(stat(sp.appendingPathComponent(n).path, &d) == 0 ? "\(n) \(mtime(d))" : "\(n) ?")
         }
-        return parts.joined(separator: "\n")
+        return Snapshot(generation: gen, meta: meta, entries: layer(env.dir))
     }
 
     static func mtime(_ st: stat) -> String {
@@ -313,6 +326,7 @@ enum PythonUserEnv {
             let a = args[i]
             if a == "--" { i += 1; break }
             guard a.hasPrefix("-"), a != "-" else { break }
+            if longWithValue.contains(a) { i += 2; continue }        // --check-hash-based-pycs MODE
             if a.hasPrefix("--") { i += 1; continue }
             var chars = Array(a.dropFirst())
             while let c = chars.first {
@@ -338,6 +352,7 @@ enum PythonUserEnv {
         while i < args.count {
             let a = args[i]
             guard a.hasPrefix("-"), a != "-", a != "--" else { return nil }
+            if longWithValue.contains(a) { i += 2; continue }        // --check-hash-based-pycs MODE
             if a.hasPrefix("--") { i += 1; continue }
             var chars = Array(a.dropFirst())
             while let c = chars.first {
@@ -354,10 +369,17 @@ enum PythonUserEnv {
         return nil
     }
 
-    /// A run that changes packages: `pip`/`pip3`, or `-m pip`.
+    /// A run that changes packages: `pip`/`pip3`, or `-m pip`. Conservative
+    /// (round 8): `-m pip`/`-mpip` anywhere also counts, so an interpreter
+    /// option this parser does not know can only make a run take the lock.
     static func changesPackages(_ command: String, _ args: [String]) -> Bool {
-        isPip(command) || module(args) == "pip"
+        if isPip(command) || module(args) == "pip" { return true }
+        for (k, a) in args.enumerated() where a == "-mpip" || (a == "-m" && k + 1 < args.count && args[k + 1] == "pip") { return true }
+        return false
     }
+
+    /// Interpreter long options that take a value (`python --help`).
+    static let longWithValue: Set<String> = ["--check-hash-based-pycs"]
 
     /// `<executable dir>/<resource bundle>/BundledSkills` (never through
     /// `Bundle.module`, which traps when the bundle is missing).
@@ -387,13 +409,10 @@ enum PythonUserEnv {
         // A package change (pip, `python -m pip`) holds the environment's
         // change lock shared for its whole run; a rebuild takes it exclusively
         // from reading the user's packages until it switches (round 1, R1).
-        var change: [AnyObject] = []
-        if pip {
-            guard let c = UserEnvLock.take(changeLockFile, exclusive: false, timeout: 3, inheritable: true) else {
-                return .unavailable("your Python environment is being moved to the new Python (Briglia reinstalls your packages there); try again in a few minutes")
-            }
-            change = [c]
-        }
+        // One lock order everywhere (round 8): `.lock`, then `.change.lock`.
+        // A launcher never holds `.change.lock` while it waits for `.lock`:
+        // the environment is made first (creation takes both, in that order),
+        // and the change lock is taken once it exists.
         for _ in 0..<3 {
             guard let env = current() else {
                 switch create(base: selected, baseDir: selectedDir, lockTimeout: 10) {
@@ -401,7 +420,15 @@ enum PythonUserEnv {
                 case .failed(let why): return .unavailable(why)
                 }
             }
-            var locks: [AnyObject] = change
+            var locks: [AnyObject] = []
+            if pip {
+                guard let c = UserEnvLock.take(changeLockFile, exclusive: false, timeout: 3, inheritable: true) else {
+                    return .unavailable("your Python environment is being moved to the new Python (Briglia reinstalls your packages there); try again in a few minutes")
+                }
+                // `current` may have switched while this run waited.
+                guard currentID() == env.id else { c.release(); continue }
+                locks.append(c)
+            }
             if env.info.base != selected {
                 requestRebuild()
                 guard let f = admitBase(env.info.base, inheritable: true) else {
@@ -443,13 +470,19 @@ enum PythonUserEnv {
         }
         defer { lock.release() }
         if current() != nil { return .made }
+        guard let change = UserEnvLock.take(changeLockFile, exclusive: true, timeout: lockTimeout) else {
+            return .failed("your Python environment is being changed by another run; try again")
+        }
+        defer { change.release() }
         if let id = currentID(), RuntimeFS.kind(envDir(id).path) == .directory {
             return .failed("the record of your Python environment (\(envDir(id).appendingPathComponent(completeName).path)) cannot be read; nothing was replaced")
         }
         switch build(base: base, baseDir: baseDir, entries: []) {
         case .built(let env, _):
-            do { try RuntimeFS.switchLink(currentLink, to: "v/\(env.id)") } catch { return .failed("\(error)") }
-            return .made
+            switch publish(env.id) {
+            case .published, .publishedNotDurable: return .made
+            case .failed(let why): deleteEnv(env.id); return .failed(why)
+            }
         case .failed(let why):
             return .failed("your Python environment could not be made: \(why)")
         }
@@ -554,6 +587,25 @@ enum PythonUserEnv {
                            "--no-deps", "--force-reinstall", "--progress-bar", "off", "-r", req.path],
                           env: env, deadline: pipDeadline, log: root.appendingPathComponent(".\(id).log"))
         return r.ok
+    }
+
+    enum Publish: Equatable { case published, publishedNotDurable(String), failed(String) }
+
+    /// `current` → `v/<id>`: a fresh link renamed over it, then the folder
+    /// synced. A failure AFTER the rename is not a failed switch (round 8):
+    /// `current` already names the new environment, which must stay.
+    static func publish(_ id: String) -> Publish {
+        do { try RuntimeFS.contain(currentLink, finalMayBeSymlink: true) } catch { return .failed("\(error)") }
+        let tmp = root.appendingPathComponent(".current.tmp-\(RuntimeFS.randomHex(6))")
+        guard symlink("v/\(id)", tmp.path) == 0 else { return .failed("could not make the link: \(String(cString: strerror(errno)))") }
+        guard rename(tmp.path, currentLink.path) == 0 else {
+            let why = String(cString: strerror(errno))
+            unlink(tmp.path)
+            return .failed("could not switch to the new environment: \(why)")
+        }
+        if PackSeams.env("BRIGLIA_PACK_TEST_USER_ENV_FSYNC_FAIL") == "1" { return .publishedNotDurable("test: the folder sync failed") }
+        do { try PrivateStorage.fsyncDirectory(root.path) } catch { return .publishedNotDurable("\(error)") }
+        return .published
     }
 
     /// Envs without their completion file (a crash part-way) that are not
@@ -709,11 +761,31 @@ enum PythonUserEnv {
         for _ in 0..<3 {
             // The snapshot, under the change lock: no launcher change runs.
             guard let snap = UserEnvLock.take(changeLockFile, exclusive: true) else { return .busy }
-            let mark = fingerprint(cur)
-            let entries = layer(cur.dir)
+            guard let mark = snapshot(cur) else {
+                snap.release()
+                return .failed("the packages of your Python environment cannot be listed (\(cur.dir.path)); it stays as it is")
+            }
             snap.release()
+            let entries = mark.entries
             let reqs = entries.map(\.line)
-            switch build(base: sel.gen, baseDir: selDir, entries: entries, previous: oldUsable ? cur.dir : nil, log: log) {
+            let outcome = build(base: sel.gen, baseDir: selDir, entries: entries, previous: oldUsable ? cur.dir : nil, log: log)
+            PackSeams.pause("user-env-before-switch")
+            // Every outcome is decided under the change lock again, from the
+            // same snapshot (round 8): a failure is not recorded, and nothing is
+            // switched, when the environment changed meanwhile; the whole
+            // rebuild starts again instead. The final observation here is the
+            // cutoff for changes made outside the launchers.
+            guard let change = UserEnvLock.take(changeLockFile, exclusive: true, timeout: 10) else {
+                if case .built(let env, _) = outcome { deleteEnv(env.id) }
+                return .busy
+            }
+            defer { change.release() }
+            guard snapshot(cur) == mark else {
+                if case .built(let env, _) = outcome { deleteEnv(env.id) }
+                log("your Python environment changed while it was being rebuilt; starting again")
+                continue
+            }
+            switch outcome {
             case .failed(let why):
                 let first = loadState()
                 saveState(State(failedAt: Date(), base: sel.gen, failed: reqs, notified: true))
@@ -730,27 +802,23 @@ enum PythonUserEnv {
                     }
                     return .keptOld(failed: failed)
                 }
-                PackSeams.pause("user-env-before-switch")
-                // The switch, under the change lock again, only from the same
-                // snapshot; otherwise the whole rebuild starts again.
-                guard let change = UserEnvLock.take(changeLockFile, exclusive: true, timeout: 10) else {
-                    deleteEnv(env.id)
-                    return .busy
-                }
-                defer { change.release() }
-                guard fingerprint(cur) == mark else {
-                    deleteEnv(env.id)
-                    log("your Python environment changed while it was being rebuilt; starting again")
-                    continue
-                }
                 env.info.from = cur.id
                 do {
                     try writeState(env.id, EnvState(missing: failed.isEmpty ? nil : failed))
                     try PrivateStorage.writeAtomically(try coding.encoder.encode(env.info), to: env.dir.appendingPathComponent(completeName), mode: 0o600)
-                    try RuntimeFS.switchLink(currentLink, to: "v/\(env.id)")
                 } catch {
                     deleteEnv(env.id)
                     return .failed("\(error)")
+                }
+                switch publish(env.id) {
+                case .failed(let why):
+                    deleteEnv(env.id)
+                    return .failed(why)
+                case .publishedNotDurable(let why):
+                    // `current` already names the new environment: it stays.
+                    log("your Python environment switched, but the folder could not be synced (\(why))")
+                case .published:
+                    break
                 }
                 saveState(nil)
                 if !failed.isEmpty {
@@ -784,14 +852,14 @@ enum PythonUserEnv {
         return true
     }
 
-    static func names(_ reqs: [String]) -> String {
+    static func names(_ reqs: [String], limit: Int? = 5) -> String {
         let n = reqs.map { r -> String in
             if r.hasPrefix("-e ") { return String(r.dropFirst(3)) }
             if r.hasPrefix("removing ") { return String(r.dropFirst(9)) + " (removal)" }
             return String(r.split(separator: "=").first ?? Substring(r)).split(separator: " ").first.map(String.init) ?? r
         }
-        if n.count <= 5 { return n.joined(separator: ", ") }
-        return n.prefix(5).joined(separator: ", ") + " and \(n.count - 5) more"
+        guard let limit, n.count > limit else { return n.joined(separator: ", ") }
+        return n.prefix(limit).joined(separator: ", ") + " and \(n.count - limit) more"
     }
 
     // MARK: the assistant's side
@@ -907,7 +975,9 @@ enum PythonUserEnv {
         if let from = env.info.from, info(from) != nil {
             let here = layerMap(env.dir), there = layer(envDir(from))
             let only = there.filter { here[$0.name] == nil }.map(\.line)
-            if !only.isEmpty { out.append("  only in your previous Python environment (changed there after the move; `pip install` them again if you need them): \(names(only))") }
+            if !only.isEmpty {
+                out.append("  in your previous Python environment but not in this one (`pip install` them here if you need them): \(names(only, limit: nil))")
+            }
         }
         switch envState(env.id) {
         case .some(let st):
