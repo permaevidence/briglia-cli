@@ -68,30 +68,86 @@ extension PacksHarness {
                 let e3 = withDataRoot(child) { PythonUserEnv.current() }
                 let late = withDataRoot(child) { PythonUserEnv.syncLate() }
                 let l3 = e3.map { PythonUserEnv.userLayer($0.dir) } ?? []
+                let src3 = withDataRoot(child) { e3.flatMap { PythonUserEnv.envState($0.id)?.sources } }
                 check("TV54", "a change finished in an older environment after one switch is still applied after the next one (states carried over)",
-                      r2 == .rebuilt(reinstalled: 1) && r3 == .rebuilt(reinstalled: 1) && e3?.info.sources?[e1?.id ?? "-"] != nil
-                      && e3?.info.sources?[e2?.id ?? "-"] != nil && late == .applied(["late==2.0"]) && l3 == ["foo==1.2", "late==2.0"],
-                      "\(r2) \(r3) \(late) \(l3) \(String(describing: e3?.info.sources))")
+                      r2 == .rebuilt(reinstalled: 1) && r3 == .rebuilt(reinstalled: 1) && src3?[e1?.id ?? "-"] != nil
+                      && src3?[e2?.id ?? "-"] != nil && late == .applied(["late==2.0"]) && l3 == ["foo==1.2", "late==2.0"],
+                      "\(r2) \(r3) \(late) \(l3) \(String(describing: src3))")
                 // R3: back to the earlier version there is a change too.
                 if let sp = e1.flatMap({ PythonUserEnv.sitePackages($0.dir) }) { PacksFixture.forceRemove(sp.appendingPathComponent("late-2.0.dist-info")) }
                 try distInfo(e1?.dir, "late", "1.0")
                 let back = withDataRoot(child) { PythonUserEnv.syncLate() }
                 let l3b = e3.map { PythonUserEnv.userLayer($0.dir) } ?? []
-                check("TV55", "a later change back to an earlier version is applied too (per-project state, not a ledger of lines)",
-                      back == .applied(["late==1.0"]) && l3b == ["foo==1.2", "late==1.0"], "\(back) \(l3b)")
+                // A full cycle 1 → 2 → 1: both later changes are applied (round 4 note).
+                if let sp = e1.flatMap({ PythonUserEnv.sitePackages($0.dir) }) { PacksFixture.forceRemove(sp.appendingPathComponent("late-1.0.dist-info")) }
+                try distInfo(e1?.dir, "late", "2.0")
+                let up = withDataRoot(child) { PythonUserEnv.syncLate() }
+                if let sp = e1.flatMap({ PythonUserEnv.sitePackages($0.dir) }) { PacksFixture.forceRemove(sp.appendingPathComponent("late-2.0.dist-info")) }
+                try distInfo(e1?.dir, "late", "1.0")
+                let down = withDataRoot(child) { PythonUserEnv.syncLate() }
+                let l3d = e3.map { PythonUserEnv.userLayer($0.dir) } ?? []
+                check("TV55", "a later change back to an earlier version is applied too, also around a full 1→2→1 cycle (per-project state)",
+                      back == .applied(["late==1.0"]) && l3b == ["foo==1.2", "late==1.0"] && up == .applied(["late==2.0"])
+                      && down == .applied(["late==1.0"]) && l3d == ["foo==1.2", "late==1.0"], "\(back) \(up) \(down) \(l3d)")
                 // R4: an editable install removed in the older environment is removed here by its name.
                 let editable = #"{"url":"file:///w/edpkg","dir_info":{"editable":true}}"#
                 try distInfo(e1?.dir, "edpkg", "0.1", direct: editable)
                 try distInfo(e3?.dir, "edpkg", "0.1", direct: editable)
-                if var e = withDataRoot(child, { PythonUserEnv.current() }), let id = e1?.id {
-                    e.info.sources?[id]?["edpkg"] = "-e file:///w/edpkg"
-                    withDataRoot(child) { PythonUserEnv.writeInfo(e) }
+                if let e = withDataRoot(child, { PythonUserEnv.current() }), let id = e1?.id, var st = withDataRoot(child, { PythonUserEnv.envState(e.id) }) {
+                    st.sources?[id]?["edpkg"] = "-e file:///w/edpkg"
+                    try withDataRoot(child) { try PythonUserEnv.writeState(e.id, st) }
                 }
                 if let sp = e1.flatMap({ PythonUserEnv.sitePackages($0.dir) }) { PacksFixture.forceRemove(sp.appendingPathComponent("edpkg-0.1.dist-info")) }
                 let rm = withDataRoot(child) { PythonUserEnv.syncLate() }
                 let l3c = e3.map { PythonUserEnv.userLayer($0.dir) } ?? []
                 check("TV56", "an editable install removed in an older environment is uninstalled here by its distribution name",
                       rm == .applied(["-edpkg"]) && !l3c.contains { $0.contains("edpkg") }, "\(rm) \(l3c)")
+                // Round 4, R2: a removal there never removes a different installation here.
+                try distInfo(e1?.dir, "demo", "1.0")
+                _ = withDataRoot(child) { PythonUserEnv.syncLate() }                  // demo 1.0 applied and handled
+                if let sp = e3.flatMap({ PythonUserEnv.sitePackages($0.dir) }) { PacksFixture.forceRemove(sp.appendingPathComponent("demo-1.0.dist-info")) }
+                try distInfo(e3?.dir, "demo", "2.0")                                   // the user's own newer install here
+                if let sp = e1.flatMap({ PythonUserEnv.sitePackages($0.dir) }) { PacksFixture.forceRemove(sp.appendingPathComponent("demo-1.0.dist-info")) }
+                let keep = withDataRoot(child) { PythonUserEnv.syncLate() }
+                let l3e = e3.map { PythonUserEnv.userLayer($0.dir) } ?? []
+                check("TV58", "a late removal of an older installation does not remove a different (newer) installation in the current environment",
+                      keep == .none && l3e.contains("demo==2.0"), "\(keep) \(l3e)")
+                // Round 4, R3: two sources changing one project: the newer wins and it is not a failure.
+                try distInfo(e1?.dir, "multi", "1.0")
+                try distInfo(e2?.dir, "multi", "1.0")
+                _ = withDataRoot(child) { PythonUserEnv.syncLate() }
+                if let sp = e1.flatMap({ PythonUserEnv.sitePackages($0.dir) }) { PacksFixture.forceRemove(sp.appendingPathComponent("multi-1.0.dist-info")) }
+                if let sp = e2.flatMap({ PythonUserEnv.sitePackages($0.dir) }) { PacksFixture.forceRemove(sp.appendingPathComponent("multi-1.0.dist-info")) }
+                try distInfo(e1?.dir, "multi", "2.0")
+                try distInfo(e2?.dir, "multi", "3.0")
+                var n2: [String] = []
+                let both = withDataRoot(child) { PythonUserEnv.syncLate(notify: { n2.append($0) }) }
+                let l3f = e3.map { PythonUserEnv.userLayer($0.dir) } ?? []
+                check("TV59", "changes to one project in two previous environments: the newer one wins, only it is applied and validated, no failure",
+                      both == .applied(["multi==3.0"]) && l3f.contains("multi==3.0") && !l3f.contains("multi==2.0") && n2.isEmpty, "\(both) \(l3f) \(n2)")
+                // Round 4, R1: the completion record stays small however many packages there are, and an
+                // unreadable one for `current` is never replaced or deleted.
+                let many = (0..<120).map { "pkg_with_a_rather_long_name_for_the_record_test_\($0)==1.0" }
+                _ = try runTool(pip, ["install"] + many)
+                var fx4 = try pythonPin(server: s, extraInterp: [.file("python/dep-2", "dep 2\n")])
+                fx4.pin.version = "3.14.13"
+                use([fx4.pin])
+                _ = try install(PythonPack.id)
+                let r4 = withDataRoot(child) { PythonUserEnv.rebuild(table: table) }
+                let e4 = withDataRoot(child) { PythonUserEnv.current() }
+                let recSize = e4.map { (try? FileManager.default.attributesOfItem(atPath: $0.dir.appendingPathComponent(PythonUserEnv.completeName).path)[.size] as? Int) ?? 0 } ?? -1
+                check("TV57", "the completion record stays small (the package states live beside it) and the environment stays current",
+                      { if case .rebuilt = r4 { return true }; return false }() && e4 != nil && recSize > 0 && recSize < 2048
+                      && (withDataRoot(child) { e4.flatMap { PythonUserEnv.envState($0.id)?.sources?.count } } ?? 0) >= 3, "\(r4) \(recSize)")
+                if let e = e4 { try Data("{broken".utf8).write(to: e.dir.appendingPathComponent(PythonUserEnv.completeName)) }
+                let py = try launcher(PythonPack.id, "python3")
+                let c = try runTool(py, ["x"])
+                let after = withDataRoot(child) { (PythonUserEnv.currentID(), PythonUserEnv.ids()) }
+                withDataRoot(child) { PythonUserEnv.removeIncomplete() }
+                let stillThere = e4.map { RuntimeFS.kind($0.dir.path) == .directory } ?? false
+                check("TV57b", "an unreadable completion record of the current environment: nothing replaces or deletes it; python3 runs Briglia's Python with a note",
+                      after.0 == e4?.id && after.1.contains(e4?.id ?? "-") && stillThere && c.status == 0 && c.err.contains("cannot be read"),
+                      "\(after) \(stillThere) \(c.err)")
             }
         }
     }
@@ -117,7 +173,8 @@ extension PacksHarness {
                 let args = now.map { read($0.dir.appendingPathComponent("last-pip-args.txt")) } ?? ""
                 check("TV50", "a rebuild installs an exact replica of the user layer into the environment itself (--no-deps --force-reinstall), recording where it came from",
                       r == .rebuilt(reinstalled: 2) && args.contains("--no-deps") && args.contains("--force-reinstall")
-                      && now?.info.from == first?.id && now?.info.sources?[first?.id ?? "-"] == ["foo": "foo==1.2", "gone": "gone==3.0"],
+                      && now?.info.from == first?.id
+                      && withDataRoot(child, { now.flatMap { PythonUserEnv.envState($0.id)?.sources?[first?.id ?? "-"] } }) == ["foo": "foo==1.2", "gone": "gone==3.0"],
                       "\(r) \(args) \(String(describing: now?.info))")
                 // A change that bypassed the launcher and ended after the switch.
                 if let f = first, let sp = PythonUserEnv.sitePackages(f.dir) {
@@ -413,7 +470,8 @@ extension PacksHarness {
                 let accepted = withDataRoot(child) { PythonUserEnv.rebuild(table: table, force: true, acceptMissing: true, notify: { notices.append($0) }) }
                 let after = withDataRoot(child) { PythonUserEnv.current() }
                 check("TV35", "--accept-missing switches without the failed package, keeps the rest, says so once, and status lists it",
-                      accepted == .switchedWithout(["nowheel_thing==1.0"]) && after?.info.base == third && after?.info.missing == ["nowheel_thing==1.0"]
+                      accepted == .switchedWithout(["nowheel_thing==1.0"]) && after?.info.base == third
+                      && withDataRoot(child, { after.flatMap { PythonUserEnv.envState($0.id)?.missing } }) == ["nowheel_thing==1.0"]
                       && after.map { PythonUserEnv.userLayer($0.dir) } == ["foo==1.2"] && notices.count == 1
                       && withDataRoot(child) { PythonUserEnv.detailLines(table: table).contains { $0.contains("not reinstalled") } }, "\(accepted) \(notices)")
                 // The base gone (an explicit removal): python runs the bare pack with one line; pip refuses.
