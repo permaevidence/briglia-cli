@@ -23,6 +23,9 @@ struct MacAppCandidate: Codable, Equatable, Sendable {
     /// The requirement it was validated against (the same is required of
     /// the running process).
     var requirement: String
+    /// Files of the bundle's own `__pycache__` bytecode that deviate from
+    /// its resource seal (§32.13); nil when the seal holds as shipped.
+    var toleratedBytecode: Int? = nil
 }
 
 struct MacAppRejection: Codable, Equatable, Sendable {
@@ -42,6 +45,11 @@ struct MacAppDetection: Codable, Equatable, Sendable {
 }
 
 enum MacAppDetector {
+    /// Only LibreOffice may deviate from its resource seal by bytecode its
+    /// own Python wrote (§32.13); Briglia's LibreOffice launches carry the
+    /// Python safeguards. Chrome and any other app keep the strict seal.
+    static func toleratesBytecode(_ id: MacAppID) -> Bool { id == .libreoffice }
+
     static let cacheSeconds: TimeInterval = 60
 
     // MARK: Candidates
@@ -127,7 +135,17 @@ enum MacAppDetector {
         }
         afterFileReads?()
         #if os(macOS)
-        let check = MacCodeCheck.validate(real, requirement: spec.requirement, depth: .deep)
+        var check = MacCodeCheck.validate(real, requirement: spec.requirement, depth: .deep)
+        var tolerated = 0
+        if !check.ok, check.status == errSecCSBadResource, Self.toleratesBytecode(spec.id) {
+            // §32.13: a genuine LibreOffice whose own Python wrote bytecode
+            // into it. Only LibreOffice: its launches carry the Python
+            // safeguards; every other app keeps the strict seal (Codex r1, P2).
+            let alt = MacCodeCheck.validateToleratingBytecode(real, requirement: spec.requirement)
+            if alt.0.ok { check = alt.0; tolerated = alt.tolerated } else {
+                return .rejected(MacAppRejection(path: loc.path, reason: "signature check failed: \(check.message); \(alt.0.message)", status: check.status))
+            }
+        }
         guard check.ok else {
             return .rejected(MacAppRejection(path: loc.path, reason: "signature check failed: \(check.message)", status: check.status))
         }
@@ -139,7 +157,7 @@ enum MacAppDetector {
             return .rejected(MacAppRejection(path: loc.path, reason: "the app changed during detection (try again)"))
         }
         return .valid(MacAppCandidate(path: loc.path, bundle: real, version: version, executable: exe, source: loc.source,
-                                      cdhash: cdhash, requirement: spec.requirement))
+                                      cdhash: cdhash, requirement: spec.requirement, toleratedBytecode: tolerated > 0 ? tolerated : nil))
         #else
         return .rejected(MacAppRejection(path: loc.path, reason: "official apps are used on macOS only"))
         #endif

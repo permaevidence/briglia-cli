@@ -485,6 +485,7 @@ struct Doctor: AsyncParsableCommand {
         #else
         HTMLPDFStatus.register()         // HTML→PDF engine and Browse (plan §31.8)
         #endif
+        OfficeStatus.register()          // Office conversion (plan §32.5)
         for line in PackStatusText.doctorLines(table: PackPinTable.compiled, context: PackLaunchers.liveContext()) {
             if line.hasPrefix("✖ ") { check(String(line.dropFirst(2)), ok: false) } else { print("  \(line)") }
         }

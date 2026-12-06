@@ -184,6 +184,11 @@ enum PackLaunchers {
                 }
             }
         }
+        // §32.6: on macOS `soffice`/`libreoffice` run the official app (no
+        // pack exists there); `__pack-run` routes them.
+        if c.table.platform == .macosArm64 {
+            for name in OfficePack.commands { out[name] = packLauncher(binary: c.binary, pack: OfficePack.id, command: name, profile: c.profile, pins: pins) }
+        }
         out[toolchainCommand] = toolchainLauncher(binary: c.binary, profile: c.profile, pins: pins)
         return out
     }

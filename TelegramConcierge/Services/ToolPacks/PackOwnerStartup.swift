@@ -60,6 +60,7 @@ enum PackOwnerStartup {
         #else
         HTMLPDFStatus.register()             // HTML→PDF engine and Browse (plan §31.8)
         #endif
+        OfficeStatus.register()     // Office conversion (plan §32.5)
         // §6.7 (M3): a skipped git checkpoint (no Apple developer tools) is
         // noted once in /status.
         PackStatusHooks.register(.init(id: "git-checkpoints", statusLines: { GitCheckpointTracker.statusLines() }, doctorLines: { [] }))

@@ -28,6 +28,7 @@ struct MacAppsSelftest: ParsableCommand {
         setvbuf(stdout, nil, _IOLBF, 0)
         if releaseConfig { try Self.releaseConfigCheck(); return }
         guard adaCLIVersion.hasSuffix("-dev") else { print("✖ development build required"); throw ExitCode(1) }
+        TestToolShims.ensure()
         #if os(macOS)
         guard child else { try Self.reexecIsolated(only: only); return }
         SelftestChild.watchParent()
@@ -86,6 +87,7 @@ struct MacAppsSelftest: ParsableCommand {
         for k in env.keys where k.hasPrefix("BRIGLIA_") || k.hasPrefix("ADA_") || k.hasPrefix("SM_") || k.hasPrefix("PLAYWRIGHT_") {
             env.removeValue(forKey: k)
         }
+        TestToolShims.carry(into: &env)
         // Before the child runs anything: a seam file with no folders and no
         // LaunchServices, so not even a stray call can look at real apps.
         let seam = root.appendingPathComponent("tmp/seam-empty.json")

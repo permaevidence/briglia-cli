@@ -35,6 +35,7 @@ struct LiveMenuSelftest: AsyncParsableCommand {
         guard adaCLIVersion.hasSuffix("-dev") else {
             print("✖ development build required"); throw ExitCode(1)
         }
+        TestToolShims.ensure()
         setvbuf(stdout, nil, _IOLBF, 0)
         guard child else { try Self.reexecIsolated(only: only); return }
         let h = LiveMenuHarness(only: only)

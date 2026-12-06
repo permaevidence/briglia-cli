@@ -353,9 +353,14 @@ extension MenuSelftestContext {
         if let manager = ToolchainService.linuxPackageManager(), let sudo = PlatformBinary.find("sudo"),
            let path = PlatformBinary.find(manager.name) {
             let saved = QuickSetupEnvironment.venvPackageNeeded
+            // A pin table without Briglia's pandoc (toolchain M5b): the
+            // distribution package stays in the plan.
+            let savedApplies = QuickSetupEnvironment.packApplies
             QuickSetupEnvironment.venvPackageNeeded = { nil }
+            QuickSetupEnvironment.packApplies = { _ in false }
             let jobs = QuickSetupEnvironment.defaultToolchainJobs(.init(doctorRan: true, missing: ["pandoc"], libreOffice: true, mandatoryMissing: ["pandoc"]))
             QuickSetupEnvironment.venvPackageNeeded = saved
+            QuickSetupEnvironment.packApplies = savedApplies
             let pandoc = LinuxPackageMap.package("pandoc", manager: manager.name)
             var expected: [[String]] = []
             if manager.name == "apt-get" { expected.append([sudo, path, "update"]) }
@@ -367,9 +372,20 @@ extension MenuSelftestContext {
         }
         #else
         if ToolchainService.brewPath() != nil {
-            let jobs = QuickSetupEnvironment.defaultToolchainJobs(.init(doctorRan: true, missing: ["pandoc"], libreOffice: false, mandatoryMissing: ["pandoc"]))
+            // Without Briglia's pandoc and LibreOffice (another pin table): the
+            // Homebrew jobs as before. With them (toolchain M5b): neither.
+            let st = ToolchainService.DesktopStatus(doctorRan: true, missing: ["pandoc"], libreOffice: false, mandatoryMissing: ["pandoc"])
+            let savedApplies = QuickSetupEnvironment.packApplies, savedOffice = QuickSetupEnvironment.officeFromBriglia
+            QuickSetupEnvironment.packApplies = { _ in false }
+            QuickSetupEnvironment.officeFromBriglia = { false }
+            let jobs = QuickSetupEnvironment.defaultToolchainJobs(st)
+            QuickSetupEnvironment.packApplies = { $0 == "pandoc" }
+            QuickSetupEnvironment.officeFromBriglia = { true }
+            let withPacks = QuickSetupEnvironment.defaultToolchainJobs(st)
+            QuickSetupEnvironment.packApplies = savedApplies; QuickSetupEnvironment.officeFromBriglia = savedOffice
             check("apt refresh: macOS unchanged — brew jobs only, nothing best effort, no update step",
-                  jobs.map(\.label) == ["brew install pandoc", "brew install --cask libreoffice"] && !jobs.contains { $0.bestEffort }, "\(jobs.map(\.label))")
+                  jobs.map(\.label) == ["brew install pandoc", "brew install --cask libreoffice"] && !jobs.contains { $0.bestEffort }
+                  && withPacks.isEmpty, "\(jobs.map(\.label)) \(withPacks.map(\.label))")
         } else {
             check("apt refresh: Homebrew on this Mac (row skipped otherwise)", true)
         }

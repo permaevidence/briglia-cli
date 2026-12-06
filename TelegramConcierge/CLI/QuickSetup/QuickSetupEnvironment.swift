@@ -145,6 +145,9 @@ struct QuickSetupEnvironment {
     }
     #endif
 
+    /// Seam: Briglia provides LibreOffice itself (selftests).
+    nonisolated(unsafe) static var officeFromBriglia: () -> Bool = { ToolchainService.officeFromBriglia() }
+
     /// Seam: a pack is Briglia's own (private) on this platform (selftests).
     nonisolated(unsafe) static var packApplies: (String) -> Bool = { id in
         let t = PackPinTable.compiled
@@ -200,7 +203,7 @@ struct QuickSetupEnvironment {
         var formulas: [String] = []
         if !missing.isDisjoint(with: ["pdfinfo", "pdftotext", "pdftoppm", "pdfseparate", "pdfunite"]) { formulas.append("poppler") }
         if !missing.isDisjoint(with: ["ffmpeg", "ffprobe"]), !packApplies("ffmpeg") { formulas.append("ffmpeg") }
-        if missing.contains("pandoc") { formulas.append("pandoc") }
+        if missing.contains("pandoc"), !packApplies("pandoc") { formulas.append("pandoc") }
         for f in formulas {
             jobs.append(.init(row: "toolchain", command: [brew, "install", f], mode: .detached, timeout: 900,
                               environment: ["HOMEBREW_NO_AUTO_UPDATE": "1"], label: "brew install \(f)"))
@@ -213,7 +216,9 @@ struct QuickSetupEnvironment {
             if let formula = pythonFormulaNeeded() { jobs.append(pythonFormulaJob(brew: brew, formula: formula)) }
             if !jobs.contains(where: { $0.command == pythonEnvJob.command }) { jobs.append(pythonEnvJob) }
         }
-        if !status.libreOffice {
+        // §32.7: never Homebrew's LibreOffice; the official app installs on
+        // first use (§26.3).
+        if !status.libreOffice, !officeFromBriglia() {
             jobs.append(.init(row: "toolchain", command: [brew, "install", "--cask", "libreoffice"], mode: .detached, timeout: 2400,
                               environment: ["HOMEBREW_NO_AUTO_UPDATE": "1"], label: "brew install --cask libreoffice"))
         }
@@ -223,7 +228,9 @@ struct QuickSetupEnvironment {
         // Debian/Ubuntu python without python3.X-venv: installed in this
         // terminal job, before the detached python-env job needs it.
         let venv = (!pipPackages.isEmpty && manager.name == "apt-get") ? venvPackageNeeded() : nil
-        jobs += linuxSystemJobs(status, manager: manager.name, managerPath: managerPath, sudo: sudo, venv: venv)
+        jobs += linuxSystemJobs(status, manager: manager.name, managerPath: managerPath, sudo: sudo, venv: venv,
+                                officeLibraries: OfficeLinuxLibraries.setupPackages(manager: manager.name, missing: OfficeLinuxLibraries.missingHere(),
+                                                                                    needAppeared: OfficeLinuxLibraries.needAppeared()))
         if !pipPackages.isEmpty, !jobs.contains(where: { $0.command == pythonEnvJob.command }) { jobs.append(pythonEnvJob) }
         #endif
         return jobs
@@ -233,21 +240,27 @@ struct QuickSetupEnvironment {
     /// Layer 1 the status found missing by its programs (toolchain §4.4, M3:
     /// the skills' doctor never reported ImageMagick, zip, unzip or xz),
     /// pandoc and LibreOffice as before, and the venv package.
+    /// `officeLibraries` (§32.4): the LibreOffice pack's missing system
+    /// libraries, once a LibreOffice need has appeared; they join this one
+    /// step (no new sudo prompt).
     static func linuxSystemJobs(_ status: ToolchainService.DesktopStatus, manager: String, managerPath: String, sudo: String,
-                                venv: String?) -> [SetupJobRunner.Spec] {
+                                venv: String?, officeLibraries: [String] = []) -> [SetupJobRunner.Spec] {
         let doctor = Set(status.mandatoryMissing)
         var logical = status.layerOneMissing
         // What the skills' doctor reports missing still counts (as before M3).
         if !doctor.isDisjoint(with: ["pdfinfo", "pdftotext", "pdftoppm", "pdfseparate", "pdfunite"]) { logical.append("poppler") }
         if !doctor.isDisjoint(with: ["magick", "identify", "convert", "imagemagick"]) { logical.append("imagemagick") }
         if !doctor.isDisjoint(with: ["ffmpeg", "ffprobe"]) { logical.append("ffmpeg") }
-        if doctor.contains("pandoc") { logical.append("pandoc") }
-        if !status.libreOffice { logical.append("libreoffice") }
+        // §32.7: pandoc and LibreOffice come from Briglia's packs where they
+        // exist, never from the distribution.
+        if doctor.contains("pandoc"), !packApplies("pandoc") { logical.append("pandoc") }
+        if !status.libreOffice, !packApplies(OfficePack.id) { logical.append("libreoffice") }
         var packages: [String] = []
         for l in logical {
             let p = LinuxPackageMap.package(l, manager: manager)
             if !packages.contains(p) { packages.append(p) }
         }
+        for p in officeLibraries where !packages.contains(p) { packages.append(p) }
         if let venv { packages.append(venv) }
         return linuxPackageJobs(manager: manager, managerPath: managerPath, sudo: sudo, packages: packages)
     }

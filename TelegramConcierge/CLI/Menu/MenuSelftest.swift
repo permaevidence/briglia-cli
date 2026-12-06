@@ -15,6 +15,7 @@ struct MenuSelftest: AsyncParsableCommand {
     )
 
     func run() async throws {
+        TestToolShims.ensure()
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("briglia-menu-selftest-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)

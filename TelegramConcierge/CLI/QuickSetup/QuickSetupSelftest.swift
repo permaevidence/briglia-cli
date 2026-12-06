@@ -32,6 +32,7 @@ struct QuickSetupSelftest: AsyncParsableCommand {
     @Option(name: .customLong("only")) var only: String?
 
     func run() async throws {
+        TestToolShims.ensure()
         if jobThenDie { try await SelftestSubprocess.jobThenDie(); return }
         if agentmailCrash != nil || agentmailInstall {
             print("the AgentMail installer battery moved to `briglia __private-runtime-selftest`")

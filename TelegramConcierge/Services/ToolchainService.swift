@@ -94,6 +94,8 @@ enum ToolchainService {
 
     /// Absolute path to the brew binary, or nil when Homebrew is absent.
     static func brewPath() -> String? {
+        // Test runs: only the refusing shim (PackageManagerGuard, dev builds).
+        if let guarded = PackageManagerGuard.lookup("brew") { return guarded }
         let candidates = ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"]
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
     }
@@ -513,6 +515,8 @@ enum ToolchainService {
     }
 
     /// The 600 MB optional install, always behind its own explicit button.
+    /// Where Briglia provides LibreOffice on first use (§32.7) there is
+    /// nothing to install here.
     static func installLibreOffice() async -> String? {
         if officeFromBriglia() { return nil }
         #if os(Linux)

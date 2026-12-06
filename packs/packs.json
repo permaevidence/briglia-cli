@@ -9777,6 +9777,306 @@
           "peakBytes": 635643841
         }
       }
+    },
+    {
+      "id": "pandoc",
+      "version": "3.14",
+      "names": {
+        "en": "Document converter (pandoc)",
+        "it": "Convertitore di documenti (pandoc)"
+      },
+      "licence": "GPL-2.0-or-later",
+      "layer": "onDemand",
+      "scope": "load",
+      "exposure": "untrusted-input",
+      "dependsOn": [],
+      "selfTest": {
+        "timeoutSeconds": 30,
+        "steps": [
+          {
+            "argv": [
+              "pandoc",
+              "--version"
+            ],
+            "stdoutContains": [
+              "pandoc 3.14"
+            ]
+          },
+          {
+            "argv": [
+              "pandoc",
+              "-s",
+              "--metadata",
+              "title=briglia-selftest-7731",
+              "-o",
+              "{scratch}/r.docx"
+            ]
+          },
+          {
+            "argv": [
+              "pandoc",
+              "-s",
+              "-t",
+              "markdown",
+              "{scratch}/r.docx"
+            ],
+            "stdoutContains": [
+              "title: briglia-selftest-7731"
+            ]
+          }
+        ]
+      },
+      "upstream": {
+        "type": "github-digest",
+        "repo": "jgm/pandoc",
+        "tag": "3.14"
+      },
+      "signature": {
+        "teamId": "5U2WKE6DES",
+        "platforms": [
+          "macos-arm64"
+        ]
+      },
+      "platforms": {
+        "macos-arm64": {
+          "provider": "private",
+          "recipe": 1,
+          "commands": [
+            {
+              "name": "pandoc",
+              "member": "pandoc"
+            }
+          ],
+          "artifacts": [
+            {
+              "name": "pandoc-3.14-arm64-macOS.zip",
+              "urls": [
+                "https://github.com/jgm/pandoc/releases/download/3.14/pandoc-3.14-arm64-macOS.zip"
+              ],
+              "kind": "zip",
+              "extract": [
+                {
+                  "from": "pandoc-3.14-arm64/bin/pandoc",
+                  "to": "pandoc"
+                }
+              ],
+              "sha256": "58d6593884fec9d4424b641b92503c316d9c36decb2891ff8d73ae74dd3b6304",
+              "size": 43712865,
+              "upstreamCheck": "GitHub asset digest (jgm/pandoc 3.14)",
+              "signatureCheck": "Developer ID 5U2WKE6DES: codesign --verify --strict --deep -R passed, wrong-team control refused (pandoc)"
+            }
+          ],
+          "members": [
+            {
+              "path": "pandoc",
+              "type": "file",
+              "size": 196964448,
+              "sha256": "42ee145b4b12d449c6aa13cb3d7f8be31d6f3cc1637ef45d06fc68fa86b7fd98"
+            }
+          ],
+          "installedBytes": 196964448,
+          "peakBytes": 242047126
+        },
+        "linux-arm64": {
+          "provider": "private",
+          "recipe": 1,
+          "commands": [
+            {
+              "name": "pandoc",
+              "member": "pandoc"
+            }
+          ],
+          "artifacts": [
+            {
+              "name": "pandoc-3.14-linux-arm64.tar.gz",
+              "urls": [
+                "https://github.com/jgm/pandoc/releases/download/3.14/pandoc-3.14-linux-arm64.tar.gz"
+              ],
+              "kind": "tar.gz",
+              "extract": [
+                {
+                  "from": "pandoc-3.14/bin/pandoc",
+                  "to": "pandoc"
+                }
+              ],
+              "sha256": "c692f3d78a415741bbbac4cdbbbe26fa7edca1f43d2301b982fbf4009cc8cf7f",
+              "size": 39208196,
+              "upstreamCheck": "GitHub asset digest (jgm/pandoc 3.14)"
+            }
+          ],
+          "members": [
+            {
+              "path": "pandoc",
+              "type": "file",
+              "size": 181677392,
+              "sha256": "11a1a11dff92aecec0c52794ba1939283d7311d0606998c889fd8c60466e852e"
+            }
+          ],
+          "installedBytes": 181677392,
+          "peakBytes": 222028337
+        },
+        "linux-x64": {
+          "provider": "private",
+          "recipe": 1,
+          "commands": [
+            {
+              "name": "pandoc",
+              "member": "pandoc"
+            }
+          ],
+          "artifacts": [
+            {
+              "name": "pandoc-3.14-linux-amd64.tar.gz",
+              "urls": [
+                "https://github.com/jgm/pandoc/releases/download/3.14/pandoc-3.14-linux-amd64.tar.gz"
+              ],
+              "kind": "tar.gz",
+              "extract": [
+                {
+                  "from": "pandoc-3.14/bin/pandoc",
+                  "to": "pandoc"
+                }
+              ],
+              "sha256": "c5f4720cdefb3f7bdc5d07202ef579feef0d1370773c873804dd8fdaa8c4f1b8",
+              "size": 36635549,
+              "upstreamCheck": "GitHub asset digest (jgm/pandoc 3.14)"
+            }
+          ],
+          "members": [
+            {
+              "path": "pandoc",
+              "type": "file",
+              "size": 169845072,
+              "sha256": "c6049d8f9f0bb8131d139193683bc91985a50e8fc57e05de865f010647a9d899"
+            }
+          ],
+          "installedBytes": 169845072,
+          "peakBytes": 207623370
+        }
+      }
+    },
+    {
+      "id": "libreoffice",
+      "version": "26.8.3.1",
+      "names": {
+        "en": "Office document conversion (LibreOffice)",
+        "it": "Conversione di documenti Office (LibreOffice)"
+      },
+      "licence": "MPL-2.0 (LibreOffice; also Apache-2.0 code from Apache OpenOffice and other components; LibreOffice and The Document Foundation are TDF trademarks)",
+      "layer": "onDemand",
+      "scope": "render",
+      "exposure": "untrusted-input",
+      "dependsOn": [
+        "fonts"
+      ],
+      "upstream": {
+        "type": "tdf-mirrorlist"
+      },
+      "gpg": {
+        "key": "packs/libreoffice/tdf-build-key.asc",
+        "fingerprint": "C2839ECAD9408FBE9531C3E9F434A1EFAFEEAEA3"
+      },
+      "membersMode": "digest",
+      "platforms": {
+        "linux-arm64": {
+          "provider": "private",
+          "recipe": 1,
+          "commands": [
+            {
+              "name": "soffice",
+              "member": "libreoffice/program/soffice",
+              "env": {
+                "FONTCONFIG_FILE": "{gen:fonts}/fonts.conf"
+              }
+            },
+            {
+              "name": "libreoffice",
+              "member": "libreoffice/program/soffice",
+              "env": {
+                "FONTCONFIG_FILE": "{gen:fonts}/fonts.conf"
+              }
+            }
+          ],
+          "artifacts": [
+            {
+              "name": "LibreOffice_26.8.3_Linux_aarch64_deb.tar.gz",
+              "urls": [
+                "https://download.documentfoundation.org/libreoffice/stable/26.8.3/deb/aarch64/LibreOffice_26.8.3_Linux_aarch64_deb.tar.gz",
+                "https://downloadarchive.documentfoundation.org/libreoffice/old/26.8.3.1/deb/aarch64/LibreOffice_26.8.3.1_Linux_aarch64_deb.tar.gz"
+              ],
+              "kind": "deb-tarball",
+              "extract": [
+                {
+                  "from": "opt/libreoffice26.8/",
+                  "to": "libreoffice"
+                },
+                {
+                  "from": "skip-deb:libreoffice26.8-debian-menus",
+                  "to": ""
+                }
+              ],
+              "sha256": "378a0766e4a815a5a96fb7473f346d072e23e3cc28606bdc8cd6f834cfaa14db",
+              "size": 209602603,
+              "upstreamCheck": "TDF mirrorlist SHA-256",
+              "signatureCheck": "TDF GPG C2839ECAD9408FBE9531C3E9F434A1EFAFEEAEA3: GOODSIG and VALIDSIG over the pinned file",
+              "addressesCheck": "2 addresses, same SHA-256"
+            }
+          ],
+          "membersDigest": "76c872b82610f8bf727c26204e53abe153f810cb67a92ebb4262cc5239e6ce5d",
+          "memberCount": 15067,
+          "installedBytes": 744750107,
+          "peakBytes": 1248744594
+        },
+        "linux-x64": {
+          "provider": "private",
+          "recipe": 1,
+          "commands": [
+            {
+              "name": "soffice",
+              "member": "libreoffice/program/soffice",
+              "env": {
+                "FONTCONFIG_FILE": "{gen:fonts}/fonts.conf"
+              }
+            },
+            {
+              "name": "libreoffice",
+              "member": "libreoffice/program/soffice",
+              "env": {
+                "FONTCONFIG_FILE": "{gen:fonts}/fonts.conf"
+              }
+            }
+          ],
+          "artifacts": [
+            {
+              "name": "LibreOffice_26.8.3_Linux_x86-64_deb.tar.gz",
+              "urls": [
+                "https://download.documentfoundation.org/libreoffice/stable/26.8.3/deb/x86_64/LibreOffice_26.8.3_Linux_x86-64_deb.tar.gz",
+                "https://downloadarchive.documentfoundation.org/libreoffice/old/26.8.3.1/deb/x86_64/LibreOffice_26.8.3.1_Linux_x86-64_deb.tar.gz"
+              ],
+              "kind": "deb-tarball",
+              "extract": [
+                {
+                  "from": "opt/libreoffice26.8/",
+                  "to": "libreoffice"
+                },
+                {
+                  "from": "skip-deb:libreoffice26.8-debian-menus",
+                  "to": ""
+                }
+              ],
+              "sha256": "e7cd3538e85818ff9dd9bb65386769fde927011242aace5a144989f4000dcabf",
+              "size": 221377373,
+              "upstreamCheck": "TDF mirrorlist SHA-256",
+              "signatureCheck": "TDF GPG C2839ECAD9408FBE9531C3E9F434A1EFAFEEAEA3: GOODSIG and VALIDSIG over the pinned file",
+              "addressesCheck": "2 addresses, same SHA-256"
+            }
+          ],
+          "membersDigest": "e3aed07d2d39e1a193b9d896e9169f30a5b9d3526222c101c327627930e5710e",
+          "memberCount": 15067,
+          "installedBytes": 731455156,
+          "peakBytes": 1266909701
+        }
+      }
     }
   ]
 }

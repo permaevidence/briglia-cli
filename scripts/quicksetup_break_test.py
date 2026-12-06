@@ -99,6 +99,7 @@ class Timed:
 
 def test(kind, binary, tree, workdir):
     env = {k: v for k, v in os.environ.items() if not k.startswith("BRIGLIA_")}
+    test_tool_shims.carry(env)   # children record install attempts in this runner's shim log
     # Both tests make their own scratch roots; never the live install.
     env["XDG_CONFIG_HOME"] = str(Path(workdir) / "outer-config")
     env["XDG_DATA_HOME"] = str(Path(workdir) / "outer-data")
@@ -147,8 +148,9 @@ def main():
     try:
         binary = build(tree, scratch)
         for kind in ("selftest", "e2e"):
+            test_tool_shims.take()
             r = test(kind, binary, tree, work)
-            ok = r.returncode == 0
+            ok = r.returncode == 0 and not test_tool_shims.expect_none(f"positive control ({kind})")
             print(("✔" if ok else "✖") + f" positive control ({kind}): the unmodified copy passes", flush=True)
             if not ok:
                 print((r.stdout + r.stderr)[-3000:])
@@ -179,4 +181,6 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import test_tool_shims
+    sys.exit(test_tool_shims.guarded(main))

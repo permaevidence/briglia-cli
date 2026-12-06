@@ -35,6 +35,7 @@ struct PacksSelftest: ParsableCommand {
         setvbuf(stdout, nil, _IOLBF, 0)
         if releaseConfig { try Self.releaseConfigCheck(); return }
         guard adaCLIVersion.hasSuffix("-dev") else { print("✖ development build required"); throw ExitCode(1) }
+        TestToolShims.ensure()
         if let op { try PacksSelftestOps.run(op, pack: pack, old: old); return }
         guard child else { try Self.reexecIsolated(only: only); return }
         SelftestChild.watchParent()
@@ -61,7 +62,9 @@ struct PacksSelftest: ParsableCommand {
                            // M3: transcription's AVFoundation helper stalls at a stage.
                            "BRIGLIA_PACK_TEST_AV_STALL",
                            // M5a (§31.7): Linux library check.
-                           "BRIGLIA_PACK_TEST_MISSING_SONAMES", "BRIGLIA_PACK_TEST_HTMLPDF_ENGINE"]
+                           "BRIGLIA_PACK_TEST_MISSING_SONAMES", "BRIGLIA_PACK_TEST_HTMLPDF_ENGINE",
+                           // Test runs: package managers resolve only to the refusing shims.
+                           "BRIGLIA_PACK_TEST_SHIMS"]
 
     /// Seams that are honoured for `version`, given each one set to "1".
     static func honouredSeams(version: String) -> [String] {
@@ -86,6 +89,12 @@ struct PacksSelftest: ParsableCommand {
         PackDiskImage.listingOverride = { [PackMountEntry(imagePath: "/override", devices: [], mountpoints: [])] }
         if PackDiskImage.listing()?.contains(where: { $0.imagePath == "/override" }) == true { bad.append("the disk-image listing override is honoured") }
         PackDiskImage.listingOverride = nil
+        OfficeConvert.publishFaultForTesting = { _ in EIO }
+        let pubDir = FileManager.default.temporaryDirectory.appendingPathComponent("briglia-relcfg-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: pubDir, withIntermediateDirectories: true)
+        if OfficeConvert.publish(Data("x".utf8), to: pubDir.appendingPathComponent("o.txt")) != .published { bad.append("the publication fault hook is honoured") }
+        OfficeConvert.publishFaultForTesting = nil
+        try? FileManager.default.removeItem(at: pubDir)
         #if os(macOS)
         // M3: the git checkpoints' fake developer-tools probe.
         GitCheckpointTracker.cltProbe = PackCLT.Probe(developerDir: "/nonexistent-briglia-dev", readLink: { _ in nil }, isRegularExecutable: { _ in true })
@@ -117,6 +126,7 @@ struct PacksSelftest: ParsableCommand {
         env["TMPDIR"] = root.appendingPathComponent("tmp").path + "/"
         env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
         for k in env.keys where k.hasPrefix("BRIGLIA_") || k.hasPrefix("ADA_") || k.hasPrefix("SM_") { env.removeValue(forKey: k) }
+        TestToolShims.carry(into: &env)
         let source = URL(fileURLWithPath: ProcessInfo.processInfo.arguments[0]).resolvingSymlinksInPath()
         let linked = root.appendingPathComponent(linkName)
         if link(source.path, linked.path) != 0 { try fm.copyItem(at: source, to: linked) }
@@ -192,6 +202,7 @@ final class PacksHarness {
         runM1c()
         runM2()
         runM3()
+        runM5b()
     }
 
     // MARK: Children (cross-process and crash cases)
@@ -371,6 +382,8 @@ enum PacksSelftestOps {
             m3Parent(pack ?? "")
         case "m3-child":
             m3Child(pack ?? "")
+        case let o where o.hasPrefix("m5b-"):
+            m5bOp(o, pack ?? "")
         case "hold-use":
             guard case .admitted(let lease) = PackStore.admit(pack ?? "", table: table) else { print("NOT-ADMITTED"); throw ExitCode(5) }
             print("READY"); fflush(stdout)

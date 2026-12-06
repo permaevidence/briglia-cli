@@ -472,4 +472,6 @@ def assistants_scenario():
 
 
 if __name__ == "__main__":
-    main()
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import test_tool_shims
+    sys.exit(test_tool_shims.guarded(main, strict=True))

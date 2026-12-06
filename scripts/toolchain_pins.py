@@ -173,6 +173,13 @@ def validate(src, need_recorded):
             if not isinstance(sig, dict) or not valid_team_id(sig.get("teamId")) or not sig.get("platforms") \
                     or any(p != "macos-arm64" for p in sig.get("platforms", [])):
                 problems.append(f"{pid}: signature needs a 10-character teamId and macos-arm64 as its only platform")
+        gk = pack.get("gpg")
+        if gk is not None and (not isinstance(gk, dict) or not safe_relative(gk.get("key", "")) or not (ROOT / gk.get("key", "")).is_file()
+                               or not isinstance(gk.get("fingerprint"), str) or len(gk["fingerprint"]) != 40
+                               or any(c not in "0123456789ABCDEF" for c in gk["fingerprint"])):
+            problems.append(f"{pid}: gpg needs a committed key file and its 40-character upper-case fingerprint")
+        if pack.get("membersMode") not in (None, "digest"):
+            problems.append(f"{pid}: membersMode must be digest when present")
         bc = pack.get("buildConfiguration")
         if bc is not None:
             if not isinstance(bc, dict) or not bc.get("forbid") or not all(isinstance(x, str) and x.startswith("--") for x in bc.get("forbid", []) + bc.get("require", [])):
@@ -225,6 +232,11 @@ def validate(src, need_recorded):
                 for a in arts:
                     if sig.get("teamId", "?") not in (a.get("signatureCheck") or ""):
                         problems.append(f"{pid}/{p}: artifact {a.get('name')} has no recorded Developer ID check (run --bump {pid} on a Mac)")
+            gk = pack.get("gpg")
+            if gk is not None and need_recorded:
+                for a in arts:
+                    if gk.get("fingerprint", "?") not in (a.get("signatureCheck") or ""):
+                        problems.append(f"{pid}/{p}: artifact {a.get('name')} has no recorded GPG check (run --bump {pid})")
             if bc is not None and need_recorded and any(not a.get("buildConfigurationCheck") for a in arts):
                 problems.append(f"{pid}/{p}: the build configuration was not checked (run --bump {pid})")
             for a in arts:
@@ -243,19 +255,28 @@ def validate(src, need_recorded):
                         problems.append(f"{pid}/{p}: wheels need a lock (lockFile)")
                 elif not a.get("extract"):
                     problems.append(f"{pid}/{p}: artifact {a.get('name')} has no extract map")
+                elif any(e.get("from", "").startswith("skip-deb:") for e in a["extract"]) and a.get("kind") != "deb-tarball":
+                    problems.append(f"{pid}/{p}: skip-deb rules belong to deb tarballs only")
                 if need_recorded and (len(a.get("sha256", "")) != 64 or not a.get("size") or not a.get("upstreamCheck")):
                     problems.append(f"{pid}/{p}: artifact {a.get('name')} is not recorded (run --bump {pid})")
+                if need_recorded and len(a.get("urls", [])) > 1 and a.get("kind") != "wheel" and not a.get("addressesCheck"):
+                    problems.append(f"{pid}/{p}: artifact {a.get('name')} has addresses not confirmed identical (run --bump {pid})")
             if pp.get("lockFile") or pp.get("lockSha256"):
                 problems += lock_problems(pid, p, pp, need_recorded)
             if need_recorded:
                 if not pp.get("installedBytes") or not pp.get("peakBytes"):
                     problems.append(f"{pid}/{p}: sizes not recorded (run --bump {pid})")
-                if not pp.get("members") and pid != "python":
+                digest_mode = pack.get("membersMode") == "digest"
+                if digest_mode:
+                    if pp.get("members") or not isinstance(pp.get("membersDigest"), str) or len(pp["membersDigest"]) != 64 \
+                            or not isinstance(pp.get("memberCount"), int) or pp["memberCount"] <= 0:
+                        problems.append(f"{pid}/{p}: membersDigest and memberCount not recorded (run --bump {pid})")
+                elif not pp.get("members") and pid != "python":
                     problems.append(f"{pid}/{p}: members not recorded (run --bump {pid})")
                 members = {m["path"]: m for m in pp.get("members", [])}
                 for c in pp.get("commands", []):
                     m = members.get(c["member"])
-                    if pid != "python" and (m is None or m["type"] != "file"):
+                    if pid != "python" and not digest_mode and (m is None or m["type"] != "file"):
                         problems.append(f"{pid}/{p}: command {c['name']} names {c['member']}, which is not a file member")
     return problems
 
@@ -358,6 +379,8 @@ def swift_pin(pack):
         }
         if pp.get("lockSha256"):
             o["lockSha256"] = pp["lockSha256"]
+        if pp.get("membersDigest"):
+            o["membersDigest"], o["memberCount"] = pp["membersDigest"], pp["memberCount"]
         if pp.get("generated"):
             o["generated"] = [{"path": g["path"], "text": generated_text(g)} for g in pp["generated"]]
         if pp.get("lockFile"):
@@ -441,6 +464,15 @@ def upstream_value(pack, artifact, cache):
         text = Path(tmp.name).read_text().split()
         os.unlink(tmp.name)
         return (text[0].lower() if text else None), "published .sha256"
+    if kind == "tdf-mirrorlist":
+        # TDF's MirrorBrain page for the first (mirror) address names the
+        # file's SHA-256 (§32.3).
+        tmp = tempfile.NamedTemporaryFile(delete=False)
+        tmp.close()
+        fetch(artifact["urls"][0] + ".mirrorlist", tmp.name)
+        text = Path(tmp.name).read_text(errors="replace")
+        os.unlink(tmp.name)
+        return tdf_mirrorlist_sha256(text), "TDF mirrorlist SHA-256"
     if kind == "none":
         return None, "none published (trust on first fetch)"
     if kind == "gcs-md5":
@@ -466,6 +498,55 @@ def gcs_md5(url):
 
 def md5_b64(blob):
     return base64.b64encode(hashlib.md5(blob).digest()).decode()
+
+
+def tdf_mirrorlist_sha256(text):
+    """The SHA-256 a MirrorBrain `.mirrorlist` page states, or None."""
+    import re
+    m = re.search(r"SHA-256 Hash.{0,200}?<tt>([0-9a-f]{64})</tt>", text, re.S)
+    return m.group(1) if m else None
+
+
+# MARK: pin-time GPG check of TDF's detached signatures (§32.3)
+
+def gpg_check(artifact, blob, key_file, fingerprint, cache_dir, run=None):
+    """Verifies `<first url>.asc` over `blob` with the committed public key in
+    a throw-away GnuPG home; the signing key must be `fingerprint` (or one of
+    its subkeys). Returns the record line; dies otherwise. `run` replaces
+    gpg in the self-test."""
+    import shutil
+    import subprocess
+    sig = Path(cache_dir) / (artifact["name"] + ".asc")
+    if not sig.exists():
+        fetch(artifact["urls"][0] + ".asc", sig)
+    if run is None:
+        gpg = shutil.which("gpg")
+        if gpg is None:
+            die(f"{artifact['name']}: gpg is needed to check TDF's signature at pin time")
+
+        def run(args):
+            home = tempfile.mkdtemp(prefix="pins-gnupg-")
+            try:
+                os.chmod(home, 0o700)
+                env = dict(os.environ, GNUPGHOME=home, LC_ALL="C")
+                imp = subprocess.run([gpg, "--batch", "--quiet", "--import", str(ROOT / key_file)], env=env, capture_output=True)
+                if imp.returncode != 0:
+                    return 2, imp.stderr.decode(errors="replace")
+                r = subprocess.run([gpg, "--batch", "--status-fd", "1", "--verify", str(args[0]), str(args[1])], env=env, capture_output=True)
+                return r.returncode, r.stdout.decode(errors="replace")
+            finally:
+                shutil.rmtree(home, ignore_errors=True)
+    data = Path(cache_dir) / (artifact["name"] + ".gpgdata")
+    data.write_bytes(blob)
+    try:
+        rc, status = run((sig, data))
+    finally:
+        data.unlink()
+    valid = [ln.split() for ln in status.splitlines() if ln.startswith("[GNUPG:] VALIDSIG ")]
+    # VALIDSIG <signing key fpr> … <primary key fpr> (the last field).
+    if rc != 0 or not valid or fingerprint not in (valid[0][2], valid[0][-1]) or "[GNUPG:] GOODSIG " not in status:
+        die(f"{artifact['name']}: TDF's signature does not verify with key {fingerprint} (gpg rc {rc})")
+    return f"TDF GPG {fingerprint}: GOODSIG and VALIDSIG over the pinned file"
 
 
 def upstream_decision(kind, expected, digest, how, allow_tofu, md5=None):
@@ -495,11 +576,12 @@ def upstream_decision(kind, expected, digest, how, allow_tofu, md5=None):
 
 
 class Entry:
-    def __init__(self, path, kind, size=0, data=None, link=None):
+    def __init__(self, path, kind, size=0, data=None, link=None, sha=None):
         self.path, self.kind, self.size, self.data, self.link = path, kind, size, data, link
+        self.sha = sha if sha is not None else (sha256_hex(data) if data is not None else None)
 
 
-def list_archive(kind, blob):
+def list_archive(kind, blob, rules=None):
     out = []
     if kind == "tar.gz":
         with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as t:
@@ -524,9 +606,118 @@ def list_archive(kind, blob):
                     out.append(Entry(name, "symlink", link=z.read(i).decode()))
                 else:
                     out.append(Entry(name, "file", i.file_size, z.read(i)))
+    elif kind == "deb-tarball":
+        return list_deb_tarball(blob, rules or [])[0]
     else:
-        die(f"--bump does not handle {kind} artifacts yet (dmg/deb-tarball arrive with their packs)")
+        die(f"--bump does not handle {kind} artifacts (the macOS apps' dmg pins live in MacAppSource)")
     return out
+
+
+def ar_members(blob, what):
+    """PackArReader: `!<arch>` magic, 60-byte headers, 2-byte alignment."""
+    if blob[:8] != b"!<arch>\n":
+        die(f"{what}: not an ar archive")
+    i, out = 8, {}
+    while i < len(blob):
+        h = blob[i:i + 60]
+        if len(h) < 60 or h[58:60] != b"`\n":
+            die(f"{what}: bad ar header")
+        name, size = h[:16].decode("ascii").strip().rstrip("/"), int(h[48:58].decode("ascii").strip())
+        i += 60
+        out[name] = blob[i:i + size]
+        i += size + (size & 1)
+    return out
+
+
+def norm_member(name):
+    """PackTarReader's spelling: leading "./" removed, trailing "/" dropped."""
+    while name.startswith("./"):
+        name = name[2:]
+    return name.rstrip("/")
+
+
+def list_deb_tarball(blob, rules):
+    """The deb-tarball path of PackExtractor (M1b, plan §4.6 "Debs"): every
+    deb except `skip-deb:` prefixes, the data tar of each, merged into one
+    tree; the same path with different content is refused; a hard link is
+    its own file. Returns (entries, peak bytes of an install)."""
+    skips = [r["from"][len("skip-deb:"):] for r in rules if r["from"].startswith("skip-deb:")]
+    merged, debs, deb_bytes, data_bytes, max_data = {}, 0, 0, 0, 0
+    with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as outer:
+        for m in outer.getmembers():
+            base = m.name.rsplit("/", 1)[-1]
+            if not m.isfile() or not base.endswith(".deb") or any(base.startswith(s) for s in skips):
+                continue
+            deb = outer.extractfile(m).read()
+            debs += 1
+            deb_bytes += len(deb)
+            members = ar_members(deb, base)
+            data = [k for k in members if k.startswith("data.tar")]
+            if len(data) != 1:
+                die(f"{base}: expected one data.tar member, found {data}")
+            comp = {"data.tar.xz": "r:xz", "data.tar.gz": "r:gz"}.get(data[0])
+            if comp is None:
+                die(f"{base}: {data[0]} is not a compression the installer reads")
+            max_data = max(max_data, len(members[data[0]]))
+            with tarfile.open(fileobj=io.BytesIO(members[data[0]]), mode=comp) as d:
+                for e in d.getmembers():
+                    name = norm_member(e.name)
+                    if not name:
+                        continue
+                    if e.isdir():
+                        ent = Entry(name, "dir")
+                    elif e.issym():
+                        ent = Entry(name, "symlink", link=e.linkname)
+                    elif e.isfile() or e.islnk():
+                        f = d.extractfile(e)
+                        h, n = hashlib.sha256(), 0
+                        while True:
+                            chunk = f.read(1 << 20)
+                            if not chunk:
+                                break
+                            h.update(chunk)
+                            n += len(chunk)
+                        ent = Entry(name, "file", n, sha=h.hexdigest())
+                        data_bytes += n
+                    else:
+                        die(f"{base}:{name}: not a file, folder or link (the installer would refuse it)")
+                    prior = merged.get(name)
+                    if prior is not None:
+                        if (prior.kind, prior.sha, prior.link) != (ent.kind, ent.sha, ent.link):
+                            die(f"two debs ship {name} with different content")
+                        continue
+                    merged[name] = ent
+    if debs == 0:
+        die("the tarball holds no deb")
+    peak = len(blob) + deb_bytes + data_bytes + max_data + (1 << 20)
+    return [merged[k] for k in sorted(merged)], peak
+
+
+def check_addresses(artifact, digest, cache_dir, fetcher=None):
+    """§32.3: every address of an artifact gives the same bytes (the mirror
+    and the archive, at each bump). Returns the record line; dies otherwise."""
+    fetcher = fetcher or fetch
+    for i, url in enumerate(artifact["urls"][1:], start=1):
+        path = Path(cache_dir) / f"{artifact['name']}.addr{i}"
+        if not path.exists():
+            print(f"  fetching {url}")
+            fetcher(url, path)
+        got = sha256_hex(path.read_bytes())
+        if got != digest:
+            die(f"{artifact['name']}: address {i + 1} ({url}) gives SHA-256 {got}, not {digest}")
+    return f"{len(artifact['urls'])} addresses, same SHA-256"
+
+
+def mapped_rules(artifact):
+    """The extract entries that map members (not `skip-deb:` selections)."""
+    return [r for r in artifact["extract"] if not r["from"].startswith("skip-deb:")]
+
+
+def members_digest(members):
+    """PackPayload.membersDigest: SHA-256 of the canonical JSON of the members
+    sorted by the UTF-8 bytes of their paths (toolchain plan §32.3)."""
+    rows = [{k: v for k, v in m.items() if v is not None} for m in sorted(members, key=lambda m: m["path"].encode("utf-8"))]
+    return sha256_hex(canonical({"format": 1, "members": rows}).encode("utf-8"))
 
 
 def destination(rule, member):
@@ -547,10 +738,11 @@ def destination(rule, member):
 
 def members_of(artifact, entries):
     placed = {}
-    used = [False] * len(artifact["extract"])
+    rules = mapped_rules(artifact)
+    used = [False] * len(rules)
     for e in entries:
         dest = None
-        for i, rule in enumerate(artifact["extract"]):
+        for i, rule in enumerate(rules):
             d = destination(rule, e.path)
             if d is None:
                 continue
@@ -564,14 +756,14 @@ def members_of(artifact, entries):
         placed[dest] = e
     for i, u in enumerate(used):
         if not u:
-            die(f"extract entry {artifact['extract'][i]['from']} matches no member")
+            die(f"extract entry {rules[i]['from']} matches no member")
     members = {}
     for dest, e in placed.items():
         parts = dest.split("/")
         for k in range(1, len(parts)):
             members.setdefault("/".join(parts[:k]), {"path": "/".join(parts[:k]), "type": "dir"})
         if e.kind == "file":
-            members[dest] = {"path": dest, "type": "file", "size": e.size, "sha256": sha256_hex(e.data)}
+            members[dest] = {"path": dest, "type": "file", "size": e.size, "sha256": e.sha}
         elif e.kind == "dir":
             members.setdefault(dest, {"path": dest, "type": "dir"})
         else:
@@ -672,7 +864,7 @@ def placed_entries(artifact, entries):
     """(destination, entry) for every archive member the extract map places."""
     out = []
     for e in entries:
-        for rule in artifact["extract"]:
+        for rule in mapped_rules(artifact):
             d = destination(rule, e.path)
             if d:
                 out.append((d, e))
@@ -688,7 +880,7 @@ def generated_members(pp):
     return out
 
 
-def bump(src, pack_id, cache_dir, allow_tofu, codesign=None):
+def bump(src, pack_id, cache_dir, allow_tofu, codesign=None, gpg_run=None):
     pack = next((p for p in src["packs"] if p["id"] == pack_id), None)
     if pack is None:
         die(f"no pack {pack_id}")
@@ -717,7 +909,17 @@ def bump(src, pack_id, cache_dir, allow_tofu, codesign=None):
             print(f"  {a['name']}: {digest} ({len(blob)} B) — {how}")
             a["sha256"], a["size"] = digest, len(blob)
             a["upstreamCheck"] = how
-            entries = list_archive(a["kind"], blob)
+            if len(a["urls"]) > 1:
+                a["addressesCheck"] = check_addresses(a, digest, cache_dir)
+                print(f"    {a['addressesCheck']}")
+            deb_peak = None
+            if a["kind"] == "deb-tarball":
+                entries, deb_peak = list_deb_tarball(blob, a["extract"])
+            else:
+                entries = list_archive(a["kind"], blob, a["extract"])
+            if pack.get("gpg"):
+                a["signatureCheck"] = gpg_check(a, blob, pack["gpg"]["key"], pack["gpg"]["fingerprint"], cache_dir, gpg_run)
+                print(f"    {a['signatureCheck']}")
             sig = pack.get("signature")
             if sig and p in sig["platforms"]:
                 if sys.platform != "darwin" and codesign is None:
@@ -727,7 +929,12 @@ def bump(src, pack_id, cache_dir, allow_tofu, codesign=None):
             if pack.get("buildConfiguration"):
                 a["buildConfigurationCheck"] = check_build_configuration(a, entries, pack["buildConfiguration"])
                 print(f"    {a['buildConfigurationCheck']}")
-            total_uncompressed += sum(e.size for e in entries)
+            if a["kind"] == "deb-tarball":
+                # Tarball, debs, every data tree and one data tar at once
+                # (PackExtractor's deb path), counted below as uncompressed.
+                total_uncompressed += deb_peak - len(blob) - (1 << 20)
+            else:
+                total_uncompressed += sum(e.size for e in entries)
             downloaded += len(blob)
             for k, v in members_of(a, entries).items():
                 if k in members and members[k] != v:
@@ -737,10 +944,20 @@ def bump(src, pack_id, cache_dir, allow_tofu, codesign=None):
             if k in members:
                 die(f"{k}: an archive already places the file Briglia writes itself")
             members[k] = v
-        pp["members"] = [members[k] for k in sorted(members)]
-        pp["installedBytes"] = sum(m.get("size", 0) for m in pp["members"])
+        listed = [members[k] for k in sorted(members)]
+        for c in pp.get("commands", []):
+            if members.get(c["member"], {}).get("type") != "file":
+                die(f"{pack_id}/{p}: command {c['name']} names {c['member']}, which is not a file member")
+        if pack.get("membersMode") == "digest":
+            # §32.3: a payload of thousands of files is pinned by the digest
+            # of its member list; the list itself is not compiled in.
+            pp.pop("members", None)
+            pp["membersDigest"], pp["memberCount"] = members_digest(listed), len(listed)
+        else:
+            pp["members"] = listed
+        pp["installedBytes"] = sum(m.get("size", 0) for m in listed)
         pp["peakBytes"] = downloaded + total_uncompressed + (1 << 20)
-        print(f"  {p}: {len(pp['members'])} members, installed {pp['installedBytes']} B, peak {pp['peakBytes']} B")
+        print(f"  {p}: {len(listed)} members, installed {pp['installedBytes']} B, peak {pp['peakBytes']} B")
 
 
 # MARK: bump of the python pack (plan §4.2, M2)
@@ -1118,6 +1335,90 @@ def self_test():
             pk["platforms"]["macos-arm64"]["artifacts"][idx].pop(k, None)
         check(f"an unrecorded {pid} artifact (first of its platform) fails validation",
               any("is not recorded" in p for p in validate(unrec, True)))
+    # M5b (plan §32.3): deb tarballs, the members digest, TDF's upstream values.
+    vec = [{"path": "z", "type": "file", "size": 0, "sha256": "b" * 64}, {"path": "a", "type": "dir"},
+           {"path": "a/\u00e9.txt", "type": "file", "size": 3, "sha256": "a" * 64},
+           {"path": "q\"b\\c\x01", "type": "symlink", "linkTarget": "x"}, {"path": "a/Z", "type": "dir"}]
+    check("members digest: the cross-language vector (PackPayload.membersDigest pins the same value)",
+          members_digest(vec) == "8b886808488fcd829b472e84f144a175293fa53ab1a95e47fd2b0344990bfad3"
+          and members_digest(list(reversed(vec))) == members_digest(vec))
+    changed = json.loads(json.dumps(vec))
+    changed[2]["size"] = 4
+    check("members digest: one changed size changes it", members_digest(changed) != members_digest(vec))
+
+    def tgz(entries):
+        b = io.BytesIO()
+        with tarfile.open(fileobj=b, mode="w:gz") as tf:
+            for name, data, kind in entries:
+                ti = tarfile.TarInfo(name)
+                if kind == "dir":
+                    ti.type = tarfile.DIRTYPE
+                    tf.addfile(ti)
+                else:
+                    ti.size = len(data)
+                    tf.addfile(ti, io.BytesIO(data))
+        return b.getvalue()
+
+    def ar(members):
+        out = b"!<arch>\n"
+        for name, data in members:
+            out += (name + "/").ljust(16).encode() + b"0".ljust(12) + b"0".ljust(6) + b"0".ljust(6) + b"100644".ljust(8) \
+                + str(len(data)).ljust(10).encode() + b"`\n" + data + (b"\n" if len(data) % 2 else b"")
+        return out
+
+    def deb(entries):
+        return ar([("debian-binary", b"2.0\n"), ("control.tar.gz", tgz([("control", b"x", "file")])), ("data.tar.gz", tgz(entries))])
+
+    outer = tgz([("L/DEBS/a.deb", deb([("./opt/", b"", "dir"), ("./opt/lo/", b"", "dir"), ("./opt/lo/program/soffice", b"run", "file"),
+                                       ("./opt/lo/share/x", b"x", "file")]), "file"),
+                 ("L/DEBS/b.deb", deb([("./opt/lo/share/x", b"x", "file"), ("./opt/lo/share/y", b"y", "file")]), "file"),
+                 ("L/DEBS/lo-debian-menus_1_all.deb", deb([("./usr/bin/lo", b"/opt/lo/program/soffice", "file")]), "file")])
+    rules = [{"from": "opt/lo/", "to": "libreoffice"}, {"from": "skip-deb:lo-debian-menus", "to": ""}]
+    ents, peak = list_deb_tarball(outer, rules)
+    mem = members_of({"extract": rules}, ents)
+    check("deb tarball: debs merged, identical duplicates accepted, the skipped deb and unselected paths left out",
+          sorted(mem) == ["libreoffice", "libreoffice/program", "libreoffice/program/soffice", "libreoffice/share",
+                          "libreoffice/share/x", "libreoffice/share/y"]
+          and mem["libreoffice/program/soffice"]["sha256"] == sha256_hex(b"run") and peak > len(outer))
+    conflict = tgz([("L/a.deb", deb([("./opt/lo/x", b"1", "file")]), "file"), ("L/b.deb", deb([("./opt/lo/x", b"2", "file")]), "file")])
+    check("deb tarball: the same path with different content in two debs is refused",
+          refuses(lambda: list_deb_tarball(conflict, rules)))
+    page = ('<li><span class="mirrorbrain-label"><a href="/x.sha256">SHA-256 Hash</a>:</span> <tt>' + "c" * 64 + "</tt></li>"
+            '<li><span class="mirrorbrain-label"><a href="/x.sha1">SHA-1 Hash</a>:</span> <tt>' + "d" * 40 + "</tt></li>")
+    check("TDF mirrorlist: the SHA-256 is read, nothing else", tdf_mirrorlist_sha256(page) == "c" * 64
+          and tdf_mirrorlist_sha256(page.replace("SHA-256", "SHA-512")) is None)
+    fpr = "C2839ECAD9408FBE9531C3E9F434A1EFAFEEAEA3"
+    gdir = tempfile.mkdtemp(prefix="pins-selftest-")
+    try:
+        art = {"name": "x.tar.gz", "urls": ["https://example.invalid/x.tar.gz"]}
+        (Path(gdir) / "x.tar.gz.asc").write_bytes(b"sig")
+        good = "[GNUPG:] GOODSIG F434A1EFAFEEAEA3 TDF\n[GNUPG:] VALIDSIG AAAA 2026-11-11 0 4 0 1 10 00 " + fpr + "\n"
+        check("GPG: GOODSIG and VALIDSIG by the committed key are recorded",
+              fpr in gpg_check(art, b"data", "packs/libreoffice/tdf-build-key.asc", fpr, gdir, run=lambda a: (0, good)))
+        check("GPG: another key's signature is refused",
+              refuses(lambda: gpg_check(art, b"data", "k", fpr, gdir, run=lambda a: (0, good.replace(fpr, "B" * 40)))))
+        check("GPG: a bad signature (gpg rc 1, no VALIDSIG) is refused",
+              refuses(lambda: gpg_check(art, b"data", "k", fpr, gdir, run=lambda a: (1, "[GNUPG:] BADSIG F434A1EFAFEEAEA3 TDF\n"))))
+        two = {"name": "y.bin", "urls": ["https://a.invalid/y", "https://b.invalid/y"]}
+        check("addresses: the same bytes from every address are recorded",
+              "2 addresses" in check_addresses(two, sha256_hex(b"same"), gdir, fetcher=lambda u, d: Path(d).write_bytes(b"same")))
+        two2 = {"name": "z.bin", "urls": ["https://a.invalid/z", "https://b.invalid/z"]}
+        check("addresses: a mirror serving other bytes is refused",
+              refuses(lambda: check_addresses(two2, sha256_hex(b"same"), gdir, fetcher=lambda u, d: Path(d).write_bytes(b"other"))))
+    finally:
+        import shutil
+        shutil.rmtree(gdir, ignore_errors=True)
+    lo = json.loads(json.dumps(src))
+    pk = next(x for x in lo["packs"] if x["id"] == "libreoffice")
+    pk["platforms"]["linux-x64"].pop("membersDigest")
+    check("an unrecorded members digest fails validation", any("membersDigest" in p for p in validate(lo, True)))
+    lo2 = json.loads(json.dumps(src))
+    pk2 = next(x for x in lo2["packs"] if x["id"] == "libreoffice")
+    pk2["platforms"]["linux-x64"]["artifacts"][0]["signatureCheck"] = "none"
+    pk2["platforms"]["linux-arm64"]["artifacts"][0].pop("addressesCheck")
+    probs = validate(lo2, True)
+    check("an unrecorded GPG check or unconfirmed addresses fail validation",
+          any("GPG" in p for p in probs) and any("addresses" in p for p in probs))
     print(f"\n{'all' if fails == 0 else fails} self-test check(s) {'passed' if fails == 0 else 'FAILED'}")
     return 1 if fails else 0
 

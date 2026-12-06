@@ -461,7 +461,8 @@ extension PacksHarness {
         sem.wait()
         check("TM35", "setup (macOS): a doctor entry for ffmpeg or ffprobe installs Briglia's ffmpeg pack (never Homebrew's)",
               asked.value == ["ffmpeg", "ffmpeg"] && res.value?.allSatisfy { $0 == nil } == true
-              && ToolchainService.privatePack(for: "pandoc") == nil, "\(String(describing: asked.value)) \(String(describing: res.value))")
+              // pandoc has its own pack on macOS since toolchain M5b (§32.7).
+              && ToolchainService.privatePack(for: "pandoc") == "pandoc", "\(String(describing: asked.value)) \(String(describing: res.value))")
         #else
         check("TM27", "setup (macOS): macOS only", true)
         #endif

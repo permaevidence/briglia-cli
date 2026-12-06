@@ -28,6 +28,7 @@ struct PrivateRuntimeSelftest: AsyncParsableCommand {
     func run() async throws {
         guard adaCLIVersion.hasSuffix("-dev") else { print("✖ development build required"); throw ExitCode(1) }
         setvbuf(stdout, nil, _IOLBF, 0)
+        TestToolShims.ensure()
         if let op { try await RuntimeSelftestOps.run(op); return }
         guard child else { try Self.reexecIsolated(only: only); return }
         let h = RuntimeHarness(only: only)
@@ -55,6 +56,7 @@ struct PrivateRuntimeSelftest: AsyncParsableCommand {
         env["TMPDIR"] = root.appendingPathComponent("tmp").path + "/"
         env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
         for k in env.keys where k.hasPrefix("BRIGLIA_") || k.hasPrefix("AGENTMAIL_") { env.removeValue(forKey: k) }
+        TestToolShims.carry(into: &env)
         // This suite checks the per-profile venv of earlier releases, which is
         // what runs where no python pack is pinned (Ubuntu Touch): an empty
         // pin table gives that platform's behaviour here (toolchain M2).
