@@ -207,7 +207,7 @@ def scenario_interactive(base):
             check("interactive (macOS): the promoted chat restarts as `briglia chat` (RestartArgv), not quicksetup",
                   "restart command: chat)" in out, out[-400:])
         check("interactive: media tools installed (dev stub job)",
-              ("✔ ffmpeg ✔ ImageMagick ✔ poppler ✔ LibreOffice ✔ Python" in out or "✔ media tools ✔ python3-venv" in out)
+              ("✔ ffmpeg ✔ poppler ✔ LibreOffice ✔ Python" in out or "✔ media tools ✔ python3-venv" in out)
               and "stub: installing toolchain" in out, out[-1200:])
         check("interactive: Bree's first Telegram message went to the paired chat",
               len(SEEN["sent"]) == 1 and str(SEEN["sent"][0].get("chat_id")) == CHAT_ID

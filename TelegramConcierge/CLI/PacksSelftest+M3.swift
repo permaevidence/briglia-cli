@@ -523,8 +523,9 @@ extension PacksHarness {
         let killed = try scenario(SIGKILL)
         check("TM32", "selftest child: it leads its own process group and stops itself once its parent is SIGKILLed",
               killed.childGone && killed.groupLeader, "\(killed)")
-        let termed = try scenario(SIGTERM)
-        check("TM33", "selftest child: a SIGTERM to the parent stops the child's group first; the parent then exits 143",
+        // The child does not watch its parent here, so only the parent's forwarding can stop it (gate: P226).
+        let termed = try scenario(SIGTERM, mode: "nowatch")
+        check("TM33", "selftest child: a SIGTERM to the parent stops the child's group itself; the parent then exits 143",
               termed.childGone && termed.parentStatus == 143, "\(termed)")
         let late = try scenario(SIGKILL, mode: "late")
         check("TM37", "selftest child: a parent that dies before the child starts watching still stops the child",
@@ -584,7 +585,7 @@ extension PacksSelftestOps {
             usleep(2_000_000)
             SelftestChild.watchParent()
         } else {
-            SelftestChild.watchParent()
+            if mode == "nowatch" { unsetenv(SelftestChild.parentKey) } else { SelftestChild.watchParent() }
             if mode == "trap" || mode == "exit" {
                 // posix_spawn without a process-group attribute: the descendant
                 // stays in this child's group (Foundation's Process would move it).
