@@ -75,7 +75,7 @@ MUTATIONS = [
     ("Q33", "the GUI-session check is skipped", "MD5", "render request", WK,
      [("        guard hasGUISession() else {", "        guard hasGUISession() || true else {")]),
     ("Q34", "the WebKit deadline is ignored", "ME8", "webkit helper", RENDER,
-     [("env: env, cwd: run.path, deadline: deadline, outputDir: run)", "env: env, cwd: run.path, deadline: HTMLPDFRender.webkitDeadline, outputDir: run)")]),
+     [("env: env, cwd: run.path, deadline: deadline, outputDir: run)", "env: env, cwd: run.path, deadline: 60, outputDir: run)")]),
     ("Q35", "the injected CSS keeps contextual alternates", "MB13", "webkit admission", WK,
      [('"calt" 0, ', "")]),
     # Round-1 corrections
