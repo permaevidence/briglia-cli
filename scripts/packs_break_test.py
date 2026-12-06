@@ -607,6 +607,9 @@ MUTATIONS = [
      [("                if here[name] == expected { removes.append(name) }", "                if here[name] != nil, !expected.isEmpty { removes.append(name) }")]),
     ("P339", "the oldest source wins (all outcomes applied and validated)", "TV59", "m2b python env sources", PUE,
      [("where now[name] != handled[name] { want[name] = .install(now[name]!) }", "where now[name] != handled[name] { if want[name] == nil { want[name] = .install(now[name]!) } }")]),
+    # --- M2b round 5 ---
+    ("P341", "late changes applied although their state could not be saved", "TV60", "m2b python env late", PUE,
+     [("        do { try writeState(cur.id, st) } catch {\n            notify(", "        do { try? writeState(cur.id, st) } catch {\n            notify(")]),
 ]
 
 
