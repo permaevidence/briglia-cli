@@ -50,9 +50,15 @@ extension PacksHarness {
         fi
         echo "No broken requirements found."
         exit 0 ;;
+      "-m pip uninstall")
+        shift 3
+        for a in "$@"; do case "$a" in -*) ;; *) rm -rf "$here/lib/python3.14/site-packages/$a"-*.dist-info;; esac; done
+        echo "pip-uninstalled $*"
+        exit 0 ;;
       "-m pip install")
         shift 3
         sp="$here/lib/python3.14/site-packages"
+        printf '%s\n' "$@" > "$here/last-pip-args.txt"
         reqs=""; prev=""
         for a in "$@"; do
           if [ "$prev" = "-r" ]; then reqs="$reqs $(grep -v '^#' "$a" | tr '\n' ' ')"

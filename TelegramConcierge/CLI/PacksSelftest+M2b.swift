@@ -20,6 +20,63 @@ extension PacksHarness {
         runM2bRebuild()
         runM2bSystemPython()
         runM2bChanges()
+        runM2bLate()
+    }
+
+    /// Round 2: an exact replica of the user layer (R2), late changes in the
+    /// previous environment (R1), removal while a rebuild runs (R3).
+    func runM2bLate() {
+        run("m2b python env late") {
+            try withServer { s in
+                let fx = try pythonPin(server: s)
+                use([fx.pin])
+                _ = try install(PythonPack.id)
+                let child = group.appendingPathComponent("briglia")
+                let pip = try launcher(PythonPack.id, "pip")
+                _ = try runTool(pip, ["install", "foo==1.2", "gone==3.0"])
+                let first = withDataRoot(child) { PythonUserEnv.current() }
+                var fx2 = try pythonPin(server: s)
+                fx2.pin.version = "3.14.11"
+                use([fx2.pin])
+                _ = try install(PythonPack.id)
+                let r = withDataRoot(child) { PythonUserEnv.rebuild(table: table) }
+                let now = withDataRoot(child) { PythonUserEnv.current() }
+                let args = now.map { read($0.dir.appendingPathComponent("last-pip-args.txt")) } ?? ""
+                check("TV50", "a rebuild installs an exact replica of the user layer into the environment itself (--no-deps --force-reinstall), recording where it came from",
+                      r == .rebuilt(reinstalled: 2) && args.contains("--no-deps") && args.contains("--force-reinstall")
+                      && now?.info.from == first?.id && now?.info.migrated == ["foo==1.2", "gone==3.0"], "\(r) \(args) \(String(describing: now?.info))")
+                // A change that bypassed the launcher and ended after the switch.
+                if let f = first, let sp = PythonUserEnv.sitePackages(f.dir) {
+                    try FileManager.default.createDirectory(at: sp.appendingPathComponent("late-2.0.dist-info"), withIntermediateDirectories: true)
+                    try Data("Name: late\nVersion: 2.0\n\n".utf8).write(to: sp.appendingPathComponent("late-2.0.dist-info/METADATA"))
+                    PacksFixture.forceRemove(sp.appendingPathComponent("gone-3.0.dist-info"))
+                }
+                var notices: [String] = []
+                let late = withDataRoot(child) { PythonUserEnv.syncLate(notify: { notices.append($0) }) }
+                let layer = withDataRoot(child) { PythonUserEnv.current().map { PythonUserEnv.userLayer($0.dir) } ?? [] }
+                let again = withDataRoot(child) { PythonUserEnv.syncLate() }
+                check("TV51", "a change finished in the previous environment after the switch is applied to the new one (install and removal), once, without a notice",
+                      late == .applied(["late==2.0", "-gone==3.0"]) && layer == ["foo==1.2", "late==2.0"] && again == .none && notices.isEmpty,
+                      "\(late) \(layer) \(again) \(notices)")
+                // A late change that cannot be applied: named once.
+                if let f = first, let sp = PythonUserEnv.sitePackages(f.dir) {
+                    try FileManager.default.createDirectory(at: sp.appendingPathComponent("nowheel_late-1.0.dist-info"), withIntermediateDirectories: true)
+                    try Data("Name: nowheel_late\nVersion: 1.0\n\n".utf8).write(to: sp.appendingPathComponent("nowheel_late-1.0.dist-info/METADATA"))
+                }
+                notices = []
+                let bad = withDataRoot(child) { PythonUserEnv.syncLate(notify: { notices.append($0) }) }
+                let badAgain = withDataRoot(child) { PythonUserEnv.syncLate(notify: { notices.append($0) }) }
+                check("TV51b", "a late change that cannot be applied is named in ONE notice and not retried",
+                      bad == .failed(["nowheel_late==1.0"]) && badAgain == .none && notices.count == 1, "\(bad) \(badAgain) \(notices)")
+                // Explicit removal while a rebuild holds the lifecycle lock: refused and said, not "nothing to remove".
+                let holding = withDataRoot(child) { UserEnvLock.take(PythonUserEnv.lockFile, exclusive: true) }
+                var lines: [String] = []
+                let code = withDataRoot(child) { PackToolchainCLI.remove(PythonPack.id, old: true, table: table, emit: { lines.append($0) }) }
+                holding?.release()
+                check("TV52", "`remove python --old` while a rebuild holds the environment lock fails (busy_in_use) instead of reporting nothing to remove",
+                      holding != nil && code != 0 && lines.contains { $0.contains("busy_in_use") } && !lines.contains { $0.contains("No old versions") }, "\(lines)")
+            }
+        }
     }
 
     /// The coordinator's requirements for python3 on the agent's PATH:
