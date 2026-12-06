@@ -828,7 +828,7 @@ enum PythonUserEnv {
         let log = root.appendingPathComponent(".\(id)-check.log")
         defer { unlink(log.path) }
         let r = runLogged([dir.appendingPathComponent("bin/python").path, "-m", "pip", "check", "--isolated", "--disable-pip-version-check"],
-                          env: userPipEnv(ProcessInfo.processInfo.environment), deadline: 120, log: log)
+                          env: ownPipEnv(ProcessInfo.processInfo.environment), deadline: 120, log: log)
         if r.ok { return .success([]) }
         // Round 14: only pip's own "problems found" exit (1) is a result; a
         // signal, the deadline or any other status is an unknown check. The
@@ -846,7 +846,7 @@ enum PythonUserEnv {
 
     static func pipUninstall(_ dir: URL, _ name: String, id: String) -> Bool {
         runLogged([dir.appendingPathComponent("bin/python").path, "-m", "pip", "uninstall", "--isolated", "-y", "--no-input", "--disable-pip-version-check", name],
-                  env: userPipEnv(ProcessInfo.processInfo.environment), deadline: 300, log: root.appendingPathComponent(".\(id).log")).ok
+                  env: ownPipEnv(ProcessInfo.processInfo.environment), deadline: 300, log: root.appendingPathComponent(".\(id).log")).ok
     }
 
     static func pipInstall(_ dir: URL, _ requirements: [String], id: String) -> Bool {
@@ -949,6 +949,17 @@ enum PythonUserEnv {
     /// pip in the user env: the user's own pip configuration (an index
     /// mirror) is honoured; no version check; a short network timeout so an
     /// offline machine fails quickly with pip's own message.
+    /// The environment of the pip commands Briglia runs on its own behalf
+    /// (cleanup uninstall, pip check), round 16b: no user pip setting can
+    /// widen them. Every PIP_* variable is dropped and pip's configuration
+    /// file is bypassed (`--isolated` alone still reads PIP_CONFIG_FILE).
+    static func ownPipEnv(_ base: [String: String]) -> [String: String] {
+        var env = userPipEnv(base).filter { !$0.key.hasPrefix("PIP_") }
+        env["PIP_CONFIG_FILE"] = "/dev/null"
+        env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
+        return env
+    }
+
     static func userPipEnv(_ base: [String: String]) -> [String: String] {
         var env = base
         env["PYTHONNOUSERSITE"] = "1"
