@@ -299,9 +299,16 @@ final class SkillsRequiresHarness: @unchecked Sendable {
         check("SR39", "a failure outranks install clauses (one line: the report)", line == repB.json, line ?? "nil")
 
         // On-use: nothing at all.
+        // Every case must resolve to a pack this build offers (a requirement that is
+        // "not offered" here proves nothing about @onuse).
         w = FakeRequirementWorld()
-        line = await R.prepare(reqs("[pandoc@onuse, libreoffice@onuse]", linux), env: w.env(table: linux))
-        check("SR40", "@onuse → no request and no line", line == nil && w.requests.isEmpty)
+        let onMac = reqs("[ripgrep@onuse, chromium@onuse]", mac), onLinux = reqs("[ffmpeg@onuse, ripgrep@onuse]", linux)
+        let packs = (onMac + onLinux).allSatisfy { if case .pack = $0.target { return true }; return false }
+        line = await R.prepare(onMac, env: w.env(table: mac))
+        let line2 = await R.prepare(onLinux, env: w.env(table: linux))
+        check("SR40", "@onuse (four packs that are offered and not usable) → no request and no line",
+              packs && line == nil && line2 == nil && w.requests.isEmpty && w.statusCalls == 0,
+              "packs \(packs) line \(line ?? "nil") \(line2 ?? "nil") requests \(w.requests.map { $0.0 })")
 
         // Two concurrent loads join one job; only the starter reports a render clause.
         w = FakeRequirementWorld()
