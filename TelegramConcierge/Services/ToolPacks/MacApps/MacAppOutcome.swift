@@ -111,13 +111,17 @@ enum MacAppOutcome {
     /// then; the owner keeps the result in memory, §35.2 item 3).
     static func recordFailure(_ app: MacAppID, source: MacAppSource, report: PackFailureReport, now: Date = Date())
         -> (record: MacAppOutcomeRecord?, persisted: Bool) {
-        let report = normalise(report, app: app)
+        var report = normalise(report, app: app)
         guard let c = classify(report, app: app) else { return (nil, true) }
         if c.dropKept { dropKept(app, digest: source.digest) }
         let url = recordURL(app, digest: source.digest)
         let previous = (try? PackFS.readJSON(MacAppOutcomeRecord.self, url)) ?? nil
         let failures = (previous?.kind == .cooldown ? previous!.failures : 0) + 1
         let wait = c.fixedWait ?? schedule[min(failures - 1, schedule.count - 1)]
+        if c.kind == .refused {
+            // The actionable command, never a diagnostic (review r1).
+            report.nextActions = report.cause == .briglia_update_required ? ["/upgrade"] : ["briglia toolchain retry \(app.rawValue)"]
+        }
         let rec = MacAppOutcomeRecord(sourceDigest: source.digest, report: report, at: now, kind: c.kind,
                                       failures: c.kind == .refused ? 1 : failures,
                                       retryAfter: c.kind == .cooldown ? now.addingTimeInterval(wait) : nil,
@@ -130,6 +134,14 @@ enum MacAppOutcome {
         guard var r = (try? PackFS.readJSON(MacAppOutcomeRecord.self, url)) ?? nil else { return }
         r.noticeSent = true
         try? PackFS.writeJSON(r, url)
+    }
+
+    /// A verified app found outside an install (the user installed it):
+    /// clears this digest's record when the install lock is free.
+    static func clearIfFree(_ app: MacAppID) {
+        guard case .acquired(let lock) = PackInstallLock.acquire(MacAppInstallRef.ref(app), timeout: 0) else { return }
+        defer { lock.release() }
+        clear(app, source: MacAppSource.compiled(app))
     }
 
     /// A success, an explicit retry or a verified app: this digest starts clean.
@@ -150,7 +162,10 @@ enum MacAppOutcome {
         let url = PackStorePaths.pinFile(MacAppInstallRef.ref(app), "refused")
         guard RuntimeFS.kind(url.path) != .absent, let r = (try? PackFS.readJSON(PackRefusal.self, url)) ?? nil else { return }
         let target = recordURL(app, digest: r.pinDigest)
-        if RuntimeFS.kind(target.path) == .absent {
+        // The refusal is authoritative: it replaces whatever record its digest
+        // has unless that record already is the same refusal (review r1).
+        let existing = (try? PackFS.readJSON(MacAppOutcomeRecord.self, target)) ?? nil
+        if !(existing?.kind == .refused && existing?.report.cause == .hash_mismatch_repeated) {
             let rep = PackFailureReport.make(app.rawValue, ref: MacAppInstallRef.ref(app), step: .refused, cause: .hash_mismatch_repeated,
                                              details: ["sha256_actual": r.actualSha256.joined(separator: ","), "url": r.urls.joined(separator: " ")],
                                              userAction: "Briglia refused this download twice. Check the network, then run `briglia toolchain retry \(app.rawValue)`.",
@@ -246,14 +261,46 @@ enum MacAppOutcome {
         trimKept(app, keep: source.digest)
     }
 
+    /// Every kept digest of `app` on disk (image or record present).
+    static func keptDigests(_ app: MacAppID) -> Set<String> {
+        let stem = MacAppInstallRef.ref(app).stem + ".kept-"
+        var out = Set<String>()
+        for name in PackFS.names(in: PackStorePaths.packDir(MacAppInstallRef.ref(app).pack)) where name.hasPrefix(stem) {
+            if name.hasSuffix(".json") { out.insert(String(name.dropFirst(stem.count).dropLast(5))) }
+            if name.hasSuffix(".dmg") { out.insert(String(name.dropFirst(stem.count).dropLast(4))) }
+        }
+        return out
+    }
+
+    /// Bytes of kept images (for status, review r1).
+    static func keptBytes(_ app: MacAppID) -> Int64 {
+        let stem = MacAppInstallRef.ref(app).stem + ".kept-"
+        let dir = PackStorePaths.packDir(MacAppInstallRef.ref(app).pack)
+        return keptDigests(app).reduce(Int64(0)) { $0 + (fileSize(dir.appendingPathComponent(stem + $1 + ".dmg")) ?? 0) }
+    }
+
+    /// `briglia toolchain remove <app>` (macOS): every kept image of the
+    /// app, complete or not. Callers hold the install lock.
+    @discardableResult
+    static func removeAllKept(_ app: MacAppID) -> Int64 {
+        let freed = keptBytes(app)
+        let stem = MacAppInstallRef.ref(app).stem + ".kept-"
+        let dir = PackStorePaths.packDir(MacAppInstallRef.ref(app).pack)
+        for d16 in keptDigests(app) {
+            try? PackFS.unlinkFile(dir.appendingPathComponent(stem + d16 + ".dmg"))
+            try? PackFS.unlinkFile(dir.appendingPathComponent(stem + d16 + ".json"))
+        }
+        return freed
+    }
+
     static func trimKept(_ app: MacAppID, keep digest: String) {
         let stem = MacAppInstallRef.ref(app).stem + ".kept-"
         let dir = PackStorePaths.packDir(MacAppInstallRef.ref(app).pack)
         var kept: [(String, Date)] = []
-        for name in PackFS.names(in: dir) where name.hasPrefix(stem) && name.hasSuffix(".json") {
-            let d16 = String(name.dropFirst(stem.count).dropLast(5))
-            guard d16 != digest16(digest) else { continue }
-            let at = ((try? PackFS.readJSON(MacAppKeptImage.self, dir.appendingPathComponent(name))) ?? nil)?.keptAt ?? .distantPast
+        for d16 in keptDigests(app) where d16 != digest16(digest) {
+            // An image without its record (a stop between the two writes)
+            // counts as the oldest and goes first.
+            let at = ((try? PackFS.readJSON(MacAppKeptImage.self, dir.appendingPathComponent(stem + d16 + ".json"))) ?? nil)?.keptAt ?? .distantPast
             kept.append((d16, at))
         }
         for (d16, _) in kept.sorted(by: { $0.1 > $1.1 }).dropFirst(1) {

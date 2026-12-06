@@ -198,13 +198,24 @@ final class OfficeEngine {
 
     #if os(macOS)
     static func resolveMac(origin: String, mayAsk: Bool = true) -> Resolution {
-        let det = MacAppDetector.detect(.libreoffice)
-        guard let app = det.selected else {
+        var det = MacAppDetector.detect(.libreoffice)
+        if det.selected == nil {
             guard mayAsk else { return .unavailable(releaseMismatch) }
-            return .unavailable(requestInstall(reason: origin == "launcher" ? "soffice" : "convert",
-                                               installing: MacAppStatus.installing(.libreoffice),
-                                               post: { postInstall(reason: $0) }))
+            let installing = MacAppStatus.installing(.libreoffice)
+            var answer: PostOutcome?
+            if installing == nil { answer = postInstall(reason: origin == "launcher" ? "soffice" : "convert") }
+            if answer == .ready {
+                // Installed meanwhile (plan §35.3, review r1): detect again
+                // and go on with the conversion.
+                MacAppDetector.invalidate(.libreoffice)
+                det = MacAppDetector.detect(.libreoffice)
+            }
+            if det.selected == nil {
+                return .unavailable(requestInstall(reason: origin == "launcher" ? "soffice" : "convert", installing: installing,
+                                                   post: { _ in answer ?? .noAssistant }))
+            }
         }
+        guard let app = det.selected else { return .unavailable(releaseMismatch) }
         var leases: [PackUseLease] = []
         var fontsDir: String?
         var fontsKey = "system"
@@ -284,8 +295,10 @@ final class OfficeEngine {
         }
         switch post(reason) {
         case .ready:
-            return OfficeFailure(error: "engine_installing", detail: "LibreOffice has just been installed", next: ["run the same command again"],
-                                 progress: "ready")
+            // The assistant reports a verified app this process cannot use.
+            return OfficeFailure(error: "engine_unavailable", cause: "not_ready_after_ready",
+                                 detail: "the running Briglia reported LibreOffice installed, but it could not be used here",
+                                 next: ["briglia toolchain status libreoffice", "then run the same command again"])
         case .started, .installing:
             return OfficeFailure(error: "engine_installing", detail: "LibreOffice is not installed; Briglia is installing the official app now (about a minute)",
                                  next: ["run the same command again in a minute"], progress: "starting")

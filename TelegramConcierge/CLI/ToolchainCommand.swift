@@ -230,6 +230,21 @@ struct ToolchainCommand: AsyncParsableCommand {
         @Flag(name: .long, help: "With a pack: only versions nothing uses any more.") var old = false
 
         func run() throws {
+            #if os(macOS)
+            // Plan §35.2: an official app's kept download (the app itself is
+            // never removed by Briglia).
+            if let app = ToolchainCommand.macApp(pack) {
+                guard case .acquired(let lock) = PackInstallLock.acquire(MacAppInstallRef.ref(app), timeout: 30) else {
+                    print("✖ \(MacAppSpec.compiled(app).displayName) is being installed; try again when it has finished.")
+                    throw ExitCode(1)
+                }
+                defer { lock.release() }
+                let freed = MacAppOutcome.removeAllKept(app)
+                print(freed > 0 ? "Removed \((freed + 999_999) / 1_000_000) MB of kept \(MacAppSpec.compiled(app).displayName) downloads. Briglia never removes the app itself."
+                                : "No kept \(MacAppSpec.compiled(app).displayName) download. Briglia never removes the app itself.")
+                return
+            }
+            #endif
             if let pack {
                 try ToolchainCommand.runPacks(["remove", pack] + (old ? ["--old"] : []))
                 return

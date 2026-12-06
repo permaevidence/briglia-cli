@@ -291,15 +291,17 @@ enum MacGatekeeper {
 
     /// One assessment of `path`, at most `timeout` seconds; `cancelled` is
     /// polled while waiting (the worker thread is then abandoned).
-    static func assess(_ path: String, timeout: TimeInterval = 90, cancelled: @escaping () -> Bool) -> Assessment {
+    static func assess(_ path: String, timeout: TimeInterval = 90, cancelled: @escaping () -> Bool,
+                       worker: (@Sendable (String, Date) -> Assessment)? = nil) -> Assessment {
         let started = Date()
-        if let fake = PackSeams.env("BRIGLIA_PACK_TEST_ASSESS") { return seam(fake, started: started, timeout: timeout, cancelled: cancelled) }
+        if worker == nil, let fake = PackSeams.env("BRIGLIA_PACK_TEST_ASSESS") { return seam(fake, started: started, timeout: timeout, cancelled: cancelled) }
         // Fixture runs never reach syspolicyd unless a check asks for it.
-        if PackSeams.env("BRIGLIA_PACK_TEST_MACAPPS") != nil { return seam("unavailable", started: started, timeout: timeout, cancelled: cancelled) }
+        if worker == nil, PackSeams.env("BRIGLIA_PACK_TEST_MACAPPS") != nil { return seam("unavailable", started: started, timeout: timeout, cancelled: cancelled) }
         let box = Box()
         let done = DispatchSemaphore(value: 0)
+        let work = worker ?? { p, s in run(p, started: s) }
         Thread.detachNewThread {
-            box.value = run(path, started: started)
+            box.value = work(path, started)
             done.signal()
         }
         while true {

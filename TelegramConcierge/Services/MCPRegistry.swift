@@ -41,8 +41,11 @@ actor MCPRegistry {
         /// the first tool call installs it, then respawns this server
         /// (toolchain plan §26.3).
         var browseWithoutChrome = false
-        /// macOS managed Browse: the launch policy it was spawned with (§35.6).
+        /// macOS managed Browse: the launch policy it was spawned with (§35.6),
+        /// and the Chrome bundle and identity stamp it was spawned for.
         var browsePolicy: String? = nil
+        var browseBundle: String? = nil
+        var browseStamp: String? = nil
     }
 
     /// One install-and-respawn per Browse server at a time; later calls join.
@@ -224,13 +227,20 @@ actor MCPRegistry {
         // installed or updated meanwhile) gets that Chrome's launch policy
         // before this call reaches it.
         if Self.isManagedBrowse(entry.config), !entry.browseWithoutChrome, let spawned = entry.browsePolicy {
+            // A Chrome replaced in place keeps its path: its Info.plist
+            // identity says so, and detection is refreshed (review r1).
+            if let b = entry.browseBundle, ManagedBrowseRuntime.stamp(b) ?? "-" != entry.browseStamp { MacAppDetector.invalidate(.chrome) }
             let now = ManagedBrowseRuntime.policy(major: MacAppDetector.cached(.chrome).selected.flatMap { ManagedBrowseRuntime.major($0.version) })
-            if now.rawValue != spawned {
+            let stale = entry.browseBundle.map { ManagedBrowseRuntime.stamp($0) ?? "-" != entry.browseStamp } ?? false
+            if now.rawValue != spawned || stale {
                 if let problem = await respawnServer(accepted.serverName) { return MCPToolCallResult(text: jsonError(problem), images: []) }
                 guard let fresh = entries[accepted.serverName], !fresh.failed else {
                     return MCPToolCallResult(text: jsonError("MCP server '\(accepted.serverHandle)' unavailable (\(entries[accepted.serverName]?.failureReason ?? "respawn failed"))"), images: [])
                 }
                 entry = fresh
+            }
+            if entry.browsePolicy == ManagedBrowseRuntime.failedPolicy {
+                return MCPToolCallResult(text: jsonError("Browse cannot start: Briglia could not write Chrome's launch settings (\(ManagedBrowseRuntime.failedPolicy)); check the disk space and permissions of Briglia's data folder"), images: [])
             }
         }
         #endif
@@ -754,7 +764,8 @@ actor MCPRegistry {
                 detail: "\(resolved.command) \(resolved.arguments.joined(separator: " "))"
             )
             return (config.name, Entry(client: client, config: config, failed: false, failureReason: nil,
-                                       browseWithoutChrome: browseWithoutChrome, browsePolicy: env[ManagedBrowseRuntime.policyKey]))
+                                       browseWithoutChrome: browseWithoutChrome, browsePolicy: env[ManagedBrowseRuntime.policyKey],
+                                       browseBundle: env[ManagedBrowseRuntime.bundleKey], browseStamp: env[ManagedBrowseRuntime.stampKey]))
         } catch {
             await client.shutdown()
             releaseBrowseLease(client)

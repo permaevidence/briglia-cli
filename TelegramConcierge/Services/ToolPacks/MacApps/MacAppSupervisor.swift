@@ -226,14 +226,9 @@ final class MacAppSupervisorRun {
         spec = MacAppSpec.compiled(id)
         source = MacAppSource.compiled(id)
         ref = MacAppInstallRef.ref(id)
-        guard source.app == id, let size = source.downloadSize, !source.urls.isEmpty else {
-            return fail(.download, .store_error, ["reason": "this release carries no usable download for \(spec.displayName)"])
-        }
-        if let archs = source.architectures, !archs.contains(MacAppInstallPaths.architecture) {
-            return fail(.download, .store_error, ["reason": "\(spec.displayName) is pinned for \(archs.joined(separator: ", ")) Macs only",
-                                                  "architecture": MacAppInstallPaths.architecture, "unsupported": "1"],
-                        userAction: "Install \(spec.displayName) yourself from its official website; Briglia will use it.")
-        }
+        // Unusable sources and unsupported Macs are decided under the lock
+        // (runLocked), so their refusal is recorded (§35.2, review r1).
+        let size = source.app == id && !source.urls.isEmpty ? source.downloadSize : nil
         guard let appsDir = MacAppInstallPaths.applicationsDir, let stagingRoot = MacAppInstallPaths.stagingRoot else {
             return fail(.install, .store_error, ["reason": "a development seam is set without an install folder; nothing is installed"])
         }
@@ -251,6 +246,14 @@ final class MacAppSupervisorRun {
             break
         }
         defer { lock.release() }
+        guard let size else {
+            return finishLocked(fail(.download, .store_error, ["reason": "this release carries no usable download for \(spec.displayName)", "unsupported": "1"]))
+        }
+        if let archs = source.architectures, !archs.contains(MacAppInstallPaths.architecture) {
+            return finishLocked(fail(.download, .store_error, ["reason": "\(spec.displayName) is pinned for \(archs.joined(separator: ", ")) Macs only",
+                                                               "architecture": MacAppInstallPaths.architecture, "unsupported": "1"],
+                                     userAction: "Install \(spec.displayName) yourself from its official website; Briglia will use it."))
+        }
         return finishLocked(runLocked(size: size, appsDir: appsDir, stagingRoot: stagingRoot))
         #else
         return MacAppInstallResult(outcome: .failed, app: request.app,
@@ -403,8 +406,15 @@ final class MacAppSupervisorRun {
             usleep(50_000)
         }
         let dmg = scratch.appendingPathComponent("download.dmg")
-        if let reuse, link(reuse.url.path, dmg.path) == 0 {
-            // The attempt attaches its own name (§35.2 item 1).
+        if let reuse {
+            // The attempt attaches its own name (§35.2 item 1). Only the
+            // installed size was reserved, so a failed link never falls
+            // back to a download in this attempt (review r1).
+            guard link(reuse.url.path, dmg.path) == 0 else {
+                let why = String(cString: strerror(errno))
+                MacAppOutcome.dropKept(app, digest: source.digest)
+                throw PackRecipeFailure(step: .download, cause: .store_error, details: ["reason": "the kept download could not be used (\(why))"])
+            }
             imageIdentifier = reuse.identifier
             progress("download", 1, 1)
         } else {
@@ -536,13 +546,15 @@ final class MacAppSupervisorRun {
         guard notarized.ok, notarized.cdhash == cdhash else {
             var d = ["status": "\(notarized.status)", "reason": notarized.ok ? "the app changed between checks" : notarized.message]
             for (k, v) in assessment?.details ?? [:] { d[k] = v }
-            // Offline, Gatekeeper still accepts the Developer ID signature but
-            // cannot name notarization (fresh-Mac probe, 2026-12-06).
-            let likelyOffline = assessment.map { !$0.notarizedSource && $0.end != .unavailable } ?? false
-            let action = likelyOffline
-                ? "Apple's notarization of \(spec.displayName) could not be confirmed; this usually means this Mac could not reach Apple. Check the internet connection; Briglia tries again later."
-                : "Apple's notarization of \(spec.displayName) could not be confirmed, so nothing was installed. Briglia tries again later."
-            throw PackRecipeFailure(step: .verify, cause: .notarization_unconfirmed, details: d, userAction: action)
+            // Only a network-class assessment error asks the user to act; a
+            // plain "Developer ID" answer (as offline, fresh-Mac probe) names
+            // connectivity as one possible cause, in the hint (review r1).
+            let networkError = assessment?.errorDomain == (NSURLErrorDomain as String)
+            if assessment?.source == "Developer ID" {
+                d["hint"] = "Gatekeeper accepted the signature but could not confirm notarization; one possible cause is that this Mac could not reach Apple. Briglia tries again later."
+            }
+            throw PackRecipeFailure(step: .verify, cause: .notarization_unconfirmed, details: d,
+                                    userAction: networkError ? "Apple's notarization service could not be reached; check the internet connection. Briglia tries again later." : nil)
         }
         if let floor = MacAppFloors.floor(app), MacAppVersion.compare(version, floor) == .orderedAscending {
             throw PackRecipeFailure(step: .verify, cause: .below_floor, details: ["version": version, "safe_minimum": floor])

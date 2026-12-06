@@ -198,7 +198,16 @@ enum MacAppDiskImage {
         let dst = staging.appendingPathComponent(bundleName, isDirectory: true)
         do {
             let src = mount.appendingPathComponent(bundleName, isDirectory: true)
-            guard RuntimeFS.kind(src.path) == .directory else {
+            // Only a confirmed missing or wrong-type entry is a property of the
+            // image; any other lookup error is local and inconclusive (§35.2).
+            var st = stat()
+            if lstat(src.path, &st) != 0 {
+                let e = errno
+                var d = ["reason": "the disk image's \(bundleName) cannot be read (\(String(cString: strerror(e))))"]
+                if e == ENOENT || e == ENOTDIR { d["reason"] = "the disk image holds no \(bundleName) folder"; d["image_property"] = "no_bundle" }
+                throw PackRecipeFailure(step: .unpack, cause: .archive_unsafe, details: d)
+            }
+            guard (st.st_mode & S_IFMT) == S_IFDIR else {
                 throw PackRecipeFailure(step: .unpack, cause: .archive_unsafe,
                                         details: ["reason": "the disk image holds no \(bundleName) folder (\(RuntimeFS.kind(src.path)))",
                                                   "image_property": "no_bundle"])

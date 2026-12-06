@@ -23,6 +23,9 @@ enum MacAppStatus {
         for app in MacAppID.allCases {
             if let what = installing(app) { out.append("📦 Installing \(MacAppSpec.compiled(app).displayName): \(what)") }
             else if let b = MacAppOutcome.blocking(app, source: MacAppSource.compiled(app)) { out.append(MacAppOutcome.statusLine(app, b)) }
+            else if let m = MacAppInstallOwner.memoryFailure(app) {
+                out.append(MacAppOutcome.statusLine(app, .init(report: m.0, kind: .cooldown, retryAfter: m.1)))
+            }
         }
         if let e = lastEngine() { out.append("🖨️ Last HTML→PDF: \(e)") }
         return out
@@ -65,9 +68,11 @@ enum MacAppStatus {
         MacAppID.allCases.map { app in
             let name = MacAppSpec.compiled(app).displayName
             if let what = installing(app) { return "\(name): installing (\(what))" }
-            if let sel = MacAppDetector.detect(app).selected { return "\(name) \(sel.version): ready (\(sel.bundle))" }
-            if let b = MacAppOutcome.blocking(app, source: MacAppSource.compiled(app)) { return MacAppOutcome.statusLine(app, b) }
-            return "\(name): not installed (installs on first use, or `briglia toolchain install \(app.rawValue)`)"
+            let kept = MacAppOutcome.keptBytes(app)
+            let keptText = kept > 0 ? "; kept download \((kept + 999_999) / 1_000_000) MB (`briglia toolchain remove \(app.rawValue)`)" : ""
+            if let sel = MacAppDetector.detect(app).selected { return "\(name) \(sel.version): ready (\(sel.bundle))\(keptText)" }
+            if let b = MacAppOutcome.blocking(app, source: MacAppSource.compiled(app)) { return MacAppOutcome.statusLine(app, b) + keptText }
+            return "\(name): not installed (installs on first use, or `briglia toolchain install \(app.rawValue)`)\(keptText)"
         }
     }
 

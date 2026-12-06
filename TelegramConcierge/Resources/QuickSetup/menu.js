@@ -60,6 +60,8 @@
 
   // ---------- server ----------
   function api(method, path, body) {
+    // Once the hand-off navigation began, nothing more is sent (review r1).
+    if (redirected) return Promise.reject({ gone: true });
     var opts = { method: method, credentials: 'same-origin', headers: {} };
     if (method === 'POST') {
       opts.headers['Content-Type'] = 'application/json';
@@ -84,6 +86,8 @@
     if (redirected) return true;
     if (S && typeof S.redirect === 'string' && /^http:\/\/127\.0\.0\.1:\d+\/start\?/.test(S.redirect)) {
       redirected = true;
+      // Pending auto-submissions would post to the old page's server.
+      for (var k in local) if (Object.prototype.hasOwnProperty.call(local, k) && local[k] && local[k].timer) { clearTimeout(local[k].timer); local[k].timer = null; }
       window.location.replace(S.redirect);
       return true;
     }
@@ -1796,7 +1800,7 @@
 
   // ---------- polling ----------
   function tick() {
-    if (gone) return;
+    if (gone || redirected) return;
     var fast = S && (S.busy || (S.chatgpt && S.chatgpt.login) || (S.chatgpt && S.chatgpt.siwc && S.chatgpt.siwc.flow && /waiting|finishing/.test(S.chatgpt.siwc.flow.state || '')) || (S.telegram && S.telegram.pending && S.telegram.pending.state === 'waiting') ||
       (S.tools && (S.tools.checking || S.tools.installing)) || (view.kind === 'step' && view.step === 'computer'));
     // Don't redraw under the user's typing.

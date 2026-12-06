@@ -23,6 +23,7 @@ enum ManagedBrowseRuntime {
         #if os(macOS)
         var env = [executableKey: detection?.selected?.executable ?? notInstalledPath, sandboxKey: "1"]
         for (k, v) in quietLaunch(major: detection?.selected.flatMap { major($0.version) }, dataRoot: dataRoot) { env[k] = v }
+        if let b = detection?.selected?.bundle { env[bundleKey] = b; env[stampKey] = stamp(b) ?? "-" }
         return env
         #else
         return [:]
@@ -80,12 +81,30 @@ enum ManagedBrowseRuntime {
         if let data = try? JSONSerialization.data(withJSONObject: config, options: [.sortedKeys]),
            (try? PrivateStorage.writeAtomically(data, to: file, mode: 0o600)) != nil {
             env["PLAYWRIGHT_MCP_CONFIG"] = file.path
+        } else {
+            // Never launch with Playwright's defaults silently (review r1).
+            env[policyKey] = failedPolicy
         }
         return env
     }
     /// Recorded in the spawn environment: the registry compares it with the
     /// policy for the Chrome it would launch now (§35.6 item 1).
     static let policyKey = "BRIGLIA_BROWSE_LAUNCH_POLICY"
+    static let failedPolicy = "config-failed"
+    /// The Chrome bundle the server was spawned for and its identity stamp
+    /// (Info.plist inode, size, change time): an in-place update changes it.
+    static let bundleKey = "BRIGLIA_BROWSE_BUNDLE"
+    static let stampKey = "BRIGLIA_BROWSE_BUNDLE_STAMP"
+
+    static func stamp(_ bundle: String) -> String? {
+        #if os(macOS)
+        var st = stat()
+        guard lstat(bundle + "/Contents/Info.plist", &st) == 0 else { return nil }
+        return "\(st.st_ino)-\(st.st_size)-\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec)-\(st.st_ctimespec.tv_sec).\(st.st_ctimespec.tv_nsec)"
+        #else
+        return nil
+        #endif
+    }
 
     /// Detection runs off the cooperative pool: a cold deep signature check
     /// of Chrome takes seconds.

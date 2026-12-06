@@ -142,7 +142,8 @@ darwin_real_python3() {
     local p d
     p="$(command -v python3 2>/dev/null)" || return 1
     [ -n "$p" ] || return 1
-    if [ "$p" = "/usr/bin/python3" ]; then
+    # Any name for Apple's stub (a link, a copy on PATH) counts as the stub.
+    if [ "$p" = "/usr/bin/python3" ] || [ "$p" -ef /usr/bin/python3 ]; then
         d="$(/usr/bin/xcode-select -p 2>/dev/null)" || return 1
         [ -n "$d" ] && [ -x "$d/usr/bin/python3" ] || return 1
     fi

@@ -147,6 +147,19 @@ actor MacAppInstallOwner {
     /// schedule (plan §35.2 item 3); a restart forgets it.
     private var memoryFailures: [MacAppID: (result: MacAppInstallResult, until: Date, count: Int)] = [:]
 
+    /// What `/status` and doctor can read synchronously (review r1): the
+    /// failures only this process remembers.
+    private static let memoryLock = NSLock()
+    nonisolated(unsafe) private static var memoryView: [MacAppID: (PackFailureReport, Date)] = [:]
+    nonisolated static func publishMemory(_ app: MacAppID, _ v: (PackFailureReport, Date)?) {
+        memoryLock.lock(); memoryView[app] = v; memoryLock.unlock()
+    }
+    nonisolated static func memoryFailure(_ app: MacAppID, now: Date = Date()) -> (PackFailureReport, Date)? {
+        memoryLock.lock(); defer { memoryLock.unlock() }
+        guard let v = memoryView[app], v.1 > now else { return nil }
+        return v
+    }
+
     /// The owner's answer to a request, decided now (plan §35.3 item 1).
     enum Answer: Equatable {
         case ready(MacAppInstallResult)
@@ -161,6 +174,8 @@ actor MacAppInstallOwner {
         #if os(macOS)
         if inFlight[app] != nil { return .installing }
         if let sel = MacAppDetector.cached(app).selected {
+            MacAppOutcome.clearIfFree(app)
+            memoryFailures[app] = nil; Self.publishMemory(app, nil)
             return .ready(MacAppInstallResult(outcome: .alreadyPresent, app: app.rawValue, path: sel.bundle, version: sel.version))
         }
         if let blocked = blockedResult(app) { return .failed(blocked) }
@@ -220,7 +235,7 @@ actor MacAppInstallOwner {
         let r = await task.value
         if inFlight[app] == task { inFlight[app] = nil }
         switch r.outcome {
-        case .installed, .alreadyPresent: memoryFailures[app] = nil
+        case .installed, .alreadyPresent: memoryFailures[app] = nil; Self.publishMemory(app, nil)
         case .cancelled: break
         case .failed:
             if r.recorded == true || r.blocked == true {
@@ -229,6 +244,7 @@ actor MacAppInstallOwner {
                 let count = (memoryFailures[app]?.count ?? 0) + 1
                 let steps = MacAppOutcome.schedule
                 memoryFailures[app] = (r, Date().addingTimeInterval(steps[min(count - 1, steps.count - 1)]), count)
+                Self.publishMemory(app, r.report.map { ($0, memoryFailures[app]!.until) })
             }
         }
         DebugTelemetry.log(r.outcome == .failed ? .toolError : .toolStart, summary: "macapp install \(app.rawValue) (\(reason))",
@@ -246,6 +262,8 @@ actor MacAppInstallOwner {
         #if os(macOS)
         if let running = inFlight[app] { return await running.value }
         if let sel = MacAppDetector.cached(app).selected {
+            MacAppOutcome.clearIfFree(app)
+            memoryFailures[app] = nil; Self.publishMemory(app, nil)
             return MacAppInstallResult(outcome: .alreadyPresent, app: app.rawValue, path: sel.bundle, version: sel.version)
         }
         if let blocked = blockedResult(app) { return blocked }
