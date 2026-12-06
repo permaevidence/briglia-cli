@@ -77,6 +77,11 @@ enum PackRun {
             fail(.make(inv.pack, step: .admission, cause: .store_error, details: ["reason": "the launcher names an invalid profile \(inv.profile)"]))
         }
         let table = PackPinTable.compiled
+        // LibreOffice (plan §32.6): never an exec; the pack on Linux, the
+        // official app on macOS, a throw-away profile, the group waited for.
+        if inv.pack == OfficePack.id, OfficePack.commands.contains(inv.command) {
+            OfficeRaw.main(inv, sameRelease: inv.pins == table.digest)
+        }
         // A launcher written by another release of the binary at this path:
         // this binary still runs only its own pins (it is what a fresh
         // launcher would run), but never asks for an install on the old

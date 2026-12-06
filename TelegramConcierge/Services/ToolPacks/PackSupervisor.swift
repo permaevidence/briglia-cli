@@ -218,7 +218,7 @@ final class PackSupervisorRun {
                 rep.pack = pin.id
                 return PackInstallResult(outcome: .failed, pack: pin.id, report: rep)
             }
-            guard let damage = PackRepair.damage(ref, generation: g, pinned: pp.members) else {
+            guard let damage = PackRepair.damage(ref, generation: g, pinned: pp.members, membersDigest: pp.membersDigest) else {
                 if retrying {
                     do { try PackStore.clearRefusalForRetry(lock) } catch { return fail(.refused, .store_error, ["reason": "\(error)"]) }
                 }
@@ -326,6 +326,12 @@ final class PackSupervisorRun {
         if !pp.members.isEmpty {
             let actual = try PackPayload.members(gen.dir)
             if let why = PackPayload.compare(actual, pinned: pp.members) {
+                throw PackRecipeFailure(step: .unpack, cause: .archive_unsafe, details: ["reason": "the payload differs from its pinned members: \(why)"])
+            }
+        } else if let want = pp.membersDigest {
+            // §32.3: the same exact comparison, through the digest of the list.
+            let actual = try PackPayload.members(gen.dir)
+            if let why = PackPayload.compareDigest(actual, digest: want, count: pp.memberCount) {
                 throw PackRecipeFailure(step: .unpack, cause: .archive_unsafe, details: ["reason": "the payload differs from its pinned members: \(why)"])
             }
         }
@@ -493,11 +499,16 @@ enum PackRepair {
     /// size, SHA-256 and link target, and nothing else is present; otherwise
     /// the first difference. Pinned members are the compiled ones, or the
     /// marker's for a pin whose members are recorded at install (python).
-    static func damage(_ ref: PackPinRef, generation: Int, pinned: [PackMember]) -> String? {
+    /// `membersDigest` (§32.3): the marker's recorded list must still have
+    /// the compiled digest before it is trusted for the comparison.
+    static func damage(_ ref: PackPinRef, generation: Int, pinned: [PackMember], membersDigest: String? = nil) -> String? {
         let dir = PackStorePaths.genDir(ref, generation)
         guard RuntimeFS.kind(dir.path) == .directory else { return "the version folder is missing" }
         let want: [PackMember]
         if !pinned.isEmpty { want = pinned } else if let m = PackStore.marker(PackGenRef(pin: ref, generation: generation)) {
+            if let membersDigest, PackPayload.membersDigest(m.members) != membersDigest {
+                return "the .complete marker's member list does not match the pinned members digest"
+            }
             want = m.members
         } else { return "the .complete marker cannot be read" }
         let actual: [PackMember]

@@ -258,11 +258,14 @@ enum ToolchainService {
     }
 
     static func desktopStatus() -> DesktopStatus {
-        let libre = libreOfficePresent()
+        // LibreOffice and pandoc that Briglia provides on first use (plan
+        // §32.7: D4, D9) never make setup incomplete.
+        let libre = officeFromBriglia() || libreOfficePresent()
+        let excluded = doctorExclusions.union(firstUseExclusions())
         var s: DesktopStatus
         if let report = runDoctor() {
             let missing = report.missing.map(\.name)
-            s = DesktopStatus(doctorRan: true, missing: missing, libreOffice: libre, mandatoryMissing: missing.filter { !doctorExclusions.contains($0) })
+            s = DesktopStatus(doctorRan: true, missing: missing, libreOffice: libre, mandatoryMissing: missing.filter { !excluded.contains($0) })
         } else {
             s = DesktopStatus(doctorRan: false, missing: [], libreOffice: libre, mandatoryMissing: [])
         }
@@ -300,8 +303,11 @@ enum ToolchainService {
     /// Briglia's own pack for a doctor entry on this platform (M3: ffmpeg and
     /// ffprobe come from the ffmpeg pack where it is private), or nil.
     static func privatePack(for entryName: String, table t: PackPinTable = PackPinTable.compiled) -> String? {
-        guard ["ffmpeg", "ffprobe"].contains(entryName), let p = t.platform, t.pin("ffmpeg")?.platform(p)?.provider == .private else { return nil }
-        return "ffmpeg"
+        guard let p = t.platform else { return nil }
+        if ["ffmpeg", "ffprobe"].contains(entryName), t.pin("ffmpeg")?.platform(p)?.provider == .private { return "ffmpeg" }
+        // M5b (§32.2): pandoc from its pack, never Homebrew or the distribution.
+        if entryName == "pandoc", t.pin("pandoc")?.platform(p)?.provider == .private { return "pandoc" }
+        return nil
     }
 
     /// Installs one of Briglia's packs (the running assistant first, else in
@@ -317,6 +323,23 @@ enum ToolchainService {
         guard code == 0 else { return "Briglia's \(pack) could not be installed (`briglia-toolchain status \(pack)` says why)" }
         _ = PackLaunchers.sync(PackLaunchers.liveContext())
         return nil
+    }
+
+    /// Briglia provides LibreOffice itself on first use (plan §32.1): the
+    /// official app on a Mac (§26), the pack on Linux.
+    static func officeFromBriglia(_ t: PackPinTable = PackPinTable.compiled) -> Bool {
+        guard let p = t.platform else { return false }
+        if p == .macosArm64 { return true }
+        return t.pin(OfficePack.id)?.platform(p)?.provider == .private
+    }
+
+    /// Doctor entries that first use covers (§32.7): `pandoc` where the pack
+    /// is Briglia's, `libreoffice` where Briglia provides it.
+    static func firstUseExclusions(_ t: PackPinTable = PackPinTable.compiled) -> Set<String> {
+        var out = Set<String>()
+        if let p = t.platform, t.pin("pandoc")?.platform(p)?.provider == .private { out.insert("pandoc") }
+        if officeFromBriglia(t) { out.insert("libreoffice") }
+        return out
     }
 
     /// True when LibreOffice is installed (app bundle or PATH).
@@ -435,7 +458,10 @@ enum ToolchainService {
     }
 
     /// The 600 MB optional install, always behind its own explicit button.
+    /// Where Briglia provides LibreOffice on first use (§32.7) there is
+    /// nothing to install here.
     static func installLibreOffice() async -> String? {
+        if officeFromBriglia() { return nil }
         #if os(Linux)
         guard let manager = linuxPackageManager() else {
             return "no supported package manager found (apt-get/dnf/pacman)"

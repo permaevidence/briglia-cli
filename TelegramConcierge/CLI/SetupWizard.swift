@@ -962,7 +962,11 @@ struct SetupWizard {
                 }
             }
         }
-        if !ToolchainService.libreOfficePresent(),
+        // §32.7: where Briglia provides LibreOffice (the official app on a
+        // Mac, its pack on Linux) it installs on first use; no question.
+        if ToolchainService.officeFromBriglia() {
+            print("  · LibreOffice: Briglia installs it the first time a document needs it")
+        } else if !ToolchainService.libreOfficePresent(),
            WizardIO.askYesNo("Install LibreOffice too (~600 MB, used to render DOCX/XLSX)?", default: false) {
             print("  installing LibreOffice…", terminator: " ")
             if let failure = await ToolchainService.installLibreOffice() {

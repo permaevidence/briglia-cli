@@ -412,7 +412,9 @@ struct Doctor: AsyncParsableCommand {
             for entry in report.missing {
                 note("missing: \(ToolchainService.displayName(for: entry)) — \(entry.impact)")
             }
-            note("LibreOffice: \(ToolchainService.libreOfficePresent() ? "present" : "not installed (optional)")")
+            if !ToolchainService.officeFromBriglia() {
+                note("LibreOffice: \(ToolchainService.libreOfficePresent() ? "present" : "not installed (optional)")")
+            }
             if let tree = PythonRuntime.doctorTreeLine() {
                 check(tree.text, ok: tree.ok, hint: "briglia python-env install")
             }
@@ -478,6 +480,7 @@ struct Doctor: AsyncParsableCommand {
         #if os(macOS)
         MacAppStatus.register()          // the official apps' lines (plan §30.9)
         #endif
+        OfficeStatus.register()          // Office conversion (plan §32.5)
         for line in PackStatusText.doctorLines(table: PackPinTable.compiled, context: PackLaunchers.liveContext()) {
             if line.hasPrefix("✖ ") { check(String(line.dropFirst(2)), ok: false) } else { print("  \(line)") }
         }

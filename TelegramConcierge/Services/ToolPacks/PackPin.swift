@@ -121,6 +121,11 @@ struct PackPlatformPin: Codable, Equatable, Sendable {
     var artifacts: [PackArtifact] = []
     /// Empty for python: its members are recorded at install time (§4.2).
     var members: [PackMember] = []
+    /// A payload of thousands of files (the Linux LibreOffice pack, plan
+    /// §32.3) is pinned by the digest of its member list instead of the list
+    /// (`PackPayload.membersDigest`); `members` is then empty.
+    var membersDigest: String?
+    var memberCount: Int?
     /// python only: SHA-256 of the embedded requirements.lock (§4.2).
     var lockSha256: String?
     /// python only: the lock itself, compiled in. The installer re-hashes it
@@ -147,6 +152,8 @@ struct PackPlatformPin: Codable, Equatable, Sendable {
         recipe = try c.decodeIfPresent(Int.self, forKey: .recipe) ?? 1
         artifacts = try c.decodeIfPresent([PackArtifact].self, forKey: .artifacts) ?? []
         members = try c.decodeIfPresent([PackMember].self, forKey: .members) ?? []
+        membersDigest = try c.decodeIfPresent(String.self, forKey: .membersDigest)
+        memberCount = try c.decodeIfPresent(Int.self, forKey: .memberCount)
         lockSha256 = try c.decodeIfPresent(String.self, forKey: .lockSha256)
         lockText = try c.decodeIfPresent(String.self, forKey: .lockText)
         distroBinaries = try c.decodeIfPresent([String].self, forKey: .distroBinaries) ?? []
