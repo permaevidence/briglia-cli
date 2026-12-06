@@ -34,7 +34,11 @@ enum OfficeRaw {
     }
 
     static func report(_ f: OfficeFailure) -> PackFailureReport {
-        if let r = f.report { return r }
+        if var r = f.report {
+            // Plan §35.3: the stored report, plus when Briglia tries again.
+            if let t = f.retryAfter { r.details["retry_after"] = t; r.nextActions = f.next }
+            return r
+        }
         let cause: PackFailureReport.Cause
         switch f.error {
         case "missing_system_libraries": cause = .missing_system_lib

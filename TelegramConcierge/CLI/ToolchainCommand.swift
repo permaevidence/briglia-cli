@@ -20,9 +20,40 @@ struct ToolchainCommand: AsyncParsableCommand {
             print("Tool packs are not available on this platform; `briglia toolchain status|install|upgrade|remove` without a pack works as before.")
             throw ExitCode(PackRun.exitFailure)
         }
-        let code = PackToolchainCLI.run(args, table: PackPinTable.compiled, emit: { print($0) })
+        let code = PackToolchainCLI.run(args, table: PackPinTable.compiled, emit: { print(userSpelling($0)) })
         if code != 0 { throw ExitCode(code) }
     }
+
+    /// Plan §35.8: lines this command prints are read by the user, whose
+    /// terminal has `briglia`, not the agent's `briglia-toolchain` launcher.
+    /// Applied at final rendering, so a line built from an owner-supplied
+    /// report is spelled for the user too.
+    static func userSpelling(_ line: String) -> String {
+        line.replacingOccurrences(of: "briglia-toolchain ", with: "briglia toolchain ")
+    }
+
+    #if os(macOS)
+    /// Plan §35.3 item 5, §35.8: on macOS Chrome and LibreOffice are the
+    /// official apps, installed by the app installer, not tool packs.
+    static func macApp(_ name: String?) -> MacAppID? { name.flatMap(MacAppID.init(rawValue:)) }
+
+    static func runMacAppInstall(_ app: MacAppID, retry: Bool) throws {
+        let name = MacAppSpec.compiled(app).displayName
+        if let sel = MacAppDetector.detect(app).selected, !retry {
+            print("\(name) \(sel.version) is installed at \(sel.bundle).")
+            return
+        }
+        print(retry ? "Retrying the \(name) installation (one verified attempt)…" : "Installing \(name)…")
+        var last = ""
+        let r = MacAppInstaller.install(app, retryRefusal: retry, onProgress: { p in
+            let line = p.total > 0 ? "\(p.phase) \(min(99, Int(Double(p.bytes) / Double(p.total) * 100))) %" : p.phase
+            if line != last { last = line; print("  \(line)") }
+        })
+        print(userSpelling(MacAppInstaller.describe(r)))
+        if let t = r.retryAfter { print("Briglia tries again after \(MacAppOutcome.localTime(t)).") }
+        if r.outcome == .failed || r.outcome == .cancelled { throw ExitCode(1) }
+    }
+    #endif
 
     struct Fix: ParsableCommand {
         static let configuration = CommandConfiguration(
@@ -52,7 +83,12 @@ struct ToolchainCommand: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
             commandName: "retry", abstract: "Clear a refused download of a tool pack and make one verified attempt.")
         @Argument(help: "Pack ID") var pack: String
-        func run() throws { try ToolchainCommand.runPacks(["retry", pack]) }
+        func run() throws {
+            #if os(macOS)
+            if let app = ToolchainCommand.macApp(pack) { try ToolchainCommand.runMacAppInstall(app, retry: true); return }
+            #endif
+            try ToolchainCommand.runPacks(["retry", pack])
+        }
     }
 
     struct Status: ParsableCommand {
@@ -64,6 +100,22 @@ struct ToolchainCommand: AsyncParsableCommand {
         @Flag(name: .long, help: "Tool packs as JSON.") var json = false
 
         func run() throws {
+            #if os(macOS)
+            // Plan §35.8: the legacy userdata toolchain (poppler-utils,
+            // imagemagick) is not how a Mac gets its tools any more.
+            if !json {
+                if let app = ToolchainCommand.macApp(pack) {
+                    print(MacAppStatus.toolchainLines()[MacAppID.allCases.firstIndex(of: app)!])
+                    return
+                }
+                if pack == nil {
+                    try ToolchainCommand.runPacks(["status"])
+                    print("Official apps:")
+                    for line in MacAppStatus.toolchainLines() { print("  " + ToolchainCommand.userSpelling(line)) }
+                    return
+                }
+            }
+            #endif
             if pack != nil || packs || json {
                 try ToolchainCommand.runPacks(["status"] + (pack.map { [$0] } ?? []) + (json ? ["--json"] : []))
                 return
@@ -113,6 +165,9 @@ struct ToolchainCommand: AsyncParsableCommand {
 
         func run() async throws {
             if let pack {
+                #if os(macOS)
+                if let app = ToolchainCommand.macApp(pack) { try ToolchainCommand.runMacAppInstall(app, retry: false); return }
+                #endif
                 try ToolchainCommand.runPacks(["install", pack])
                 return
             }

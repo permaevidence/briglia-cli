@@ -41,6 +41,8 @@ actor MCPRegistry {
         /// the first tool call installs it, then respawns this server
         /// (toolchain plan §26.3).
         var browseWithoutChrome = false
+        /// macOS managed Browse: the launch policy it was spawned with (§35.6).
+        var browsePolicy: String? = nil
     }
 
     /// One install-and-respawn per Browse server at a time; later calls join.
@@ -211,6 +213,27 @@ actor MCPRegistry {
             let reason = entries[accepted.serverName]?.failureReason ?? "not installed or not configured"
             return MCPToolCallResult(text: jsonError("MCP server '\(accepted.serverHandle)' unavailable (\(reason))"), images: [])
         }
+        // Plan §35.7 (fresh-Mac gate F9): Chrome needs a logged-in desktop.
+        // Checked before any repair/install and before forwarding, so a call
+        // without a GUI session starts no Chrome and asks for no install.
+        if let refusal = Self.browseDispatchRefusal(entry.config) {
+            return MCPToolCallResult(text: refusal, images: [])
+        }
+        #if os(macOS)
+        // Plan §35.6: a server spawned for another Chrome major (Chrome was
+        // installed or updated meanwhile) gets that Chrome's launch policy
+        // before this call reaches it.
+        if Self.isManagedBrowse(entry.config), !entry.browseWithoutChrome, let spawned = entry.browsePolicy {
+            let now = ManagedBrowseRuntime.policy(major: MacAppDetector.cached(.chrome).selected.flatMap { ManagedBrowseRuntime.major($0.version) })
+            if now.rawValue != spawned {
+                if let problem = await respawnServer(accepted.serverName) { return MCPToolCallResult(text: jsonError(problem), images: []) }
+                guard let fresh = entries[accepted.serverName], !fresh.failed else {
+                    return MCPToolCallResult(text: jsonError("MCP server '\(accepted.serverHandle)' unavailable (\(entries[accepted.serverName]?.failureReason ?? "respawn failed"))"), images: [])
+                }
+                entry = fresh
+            }
+        }
+        #endif
         if entry.browseWithoutChrome {
             // A task needs the browser and no verified Chrome exists: install
             // the official app (announced once in chat), then respawn.
@@ -243,6 +266,26 @@ actor MCPRegistry {
             return MCPToolCallResult(text: jsonError("MCP tool '\(accepted.alias)' failed: \(error)"), images: [])
         }
     }
+
+    /// nil = the call may go on; else the refusal (macOS managed Browse
+    /// without a GUI session, plan §35.7). Linux: always nil.
+    nonisolated static func browseDispatchRefusal(_ config: MCPServerConfig) -> String? {
+        #if os(macOS)
+        if isManagedBrowse(config), !WebKitPDFHelper.hasGUISession() { return noGUIRefusal }
+        #endif
+        return nil
+    }
+
+    /// The structured Browse refusal without a GUI session (plan §35.7).
+    nonisolated static let noGUIRefusal: String = {
+        let o: [String: Any] = [
+            "error": "browse_unavailable", "cause": "no_gui_session", "user_must_act": true,
+            "detail": "Browsing opens Google Chrome, which needs a logged-in Mac desktop; this Briglia runs without one (for example, it was started over SSH).",
+            "user_action": "Start Briglia from a logged-in Mac session (the screen may be locked), or use web_fetch for pages that need no browser.",
+        ]
+        let d = (try? JSONSerialization.data(withJSONObject: o, options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data()
+        return String(decoding: d, as: UTF8.self)
+    }()
 
     /// nil when the Browse server now runs with a verified Chrome; else the
     /// error for the tool call. Concurrent calls join one repair.
@@ -669,6 +712,7 @@ actor MCPRegistry {
         var browseWithoutChrome = false
         var browseLease: PackUseLease?
         if Self.isManagedBrowse(config) {
+            env = Self.managedPlaywrightEnvironment(base: env, server: true)
             #if os(Linux)
             let s = await withCheckedContinuation { (c: CheckedContinuation<LinuxBrowse.Spawn, Never>) in
                 DispatchQueue.global(qos: .userInitiated).async { c.resume(returning: LinuxBrowse.spawn()) }
@@ -710,7 +754,7 @@ actor MCPRegistry {
                 detail: "\(resolved.command) \(resolved.arguments.joined(separator: " "))"
             )
             return (config.name, Entry(client: client, config: config, failed: false, failureReason: nil,
-                                       browseWithoutChrome: browseWithoutChrome))
+                                       browseWithoutChrome: browseWithoutChrome, browsePolicy: env[ManagedBrowseRuntime.policyKey]))
         } catch {
             await client.shutdown()
             releaseBrowseLease(client)
@@ -804,6 +848,33 @@ actor MCPRegistry {
     nonisolated static func managedBrowseEnvironment(base: [String: String], runtime: [String: String]) -> [String: String] {
         var env = base
         for (k, v) in runtime { env[k] = v }
+        return env
+    }
+
+    /// Plan §35.9 (fresh-Mac gate F11) and §35.6 item 3: Briglia's own
+    /// Playwright runs keep Node's compile cache and temporary files in
+    /// Briglia's folders, never the shared /tmp; the managed server's Chrome
+    /// profile is Briglia's own for the default assistant too (an extra
+    /// assistant passes `--user-data-dir` on its command line, which wins).
+    /// Only the managed entry and its own npm/verification runs get these;
+    /// user-authored servers keep `baseEnvironment()` as written.
+    nonisolated static func managedPlaywrightEnvironment(base: [String: String], server: Bool,
+                                                         dataRoot: URL = StoragePaths.dataRoot) -> [String: String] {
+        var env = base
+        let cache = dataRoot.appendingPathComponent("cache/node-compile-cache", isDirectory: true)
+        try? FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        env["NODE_COMPILE_CACHE"] = cache.path
+        #if os(macOS)
+        if (env["TMPDIR"] ?? "").isEmpty {
+            var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
+            if confstr(_CS_DARWIN_USER_TEMP_DIR, &buf, buf.count) > 0 { env["TMPDIR"] = String(cString: buf) }
+        }
+        #endif
+        if server, ManagedPlaywright.Layout().browserProfile == nil {
+            let profile = dataRoot.appendingPathComponent("browser-profile", isDirectory: true)
+            try? FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            env["PLAYWRIGHT_MCP_USER_DATA_DIR"] = profile.path
+        }
         return env
     }
 
@@ -967,7 +1038,7 @@ enum BrowserAutomationBootstrap {
         /// Directory holding a usable node + npm, installing Node if needed;
         /// `(nil, reason)` when none can be had.
         var nodeDirectory: @Sendable () async -> (String?, String?) = { await ensureNodeDirectory() }
-        var baseEnvironment: [String: String] = MCPRegistry.baseEnvironment()
+        var baseEnvironment: [String: String] = MCPRegistry.managedPlaywrightEnvironment(base: MCPRegistry.baseEnvironment(), server: false)
         var npmTimeout: TimeInterval = ManagedPlaywright.npmTimeout
         /// Verification handshake bound. Background work with nobody waiting,
         /// so generous: a Raspberry Pi under load takes a while to start

@@ -657,10 +657,14 @@ final class AppChatSocketServer {
         // app a task needs. Answered at once; the install runs in the
         // assistant's install owner (joins a running one).
         case "macapp_request":
-            var event = MacAppInstallRequests.handle(object)
-            event["type"] = "macapp_result"
-            if let ref { event["ref"] = ref }
-            client.send(event)
+            // Decided by the install owner (plan §35.3), off this actor.
+            let request = PackOwnerSocket.Request(type: type, object: object)
+            Thread.detachNewThread {
+                var event = MacAppInstallRequests.handle(request.object)
+                event["type"] = "macapp_result"
+                if let ref { event["ref"] = ref }
+                client.send(event)
+            }
 
         case "ping":
             var event: [String: Any] = ["type": "pong"]

@@ -142,13 +142,54 @@ actor MacAppInstallOwner {
         childBinary = binary; childEnvironment = environment
     }
 
-    /// Starts (or joins) the install of `app` for a task that needs it.
-    func ensure(_ app: MacAppID, reason: String) async -> MacAppInstallResult {
+    /// A failed result the supervisor could not record, or one it never
+    /// produced (spawn/lock failure): kept here with the same cool-down
+    /// schedule (plan §35.2 item 3); a restart forgets it.
+    private var memoryFailures: [MacAppID: (result: MacAppInstallResult, until: Date, count: Int)] = [:]
+
+    /// The owner's answer to a request, decided now (plan §35.3 item 1).
+    enum Answer: Equatable {
+        case ready(MacAppInstallResult)
+        case installing
+        case failed(MacAppInstallResult)
+        case started
+    }
+
+    /// Decides and, when nothing blocks, starts the install in the
+    /// background. Never waits for the install.
+    func request(_ app: MacAppID, reason: String) -> Answer {
         #if os(macOS)
-        if let running = inFlight[app] { return await running.value }
+        if inFlight[app] != nil { return .installing }
         if let sel = MacAppDetector.cached(app).selected {
-            return MacAppInstallResult(outcome: .alreadyPresent, app: app.rawValue, path: sel.bundle, version: sel.version)
+            return .ready(MacAppInstallResult(outcome: .alreadyPresent, app: app.rawValue, path: sel.bundle, version: sel.version))
         }
+        if let blocked = blockedResult(app) { return .failed(blocked) }
+        let task = startTask(app, reason: reason)
+        Task { _ = await task.value }
+        return .started
+        #else
+        return .failed(MacAppInstallResult(outcome: .failed, app: app.rawValue,
+                                           report: .make(app.rawValue, step: .download, cause: .store_error, details: ["reason": "macOS only"])))
+        #endif
+    }
+
+    #if os(macOS)
+    /// A stored refusal or an unexpired cool-down (record, else memory).
+    private func blockedResult(_ app: MacAppID, now: Date = Date()) -> MacAppInstallResult? {
+        if let b = MacAppOutcome.blocking(app, source: MacAppSource.compiled(app), now: now) {
+            var r = MacAppInstallResult(outcome: .failed, app: app.rawValue, report: b.report)
+            r.blocked = true; r.retryAfter = b.retryAfter
+            return r
+        }
+        if let m = memoryFailures[app], m.until > now {
+            var r = m.result
+            r.blocked = true; r.retryAfter = m.until
+            return r
+        }
+        return nil
+    }
+
+    private func startTask(_ app: MacAppID, reason: String) -> Task<MacAppInstallResult, Never> {
         let announce = announcer
         let binary = childBinary, env = childEnvironment
         let text = MacAppInstallText.announcement(app)
@@ -163,23 +204,52 @@ actor MacAppInstallOwner {
                         Task { await announce(text); sent.signal() }
                         _ = sent.wait(timeout: .now() + 30)
                     })
-                    // A refusal (§7.3) is told once, here, whoever asked.
-                    if let notice = r.refusalNotice, let announce {
-                        let sent = DispatchSemaphore(value: 0)
-                        Task { await announce(notice); sent.signal() }
-                        _ = sent.wait(timeout: .now() + 30)
-                    }
                     cont.resume(returning: r)
                 }
             }
         }
         inFlight[app] = task
         attempts[app, default: 0] += 1
+        Task { await self.settle(app, task: task, reason: reason) }
+        return task
+    }
+
+    /// The terminal result is published (in-flight cleared, failure kept)
+    /// BEFORE any notice is sent (plan §35.3 item 1).
+    private func settle(_ app: MacAppID, task: Task<MacAppInstallResult, Never>, reason: String) async {
         let r = await task.value
-        inFlight[app] = nil
+        if inFlight[app] == task { inFlight[app] = nil }
+        switch r.outcome {
+        case .installed, .alreadyPresent: memoryFailures[app] = nil
+        case .cancelled: break
+        case .failed:
+            if r.recorded == true || r.blocked == true {
+                memoryFailures[app] = nil
+            } else {
+                let count = (memoryFailures[app]?.count ?? 0) + 1
+                let steps = MacAppOutcome.schedule
+                memoryFailures[app] = (r, Date().addingTimeInterval(steps[min(count - 1, steps.count - 1)]), count)
+            }
+        }
         DebugTelemetry.log(r.outcome == .failed ? .toolError : .toolStart, summary: "macapp install \(app.rawValue) (\(reason))",
                            detail: MacAppInstaller.describe(r), isError: r.outcome == .failed)
-        return r
+        // A refusal (§7.3) is told once, whoever asked; never awaited here.
+        if let notice = r.refusalNotice, let announce = announcer {
+            Task { await announce(notice) }
+        }
+    }
+    #endif
+
+    /// Starts (or joins) the install of `app` for a task that needs it, and
+    /// waits for it to end.
+    func ensure(_ app: MacAppID, reason: String) async -> MacAppInstallResult {
+        #if os(macOS)
+        if let running = inFlight[app] { return await running.value }
+        if let sel = MacAppDetector.cached(app).selected {
+            return MacAppInstallResult(outcome: .alreadyPresent, app: app.rawValue, path: sel.bundle, version: sel.version)
+        }
+        if let blocked = blockedResult(app) { return blocked }
+        return await startTask(app, reason: reason).value
         #else
         return MacAppInstallResult(outcome: .failed, app: app.rawValue,
                                    report: .make(app.rawValue, step: .download, cause: .store_error, details: ["reason": "macOS only"]))
@@ -198,15 +268,16 @@ enum MacAppInstallRequests {
 
     @discardableResult
     static func post(_ app: MacAppID, reason: String) -> Bool {
-        let reply = try? OwnerSocket.request(["type": "macapp_request", "app": app.rawValue, "reason": reason], timeout: 2)
-        return reply?["state"] as? String == "started"
+        let reply = try? OwnerSocket.request(["type": "macapp_request", "app": app.rawValue, "reason": reason, "v": 2], timeout: 5)
+        let state = reply?["state"] as? String
+        return state == "started" || state == "installing"
     }
 
-    /// The running assistant's side: an app it knows starts (or joins) its
-    /// install; anything else starts nothing.
+    /// The running assistant's side (plan §35.3 item 1): decided in the
+    /// owner, answered with the state, `v: 2`. Called off the main actor.
     static func handle(_ o: [String: Any]) -> [String: Any] {
         guard let raw = o["app"] as? String, let app = MacAppID(rawValue: raw) else {
-            return ["state": "failed", "error": "unknown app"]
+            return ["v": 2, "state": "failed", "error": "unknown app"]
         }
         let given = (o["reason"] as? String) ?? ""
         let reason = !given.isEmpty && given.count <= 32 && given.allSatisfy({ ("a"..."z").contains($0) || ("0"..."9").contains($0) || $0 == "-" })
@@ -214,12 +285,33 @@ enum MacAppInstallRequests {
         #if os(macOS)
         if PackSeams.isDev, let start = startForTesting {
             start(app, reason)
-        } else {
-            Task.detached { _ = await MacAppInstallOwner.shared.ensure(app, reason: reason) }
+            return ["v": 2, "state": "started", "app": app.rawValue]
         }
-        return ["state": "started", "app": app.rawValue]
+        let box = AnswerBox()
+        let done = DispatchSemaphore(value: 0)
+        Task.detached { box.answer = await MacAppInstallOwner.shared.request(app, reason: reason); done.signal() }
+        guard done.wait(timeout: .now() + 3) == .success, let a = box.answer else {
+            return ["v": 2, "state": "failed", "app": app.rawValue, "error": "the install owner did not answer"]
+        }
+        return encode(a, app: app)
         #else
-        return ["state": "failed", "app": app.rawValue, "error": "macOS only"]
+        return ["v": 2, "state": "failed", "app": app.rawValue, "error": "macOS only"]
         #endif
+    }
+
+    final class AnswerBox: @unchecked Sendable { var answer: MacAppInstallOwner.Answer? }
+
+    static func encode(_ a: MacAppInstallOwner.Answer, app: MacAppID) -> [String: Any] {
+        var out: [String: Any] = ["v": 2, "app": app.rawValue]
+        switch a {
+        case .ready(let r): out["state"] = "ready"; out["path"] = r.path ?? ""
+        case .installing: out["state"] = "installing"
+        case .started: out["state"] = "started"
+        case .failed(let r):
+            out["state"] = "failed"
+            if let rep = r.report, let d = try? JSONEncoder().encode(rep), let j = try? JSONSerialization.jsonObject(with: d) { out["report"] = j }
+            if let t = r.retryAfter { out["retry_after"] = ISO8601DateFormatter().string(from: t) }
+        }
+        return out
     }
 }

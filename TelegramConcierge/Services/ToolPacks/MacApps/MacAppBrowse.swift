@@ -19,13 +19,73 @@ enum ManagedBrowseRuntime {
 
     /// The runtime-only variables for one managed spawn. Linux is unchanged
     /// here (its pack Chromium fallback is M5a's Linux half).
-    static func environment(_ detection: MacAppDetection?) -> [String: String] {
+    static func environment(_ detection: MacAppDetection?, dataRoot: URL = StoragePaths.dataRoot) -> [String: String] {
         #if os(macOS)
-        return [executableKey: detection?.selected?.executable ?? notInstalledPath, sandboxKey: "1"]
+        var env = [executableKey: detection?.selected?.executable ?? notInstalledPath, sandboxKey: "1"]
+        for (k, v) in quietLaunch(major: detection?.selected.flatMap { major($0.version) }, dataRoot: dataRoot) { env[k] = v }
+        return env
         #else
         return [:]
         #endif
     }
+
+    // MARK: a quiet first launch (plan §35.6, fresh-Mac gate F6)
+
+    /// Playwright-core's own `--disable-features` list (the pinned
+    /// 1.63.0-alpha `chromiumSwitches`). Chrome honours only the LAST
+    /// `--disable-features`, so Briglia's list must repeat it.
+    static let playwrightDisabledFeatures = ["AvoidUnnecessaryBeforeUnloadCheckSync", "DestroyProfileOnBrowserClose", "DialMediaRouteProvider",
+        "GlobalMediaControls", "HttpsUpgrades", "LensOverlay", "MediaRouter", "PaintHolding", "ThirdPartyStoragePartitioning",
+        "BlockOriginHeaderModificationOnRedirect", "Translate", "AutoDeElevate", "OptimizationHints", "msForceBrowserSignIn",
+        "msEdgeUpdateLaunchServicesPreferredVersion"]
+    /// The fresh-Mac VM probes (§35.12): `MacAppCodeSignClone` caused the App
+    /// Management notice, `NativeNotifications`/`SystemNotifications` the
+    /// two "Google Chrome Notifications" notices.
+    static let quietFeatures = ["MacAppCodeSignClone", "NativeNotifications", "SystemNotifications"]
+    /// Chrome majors whose `--test-type` uses were reviewed (§35.15): no
+    /// sandbox, isolation, Safe Browsing, certificate or network effect.
+    static let testTypeReviewedMajors: Set<Int> = [155, 156, 157, 158]
+
+    static func major(_ version: String) -> Int? { version.split(separator: ".").first.flatMap { Int($0) } }
+
+    enum LaunchPolicy: String { case reviewed, fallback }
+    static func policy(major: Int?) -> LaunchPolicy { major.map { testTypeReviewedMajors.contains($0) } == true ? .reviewed : .fallback }
+
+    /// The launch arguments for the policy. Reviewed: `--test-type` hides the
+    /// bad-flags bar while `AutomationControlled` stays disabled. Fallback:
+    /// no `--test-type`, and no `--disable-blink-features` at all (an
+    /// argument containing that text stops Playwright MCP from adding it).
+    static func launchArguments(_ p: LaunchPolicy) -> [String] {
+        let features = "--disable-features=" + (playwrightDisabledFeatures + quietFeatures).joined(separator: ",")
+        switch p {
+        case .reviewed: return ["--test-type", features]
+        case .fallback: return [features, "--briglia-omit--disable-blink-features"]
+        }
+    }
+
+    /// The config file (`PLAYWRIGHT_MCP_CONFIG`) and the crash-dump folder.
+    /// Chrome keeps its Crashpad database under the DEFAULT profile folder
+    /// even with `--user-data-dir` (chrome_paths.cc, DIR_CRASH_DUMPS); macOS
+    /// counts that folder as Chrome's data and showed "Data Access Blocked"
+    /// for Terminal. `BREAKPAD_DUMP_LOCATION` moves it into Briglia's folder.
+    static func quietLaunch(major: Int?, dataRoot: URL) -> [String: String] {
+        let p = policy(major: major)
+        let dir = dataRoot.appendingPathComponent("browse", isDirectory: true)
+        let crash = dataRoot.appendingPathComponent("browser-crashpad", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try? FileManager.default.createDirectory(at: crash, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let file = dir.appendingPathComponent("playwright-mcp-\(p.rawValue).json")
+        let config: [String: Any] = ["browser": ["launchOptions": ["args": launchArguments(p)]]]
+        var env: [String: String] = ["BREAKPAD_DUMP_LOCATION": crash.path, policyKey: p.rawValue]
+        if let data = try? JSONSerialization.data(withJSONObject: config, options: [.sortedKeys]),
+           (try? PrivateStorage.writeAtomically(data, to: file, mode: 0o600)) != nil {
+            env["PLAYWRIGHT_MCP_CONFIG"] = file.path
+        }
+        return env
+    }
+    /// Recorded in the spawn environment: the registry compares it with the
+    /// policy for the Chrome it would launch now (§35.6 item 1).
+    static let policyKey = "BRIGLIA_BROWSE_LAUNCH_POLICY"
 
     /// Detection runs off the cooperative pool: a cold deep signature check
     /// of Chrome takes seconds.

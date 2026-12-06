@@ -414,6 +414,13 @@ final class QuickSetupHTTPServer: @unchecked Sendable {
             response.headers.append(("Content-Type", "text/plain; charset=utf-8"))
             response.body = Data(text.utf8)
         }
+        // An untyped empty error is never left for the browser to sniff:
+        // Safari offers to download it (plan §35.5, fresh-Mac gate F5).
+        if response.status >= 400, response.body.isEmpty,
+           !response.headers.contains(where: { $0.0.lowercased() == "content-type" }) {
+            response.headers.append(("Content-Type", "text/plain; charset=utf-8"))
+            response.body = Data("\(response.status) \(reasonPhrases[response.status] ?? "Error")\n".utf8)
+        }
         var head = "HTTP/1.1 \(response.status) \(reasonPhrases[response.status] ?? "Status")\r\n"
         var headers = response.headers
         headers.append(("Content-Length", "\(response.body.count)"))

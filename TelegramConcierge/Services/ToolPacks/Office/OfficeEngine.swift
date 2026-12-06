@@ -23,6 +23,8 @@ struct OfficeFailure: Equatable, Sendable {
     var next: [String] = []
     /// `briglia_pack_status`-style progress while installing.
     var progress: String?
+    /// A cooling-down install (plan §35.3): when Briglia tries again (ISO 8601).
+    var retryAfter: String?
     /// The pack's own failure report, when there is one.
     var report: PackFailureReport?
     /// The user must act before a retry can help: a step needing them
@@ -201,7 +203,6 @@ final class OfficeEngine {
             guard mayAsk else { return .unavailable(releaseMismatch) }
             return .unavailable(requestInstall(reason: origin == "launcher" ? "soffice" : "convert",
                                                installing: MacAppStatus.installing(.libreoffice),
-                                               refused: RuntimeFS.kind(PackStorePaths.pinFile(MacAppInstallRef.ref(.libreoffice), "refused").path) != .absent,
                                                post: { postInstall(reason: $0) }))
         }
         var leases: [PackUseLease] = []
@@ -224,51 +225,94 @@ final class OfficeEngine {
     }
     #endif
 
-    /// §32.5/§32.6: `engine_installing` only when an install runs or the
-    /// assistant accepted the request; otherwise the reason (pure apart
-    /// from `post`).
-    /// The assistant's structured answer to an install request (§32.12):
-    /// accepted, refused with a reason, or nobody answered.
-    enum PostOutcome: Equatable { case started, failed(String), noAssistant }
+    /// The assistant's structured answer to an install request (§32.12,
+    /// plan §35.3): ready, accepted (started or joined), failed with the
+    /// stored report, or nobody answered / an assistant from before §35.
+    enum PostOutcome: Equatable {
+        case ready, started, installing
+        case failed(PackFailureReport?, retryAfter: String?, error: String?)
+        case legacyStarted
+        case noAssistant
+    }
 
-    /// `macapp_request` over the profile's socket (§30 item 8), keeping the
-    /// reply instead of a yes/no.
+    /// `macapp_request` over the profile's socket (§30 item 8), `v: 2`.
     static func postInstall(reason: String) -> PostOutcome {
         do {
-            let reply = try OwnerSocket.request(["type": "macapp_request", "app": "libreoffice", "reason": reason], timeout: 2)
-            if reply["state"] as? String == "started" { return .started }
-            return .failed((reply["error"] as? String) ?? (reply["state"] as? String) ?? "the running Briglia refused the request")
+            let reply = try OwnerSocket.request(["type": "macapp_request", "app": "libreoffice", "reason": reason, "v": 2], timeout: 5)
+            return decodePost(reply)
         } catch OwnerSocket.Failure.unavailable {
             return .noAssistant
         } catch OwnerSocket.Failure.nack(let m) {
-            return .failed("the running Briglia does not take install requests (\(m)); restart it")
+            return .failed(nil, retryAfter: nil, error: "the running Briglia does not take install requests (\(m)); restart it")
         } catch {
             return .noAssistant
         }
     }
 
-    static func requestInstall(reason: String, installing: String?, refused: Bool, post: (String) -> PostOutcome) -> OfficeFailure {
+    static func decodePost(_ reply: [String: Any]) -> PostOutcome {
+        let state = reply["state"] as? String
+        guard (reply["v"] as? Int) == 2 else {
+            return state == "started" ? .legacyStarted : .failed(nil, retryAfter: nil, error: (reply["error"] as? String) ?? state ?? "no answer")
+        }
+        switch state {
+        case "ready": return .ready
+        case "started": return .started
+        case "installing": return .installing
+        default:
+            var rep: PackFailureReport?
+            if let j = reply["report"], let d = try? JSONSerialization.data(withJSONObject: j) { rep = try? JSONDecoder().decode(PackFailureReport.self, from: d) }
+            return .failed(rep, retryAfter: reply["retry_after"] as? String, error: reply["error"] as? String)
+        }
+    }
+
+    /// The local time of an ISO-8601 instant, for `next`.
+    static func localTime(_ iso: String) -> String {
+        guard let d = ISO8601DateFormatter().date(from: iso) else { return iso }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = Calendar.current.isDateInToday(d) ? "HH:mm" : "yyyy-MM-dd HH:mm"
+        return f.string(from: d)
+    }
+
+    /// Plan §35.3 item 2: `engine_installing` only for a live install or one
+    /// the assistant accepted now; a stored failure answers with its cause.
+    /// `installing`: the live install's phase (the install lock is held).
+    static func requestInstall(reason: String, installing: String?, post: (String) -> PostOutcome) -> OfficeFailure {
         if let phase = installing {
             return OfficeFailure(error: "engine_installing", detail: "Briglia is installing LibreOffice (\(phase))",
                                  next: ["run the same command again in a minute"], progress: phase)
         }
-        if refused {
-            return OfficeFailure(error: "engine_unavailable", cause: "hash_mismatch_repeated",
-                                 detail: "Briglia refused the LibreOffice download twice (it did not match its fingerprint)",
-                                 userAction: "Check the network, then run `briglia __macapp-install libreoffice --retry`.",
-                                 next: ["briglia __macapp-install libreoffice --retry"])
-        }
         switch post(reason) {
-        case .started:
+        case .ready:
+            return OfficeFailure(error: "engine_installing", detail: "LibreOffice has just been installed", next: ["run the same command again"],
+                                 progress: "ready")
+        case .started, .installing:
             return OfficeFailure(error: "engine_installing", detail: "LibreOffice is not installed; Briglia is installing the official app now (about a minute)",
                                  next: ["run the same command again in a minute"], progress: "starting")
-        case .failed(let why):
-            return OfficeFailure(error: "engine_unavailable", cause: "install_request_failed", detail: "LibreOffice is not installed: \(why)",
-                                 next: ["briglia __macapp-install libreoffice"])
+        case .legacyStarted:
+            return OfficeFailure(error: "engine_unavailable", cause: "release_mismatch",
+                                 detail: "the running Briglia was started before this version and cannot report the install's outcome",
+                                 next: ["restart Briglia (send /restart)", "then run the same command again"])
+        case .failed(let rep, let retryAfter, let error):
+            guard let rep else {
+                return OfficeFailure(error: "engine_unavailable", cause: "install_request_failed", detail: "LibreOffice is not installed: \(error ?? "unknown")",
+                                     next: ["briglia toolchain install libreoffice"])
+            }
+            var next = rep.nextActions
+            if let retryAfter {
+                next = ["run the same command again after \(localTime(retryAfter))"]
+            } else if next.isEmpty {
+                next = ["briglia toolchain retry libreoffice"]
+            }
+            var f = OfficeFailure(error: "engine_unavailable", cause: rep.cause.rawValue,
+                                  detail: "LibreOffice could not be installed: \(rep.details["reason"] ?? rep.cause.rawValue)",
+                                  userAction: rep.userAction, next: next, report: rep)
+            f.retryAfter = retryAfter
+            return f
         case .noAssistant:
             return OfficeFailure(error: "assistant_not_running", cause: "assistant_not_running",
                                  detail: "LibreOffice is not installed and no running Briglia answered the install request",
-                                 next: ["briglia __macapp-install libreoffice"])
+                                 next: ["briglia toolchain install libreoffice"])
         }
     }
 }

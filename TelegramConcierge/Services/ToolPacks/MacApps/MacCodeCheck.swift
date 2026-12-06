@@ -251,4 +251,109 @@ enum MacCodeCheck {
                        message: what == text ? text : "\(what) (\(text))")
     }
 }
+
+// MARK: - Gatekeeper execute assessment (plan §35.1, fresh-Mac gate F1)
+//
+// The `notarized` code requirement consults only the local ticket cache, and
+// LibreOffice ships without a stapled ticket. A Gatekeeper execute
+// assessment (the call `spctl --assess --type execute` makes, evaluated by
+// syspolicyd, no UI) fetches the ticket online and caches it; the
+// requirement is then checked again and stays the only proof. The functions
+// are exported by Security.framework but absent from the SDK headers, so
+// they are resolved at run time; a missing symbol means "no assessment".
+enum MacGatekeeper {
+    struct Assessment: Equatable {
+        enum End: String { case answered, failed, unavailable, timedOut, cancelled }
+        var end: End
+        var verdict: Bool?
+        var source: String?
+        var override: String?
+        var errorDomain: String?
+        var errorCode: Int?
+        var seconds: Double
+        /// For the report's details.
+        var details: [String: String] {
+            var d = ["assessment": end.rawValue, "assessment_seconds": String(format: "%.1f", seconds)]
+            if let verdict { d["assessment_verdict"] = verdict ? "accept" : "reject" }
+            if let source { d["assessment_source"] = source }
+            if let override { d["assessment_override"] = override }
+            if let errorDomain { d["assessment_error"] = "\(errorDomain) \(errorCode ?? 0)" }
+            return d
+        }
+        /// A source that names notarization ("Notarized Developer ID").
+        var notarizedSource: Bool { source?.contains("Notarized") == true }
+    }
+
+    typealias CreateFn = @convention(c) (CFURL, UInt32, CFDictionary?, UnsafeMutablePointer<Unmanaged<CFError>?>?) -> Unmanaged<CFTypeRef>?
+    typealias ResultFn = @convention(c) (CFTypeRef, UInt32, UnsafeMutablePointer<Unmanaged<CFError>?>?) -> Unmanaged<CFDictionary>?
+
+    final class Box: @unchecked Sendable { var value: Assessment? }
+
+    /// One assessment of `path`, at most `timeout` seconds; `cancelled` is
+    /// polled while waiting (the worker thread is then abandoned).
+    static func assess(_ path: String, timeout: TimeInterval = 90, cancelled: @escaping () -> Bool) -> Assessment {
+        let started = Date()
+        if let fake = PackSeams.env("BRIGLIA_PACK_TEST_ASSESS") { return seam(fake, started: started, timeout: timeout, cancelled: cancelled) }
+        // Fixture runs never reach syspolicyd unless a check asks for it.
+        if PackSeams.env("BRIGLIA_PACK_TEST_MACAPPS") != nil { return seam("unavailable", started: started, timeout: timeout, cancelled: cancelled) }
+        let box = Box()
+        let done = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            box.value = run(path, started: started)
+            done.signal()
+        }
+        while true {
+            if done.wait(timeout: .now() + 0.2) == .success { return box.value ?? Assessment(end: .failed, seconds: Date().timeIntervalSince(started)) }
+            if cancelled() { return Assessment(end: .cancelled, seconds: Date().timeIntervalSince(started)) }
+            if Date().timeIntervalSince(started) >= timeout { return Assessment(end: .timedOut, seconds: Date().timeIntervalSince(started)) }
+        }
+    }
+
+    static func run(_ path: String, started: Date) -> Assessment {
+        guard let h = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_NOW),
+              let c = dlsym(h, "SecAssessmentCreate"), let r = dlsym(h, "SecAssessmentCopyResult"),
+              let opKey = dlsym(h, "kSecAssessmentContextKeyOperation"), let opExec = dlsym(h, "kSecAssessmentOperationTypeExecute") else {
+            return Assessment(end: .unavailable, seconds: Date().timeIntervalSince(started))
+        }
+        let create = unsafeBitCast(c, to: CreateFn.self), copy = unsafeBitCast(r, to: ResultFn.self)
+        let key = opKey.assumingMemoryBound(to: CFString.self).pointee, exec = opExec.assumingMemoryBound(to: CFString.self).pointee
+        let ctx = [key: exec] as CFDictionary
+        var err: Unmanaged<CFError>?
+        guard let a = create(URL(fileURLWithPath: path) as CFURL, 0, ctx, &err) else {
+            let e = err?.takeRetainedValue()
+            return Assessment(end: .failed, errorDomain: e.map { CFErrorGetDomain($0) as String }, errorCode: e.map { CFErrorGetCode($0) },
+                              seconds: Date().timeIntervalSince(started))
+        }
+        let assessment = a.takeRetainedValue()
+        var err2: Unmanaged<CFError>?
+        guard let res = copy(assessment, 0, &err2)?.takeRetainedValue() as? [String: Any] else {
+            let e = err2?.takeRetainedValue()
+            return Assessment(end: .failed, errorDomain: e.map { CFErrorGetDomain($0) as String }, errorCode: e.map { CFErrorGetCode($0) },
+                              seconds: Date().timeIntervalSince(started))
+        }
+        let authority = res["assessment:authority"] as? [String: Any]
+        return Assessment(end: .answered, verdict: (res["assessment:verdict"] as? NSNumber)?.boolValue,
+                          source: authority?["assessment:authority:source"] as? String,
+                          override: authority?["assessment:authority:override"].map { "\($0)" },
+                          seconds: Date().timeIntervalSince(started))
+    }
+
+    /// Development builds: `accept`, `accept-developer-id`, `reject`,
+    /// `unavailable`, `hang[:ms]` (fixtures are ad-hoc signed; no syspolicyd).
+    static func seam(_ v: String, started: Date, timeout: TimeInterval, cancelled: () -> Bool) -> Assessment {
+        switch v {
+        case "accept": return Assessment(end: .answered, verdict: true, source: "Notarized Developer ID", seconds: 0)
+        case "accept-developer-id": return Assessment(end: .answered, verdict: true, source: "Developer ID", seconds: 0)
+        case "reject": return Assessment(end: .answered, verdict: false, source: "no usable signature", seconds: 0)
+        case _ where v.hasPrefix("hang"):
+            let limit = Double(v.split(separator: ":").last ?? "").map { $0 / 1000 } ?? timeout
+            while Date().timeIntervalSince(started) < limit {
+                if cancelled() { return Assessment(end: .cancelled, seconds: Date().timeIntervalSince(started)) }
+                usleep(100_000)
+            }
+            return Assessment(end: .timedOut, seconds: Date().timeIntervalSince(started))
+        default: return Assessment(end: .unavailable, seconds: 0)
+        }
+    }
+}
 #endif

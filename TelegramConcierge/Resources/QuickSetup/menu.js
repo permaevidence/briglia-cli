@@ -76,8 +76,14 @@
   }
   // Handover (live menu plan B.10): a Briglia that started while this page
   // was open serves the menu itself; only a local menu link is followed.
+  // The link is single-use: navigate exactly once, however many replies
+  // carry it (a poll and an action can both complete with it; a second
+  // navigation to the used link gets a 404, plan §35.5).
+  var redirected = false;
   function followRedirect() {
+    if (redirected) return true;
     if (S && typeof S.redirect === 'string' && /^http:\/\/127\.0\.0\.1:\d+\/start\?/.test(S.redirect)) {
+      redirected = true;
       window.location.replace(S.redirect);
       return true;
     }

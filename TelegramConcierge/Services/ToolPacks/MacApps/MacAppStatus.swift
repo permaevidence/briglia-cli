@@ -22,6 +22,7 @@ enum MacAppStatus {
         var out: [String] = []
         for app in MacAppID.allCases {
             if let what = installing(app) { out.append("📦 Installing \(MacAppSpec.compiled(app).displayName): \(what)") }
+            else if let b = MacAppOutcome.blocking(app, source: MacAppSource.compiled(app)) { out.append(MacAppOutcome.statusLine(app, b)) }
         }
         if let e = lastEngine() { out.append("🖨️ Last HTML→PDF: \(e)") }
         return out
@@ -35,6 +36,11 @@ enum MacAppStatus {
         for app in MacAppID.allCases {
             guard let r = try? PackFS.readJSON(MacAppReceipt.self, MacAppInstallRef.receipt(app)) else { continue }
             out.append("· \(MacAppSpec.compiled(app).displayName) \(r.version): installed by Briglia at \(r.path) on \(day(r.installedAt))")
+        }
+        for app in MacAppID.allCases {
+            guard let b = MacAppOutcome.blocking(app, source: MacAppSource.compiled(app)) else { continue }
+            let d = b.report.details.filter { $0.key != "reason" }.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: ", ")
+            out.append("· " + MacAppOutcome.statusLine(app, b) + (d.isEmpty ? "" : " [\(d)]"))
         }
         if let e = lastEngine() { out.append("· last HTML→PDF: \(e)") }
         return out
@@ -51,6 +57,17 @@ enum MacAppStatus {
         case "copy": return "copying"
         case "verify": return "checking"
         default: return p.phase
+        }
+    }
+
+    /// `briglia toolchain status` on macOS (plan §35.8): the official apps.
+    static func toolchainLines() -> [String] {
+        MacAppID.allCases.map { app in
+            let name = MacAppSpec.compiled(app).displayName
+            if let what = installing(app) { return "\(name): installing (\(what))" }
+            if let sel = MacAppDetector.detect(app).selected { return "\(name) \(sel.version): ready (\(sel.bundle))" }
+            if let b = MacAppOutcome.blocking(app, source: MacAppSource.compiled(app)) { return MacAppOutcome.statusLine(app, b) }
+            return "\(name): not installed (installs on first use, or `briglia toolchain install \(app.rawValue)`)"
         }
     }
 

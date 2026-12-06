@@ -56,6 +56,16 @@ final class QuickSetupRouter: @unchecked Sendable {
     typealias Request = QuickSetupHTTPServer.Request
     typealias Response = QuickSetupHTTPServer.Response
 
+    /// A used or unknown one-time menu link (plan §35.5): a plain page, never
+    /// an empty body a browser would offer to download. Same 404 status.
+    static var usedLinkPage: Response { Response(status: 404, headers: [("Content-Type", "text/html; charset=utf-8")], body: Data("""
+        <!doctype html><html><head><meta charset="utf-8"><title>Briglia</title></head><body>
+        <p>This menu link was already used. Use the Briglia menu tab that is already open, or run <code>briglia menu</code> again.</p>
+        <p lang="it">Questo link del menu è già stato usato. Usa la scheda del menu di Briglia già aperta, oppure esegui di nuovo <code>briglia menu</code>.</p>
+        </body></html>
+
+        """.utf8)) }
+
     static func json(_ status: Int, _ object: [String: Any]) -> Response {
         let data = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data("{}".utf8)
         return Response(status: status, headers: [("Content-Type", "application/json")], body: data)
@@ -74,7 +84,7 @@ final class QuickSetupRouter: @unchecked Sendable {
         // Token exchange: the only route without a cookie.
         if request.path == "/start" {
             guard request.method == "GET", let token = QuickSetupHTTPServer.startToken(fromQuery: request.query),
-                  let cookie = await workflow.exchange(token: token) else { return .status(404) }
+                  let cookie = await workflow.exchange(token: token) else { return Self.usedLinkPage }
             return Response(status: 303, headers: [
                 ("Location", "/"),
                 ("Set-Cookie", "bqs=\(cookie); HttpOnly; SameSite=Strict; Path=/"),

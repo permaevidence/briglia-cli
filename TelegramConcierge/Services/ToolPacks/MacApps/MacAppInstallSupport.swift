@@ -200,7 +200,8 @@ enum MacAppDiskImage {
             let src = mount.appendingPathComponent(bundleName, isDirectory: true)
             guard RuntimeFS.kind(src.path) == .directory else {
                 throw PackRecipeFailure(step: .unpack, cause: .archive_unsafe,
-                                        details: ["reason": "the disk image holds no \(bundleName) folder (\(RuntimeFS.kind(src.path)))"])
+                                        details: ["reason": "the disk image holds no \(bundleName) folder (\(RuntimeFS.kind(src.path)))",
+                                                  "image_property": "no_bundle"])
             }
             let c = runner.run(PackWorkerSpec(step: "dmg-copy", argv: [ditto, "--norsrc", "--noextattr", "--noacl", src.path, dst.path],
                                               cwd: scratch.path, env: env, deadline: 1800, stdoutConsumer: nil,
@@ -210,7 +211,8 @@ enum MacAppDiskImage {
             let size = PackFS.diskBytes(staging)
             if size > bound {
                 throw PackRecipeFailure(step: .unpack, cause: .archive_unsafe,
-                                        details: ["reason": "the app is larger than its allowed size", "bytes": "\(size)", "bound": "\(bound)"])
+                                        details: ["reason": "the app is larger than its allowed size", "bytes": "\(size)", "bound": "\(bound)",
+                                                  "image_property": "oversize"])
             }
         } catch { failure = error }
         guard PackDiskImage.detachAndConfirm(state: state, runner: runner, cwd: scratch.path) else {
@@ -235,7 +237,11 @@ enum MacAppDiskImage {
         case .exited(0): return
         case .cancelled: throw PackRecipeFailure(step: .unpack, cause: .cancelled, details: ["step": step])
         case .timedOut: throw PackRecipeFailure(step: .unpack, cause: .timeout, details: ["step": step, "stderr_tail": r.stderrTail])
-        case .aborted(let why): throw PackRecipeFailure(step: .unpack, cause: .archive_unsafe, details: ["step": step, "reason": why])
+        case .aborted(let why):
+            var d = ["step": step, "reason": why]
+            // The copy's size poll: an established property of the image (§35.2).
+            if why == "the app is larger than its allowed size" { d["image_property"] = "oversize" }
+            throw PackRecipeFailure(step: .unpack, cause: .archive_unsafe, details: d)
         case .notStarted(let why): throw PackRecipeFailure(step: .unpack, cause: .store_error, details: ["step": step, "reason": why])
         case .exited(let c): throw PackRecipeFailure(step: .unpack, cause: .archive_unsafe,
                                                      details: ["step": step, "exit_code": "\(c)", "stderr_tail": r.stderrTail])
