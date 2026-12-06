@@ -93,6 +93,10 @@ struct OfficeRunFolder {
 
     static func ownerAlive(_ o: Owner) -> Bool {
         if kill(o.pid, 0) != 0 && errno == ESRCH { return false }
+        // A folder named without a start time (the lookup failed when it was
+        // made) cannot be told from a reused pid: while the pid exists, its
+        // owner counts as alive (Codex implementation review r3).
+        if o.start == 0 { return true }
         guard let live = RuntimeProcessIdentity.startTime(pid: o.pid) else { return kill(o.pid, 0) == 0 }
         return live == o.start
     }
