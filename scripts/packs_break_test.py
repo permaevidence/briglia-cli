@@ -647,7 +647,7 @@ MUTATIONS = [
      [("        return l.entries.count + l.unreproducible.count", "        return l.entries.count")]),
     # --- M2b round 14 (round-13 review) ---
     ("P383", "validation skips the projects whose pip command failed", "TV88", "m2b python env changes", PUE,
-     [("        for e in entries {\n            guard let h = have[e.name] else { missing.append(e.line); continue }", "        for e in entries {\n            guard let h = have[e.name], !e.line.contains(\"fail\") else { missing.append(e.line); continue }")]),
+     [("            guard let h = have[e.name] else {\n                missing.append(e.line)\n                // Round 16: installed, but not as something pip can reinstall\n                // exactly (an editable copy a pip setting brought in): it is a\n                // mismatch, removed and confirmed absent like any other.\n                if present.contains(e.name) { mismatched.append(LayerEntry(name: e.name, line: \"\", ident: \"not reproducible\")) }\n                continue\n            }", "            guard let h = have[e.name], !e.line.contains(\"fail\") else { missing.append(e.line); continue }")]),
     ("P384", "the final listing after removals is skipped", "TV89", "m2b python env changes", PUE,
      [("        case .failure(let f): return fail(\"the packages of the new environment cannot be read after the reinstall (\\(f.reason))\")\n        case .success(let x): fin = x", "        case .failure: fin = v\n        case .success(let x): fin = x")]),
     ("P385", "the old Python's state read from the folder listing", "TV90", "m2b python env changes", PUE,
@@ -661,6 +661,9 @@ MUTATIONS = [
      [("        if !v.unexpected.isEmpty {", "        if false, !v.unexpected.isEmpty {"), ("        if !fin.unexpected.isEmpty {", "        if false, !fin.unexpected.isEmpty {")]),
     ("P389", "a pip check stopped by a signal is read as a result", "TV93", "m2b python env changes", PUE,
      [("        guard r.status == 1 else {", "        guard r.status == 1 || true else {")]),
+    # --- M2b round 16 (round-15 review, final round) ---
+    ("P390", "an expected project installed only as an editable copy is not removed", "TV95", "m2b python env changes", PUE,
+     [("                if present.contains(e.name) { mismatched.append(", "                if false, present.contains(e.name) { mismatched.append(")]),
     # --- M2b round 10 (coordinator): interpreter options read like CPython's ---
     ("P356", "`-m pip` anywhere in the arguments counts (a script's own arguments take the lock)", "TV74", "m2b python env changes", PUE,
      [("        case .code, .script, .stdin, .nothing: return false\n", "        case .code, .script, .stdin, .nothing: return args.contains(\"pip\")\n")]),
