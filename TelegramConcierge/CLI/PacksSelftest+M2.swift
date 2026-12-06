@@ -75,8 +75,12 @@ extension PacksHarness {
         done
         echo "pip-ran prefix=$here timeout=${PIP_DEFAULT_TIMEOUT-} check=${PIP_DISABLE_PIP_VERSION_CHECK-}"
         for r in $reqs; do case "$r" in nowheel*|*==0.0) echo "ERROR: No matching distribution found for $r" >&2; exit 1;; esac; done
+        at=""; last=""
         for r in $reqs; do
-          n=${r%%==*}; v=${r#*==}; [ "$v" = "$r" ] && v=1.0
+          # `name @ url` (M2b round 8): the url goes into the project's direct_url.json.
+          if [ "$r" = "@" ]; then at=1; continue; fi
+          if [ -n "$at" ]; then at=""; printf '{"url":"%s"}' "$r" > "$sp/$last-1.0.dist-info/direct_url.json"; continue; fi
+          n=${r%%==*}; v=${r#*==}; [ "$v" = "$r" ] && v=1.0; last=$n
           # zbumper's install replaces foo (a dependency moving on, M2b R5).
           [ "$n" = "zbumper" ] && rm -rf "$sp"/foo-*.dist-info && mkdir -p "$sp/foo-9.9.dist-info" && printf 'Name: foo\nVersion: 9.9\n\n' > "$sp/foo-9.9.dist-info/METADATA"
           rm -rf "$sp/$n"-*.dist-info          # like pip: the installed version goes first

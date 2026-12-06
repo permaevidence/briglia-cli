@@ -129,15 +129,16 @@ extension PacksHarness {
                       r == .rebuilt(reinstalled: 2) && args.contains("--no-deps") && args.contains("--force-reinstall") && now?.info.from == first?.id,
                       "\(r) \(args) \(String(describing: now?.info))")
                 // A change made outside the launchers that finishes after the switch is never merged; status shows it.
-                if let f = first, let sp = PythonUserEnv.sitePackages(f.dir) {
-                    try FileManager.default.createDirectory(at: sp.appendingPathComponent("late-2.0.dist-info"), withIntermediateDirectories: true)
-                    try Data("Name: late\nVersion: 2.0\n\n".utf8).write(to: sp.appendingPathComponent("late-2.0.dist-info/METADATA"))
+                let lateNames = ["late", "latea", "lateb", "latec", "lated", "latee"]
+                if let f = first {
+                    for n in lateNames { try distInfo(f.dir, n, "2.0") }
                 }
                 let layerNow = now.map { PythonUserEnv.userLayer($0.dir) } ?? []
                 let lines = withDataRoot(child) { PythonUserEnv.detailLines(table: table) }
-                check("TV67", "a change finished in the previous environment after the switch is not merged; status names it for the user",
-                      layerNow == ["foo==1.2", "gone==3.0"] && lines.contains { $0.contains("only in your previous Python environment") && $0.contains("late") },
-                      "\(layerNow) \(lines)")
+                let line = lines.first { $0.contains("in your previous Python environment but not in this one") } ?? ""
+                check("TV67", "a change finished in the previous environment after the switch is not merged; status names every such project (round 8: all six, no \"more\")",
+                      layerNow == ["foo==1.2", "gone==3.0"] && Set(lateNames).isSubset(of: Set((line.components(separatedBy: "): ").last ?? "").components(separatedBy: ", "))) && !line.contains("more")
+                      && !line.contains("changed there"), "\(layerNow) \(lines)")
                 // Explicit removal while a rebuild holds the lifecycle lock: refused and said, not "nothing to remove".
                 let holding = withDataRoot(child) { UserEnvLock.take(PythonUserEnv.lockFile, exclusive: true) }
                 var out: [String] = []
@@ -448,6 +449,29 @@ extension PacksHarness {
                       crashed.killed && half.0 == nil && half.1.count == 1 && after.0?.info.base == gen && after.1 == [after.0?.id ?? "-"]
                       && a.out.contains("prefix=\(after.0?.dir.path ?? "-")")
                       && PackStore.derivedRecords().filter { $0.path.contains("/python-user/v/") }.count == 1, "\(half) \(after) \(a.out)")
+                // Round 8: one lock order (`.lock`, then `.change.lock`). A removal holding
+                // `.lock` and then waiting for `.change.lock` never waits on a first pip.
+                PacksFixture.forceRemove(child.appendingPathComponent("runtime/python-user"))
+                let (lockURL, changeURL) = withDataRoot(child) { (PythonUserEnv.lockFile, PythonUserEnv.changeLockFile) }
+                try RuntimeFS.ensureDir(lockURL.deletingLastPathComponent())
+                final class Box: @unchecked Sendable { var held: UserEnvLock?; var gotChange = false }
+                let box = Box()
+                box.held = UserEnvLock.take(lockURL, exclusive: true)
+                let done = DispatchSemaphore(value: 0)
+                DispatchQueue.global().async {
+                    usleep(1_500_000)
+                    let c = UserEnvLock.take(changeURL, exclusive: true, timeout: 5)
+                    box.gotChange = c != nil
+                    c?.release()
+                    box.held?.release()
+                    done.signal()
+                }
+                let firstPip = try runTool(try launcher(PythonPack.id, "pip"), ["install", "first==1.0"])
+                done.wait()
+                let made = withDataRoot(child) { PythonUserEnv.current() }
+                check("TV73", "a first pip on an empty profile does not hold the change lock while it waits for the environment lock (one lock order with removal)",
+                      box.held != nil && box.gotChange && firstPip.status == 0 && made.map { PythonUserEnv.userLayer($0.dir) } == ["first==1.0"],
+                      "\(box.gotChange) \(firstPip.status) \(firstPip.err)")
             }
         }
     }
@@ -471,10 +495,14 @@ extension PacksHarness {
                 let p1 = try runTool(pip, ["install", "bar"])
                 let p2 = try runTool(py, ["-m", "pip", "install", "bar"])
                 let p3 = try runTool(py, ["ok"])
+                // Round 8: an interpreter option that takes a value before `-m pip`.
+                let p4 = try runTool(py, ["--check-hash-based-pycs", "always", "-m", "pip", "install", "bar"])
+                let p5 = try runTool(py, ["-X", "dev", "--unknown-long", "x", "-m", "pip", "install", "bar"])
                 rebuilding?.release()
-                check("TV44", "while a rebuild holds the change lock, pip and `python3 -m pip` exit 75 with the reason; python3 still runs",
+                check("TV44", "while a rebuild holds the change lock, pip, `python3 -m pip` and `python3 --check-hash-based-pycs always -m pip` exit 75 with the reason; python3 still runs",
                       rebuilding != nil && p1.status == PackRun.exitInstalling && p1.err.contains("being moved") && p2.status == PackRun.exitInstalling
-                      && p3.status == 0 && p3.out.contains("fakepy ok"), p1.err + p2.err + p3.out)
+                      && p4.status == PackRun.exitInstalling && p5.status == PackRun.exitInstalling
+                      && p3.status == 0 && p3.out.contains("fakepy ok"), p1.err + p2.err + p3.out + p4.out + p4.err + p5.out + p5.err)
                 // A package change running (change lock shared): a rebuild does not start.
                 var fx2 = try pythonPin(server: s)
                 fx2.pin.version = "3.14.11"
@@ -520,6 +548,94 @@ extension PacksHarness {
                       reached2 && during.status == 0 && g1 == g0 + 1 && res2.contains("rebuilt(reinstalled: 3)")
                       && after2.map { PythonUserEnv.userLayer($0.dir) } == ["foo==1.2", "mid==1.0", "sneaky==1.0"],
                       "\(during.status) \(g0)->\(g1) \(res2) \(after2.map { PythonUserEnv.userLayer($0.dir) } ?? [])")
+                // Round 8: a launcher run that moves only the generation (no package
+                // metadata changes) still discards the first candidate.
+                var fx5 = try pythonPin(server: s)
+                fx5.pin.version = "3.14.15"
+                use([fx5.pin])
+                _ = try install(PythonPack.id)
+                let gate3 = group.appendingPathComponent("switch-gate3").path
+                let before3 = withDataRoot(child) { PythonUserEnv.current() }
+                let meta0 = before3.flatMap { e in withDataRoot(child) { PythonUserEnv.snapshot(e)?.meta } }
+                let ids0 = withDataRoot(child) { PythonUserEnv.ids() }
+                let (proc3, out3) = try startChild(["--op", "user-env-rebuild"], env: ["BRIGLIA_PACK_TEST_PAUSE": "user-env-before-switch:\(gate3)"])
+                let reached3 = waitFor(30) { FileManager.default.fileExists(atPath: gate3 + ".reached") }
+                let genOnly = try runTool(pip, ["--version"])
+                let meta1 = before3.flatMap { e in withDataRoot(child) { PythonUserEnv.snapshot(e)?.meta } }
+                // The retry pauses again at the same point: let it through.
+                FileManager.default.createFile(atPath: gate3, contents: Data())
+                let res3 = childResult(proc3, out3)
+                let ids1 = withDataRoot(child) { PythonUserEnv.ids() }
+                let made = Set(ids1).subtracting(ids0)
+                let numbers = (ids0 + ids1).compactMap { Int($0.dropFirst()) }
+                check("TV68", "a launcher run that moves only the generation while the rebuild builds: the first candidate is discarded and the rebuild starts again",
+                      reached3 && genOnly.status == 0 && meta0 != nil && meta0 == meta1 && res3.contains("rebuilt(reinstalled: 3)")
+                      && made.count == 1 && (numbers.max() ?? 0) >= (ids0.compactMap { Int($0.dropFirst()) }.max() ?? 0) + 2,
+                      "\(genOnly.status) \(res3) \(ids0) -> \(ids1)")
+                // Round 8: an in-place edit of a direct_url.json while the rebuild
+                // builds changes the user layer: the switch uses the final one.
+                if let cur = withDataRoot(child, { PythonUserEnv.current() }) {
+                    try distInfo(cur.dir, "demo", "1.0", direct: #"{"url":"https://example.invalid/a.zip"}"#)
+                }
+                var fx6 = try pythonPin(server: s)
+                fx6.pin.version = "3.14.16"
+                use([fx6.pin])
+                _ = try install(PythonPack.id)
+                let gate4 = group.appendingPathComponent("switch-gate4").path
+                let (proc4, out4) = try startChild(["--op", "user-env-rebuild"], env: ["BRIGLIA_PACK_TEST_PAUSE": "user-env-before-switch:\(gate4)"])
+                let reached4 = waitFor(30) { FileManager.default.fileExists(atPath: gate4 + ".reached") }
+                if let cur = withDataRoot(child, { PythonUserEnv.current() }), let sp = PythonUserEnv.sitePackages(cur.dir) {
+                    let f = sp.appendingPathComponent("demo-1.0.dist-info/direct_url.json")
+                    if let h = FileHandle(forWritingAtPath: f.path) {       // same file, same folder entries
+                        h.truncateFile(atOffset: 0)
+                        h.write(Data(#"{"url":"https://example.invalid/b.zip"}"#.utf8))
+                        h.closeFile()
+                    }
+                }
+                FileManager.default.createFile(atPath: gate4, contents: Data())
+                let res4 = childResult(proc4, out4)
+                let layer4 = withDataRoot(child) { PythonUserEnv.current().map { PythonUserEnv.userLayer($0.dir) } } ?? []
+                check("TV69", "an in-place direct_url.json edit while the rebuild builds: the new environment has the edited requirement, not the snapshot's",
+                      reached4 && res4.contains("rebuilt(") && layer4.contains("demo @ https://example.invalid/b.zip")
+                      && !layer4.contains("demo @ https://example.invalid/a.zip"), "\(res4) \(layer4)")
+                // Round 8: a failure is not recorded from an obsolete snapshot.
+                if let cur = withDataRoot(child, { PythonUserEnv.current() }) { try distInfo(cur.dir, "nowheel_thing", "1.0") }
+                var fx7 = try pythonPin(server: s)
+                fx7.pin.version = "3.14.17"
+                use([fx7.pin])
+                _ = try install(PythonPack.id)
+                withDataRoot(child) { PythonUserEnv.saveState(nil) }
+                let gate5 = group.appendingPathComponent("switch-gate5").path
+                let (proc5, out5) = try startChild(["--op", "user-env-rebuild"], env: ["BRIGLIA_PACK_TEST_PAUSE": "user-env-before-switch:\(gate5)"])
+                let reached5 = waitFor(30) { FileManager.default.fileExists(atPath: gate5 + ".reached") }
+                let un = try runTool(pip, ["uninstall", "-y", "nowheel_thing"])
+                FileManager.default.createFile(atPath: gate5, contents: Data())
+                let res5 = childResult(proc5, out5)
+                let state5 = withDataRoot(child) { PythonUserEnv.loadState() }
+                let auto = withDataRoot(child) { PythonUserEnv.rebuild(table: table) }
+                check("TV70", "a reinstall failure for a package uninstalled while the rebuild built is not recorded: the rebuild starts again and switches; no hold",
+                      reached5 && un.status == 0 && res5.contains("rebuilt(") && state5 == nil && auto != .held, "\(un.status) \(res5) \(String(describing: state5)) \(auto)")
+                // Round 8: an unreadable package listing is never read as "no packages".
+                var fx8 = try pythonPin(server: s)
+                fx8.pin.version = "3.14.18"
+                use([fx8.pin])
+                _ = try install(PythonPack.id)
+                if getuid() != 0, let cur = withDataRoot(child, { PythonUserEnv.current() }), let sp = PythonUserEnv.sitePackages(cur.dir) {
+                    chmod(sp.path, 0o311)
+                    let r8 = withDataRoot(child) { PythonUserEnv.rebuild(table: table, force: true) }
+                    let still = withDataRoot(child) { PythonUserEnv.current()?.id }
+                    chmod(sp.path, 0o755)
+                    check("TV71", "a site-packages that cannot be listed: the rebuild fails and the environment stays as it is (never an empty one)",
+                          { if case .failed(let w) = r8 { return w.contains("cannot be listed") }; return false }() && still == cur.id, "\(r8) \(String(describing: still))")
+                } else {
+                    check("TV71", "a site-packages that cannot be listed (skipped: running as root, where permissions do not block reading)", true, "")
+                }
+                // Round 8: a failure after the rename (the folder sync) keeps the new environment.
+                let (proc6, out6) = try startChild(["--op", "user-env-rebuild"], env: ["BRIGLIA_PACK_TEST_USER_ENV_FSYNC_FAIL": "1"])
+                let res6 = childResult(proc6, out6)
+                let now6 = withDataRoot(child) { PythonUserEnv.current() }
+                check("TV72", "the switch is published but the folder sync fails: `current` still names a complete environment on the new Python",
+                      res6.contains("rebuilt(") && now6 != nil && now6?.info.base == PythonPack.readySelection(table)?.gen, "\(res6) \(String(describing: now6?.id))")
                 // One-at-a-time installs that undo each other are not a success.
                 var fx4 = try pythonPin(server: s)
                 fx4.pin.version = "3.14.13"
