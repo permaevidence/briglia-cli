@@ -86,34 +86,131 @@ def form_values(doc, page) -> str:
     return " ".join(v for v in values if v)
 
 
+def _png_unpredict(data: bytes, columns: int) -> bytes:
+    """PNG row predictors (/Predictor >= 10) of an xref stream."""
+    out, prev, i, row = bytearray(), bytearray(columns), 0, columns + 1
+    while i + row <= len(data):
+        kind, line = data[i], bytearray(data[i + 1:i + row])
+        for x in range(columns):
+            left = line[x - 1] if x else 0
+            up, upleft = prev[x], (prev[x - 1] if x else 0)
+            if kind == 1:
+                line[x] = (line[x] + left) & 255
+            elif kind == 2:
+                line[x] = (line[x] + up) & 255
+            elif kind == 3:
+                line[x] = (line[x] + ((left + up) >> 1)) & 255
+            elif kind == 4:
+                pa, pb, pc = abs(up - upleft), abs(left - upleft), abs(left + up - 2 * upleft)
+                line[x] = (line[x] + (left if pa <= pb and pa <= pc else up if pb <= pc else upleft)) & 255
+        out += line
+        prev = line
+        i += row
+    return bytes(out)
+
+
+def _stream_bytes(data: bytes, at: int) -> tuple:
+    """(dictionary text, decoded stream bytes) of the stream object starting at `at`."""
+    import zlib
+    start = data.index(b"stream", at)
+    head = data[at:start]
+    body = data[start + 6:]
+    body = body[2:] if body.startswith(b"\r\n") else body[1:]
+    body = body[:body.index(b"endstream")]
+    if b"/FlateDecode" in head:
+        body = zlib.decompressobj().decompress(body)
+    m = re.search(rb"/Predictor\s+(\d+)", head)
+    if m and int(m.group(1)) >= 10:
+        cols = re.search(rb"/Columns\s+(\d+)", head)
+        body = _png_unpredict(body, int(cols.group(1)) if cols else 1)
+    return head, body
+
+
+def _active_root(data: bytes) -> bytes | None:
+    """The body of the document catalog the newest trailer names, following
+    /Prev sections and compressed object streams (newest definition wins)."""
+    entries = {}
+    root = None
+    off = int(list(re.finditer(rb"startxref\s+(\d+)", data))[-1].group(1))
+    seen = set()
+    while off not in seen:
+        seen.add(off)
+        if data[off:off + 4] == b"xref":
+            t = data.index(b"trailer", off)
+            for sub in re.finditer(rb"(\d+) (\d+)\s*[\r\n]+((?:\d{10} \d{5} [nf]\s*[\r\n]+)+)", data[off:t]):
+                first = int(sub.group(1))
+                for k, e in enumerate(re.findall(rb"(\d{10}) \d{5} ([nf])", sub.group(3))):
+                    if e[1] == b"n":
+                        entries.setdefault(first + k, ("plain", int(e[0])))
+            trailer = data[t:data.find(b"startxref", t) if data.find(b"startxref", t) > 0 else t + 4096]
+        else:
+            head, body = _stream_bytes(data, off)
+            w = [int(v) for v in re.search(rb"/W\s*\[\s*(\d+)\s+(\d+)\s+(\d+)\s*\]", head).groups()]
+            size = int(re.search(rb"/Size\s+(\d+)", head).group(1))
+            idx = re.search(rb"/Index\s*\[([\d\s]+)\]", head)
+            nums = [int(v) for v in idx.group(1).split()] if idx else [0, size]
+            pos, step = 0, sum(w)
+            for j in range(0, len(nums), 2):
+                for k in range(nums[j + 1]):
+                    f = [int.from_bytes(body[pos + sum(w[:c]):pos + sum(w[:c + 1])], "big") if w[c] else (1 if c == 0 else 0) for c in range(3)]
+                    pos += step
+                    if f[0] == 1:
+                        entries.setdefault(nums[j] + k, ("plain", f[1]))
+                    elif f[0] == 2:
+                        entries.setdefault(nums[j] + k, ("packed", f[1], f[2]))
+            trailer = head
+        if root is None:
+            m = re.search(rb"/Root\s+(\d+)\s+\d+\s+R", trailer)
+            root = int(m.group(1)) if m else None
+        prev = re.search(rb"/Prev\s+(\d+)", trailer)
+        if not prev:
+            break
+        off = int(prev.group(1))
+    where = entries.get(root)
+    if where is None:
+        return None
+    if where[0] == "plain":
+        end = data.find(b"endobj", where[1])
+        return data[where[1]:end if end > 0 else where[1] + 4096]
+    head, body = _stream_bytes(data, entries[where[1]][1])
+    first = int(re.search(rb"/First\s+(\d+)", head).group(1))
+    pairs = [int(v) for v in body[:first].split()]
+    offsets = pairs[1::2]
+    k = where[2]
+    return body[first + offsets[k]:first + offsets[k + 1] if k + 1 < len(offsets) else len(body)]
+
+
 def pdf_version(pdf: Path) -> str | None:
     """The version pdfinfo reports: the header's ("%PDF-1.7"), raised by the
-    document catalog's /Version when that is higher. The catalog is found in
-    the file's plain objects (a catalog inside a compressed object stream is
-    not seen; the header's version stands then)."""
+    active document catalog's /Version (the catalog the newest trailer names,
+    also inside a compressed object stream) when that is higher. If the
+    catalog cannot be read, the header's version stands."""
     data = pdf.read_bytes()
     head = re.search(rb"%PDF-(\d+)\.(\d+)", data[:1024])
     best = (int(head.group(1)), int(head.group(2))) if head else None
-    for match in re.finditer(rb"/Type\s*/Catalog\b", data):
-        start = data.rfind(b"obj", 0, match.start())
-        end = data.find(b"endobj", match.end())
-        body = data[start if start >= 0 else match.start():end if end >= 0 else match.end() + 4096]
-        for v in re.finditer(rb"/Version\s*/(\d+)\.(\d+)", body):
-            found = (int(v.group(1)), int(v.group(2)))
-            if best is None or found > best:
-                best = found
+    try:
+        root = _active_root(data)
+    except Exception:
+        root = None
+    m = re.search(rb"/Version\s*/(\d+)\.(\d+)", root or b"")
+    if m:
+        found = (int(m.group(1)), int(m.group(2)))
+        if best is None or found > best:
+            best = found
     return f"{best[0]}.{best[1]}" if best else None
 
 
 def page_size(doc) -> str | None:
-    """pdfinfo's "Page size" of page 1: the CropBox in points (rotation not
+    """pdfinfo's "Page size" of page 1: the effective CropBox in points (rotation not
     applied), %g-formatted, plus a standard-paper name within Poppler's
     tolerances."""
     if len(doc) == 0:
         return None
     page = doc[0]
     try:
-        box = page.get_cropbox()
+        # The effective CropBox (within the MediaBox, both inherited from the
+        # page tree): PDFium's other box getters do not inherit.
+        box = page.get_bbox()
     finally:
         page.close()
     # Single-precision boxes: 4 decimals undo the noise, as pdfinfo's doubles would show them.

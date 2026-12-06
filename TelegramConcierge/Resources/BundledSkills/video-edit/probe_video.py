@@ -151,10 +151,11 @@ def contact_sheet(path: Path, duration: float, grid: str, out_dir: Path) -> dict
     fonts_dir = os.environ.get("BRIGLIA_FONTS_DIR", "")
     inter = os.path.join(fonts_dir, "Inter-Regular.ttf") if fonts_dir else ""
     if inter and Path(inter).is_file():
-        attempts.append((drawtext(inter), True))
-    attempts.append((drawtext(None), True))
-    attempts.append(("", False))
-    for ts_part, labelled in attempts:
+        attempts.append((drawtext(inter), "Inter (Briglia's fonts)"))
+    attempts.append((drawtext(None), "the fontconfig default"))
+    attempts.append(("", None))
+    for ts_part, label_font in attempts:
+        labelled = label_font is not None
         result = run([
             "ffmpeg", "-y", "-v", "error", "-i", str(path),
             "-vf", base.format(ts=ts_part),
@@ -168,6 +169,7 @@ def contact_sheet(path: Path, duration: float, grid: str, out_dir: Path) -> dict
                 "thumbnails": count,
                 "seconds_per_thumbnail": round(interval, 2),
                 "timestamps_burned_in": labelled,
+                "label_font": label_font,
                 "note": "Read left-to-right, top-to-bottom." + (
                     "" if labelled else
                     f" No timestamp labels (no drawtext font); thumbnail k covers ~[k*{interval:.2f}s, (k+1)*{interval:.2f}s)."

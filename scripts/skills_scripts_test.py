@@ -134,6 +134,26 @@ class World:
         return rc, so, se, calls
 
 
+def popen_between_attempts(w, script, args, signal_after=1.0):
+    """Starts `script` against an engine that keeps answering engine_installing
+    (polling every 3 s), sends SIGTERM during the pause after the first answer,
+    and returns (exit code, stdout, stderr, engine calls)."""
+    w.n += 1
+    log = os.path.join(w.tmp, f"log{w.n}")
+    env = dict(os.environ, BRIGLIA_BIN=w.fake, FAKE_LOG=log, FAKE_MODE="installing:1000", FAKE_PDF=w.pdf,
+               PATH=w.bin + os.pathsep + "/usr/bin:/bin", T_INSTALL_WAIT_SECONDS="60", T_INSTALL_POLL_SECONDS="3")
+    p = subprocess.Popen([w.py, "-c", RUN_MODULE, script] + args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    time.sleep(signal_after)
+    p.send_signal(signal.SIGTERM)
+    try:
+        so, se = p.communicate(timeout=30)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        so, se = p.communicate()
+    calls = [json.loads(l) for l in open(log)] if os.path.exists(log) else []
+    return p.returncode, so, se, calls
+
+
 def jload(s):
     try:
         return json.loads(s)
@@ -216,6 +236,15 @@ def render_pdf_tests(w):
     left = [n for n in os.listdir(os.path.dirname(out)) if n.startswith(".briglia-render-")]
     check("RP15", "SIGTERM is forwarded to the engine and the script exits 143", p.returncode == 143 and any(n.get("signal") == 15 for n in notes) and not left,
           (p.returncode, notes, left))
+    with open(out, "wb") as f:
+        f.write(b"OLD")
+    rc, so, se, calls = popen_between_attempts(w, rp, [html, out])
+    left = [n for n in os.listdir(os.path.dirname(out)) if n.startswith(".briglia-render-")]
+    check("RP18", "SIGTERM between attempts: no further attempt, previous PDF kept, no temporary file, exit 143",
+          rc == 143 and len(calls) == 1 and open(out, "rb").read() == b"OLD" and not left and jload(so).get("error") == "cancelled",
+          (rc, len(calls), so[-200:], left))
+    rc, so, se, calls = w.run(rp, [html, out], mode="installing:1000", wait=(1.0, 0.8), timeout=30)
+    check("RP19", "no attempt starts past the deadline (1 s wait, 0.8 s pause → 2 attempts)", rc == 1 and len(calls) == 2, (rc, len(calls)))
     check("RP16", "no stand-in engine on PATH was ever started", not os.path.exists(w.soffice_log), open(w.soffice_log).read() if os.path.exists(w.soffice_log) else "")
     rc, so, se, calls = w.run(rp, [html, out], env_extra={"BRIGLIA_BIN": "", "PATH": "/usr/bin:/bin"})
     check("RP17", "no Briglia anywhere → briglia_not_found", rc == 1 and jload(so).get("error") == "briglia_not_found", so)
@@ -243,6 +272,11 @@ def doc_tests(w):
         check(f"RD5-{skill}", "engine_installing wait bounded", rc == 1 and jload(so).get("error") == "engine_installing", so)
         rc, so, se, calls = w.run(rd, [doc, "--out-dir", out], mode="okbutnofile")
         check(f"RD6-{skill}", "'ok' without a PDF is a failure", rc == 1 and jload(so).get("error") in ("conversion_failed",), so)
+    for skill in ("docx",):
+        rd = os.path.join(SKILLS, skill, "render_doc_pages.py")
+        rc, so, se, calls = popen_between_attempts(w, rd, [os.path.join(w.tmp, f"t.{skill}"), "--out-dir", os.path.join(w.tmp, "sigqa")])
+        check("RD7", "render_doc_pages.py: SIGTERM between attempts → no further attempt, exit 143",
+              rc == 143 and len(calls) == 1 and jload(so).get("error") == "cancelled", (rc, len(calls), so[-200:]))
     oc = os.path.join(SKILLS, "xlsx", "office_convert.py")
     book = os.path.join(w.tmp, "b.xlsx")
     with open(book, "wb") as f:
@@ -253,6 +287,10 @@ def doc_tests(w):
     check("OC2", "office_convert: recalculation asks for xlsx", rc == 0 and calls and calls[0]["argv"][-1] == "xlsx", calls)
     rc, so, se, calls = w.run(oc, [book, os.path.join(w.tmp, "r.weird")])
     check("OC3", "office_convert: an unknown format is a bad_request before any run", rc == 2 and not calls, (so, calls))
+    rc, so, se, calls = popen_between_attempts(w, oc, [book, os.path.join(w.tmp, "sig.pdf")])
+    check("OC5", "office_convert: SIGTERM between attempts → no further attempt, exit 143", rc == 143 and len(calls) == 1, (rc, len(calls), so[-200:]))
+    rc, so, se, calls = w.run(oc, [book, os.path.join(w.tmp, "t2.pdf")], mode="installing:1000", wait=(1.0, 0.8), timeout=30)
+    check("OC6", "office_convert: no attempt past the deadline", rc == 1 and len(calls) == 2, (rc, len(calls)))
     rc, so, se, calls = w.run(oc, [book, os.path.join(w.tmp, "t.pdf")], mode="touch")
     check("OC4", "office_convert: Ubuntu Touch refusal passed through, no LibreOffice started", rc == 1 and jload(so).get("cause") == "not_on_this_platform"
           and not os.path.exists(w.soffice_log), so)
@@ -277,6 +315,25 @@ print(repr(audit_pdf.normalize("Ligature \ufb01 Café — 42, ÉTÉ!")))
 '''
 
 
+def upgrade_fixture_tests(w):
+    """An earlier release's Python environment (a real venv without pypdfium2,
+    as the legacy venv of v0.2.72 is) serving the scripts while the python
+    pack installs (§33.5 item 7)."""
+    old = os.path.join(w.tmp, "legacy-venv")
+    p = subprocess.run([w.py, "-m", "venv", "--without-pip", old], capture_output=True, text=True)
+    py = os.path.join(old, "bin", "python3")
+    if p.returncode != 0 or not os.path.exists(py):
+        check("SETUP-RR4", "a legacy-style venv", False, p.stderr[-300:])
+        return
+    for script, args in ((os.path.join(SKILLS, "pdf", "render_pdf_pages.py"), [w.pdf, "--out-dir", os.path.join(w.tmp, "lv")]),
+                         (os.path.join(SKILLS, "pdf", "audit_pdf.py"), [w.pdf]),
+                         (os.path.join(SKILLS, "docx", "render_doc_pages.py"), [w.pdf, "--out-dir", os.path.join(w.tmp, "lv2")])):
+        env = dict(os.environ, BRIGLIA_BIN=w.fake, FAKE_LOG=os.path.join(w.tmp, "lvlog"), FAKE_MODE="ok", FAKE_PDF=w.pdf, PATH="/usr/bin:/bin")
+        r = subprocess.run([py, script] + args, capture_output=True, text=True, env=env, timeout=60)
+        check(f"RR4-{os.path.basename(script)}", "an earlier release's venv: the 'still being set up' line, exit 1, no traceback",
+              r.returncode == 1 and "briglia-toolchain wait python" in r.stderr and "Traceback" not in r.stderr, (r.returncode, r.stderr[-300:]))
+
+
 def normalize_tests(w):
     p = subprocess.run([w.py, "-c", NORMALIZE, os.path.join(SKILLS, "pdf")], capture_output=True, text=True)
     check("RR3", "audit's normalize is unchanged (§2.4): ligatures folded, accents dropped, [a-z0-9] kept",
@@ -293,6 +350,7 @@ def main():
         doc_tests(w)
         renderer_tests(w)
         normalize_tests(w)
+        upgrade_fixture_tests(w)
     print(f"\n{TOTAL[0] - len(FAILS)}/{TOTAL[0]} skill-script checks passed")
     sys.exit(1 if FAILS else 0)
 

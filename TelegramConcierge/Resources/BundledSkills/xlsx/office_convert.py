@@ -22,10 +22,13 @@ from pathlib import Path
 # Office documents are converted by Briglia's own command, `__office-convert`:
 # it converts a copy of the input with a throw-away LibreOffice profile, a time
 # limit and its own cleanup, and installs LibreOffice on first use. This
-# script never starts LibreOffice itself.
+# script never starts LibreOffice itself. SIGTERM, SIGINT and SIGHUP are
+# passed to the running command (which stops its LibreOffice and cleans up);
+# no further attempt starts after a signal.
 
 INSTALL_WAIT_SECONDS = 100
 INSTALL_POLL_SECONDS = 5
+_office_state = {"stopped": None, "running": None}
 
 
 def briglia_command():
@@ -52,10 +55,18 @@ def last_json(text):
     return None
 
 
+def _office_signal(signum, _frame):
+    _office_state["stopped"] = signum
+    proc = _office_state["running"]
+    if proc is not None and proc.poll() is None:
+        proc.send_signal(signum)
+
+
 def office_convert(source, target, fmt):
-    """(exit code, answer) of `__office-convert`, re-asked every
-    INSTALL_POLL_SECONDS while it answers `engine_installing`, for at most
-    INSTALL_WAIT_SECONDS. Every other answer is final and passed through."""
+    """(exit code, answer) of `__office-convert`, asked again every
+    INSTALL_POLL_SECONDS while it answers `engine_installing`, never past
+    INSTALL_WAIT_SECONDS and never after a signal (exit 128 + signal)."""
+    import signal
     import subprocess
     import time
 
@@ -63,17 +74,31 @@ def office_convert(source, target, fmt):
     if binary is None:
         return 1, {"ok": False, "error": "briglia_not_found",
                    "detail": "run this script from a Briglia shell (BRIGLIA_BIN) or with briglia on PATH"}
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, _office_signal)
     deadline = time.monotonic() + INSTALL_WAIT_SECONDS
-    while True:
-        proc = subprocess.run([binary, "__office-convert", str(source), str(target), "--to", fmt],
-                              stdin=subprocess.DEVNULL, capture_output=True, text=True)
-        answer = last_json(proc.stdout) or {
+    code, answer = 1, {"ok": False, "error": "cancelled"}
+    while not _office_state["stopped"]:
+        proc = subprocess.Popen([binary, "__office-convert", str(source), str(target), "--to", fmt],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        _office_state["running"] = proc
+        out, err = proc.communicate()
+        _office_state["running"] = None
+        code = proc.returncode
+        answer = last_json(out) or {
             "ok": False, "error": "conversion_failed",
-            "detail": (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[-500:],
+            "detail": (err or out or f"exit {code}").strip()[-500:],
         }
-        if answer.get("error") != "engine_installing" or time.monotonic() >= deadline:
-            return proc.returncode, answer
-        time.sleep(INSTALL_POLL_SECONDS)
+        if answer.get("error") != "engine_installing" or _office_state["stopped"] \
+                or time.monotonic() + INSTALL_POLL_SECONDS > deadline:
+            break
+        pause_until = time.monotonic() + INSTALL_POLL_SECONDS
+        while not _office_state["stopped"] and time.monotonic() < pause_until:
+            time.sleep(0.1)
+    if _office_state["stopped"]:
+        sig = _office_state["stopped"]
+        return 128 + sig, {"ok": False, "error": "cancelled", "detail": f"stopped by signal {sig}"}
+    return code, answer
 # --- END briglia office conversion ---
 
 

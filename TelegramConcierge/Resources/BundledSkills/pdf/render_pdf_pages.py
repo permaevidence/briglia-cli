@@ -20,8 +20,9 @@ from pathlib import Path
 # --- BEGIN briglia page renderer (identical in pdf/render_pdf_pages.py, docx/ and pptx/render_doc_pages.py) ---
 # Pages are rendered with PDFium (pypdfium2, in Briglia's Python) the way
 # Poppler's pdftoppm rendered them before:
-# - the MediaBox, not the CropBox (the CropBox is set to the MediaBox in
-#   memory for the render and restored; the file is never written);
+# - the MediaBox, not the CropBox, inherited from the page tree like every
+#   page box (in memory only, the CropBox is widened so PDFium's effective box
+#   is the MediaBox; the file is never written);
 # - forms drawn (fields without appearance streams included);
 # - pixel size ceil(points x dpi / 72) in exact arithmetic (pypdfium2's own
 #   `scale` overshoots by one pixel at exact integers), rotation applied;
@@ -69,23 +70,36 @@ def page_file_name(number, page_count):
     return f"page-{number:0{len(str(max(1, page_count)))}d}.png"
 
 
+def _media_page(doc, index):
+    """Page `index` whose effective box is its MediaBox. PDFium's box getters
+    do not inherit from the page tree, but its effective box (CropBox within
+    MediaBox, both inherited) does: widening the CropBox in memory and loading
+    the page again leaves exactly the MediaBox."""
+    import pypdfium2.raw as raw
+
+    page = doc[index]
+    try:
+        raw.FPDFPage_SetCropBox(page.raw, -1e7, -1e7, 1e7, 1e7)
+    finally:
+        page.close()
+    return doc[index]
+
+
 def render_page(doc, index, dpi):
     """Returns a PIL RGB image of page `index` (0-based)."""
     import ctypes
     import pypdfium2.raw as raw
     from PIL import Image
 
-    page = doc[index]
+    page = _media_page(doc, index)
     try:
-        media = page.get_mediabox()
-        crop = page.get_cropbox()
+        box = page.get_bbox()
         rotation = page.get_rotation()
-        width_pt = media[2] - media[0]
-        height_pt = media[3] - media[1]
+        width_pt = box[2] - box[0]
+        height_pt = box[3] - box[1]
         if rotation in (90, 270):
             width_pt, height_pt = height_pt, width_pt
         width, height = _exact_pixels(width_pt, dpi), _exact_pixels(height_pt, dpi)
-        page.set_cropbox(*media)
         bitmap = raw.FPDFBitmap_Create(width, height, 0)
         if not bitmap:
             raise PageRenderError(f"page {index + 1}: cannot allocate a {width}x{height} image")
@@ -100,7 +114,6 @@ def render_page(doc, index, dpi):
             return Image.frombuffer("RGBX", (width, height), data, "raw", "BGRX", stride, 1).convert("RGB")
         finally:
             raw.FPDFBitmap_Destroy(bitmap)
-            page.set_cropbox(*crop)
     finally:
         page.close()
 

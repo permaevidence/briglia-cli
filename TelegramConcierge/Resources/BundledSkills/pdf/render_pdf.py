@@ -169,13 +169,20 @@ def main() -> int:
     temporary = pdf.parent / f".briglia-render-{os.getpid()}-{uuid.uuid4().hex[:12]}.pdf"
     deadline = time.monotonic() + INSTALL_WAIT_SECONDS
     try:
-        while True:
+        answer = {"ok": False, "error": "cancelled", "_exit": 1}
+        while not _stopped:
             answer = html_pdf(binary, html, temporary, args.paper)
-            if answer.get("error") != "engine_installing" or time.monotonic() >= deadline or _stopped:
+            # Another attempt only while installing, never past the deadline,
+            # never after a cancellation (checked again after the pause).
+            if answer.get("error") != "engine_installing" or _stopped or time.monotonic() + INSTALL_POLL_SECONDS > deadline:
                 break
-            time.sleep(INSTALL_POLL_SECONDS)
+            pause_until = time.monotonic() + INSTALL_POLL_SECONDS
+            while not _stopped and time.monotonic() < pause_until:
+                time.sleep(0.1)
         code = answer.pop("_exit", 1)
-        if _stopped and not answer.get("ok"):
+        if _stopped:
+            # A cancelled run publishes nothing, even a finished print.
+            answer = {"ok": False, "error": "cancelled", "detail": f"stopped by signal {_stopped}"}
             code = 128 + _stopped
         if answer.get("ok") and temporary.is_file():
             try:

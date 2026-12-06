@@ -109,6 +109,40 @@ def stream(content, extra=b""):
 FONT = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
 
 
+def icc_linear_srgb():
+    """A valid ICC v2 RGB display profile: sRGB primaries (D50-adapted) with a
+    LINEAR tone curve (gamma 1.0). A renderer that applies it shows a 0.5 grey
+    as sRGB ≈ 188; one that ignores it (DeviceRGB fallback) shows 128."""
+    def s15(v):
+        return struct.pack(">i", int(round(v * 65536)))
+
+    def xyz(x, y, z):
+        return b"XYZ " + b"\0" * 4 + s15(x) + s15(y) + s15(z)
+
+    curv = b"curv" + b"\0" * 4 + struct.pack(">I", 1) + struct.pack(">H", 0x0100) + b"\0\0"
+    text = b"Briglia linear sRGB"
+    desc = (b"desc" + b"\0" * 4 + struct.pack(">I", len(text) + 1) + text + b"\0" + struct.pack(">II", 0, 0)
+            + struct.pack(">HB", 0, 0) + b"\0" * 67)
+    cprt = b"text" + b"\0" * 4 + b"public domain\0"
+    tags = [(b"desc", desc), (b"wtpt", xyz(0.9642, 1.0, 0.8249)), (b"rXYZ", xyz(0.4361, 0.2225, 0.0139)),
+            (b"gXYZ", xyz(0.3851, 0.7169, 0.0971)), (b"bXYZ", xyz(0.1431, 0.0606, 0.7141)),
+            (b"rTRC", curv), (b"gTRC", curv), (b"bTRC", curv), (b"cprt", cprt)]
+    table_len = 4 + 12 * len(tags)
+    offset = 128 + table_len
+    body, table = b"", struct.pack(">I", len(tags))
+    for sig, data in tags:
+        while (offset + len(body)) % 4:
+            body += b"\0"
+        table += sig + struct.pack(">II", offset + len(body), len(data))
+        body += data
+    size = 128 + len(table) + len(body)
+    header = (struct.pack(">I", size) + b"\0" * 4 + struct.pack(">I", 0x02100000) + b"mntrRGB XYZ "
+              + struct.pack(">6H", 2026, 12, 6, 0, 0, 0) + b"acsp" + b"APPL" + b"\0" * 4 + b"\0" * 4 + b"\0" * 4
+              + b"\0" * 8 + b"\0" * 4 + s15(0.9642) + s15(1.0) + s15(0.8249) + b"\0" * 4)
+    header += b"\0" * (128 - len(header))
+    return header + table + body
+
+
 def doc(pages, catalog_extra=b"", header=b"1.7", font_objs=None, extra_objs=None, **kw):
     """pages: list of (page_dict_extra, content_bytes). Returns PDF bytes.
     Object layout: 1 catalog, 2 pages, 3 font F1, 4.. extra objects, then page/content pairs."""
@@ -150,6 +184,44 @@ def boxes_content(boxes, sentinel=b"SENTINEL 7731"):
     return c
 
 
+def compressed_root_pdf():
+    """Header 1.7; the catalog (/Version /2.0) lives in an object stream that
+    an xref stream (FlateDecode, PNG Up predictor) indexes."""
+    import zlib
+    content = boxes_content([], sentinel=b"COMPRESSED ROOT")
+    objs = {2: b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            3: b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+            4: FONT}
+    b = bytearray(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n")
+    offs = {}
+    for n in (2, 3, 4):
+        offs[n] = len(b)
+        b += f"{n} 0 obj\n".encode() + objs[n] + b"\nendobj\n"
+    offs[5] = len(b)
+    b += b"5 0 obj\n<< /Length " + str(len(content)).encode() + b" >>\nstream\n" + content + b"\nendstream\nendobj\n"
+    catalog = b"<< /Type /Catalog /Version /2.0 /Pages 2 0 R >>"
+    header = b"1 0 "
+    packed = zlib.compress(header + catalog)
+    offs[6] = len(b)
+    b += (b"6 0 obj\n<< /Type /ObjStm /N 1 /First " + str(len(header)).encode() + b" /Filter /FlateDecode /Length "
+          + str(len(packed)).encode() + b" >>\nstream\n" + packed + b"\nendstream\nendobj\n")
+    xref_at = len(b)
+    rows = [bytes([0, 0, 0, 0, 0, 255, 255])]                      # object 0: free
+    rows.append(bytes([2]) + (6).to_bytes(4, "big") + (0).to_bytes(2, "big"))   # object 1: in object stream 6, index 0
+    for n in (2, 3, 4, 5, 6):
+        rows.append(bytes([1]) + offs[n].to_bytes(4, "big") + (0).to_bytes(2, "big"))
+    rows.append(bytes([1]) + xref_at.to_bytes(4, "big") + (0).to_bytes(2, "big"))  # object 7: this xref stream
+    raw, prev = b"", bytes(7)
+    for row in rows:                                                # PNG "Up" predictor
+        raw += b"\x02" + bytes((row[i] - prev[i]) & 255 for i in range(7))
+        prev = row
+    data = zlib.compress(raw)
+    b += (b"7 0 obj\n<< /Type /XRef /Size 8 /W [1 4 2] /Root 1 0 R /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 7 >> /Length "
+          + str(len(data)).encode() + b" >>\nstream\n" + data + b"\nendstream\nendobj\n")
+    b += f"startxref\n{xref_at}\n%%EOF\n".encode()
+    return bytes(b)
+
+
 def ceil_px(points, dpi=150):
     from fractions import Fraction
     import math
@@ -187,21 +259,24 @@ def fixtures():
     F.append(("k10_catalog_version.pdf", doc([(letter, boxes_content(BOXES))], catalog_extra=b" /Version /2.0"),
               dict(base, pdf_version="2.0")))
     # 12 pages (pdftoppm pads names to two digits) and 300 pages.
-    pages12 = [(letter, boxes_content([], sentinel=f"PAGE {i} OF 12".encode())) for i in range(1, 13)]
-    F.append(("k11_twelve_pages.pdf", doc(pages12), dict(base, pages=12, boxes=[], text=["PAGE 1 OF 12"])))
+    # Page identity: page n carries a black square at x = 40·n (the subset check reads it back).
+    pages12 = [(letter, boxes_content([(40 * i, 700, 20, 20, (0, 0, 0))], sentinel=f"PAGE {i} OF 12".encode())) for i in range(1, 13)]
+    F.append(("k11_twelve_pages.pdf", doc(pages12), dict(base, pages=12, boxes=[(40, 700, 20, 20, (0, 0, 0))], text=["PAGE 1 OF 12"])))
     pages300 = [(letter, boxes_content([], sentinel=f"P{i}".encode())) for i in range(1, 301)]
     F.append(("k12_300_pages.pdf", doc(pages300), dict(base, pages=300, boxes=[], text=["P1"])))
     # A4.
     a4 = dict(base, mediabox=(0, 0, 595.276, 841.89), size_150=(1241, 1754), page_size="595.276 x 841.89 pts (A4)", boxes=[])
     F.append(("k13_a4.pdf", doc([(b"/MediaBox [0 0 595.276 841.89]", boxes_content([]))]), a4))
     # CMYK and ICC-based colour boxes (expected sRGB values).
-    icc = (b"<< /N 3 /Alternate /DeviceRGB /Length %LEN% >>", b"")  # alternate only: PDFium falls back to DeviceRGB
+    icc = (b"<< /N 3 /Alternate /DeviceRGB /Length %LEN% >>", icc_linear_srgb())
     cmyk = (b"0 1 1 0 k 50 600 100 100 re f\n"
-            b"/CS0 cs 0 0 1 sc 200 600 100 100 re f\n")
+            b"/CS0 cs 0 0 1 sc 200 600 100 100 re f\n"
+            b"/CS0 cs 0.5 0.5 0.5 sc 350 600 100 100 re f\n")
     # 0/100/100/0 CMYK is the conventional process red, sRGB ≈ (237, 28, 36) through a press profile; a naive
     # 1-C/1-M/1-Y conversion (as Poppler without a profile) gives (255, 0, 0), ΔE2000 ≈ 5 away (a listed
     # difference in the comparison report, not a failure of the new renderer).
-    t = dict(base, boxes=[(50, 600, 100, 100, (237, 28, 36)), (200, 600, 100, 100, (0, 0, 255))], text=[])
+    t = dict(base, boxes=[(50, 600, 100, 100, (237, 28, 36)), (200, 600, 100, 100, (0, 0, 255)),
+                          (350, 600, 100, 100, (188, 188, 188))], text=[])
     pdf = doc([(letter + b" /Resources << /ColorSpace << /CS0 [/ICCBased 4 0 R] >> >>", cmyk)], extra_objs=[icc])
     # The page dict above repeats /Resources; rebuild with one merged resource dictionary instead.
     pdf = pdf.replace(b" /Resources << /ColorSpace << /CS0 [/ICCBased 4 0 R] >> >> /Resources << /Font << ",
@@ -221,6 +296,23 @@ def fixtures():
     # Arabic comes back in display order from some extractors: its truth is the letters, not their order.
     t = dict(base, boxes=[], text=["\u4e2d\u6587"], letters=["\u0645", "\u0631"])
     F.append(("k15_cjk_arabic.pdf", doc([(letter, content)], font_objs={b"F1": FONT, b"F2": cid}, extra_objs=[(b"<< /Length %LEN% >>", cmap)]), t))
+    # Ink bounds: only boxes, so the union of everything drawn is known exactly.
+    ink = [(100, 100, 200, 150, (0, 0, 0)), (350, 500, 100, 200, (0, 0, 0))]
+    F.append(("k22_ink_bounds.pdf", doc([(letter, boxes_content(ink, sentinel=None))]),
+              dict(base, boxes=ink, text=[], ink=(100, 100, 450, 700))))
+    # A catalog inside a compressed object stream, found through an xref stream.
+    F.append(("k23_compressed_root.pdf", compressed_root_pdf(), dict(base, boxes=[], text=[], pdf_version="2.0")))
+    # An unused catalog with a higher /Version (not the trailer's /Root): the header's version stands.
+    stray = b"<< /Type /Catalog /Version /2.0 /Pages 2 0 R >>"
+    F.append(("k24_unused_catalog.pdf", doc([(letter, boxes_content(BOXES))], extra_objs=[stray]), dict(base, pdf_version="1.7")))
+    # Boxes inherited from the page tree (no box on the page itself).
+    inh = doc([(b"", boxes_content([], sentinel=b"INHERITED"))]).replace(b"<< /Type /Pages /Kids", b"<< /Type /Pages /MediaBox [0 0 300 400] /Kids")
+    F.append(("k25_inherited_mediabox.pdf", inh, dict(base, mediabox=(0, 0, 300, 400), size_150=(625, 834), page_size="300 x 400 pts",
+                                                       boxes=[], text=["INHERITED"])))
+    inh2 = doc([(b"", boxes_content([], sentinel=b"INHERITED"))]).replace(
+        b"<< /Type /Pages /Kids", b"<< /Type /Pages /MediaBox [0 0 300 400] /CropBox [10 20 210 320] /Kids")
+    F.append(("k26_inherited_cropbox.pdf", inh2, dict(base, mediabox=(0, 0, 300, 400), size_150=(625, 834), page_size="200 x 300 pts",
+                                                      boxes=[], text=[])))
     # Encrypted: owner password only (opens and renders), and a user password (refused).
     F.append(("k16_owner_password.pdf", doc([(letter, boxes_content(BOXES))], enc=Encryption()), dict(base)))
     F.append(("k17_user_password.pdf", doc([(letter, boxes_content(BOXES))], enc=Encryption(user=b"user-7731")),

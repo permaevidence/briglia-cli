@@ -26,8 +26,9 @@ from pathlib import Path
 # --- BEGIN briglia page renderer (identical in pdf/render_pdf_pages.py, docx/ and pptx/render_doc_pages.py) ---
 # Pages are rendered with PDFium (pypdfium2, in Briglia's Python) the way
 # Poppler's pdftoppm rendered them before:
-# - the MediaBox, not the CropBox (the CropBox is set to the MediaBox in
-#   memory for the render and restored; the file is never written);
+# - the MediaBox, not the CropBox, inherited from the page tree like every
+#   page box (in memory only, the CropBox is widened so PDFium's effective box
+#   is the MediaBox; the file is never written);
 # - forms drawn (fields without appearance streams included);
 # - pixel size ceil(points x dpi / 72) in exact arithmetic (pypdfium2's own
 #   `scale` overshoots by one pixel at exact integers), rotation applied;
@@ -75,23 +76,36 @@ def page_file_name(number, page_count):
     return f"page-{number:0{len(str(max(1, page_count)))}d}.png"
 
 
+def _media_page(doc, index):
+    """Page `index` whose effective box is its MediaBox. PDFium's box getters
+    do not inherit from the page tree, but its effective box (CropBox within
+    MediaBox, both inherited) does: widening the CropBox in memory and loading
+    the page again leaves exactly the MediaBox."""
+    import pypdfium2.raw as raw
+
+    page = doc[index]
+    try:
+        raw.FPDFPage_SetCropBox(page.raw, -1e7, -1e7, 1e7, 1e7)
+    finally:
+        page.close()
+    return doc[index]
+
+
 def render_page(doc, index, dpi):
     """Returns a PIL RGB image of page `index` (0-based)."""
     import ctypes
     import pypdfium2.raw as raw
     from PIL import Image
 
-    page = doc[index]
+    page = _media_page(doc, index)
     try:
-        media = page.get_mediabox()
-        crop = page.get_cropbox()
+        box = page.get_bbox()
         rotation = page.get_rotation()
-        width_pt = media[2] - media[0]
-        height_pt = media[3] - media[1]
+        width_pt = box[2] - box[0]
+        height_pt = box[3] - box[1]
         if rotation in (90, 270):
             width_pt, height_pt = height_pt, width_pt
         width, height = _exact_pixels(width_pt, dpi), _exact_pixels(height_pt, dpi)
-        page.set_cropbox(*media)
         bitmap = raw.FPDFBitmap_Create(width, height, 0)
         if not bitmap:
             raise PageRenderError(f"page {index + 1}: cannot allocate a {width}x{height} image")
@@ -106,7 +120,6 @@ def render_page(doc, index, dpi):
             return Image.frombuffer("RGBX", (width, height), data, "raw", "BGRX", stride, 1).convert("RGB")
         finally:
             raw.FPDFBitmap_Destroy(bitmap)
-            page.set_cropbox(*crop)
     finally:
         page.close()
 
@@ -188,10 +201,13 @@ def build_contact_sheet(pages, out_dir, cols):
 # Office documents are converted by Briglia's own command, `__office-convert`:
 # it converts a copy of the input with a throw-away LibreOffice profile, a time
 # limit and its own cleanup, and installs LibreOffice on first use. This
-# script never starts LibreOffice itself.
+# script never starts LibreOffice itself. SIGTERM, SIGINT and SIGHUP are
+# passed to the running command (which stops its LibreOffice and cleans up);
+# no further attempt starts after a signal.
 
 INSTALL_WAIT_SECONDS = 100
 INSTALL_POLL_SECONDS = 5
+_office_state = {"stopped": None, "running": None}
 
 
 def briglia_command():
@@ -218,10 +234,18 @@ def last_json(text):
     return None
 
 
+def _office_signal(signum, _frame):
+    _office_state["stopped"] = signum
+    proc = _office_state["running"]
+    if proc is not None and proc.poll() is None:
+        proc.send_signal(signum)
+
+
 def office_convert(source, target, fmt):
-    """(exit code, answer) of `__office-convert`, re-asked every
-    INSTALL_POLL_SECONDS while it answers `engine_installing`, for at most
-    INSTALL_WAIT_SECONDS. Every other answer is final and passed through."""
+    """(exit code, answer) of `__office-convert`, asked again every
+    INSTALL_POLL_SECONDS while it answers `engine_installing`, never past
+    INSTALL_WAIT_SECONDS and never after a signal (exit 128 + signal)."""
+    import signal
     import subprocess
     import time
 
@@ -229,17 +253,31 @@ def office_convert(source, target, fmt):
     if binary is None:
         return 1, {"ok": False, "error": "briglia_not_found",
                    "detail": "run this script from a Briglia shell (BRIGLIA_BIN) or with briglia on PATH"}
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, _office_signal)
     deadline = time.monotonic() + INSTALL_WAIT_SECONDS
-    while True:
-        proc = subprocess.run([binary, "__office-convert", str(source), str(target), "--to", fmt],
-                              stdin=subprocess.DEVNULL, capture_output=True, text=True)
-        answer = last_json(proc.stdout) or {
+    code, answer = 1, {"ok": False, "error": "cancelled"}
+    while not _office_state["stopped"]:
+        proc = subprocess.Popen([binary, "__office-convert", str(source), str(target), "--to", fmt],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        _office_state["running"] = proc
+        out, err = proc.communicate()
+        _office_state["running"] = None
+        code = proc.returncode
+        answer = last_json(out) or {
             "ok": False, "error": "conversion_failed",
-            "detail": (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[-500:],
+            "detail": (err or out or f"exit {code}").strip()[-500:],
         }
-        if answer.get("error") != "engine_installing" or time.monotonic() >= deadline:
-            return proc.returncode, answer
-        time.sleep(INSTALL_POLL_SECONDS)
+        if answer.get("error") != "engine_installing" or _office_state["stopped"] \
+                or time.monotonic() + INSTALL_POLL_SECONDS > deadline:
+            break
+        pause_until = time.monotonic() + INSTALL_POLL_SECONDS
+        while not _office_state["stopped"] and time.monotonic() < pause_until:
+            time.sleep(0.1)
+    if _office_state["stopped"]:
+        sig = _office_state["stopped"]
+        return 128 + sig, {"ok": False, "error": "cancelled", "detail": f"stopped by signal {sig}"}
+    return code, answer
 # --- END briglia office conversion ---
 
 

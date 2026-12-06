@@ -92,9 +92,11 @@ from PIL import Image
 img = Image.open(sys.argv[1]).convert("RGB")
 pts = json.loads(sys.argv[2])
 out = {"size": list(img.size), "pixels": [list(img.getpixel((x, y))) for x, y in pts]}
-if len(sys.argv) > 3:
+if len(sys.argv) > 3 and sys.argv[3]:
     x0, y0, x1, y1 = json.loads(sys.argv[3])
     out["blue"] = sum(1 for x in range(x0, x1) for y in range(y0, y1) if (lambda p: p[2] > 150 and p[0] < 120 and p[1] < 120)(img.getpixel((x, y))))
+g = img.convert("L").point(lambda v: 255 if v < 200 else 0)
+out["ink"] = list(g.getbbox()) if g.getbbox() else None
 print(json.dumps(out))
 '''
 
@@ -143,7 +145,7 @@ def pdf_group(a, work):
             cx, cy = x + w / 2, y + h / 2
             pts.append((int((cx - x0) * dpi / 72), int(H - (cy - y0) * dpi / 72)))
         form = truth.get("form_pixels")
-        extra = []
+        extra = [""]
         if form:
             fx0, fy0, fx1, fy1 = form
             extra = [json.dumps([int(fx0 * dpi / 72), int(H - fy1 * dpi / 72), int(fx1 * dpi / 72), int(H - fy0 * dpi / 72)])]
@@ -155,6 +157,14 @@ def pdf_group(a, work):
             check(g, f"{name}: box {box[4]} at its known place (ΔE2000 {d:.2f} ≤ 3)", d <= 3, px)
         if form:
             check(g, f"{name}: the form value is drawn (forms initialised)", info.get("blue", 0) > 300, info.get("blue"))
+        if truth.get("ink"):
+            ix0, iy0, ix1, iy1 = truth["ink"]
+            want = (round((ix0 - x0) * dpi / 72), round(H - (iy1 - y0) * dpi / 72), round((ix1 - x0) * dpi / 72), round(H - (iy0 - y0) * dpi / 72))
+            got = info.get("ink") or (0, 0, 0, 0)
+            inter = max(0, min(want[2], got[2]) - max(want[0], got[0])) * max(0, min(want[3], got[3]) - max(want[1], got[1]))
+            union = (want[2] - want[0]) * (want[3] - want[1]) + (got[2] - got[0]) * (got[3] - got[1]) - inter
+            iou = inter / union if union else 0
+            check(g, f"{name}: ink bounding box IoU {iou:.3f} ≥ 0.95", iou >= 0.95, (want, got))
         rc, so, se = run([a.python, audit_script, path])
         try:
             rep = json.loads(so)
@@ -175,6 +185,15 @@ def pdf_group(a, work):
     os.makedirs(sub, exist_ok=True)
     rc, so, se = run([a.python, pages_script, os.path.join(fix, "k11_twelve_pages.pdf"), "--out-dir", sub, "--first-page", "3", "--last-page", "4", "--dpi", "36"])
     check(g, "subset 3–4 of 12 → page-03.png, page-04.png", rc == 0 and sorted(os.listdir(sub)) == ["page-03.png", "page-04.png"], sorted(os.listdir(sub)))
+    # Page identity: page n's square sits at x = 40·n pt (rendered at 36 dpi: px = pt / 2).
+    for n in (3, 4):
+        f = os.path.join(sub, f"page-{n:02d}.png")
+        if os.path.isfile(f):
+            pts = [(40 * k // 2 + 5, (792 - 710) // 2) for k in (3, 4)]
+            rc2, so2, se2 = run([a.python, "-c", PIXELS, f, json.dumps(pts)])
+            px = json.loads(so2)["pixels"] if rc2 == 0 else [[255] * 3] * 2
+            dark = [sum(p) < 150 for p in px]
+            check(g, f"page identity: page-{n:02d}.png is page {n}", dark == [n == 3, n == 4], px)
     big = os.path.join(work, "pdf-out", "last")
     os.makedirs(big, exist_ok=True)
     rc, so, se = run([a.python, pages_script, os.path.join(fix, "k12_300_pages.pdf"), "--out-dir", big, "--first-page", "300", "--dpi", "24"])
@@ -339,8 +358,8 @@ def pandoc_group(a, work, env):
 
 def media_group(a, work, env):
     g = "media"
-    if not (a.ffmpeg and a.ffprobe and os.path.isfile(a.ffmpeg)):
-        check(g, "SKIPPED: no ffmpeg given", False)
+    if not (a.ffmpeg and a.ffprobe and os.path.isfile(a.ffmpeg) and a.fonts_dir and os.path.isdir(a.fonts_dir)):
+        check(g, "SKIPPED: the media group needs --ffmpeg, --ffprobe and --fonts-dir", False)
         return "skipped"
     d = os.path.join(work, "media")
     os.makedirs(d, exist_ok=True)
@@ -369,7 +388,13 @@ def media_group(a, work, env):
     blob = json.dumps(rep)
     check(g, "probe: h264 320x240 and aac 48000 Hz 2 channels", all(s in blob for s in ("h264", "320", "240", "aac", "48000")), blob[:300])
     rc, so, se = run([a.python, probe, clip, "--sheet", "2x2", "--out-dir", os.path.join(d, "qa")], env=menv)
-    check(g, "probe: contact sheet with labels", rc == 0 and "No timestamp labels" not in so and os.path.isdir(os.path.join(d, "qa")), (so[-300:], se[-200:]))
+    try:
+        sheet = json.loads(so).get("contact_sheet", {})
+    except ValueError:
+        sheet = {}
+    check(g, "probe: contact sheet written, labelled with Briglia's Inter",
+          rc == 0 and "error" not in sheet and os.path.isfile(sheet.get("image", "")) and sheet.get("timestamps_burned_in") is True
+          and sheet.get("label_font", "").startswith("Inter"), sheet or so[-300:])
     if a.fonts_dir:
         srt = os.path.join(d, "s.srt")
         with open(srt, "w") as f:
@@ -393,9 +418,12 @@ print(sum(1 for y in range(h // 2, h) for x in range(w) if d.getpixel((x, y)) > 
         check(g, "subtitles burned in with Briglia's fonts (pixels change in the lower half only)", rc == 0 and low > 200 and high < low / 10, (se[-200:], low, high))
         dt = os.path.join(d, "drawtext.png")
         rc, so, se = run([a.ffmpeg, "-y", "-v", "error", "-ss", "1", "-i", clip, "-vf",
-                          f"drawtext=fontfile={a.fonts_dir}/Inter-Regular.ttf:text='DRAW 7731':fontsize=40:fontcolor=white:x=10:y=10",
+                          f"drawtext=fontfile={a.fonts_dir}/Inter-Regular.ttf:text='DRAW 7731':fontsize=40:fontcolor=white:x=10:y=150",
                           "-frames:v", "1", dt], env=menv)
-        check(g, "drawtext with $BRIGLIA_FONTS_DIR/Inter-Regular.ttf", rc == 0 and os.path.isfile(dt), se[-200:])
+        rc4, so4, se4 = run([a.python, "-c", diff, dt, frame_plain])
+        low4, high4 = (int(v) for v in so4.split()) if rc4 == 0 else (0, 0)
+        check(g, "drawtext with $BRIGLIA_FONTS_DIR/Inter-Regular.ttf draws the text where asked (lower half only)",
+              rc == 0 and low4 > 200 and high4 < low4 / 10, (se[-200:], low4, high4))
     return "ran"
 
 
