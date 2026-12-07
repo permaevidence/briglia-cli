@@ -3916,11 +3916,16 @@ def _section_integrated():
         # through Briglia's Node environment. None of those runs may leave a
         # compile cache: none under the data root (Node would create it with
         # the default umask), none new in the temp folder.
-        node_v = os.path.join(data_root, "runtime", "node", "v")
-        private_nodes = [v for v in (os.listdir(node_v) if os.path.isdir(node_v) else [])
-                         if os.path.isfile(os.path.join(node_v, v, "bin", "node"))]
-        check("node: the poller phases installed and ran Briglia's private Node (node and npm through Briglia's environment)",
-              bool(private_nodes), f"{node_v}: {private_nodes}")
+        # The selection is recorded only after Briglia ran `node --version` and
+        # `npm --version` (its private copy's probe, or a user's Node ≥ the pin)
+        # through its Node environment.
+        try:
+            with open(os.path.join(data_root, "runtime", "selected.json")) as f:
+                node_sel = (json.load(f).get("components", {}).get("node", {}) or {}).get("selection") or {}
+        except (OSError, ValueError):
+            node_sel = {}
+        check("node: the poller phases selected Briglia's Node by running node and npm through Briglia's environment",
+              node_sel.get("providerClass") in ("private-exact", "shared-accepted"), f"selection={node_sel}")
         new_tmp = [c for c in node_tmp_caches if os.path.exists(c) and c not in node_tmp_before]
         data_cache = os.path.join(data_root, "cache", "node-compile-cache")
         check("node: Briglia's Node runs wrote no compile cache (none under the data root, none new in the temp folder)",
