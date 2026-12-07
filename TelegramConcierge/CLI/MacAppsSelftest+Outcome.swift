@@ -237,6 +237,24 @@ extension MacAppsHarness {
             sem.wait()
             let afterExec = MacAppStatus.doctorLines().joined(separator: "\n")
             let fileGone = !FileManager.default.fileExists(atPath: MacAppInstallOwner.memoryFile.path)
+            // M6a §34.7 item 2 (kept through the M6c merge): doctor names an
+            // installed LibreOffice once, in the Office conversion line.
+            for app in [MacAppID.chrome, .libreoffice] {
+                let r = MacAppReceipt(app: app.rawValue, path: "/Users/x/Applications/\(app.rawValue).app", version: "1.0", cdhash: "00",
+                                      source: "test", imageIdentifier: nil, installedAt: Date())
+                try PrivateStorage.ensureDirectory(MacAppInstallRef.receipt(app).deletingLastPathComponent())
+                try JSONEncoder().encode(r).write(to: MacAppInstallRef.receipt(app))
+            }
+            let loName = MacAppSpec.compiled(.libreoffice).displayName, chName = MacAppSpec.compiled(.chrome).displayName
+            PackStatusHooks.unregister(OfficeStatus.hookId)
+            let noHook = MacAppStatus.doctorLines().joined(separator: "\n")
+            OfficeStatus.register()
+            let withHook = MacAppStatus.doctorLines().joined(separator: "\n")
+            PackStatusHooks.unregister(OfficeStatus.hookId)
+            for app in [MacAppID.chrome, .libreoffice] { try? FileManager.default.removeItem(at: MacAppInstallRef.receipt(app)) }
+            check("MO51", "doctor: with the Office conversion line registered, the LibreOffice receipt line is left out (one LibreOffice line); Chrome's stays",
+                  noHook.contains("\(loName) 1.0: installed by Briglia") && !withHook.contains("\(loName) 1.0: installed by Briglia")
+                  && withHook.contains("\(chName) 1.0: installed by Briglia"), "\(noHook) || \(withHook)")
             check("MO48", "status and doctor: after `/restart` (same pid) the new assistant drops the previous owner's published cooldowns",
                   fileGone && !afterExec.contains("the installer could not start"), afterExec)
             try? FileManager.default.removeItem(at: MacAppInstallOwner.memoryFile)

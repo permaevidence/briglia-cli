@@ -309,6 +309,8 @@ MUTATIONS = [
      [("        if a != nil { Self.takeOwnership() }", "        if a != nil { }")]),
     ("P765", "F2: a cleanup failure on a verified app is silent", "MO49", "install outcome manual", OUTCOME,
      [("            do { try PackFS.unlinkFile(legacy) } catch { failures.append(\"refused: \\(error)\") }", "            try? PackFS.unlinkFile(legacy)")]),
+    ("P649", "doctor names an installed LibreOffice twice (receipt line kept beside Office conversion)", "MO51", "install outcome memory", STATUS,
+     [("            if app == .libreoffice && officeHook { continue }\n", "")]),
     ("P766", "F2: a stale refusal is reported although a verified app is present", "MO49", "install outcome manual", STATUS,
      [("    static func verifiedPresent(_ app: MacAppID) -> Bool { MacAppDetector.cached(app).selected != nil }",
        "    static func verifiedPresent(_ app: MacAppID) -> Bool { false }")]),
