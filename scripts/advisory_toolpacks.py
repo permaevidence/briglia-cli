@@ -23,6 +23,7 @@ the gate exits 2, the watch reports a health problem; never "clear".
 """
 import hashlib
 import html
+import http.client
 import json
 import re
 import urllib.error
@@ -73,8 +74,10 @@ def fetch(url, limit=MAX_PAGE, timeout=60, retries=2):
             last = f"HTTP {e.code}"
             if e.code < 500 and e.code != 429:
                 break
-        except (urllib.error.URLError, OSError) as e:
-            last = f"{type(e).__name__}: {e}"
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+            # http.client.IncompleteRead: a chunked answer cut off mid-transfer
+            # is a feed failure like any other (round-3 review 1).
+            last = f"{type(e).__name__}: {str(e)[:200]}"
     raise FeedError(f"{url}: {last}")
 
 

@@ -146,6 +146,30 @@ def checks(path):
           fails(t.check_length, "u", "162041", None, cut.encode()) and fails(t.check_length, "u", "x", None, b"a")
           and t.check_length("u", str(len(TDF.encode())), None, TDF.encode()) is None
           and t.check_length("u", "5", "gzip", b"longer than five") is None and t.check_length("u", None, None, b"z") is None)
+    import http.server
+    import threading
+
+    class Cut(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(b"5\r\nhello\r\n3e8\r\npartial")
+            self.wfile.flush()
+            self.close_connection = True
+
+        def log_message(self, *a):
+            pass
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Cut)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        cut_err = fails(t.fetch, f"http://127.0.0.1:{srv.server_address[1]}/x", t.MAX_PAGE, 10, 0)
+    finally:
+        srv.shutdown()
+    check("fetch: a chunked answer cut off mid-transfer is a FeedError, never an escaping IncompleteRead (round-3 review 1)", cut_err)
     mut = TDF.replace("Stack-buffer-overflow in locale key construction", "Stack overflow in locale keys")
     mut = mut.replace("LibreOffice 26.8.0.0.alpha0+</p>", "</p>")
     unk = t.libreoffice_blockers("26.8.3.1", t.libreoffice_page(mut.encode()), series)[1]
@@ -207,6 +231,8 @@ BREAKS = [
      "            elif True:"),
     ("P644 a short read against Content-Length accepted", "    if n != len(raw):", "    if False:"),
     ("P645 a cut-off TDF page parsed", '        raise FeedError("LibreOffice advisories: incomplete page (no closing </html>)")', "        pass"),
+    ("P647 an interrupted HTTP read escapes fetch", "        except (urllib.error.URLError, OSError, http.client.HTTPException) as e:",
+     "        except (urllib.error.URLError, OSError) as e:"),
     ("P610 Feeds failure cached as clear", '''        if st == "failed":
             raise v''', '''        if st == "failed":
             return {}'''),

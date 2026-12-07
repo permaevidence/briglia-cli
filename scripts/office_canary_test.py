@@ -205,6 +205,35 @@ def ooxml_documents(d, base, tag, python):
     return out
 
 
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def selected_member(briglia, store, pack, command):
+    """The member behind `command` in the generation production selects for
+    `pack` (asked of `briglia toolchain status --json`, the product's own
+    selector), or (None, why). A retired or repaired generation left on disk
+    is never used (round-3 review 3)."""
+    r = subprocess.run([briglia, "toolchain", "status", "--json"], capture_output=True, text=True, timeout=120,
+                       env=dict(os.environ, XDG_DATA_HOME=store))
+    try:
+        st = next(p for p in json.loads(r.stdout)["packs"] if p["id"] == pack)
+    except (ValueError, KeyError, StopIteration):
+        return None, f"briglia toolchain status --json gave no {pack} entry (exit {r.returncode})"
+    if st.get("state") != "ready" or not isinstance(st.get("generation"), int):
+        return None, f"the {pack} pack is not ready ({st.get('state')})"
+    if st.get("via_previous"):
+        return None, f"the {pack} pack runs a previous pin; the canary measures the current pin only"
+    pin = next(x for x in json.load(open(os.path.join(ROOT, "packs", "packs.json")))["packs"] if x["id"] == pack)
+    gens = [d for d in glob.glob(os.path.join(store, "briglia-packs", pack, f"{st['version']}-*-g{st['generation']}")) if os.path.isdir(d)]
+    if len(gens) != 1:
+        return None, f"{len(gens)} folders match the selected {pack} generation g{st['generation']}"
+    members = {c["name"]: c["member"] for pp in pin["platforms"].values() for c in pp.get("commands", [])}
+    path = os.path.join(gens[0], members[command])
+    if not (os.path.isfile(path) and os.access(path, os.X_OK)):
+        return None, f"{path} is not an executable member"
+    return path, None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("briglia")
@@ -213,18 +242,18 @@ def main():
     ap.add_argument("--json")
     ap.add_argument("--loopback-only", action="store_true", help="accept a machine without a non-loopback address")
     a = ap.parse_args()
-    soffice = (glob.glob(os.path.join(a.store, "briglia-packs", "libreoffice", "*-g*", "**", "program", "soffice"), recursive=True) or [None])[0]
+    # The control runs exactly the LibreOffice production selects.
+    soffice, why = selected_member(a.briglia, a.store, "libreoffice", "soffice")
     if not soffice:
-        print("✖ no LibreOffice pack in the store")
+        print(f"✖ no usable LibreOffice for the control: {why}")
         return 1
     if not a.python:
         # The PPTX/XLSX cases need python-pptx/openpyxl: the python pack in the
         # same store; without it the run would silently skip two formats.
-        found = sorted(glob.glob(os.path.join(a.store, "briglia-packs", "python", "*-g*", "python", "bin", "python3")))
-        if not found:
-            print("✖ no python pack in the store (needed for the PPTX/XLSX cases); install it or pass --python")
+        a.python, why = selected_member(a.briglia, a.store, "python", "briglia-python")
+        if not a.python:
+            print(f"✖ no python pack for the PPTX/XLSX cases ({why}); install it or pass --python")
             return 1
-        a.python = found[-1]
     other = own_address()
     if other is None and not a.loopback_only:
         print("✖ no non-loopback address found: the canary would test loopback alone (pass --loopback-only to accept that)")

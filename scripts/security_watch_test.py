@@ -78,6 +78,7 @@ class World:
         self.advisories = {}   # repo -> [advisory]
         self.fail = set()      # {"osv", "kev", "adv", "vulns", "node", "schedule"}
         self.fail_ids = set()  # OSV record ids whose GET fails
+        self.cut = set()       # {"tdf", …}: a chunked answer whose connection closes mid-chunk
         self.adv_override = None  # raw advisory list served instead (malformed-success cases)
         self.osv_override = None  # raw querybatch result served for every query instead
         self.issues = []       # dicts
@@ -187,6 +188,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if "tp-" + m.group(1) in W.fail:
                     return self._send(503, {})
                 raw = W.toolfeeds[m.group(1)]
+                if m.group(1) in W.cut:
+                    # HTTP/1.1 chunked, the connection closed inside the second chunk
+                    self.protocol_version = "HTTP/1.1"
+                    self.send_response(200)
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    first = raw[:raw.index(b"</details>") + len(b"</details>")]
+                    self.wfile.write(b"%x\r\n" % len(first) + first + b"\r\n" + b"%x\r\n" % 1000 + raw[len(first):len(first) + 10])
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
@@ -863,6 +876,11 @@ def scenarios(script):
     rc, out = run_watch(script, inventory=tp_inv())
     check("toolpacks: a failed feed -> exit 1, health issue, never 'ok'", rc == 1 and issues("health") and "Toolpack toolpack:ffmpeg: FAILED" in issues("heartbeat")[0]["body"],
           out[-400:])
+    reset()
+    W.cut = {"tdf"}
+    rc, out = run_watch(script, inventory=tp_inv())
+    check("toolpacks: a chunked TDF answer cut off mid-transfer -> exit 1, health issue, no traceback (round-3 review 1)",
+          rc == 1 and issues("health") and "Traceback" not in out, out[-400:])
     reset()
     W.toolfeeds["ffmpeg"] = W.toolfeeds["ffmpeg"].replace(b"<h2>FFmpeg 9.0</h2>", b"<h2>FFmpeg 9.0 (new layout)</h2>")
     rc, out = run_watch(script, inventory=tp_inv())

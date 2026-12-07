@@ -213,6 +213,12 @@ def toolchain_cases(gate, check):
     rc, out = run(repo, "promoter", sha)
     check("C1: an unreachable TDF page -> exit 2, nothing overrides it", rc == 2 and "cannot verify" in out, out[-300:])
     clean_world()
+    fake.W.cut = {"tdf"}
+    sha = repo.commit(pins=base, files=ok_files)
+    rc, out = run(repo, "promoter", sha)
+    check("C1: a chunked TDF answer cut off mid-transfer -> exit 2 like any feed failure, no traceback (round-3 review 1)",
+          rc == 2 and "cannot verify" in out and "Traceback" not in out, out[-400:])
+    clean_world()
     fake.W.toolfeeds["tdf"] = fake.W.toolfeeds["tdf"].replace(b"<p><strong>Fixed in</strong>: libvisio 0.1.11</p>", b"<p>changed</p>")
     sha = repo.commit(pins=base, files=ok_files)
     rc, out = run(repo, "promoter", sha)

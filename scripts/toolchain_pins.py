@@ -1500,8 +1500,10 @@ def self_test():
         zi.create_system = 3
         zi.external_attr = (0o010644 << 16)          # a FIFO
         z.writestr(zi, b"")
+    import contextlib
     try:
-        list_archive("zip", sbuf.getvalue())
+        with contextlib.redirect_stderr(io.StringIO()):      # the expected refusal line stays out of the log
+            list_archive("zip", sbuf.getvalue())
         special_refused = False
     except SystemExit:
         special_refused = True
@@ -1543,16 +1545,21 @@ def self_test():
     # P634 on the committed linux-x64 record: it keeps other labelled
     # destinations, so only the raw-address rule itself can refuse it.
     # A synthetic copy whose non-loopback destinations are one public-IPv4 and
-    # one public-IPv6 group, whatever the committed runner had (round-2 review 4).
-    base_rec = next(r for r in iso_doc["records"] if r["platform"] == "linux-x64")
+    # one public-IPv6 group, built from a record that passes for the current
+    # pin, whatever runner made it and whatever else the file keeps (round-2
+    # review 4, round-3 review 2).
+    def want_for(plat):
+        return {"pack": iso.PACK, "version": chs["version"], "platform": plat,
+                "artifactSha256": chs["platforms"][plat]["artifacts"][0]["sha256"],
+                "pinDigest": pin_digest(chs, plat), "isolationConfigId": iso_doc["configIds"][plat]}
+    base_rec, xwant = next((r, want_for(r["platform"])) for r in iso_doc["records"]
+                           if r.get("platform") in iso_doc["configIds"] and chs["platforms"].get(r["platform"], {}).get("provider") == "private"
+                           and iso.record_problem(r, want_for(r["platform"]), spec) is None)
     keep = [c for c in base_rec["cases"] if c["destination"] in ("127.0.0.1", "::1", "-")]
     first = next(c["destination"] for c in base_rec["cases"] if c["destination"] not in ("127.0.0.1", "::1", "-"))
     group = [c for c in base_rec["cases"] if c["destination"] == first]
     xrec = dict(base_rec, cases=keep + [dict(c, destination="public-ipv4:" + "1" * 16) for c in group]
                 + [dict(c, destination="public-ipv6:" + "2" * 16) for c in group])
-    xwant = {"pack": iso.PACK, "version": chs["version"], "platform": "linux-x64",
-             "artifactSha256": chs["platforms"]["linux-x64"]["artifacts"][0]["sha256"],
-             "pinDigest": pin_digest(chs, "linux-x64"), "isolationConfigId": iso_doc["configIds"]["linux-x64"]}
 
     def xmut(fn):
         r = json.loads(json.dumps(xrec))
@@ -1573,7 +1580,7 @@ def self_test():
     leaky = json.loads(json.dumps(iso_doc))
     leaky["records"].append(dict(json.loads(json.dumps(mac)), passed=False, executable="/Users/someone/x/chrome-headless-shell"))
     check("isolation record: a failed record with a local path anywhere in the file is refused, beside valid ones (P646)",
-          any("record 4" in p and "absolute executable" in p for p in isolation_records_problems(src, leaky)))
+          any(f"record {len(leaky['records'])} " in p and "absolute executable" in p for p in isolation_records_problems(src, leaky)))
     check("isolation record: only loopback destinations fail it",
           mutated(lambda r: r.__setitem__("cases", [c for c in r["cases"] if c["destination"] in ("127.0.0.1", "::1", "-")])))
     check("isolation record: an informational case may pass with a positive control, or be informational with a silent one",
