@@ -208,11 +208,30 @@ extension MacAppsHarness {
             PackStorePaths.rootOverride = group.appendingPathComponent("no-store-here")
             let noStore = MacAppStatus.statusLines().joined(separator: "\n")
             PackStorePaths.rootOverride = saved
-            // `briglia doctor` is another process: only the file in the data folder reaches it.
-            MacAppInstallOwner.forgetLocalMemoryForTesting()
+            // Doctor in the owner's process reads its memory; another process
+            // (`briglia doctor`) reads the file while the owner lives (MO46).
             let dtext = MacAppStatus.doctorLines().joined(separator: "\n")
             MacAppInstallOwner.publishMemory(.libreoffice, nil)
-            check("MO42", "status and doctor: an owner-only failure shows before the store exists and in `briglia doctor` (a separate process)",
+            // An entry written by an owner that is gone (assistant restarted) is
+            // not reported; one of a living other owner is (review r3).
+            func entry(pid: Int32) throws {
+                let e = MacAppInstallOwner.MemoryEntry(report: rep, until: Date().addingTimeInterval(120), ownerPid: pid,
+                                                       ownerStart: RuntimeProcessIdentity.startTime(pid: pid), bootId: RuntimeProcessIdentity.bootId())
+                try PrivateStorage.ensureDirectory(MacAppInstallOwner.memoryFile.deletingLastPathComponent())
+                try JSONEncoder().encode(["libreoffice": e]).write(to: MacAppInstallOwner.memoryFile)
+            }
+            let dead = Process()
+            dead.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+            try dead.run(); dead.waitUntilExit()
+            try entry(pid: dead.processIdentifier)
+            MacAppInstallOwner.forgetLocalMemoryForTesting()
+            let afterRestart = MacAppStatus.statusLines().joined(separator: "\n") + MacAppStatus.doctorLines().joined(separator: "\n")
+            try entry(pid: getppid())
+            let living = MacAppStatus.doctorLines().joined(separator: "\n")
+            try? FileManager.default.removeItem(at: MacAppInstallOwner.memoryFile)
+            check("MO46", "status and doctor: a cooldown of an owner that is gone is not reported; a living owner's is",
+                  !afterRestart.contains("the installer could not start") && living.contains("the installer could not start"), "\(afterRestart) || \(living)")
+            check("MO42", "status and doctor: an owner-only failure shows before the store exists and in doctor",
                   noStore.contains("the installer could not start") && dtext.contains("the installer could not start"), "\(noStore) || \(dtext.suffix(800))")
         }
         run("install outcome manual") {
@@ -237,6 +256,36 @@ extension MacAppsHarness {
                 let r = installApp(.libreoffice, retry: true, env: outcomeEnv(cooldownMs: 0))
                 check("MO40", "manual: a verified app wins over an unsupported Mac: already present, nothing refused",
                       r.outcome == .alreadyPresent && record(.libreoffice) == nil, describe(r))
+                // Legacy refusals and expired cooldowns are reconciled too (review r3).
+                try writeInstallSeam([fixtureSource(.libreoffice, server: s, dmg: good)])
+                let cur = MacAppSource.compiled(.libreoffice)
+                let legacy = PackStorePaths.pinFile(MacAppInstallRef.ref(.libreoffice), "refused")
+                func installCLI() throws -> Int32 {
+                    let q = Process()
+                    q.executableURL = URL(fileURLWithPath: selfBinary)
+                    q.arguments = ["toolchain", "install", "libreoffice"]
+                    q.environment = installEnvironment()
+                    q.standardOutput = FileHandle.nullDevice; q.standardError = FileHandle.nullDevice
+                    try q.run(); q.waitUntilExit(); return q.terminationStatus
+                }
+                try PackFS.writeJSON(PackRefusal(pinDigest: cur.digest, actualSha256: ["x"], urls: [], at: Date()), legacy)
+                let rc1 = try installCLI()
+                let sameGone = RuntimeFS.kind(legacy.path) == .absent && MacAppOutcome.blocking(.libreoffice, source: cur) == nil
+                let other = String(repeating: "f", count: 64)
+                try PackFS.writeJSON(PackRefusal(pinDigest: other, actualSha256: ["x"], urls: [], at: Date()), legacy)
+                let rc2 = try installCLI()
+                let otherKept = RuntimeFS.kind(legacy.path) == .regular
+                try? PackFS.unlinkFile(legacy)
+                check("MO44", "manual: a verified app clears a legacy refusal of its own digest and keeps one of another digest",
+                      rc1 == 0 && rc2 == 0 && sameGone && otherKept)
+                let expired = MacAppOutcomeRecord(sourceDigest: cur.digest, report: .make("libreoffice", step: .download, cause: .offline, details: [:]),
+                                                  at: Date().addingTimeInterval(-3600), kind: .cooldown, failures: 3,
+                                                  retryAfter: Date().addingTimeInterval(-60), noticeSent: false)
+                try PackFS.writeJSON(expired, MacAppOutcome.recordURL(.libreoffice, digest: cur.digest))
+                let hadIt = MacAppOutcome.hasRecord(.libreoffice, source: cur)
+                let rc3 = try installCLI()
+                check("MO45", "manual: an expired cooldown (failure count kept) is cleared by a verified app",
+                      hadIt && rc3 == 0 && record(.libreoffice) == nil)
                 PacksFixture.forceRemove(target(.libreoffice))
             }
         }
@@ -403,6 +452,17 @@ extension MacAppsHarness {
             check("MO43", "browse: the final server without launch settings never gets the call; a configured one does",
                   MCPRegistry.browseConfigRefusal(managed, policy: ManagedBrowseRuntime.failedPolicy) != nil
                     && MCPRegistry.browseConfigRefusal(managed, policy: "reviewed") == nil)
+            // Chrome replaced while the server was initializing (review r3).
+            let bundle = group.appendingPathComponent("Google Chrome.app")
+            try MacAppsFixture.makeApp(in: group, .chrome, version: "158.0.8127.108", signing: .valid)
+            let spawned = ManagedBrowseRuntime.stamp(bundle.path)
+            let sameOK = MCPRegistry.browseStaleRefusal(spawnedStamp: spawned, nowStamp: ManagedBrowseRuntime.stamp(bundle.path)) == nil
+            PacksFixture.forceRemove(bundle)
+            try MacAppsFixture.makeApp(in: group, .chrome, version: "160.0.1.1", signing: .valid)
+            let refused = MCPRegistry.browseStaleRefusal(spawnedStamp: spawned, nowStamp: ManagedBrowseRuntime.stamp(bundle.path)) != nil
+            PacksFixture.forceRemove(bundle)
+            check("MO47", "browse: a Chrome replaced after spawn (same path) is refused before the call; unchanged is forwarded",
+                  spawned != nil && sameOK && refused)
         }
         run("toolchain status mac") {
             check("MO27", "status: lines for the user say `briglia toolchain`, lines for the agent keep `briglia-toolchain`",
