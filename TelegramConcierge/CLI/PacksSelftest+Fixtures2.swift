@@ -206,6 +206,10 @@ final class PacksHTTPServer: @unchecked Sendable {
         /// Bytes per write and pause between writes (slow downloads).
         var chunk = 1 << 16
         var pauseMicros: useconds_t = 0
+        /// A silent-drop network (fresh-Mac gate F1): the request is read
+        /// and nothing is ever answered, or only the headers are.
+        var silent = false
+        var silentAfterHeaders = false
     }
 
     private let lock = NSLock()
@@ -272,6 +276,20 @@ final class PacksHTTPServer: @unchecked Sendable {
         }
     }
 
+    /// Keeps the connection open without sending, until the client closes
+    /// it or the server stops (at most 10 minutes).
+    private func holdSilently(_ c: Int32) {
+        var buf = [UInt8](repeating: 0, count: 1024)
+        for _ in 0..<6000 {
+            lock.lock(); let s = stopped; lock.unlock()
+            if s { return }
+            var pfd = pollfd(fd: c, events: Int16(POLLIN), revents: 0)
+            if poll(&pfd, 1, 100) > 0 {
+                if recv(c, &buf, buf.count, 0) <= 0 { return }
+            }
+        }
+    }
+
     private func serve(_ c: Int32) {
         defer { close(c) }
         var req = [UInt8]()
@@ -292,6 +310,7 @@ final class PacksHTTPServer: @unchecked Sendable {
         let route = routes[path]
         lock.unlock()
         guard let r = route else { _ = send(c, Data("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)); return }
+        if r.silent { holdSilently(c); return }
         if let to = r.redirect {
             _ = send(c, Data("HTTP/1.1 302 Found\r\nLocation: \(to)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)); return
         }
@@ -303,6 +322,7 @@ final class PacksHTTPServer: @unchecked Sendable {
         if declared >= 0 { head += "Content-Length: \(declared)\r\n" }
         head += "\r\n"
         guard send(c, Data(head.utf8)) else { return }
+        if r.silentAfterHeaders { holdSilently(c); return }
         var off = 0
         while off < r.body.count {
             let end = min(off + r.chunk, r.body.count)

@@ -154,6 +154,7 @@ final class RuntimeHarness {
         await section("agentmail: legacy inspect-only, wipe, corrupt state") { try await agentMailLegacy() }
         await section("containment (no redirect out of the data root)") { try await containment() }
         await section("node: selection and private copy") { try await nodeSelection() }
+        await section("node: private compile cache (every Node Briglia starts)") { try await nodeCompileCache() }
         await section("python: base choice (pure)") { pythonBaseChoice() }
         await section("python: private venv") { try await pythonEnv() }
         #if os(macOS)
@@ -692,6 +693,63 @@ final class RuntimeHarness {
             chmod(dir.appendingPathComponent("npm").path, 0o755)
         }
         return dir.path
+    }
+
+    /// Plan §35.9, fresh-Mac gate F11: a fake `node`/`npm` pair records the
+    /// environment of every run Briglia starts. Each must carry the private
+    /// compile cache (npm turns Node's cache on by itself, which otherwise
+    /// lands in the shared /tmp) and, on macOS, a private TMPDIR.
+    func nodeCompileCache() async throws {
+        let tag = UUID().uuidString.prefix(6)
+        let top = scratch.appendingPathComponent("envrec-node-\(tag)", isDirectory: true)
+        let bin = top.appendingPathComponent("bin", isDirectory: true)
+        let rec = scratch.appendingPathComponent("envrec-out-\(tag)", isDirectory: true)
+        try fm.createDirectory(at: bin, withIntermediateDirectories: true)
+        try fm.createDirectory(at: rec, withIntermediateDirectories: true)
+        for (name, out) in [("node", "v99.0.0"), ("npm", "11.0.0")] {
+            try "#!/bin/sh\n/usr/bin/env > '\(rec.path)/\(name).'$$\necho \(out)\n".write(to: bin.appendingPathComponent(name), atomically: true, encoding: .utf8)
+            chmod(bin.appendingPathComponent(name).path, 0o755)
+        }
+        func records() -> [(String, [String: String])] {
+            ((try? fm.contentsOfDirectory(atPath: rec.path)) ?? []).sorted().map { f in
+                var env: [String: String] = [:]
+                for line in ((try? String(contentsOf: rec.appendingPathComponent(f), encoding: .utf8)) ?? "").split(separator: "\n") {
+                    if let eq = line.firstIndex(of: "=") { env[String(line[..<eq])] = String(line[line.index(after: eq)...]) }
+                }
+                return (f, env)
+            }
+        }
+        func privateEnv(_ env: [String: String], root: URL) -> Bool {
+            guard env["NODE_COMPILE_CACHE"] == NodeEnvironment.cacheDirectory(dataRoot: root).path else { return false }
+            #if os(macOS)
+            let tmp = env["TMPDIR"] ?? ""
+            return !tmp.isEmpty && !tmp.hasPrefix("/tmp") && !tmp.hasPrefix("/private/tmp")
+            #else
+            return true
+            #endif
+        }
+        let why = await NodeRuntime.probe(directory: top, version: "99.0.0")
+        let pin = RuntimePin(triple: NodeRuntime.platform, version: "24.22.3", archiveSHA256: String(repeating: "0", count: 64))
+        let (shared, _) = await NodeRuntime.acceptableShared(pin: pin, candidates: [bin.appendingPathComponent("node").path])
+        let runtimeRuns = records()
+        check("F11: the private Node's probe and a shared Node's check each ran node and npm (fixture ran)",
+              why == nil && shared != nil && runtimeRuns.filter { $0.0.hasPrefix("node.") }.count == 2
+                && runtimeRuns.filter { $0.0.hasPrefix("npm.") }.count == 2, "\(String(describing: why)) \(runtimeRuns.map(\.0))")
+        let bad = runtimeRuns.filter { !privateEnv($0.1, root: RuntimePaths.dataRoot) }
+        check("F11: every node/npm run of the Node selection gets Briglia's compile cache and a private TMPDIR",
+              !runtimeRuns.isEmpty && bad.isEmpty,
+              bad.map { "\($0.0): NODE_COMPILE_CACHE=\($0.1["NODE_COMPILE_CACHE"] ?? "-") TMPDIR=\($0.1["TMPDIR"] ?? "-")" }.joined(separator: "; "))
+        for (f, _) in runtimeRuns { try? fm.removeItem(at: rec.appendingPathComponent(f)) }
+        let resolved = ManagedPlaywright.resolveNodeDirectory(preferred: bin.appendingPathComponent("node").path)
+        let playwrightRuns = records()
+        check("F11: the Playwright install's Node check gets the private compile cache too",
+              resolved.directory == bin.path && playwrightRuns.count == 1 && playwrightRuns.allSatisfy { privateEnv($0.1, root: RuntimePaths.dataRoot) },
+              "\(resolved) \(playwrightRuns.map { "\($0.0) \($0.1["NODE_COMPILE_CACHE"] ?? "-")" })")
+        let npmCI = ManagedPlaywright.Context.environment(nodeDirectory: bin.path, base: BrowserAutomationBootstrap.Dependencies().baseEnvironment)
+        check("F11: the Playwright npm ci and its handshake run with the private compile cache",
+              privateEnv(npmCI, root: StoragePaths.dataRoot), "\(npmCI["NODE_COMPILE_CACHE"] ?? "-") \(npmCI["TMPDIR"] ?? "-")")
+        try? fm.removeItem(at: top)
+        try? fm.removeItem(at: rec)
     }
 
     func nodeSelection() async throws {

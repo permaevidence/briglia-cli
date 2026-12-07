@@ -169,6 +169,56 @@ extension MacAppsHarness {
         runInstallTextAndSeams()
         runInstallRound1()
         runInstallOutcome()
+        runInstallStall()
+    }
+
+    /// Fresh-Mac gate F1: a network that silently drops traffic costs one
+    /// no-data budget per address (not 3 idle timeouts each), and offline or
+    /// timeout failures read as plain words with an instruction.
+    func runInstallStall() {
+        run("install stall") {
+            try withAppServer { s in
+                let stallEnv = ["BRIGLIA_PACK_TEST_STALL_MS": "1000"]
+                let dmg = try makeAppImage(.libreoffice, version: "26.8.3.1")
+                s.set("/lo-current.dmg", .init(silent: true))
+                s.set("/lo-archive.dmg", .init(silent: true))
+                try writeInstallSeam([fixtureSource(.libreoffice, server: s, dmg: dmg)])
+                let t0 = Date()
+                let lo = installApp(.libreoffice, env: stallEnv)
+                let took = Date().timeIntervalSince(t0)
+                check("MO52", "stall: LibreOffice on a silent network fails as timeout after one budget per address, in plain words",
+                      lo.outcome == .failed && lo.report?.cause == .timeout && s.hits("/lo-current.dmg") == 1 && s.hits("/lo-archive.dmg") == 1
+                        && took < 30 && lo.report?.details["reason"]?.contains("no data arrived") == true
+                        && lo.report?.userAction == "Check the internet connection.", "\(describe(lo)) \(took) s")
+                if let rep = lo.report {
+                    let retry = Date().addingTimeInterval(120)
+                    let line = MacAppOutcome.statusLine(.libreoffice, .init(report: rep, kind: .cooldown, retryAfter: retry))
+                    let answer = OfficeEngine.requestInstall(reason: "convert", installing: nil,
+                                                             post: { _ in .failed(rep, retryAfter: ISO8601DateFormatter().string(from: retry), error: nil) })
+                    let json = OfficeConvertResult.failed(answer).json
+                    check("MO53", "stall: /status and __office-convert give the reason and the instruction, not the bare cause",
+                          line.contains("no data arrived") && line.contains("Check the internet connection.") && line.contains("Briglia tries again after")
+                            && !line.contains(": timeout ") && answer.detail?.contains("no data arrived") == true && json.contains("Check the internet connection.")
+                            && (answer.next.first ?? "").hasPrefix("run the same command again after"), "\(line) | \(json)")
+                } else {
+                    check("MO53", "stall: /status and __office-convert give the reason and the instruction, not the bare cause", false, "no report")
+                }
+                var off = fixtureSource(.libreoffice, server: s, dmg: dmg)
+                off.urls = ["http://127.0.0.1:1/lo-current.dmg"]
+                try writeInstallSeam([off])
+                let offline = installApp(.libreoffice)
+                let offLine = offline.report.map { MacAppOutcome.statusLine(.libreoffice, .init(report: $0, kind: .cooldown, retryAfter: Date())) } ?? ""
+                check("MO54", "offline: the report, /status line and install line say there is no internet connection and to check it",
+                      offline.report?.cause == .offline && offLine.contains("no internet connection") && offLine.contains("Check the internet connection.")
+                        && MacAppInstaller.describe(offline).contains("no internet connection"), "\(describe(offline)) | \(offLine)")
+                s.set("/chrome-silent.dmg", .init(silent: true))
+                try writeInstallSeam([fixtureSource(.chrome, server: s, dmg: Data(), paths: ["/chrome-silent.dmg"])])
+                let chrome = installApp(.chrome, env: stallEnv)
+                check("MO55", "stall: Chrome's moving download on a silent network: one request, then timeout",
+                      chrome.outcome == .failed && chrome.report?.cause == .timeout && s.hits("/chrome-silent.dmg") == 1
+                        && chrome.report?.details["reason"]?.contains("no data arrived") == true, describe(chrome))
+            }
+        }
     }
 
     func runInstallChrome() {

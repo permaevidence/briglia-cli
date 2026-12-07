@@ -249,6 +249,75 @@ final class SelftestContext: @unchecked Sendable {
         return (r.status, cookie, sc)
     }
 
+    /// Fresh-Mac gate F5: the live-menu hand-off navigates the open page to
+    /// another loopback port, which a browser sends as `Sec-Fetch-Site:
+    /// same-site`. Exactly that top-level `GET /start` navigation is admitted;
+    /// the one-time token still decides, and everything else stays refused.
+    func handOffNavigation() async throws {
+        let wf = try PageAuthorizer(runner: SetupJobRunner())
+        let (server, _) = try await startServer(wf)
+        defer { server.stop() }
+        let port = server.port
+        let nav = ["Sec-Fetch-Site": "same-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document", "Sec-Fetch-User": "?1"]
+        func with(_ base: [String: String], _ change: [String: String?]) -> [String: String] {
+            var h = base
+            for (k, v) in change { h[k] = v }
+            return h
+        }
+        func raw(_ method: String, _ path: String, _ headers: [String: String], cookie: String? = nil) -> (status: Int, headers: [String: String], body: String) {
+            var lines = ["\(method) \(path) HTTP/1.1", "Host: 127.0.0.1:\(port)"]
+            if let cookie { lines.append("Cookie: bqs=\(cookie)") }
+            if method == "POST" {
+                lines += ["Origin: http://127.0.0.1:\(port)", "Content-Type: application/json", "X-Briglia-Quick-Setup: 1", "Content-Length: 2"]
+            }
+            for (k, v) in headers { lines.append("\(k): \(v)") }
+            let r = rawRequest(port: port, lines.joined(separator: "\r\n") + "\r\n\r\n", body: method == "POST" ? Data("{}".utf8) : Data())
+            return (r?.status ?? 0, r?.headers ?? [:], r.map { String(decoding: $0.body, as: UTF8.self) } ?? "")
+        }
+        func cookie(of h: [String: String]) -> String? {
+            guard let sc = h["set-cookie"], let r = sc.range(of: "bqs=") else { return nil }
+            return String(sc[r.upperBound...].prefix(while: { $0 != ";" }))
+        }
+
+        // The hand-off itself: the page, its cookie, then the same-origin refresh.
+        var token = await wf.launchToken
+        let hand = raw("GET", "/start?t=\(token)", nav)
+        let c = cookie(of: hand.headers)
+        check("F5 hand-off: same-site top-level navigation to /start with a valid token → 200 page with the cookie and a refresh to /",
+              hand.status == 200 && (hand.headers["content-type"] ?? "").hasPrefix("text/html")
+                && (hand.headers["set-cookie"] ?? "").contains("HttpOnly") && (hand.headers["set-cookie"] ?? "").contains("SameSite=Strict")
+                && hand.body.contains("http-equiv=\"refresh\" content=\"0;url=/\"") && c != nil,
+              "\(hand.status) \(hand.headers) \(hand.body.prefix(200))")
+        let page = raw("GET", "/", ["Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"], cookie: c)
+        check("F5 hand-off: the refresh (same-origin) with that cookie opens the page", page.status == 200
+              && (page.headers["content-type"] ?? "").hasPrefix("text/html"), "\(page.status)")
+        check("F5 hand-off: the used token, replayed the same way → the typed 404 page",
+              { let r = raw("GET", "/start?t=\(token)", nav); return r.status == 404 && r.body.contains("already used") }())
+        check("F5 hand-off: an unknown token the same way → the typed 404 page",
+              { let r = raw("GET", "/start?t=" + String(repeating: "0", count: 32), nav); return r.status == 404 && r.body.contains("already used") }())
+        check("F5 hand-off: same-site to any other path is refused, even with a valid cookie",
+              raw("GET", "/", nav, cookie: c).status == 403 && raw("GET", "/api/status", with(nav, ["Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty"]), cookie: c).status == 403)
+        check("F5 hand-off: a same-site POST is refused (to /start and to an API route)",
+              raw("POST", "/start?t=\(token)", nav).status == 403 && raw("POST", "/api/verify", with(nav, ["Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty"]), cookie: c).status == 403)
+
+        // Each refusal below must leave the fresh token unused.
+        _ = await wf.rotate()
+        token = await wf.launchToken
+        check("F5 hand-off: same-site /start that is not a navigation (cors, no-cors) is refused",
+              raw("GET", "/start?t=\(token)", with(nav, ["Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty"])).status == 403
+                && raw("GET", "/start?t=\(token)", with(nav, ["Sec-Fetch-Mode": "no-cors", "Sec-Fetch-Dest": "image"])).status == 403
+                && raw("GET", "/start?t=\(token)", with(nav, ["Sec-Fetch-Mode": nil, "Sec-Fetch-Dest": nil])).status == 403)
+        check("F5 hand-off: a same-site navigation into a frame is refused",
+              raw("GET", "/start?t=\(token)", with(nav, ["Sec-Fetch-Dest": "iframe"])).status == 403)
+        check("F5 hand-off: a cross-site navigation to /start is refused", raw("GET", "/start?t=\(token)", with(nav, ["Sec-Fetch-Site": "cross-site"])).status == 403)
+        check("F5 hand-off: the refusals left the token unused (an ordinary open still exchanges it: 303)",
+              raw("GET", "/start?t=\(token)", [:]).status == 303)
+        _ = await wf.rotate()
+        token = await wf.launchToken
+        let noDest = raw("GET", "/start?t=\(token)", with(nav, ["Sec-Fetch-Dest": nil]))
+        check("F5 hand-off: a browser that sends no Sec-Fetch-Dest still gets the page", noDest.status == 200 && cookie(of: noDest.headers) != nil, "\(noDest.status)")
+    }
+
     func serverAndGenerations() async throws {
         let wf = try PageAuthorizer(runner: SetupJobRunner())
         let (server, _) = try await startServer(wf)
@@ -286,6 +355,7 @@ final class SelftestContext: @unchecked Sendable {
         r = request(port: port, method: "GET", path: "/", cookie: cookie)
         check("page served with the cookie", r.status == 200)
         check("page needs the cookie too", request(port: port, method: "GET", path: "/").status == 404)
+        try await handOffNavigation()
 
         // Header deadline closes the socket.
         QuickSetupHTTPServer.headerDeadline = 0.5
