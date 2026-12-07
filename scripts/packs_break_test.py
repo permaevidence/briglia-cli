@@ -970,6 +970,9 @@ MUTATIONS = [
     ("P355", "a first pip holds the change lock while it waits for the environment lock", "TV73", "m2b python env rebuild", PUE,
      [("        for _ in 0..<3 {\n            guard let env = current() else {\n                switch create(",
        "        let early = pip ? UserEnvLock.take(changeLockFile, exclusive: false, timeout: 3) : nil\n        defer { early?.release() }\n        for _ in 0..<3 {\n            guard let env = current() else {\n                switch create(")]),
+    ("P394", "M2b: Briglia's skills are not found in a release (Contents/Resources) bundle", "TV98", "m2b python env launchers",
+     PUE,
+     [('        for sub in ["Contents/Resources/BundledSkills", "BundledSkills"] {', '        for sub in ["BundledSkills"] {')]),
 ]
 
 

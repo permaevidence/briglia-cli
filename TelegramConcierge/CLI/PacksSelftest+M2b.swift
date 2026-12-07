@@ -351,6 +351,19 @@ extension PacksHarness {
                 check("TV15", "pip: the user's own PIP_DEFAULT_TIMEOUT is kept", p2.out.contains("timeout=60"), p2.out)
                 let bp = try runTool(try launcher(PythonPack.id, PythonPack.command), ["x.py"])
                 check("TV16", "briglia-python runs the user's environment too", bp.out.contains("prefix=\(env?.dir.path ?? "-")"), bp.out + bp.err)
+                // Both resource-bundle layouts are recognised (the release
+                // build's `Contents/Resources` and the flat one).
+                let layouts = group.appendingPathComponent("layouts")
+                let nested = layouts.appendingPathComponent("a/briglia-cli_briglia.bundle/Contents/Resources/BundledSkills/pdf")
+                let flat = layouts.appendingPathComponent("b/briglia-cli_briglia.bundle/BundledSkills/pdf")
+                try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+                try FileManager.default.createDirectory(at: flat, withIntermediateDirectories: true)
+                let foundNested = PythonUserEnv.bundledSkillsRoot(bundle: layouts.appendingPathComponent("a/briglia-cli_briglia.bundle"))
+                let foundFlat = PythonUserEnv.bundledSkillsRoot(bundle: layouts.appendingPathComponent("b/briglia-cli_briglia.bundle"))
+                let foundNone = PythonUserEnv.bundledSkillsRoot(bundle: layouts.appendingPathComponent("c/briglia-cli_briglia.bundle"))
+                check("TV98", "skills root: found in a `Contents/Resources` bundle (release build) and in a flat one; none without",
+                      foundNested == nested.deletingLastPathComponent().path && foundFlat == flat.deletingLastPathComponent().path && foundNone == nil,
+                      "\(foundNested ?? "nil") \(foundFlat ?? "nil")")
                 // A Briglia skill script runs the bare pack.
                 if let skills = PythonUserEnv.bundledSkillsRoot(), let skill = PackFS.namesAnywhere(URL(fileURLWithPath: skills + "/pdf")).first(where: { $0.hasSuffix(".py") }) {
                     let sk = try runTool(try launcher(PythonPack.id, PythonPack.command), [skills + "/pdf/" + skill])
