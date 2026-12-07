@@ -105,7 +105,7 @@ enum NodeRuntime {
         try RuntimeFS.write(archive, to: tarball, mode: 0o600)
         try RuntimeFS.ensureDir(extract)
         progress?("Installing Node.js \(pin.version) for Briglia…")
-        let untar = await RuntimeProcess.run("/usr/bin/tar", ["-xzf", tarball.path, "-C", extract.path], timeout: 300)
+        let untar = await RuntimeProcess.untarPrivate(["-xzf", tarball.path, "-C", extract.path], timeout: 300)
         guard untar.status == 0 else { throw RuntimeError("extraction failed: \(RuntimeProcess.detail(untar))") }
         try? FileManager.default.removeItem(at: tarball)
         let tops = ((try? FileManager.default.contentsOfDirectory(atPath: extract.path)) ?? []).filter { !$0.hasPrefix(".") }

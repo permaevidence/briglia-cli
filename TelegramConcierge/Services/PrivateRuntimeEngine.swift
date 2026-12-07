@@ -635,6 +635,17 @@ enum RuntimeProcess {
         }
     }
 
+    /// `tar` extraction of a private runtime (Node, AgentMail) into its
+    /// staging folder with owner-only entries from the first byte: umask 077
+    /// and `--no-same-permissions` (GNU tar running as root otherwise keeps
+    /// the archive's 0755/0644 and ignores the umask; bsdtar accepts the same
+    /// flag). An interrupted install therefore leaves nothing group/other
+    /// readable under the data root (the startup sweep's guarantee).
+    static func untarPrivate(_ args: [String], timeout: Int) async -> Result {
+        await run("/bin/sh", ["-c", tarPrivateScript, "briglia-untar"] + args, timeout: timeout)
+    }
+    static let tarPrivateScript = "umask 077; exec /usr/bin/tar --no-same-permissions \"$@\""
+
     static func runBlocking(_ executable: String, _ args: [String], env: [String: String]?, cwd: URL?, timeout: Int) -> Result {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: executable)

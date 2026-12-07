@@ -782,6 +782,46 @@ final class RuntimeHarness {
                 == receipt(.node)?.verifiedRecord.map { RuntimePaths.dir(.node).appendingPathComponent($0.directory).appendingPathComponent("bin/node").path })
         let wideNode = widePaths(RuntimePaths.versions(.node))
         check("the private Node tree is owner-only (private storage)", wideNode.isEmpty, wideNode.prefix(5).joined(separator: ", "))
+        // An install stopped mid-extraction leaves its staging folder behind:
+        // the extraction itself writes owner-only entries (umask 077 and
+        // --no-same-permissions), so nothing is group/other readable even
+        // before restrictTree. Control: a plain extraction of the same
+        // archive does carry wide entries.
+        do {
+            let plain = RuntimePaths.dir(.node).appendingPathComponent(".selftest-plain-\(UUID().uuidString.prefix(6))", isDirectory: true)
+            let priv = RuntimePaths.dir(.node).appendingPathComponent(".selftest-private-\(UUID().uuidString.prefix(6))", isDirectory: true)
+            try RuntimeFS.ensureDir(plain); try RuntimeFS.ensureDir(priv)
+            let a = await RuntimeProcess.run("/usr/bin/tar", ["-xzf", fx.path, "-C", plain.path], timeout: 60)
+            let b = await RuntimeProcess.untarPrivate(["-xzf", fx.path, "-C", priv.path], timeout: 60)
+            let control = widePaths(plain).filter { $0 != "." }
+            let wide = widePaths(priv).filter { $0 != "." }
+            let entries = (fm.enumerator(atPath: priv.path)?.allObjects.count) ?? 0
+            check("the Node extraction writes owner-only entries from the first byte (control: a plain extraction is wide)",
+                  a.status == 0 && b.status == 0 && !control.isEmpty && wide.isEmpty && entries > 3,
+                  "plain=\(a.status) private=\(b.status) control=\(control.prefix(3)) wide=\(wide.prefix(5)) entries=\(entries) \(b.stderr)")
+            try? fm.removeItem(at: plain); try? fm.removeItem(at: priv)
+        }
+        // A daemon stopped mid-install (the attempt record is durable before
+        // staging): the next selection's garbage collection removes that
+        // staging folder once its owner process is gone.
+        do {
+            let gone = Process(); gone.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+            try gone.run(); gone.waitUntilExit()
+            let id = "selftest-" + UUID().uuidString.prefix(8).lowercased()
+            let stale = RuntimePaths.dir(.node).appendingPathComponent(".staging-\(id)", isDirectory: true)
+            try RuntimeFS.ensureDir(stale.appendingPathComponent("payload/lib", isDirectory: true))
+            try Data("x".utf8).write(to: stale.appendingPathComponent("payload/lib/file"))
+            let pin = RuntimePin(triple: NodeRuntime.platform, version: "24.22.3", archiveSHA256: fx.sha)
+            _ = try RuntimeSelectionStore.update { f in
+                var st = f[.node]
+                st.attempts.append(RuntimeAttempt(attemptId: id, kind: "auto", pin: pin, pid: gone.processIdentifier, processStart: nil,
+                                                  bootId: nil, startedAt: Date(), generation: f.generation, result: nil, finishedAt: nil, buildDirectory: nil))
+                f[.node] = st
+            }
+            let again = await NodeRuntime.select()
+            check("an interrupted install's staging folder (owner gone) is removed at the next selection",
+                  again.providerClass == "private-exact" && RuntimeFS.kind(stale.path) == .absent, "\(again) \(RuntimeFS.kind(stale.path))")
+        }
         check("status: the validated private copy reads pinned", RuntimeStatus.node()?.state == .pinned, "\(String(describing: RuntimeStatus.node()))")
         if let vr = receipt(.node)?.verifiedRecord {
             let bin = RuntimePaths.dir(.node).appendingPathComponent(vr.directory).appendingPathComponent(NodeRuntime.spec(pin: NodeRuntime.runtimePin!).binaryRelPath)

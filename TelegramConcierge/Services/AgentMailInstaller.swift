@@ -139,7 +139,7 @@ extension AgentMailService {
         try RuntimeFS.write(archive, to: archivePath, mode: 0o600)
         try RuntimeFS.ensureDir(payload)
         progress?("Extracting the agentmail CLI…")
-        let untar = await RuntimeProcess.run("/usr/bin/tar", ["-xf", archivePath.path, "-C", payload.path, "--strip-components=1"], timeout: 60)
+        let untar = await RuntimeProcess.untarPrivate(["-xf", archivePath.path, "-C", payload.path, "--strip-components=1"], timeout: 60)
         guard untar.status == 0 else { throw RuntimeError("extraction failed: \(RuntimeProcess.detail(untar))") }
         try? FileManager.default.removeItem(at: archivePath)
         let extracted = payload.appendingPathComponent("agentmail")

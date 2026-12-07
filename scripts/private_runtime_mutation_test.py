@@ -121,6 +121,17 @@ MUTATIONS = [
     ("Y5 the per-exec venv check skips pyvenv.cfg", "python", PY,
      '              RuntimeFS.sha256(file: dir.appendingPathComponent("env/pyvenv.cfg")) == v.binarySHA256,', "              true,"),
     # Fresh-Mac gate F11 (plan §35.9): planted bugs P907-P909.
+    ("P925 the private runtime extraction keeps the archive's 0755/0644 modes", "node: selection and private copy", ENG,
+     'static let tarPrivateScript = "umask 077; exec /usr/bin/tar --no-same-permissions \\"$@\\""',
+     'static let tarPrivateScript = "exec /usr/bin/tar \\"$@\\""'),
+    # P926 (only the garbage collector's owner-gone test removed) is masked by design: convergence settles
+    # a dead owner's attempt first (settleDeadAttempts), and the settled attempt's staging is then removed.
+    # Retired like P126; P926b removes both safeguards.
+    ("P926b an interrupted install's staging folder is kept (dead attempts not settled, owner-gone test removed)", "node: selection and private copy", ENG,
+     [("        for i in st.attempts.indices where st.attempts[i].result == nil && RuntimeProcessIdentity.ownerGone(st.attempts[i]) {",
+       "        for i in st.attempts.indices where false {"),
+      ("                if a.result != nil || RuntimeProcessIdentity.ownerGone(a) { try? RuntimeFS.removeTree(url) }",
+       "                if a.result != nil { try? RuntimeFS.removeTree(url) }")], None),
     ("P907 the private Node's probe runs npm with the shared /tmp compile cache", "private compile cache", NODE,
      '        let env = NodeEnvironment.privatized(["PATH": "\\(bin):/usr/bin:/bin", "HOME": NSHomeDirectory()])',
      '        let env = ["PATH": "\\(bin):/usr/bin:/bin", "HOME": NSHomeDirectory()]'),
