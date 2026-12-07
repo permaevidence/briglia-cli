@@ -58,6 +58,7 @@ struct LiveMenuSelftest: AsyncParsableCommand {
         let source = URL(fileURLWithPath: ProcessInfo.processInfo.arguments[0]).resolvingSymlinksInPath()
         let linked = root.appendingPathComponent(childName)
         if link(source.path, linked.path) != 0 { try fm.copyItem(at: source, to: linked) }
+        SelftestBundle.linkBeside(linked, source: source)
         let home = root.appendingPathComponent("home").path
         var env = ProcessInfo.processInfo.environment
         for key in env.keys where key.hasPrefix("BRIGLIA_") || key.hasPrefix("ADA_") { env.removeValue(forKey: key) }

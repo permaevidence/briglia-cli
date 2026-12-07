@@ -80,6 +80,7 @@ struct StopVisibilitySelftest: AsyncParsableCommand {
         let source = URL(fileURLWithPath: ProcessInfo.processInfo.arguments[0]).resolvingSymlinksInPath()
         let linked = root.appendingPathComponent(linkName)
         if link(source.path, linked.path) != 0 { try fm.copyItem(at: source, to: linked) }
+        SelftestBundle.linkBeside(linked, source: source)
         let process = Process()
         process.executableURL = linked
         process.arguments = ["__stop-visibility-selftest", "--child"] + (only.map { ["--only", $0] } ?? [])

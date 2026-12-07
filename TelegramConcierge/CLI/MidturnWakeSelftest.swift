@@ -67,6 +67,7 @@ struct MidturnWakeSelftest: AsyncParsableCommand {
         let source = URL(fileURLWithPath: ProcessInfo.processInfo.arguments[0]).resolvingSymlinksInPath()
         let linked = root.appendingPathComponent("briglia-mw-selftest")
         if link(source.path, linked.path) != 0 { try fm.copyItem(at: source, to: linked) }
+        SelftestBundle.linkBeside(linked, source: source)
         let process = Process()
         process.executableURL = linked
         process.arguments = ["__midturn-wake-selftest", "--child"] + (only.map { ["--only", $0] } ?? [])

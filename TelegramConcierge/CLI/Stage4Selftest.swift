@@ -69,6 +69,7 @@ struct Stage4Selftest: AsyncParsableCommand {
         let source = URL(fileURLWithPath: ProcessInfo.processInfo.arguments[0]).resolvingSymlinksInPath()
         let linked = root.appendingPathComponent(linkName)
         if link(source.path, linked.path) != 0 { try fm.copyItem(at: source, to: linked) }
+        SelftestBundle.linkBeside(linked, source: source)
         let p = Process()
         p.executableURL = linked
         p.arguments = ["__stage4-selftest", "--child"] + (only.map { ["--only", $0] } ?? [])

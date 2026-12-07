@@ -289,6 +289,7 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
         // other's saved latest channel.
         let linked = root.appendingPathComponent(domain)
         if !fm.fileExists(atPath: linked.path), link(source.path, linked.path) != 0 { try fm.copyItem(at: source, to: linked) }
+        SelftestBundle.linkBeside(linked, source: source)
         let process = Process()
         process.executableURL = linked
         process.arguments = ["__phone-channel-selftest", "--child", "--only", only.joined(separator: ",")]

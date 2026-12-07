@@ -84,6 +84,7 @@ final class ProfileHarness {
         let source = URL(fileURLWithPath: ProcessInfo.processInfo.arguments[0]).resolvingSymlinksInPath()
         exe = root.appendingPathComponent(Self.exeName)
         if link(source.path, exe.path) != 0 { try fm.copyItem(at: source, to: exe) }
+        SelftestBundle.linkBeside(exe, source: source)
     }
 
     func cleanup() {
