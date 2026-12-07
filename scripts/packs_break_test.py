@@ -974,7 +974,8 @@ MUTATIONS = [
 
 
 def build():
-    r = subprocess.run(["swift", "build", "--build-system", "native"], cwd=ROOT, capture_output=True, text=True)
+    # the workflow build (ci.yml): default build system, never --build-system native
+    r = subprocess.run(["swift", "build", "-j", "2"], cwd=ROOT, capture_output=True, text=True)
     return r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
 
 
