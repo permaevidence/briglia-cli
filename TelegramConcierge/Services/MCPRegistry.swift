@@ -769,6 +769,7 @@ actor MCPRegistry {
             }
             #endif
         }
+        env = Self.legacyPlaywrightEnvironment(config, base: env)
         let resolved = Self.resolveExecutable(config: config)
         let client = MCPClient(config: resolved, resolvedEnvironment: env)
         if let browseLease { browseLeases[ObjectIdentifier(client)] = browseLease }
@@ -899,22 +900,24 @@ actor MCPRegistry {
     /// user-authored servers keep `baseEnvironment()` as written.
     nonisolated static func managedPlaywrightEnvironment(base: [String: String], server: Bool,
                                                          dataRoot: URL = StoragePaths.dataRoot) -> [String: String] {
-        var env = base
-        let cache = dataRoot.appendingPathComponent("cache/node-compile-cache", isDirectory: true)
-        try? FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        env["NODE_COMPILE_CACHE"] = cache.path
-        #if os(macOS)
-        if (env["TMPDIR"] ?? "").isEmpty {
-            var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
-            if confstr(_CS_DARWIN_USER_TEMP_DIR, &buf, buf.count) > 0 { env["TMPDIR"] = String(cString: buf) }
-        }
-        #endif
+        var env = NodeEnvironment.privatized(base, dataRoot: dataRoot)
         if server, ManagedPlaywright.Layout().browserProfile == nil {
             let profile = dataRoot.appendingPathComponent("browser-profile", isDirectory: true)
             try? FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             env["PLAYWRIGHT_MCP_USER_DATA_DIR"] = profile.path
         }
         return env
+    }
+
+    /// Plan §35.9 (F11): the unmodified `npx @playwright/mcp@latest` entry an
+    /// older Briglia wrote is Briglia's own too. It is still spawned while
+    /// the migration to the managed copy is pending or failed (offline), and
+    /// `npx` starts npm, which turns on Node's compile cache: give it the
+    /// private cache and temp folder. Every other entry is returned unchanged.
+    nonisolated static func legacyPlaywrightEnvironment(_ config: MCPServerConfig, base: [String: String]) -> [String: String] {
+        guard config.name == ManagedPlaywright.serverName,
+              case .legacyAuto = ManagedPlaywright.shape(of: config, layout: ManagedPlaywright.Layout()) else { return base }
+        return NodeEnvironment.privatized(base)
     }
 
     /// Internal: `ManagedPlaywright` runs npm and its verification handshake

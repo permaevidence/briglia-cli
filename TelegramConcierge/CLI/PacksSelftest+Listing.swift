@@ -15,6 +15,7 @@ extension PacksHarness {
         runDownloads()
         runDownloadRefusal()
         runHints()
+        runDownloadStall()
         runExtraction()
         runExtractionHostile()
         runZipDebInstall()

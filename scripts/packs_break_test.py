@@ -973,6 +973,39 @@ MUTATIONS = [
     ("P394", "M2b: Briglia's skills are not found in a release (Contents/Resources) bundle", "TV98", "m2b python env launchers",
      PUE,
      [('        for sub in ["Contents/Resources/BundledSkills", "BundledSkills"] {', '        for sub in ["BundledSkills"] {')]),
+    # Fresh-Mac gate F1 (silent networks, plain wording): planted bugs P910-P915.
+    ("P910", "F1: the no-data watch never cancels a silent request", "TF1", "download stall",
+     T + "PackDownload.swift",
+     [("            if !cancelled && !stalled, let stall, stall.expired { stalled = true; task.cancel() }\n", "")]),
+    # P911 (only the abandon rule removed) is RETIRED, masked by design: the post-backoff budget check still
+    # stops the retry. The abandon rule stays as defence in depth; P919 (outer safeguard only) and P911b
+    # (both removed) are the planted bugs that must be caught instead.
+    ("P911b", "F1: a silent address is retried three times (abandon rule and post-backoff budget check both removed)", "TF1", "download stall",
+     T + "PackDownload.swift",
+     [("                if f.transient && attemptsHere < 3 && !watch.abandons(f) {", "                if f.transient && attemptsHere < 3 {"),
+      ("                    if !watch.expired { continue }   // F1: no new request once this address's no-data budget is spent",
+       "                    continue")]),
+    ("P912", "F1: the watch also cuts downloads that are delivering", "TF4", "download stall",
+     T + "PackDownload.swift",
+     [("    var expired: Bool { deliveredNothing && Date().timeIntervalSince(started) >= limit }",
+       "    var expired: Bool { Date().timeIntervalSince(started) >= limit }")]),
+    ("P913", "F1: the second address shares the first one's spent budget", "TF2", "download stall",
+     T + "PackDownload.swift",
+     [("            if attemptsHere == 0 { watch = PackStallWatch() }   // each address gets its own no-data budget\n", "")]),
+    ("P914", "F1: the pack report keeps the bare cause (no reason, no action)", "TF5", "download stall",
+     T + "PackSupervisor.swift",
+     [("                var d = f.reportDetails\n", "                var d = f.details\n"),
+      ("                                        userAction: f.userAction)", "                                        userAction: nil)")]),
+    ("P915", "F1: offline gets no plain reason", "TF6", "download stall",
+     T + "PackDownload.swift",
+     [('        case .offline: d["reason"] = "no internet connection (the download server could not be reached)"\n', "")]),
+    ("P919", "F1: a retry is sent after the address's no-data budget ran out in the backoff", "TF8", "download stall",
+     T + "PackDownload.swift",
+     [("                    if !watch.expired { continue }   // F1: no new request once this address's no-data budget is spent",
+       "                    continue")]),
+    ("P922", "F1: a cancel during the backoff is reported as the saved failure", "TF9", "download stall",
+     T + "PackDownload.swift",
+     [("                    if shouldCancel() { return .failed(.init(cause: .cancelled, transient: false, details: [:])) }\n                    if !watch.expired", "                    if !watch.expired")]),
 ]
 
 

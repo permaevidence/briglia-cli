@@ -60,6 +60,62 @@ struct PackDownloadFailure: Error, Equatable {
     var cause: PackFailureReport.Cause
     var transient: Bool
     var details: [String: String]
+
+    /// Fresh-Mac gate F1: what the reader sees (`/status`, doctor,
+    /// `__office-convert`, the install line) for a failed download: plain
+    /// words in `details["reason"]` and an instruction, instead of the bare
+    /// cause name. Error code, message and address stay in `details`.
+    var reportDetails: [String: String] {
+        var d = details
+        switch cause {
+        case .offline: d["reason"] = "no internet connection (the download server could not be reached)"
+        case .timeout:
+            d["reason"] = details["stalled"] == "1" || details["bytes_received"] == "0"
+                ? "the download timed out: no data arrived (the connection or a firewall may be blocking it)"
+                : "the download timed out"
+        default: break
+        }
+        return d
+    }
+
+    var userAction: String? {
+        switch cause {
+        case .network_blocked: return "This network is blocking downloads; try another Wi-Fi."
+        case .offline, .timeout: return "Check the internet connection."
+        default: return nil
+        }
+    }
+}
+
+/// Fresh-Mac gate F1 (silent-drop networks: captive portal, firewall): an
+/// address that has delivered no byte for `limit` since its first request
+/// is not retried. Its attempt ends as `timeout` and the fetch moves to the
+/// next address; with none left the install fails as `timeout` (an ordinary
+/// cool-down). An address that delivers bytes is never cut by this watch:
+/// slow but progressing downloads keep the per-request idle timeout only.
+final class PackStallWatch: @unchecked Sendable {
+    static var defaultLimit: TimeInterval {
+        if let ms = PackSeams.env("BRIGLIA_PACK_TEST_STALL_MS"), let v = Double(ms) { return v / 1000 }
+        return 60
+    }
+
+    let limit: TimeInterval
+    private let lock = NSLock()
+    private let started = Date()
+    private var bytes: Int64 = 0
+
+    init(limit: TimeInterval = PackStallWatch.defaultLimit) { self.limit = limit }
+
+    func received(_ n: Int) { lock.lock(); bytes += Int64(n); lock.unlock() }
+
+    /// No byte yet from this address.
+    var deliveredNothing: Bool { lock.lock(); defer { lock.unlock() }; return bytes == 0 }
+
+    /// No byte from this address within `limit` of its first request.
+    var expired: Bool { deliveredNothing && Date().timeIntervalSince(started) >= limit }
+
+    /// A failure after which this address gets no further attempt.
+    func abandons(_ f: PackDownloadFailure) -> Bool { f.cause == .timeout && deliveredNothing }
 }
 
 /// How many bytes a download may have. Every pack and the LibreOffice app
@@ -121,6 +177,9 @@ final class PackDownloader: NSObject, @unchecked Sendable {
     /// must pass it (Chrome: Google's host only, §26.3); nil = any host
     /// `allowed` admits (every pack and LibreOffice: their hash pins them).
     var hostAllowed: ((String) -> Bool)?
+
+    /// The per-address no-data watch (F1); nil = only the idle timeout.
+    var stall: PackStallWatch?
 
     /// Bytes written by the last hop (the received file's size).
     var receivedBytes: Int64 { lock.lock(); defer { lock.unlock() }; return received }
@@ -195,15 +254,25 @@ final class PackDownloader: NSObject, @unchecked Sendable {
         }
         task.resume()
         var cancelled = false
+        var stalled = false
         while done.wait(timeout: .now() + 0.2) == .timedOut {
             if !cancelled && shouldCancel() { cancelled = true; task.cancel() }
+            if !cancelled && !stalled, let stall, stall.expired { stalled = true; task.cancel() }
         }
         session?.invalidateAndCancel()
         lock.lock(); defer { lock.unlock() }
         try? handle?.close(); handle = nil
         if cancelled { return .failed(.init(cause: .cancelled, transient: false, details: ["url": url.absoluteString])) }
+        if stalled, received == 0 {
+            return .failed(.init(cause: .timeout, transient: true,
+                                 details: ["url": url.absoluteString, "stalled": "1", "bytes_received": "0",
+                                           "network_error": "no data arrived within \(Int(stall?.limit ?? 0)) s"]))
+        }
         if let redirect { return .redirect(redirect) }
-        if let failure { return .failed(failure) }
+        if var failure {
+            if failure.cause == .timeout { failure.details["bytes_received"] = "\(received)" }
+            return .failed(failure)
+        }
         // Complete only at exactly the pinned size, or, for a range, at the
         // declared length (a close-delimited body must at least reach the
         // lower bound; it can never exceed the upper one, see didReceive).
@@ -303,6 +372,7 @@ extension PackDownloader: URLSessionDataDelegate, RoutedDataTaskDelegate {
         hasher.update(data: data)
         let p = Progress(bytes: received, total: declared >= 0 ? declared : size.upper)
         lock.unlock()
+        stall?.received(data.count)
         onProgress(p)
     }
 
@@ -351,10 +421,13 @@ enum PackFetch {
         var last: PackDownloadFailure?
         var index = 0
         var attemptsHere = 0
+        var watch = PackStallWatch()
         while index < addresses.count {
             if shouldCancel() { return .failed(.init(cause: .cancelled, transient: false, details: [:])) }
             let url = addresses[index]
+            if attemptsHere == 0 { watch = PackStallWatch() }   // each address gets its own no-data budget
             let d = PackDownloader(expected: artifact.size, destination: file, shouldCancel: shouldCancel, onProgress: progress)
+            d.stall = watch
             attemptsHere += 1
             switch d.fetch(url) {
             case .success(let sha):
@@ -367,9 +440,10 @@ enum PackFetch {
             case .failure(let f):
                 if f.cause == .cancelled { return .failed(f) }
                 last = f
-                if f.transient && attemptsHere < 3 {
+                if f.transient && attemptsHere < 3 && !watch.abandons(f) {
                     Thread.sleep(forTimeInterval: backoff[min(attemptsHere - 1, backoff.count - 1)])
-                    continue
+                    if shouldCancel() { return .failed(.init(cause: .cancelled, transient: false, details: [:])) }
+                    if !watch.expired { continue }   // F1: no new request once this address's no-data budget is spent
                 }
                 index += 1; attemptsHere = 0
             }

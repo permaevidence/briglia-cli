@@ -120,11 +120,22 @@ MUTATIONS = [
      "            try RuntimeFS.restrictTree(payload)\n", ""),
     ("Y5 the per-exec venv check skips pyvenv.cfg", "python", PY,
      '              RuntimeFS.sha256(file: dir.appendingPathComponent("env/pyvenv.cfg")) == v.binarySHA256,', "              true,"),
+    # Fresh-Mac gate F11 (plan §35.9): planted bugs P907-P909.
+    ("P907 the private Node's probe runs npm with the shared /tmp compile cache", "private compile cache", NODE,
+     '        let env = NodeEnvironment.privatized(["PATH": "\\(bin):/usr/bin:/bin", "HOME": NSHomeDirectory()])',
+     '        let env = ["PATH": "\\(bin):/usr/bin:/bin", "HOME": NSHomeDirectory()]'),
+    ("P908 a shared Node's check runs npm with the shared /tmp compile cache", "private compile cache", NODE,
+     '            let env = NodeEnvironment.privatized(["PATH": "\\(dir):/usr/bin:/bin", "HOME": NSHomeDirectory()])',
+     '            let env = ["PATH": "\\(dir):/usr/bin:/bin", "HOME": NSHomeDirectory()]'),
+    ("P909 the Playwright install's Node check keeps the inherited environment", "private compile cache", S + "ManagedPlaywright.swift",
+     "environment: NodeEnvironment.privatized(ProcessInfo.processInfo.environment), timeout: 15)",
+     "environment: ProcessInfo.processInfo.environment, timeout: 15)"),
 ]
 
 
 def build():
-    r = subprocess.run(["swift", "build", "--build-system", "native"], cwd=ROOT, capture_output=True, text=True)
+    # the workflow build (ci.yml): default build system, never --build-system native
+    r = subprocess.run(["swift", "build", "-j", "2"], cwd=ROOT, capture_output=True, text=True)
     return r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
 
 
@@ -139,10 +150,14 @@ def selftest(only):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--only", type=int)
+    p.add_argument("--ids", help="comma-separated label prefixes, e.g. P907,P908")
     a = p.parse_args()
+    ids = set(a.ids.split(",")) if a.ids else None
     caught = total = 0
     for n, (label, only, rel, old, new) in enumerate(MUTATIONS, 1):
         if a.only and a.only != n:
+            continue
+        if ids and label.split()[0] not in ids:
             continue
         total += 1
         path = ROOT / rel

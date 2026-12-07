@@ -27,9 +27,11 @@ ROOT = Path(__file__).resolve().parent.parent
 LINUX_JOBS = ["-j", "2"] if sys.platform.startswith("linux") else []
 T = "TelegramConcierge/CLI/QuickSetup/QuickSetupTerminal.swift"
 M = "TelegramConcierge/CLI/Menu/MenuWorkflow.swift"
+C = "TelegramConcierge/CLI/QuickSetup/QuickSetupCommand.swift"
+SERVER = "F5 hand-off: "
 
 # (label, test, check label prefix that must fail, file, old, new)
-# test: "selftest" (__quicksetup-selftest --only 19.) or "e2e" (quicksetup_terminal_test.py)
+# test: "selftest" (__quicksetup-selftest --only 19.), "server" (--only "2. server") or "e2e" (quicksetup_terminal_test.py)
 BREAKS = [
     ("Q1 the name is saved around the settings writer", "selftest", "qs A: every save went through the settings writer seam", T,
      '            let r = await act(["action": "name", "name": name])',
@@ -73,6 +75,23 @@ BREAKS = [
      '        complete && progress != progressMarker', '        complete'),
     ("Q18 completion clears the resume marker before the handoff", "selftest", "qs M: …so the next run resumes", T,
      '[SetupWizard.completeKey: "true", SetupWizard.progressKey: Self.progressMarker]', '[SetupWizard.completeKey: "true", SetupWizard.progressKey: nil]'),
+    # Fresh-Mac gate F5 (the live-menu hand-off): planted bugs P900-P906.
+    ("P900 the hand-off navigation is refused like any same-site request", "server",
+     SERVER + "same-site top-level navigation to /start with a valid token", C,
+     "        let handOff = Self.isSameSiteStartNavigation(request)", "        let handOff = false"),
+    ("P901 the hand-off answers the 303 whose redirected GET / is refused", "server",
+     SERVER + "same-site top-level navigation to /start with a valid token", C,
+     "            if handOff { return Self.handOffPage(cookie: cookie) }\n", ""),
+    ("P902 same-site is admitted on every path", "server", SERVER + "same-site to any other path is refused", C,
+     '        request.method == "GET" && request.path == "/start"', '        request.method == "GET"'),
+    ("P903 same-site is admitted for any method", "server", SERVER + "a same-site POST is refused", C,
+     '        request.method == "GET" && request.path == "/start"', '        request.path == "/start"'),
+    ("P904 same-site /start is admitted without a navigation", "server", SERVER + "same-site /start that is not a navigation", C,
+     '            && request.headers["sec-fetch-mode"] == "navigate"\n', ""),
+    ("P905 same-site /start is admitted into a frame", "server", SERVER + "a same-site navigation into a frame is refused", C,
+     '            && (request.headers["sec-fetch-dest"].map { $0 == "document" } ?? true)', ""),
+    ("P906 a cross-site navigation counts as the hand-off", "server", SERVER + "a cross-site navigation to /start is refused", C,
+     '            && request.headers["sec-fetch-site"] == "same-site"\n', ""),
 ]
 
 
@@ -81,10 +100,11 @@ def run(cmd, cwd, timeout=None, env=None):
 
 
 def build(tree, scratch):
-    r = run(["swift", "build", "--build-system", "native", *LINUX_JOBS, "--scratch-path", str(scratch)], tree, timeout=5400)
+    # the workflow build (ci.yml): default build system, never --build-system native
+    r = run(["swift", "build", "-j", "2", "--scratch-path", str(scratch)], tree, timeout=5400)
     if r.returncode != 0:
         raise RuntimeError("build failed:\n" + (r.stdout + r.stderr)[-3000:])
-    out = run(["swift", "build", "--build-system", "native", "--scratch-path", str(scratch), "--show-bin-path"], tree).stdout.strip()
+    out = run(["swift", "build", "--scratch-path", str(scratch), "--show-bin-path"], tree).stdout.strip()
     return Path(out) / "briglia"
 
 
@@ -106,7 +126,8 @@ def test(kind, binary, tree, workdir):
     try:
         if kind == "e2e":
             return run([sys.executable, str(tree / "scripts" / "quicksetup_terminal_test.py"), str(binary)], tree, timeout=900, env=env)
-        return run([str(binary), "__quicksetup-selftest", "--only", "19."], workdir, timeout=600, env=env)
+        only = "2. server" if kind == "server" else "19."
+        return run([str(binary), "__quicksetup-selftest", "--only", only], workdir, timeout=600, env=env)
     except subprocess.TimeoutExpired as exc:
         return Timed(exc)
 
@@ -129,7 +150,7 @@ def main():
     args = ap.parse_args()
     work = Path(tempfile.mkdtemp(prefix="bm-qsbreak-", dir="/tmp" if os.path.isdir("/tmp") else None))
     if args.in_place:
-        dirty = run(["git", "status", "--porcelain", "--", T, M], ROOT).stdout.strip()
+        dirty = run(["git", "status", "--porcelain", "--", T, M, C], ROOT).stdout.strip()
         if dirty:
             print("refusing --in-place: uncommitted changes in " + dirty)
             return 2
@@ -147,7 +168,8 @@ def main():
     failures = executed = 0
     try:
         binary = build(tree, scratch)
-        for kind in ("selftest", "e2e"):
+        chosen = [b for b in BREAKS if not args.only or b[0].split()[0] in args.only.split(",")]
+        for kind in [k for k in ("selftest", "server", "e2e") if any(b[1] == k for b in chosen)]:
             test_tool_shims.take()
             r = test(kind, binary, tree, work)
             ok = r.returncode == 0 and not test_tool_shims.expect_none(f"positive control ({kind})")

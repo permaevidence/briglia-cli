@@ -374,7 +374,7 @@ enum ManagedPlaywright {
         for node in candidates {
             let dir = URL(fileURLWithPath: node).deletingLastPathComponent().path
             let probe = runDetached(executable: node, arguments: ["--version"], cwd: nil,
-                                    environment: ProcessInfo.processInfo.environment, timeout: 15)
+                                    environment: NodeEnvironment.privatized(ProcessInfo.processInfo.environment), timeout: 15)
             let version = probe.output.trimmingCharacters(in: .whitespacesAndNewlines)
             guard probe.exitCode == 0, let major = Int(version.dropFirst().split(separator: ".").first ?? "") else {
                 reasons.append("\(node): does not answer --version"); continue

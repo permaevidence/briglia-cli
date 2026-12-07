@@ -299,10 +299,10 @@ final class PackSupervisorRun {
             case .refused(let actual, let urls):
                 throw PackRefusalRaised(actual: actual, urls: urls, artifact: a)
             case .failed(let f):
-                var d = f.details
+                var d = f.reportDetails
                 d["artifact"] = a.name
                 throw PackRecipeFailure(step: f.cause == .hash_mismatch ? .hash : .download, cause: f.cause, details: d,
-                                        userAction: f.cause == .network_blocked ? "This network is blocking downloads; try another Wi-Fi." : nil)
+                                        userAction: f.userAction)
             }
             PackSeams.crash("after-download")
             before += a.size

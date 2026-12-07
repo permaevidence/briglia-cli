@@ -66,6 +66,36 @@ final class QuickSetupRouter: @unchecked Sendable {
 
         """.utf8)) }
 
+    /// Fresh-Mac gate F5: the live-menu hand-off moves the open page from the
+    /// menu's server to the assistant's, on another loopback port. Browsers
+    /// call that navigation `Sec-Fetch-Site: same-site`. Only this one request
+    /// is admitted despite it: a top-level document navigation (`GET /start`,
+    /// `Sec-Fetch-Mode: navigate`, `Sec-Fetch-Dest: document` when sent) on
+    /// this server's own loopback Host (checked before). The single-use token
+    /// still decides; every other same-site or cross-site request stays 403.
+    static func isSameSiteStartNavigation(_ request: Request) -> Bool {
+        request.method == "GET" && request.path == "/start"
+            && request.headers["sec-fetch-site"] == "same-site"
+            && request.headers["sec-fetch-mode"] == "navigate"
+            && (request.headers["sec-fetch-dest"].map { $0 == "document" } ?? true)
+    }
+
+    /// The hand-off answer: the cookie plus a same-origin refresh to `/`. A
+    /// 303 would carry the same-site origin into the redirected `GET /`
+    /// (fetch metadata follows the redirect chain), which the guard refuses;
+    /// the refresh is started by this page, so `/` arrives same-origin.
+    static func handOffPage(cookie: String) -> Response {
+        Response(status: 200, headers: [
+            ("Content-Type", "text/html; charset=utf-8"),
+            ("Set-Cookie", "bqs=\(cookie); HttpOnly; SameSite=Strict; Path=/"),
+        ], body: Data("""
+            <!doctype html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=/"><title>Briglia</title></head><body>
+            <p><a href="/">Open the Briglia menu</a></p>
+            </body></html>
+
+            """.utf8))
+    }
+
     static func json(_ status: Int, _ object: [String: Any]) -> Response {
         let data = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data("{}".utf8)
         return Response(status: status, headers: [("Content-Type", "application/json")], body: data)
@@ -74,7 +104,8 @@ final class QuickSetupRouter: @unchecked Sendable {
     func handle(_ request: Request) async -> Response {
         let expectedHost = "127.0.0.1:\(port())"
         guard request.headers["host"] == expectedHost else { return .status(400) }
-        if let site = request.headers["sec-fetch-site"], site != "same-origin", site != "none" { return .status(403) }
+        let handOff = Self.isSameSiteStartNavigation(request)
+        if let site = request.headers["sec-fetch-site"], site != "same-origin", site != "none", !handOff { return .status(403) }
         if request.method == "OPTIONS" { return .status(403) }
         if request.method == "POST" {
             guard request.headers["origin"] == "http://\(expectedHost)",
@@ -85,6 +116,7 @@ final class QuickSetupRouter: @unchecked Sendable {
         if request.path == "/start" {
             guard request.method == "GET", let token = QuickSetupHTTPServer.startToken(fromQuery: request.query),
                   let cookie = await workflow.exchange(token: token) else { return Self.usedLinkPage }
+            if handOff { return Self.handOffPage(cookie: cookie) }
             return Response(status: 303, headers: [
                 ("Location", "/"),
                 ("Set-Cookie", "bqs=\(cookie); HttpOnly; SameSite=Strict; Path=/"),
