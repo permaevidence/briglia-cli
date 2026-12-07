@@ -269,9 +269,13 @@ enum RuntimeProcessIdentity {
     /// Positively gone: another boot, no such pid, or the pid was reused
     /// (different start time). Unknown is NOT gone.
     static func ownerGone(_ a: RuntimeAttempt) -> Bool {
-        if let boot = a.bootId, let now = bootId(), boot != now { return true }
-        if kill(a.pid, 0) != 0 && errno == ESRCH { return true }
-        if let recorded = a.processStart, let live = startTime(pid: a.pid), live != recorded { return true }
+        gone(pid: a.pid, start: a.processStart, boot: a.bootId)
+    }
+
+    static func gone(pid: Int32, start: UInt64?, boot: String?) -> Bool {
+        if let boot, let now = bootId(), boot != now { return true }
+        if kill(pid, 0) != 0 && errno == ESRCH { return true }
+        if let recorded = start, let live = startTime(pid: pid), live != recorded { return true }
         return false
     }
 }

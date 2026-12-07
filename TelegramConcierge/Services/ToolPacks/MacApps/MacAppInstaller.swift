@@ -152,7 +152,13 @@ actor MacAppInstallOwner {
     /// folder so `briglia doctor` (another process) can show them. Not the
     /// shared store: these are exactly the failures that may have happened
     /// because the store could not be written.
-    struct MemoryEntry: Codable, Sendable { var report: PackFailureReport; var until: Date }
+    /// `owner` names the process that enforces the cooldown; another
+    /// process shows the entry only while that owner lives (review r3: a
+    /// restarted assistant starts with no cooldown, so none is reported).
+    struct MemoryEntry: Codable, Sendable {
+        var report: PackFailureReport; var until: Date
+        var ownerPid: Int32?; var ownerStart: UInt64?; var bootId: String?
+    }
     private static let memoryLock = NSLock()
     nonisolated(unsafe) private static var memoryView: [MacAppID: (PackFailureReport, Date)] = [:]
     static var memoryFile: URL { RuntimePaths.dataRoot.appendingPathComponent("macapps-owner-failures.json") }
@@ -161,7 +167,11 @@ actor MacAppInstallOwner {
         memoryLock.lock()
         memoryView[app] = v
         var all: [String: MemoryEntry] = [:]
-        for (k, e) in memoryView { all[k.rawValue] = MemoryEntry(report: e.0, until: e.1) }
+        let pid = getpid()
+        for (k, e) in memoryView {
+            all[k.rawValue] = MemoryEntry(report: e.0, until: e.1, ownerPid: pid,
+                                          ownerStart: RuntimeProcessIdentity.startTime(pid: pid), bootId: RuntimeProcessIdentity.bootId())
+        }
         memoryLock.unlock()
         if all.isEmpty { try? FileManager.default.removeItem(at: memoryFile); return }
         if let d = try? JSONEncoder().encode(all) {
@@ -181,6 +191,9 @@ actor MacAppInstallOwner {
         if let v = local { return v.1 > now ? v : nil }
         guard let d = FileManager.default.contents(atPath: memoryFile.path),
               let all = try? JSONDecoder().decode([String: MemoryEntry].self, from: d), let e = all[app.rawValue], e.until > now else { return nil }
+        // Only the living owner's cooldowns; this process's own are local.
+        guard let pid = e.ownerPid, pid != getpid(),
+              !RuntimeProcessIdentity.gone(pid: pid, start: e.ownerStart, boot: e.bootId) else { return nil }
         return (e.report, e.until)
     }
 

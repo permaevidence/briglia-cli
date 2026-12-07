@@ -144,9 +144,25 @@ enum MacAppOutcome {
         clear(app, source: MacAppSource.compiled(app))
     }
 
-    /// A success, an explicit retry or a verified app: this digest starts clean.
+    /// A success, an explicit retry or a verified app: this digest starts
+    /// clean, including a legacy `refused` file for the same digest (review
+    /// r3); a legacy refusal of another digest is kept.
     static func clear(_ app: MacAppID, source: MacAppSource) {
         try? PackFS.unlinkFile(recordURL(app, digest: source.digest))
+        let legacy = PackStorePaths.pinFile(MacAppInstallRef.ref(app), "refused")
+        if RuntimeFS.kind(legacy.path) != .absent,
+           let r = (try? PackFS.readJSON(PackRefusal.self, legacy)) ?? nil, r.pinDigest == source.digest {
+            try? PackFS.unlinkFile(legacy)
+        }
+    }
+
+    /// Any record (refusal, cooldown, expired or not) or a legacy refusal of
+    /// this digest exists: a verified app should reconcile it.
+    static func hasRecord(_ app: MacAppID, source: MacAppSource) -> Bool {
+        if RuntimeFS.kind(recordURL(app, digest: source.digest).path) != .absent { return true }
+        let legacy = PackStorePaths.pinFile(MacAppInstallRef.ref(app), "refused")
+        guard RuntimeFS.kind(legacy.path) != .absent else { return false }
+        return ((try? PackFS.readJSON(PackRefusal.self, legacy)) ?? nil)?.pinDigest == source.digest
     }
 
     struct Blocking: Equatable {

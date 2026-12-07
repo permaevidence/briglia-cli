@@ -41,7 +41,7 @@ struct ToolchainCommand: AsyncParsableCommand {
         let name = MacAppSpec.compiled(app).displayName
         if let sel = MacAppDetector.detect(app).selected, !retry {
             // The user's own install clears an earlier failure (review r2).
-            MacAppOutcome.clearIfFree(app)
+            if MacAppOutcome.hasRecord(app, source: MacAppSource.compiled(app)) { MacAppOutcome.clearIfFree(app) }
             print("\(name) \(sel.version) is installed at \(sel.bundle).")
             return
         }

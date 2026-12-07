@@ -271,6 +271,15 @@ actor MCPRegistry {
         if let refusal = Self.browseConfigRefusal(entry.config, policy: entry.browsePolicy) {
             return MCPToolCallResult(text: jsonError(refusal), images: [])
         }
+        #if os(macOS)
+        // Chrome replaced while the server was starting (review r3): its
+        // launch settings were chosen for the old copy. Never forward; the
+        // next call respawns for the new one (the stamp differs).
+        if Self.isManagedBrowse(entry.config), !entry.browseWithoutChrome, let b = entry.browseBundle,
+           let refusal = Self.browseStaleRefusal(spawnedStamp: entry.browseStamp, nowStamp: ManagedBrowseRuntime.stamp(b)) {
+            return MCPToolCallResult(text: jsonError(refusal), images: [])
+        }
+        #endif
         do {
             return try await entry.client.callTool(name: accepted.toolName, arguments: args)
         } catch {
@@ -289,6 +298,13 @@ actor MCPRegistry {
         }
         #endif
         return nil
+    }
+
+    /// nil = the server's Chrome is the copy its launch settings were
+    /// written for; else the refusal (the bundle changed after spawn).
+    nonisolated static func browseStaleRefusal(spawnedStamp: String?, nowStamp: String?) -> String? {
+        (nowStamp ?? "-") == (spawnedStamp ?? "-") ? nil
+            : "Browse did not start: Chrome was updated while Browse was starting. Try again; Briglia will use the new Chrome."
     }
 
     nonisolated static func browseDispatchRefusal(_ config: MCPServerConfig) -> String? {
