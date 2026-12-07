@@ -892,7 +892,7 @@ actor MCPRegistry {
     }
 
     /// Plan §35.9 (fresh-Mac gate F11) and §35.6 item 3: Briglia's own
-    /// Playwright runs keep Node's compile cache and temporary files in
+    /// Playwright runs keep Node's compile cache off and temporary files in
     /// Briglia's folders, never the shared /tmp; the managed server's Chrome
     /// profile is Briglia's own for the default assistant too (an extra
     /// assistant passes `--user-data-dir` on its command line, which wins).
@@ -900,7 +900,7 @@ actor MCPRegistry {
     /// user-authored servers keep `baseEnvironment()` as written.
     nonisolated static func managedPlaywrightEnvironment(base: [String: String], server: Bool,
                                                          dataRoot: URL = StoragePaths.dataRoot) -> [String: String] {
-        var env = NodeEnvironment.privatized(base, dataRoot: dataRoot)
+        var env = NodeEnvironment.privatized(base)
         if server, ManagedPlaywright.Layout().browserProfile == nil {
             let profile = dataRoot.appendingPathComponent("browser-profile", isDirectory: true)
             try? FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -912,8 +912,8 @@ actor MCPRegistry {
     /// Plan §35.9 (F11): the unmodified `npx @playwright/mcp@latest` entry an
     /// older Briglia wrote is Briglia's own too. It is still spawned while
     /// the migration to the managed copy is pending or failed (offline), and
-    /// `npx` starts npm, which turns on Node's compile cache: give it the
-    /// private cache and temp folder. Every other entry is returned unchanged.
+    /// `npx` starts npm, which turns on Node's compile cache: turn it off
+    /// and give it the private temp folder. Every other entry is returned unchanged.
     nonisolated static func legacyPlaywrightEnvironment(_ config: MCPServerConfig, base: [String: String]) -> [String: String] {
         guard config.name == ManagedPlaywright.serverName,
               case .legacyAuto = ManagedPlaywright.shape(of: config, layout: ManagedPlaywright.Layout()) else { return base }

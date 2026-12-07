@@ -720,7 +720,7 @@ final class RuntimeHarness {
             }
         }
         func privateEnv(_ env: [String: String], root: URL) -> Bool {
-            guard env["NODE_COMPILE_CACHE"] == NodeEnvironment.cacheDirectory(dataRoot: root).path else { return false }
+            guard env[NodeEnvironment.disableKey] == "1", env["NODE_COMPILE_CACHE"] == nil else { return false }
             #if os(macOS)
             let tmp = env["TMPDIR"] ?? ""
             return !tmp.isEmpty && !tmp.hasPrefix("/tmp") && !tmp.hasPrefix("/private/tmp")
@@ -736,18 +736,18 @@ final class RuntimeHarness {
               why == nil && shared != nil && runtimeRuns.filter { $0.0.hasPrefix("node.") }.count == 2
                 && runtimeRuns.filter { $0.0.hasPrefix("npm.") }.count == 2, "\(String(describing: why)) \(runtimeRuns.map(\.0))")
         let bad = runtimeRuns.filter { !privateEnv($0.1, root: RuntimePaths.dataRoot) }
-        check("F11: every node/npm run of the Node selection gets Briglia's compile cache and a private TMPDIR",
+        check("F11: every node/npm run of the Node selection runs with the compile cache off and a private TMPDIR",
               !runtimeRuns.isEmpty && bad.isEmpty,
-              bad.map { "\($0.0): NODE_COMPILE_CACHE=\($0.1["NODE_COMPILE_CACHE"] ?? "-") TMPDIR=\($0.1["TMPDIR"] ?? "-")" }.joined(separator: "; "))
+              bad.map { "\($0.0): NODE_DISABLE_COMPILE_CACHE=\($0.1[NodeEnvironment.disableKey] ?? "-") NODE_COMPILE_CACHE=\($0.1["NODE_COMPILE_CACHE"] ?? "-") TMPDIR=\($0.1["TMPDIR"] ?? "-")" }.joined(separator: "; "))
         for (f, _) in runtimeRuns { try? fm.removeItem(at: rec.appendingPathComponent(f)) }
         let resolved = ManagedPlaywright.resolveNodeDirectory(preferred: bin.appendingPathComponent("node").path)
         let playwrightRuns = records()
-        check("F11: the Playwright install's Node check gets the private compile cache too",
+        check("F11: the Playwright install's Node check runs with the compile cache off too",
               resolved.directory == bin.path && playwrightRuns.count == 1 && playwrightRuns.allSatisfy { privateEnv($0.1, root: RuntimePaths.dataRoot) },
-              "\(resolved) \(playwrightRuns.map { "\($0.0) \($0.1["NODE_COMPILE_CACHE"] ?? "-")" })")
+              "\(resolved) \(playwrightRuns.map { "\($0.0) \($0.1[NodeEnvironment.disableKey] ?? "-")" })")
         let npmCI = ManagedPlaywright.Context.environment(nodeDirectory: bin.path, base: BrowserAutomationBootstrap.Dependencies().baseEnvironment)
-        check("F11: the Playwright npm ci and its handshake run with the private compile cache",
-              privateEnv(npmCI, root: StoragePaths.dataRoot), "\(npmCI["NODE_COMPILE_CACHE"] ?? "-") \(npmCI["TMPDIR"] ?? "-")")
+        check("F11: the Playwright npm ci and its handshake run with the compile cache off",
+              privateEnv(npmCI, root: StoragePaths.dataRoot), "\(npmCI[NodeEnvironment.disableKey] ?? "-") \(npmCI["TMPDIR"] ?? "-")")
         try? fm.removeItem(at: top)
         try? fm.removeItem(at: rec)
     }

@@ -7,21 +7,20 @@ import Darwin
 
 /// Plan §35.9 (fresh-Mac gates F11): every Node process Briglia itself
 /// starts (version probes, `npm --version`, the Playwright `npm ci` and its
-/// verification handshake, the managed Browse server) keeps Node's compile
-/// cache in Briglia's own folder, never `<tmp>/node-compile-cache` in the
-/// shared /tmp (npm turns that cache on by itself). On macOS an unset TMPDIR
+/// verification handshake, the managed Browse server) runs with Node's
+/// compile cache disabled: npm turns that cache on by itself, which would
+/// write `<tmp>/node-compile-cache` in the shared /tmp, and a cache under
+/// Briglia's data root would be created by Node with the default umask
+/// (owner decision 2026-12-07: no cache anywhere). On macOS an unset TMPDIR
 /// becomes the user's Darwin temp folder. User-authored MCP servers keep
 /// their own environment. The single place these variables are set.
 enum NodeEnvironment {
-    static func cacheDirectory(dataRoot: URL) -> URL {
-        dataRoot.appendingPathComponent("cache/node-compile-cache", isDirectory: true)
-    }
+    static let disableKey = "NODE_DISABLE_COMPILE_CACHE"
 
-    static func privatized(_ base: [String: String], dataRoot: URL = RuntimePaths.dataRoot) -> [String: String] {
+    static func privatized(_ base: [String: String]) -> [String: String] {
         var env = base
-        let cache = cacheDirectory(dataRoot: dataRoot)
-        try? FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        env["NODE_COMPILE_CACHE"] = cache.path
+        env[disableKey] = "1"                       // wins over module.enableCompileCache() (npm)
+        env.removeValue(forKey: "NODE_COMPILE_CACHE")
         #if os(macOS)
         if (env["TMPDIR"] ?? "").isEmpty {
             var buf = [CChar](repeating: 0, count: Int(PATH_MAX))

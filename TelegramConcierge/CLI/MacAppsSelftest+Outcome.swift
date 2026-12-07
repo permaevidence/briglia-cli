@@ -445,24 +445,25 @@ extension MacAppsHarness {
             let root = group.appendingPathComponent("env-root")
             let env = MCPRegistry.managedPlaywrightEnvironment(base: ["PATH": "/usr/bin"], server: true, dataRoot: root)
             let npm = MCPRegistry.managedPlaywrightEnvironment(base: ["TMPDIR": "/given/"], server: false, dataRoot: root)
-            check("MO26", "env: Briglia's Playwright runs keep Node's compile cache in Briglia's folder and a private TMPDIR; the default assistant's Browse profile is Briglia's own",
-                  env["NODE_COMPILE_CACHE"] == root.appendingPathComponent("cache/node-compile-cache").path
+            check("MO26", "env: Briglia's Playwright runs keep Node's compile cache off (no cache folder anywhere) and a private TMPDIR; the default assistant's Browse profile is Briglia's own",
+                  env[NodeEnvironment.disableKey] == "1" && env["NODE_COMPILE_CACHE"] == nil && npm[NodeEnvironment.disableKey] == "1"
+                    && RuntimeFS.kind(root.appendingPathComponent("cache/node-compile-cache").path) == .absent
                     && (env["TMPDIR"] ?? "").hasPrefix("/var/folders/") && !(env["TMPDIR"] ?? "/tmp").hasPrefix("/tmp")
                     && env["PLAYWRIGHT_MCP_USER_DATA_DIR"] == root.appendingPathComponent("browser-profile").path
                     && npm["PLAYWRIGHT_MCP_USER_DATA_DIR"] == nil && npm["TMPDIR"] == "/given/"
                     && RuntimeFS.kind(root.appendingPathComponent("browser-profile").path) == .directory, "\(env) \(npm)")
             // F11 round 1: an older Briglia's unmodified `npx @playwright/mcp@latest`
             // entry (spawned while the migration is pending or failed) gets the
-            // private cache; a user's own server keeps its environment. A fake
+            // compile cache off; a user's own server keeps its environment. A fake
             // `npx` records what it actually receives.
             let legacy = MCPServerConfig(name: "playwright", command: ManagedPlaywright.legacyCommand, arguments: ManagedPlaywright.legacyArguments,
                                          environment: [:], disabled: false, secretRefs: [], description: nil, managed: nil)
             let mine = MCPServerConfig(name: "playwright", command: "npx", arguments: ["@playwright/mcp@0.0.1"], environment: [:], disabled: false,
                                        secretRefs: [], description: nil, managed: nil)
             let base = ["PATH": "/usr/bin:/bin", "HOME": NSHomeDirectory()]
-            let legacyEnv = MCPRegistry.legacyPlaywrightEnvironment(legacy, base: base)
+            let legacyEnv = MCPRegistry.legacyPlaywrightEnvironment(legacy, base: base.merging(["NODE_COMPILE_CACHE": "/tmp/inherited-cache"]) { $1 })
             let fake = group.appendingPathComponent("fake-npx"), rec = group.appendingPathComponent("fake-npx.rec")
-            try "#!/bin/sh\nprintf 'NODE_COMPILE_CACHE=%s\\nTMPDIR=%s\\n' \"$NODE_COMPILE_CACHE\" \"$TMPDIR\" > '\(rec.path)'\n".write(to: fake, atomically: true, encoding: .utf8)
+            try "#!/bin/sh\nprintf 'NODE_DISABLE_COMPILE_CACHE=%s\\nNODE_COMPILE_CACHE=%s\\nTMPDIR=%s\\n' \"$NODE_DISABLE_COMPILE_CACHE\" \"$NODE_COMPILE_CACHE\" \"$TMPDIR\" > '\(rec.path)'\n".write(to: fake, atomically: true, encoding: .utf8)
             chmod(fake.path, 0o755)
             let p = Process()
             p.executableURL = fake
@@ -470,8 +471,8 @@ extension MacAppsHarness {
             p.environment = legacyEnv
             try p.run(); p.waitUntilExit()
             let got = (try? String(contentsOf: rec, encoding: .utf8)) ?? ""
-            check("MO56", "env: the legacy auto-added Playwright entry (npx) runs with Briglia's compile cache and a private TMPDIR; a user's own server is unchanged",
-                  got.contains("NODE_COMPILE_CACHE=" + NodeEnvironment.cacheDirectory(dataRoot: RuntimePaths.dataRoot).path + "\n")
+            check("MO56", "env: the legacy auto-added Playwright entry (npx) runs with the compile cache off (an inherited cache folder dropped) and a private TMPDIR; a user's own server is unchanged",
+                  got.contains("NODE_DISABLE_COMPILE_CACHE=1\n") && got.contains("NODE_COMPILE_CACHE=\n")
                     && got.contains("TMPDIR=/var/folders/") && MCPRegistry.legacyPlaywrightEnvironment(mine, base: base) == base, got)
             // Round 2: only Briglia's own entry (named `playwright`) is changed; a user's
             // server under another name with the same npx invocation keeps its cache.

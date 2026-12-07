@@ -2704,6 +2704,11 @@ def _section_integrated():
         # skill helper must still execute.
         data_root = os.path.join(home, ".local", "share", "briglia")
         config_root = os.path.join(home, ".config", "briglia")
+        # F11 (owner decision 2026-12-07): Briglia's Node runs keep Node's compile
+        # cache off. Temp-folder caches that already exist are not this run's.
+        node_tmp_caches = sorted({"/tmp/node-compile-cache", "/private/tmp/node-compile-cache",
+                                  os.path.join(tempfile.gettempdir(), "node-compile-cache")})
+        node_tmp_before = {c for c in node_tmp_caches if os.path.exists(c)}
         # The data root is a SYMLINK to a directory elsewhere for the whole
         # poller run (data moved to another disk): every phase runs through
         # it, and the first start must tighten the target tree.
@@ -3904,6 +3909,22 @@ def _section_integrated():
               and p13b.get("off") and or_hosts(p13b.get("secrets_off", {}), "or-model-a") == []
               and "openrouter_providers" not in p13b.get("secrets_off", {"openrouter_providers": "?"}),
               f"repinned={p13b.get('repinned')} back={p13b.get('back_a')} off={p13b.get('off')} stored={p13b.get('secrets_off', {}).get('openrouter_providers_by_model')!r}")
+
+        # F11: the poller phases install Briglia's private Node for real and
+        # probe it (`node --version`, `npm --version`; npm turns the compile
+        # cache on by itself) and start the managed Playwright on it, all
+        # through Briglia's Node environment. None of those runs may leave a
+        # compile cache: none under the data root (Node would create it with
+        # the default umask), none new in the temp folder.
+        node_v = os.path.join(data_root, "runtime", "node", "v")
+        private_nodes = [v for v in (os.listdir(node_v) if os.path.isdir(node_v) else [])
+                         if os.path.isfile(os.path.join(node_v, v, "bin", "node"))]
+        check("node: the poller phases installed and ran Briglia's private Node (node and npm through Briglia's environment)",
+              bool(private_nodes), f"{node_v}: {private_nodes}")
+        new_tmp = [c for c in node_tmp_caches if os.path.exists(c) and c not in node_tmp_before]
+        data_cache = os.path.join(data_root, "cache", "node-compile-cache")
+        check("node: Briglia's Node runs wrote no compile cache (none under the data root, none new in the temp folder)",
+              not os.path.exists(data_cache) and not new_tmp, f"data_cache={os.path.exists(data_cache)} new_tmp={new_tmp}")
 
         # H2 (b): after every phase ran, nothing under the roots (projects/
         # and toolchain/ excluded) may carry a group/other bit — this catches
