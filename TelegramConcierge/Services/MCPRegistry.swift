@@ -899,16 +899,7 @@ actor MCPRegistry {
     /// user-authored servers keep `baseEnvironment()` as written.
     nonisolated static func managedPlaywrightEnvironment(base: [String: String], server: Bool,
                                                          dataRoot: URL = StoragePaths.dataRoot) -> [String: String] {
-        var env = base
-        let cache = dataRoot.appendingPathComponent("cache/node-compile-cache", isDirectory: true)
-        try? FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        env["NODE_COMPILE_CACHE"] = cache.path
-        #if os(macOS)
-        if (env["TMPDIR"] ?? "").isEmpty {
-            var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
-            if confstr(_CS_DARWIN_USER_TEMP_DIR, &buf, buf.count) > 0 { env["TMPDIR"] = String(cString: buf) }
-        }
-        #endif
+        var env = NodeEnvironment.privatized(base, dataRoot: dataRoot)
         if server, ManagedPlaywright.Layout().browserProfile == nil {
             let profile = dataRoot.appendingPathComponent("browser-profile", isDirectory: true)
             try? FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])

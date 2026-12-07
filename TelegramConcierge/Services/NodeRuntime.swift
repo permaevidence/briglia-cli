@@ -5,6 +5,33 @@ import Glibc
 import Darwin
 #endif
 
+/// Plan §35.9 (fresh-Mac gates F11): every Node process Briglia itself
+/// starts (version probes, `npm --version`, the Playwright `npm ci` and its
+/// verification handshake, the managed Browse server) keeps Node's compile
+/// cache in Briglia's own folder, never `<tmp>/node-compile-cache` in the
+/// shared /tmp (npm turns that cache on by itself). On macOS an unset TMPDIR
+/// becomes the user's Darwin temp folder. User-authored MCP servers keep
+/// their own environment. The single place these variables are set.
+enum NodeEnvironment {
+    static func cacheDirectory(dataRoot: URL) -> URL {
+        dataRoot.appendingPathComponent("cache/node-compile-cache", isDirectory: true)
+    }
+
+    static func privatized(_ base: [String: String], dataRoot: URL = RuntimePaths.dataRoot) -> [String: String] {
+        var env = base
+        let cache = cacheDirectory(dataRoot: dataRoot)
+        try? FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        env["NODE_COMPILE_CACHE"] = cache.path
+        #if os(macOS)
+        if (env["TMPDIR"] ?? "").isEmpty {
+            var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
+            if confstr(_CS_DARWIN_USER_TEMP_DIR, &buf, buf.count) > 0 { env["TMPDIR"] = String(cString: buf) }
+        }
+        #endif
+        return env
+    }
+}
+
 /// Node.js for Briglia's own features (security plan v24 §7.9.3). Owner
 /// rules: a user's working Node at least as new as the pin is used and never
 /// touched; otherwise Briglia keeps a PRIVATE pinned copy under
@@ -100,7 +127,7 @@ enum NodeRuntime {
     /// directory first on PATH (so `#!/usr/bin/env node` tests this Node).
     static func probe(directory: URL, version: String) async -> String? {
         let bin = directory.appendingPathComponent("bin").path
-        let env = ["PATH": "\(bin):/usr/bin:/bin", "HOME": NSHomeDirectory()]
+        let env = NodeEnvironment.privatized(["PATH": "\(bin):/usr/bin:/bin", "HOME": NSHomeDirectory()])
         let n = await RuntimeProcess.run(bin + "/node", ["--version"], env: env, timeout: PrivateRuntimeEngine.probeTimeout)
         guard n.status == 0 else { return "node: \(RuntimeProcess.detail(n))" }
         guard n.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "v\(version)" else {
@@ -158,7 +185,7 @@ enum NodeRuntime {
         var reasons: [String] = []
         for node in candidates {
             let dir = URL(fileURLWithPath: node).deletingLastPathComponent().path
-            let env = ["PATH": "\(dir):/usr/bin:/bin", "HOME": NSHomeDirectory()]
+            let env = NodeEnvironment.privatized(["PATH": "\(dir):/usr/bin:/bin", "HOME": NSHomeDirectory()])
             let r = await RuntimeProcess.run(node, ["--version"], env: env, timeout: 15)
             let v = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
             guard r.status == 0, semver(v) != nil else { reasons.append("\(node): version unknown"); continue }

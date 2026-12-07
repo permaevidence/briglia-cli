@@ -100,7 +100,7 @@ enum MacAppInstaller {
         case .alreadyPresent: return "\(name) \(r.version ?? "") is installed at \(r.path ?? "?")."
         case .cancelled: return "The \(name) installation was cancelled."
         case .failed:
-            let cause = r.report?.cause.rawValue ?? "failed"
+            let cause = r.report.map { $0.details["reason"] ?? $0.cause.rawValue } ?? "failed"
             return "\(name) could not be installed (\(cause))." + (r.report?.userAction.map { " " + $0 } ?? "")
         }
     }

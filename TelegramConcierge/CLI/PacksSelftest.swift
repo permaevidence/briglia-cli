@@ -51,7 +51,7 @@ struct PacksSelftest: ParsableCommand {
     /// Every `BRIGLIA_PACK_TEST_*` seam the pack code reads.
     /// `scripts/pack_seams_scan.py` fails when the source reads one that is
     /// not listed here, so a new seam cannot escape the release check.
-    static let seamKeys = ["BRIGLIA_PACK_TEST_OFFICE_PROFILE_FAIL", "BRIGLIA_PACK_TEST_BACKOFF_MS", "BRIGLIA_PACK_TEST_CRASH", "BRIGLIA_PACK_TEST_FREE_BYTES",
+    static let seamKeys = ["BRIGLIA_PACK_TEST_OFFICE_PROFILE_FAIL", "BRIGLIA_PACK_TEST_BACKOFF_MS", "BRIGLIA_PACK_TEST_STALL_MS", "BRIGLIA_PACK_TEST_CRASH", "BRIGLIA_PACK_TEST_FREE_BYTES",
                            "BRIGLIA_PACK_TEST_KILL_WINDOWS", "BRIGLIA_PACK_TEST_MISSING_TOOL", "BRIGLIA_PACK_TEST_NO_CANCEL_WATCHER",
                            "BRIGLIA_PACK_TEST_NOKILL", "BRIGLIA_PACK_TEST_PAUSE", "BRIGLIA_PACK_TEST_PINS", "BRIGLIA_PACK_TEST_WORKER_WRAP",
                            "BRIGLIA_PACK_TEST_CONSTRAINED", "BRIGLIA_PACK_TEST_SYSTEM_FALLBACK",

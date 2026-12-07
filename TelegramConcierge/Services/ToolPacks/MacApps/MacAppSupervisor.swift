@@ -484,17 +484,19 @@ final class MacAppSupervisorRun {
     func fetchMoving(size: PackDownloadSize, to dmg: URL) throws {
         var last: PackDownloadFailure?
         for url in source.urls where PackDownloader.allowed(url) {
+            let watch = PackStallWatch()   // F1: one no-data budget per address
             for attempt in 1...3 {
                 try check()
                 let d = PackDownloader(size: size, destination: dmg, shouldCancel: { PackSupervisor.flags.cancel },
                                        onProgress: { [weak self] p in self?.progress("download", p.bytes, p.total) })
                 if let hosts = source.hosts.map({ Set($0.map { $0.lowercased() }) }) { d.hostAllowed = { hosts.contains($0) } }
+                d.stall = watch
                 switch d.fetch(url) {
                 case .success: return
                 case .failure(let f):
                     if f.cause == .cancelled { throw downloadFailure(f) }
                     last = f
-                    guard f.transient, attempt < 3 else { break }
+                    guard f.transient, attempt < 3, !watch.abandons(f) else { break }
                     Thread.sleep(forTimeInterval: PackFetch.backoff[min(attempt - 1, PackFetch.backoff.count - 1)])
                     continue
                 }
@@ -506,8 +508,8 @@ final class MacAppSupervisorRun {
     }
 
     func downloadFailure(_ f: PackDownloadFailure) -> PackRecipeFailure {
-        PackRecipeFailure(step: f.cause == .hash_mismatch ? .hash : .download, cause: f.cause, details: f.details,
-                          userAction: f.cause == .network_blocked ? "This network is blocking downloads; try another Wi-Fi." : nil)
+        PackRecipeFailure(step: f.cause == .hash_mismatch ? .hash : .download, cause: f.cause, details: f.reportDetails,
+                          userAction: f.userAction)
     }
 
     var receiptCdhash = ""
