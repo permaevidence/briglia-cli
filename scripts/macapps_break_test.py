@@ -327,6 +327,10 @@ MUTATIONS = [
     ("P918", "F1: the install line prints the raw cause", "MO54", "install stall", INST,
      [('            let cause = r.report.map { $0.details["reason"] ?? $0.cause.rawValue } ?? "failed"',
        '            let cause = r.report?.cause.rawValue ?? "failed"')]),
+    ("P920", "F1: Chrome retries after the address's no-data budget ran out in the backoff", "MO57", "install stall", SUP,
+     [("                    if watch.expired { break }   // F1: no new request once this address's no-data budget is spent\n", "")]),
+    ("P921", "F11: the legacy auto-added Playwright entry keeps the shared /tmp compile cache", "MO56", "browse environment", REG,
+     [("        return NodeEnvironment.privatized(base)\n    }", "        return base\n    }")]),
 ]
 
 

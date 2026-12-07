@@ -994,6 +994,10 @@ MUTATIONS = [
     ("P915", "F1: offline gets no plain reason", "TF6", "download stall",
      T + "PackDownload.swift",
      [('        case .offline: d["reason"] = "no internet connection (the download server could not be reached)"\n', "")]),
+    ("P919", "F1: a retry is sent after the address's no-data budget ran out in the backoff", "TF8", "download stall",
+     T + "PackDownload.swift",
+     [("                    if !watch.expired { continue }   // F1: no new request once this address's no-data budget is spent",
+       "                    continue")]),
 ]
 
 
