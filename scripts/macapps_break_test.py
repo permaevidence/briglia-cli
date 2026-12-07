@@ -331,6 +331,10 @@ MUTATIONS = [
      [("                    if watch.expired { break }   // F1: no new request once this address's no-data budget is spent\n", "")]),
     ("P921", "F11: the legacy auto-added Playwright entry keeps the shared /tmp compile cache", "MO56", "browse environment", REG,
      [("        return NodeEnvironment.privatized(base)\n    }", "        return base\n    }")]),
+    ("P923", "F1: a cancel during Chrome's backoff ends as the saved 503 (cool-down)", "MO59", "install stall", SUP,
+     [("                    try check()   // a cancel during the backoff stays a cancel, whatever the budget\n", "")]),
+    ("P924", "F11: a user's npx Playwright server under another name loses its cache setting", "MO58", "browse environment", REG,
+     [("        guard config.name == ManagedPlaywright.serverName,\n              case .legacyAuto", "        guard case .legacyAuto")]),
 ]
 
 

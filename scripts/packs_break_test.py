@@ -998,6 +998,9 @@ MUTATIONS = [
      T + "PackDownload.swift",
      [("                    if !watch.expired { continue }   // F1: no new request once this address's no-data budget is spent",
        "                    continue")]),
+    ("P922", "F1: a cancel during the backoff is reported as the saved failure", "TF9", "download stall",
+     T + "PackDownload.swift",
+     [("                    if shouldCancel() { return .failed(.init(cause: .cancelled, transient: false, details: [:])) }\n                    if !watch.expired", "                    if !watch.expired")]),
 ]
 
 
