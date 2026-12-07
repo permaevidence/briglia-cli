@@ -292,10 +292,19 @@ MUTATIONS = [
     ("P737", "F3: owner-only failures are missing from doctor", "MO42", "install outcome memory", STATUS,
      [("        var out: [String] = memory", "        var out: [String] = []")]),
     ("P738", "F2: a user's own install leaves the old refusal", "MO39", "install outcome manual", TCCMD,
-     [("            MacAppOutcome.clearIfFree(app)\n            print(", "            print(")]),
+     [("            if MacAppOutcome.hasRecord(app, source: MacAppSource.compiled(app)) { MacAppOutcome.clearIfFree(app) }\n            print(", "            print(")]),
     ("P739", "F2: an unsupported Mac is refused although a verified app is present", "MO40", "install outcome manual", SUP,
      [("        if let sel = MacAppDetector.detect(id).selected {\n            return MacAppInstallResult(outcome: .alreadyPresent, app: id.rawValue, path: sel.bundle, version: sel.version)\n        }\n        // A verified app wins",
        "        if let archs = source.architectures, !archs.contains(MacAppInstallPaths.architecture) { return fail(.download, .store_error, [\"unsupported\": \"1\"]) }\n        if let sel = MacAppDetector.detect(id).selected {\n            return MacAppInstallResult(outcome: .alreadyPresent, app: id.rawValue, path: sel.bundle, version: sel.version)\n        }\n        // A verified app wins")]),
+    ("P760", "F2: a verified app leaves a legacy refusal of its digest", "MO44", "install outcome manual", OUTCOME,
+     [("           let r = (try? PackFS.readJSON(PackRefusal.self, legacy)) ?? nil, r.pinDigest == source.digest {\n            try? PackFS.unlinkFile(legacy)",
+       "           let r = (try? PackFS.readJSON(PackRefusal.self, legacy)) ?? nil, r.pinDigest == source.digest {\n            _ = r")]),
+    ("P761", "F2: an expired cooldown survives a verified app", "MO45", "install outcome manual", OUTCOME,
+     [("        if RuntimeFS.kind(recordURL(app, digest: source.digest).path) != .absent { return true }", "        if false { return true }")]),
+    ("P762", "F3: a gone owner's cooldown is still reported", "MO46", "install outcome memory", INST,
+     [("              !RuntimeProcessIdentity.gone(pid: pid, start: e.ownerStart, boot: e.bootId) else { return nil }", "              true else { return nil }")]),
+    ("P763", "F6: a Chrome replaced during server start still gets the call", "MO47", "browse config refusal", REG,
+     [("        (nowStamp ?? \"-\") == (spawnedStamp ?? \"-\") ? nil", "        true ? nil")]),
 ]
 
 
