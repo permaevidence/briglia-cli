@@ -775,6 +775,20 @@ final class SkillsRequiresHarness: @unchecked Sendable {
 
     func doctor() {
         print("\n— doctor")
+        // `briglia doctor` writes nothing: its skill lines must not create the
+        // user skills folder (an old Ada install would gain a new config root
+        // and `briglia migrate` would then refuse).
+        do {
+            let fm = FileManager.default
+            let dir = SkillsRegistry.skillsDirectoryURL()
+            if (try? fm.contentsOfDirectory(atPath: dir.path))?.isEmpty == true { try? fm.removeItem(at: dir) }
+            if fm.fileExists(atPath: dir.path) {
+                print("✖ SETUP-SR122: the scratch skills folder \(dir.path) is not empty")
+            } else {
+                _ = SkillRequirementsDoctor.lines()
+                check("SR122", "the doctor's skill lines create no skills folder", !fm.fileExists(atPath: dir.path), dir.path)
+            }
+        }
         let skills: [(name: String, raw: String?)] = [("pdf", "[python, fonts, chromium@render]"), ("docx", "[python, fonts, libreoffice@render, pandoc@onuse]"),
                                                       ("video-edit", "[ffmpeg, fonts, python]")]
         let rows = R.rows(skills: skills, table: mac, usable: { $0 == "fonts" }, macAppValid: { _ in false })

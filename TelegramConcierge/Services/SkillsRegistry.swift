@@ -106,6 +106,13 @@ enum SkillsRegistry {
         return scanDisk()
     }
 
+    /// Every skill on disk without creating the user skills folder: for
+    /// read-only callers (`briglia doctor` writes nothing; on a not yet
+    /// migrated install it must not materialize the new config root).
+    static func allSkillsReadOnly() -> [Skill] {
+        scanDisk()
+    }
+
     /// The skills shipped with Briglia only (toolchain doctor, §33.6).
     static func bundledSkills() -> [Skill] {
         scanBundled().sorted { $0.name.lowercased() < $1.name.lowercased() }

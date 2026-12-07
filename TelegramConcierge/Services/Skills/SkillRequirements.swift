@@ -360,7 +360,7 @@ enum SkillRequirementsDoctor {
     static func lines(skills: [SkillsRegistry.Skill]? = nil, table: PackPinTable = PackPinTable.compiled) -> [String] {
         guard table.platform != nil else { return [] }
         var out: [String] = []
-        for skill in skills ?? SkillsRegistry.allSkills() {
+        for skill in skills ?? SkillsRegistry.allSkillsReadOnly() {
             let d = SkillRequirements.declared(raw: skill.requiresRaw, table: table)
             for p in d.problems { out.append("skill \(skill.name): \(p)") }
             if skill.origin == .bundled {

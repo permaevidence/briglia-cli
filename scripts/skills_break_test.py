@@ -218,6 +218,8 @@ MUTATIONS = [
     ("P560", "a load served by a running install drops a newer load's entry", "SR69m", "swift:macapp", PRE,
      [("        guard !hooks.valid(app), let stamp = await hooks.stamp(app) else { return }\n",
        "        guard !hooks.valid(app), let stamp = await hooks.stamp(app) else { lock.lock(); pending[app] = nil; lock.unlock(); return }\n")]),
+    ("P562", "the doctor's skill lines create the user skills folder", "SR122", "swift:doctor", REQ,
+     [("        for skill in skills ?? SkillsRegistry.allSkillsReadOnly() {", "        for skill in skills ?? SkillsRegistry.allSkills() {")]),
     ("P561", "the legacy venv counts as the python pack at skill load", "SR120", "swift:entry", REQ,
      [("                usable: { p in if case .ok = PackStore.resolveClosure(p, table: table) { return true }; return false },",
        "                usable: { p in if p == PythonPack.id, PythonPack.legacyBridgeAllowed() { return true }; if case .ok = PackStore.resolveClosure(p, table: table) { return true }; return false },")]),
