@@ -138,7 +138,11 @@ struct PacksSelftest: ParsableCommand {
         #else
         let bundleName = "briglia-cli_briglia.bundle"
         #endif
-        let bundle = source.deletingLastPathComponent().appendingPathComponent(bundleName)
+        // The bundle beside the binary, else the one SwiftPM's accessor
+        // resolved (its build folder): the selftest does not depend on the
+        // runner placing resources next to the binary.
+        var bundle = source.deletingLastPathComponent().appendingPathComponent(bundleName)
+        if RuntimeFS.kind(bundle.path) != .directory { bundle = Bundle.module.bundleURL }
         if RuntimeFS.kind(bundle.path) == .directory { try? fm.createSymbolicLink(at: root.appendingPathComponent(bundleName), withDestinationURL: bundle) }
         // The child leads its own process group and never outlives this
         // process (toolchain M3: orphaned children ran for hours).
