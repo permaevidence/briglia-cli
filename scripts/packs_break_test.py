@@ -292,6 +292,11 @@ MUTATIONS = [
      [("        guard PackStore.safeRelative(cmd.member), members.contains(where: { $0.path == cmd.member && $0.type == .file }),\n"
        "              PackStore.memberProblem(dir: dir, members: [PackMember(path: cmd.member, type: .file)]) == nil else {",
        "        guard PackStore.safeRelative(cmd.member) || members.isEmpty else {")]),
+    ("P927", "an agent shell does not wait for startup's launcher sync", "TU11b", "m1c launchers", "TelegramConcierge/Services/BashTools.swift",
+     [("        PackOwnerStartup.waitForStartupLaunchers()\n        var env = ProcessInfo.processInfo.environment\n",
+       "        var env = ProcessInfo.processInfo.environment\n")]),
+    ("P928", "startup's launcher sync runs on the main thread again", "TU11b", "m1c launchers", "TelegramConcierge/Services/ToolPacks/PackOwnerStartup.swift",
+     [("        launchersStarted()\n        DispatchQueue.global(qos: .utility).async {", "        launchersStarted()\n        DispatchQueue.main.async {")]),
     ("P93", "the writer replaces a file without Briglia's header", "TU12", "m1c launchers", LCH,
      [('            guard header(of: url.path) != nil || (name == PythonPack.command && isLegacyPythonWrapper(url.path)) else {\n'
        '                return .refused("\\(url.path) is not Briglia\'s; left alone")\n            }\n', "")]),

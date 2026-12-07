@@ -70,21 +70,29 @@ enum PackOwnerStartup {
         // noted once in /status.
         PackStatusHooks.register(.init(id: "git-checkpoints", statusLines: { GitCheckpointTracker.statusLines() }, doctorLines: { [] }))
         guard PackPlatform.current != nil else { return }      // Ubuntu Touch: inert
-        let r = PackLaunchers.sync(PackLaunchers.liveContext())
         PackOwner.shared.launcherContext = { PackLaunchers.liveContext() }
-        if !r.written.isEmpty || !r.removed.isEmpty {
-            log("tool launchers: \(r.written.count) written, \(r.removed.count) removed")
-        }
-        for why in r.refused { log("tool launcher left alone: \(why)") }
-        PackOwner.shared.invalidate()
         PackOwner.shared.refusalSink = { text in outbox.enqueue(text) }
         PythonUserEnv.noticeSink = { text in outbox.enqueue(text) }
-        outbox.deliver()
-        PackOwner.shared.recordSelections()
-        // §4.2: a python pack completed while this assistant was stopped
-        // (a terminal install) retires the venv here.
-        // Off the main actor: readiness reads every member of the python pack.
-        DispatchQueue.global(qos: .utility).async {
+        // Everything that touches the disk runs off the main actor: on a
+        // loaded Linux host the launcher sync alone held the main actor for
+        // tens of milliseconds right as the prompt appeared, and a command
+        // read meanwhile (`/upgrade`) was answered before startup's own
+        // main-actor work (archive recovery) could settle.
+        // An agent shell started meanwhile waits for the launchers
+        // (BashTools.buildProcess → waitForStartupLaunchers).
+        startLauncherSync(sync: {
+            let r = PackLaunchers.sync(PackLaunchers.liveContext())
+            PackOwner.shared.invalidate()
+            PackOwner.shared.recordSelections()
+            return r
+        }) { r in
+            if !r.written.isEmpty || !r.removed.isEmpty {
+                log("tool launchers: \(r.written.count) written, \(r.removed.count) removed")
+            }
+            for why in r.refused { log("tool launcher left alone: \(why)") }
+            outbox.deliver()
+            // §4.2: a python pack completed while this assistant was stopped
+            // (a terminal install) retires the venv here.
             let retired = PythonPack.retireLegacyIfPackReady(PackOwner.shared.table)
             if retired == .retired { log("python: the venv of earlier releases is retired (kept until `briglia-toolchain remove python --old`)") }
             for pack in convergeSetupLayer(owner: .shared) { log("tool packs: installing \(pack) in the background") }
@@ -92,6 +100,42 @@ enum PackOwnerStartup {
             // generation (reinstalling the user's packages), in the background.
             if PythonUserEnv.rebuildInBackground(table: PackOwner.shared.table) { log("python: moving your Python environment to the new Python") }
         }
+    }
+
+    /// Runs `sync` (the launcher sync) on a background queue, then `rest`
+    /// there too; agent shells wait for `sync` (waitForStartupLaunchers).
+    static func startLauncherSync(sync: @escaping @Sendable () -> PackLaunchers.SyncResult,
+                                  rest: @escaping @Sendable (PackLaunchers.SyncResult) -> Void) {
+        launchersStarted()
+        DispatchQueue.global(qos: .utility).async {
+            let r: PackLaunchers.SyncResult
+            do {
+                defer { launchersFinished() }
+                if launcherSyncDelayForTesting > 0 { Thread.sleep(forTimeInterval: launcherSyncDelayForTesting) }
+                r = sync()
+            }
+            rest(r)
+        }
+    }
+    /// Selftests: holds the startup sync back (a slow disk).
+    nonisolated(unsafe) static var launcherSyncDelayForTesting: TimeInterval = 0
+
+    /// Startup's launcher sync (with the owner's invalidate and selection
+    /// record) is in flight. Agent shells wait for it, so a tool call at
+    /// prompt+0 finds this binary's launchers on its PATH.
+    private static let launcherGroup = DispatchGroup()
+    /// Selftests: whether the last startup sync ran on the main thread.
+    nonisolated(unsafe) static var launchersSyncedOnMainForTesting: Bool?
+    private static func launchersStarted() { launcherGroup.enter() }
+    private static func launchersFinished() {
+        launchersSyncedOnMainForTesting = Thread.isMainThread
+        launcherGroup.leave()
+    }
+    /// Blocks (bounded) until startup's launcher sync ended; true when it did
+    /// (or none is running). Agent shells call it before they start.
+    @discardableResult
+    static func waitForStartupLaunchers(seconds: Double = 30) -> Bool {
+        launcherGroup.wait(timeout: .now() + seconds) == .success
     }
 
     /// §5.3, §9 item 2: the setup-layer packs this profile is missing are

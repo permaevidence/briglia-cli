@@ -1709,6 +1709,9 @@ actor BackgroundProcessRegistry {
         // redactor is seeded from CredentialCatalog (service keys + the
         // Telegram bot token); the AgentMail key is deliberately visible
         // (owner decision, 2026-09-02).
+        // Startup syncs this binary's launchers off the main actor; a shell
+        // started right at the prompt waits for them (bounded).
+        PackOwnerStartup.waitForStartupLaunchers()
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = BashTools.augmentedPath(env["PATH"])
         env["BRIGLIA_PATH_FRONT"] = ([RuntimePaths.binDir.path] + (PythonPack.applies() ? [PythonUserEnv.currentBin.path] : [])).joined(separator: ":")

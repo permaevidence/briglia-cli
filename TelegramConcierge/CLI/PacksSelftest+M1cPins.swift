@@ -147,6 +147,19 @@ extension PacksHarness {
                   Set(first.written).isSuperset(of: ["tpk", "briglia-toolchain", "pdftoppm", "brew"]) && second.written.isEmpty
                   && second.removed.isEmpty && mode == 0o700, "\(first) \(second) \(String(mode, radix: 8))")
 
+            // Startup syncs the launchers off the main actor; an agent shell
+            // started meanwhile (a tool call at prompt+0) waits for them.
+            try? FileManager.default.removeItem(at: c.binDir)
+            PackOwnerStartup.launcherSyncDelayForTesting = 0.5
+            PackOwnerStartup.startLauncherSync(sync: { PackLaunchers.sync(c) }, rest: { _ in })
+            let shellEnv = try? BackgroundProcessRegistry.shellEnvironmentForSelftest()
+            let seen = ["tpk", "briglia-toolchain"].allSatisfy { FileManager.default.fileExists(atPath: c.binDir.appendingPathComponent($0).path) }
+            PackOwnerStartup.launcherSyncDelayForTesting = 0
+            let finished = PackOwnerStartup.waitForStartupLaunchers(seconds: 40)
+            check("TU11b", "startup's launcher sync runs off the main thread, and an agent shell started meanwhile finds every launcher",
+                  shellEnv != nil && seen && finished && PackOwnerStartup.launchersSyncedOnMainForTesting == false,
+                  "env=\(shellEnv != nil) seen=\(seen) finished=\(finished) onMain=\(String(describing: PackOwnerStartup.launchersSyncedOnMainForTesting))")
+
             // A file of the user's and a link in the launcher's place.
             let user = c.binDir.appendingPathComponent("tpk")
             try FileManager.default.removeItem(at: user)
