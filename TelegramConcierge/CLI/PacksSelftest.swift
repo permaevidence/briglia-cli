@@ -58,7 +58,7 @@ struct PacksSelftest: ParsableCommand {
                            "BRIGLIA_PACK_TEST_USER_ENV_FSYNC_FAIL",
                            // The macOS official-app track (B1–B3): fixture folders, specs, sources, install
                            // folders and floors; the WebKit helper's test switches.
-                           "BRIGLIA_PACK_TEST_MACAPPS", "BRIGLIA_PACK_TEST_MACAPP_COOLDOWN_MS", "BRIGLIA_PACK_TEST_NO_GUI", "BRIGLIA_PACK_TEST_WEBKIT_HANG",
+                           "BRIGLIA_PACK_TEST_MACAPPS", "BRIGLIA_PACK_TEST_MACAPP_COOLDOWN_MS", "BRIGLIA_PACK_TEST_ASSESS", "BRIGLIA_PACK_TEST_NO_GUI", "BRIGLIA_PACK_TEST_WEBKIT_HANG",
                            "BRIGLIA_PACK_TEST_WEBKIT_WATCHDOG",
                            // M3: transcription's AVFoundation helper stalls at a stage.
                            "BRIGLIA_PACK_TEST_AV_STALL",

@@ -228,6 +228,17 @@ extension MacAppsHarness {
             let afterRestart = MacAppStatus.statusLines().joined(separator: "\n") + MacAppStatus.doctorLines().joined(separator: "\n")
             try entry(pid: getppid())
             let living = MacAppStatus.doctorLines().joined(separator: "\n")
+            // `/restart` execs in place (same pid and start time): the new
+            // assistant takes ownership and drops the old cooldowns (review r4).
+            try entry(pid: getpid())
+            let sem = DispatchSemaphore(value: 0)
+            let fresh = MacAppInstallOwner()
+            Task { await fresh.setAnnouncer { _ in }; sem.signal() }
+            sem.wait()
+            let afterExec = MacAppStatus.doctorLines().joined(separator: "\n")
+            let fileGone = !FileManager.default.fileExists(atPath: MacAppInstallOwner.memoryFile.path)
+            check("MO48", "status and doctor: after `/restart` (same pid) the new assistant drops the previous owner's published cooldowns",
+                  fileGone && !afterExec.contains("the installer could not start"), afterExec)
             try? FileManager.default.removeItem(at: MacAppInstallOwner.memoryFile)
             check("MO46", "status and doctor: a cooldown of an owner that is gone is not reported; a living owner's is",
                   !afterRestart.contains("the installer could not start") && living.contains("the installer could not start"), "\(afterRestart) || \(living)")
@@ -286,6 +297,25 @@ extension MacAppsHarness {
                 let rc3 = try installCLI()
                 check("MO45", "manual: an expired cooldown (failure count kept) is cleared by a verified app",
                       hadIt && rc3 == 0 && record(.libreoffice) == nil)
+                // A store that cannot be written (review r4): the app stays usable,
+                // the failure to clear is said, and the stale record is not reported.
+                try PackFS.writeJSON(PackRefusal(pinDigest: cur.digest, actualSha256: ["x"], urls: [], at: Date()), legacy)
+                let slot = legacy.deletingLastPathComponent()
+                chmod(slot.path, 0o500)
+                let q = Process()
+                q.executableURL = URL(fileURLWithPath: selfBinary)
+                q.arguments = ["toolchain", "install", "libreoffice"]
+                q.environment = installEnvironment()
+                let qo = Pipe(); q.standardOutput = qo; q.standardError = qo
+                try q.run(); q.waitUntilExit()
+                let said = String(decoding: qo.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                MacAppDetector.invalidate()
+                let statusNow = MacAppStatus.statusLines().joined(separator: "\n") + MacAppStatus.doctorLines().joined(separator: "\n")
+                chmod(slot.path, 0o700)
+                let rc4 = try installCLI()
+                check("MO49", "manual: an unwritable store keeps the app usable, says the record was not cleared, hides the stale refusal; writable again, it is cleared",
+                      q.terminationStatus == 0 && said.contains("could not clear") && !statusNow.contains("refused")
+                        && rc4 == 0 && RuntimeFS.kind(legacy.path) == .absent, "\(said) || \(statusNow)")
                 PacksFixture.forceRemove(target(.libreoffice))
             }
         }
@@ -463,6 +493,21 @@ extension MacAppsHarness {
             PacksFixture.forceRemove(bundle)
             check("MO47", "browse: a Chrome replaced after spawn (same path) is refused before the call; unchanged is forwarded",
                   spawned != nil && sameOK && refused)
+            // Replaced between detection and the spawn's config (review r4): the
+            // spawn carries the stamp detection verified, not the new copy's.
+            try MacAppsFixture.makeApp(in: group, .chrome, version: "158.0.8127.108", signing: .valid)
+            let verified = ManagedBrowseRuntime.stamp(bundle.path)
+            PacksFixture.forceRemove(bundle)
+            try MacAppsFixture.makeApp(in: group, .chrome, version: "160.0.1.1", signing: .valid)
+            let fake = MacAppCandidate(path: bundle.path, bundle: bundle.path, version: "158.0.8127.108",
+                                       executable: bundle.path + "/Contents/MacOS/Google Chrome", source: "user-applications",
+                                       cdhash: "0", requirement: "")
+            let env = ManagedBrowseRuntime.environment(MacAppDetection(app: .chrome, selected: fake, valid: [fake], rejected: [], checkedAt: Date()),
+                                                       verifiedStamp: verified, dataRoot: group)
+            let caught = MCPRegistry.browseStaleRefusal(spawnedStamp: env[ManagedBrowseRuntime.stampKey], nowStamp: ManagedBrowseRuntime.stamp(bundle.path)) != nil
+            PacksFixture.forceRemove(bundle)
+            check("MO50", "browse: Chrome replaced between detection and config: the spawn keeps the verified stamp, so dispatch refuses",
+                  verified != nil && env[ManagedBrowseRuntime.stampKey] == verified && caught)
         }
         run("toolchain status mac") {
             check("MO27", "status: lines for the user say `briglia toolchain`, lines for the agent keep `briglia-toolchain`",
