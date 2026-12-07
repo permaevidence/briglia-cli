@@ -342,7 +342,8 @@ extension MacAppsHarness {
             check("MO14", "answers: a cool-down answers engine_unavailable with its cause, action and retry_after (never installing)",
                   cool.error == "engine_unavailable" && cool.cause == "notarization_unconfirmed" && json.contains("\"retry_after\"")
                     && json.contains("\"user_must_act\":true") && cool.launcherExit == 69, json)
-            let legacy = OfficeEngine.requestInstall(reason: "convert", installing: nil, post: { _ in .legacyStarted })
+            // Through the real reply decoder: an older assistant answers a bare `started`.
+            let legacy = OfficeEngine.requestInstall(reason: "convert", installing: nil, post: { _ in OfficeEngine.decodePost(["state": "started"]) })
             check("MO15", "answers: a pre-§35 assistant's bare `started` is not reported as installing",
                   legacy.error == "engine_unavailable" && legacy.cause == "release_mismatch", "\(legacy)")
             let live = OfficeEngine.requestInstall(reason: "convert", installing: "downloading, 40 %", post: { _ in .noAssistant })
@@ -527,7 +528,19 @@ extension MacAppsHarness {
             let empty = String(decoding: QuickSetupHTTPServer.serialize(.status(404)), as: UTF8.self)
             check("MO19", "menu: an empty error response is typed text, never left for the browser to sniff",
                   empty.contains("Content-Type: text/plain; charset=utf-8") && empty.contains("404 Not Found\n"), empty)
-            let page = String(decoding: QuickSetupHTTPServer.serialize(QuickSetupRouter.usedLinkPage), as: UTF8.self)
+            // Through the real router: `/start` with a token that is not (or no longer) valid.
+            let auth = try PageAuthorizer(runner: SetupJobRunner(secrets: [:]))
+            let router = QuickSetupRouter(workflow: auth, pageDirectory: group) { 1 }
+            let sem = DispatchSemaphore(value: 0)
+            final class Box: @unchecked Sendable { var r: QuickSetupHTTPServer.Response? }
+            let box = Box()
+            Task {
+                box.r = await router.handle(.init(method: "GET", path: "/start", query: "t=" + String(repeating: "a", count: 43),
+                                                  headers: ["host": "127.0.0.1:1"], body: Data(), cookieBQS: nil, contentLength: 0))
+                sem.signal()
+            }
+            sem.wait()
+            let page = box.r.map { String(decoding: QuickSetupHTTPServer.serialize($0), as: UTF8.self) } ?? "no response"
             check("MO20", "menu: a used menu link answers a small HTML page with status 404",
                   page.hasPrefix("HTTP/1.1 404") && page.contains("Content-Type: text/html; charset=utf-8") && page.contains("already used"), page)
         }
