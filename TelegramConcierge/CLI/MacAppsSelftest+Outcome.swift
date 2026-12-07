@@ -243,7 +243,7 @@ extension MacAppsHarness {
                 let r = MacAppReceipt(app: app.rawValue, path: "/Users/x/Applications/\(app.rawValue).app", version: "1.0", cdhash: "00",
                                       source: "test", imageIdentifier: nil, installedAt: Date())
                 try PrivateStorage.ensureDirectory(MacAppInstallRef.receipt(app).deletingLastPathComponent())
-                try JSONEncoder().encode(r).write(to: MacAppInstallRef.receipt(app))
+                try PackFS.writeJSON(r, MacAppInstallRef.receipt(app))        // as the supervisor writes it
             }
             let loName = MacAppSpec.compiled(.libreoffice).displayName, chName = MacAppSpec.compiled(.chrome).displayName
             PackStatusHooks.unregister(OfficeStatus.hookId)
