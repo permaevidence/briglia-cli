@@ -973,6 +973,27 @@ MUTATIONS = [
     ("P394", "M2b: Briglia's skills are not found in a release (Contents/Resources) bundle", "TV98", "m2b python env launchers",
      PUE,
      [('        for sub in ["Contents/Resources/BundledSkills", "BundledSkills"] {', '        for sub in ["BundledSkills"] {')]),
+    # Fresh-Mac gate F1 (silent networks, plain wording): planted bugs P910-P915.
+    ("P910", "F1: the no-data watch never cancels a silent request", "TF1", "download stall",
+     T + "PackDownload.swift",
+     [("            if !cancelled && !stalled, let stall, stall.expired { stalled = true; task.cancel() }\n", "")]),
+    ("P911", "F1: a silent address is retried three times", "TF1", "download stall",
+     T + "PackDownload.swift",
+     [("                if f.transient && attemptsHere < 3 && !watch.abandons(f) {", "                if f.transient && attemptsHere < 3 {")]),
+    ("P912", "F1: the watch also cuts downloads that are delivering", "TF4", "download stall",
+     T + "PackDownload.swift",
+     [("    var expired: Bool { deliveredNothing && Date().timeIntervalSince(started) >= limit }",
+       "    var expired: Bool { Date().timeIntervalSince(started) >= limit }")]),
+    ("P913", "F1: the second address shares the first one's spent budget", "TF2", "download stall",
+     T + "PackDownload.swift",
+     [("            if attemptsHere == 0 { watch = PackStallWatch() }   // each address gets its own no-data budget\n", "")]),
+    ("P914", "F1: the pack report keeps the bare cause (no reason, no action)", "TF5", "download stall",
+     T + "PackSupervisor.swift",
+     [("                var d = f.reportDetails\n", "                var d = f.details\n"),
+      ("                                        userAction: f.userAction)", "                                        userAction: nil)")]),
+    ("P915", "F1: offline gets no plain reason", "TF6", "download stall",
+     T + "PackDownload.swift",
+     [('        case .offline: d["reason"] = "no internet connection (the download server could not be reached)"\n', "")]),
 ]
 
 

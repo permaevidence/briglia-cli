@@ -35,6 +35,7 @@ T = "TelegramConcierge/Services/ToolPacks/MacApps/"
 SPEC, DET, BROWSE, REG = T + "MacAppSpec.swift", T + "MacAppDetection.swift", T + "MacAppBrowse.swift", "TelegramConcierge/Services/MCPRegistry.swift"
 SUP, SUPPORT, INST, SRC = T + "MacAppSupervisor.swift", T + "MacAppInstallSupport.swift", T + "MacAppInstaller.swift", T + "MacAppSource.swift"
 DL = "TelegramConcierge/Services/ToolPacks/PackDownload.swift"
+NODE = "TelegramConcierge/Services/NodeRuntime.swift"
 STATUS, HOOKS = T + "MacAppStatus.swift", "TelegramConcierge/Services/ToolPacks/PackStatusText.swift"
 HTMLSTATUS = "TelegramConcierge/Services/ToolPacks/HTMLPDF/HTMLPDFStatus.swift"
 MATRIX, MDNS, MRUN = T + "WebKitMatrix.swift", T + "WebKitMatrix+DNS.swift", T + "WebKitMatrix+Run.swift"
@@ -246,7 +247,7 @@ MUTATIONS = [
      [("let cookie = await workflow.exchange(token: token) else { return Self.usedLinkPage }", "let cookie = await workflow.exchange(token: token) else { return .status(404) }")]),
     ("P717", "F9: Browse without a GUI session is forwarded", "MO25", "browse no gui", REG,
      [("        if isManagedBrowse(config), !WebKitPDFHelper.hasGUISession() { return noGUIRefusal }", "        _ = config")]),
-    ("P718", "F11: Node's compile cache stays in the shared temp folder", "MO26", "browse environment", REG,
+    ("P718", "F11: Node's compile cache stays in the shared temp folder", "MO26", "browse environment", NODE,
      [('        env["NODE_COMPILE_CACHE"] = cache.path', '        _ = cache')]),
     ("P719", "F6: the default assistant keeps Playwright's shared profile", "MO26", "browse environment", REG,
      [('            env["PLAYWRIGHT_MCP_USER_DATA_DIR"] = profile.path', '            _ = profile')]),
@@ -316,6 +317,16 @@ MUTATIONS = [
        "    static func verifiedPresent(_ app: MacAppID) -> Bool { false }")]),
     ("P767", "F6: the spawn takes the replacement's stamp instead of the verified one", "MO50", "browse config refusal", BROWSE,
      [("env[stampKey] = verifiedStamp ?? stamp(b) ?? \"-\" }", "env[stampKey] = stamp(b) ?? \"-\" }")]),
+    # Fresh-Mac gate F1: planted bugs P916-P918.
+    ("P916", "F1: Chrome's moving download retries a silent address three times", "MO55", "install stall", SUP,
+     [("                    guard f.transient, attempt < 3, !watch.abandons(f) else { break }",
+       "                    guard f.transient, attempt < 3 else { break }")]),
+    ("P917", "F1: the Mac app report keeps the bare cause (no reason, no action)", "MO52", "install stall", SUP,
+     [("cause: f.cause, details: f.reportDetails,\n                          userAction: f.userAction)",
+       "cause: f.cause, details: f.details,\n                          userAction: nil)")]),
+    ("P918", "F1: the install line prints the raw cause", "MO54", "install stall", INST,
+     [('            let cause = r.report.map { $0.details["reason"] ?? $0.cause.rawValue } ?? "failed"',
+       '            let cause = r.report?.cause.rawValue ?? "failed"')]),
 ]
 
 
