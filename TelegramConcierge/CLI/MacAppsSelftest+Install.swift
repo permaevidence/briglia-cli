@@ -92,6 +92,9 @@ extension MacAppsHarness {
     func installEnvironment(_ extra: [String: String] = [:]) -> [String: String] {
         var env = ProcessInfo.processInfo.environment
         env["BRIGLIA_PACK_TEST_BACKOFF_MS"] = "20"
+        // Plan §35.2: no cool-down between the existing checks' attempts
+        // (the cool-down checks set their own).
+        env["BRIGLIA_PACK_TEST_MACAPP_COOLDOWN_MS"] = "0"
         for (k, v) in extra { env[k] = v }
         return env
     }
@@ -165,6 +168,7 @@ extension MacAppsHarness {
         runInstallStatus()
         runInstallTextAndSeams()
         runInstallRound1()
+        runInstallOutcome()
     }
 
     func runInstallChrome() {
@@ -298,7 +302,8 @@ extension MacAppsHarness {
                 let refused = PackStorePaths.pinFile(MacAppInstallRef.ref(.chrome), "refused")
                 check("MI30", "image: a disk image not signed by the publisher is re-downloaded once, then refused",
                       r.report?.cause == .hash_mismatch_repeated && r.report?.step == .refused && s.hits("/chrome.dmg") == 2
-                        && r.refusalNotice?.contains("not signed by its publisher") == true && RuntimeFS.kind(refused.path) == .regular, describe(r))
+                        && r.refusalNotice?.contains("not signed by its publisher") == true && record(.chrome)?.kind == .refused
+                        && RuntimeFS.kind(refused.path) == .absent, describe(r))
                 check("MI31", "image: it was never attached or copied (nothing installed, nothing left)",
                       RuntimeFS.kind(target(.chrome).path) == .absent && installLeftovers(.chrome).isEmpty, "\(installLeftovers(.chrome))")
                 let again = installApp(.chrome)
@@ -368,9 +373,9 @@ extension MacAppsHarness {
                 PacksFixture.forceRemove(target(.libreoffice))
                 s.set("/lo-archive.dmg", .init(body: Data(count: dmg.count)))
                 let both = installApp(.libreoffice)
-                let refused = try? PackFS.readJSON(PackRefusal.self, PackStorePaths.pinFile(MacAppInstallRef.ref(.libreoffice), "refused"))
+                let refused = (try? PackFS.readJSON(MacAppOutcomeRecord.self, MacAppOutcome.recordURL(.libreoffice, digest: src.digest))) ?? nil
                 check("MI52", "LibreOffice: a second mismatch (archive) refuses and records it for this pin",
-                      both.report?.cause == .hash_mismatch_repeated && refused?.pinDigest == src.digest
+                      both.report?.cause == .hash_mismatch_repeated && refused?.kind == .refused && refused?.sourceDigest == src.digest
                         && both.refusalNotice?.contains("fingerprint") == true && RuntimeFS.kind(target(.libreoffice).path) == .absent, describe(both))
                 // A refusal of another (older) pin does not block this one.
                 var other = src
@@ -384,6 +389,8 @@ extension MacAppsHarness {
                 PacksFixture.forceRemove(target(.libreoffice))
                 let hits = s.hits("/lo-current.dmg") + s.hits("/lo-archive.dmg")
                 try writeInstallSeam([src], floors: ["libreoffice": "26.9"])
+                // §35.2: this pin's refusal (MI52) stays until `retry`; clear it to reach the floor check.
+                MacAppOutcome.clear(.libreoffice, source: src)
                 let floor = installApp(.libreoffice)
                 check("MI54", "LibreOffice: a pin below the advisory floor is briglia_update_required with no download",
                       floor.report?.cause == .briglia_update_required && s.hits("/lo-current.dmg") + s.hits("/lo-archive.dmg") == hits, describe(floor))
@@ -393,6 +400,8 @@ extension MacAppsHarness {
                       arch.outcome == .failed && arch.report?.details["architecture"] == "x86_64"
                         && s.hits("/lo-current.dmg") + s.hits("/lo-archive.dmg") == hits, describe(arch))
                 try writeInstallSeam([fixtureSource(.libreoffice, server: s, dmg: dmg, notarization: "identifier \"org.briglia.not-notarized\"")])
+                // §35.2: MI54's update-required refusal belongs to this pin; an update would clear it.
+                MacAppOutcome.clear(.libreoffice, source: src)
                 let notar = installApp(.libreoffice)
                 check("MI56", "LibreOffice: the separate notarization check failing refuses the install (notarization_unconfirmed)",
                       notar.report?.cause == .notarization_unconfirmed && RuntimeFS.kind(target(.libreoffice).path) == .absent

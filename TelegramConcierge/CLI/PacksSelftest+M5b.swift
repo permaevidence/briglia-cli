@@ -295,24 +295,29 @@ extension PacksHarness {
 
     private func runM5bDecisions() {
         var asked: [String] = []
-        let a = OfficeEngine.requestInstall(reason: "convert", installing: "downloading, 40 %", refused: false, post: { asked.append($0); return .started })
-        let b = OfficeEngine.requestInstall(reason: "convert", installing: nil, refused: true, post: { asked.append($0); return .started })
-        let c = OfficeEngine.requestInstall(reason: "soffice", installing: nil, refused: false, post: { asked.append($0); return .started })
-        let d = OfficeEngine.requestInstall(reason: "convert", installing: nil, refused: false, post: { _ in .failed("macOS only") })
-        let e = OfficeEngine.requestInstall(reason: "convert", installing: nil, refused: false, post: { _ in .noAssistant })
-        check("TO15", "macOS install request: running install → installing (nothing asked); refusal → reported with --retry; accepted → installing",
+        let a = OfficeEngine.requestInstall(reason: "convert", installing: "downloading, 40 %", post: { asked.append($0); return .started })
+        // Plan §35.3: a refusal is the owner's stored answer, carried through.
+        let refusal = PackFailureReport.make("libreoffice", step: .refused, cause: .hash_mismatch_repeated, details: [:],
+                                             userAction: "Briglia refused this download twice.", next: ["briglia toolchain retry libreoffice"])
+        let b = OfficeEngine.requestInstall(reason: "convert", installing: nil, post: { _ in .failed(refusal, retryAfter: nil, error: nil) })
+        let c = OfficeEngine.requestInstall(reason: "soffice", installing: nil, post: { asked.append($0); return .started })
+        let d = OfficeEngine.requestInstall(reason: "convert", installing: nil, post: { _ in .failed(nil, retryAfter: nil, error: "macOS only") })
+        let e = OfficeEngine.requestInstall(reason: "convert", installing: nil, post: { _ in .noAssistant })
+        check("TO15", "macOS install request: running install → installing (nothing asked); refusal → reported with retry; accepted → installing",
               a.error == "engine_installing" && a.progress == "downloading, 40 %" && b.cause == "hash_mismatch_repeated"
-              && b.next == ["briglia __macapp-install libreoffice --retry"] && c.error == "engine_installing" && asked == ["soffice"]
+              && b.next == ["briglia toolchain retry libreoffice"] && b.userMustAct && c.error == "engine_installing" && asked == ["soffice"]
               && a.launcherExit == 75 && c.launcherExit == 75)
         check("TO16", "macOS install request: a failed or unanswered request is never reported as installing",
               d.error == "engine_unavailable" && d.detail?.contains("macOS only") == true && e.error == "assistant_not_running"
-              && e.next == ["briglia __macapp-install libreoffice"] && d.launcherExit == 69 && e.launcherExit == 69)
+              && e.next == ["briglia toolchain install libreoffice"] && d.launcherExit == 69 && e.launcherExit == 69)
         OwnerSocket.transportForTesting = { _ in throw OwnerSocket.Failure.unavailable }
         let none = OfficeEngine.postInstall(reason: "convert")
-        OwnerSocket.transportForTesting = { o in ["state": o["type"] as? String == "macapp_request" ? "started" : "?", "app": "libreoffice"] }
+        OwnerSocket.transportForTesting = { o in ["v": 2, "state": o["type"] as? String == "macapp_request" && o["v"] as? Int == 2 ? "started" : "?", "app": "libreoffice"] }
         let started = OfficeEngine.postInstall(reason: "convert")
-        OwnerSocket.transportForTesting = { _ in ["state": "failed", "error": "unknown app"] }
+        OwnerSocket.transportForTesting = { _ in ["v": 2, "state": "failed", "error": "unknown app"] }
         let failed = OfficeEngine.postInstall(reason: "convert")
+        OwnerSocket.transportForTesting = { _ in ["state": "started", "app": "libreoffice"] }
+        let legacyAnswer = OfficeEngine.postInstall(reason: "convert")
         OwnerSocket.transportForTesting = { _ in throw OwnerSocket.Failure.unavailable }
         let owner = OfficeEngine.askOwner(table: table, origin: "launcher")
         OwnerSocket.transportForTesting = { _ in ["state": "installing", "pack": "libreoffice", "percent": 41, "phase": "download"] }
@@ -351,7 +356,8 @@ extension PacksHarness {
         if case .failure(let f) = owner { ownerOK = f.error == "assistant_not_running" && f.next == ["briglia toolchain install libreoffice"] }
         if case .failure(let f) = inst { instOK = f.error == "engine_installing" && f.progress == "installing 41 % (download)" }
         check("TO17", "the structured reply is kept: no socket, accepted, refused; the pack owner's answers map to installing / not running",
-              none == .noAssistant && started == .started && failed == .failed("unknown app") && ownerOK && instOK)
+              none == .noAssistant && started == .started && failed == .failed(nil, retryAfter: nil, error: "unknown app")
+              && legacyAnswer == .legacyStarted && ownerOK && instOK)
         check("TO18", "raw launcher: a fresh profile first unless the caller names one; the leader's end becomes the exit status",
               OfficeRaw.arguments(["--headless", "x.odt"], profile: URL(fileURLWithPath: "/r/profile")) == ["-env:UserInstallation=file:///r/profile", "--headless", "x.odt"]
               && OfficeRaw.arguments(["-env:UserInstallation=file:///mine", "x"], profile: URL(fileURLWithPath: "/r/p")) == ["-env:UserInstallation=file:///mine", "x"]

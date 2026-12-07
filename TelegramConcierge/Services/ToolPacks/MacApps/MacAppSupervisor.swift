@@ -52,6 +52,12 @@ struct MacAppInstallResult: Codable, Equatable, Sendable {
     var refusalNotice: String?
     var attemptId: String?
     var seconds: Double?
+    /// Plan §35.2–§35.3: answered from the outcome record without an
+    /// attempt (refused, or cooling down until `retryAfter`).
+    var blocked: Bool?
+    var retryAfter: Date?
+    /// false when the failure could not be recorded (the owner keeps it).
+    var recorded: Bool?
 }
 
 /// `macapps/<app>.json`: for status only. Briglia never updates, moves or
@@ -181,6 +187,34 @@ final class MacAppSupervisorRun {
                             report: report(step, cause, details, userAction: userAction, next: next), attemptId: attemptId)
     }
 
+    #if os(macOS)
+    /// Called with the install lock held, on every return of `run()` after
+    /// the lock was taken: records failures, clears on success.
+    func finishLocked(_ r: MacAppInstallResult) -> MacAppInstallResult {
+        var r = r
+        guard let source, r.blocked != true else { return r }
+        switch r.outcome {
+        case .installed, .alreadyPresent:
+            MacAppOutcome.clear(app, source: source)
+            MacAppOutcome.dropKept(app, digest: source.digest)
+        case .cancelled: break
+        case .failed:
+            guard let rep = r.report else { break }
+            let (rec, persisted) = MacAppOutcome.recordFailure(app, source: source, report: rep)
+            r.recorded = persisted
+            if let rec {
+                r.report = rec.report
+                r.retryAfter = rec.retryAfter
+                if rec.kind == .refused, !rec.noticeSent {
+                    r.refusalNotice = r.refusalNotice ?? "Briglia could not install \(spec.displayName): \(rec.report.details["reason"] ?? rec.report.cause.rawValue). Nothing was installed. " + (rec.report.userAction ?? "When you want to try again: `briglia toolchain retry \(app.rawValue)`.")
+                    MacAppOutcome.markNoticeSent(app, source: source)
+                }
+            }
+        }
+        return r
+    }
+    #endif
+
     // swiftlint:disable:next function_body_length cyclomatic_complexity
     func run() -> MacAppInstallResult {
         #if os(macOS)
@@ -192,14 +226,9 @@ final class MacAppSupervisorRun {
         spec = MacAppSpec.compiled(id)
         source = MacAppSource.compiled(id)
         ref = MacAppInstallRef.ref(id)
-        guard source.app == id, let size = source.downloadSize, !source.urls.isEmpty else {
-            return fail(.download, .store_error, ["reason": "this release carries no usable download for \(spec.displayName)"])
-        }
-        if let archs = source.architectures, !archs.contains(MacAppInstallPaths.architecture) {
-            return fail(.download, .store_error, ["reason": "\(spec.displayName) is pinned for \(archs.joined(separator: ", ")) Macs only",
-                                                  "architecture": MacAppInstallPaths.architecture],
-                        userAction: "Install \(spec.displayName) yourself from its official website; Briglia will use it.")
-        }
+        // Unusable sources and unsupported Macs are decided under the lock
+        // (runLocked), so their refusal is recorded (§35.2, review r1).
+        let size = source.app == id && !source.urls.isEmpty ? source.downloadSize : nil
         guard let appsDir = MacAppInstallPaths.applicationsDir, let stagingRoot = MacAppInstallPaths.stagingRoot else {
             return fail(.install, .store_error, ["reason": "a development seam is set without an install folder; nothing is installed"])
         }
@@ -217,6 +246,17 @@ final class MacAppSupervisorRun {
             break
         }
         defer { lock.release() }
+        return finishLocked(runLocked(size: size, appsDir: appsDir, stagingRoot: stagingRoot))
+        #else
+        return MacAppInstallResult(outcome: .failed, app: request.app,
+                                   report: .make(request.app, step: .download, cause: .store_error, details: ["reason": "macOS only"]))
+        #endif
+    }
+
+    #if os(macOS)
+    // swiftlint:disable:next function_body_length cyclomatic_complexity
+    func runLocked(size sizeOrNil: PackDownloadSize?, appsDir: String, stagingRoot: String) -> MacAppInstallResult {
+        let id = app
         // A dead attempt first: its workers, disk image, scratch and
         // reservation (M1b), then its staging folder.
         let rec = PackRecovery.recover(lock)
@@ -238,19 +278,33 @@ final class MacAppSupervisorRun {
         if let sel = MacAppDetector.detect(id).selected {
             return MacAppInstallResult(outcome: .alreadyPresent, app: id.rawValue, path: sel.bundle, version: sel.version)
         }
+        // A verified app wins over an unusable source or Mac (review r2);
+        // otherwise these refusals are recorded (§35.2).
+        guard let size = sizeOrNil else {
+            return fail(.download, .store_error, ["reason": "this release carries no usable download for \(spec.displayName)", "unsupported": "1"])
+        }
+        if let archs = source.architectures, !archs.contains(MacAppInstallPaths.architecture) {
+            return fail(.download, .store_error, ["reason": "\(spec.displayName) is pinned for \(archs.joined(separator: ", ")) Macs only",
+                                                  "architecture": MacAppInstallPaths.architecture, "unsupported": "1"],
+                        userAction: "Install \(spec.displayName) yourself from its official website; Briglia will use it.")
+        }
+        // Plan §35.2: a legacy `refused` file becomes its own digest's
+        // record; then this digest's record decides.
+        MacAppOutcome.migrateLegacyRefusal(id)
         var strict = false
-        switch refusalState() {
-        case .none: break
-        case .refused:
-            guard request.retryRefusal else {
-                return fail(.refused, .hash_mismatch_repeated, ["reason": "an earlier download of \(spec.displayName) failed its checks twice"],
-                            userAction: "Briglia refused this download twice. Check the network, then run `briglia __macapp-install \(id.rawValue) --retry`.",
-                            next: ["briglia __macapp-install \(id.rawValue) --retry"])
-            }
-            do { try PackFS.unlinkFile(PackStorePaths.pinFile(ref, "refused")) } catch {
-                return fail(.refused, .store_error, ["reason": "\(error)"])
-            }
-            strict = true
+        if request.retryRefusal {
+            // `briglia toolchain retry <app>`: one verified attempt. After a
+            // fingerprint refusal the first mismatch refuses again; Chrome
+            // always fetches fresh bytes.
+            let prior = MacAppOutcome.blocking(id, source: source)
+            strict = prior?.report.cause == .hash_mismatch_repeated
+            MacAppOutcome.clear(id, source: source)
+            if id == .chrome { MacAppOutcome.dropKept(id, digest: source.digest) }
+        } else if let b = MacAppOutcome.blocking(id, source: source) {
+            var r = MacAppInstallResult(outcome: .failed, app: id.rawValue, report: b.report)
+            r.blocked = true
+            r.retryAfter = b.retryAfter
+            return r
         }
         if let pinned = source.version, let floor = MacAppFloors.floor(id), MacAppVersion.compare(pinned, floor) == .orderedAscending {
             return fail(.download, .briglia_update_required, ["pinned_version": pinned, "safe_minimum": floor],
@@ -278,7 +332,10 @@ final class MacAppSupervisorRun {
         }
         let aid = RuntimeFS.randomHex(8)
         attemptId = aid
-        switch PackStore.reserve(lock, attemptId: aid, peakBytes: source.downloadBytes + source.installedBound) {
+        // §35.2 item 1: a kept, re-verified image replaces the download, so
+        // only the installed app is reserved.
+        reuse = verifiedKeptImage()
+        switch PackStore.reserve(lock, attemptId: aid, peakBytes: (reuse == nil ? source.downloadBytes : 0) + source.installedBound) {
         case .admitted: break
         case .diskFull(var rep), .blocked(var rep):
             rep.pack = id.rawValue; rep.name = spec.displayName
@@ -316,28 +373,29 @@ final class MacAppSupervisorRun {
             return abandon(scratch: scratch, staging: staging,
                            failure: PackRecipeFailure(step: .install, cause: .store_error, details: ["reason": "\(error)"]))
         }
-        #else
-        return MacAppInstallResult(outcome: .failed, app: request.app,
-                                   report: .make(request.app, step: .download, cause: .store_error, details: ["reason": "macOS only"]))
-        #endif
     }
 
-    // MARK: refusal (§7.3), per source
-
-    enum RefusalState { case none, refused }
-
-    /// A refusal recorded for another source (an older LibreOffice pin) no
-    /// longer applies; an unreadable one still refuses (fail closed).
-    func refusalState() -> RefusalState {
-        let url = PackStorePaths.pinFile(ref, "refused")
-        guard RuntimeFS.kind(url.path) != .absent else { return .none }
-        guard let r = try? PackFS.readJSON(PackRefusal.self, url) else { return .refused }
-        if r.pinDigest != source.digest {
-            try? PackFS.unlinkFile(url)
-            return .none
+    /// The kept image of this digest, re-verified exactly as a download
+    /// is (§35.2 item 1); nil = download. A failed re-check deletes it.
+    var reuse: (url: URL, identifier: String?)?
+    func verifiedKeptImage() -> (url: URL, identifier: String?)? {
+        guard let k = MacAppOutcome.keptCandidate(app, source: source) else { return nil }
+        if let sha = source.sha256 {
+            guard RuntimeFS.sha256(file: k.url) == sha.lowercased(), source.size == nil || source.size == k.record.size else {
+                MacAppOutcome.dropKept(app, digest: source.digest)
+                return nil
+            }
+            return (k.url, nil)
         }
-        return .refused
+        guard let requirement = source.imageRequirement else { return nil }
+        let check = MacCodeCheck.validate(k.url.path, requirement: requirement, depth: .strict)
+        guard check.ok else {
+            MacAppOutcome.dropKept(app, digest: source.digest)
+            return nil
+        }
+        return (k.url, check.identifier)
     }
+    #endif
 
     #if os(macOS)
     // MARK: download, image, copy, verification
@@ -350,7 +408,25 @@ final class MacAppSupervisorRun {
             usleep(50_000)
         }
         let dmg = scratch.appendingPathComponent("download.dmg")
-        try download(size: size, strict: strict, to: dmg)
+        if let reuse {
+            // The attempt attaches its own name (§35.2 item 1). Only the
+            // installed size was reserved, so a failed link never falls
+            // back to a download in this attempt (review r1).
+            guard link(reuse.url.path, dmg.path) == 0 else {
+                let why = String(cString: strerror(errno))
+                MacAppOutcome.dropKept(app, digest: source.digest)
+                throw PackRecipeFailure(step: .download, cause: .store_error, details: ["reason": "the kept download could not be used (\(why))"])
+            }
+            imageIdentifier = reuse.identifier
+            progress("download", 1, 1)
+        } else {
+            try download(size: size, strict: strict, to: dmg)
+            if let sha = source.sha256 {
+                MacAppOutcome.keep(app, source: source, file: dmg, sha256: sha.lowercased(), imageIdentifier: nil)
+            } else if let sha = RuntimeFS.sha256(file: dmg) {
+                MacAppOutcome.keep(app, source: source, file: dmg, sha256: sha, imageIdentifier: imageIdentifier)
+            }
+        }
         PackSeams.crash("macapp-after-download")
         try check()
         progress("copy", 0, 0)
@@ -450,16 +526,37 @@ final class MacAppSupervisorRun {
             throw PackRecipeFailure(step: .verify, cause: .signature_invalid,
                                     details: ["reason": "the signed app is not a \(spec.bundleId) bundle with a version and a main executable"])
         }
-        let notarized: MacCodeCheck.Outcome
-        if source.notarizationCombined {
-            notarized = MacCodeCheck.validate(staged.path, requirement: "\(spec.requirement) and \(source.notarization)", depth: .strict)
-        } else {
-            notarized = MacCodeCheck.validate(staged.path, requirement: source.notarization, depth: .strict)
+        // Plan §35.1: the `notarized` requirement on the same code is the
+        // only proof. When the local ticket cache cannot answer it (a
+        // LibreOffice never assessed on this Mac), one Gatekeeper assessment
+        // fetches the ticket, then the requirement is checked once more.
+        func notarizationCheck() -> MacCodeCheck.Outcome {
+            if source.notarizationCombined {
+                return MacCodeCheck.validate(staged.path, requirement: "\(spec.requirement) and \(source.notarization)", depth: .strict)
+            }
+            return MacCodeCheck.validate(staged.path, requirement: source.notarization, depth: .strict)
+        }
+        var notarized = notarizationCheck()
+        var assessment: MacGatekeeper.Assessment?
+        if !(notarized.ok && notarized.cdhash == cdhash) {
+            progress("notarization", 0, 0)
+            let a = MacGatekeeper.assess(staged.path, cancelled: { PackSupervisor.flags.cancel })
+            if a.end == .cancelled { throw PackRecipeFailure(step: .verify, cause: .cancelled, details: [:]) }
+            assessment = a
+            notarized = notarizationCheck()
         }
         guard notarized.ok, notarized.cdhash == cdhash else {
-            throw PackRecipeFailure(step: .verify, cause: .notarization_unconfirmed,
-                                    details: ["status": "\(notarized.status)", "reason": notarized.ok ? "the app changed between checks" : notarized.message],
-                                    userAction: "Apple's notarization of \(spec.displayName) could not be confirmed, so nothing was installed. Briglia tries again the next time a task needs it.")
+            var d = ["status": "\(notarized.status)", "reason": notarized.ok ? "the app changed between checks" : notarized.message]
+            for (k, v) in assessment?.details ?? [:] { d[k] = v }
+            // Only a network-class assessment error asks the user to act; a
+            // plain "Developer ID" answer (as offline, fresh-Mac probe) names
+            // connectivity as one possible cause, in the hint (review r1).
+            let networkError = assessment?.errorDomain == (NSURLErrorDomain as String)
+            if assessment?.source == "Developer ID" {
+                d["hint"] = "Gatekeeper accepted the signature but could not confirm notarization; one possible cause is that this Mac could not reach Apple. Briglia tries again later."
+            }
+            throw PackRecipeFailure(step: .verify, cause: .notarization_unconfirmed, details: d,
+                                    userAction: networkError ? "Apple's notarization service could not be reached; check the internet connection. Briglia tries again later." : nil)
         }
         if let floor = MacAppFloors.floor(app), MacAppVersion.compare(version, floor) == .orderedAscending {
             throw PackRecipeFailure(step: .verify, cause: .below_floor, details: ["version": version, "safe_minimum": floor])
@@ -570,8 +667,8 @@ final class MacAppSupervisorRun {
             try PackStore.releaseReservation(lock, attemptId: attemptId!)
             try? PackFS.unlinkFile(MacAppInstallRef.progress(app))
             if let refusal {
-                try PackFS.writeJSON(PackRefusal(pinDigest: source.digest, actualSha256: [], urls: source.urls, at: Date()),
-                                     PackStorePaths.pinFile(ref, "refused"))
+                // The refusal itself is the outcome record (§35.2), written
+                // by `finishLocked`; only its notice text is set here.
                 result.refusalNotice = "Briglia refused a download of \(spec.displayName): it \(refusal.what) twice. This can mean tampering or a network problem. Nothing was installed."
             }
         } catch {

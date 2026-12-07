@@ -32,15 +32,18 @@ struct OfficeConvertResult: Codable, Equatable, Sendable {
     var next: [String]?
     var progress: String?
     var report: PackFailureReport?
+    /// Plan §35.3: a cooling-down install says when Briglia tries again.
+    var retryAfter: String?
 
     enum CodingKeys: String, CodingKey {
         case ok, engine, source, output, format, pages, seconds, limitations, error, cause, detail, next, progress, report
-        case engineVersion = "engine_version", userAction = "user_action", userMustAct = "user_must_act"
+        case engineVersion = "engine_version", userAction = "user_action", userMustAct = "user_must_act", retryAfter = "retry_after"
     }
 
     static func failed(_ f: OfficeFailure) -> OfficeConvertResult {
         OfficeConvertResult(ok: false, error: f.error, cause: f.cause, detail: f.detail, userAction: f.userAction,
-                            userMustAct: f.userMustAct, next: f.next.isEmpty ? nil : f.next, progress: f.progress, report: f.report)
+                            userMustAct: f.userMustAct, next: f.next.isEmpty ? nil : f.next, progress: f.progress, report: f.report,
+                            retryAfter: f.retryAfter)
     }
 
     static func bad(_ cause: String, _ detail: String) -> OfficeConvertResult {

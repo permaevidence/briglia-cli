@@ -19,11 +19,92 @@ enum ManagedBrowseRuntime {
 
     /// The runtime-only variables for one managed spawn. Linux is unchanged
     /// here (its pack Chromium fallback is M5a's Linux half).
-    static func environment(_ detection: MacAppDetection?) -> [String: String] {
+    /// `verifiedStamp`: the bundle stamp taken when detection verified this
+    /// version (review r4); a later replacement then differs at dispatch.
+    static func environment(_ detection: MacAppDetection?, verifiedStamp: String? = nil, dataRoot: URL = StoragePaths.dataRoot) -> [String: String] {
         #if os(macOS)
-        return [executableKey: detection?.selected?.executable ?? notInstalledPath, sandboxKey: "1"]
+        var env = [executableKey: detection?.selected?.executable ?? notInstalledPath, sandboxKey: "1"]
+        for (k, v) in quietLaunch(major: detection?.selected.flatMap { major($0.version) }, dataRoot: dataRoot) { env[k] = v }
+        if let b = detection?.selected?.bundle { env[bundleKey] = b; env[stampKey] = verifiedStamp ?? stamp(b) ?? "-" }
+        return env
         #else
         return [:]
+        #endif
+    }
+
+    // MARK: a quiet first launch (plan §35.6, fresh-Mac gate F6)
+
+    /// Playwright-core's own `--disable-features` list (the pinned
+    /// 1.63.0-alpha `chromiumSwitches`). Chrome honours only the LAST
+    /// `--disable-features`, so Briglia's list must repeat it.
+    static let playwrightDisabledFeatures = ["AvoidUnnecessaryBeforeUnloadCheckSync", "DestroyProfileOnBrowserClose", "DialMediaRouteProvider",
+        "GlobalMediaControls", "HttpsUpgrades", "LensOverlay", "MediaRouter", "PaintHolding", "ThirdPartyStoragePartitioning",
+        "BlockOriginHeaderModificationOnRedirect", "Translate", "AutoDeElevate", "OptimizationHints", "msForceBrowserSignIn",
+        "msEdgeUpdateLaunchServicesPreferredVersion"]
+    /// The fresh-Mac VM probes (§35.12): `MacAppCodeSignClone` caused the App
+    /// Management notice, `NativeNotifications`/`SystemNotifications` the
+    /// two "Google Chrome Notifications" notices.
+    static let quietFeatures = ["MacAppCodeSignClone", "NativeNotifications", "SystemNotifications"]
+    /// Chrome majors whose `--test-type` uses were reviewed (§35.15): no
+    /// sandbox, isolation, Safe Browsing, certificate or network effect.
+    static let testTypeReviewedMajors: Set<Int> = [155, 156, 157, 158]
+
+    static func major(_ version: String) -> Int? { version.split(separator: ".").first.flatMap { Int($0) } }
+
+    enum LaunchPolicy: String { case reviewed, fallback }
+    static func policy(major: Int?) -> LaunchPolicy { major.map { testTypeReviewedMajors.contains($0) } == true ? .reviewed : .fallback }
+
+    /// The launch arguments for the policy. Reviewed: `--test-type` hides the
+    /// bad-flags bar while `AutomationControlled` stays disabled. Fallback:
+    /// no `--test-type`, and no `--disable-blink-features` at all (an
+    /// argument containing that text stops Playwright MCP from adding it).
+    static func launchArguments(_ p: LaunchPolicy) -> [String] {
+        let features = "--disable-features=" + (playwrightDisabledFeatures + quietFeatures).joined(separator: ",")
+        switch p {
+        case .reviewed: return ["--test-type", features]
+        case .fallback: return [features, "--briglia-omit--disable-blink-features"]
+        }
+    }
+
+    /// The config file (`PLAYWRIGHT_MCP_CONFIG`) and the crash-dump folder.
+    /// Chrome keeps its Crashpad database under the DEFAULT profile folder
+    /// even with `--user-data-dir` (chrome_paths.cc, DIR_CRASH_DUMPS); macOS
+    /// counts that folder as Chrome's data and showed "Data Access Blocked"
+    /// for Terminal. `BREAKPAD_DUMP_LOCATION` moves it into Briglia's folder.
+    static func quietLaunch(major: Int?, dataRoot: URL) -> [String: String] {
+        let p = policy(major: major)
+        let dir = dataRoot.appendingPathComponent("browse", isDirectory: true)
+        let crash = dataRoot.appendingPathComponent("browser-crashpad", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try? FileManager.default.createDirectory(at: crash, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let file = dir.appendingPathComponent("playwright-mcp-\(p.rawValue).json")
+        let config: [String: Any] = ["browser": ["launchOptions": ["args": launchArguments(p)]]]
+        var env: [String: String] = ["BREAKPAD_DUMP_LOCATION": crash.path, policyKey: p.rawValue]
+        if let data = try? JSONSerialization.data(withJSONObject: config, options: [.sortedKeys]),
+           (try? PrivateStorage.writeAtomically(data, to: file, mode: 0o600)) != nil {
+            env["PLAYWRIGHT_MCP_CONFIG"] = file.path
+        } else {
+            // Never launch with Playwright's defaults silently (review r1).
+            env[policyKey] = failedPolicy
+        }
+        return env
+    }
+    /// Recorded in the spawn environment: the registry compares it with the
+    /// policy for the Chrome it would launch now (§35.6 item 1).
+    static let policyKey = "BRIGLIA_BROWSE_LAUNCH_POLICY"
+    static let failedPolicy = "config-failed"
+    /// The Chrome bundle the server was spawned for and its identity stamp
+    /// (Info.plist inode, size, change time): an in-place update changes it.
+    static let bundleKey = "BRIGLIA_BROWSE_BUNDLE"
+    static let stampKey = "BRIGLIA_BROWSE_BUNDLE_STAMP"
+
+    static func stamp(_ bundle: String) -> String? {
+        #if os(macOS)
+        var st = stat()
+        guard lstat(bundle + "/Contents/Info.plist", &st) == 0 else { return nil }
+        return "\(st.st_ino)-\(st.st_size)-\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec)-\(st.st_ctimespec.tv_sec).\(st.st_ctimespec.tv_nsec)"
+        #else
+        return nil
         #endif
     }
 
@@ -31,13 +112,46 @@ enum ManagedBrowseRuntime {
     /// of Chrome takes seconds.
     static func spawnEnvironment() async -> (env: [String: String], detection: MacAppDetection?) {
         #if os(macOS)
-        let detection: MacAppDetection = await withCheckedContinuation { cont in
-            DispatchQueue.global(qos: .userInitiated).async { cont.resume(returning: MacAppDetector.cached(.chrome)) }
+        let v: (MacAppDetection, String?) = await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async { cont.resume(returning: verifiedDetectionWithStamp()) }
         }
-        return (environment(detection), detection)
+        return (environment(v.0, verifiedStamp: v.1), v.0)
         #else
         return ([:], nil)
         #endif
+    }
+
+    /// The Info.plist stamp of each bundle at the moment detection last
+    /// verified it (review r2): a cached detection whose bundle changed since
+    /// is refreshed before its version decides the launch policy.
+    nonisolated(unsafe) private static var verifiedStamps: [String: String] = [:]
+    private static let stampLock = NSLock()
+
+    static func verifiedDetection() -> MacAppDetection { verifiedDetectionWithStamp().0 }
+
+    /// Detection and the stamp its version belongs to: the stamp is read
+    /// before detection and again after; a change in between (an in-place
+    /// update) detects again, so the pair never mixes two copies.
+    static func verifiedDetectionWithStamp() -> (MacAppDetection, String?) {
+        var d = MacAppDetector.cached(.chrome)
+        for _ in 0..<3 {
+            guard let b = d.selected?.bundle else { return (d, nil) }
+            let before = stamp(b) ?? "-"
+            stampLock.lock(); let known = verifiedStamps[b]; stampLock.unlock()
+            if known != before {
+                MacAppDetector.invalidate(.chrome)
+                d = MacAppDetector.detect(.chrome)
+                guard d.selected?.bundle == b else { continue }
+            }
+            let after = stamp(b) ?? "-"
+            if after == before {
+                stampLock.lock(); verifiedStamps[b] = before; stampLock.unlock()
+                return (d, before)
+            }
+            stampLock.lock(); verifiedStamps[b] = nil; stampLock.unlock()
+        }
+        // Still changing: no stamp, so dispatch refuses and the next call retries.
+        return (d, "unsettled")
     }
 
     /// One line for telemetry and the MCP log: which browser, and which
