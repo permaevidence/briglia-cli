@@ -115,6 +115,22 @@ extension PhoneManagerLab {
             // Children that are spawned; the process itself goes on.
             ExecSite(file: "CLI/MigrationEngine.swift", name: "posix_spawn"): 1,
             ExecSite(file: "Services/SetupJobRunner.swift", name: "posix_spawn"): 1,
+            // Private toolchain (traced for M6a): spawned children in a new
+            // process group, never POSIX_SPAWN_SETEXEC, the caller goes on —
+            // the macOS apps' and installers' group child, LibreOffice and
+            // its `__pack-gate` trampoline, an installer worker.
+            ExecSite(file: "Services/ToolPacks/MacApps/GroupProcess.swift", name: "posix_spawn"): 1,
+            ExecSite(file: "Services/ToolPacks/Office/OfficeProcess.swift", name: "posix_spawn"): 2,
+            ExecSite(file: "Services/ToolPacks/PackWorkers.swift", name: "posix_spawn"): 1,
+            // Private toolchain: processes that run once and become another
+            // program, never an assistant. `PackRun.main` (the activated
+            // venv, the legacy bridge, the system fallback, the pack member)
+            // is reached only from `__pack-run`, dispatched first in main
+            // before any profile or assistant start-up, and from the
+            // `__python-exec` command of the launcher scripts; `PackGate.main`
+            // only from `__pack-gate`, the trampoline an installer spawns.
+            ExecSite(file: "Services/ToolPacks/PackRun.swift", name: "execv"): 4,
+            ExecSite(file: "Services/ToolPacks/PackWorkers.swift", name: "execv"): 1,
         ]
         let extra = found.filter { declared[$0.key] != $0.value }.map { "\($0.key.file) \($0.key.name) ×\($0.value)" }.sorted()
         let missing = declared.filter { found[$0.key] == nil }.map { "\($0.key.file) \($0.key.name)" }.sorted()
