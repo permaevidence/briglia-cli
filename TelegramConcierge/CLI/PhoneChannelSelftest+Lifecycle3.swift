@@ -318,13 +318,21 @@ extension PhoneManagerLab {
         UpgradeService.restartInterceptForTesting = { [self] in
             let record = (try? String(contentsOf: StoragePaths.dataRoot.appendingPathComponent("upgrade_restart.json"), encoding: .utf8)) ?? ""
             let snapshot = service.snapshot()
+            // The drain only proves a relay accepted the text; the phone shows
+            // it a moment later (relay to simulator, off this actor). Wait for
+            // that, bounded, instead of sampling the instant of the exec: on a
+            // loaded runner the sample came too early (release gate, x86).
+            let onItsWay = "XR1 on its way when /restart was given"
+            let arrival = Date()
+            while self.shown.last != onItsWay && Date().timeIntervalSince(arrival) < 10 { Thread.sleep(forTimeInterval: 0.05) }
+            let waited = Date().timeIntervalSince(arrival)
             log.check("XR1 a real /restart given on Telegram with a paired phone, at the exec: the phone link was settled first (what was on its way is with the phone, the link is stopped, no relay set is left, no internet socket of the process stays open across the exec), a phone's text could start no turn from the idle check on, the reply went to Telegram, and the restart record names Telegram as the channel that gave the command although the app was the latest channel",
                       manager.phoneExitsSettled == 1 && !snapshot.started && !snapshot.hasSet && snapshot.exitDrained == true
-                        && self.shown.last == "XR1 on its way when /restart was given" && manager.phoneExitPending && !manager.phoneIntakeIsOpen
+                        && self.shown.last == onItsWay && manager.phoneExitPending && !manager.phoneIntakeIsOpen
                         && PhoneLinkService.markInternetSocketsCloseOnExec() == 0 && manager.phoneSocketsMarkedAtExit >= 1
                         && telegram.delivered.contains { $0.contains("Restarting now") } && record.contains("\"channel\"") && record.contains("telegram")
                         && record.contains(self.telegramAddress.chatId),
-                      "settled \(manager.phoneExitsSettled) started \(snapshot.started) set \(snapshot.hasSet) drained \(snapshot.exitDrained as Any) shown \(self.shown.suffix(1)) pending \(manager.phoneExitPending) telegram \(telegram.delivered) record \(record)")
+                      "waited \(String(format: "%.2f", waited)) s settled \(manager.phoneExitsSettled) started \(snapshot.started) set \(snapshot.hasSet) drained \(snapshot.exitDrained as Any) shown \(self.shown.suffix(1)) pending \(manager.phoneExitPending) telegram \(telegram.delivered) record \(record)")
             fflush(stdout)
             exit(PhoneChannelSelftest.summary(log))
         }
