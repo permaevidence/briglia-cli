@@ -210,6 +210,8 @@ final class PacksHTTPServer: @unchecked Sendable {
         /// and nothing is ever answered, or only the headers are.
         var silent = false
         var silentAfterHeaders = false
+        /// A pause before anything is answered (first byte late).
+        var delayMicros: useconds_t = 0
     }
 
     private let lock = NSLock()
@@ -311,6 +313,7 @@ final class PacksHTTPServer: @unchecked Sendable {
         lock.unlock()
         guard let r = route else { _ = send(c, Data("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)); return }
         if r.silent { holdSilently(c); return }
+        if r.delayMicros > 0 { usleep(r.delayMicros) }
         if let to = r.redirect {
             _ = send(c, Data("HTTP/1.1 302 Found\r\nLocation: \(to)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)); return
         }

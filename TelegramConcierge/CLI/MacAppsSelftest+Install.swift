@@ -217,6 +217,11 @@ extension MacAppsHarness {
                 check("MO55", "stall: Chrome's moving download on a silent network: one request, then timeout",
                       chrome.outcome == .failed && chrome.report?.cause == .timeout && s.hits("/chrome-silent.dmg") == 1
                         && chrome.report?.details["reason"]?.contains("no data arrived") == true, describe(chrome))
+                s.set("/chrome-late.dmg", .init(failFirst: 100, delayMicros: 850_000))
+                try writeInstallSeam([fixtureSource(.chrome, server: s, dmg: Data(), paths: ["/chrome-late.dmg"])])
+                let late = installApp(.chrome, env: stallEnv.merging(["BRIGLIA_PACK_TEST_BACKOFF_MS": "300"]) { $1 })
+                check("MO57", "stall: Chrome gets no second request once the address's no-data budget ran out during the backoff",
+                      late.outcome == .failed && s.hits("/chrome-late.dmg") == 1, "\(describe(late)) hits \(s.hits("/chrome-late.dmg"))")
             }
         }
     }

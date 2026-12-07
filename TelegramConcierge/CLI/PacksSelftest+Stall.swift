@@ -30,7 +30,9 @@ extension PacksHarness {
                         && t1 < Double(limitMS) / 1000 * 2 + 4,
                       "\(String(describing: f1)) hits \(s.hits("/silent-a"))/\(s.hits("/silent-b")) \(t1) s")
 
-                s.set("/good", .init(body: body))
+                // The good mirror's first byte arrives after a watch poll (200 ms) and
+                // well inside its own budget: only a fresh budget per address lets it finish.
+                s.set("/good", .init(body: body, delayMicros: 500_000))
                 let (fallback, _) = fetch(["/silent-a", "/good"])
                 var ok2 = false
                 if case .verified(_, let used) = fallback { ok2 = used == s.url("/good") }
@@ -74,6 +76,18 @@ extension PacksHarness {
                 check("TF6", "offline: the report says there is no internet connection and to check it (code and message kept)",
                       r6.report?.cause == .offline && r6.report?.details["reason"]?.hasPrefix("no internet connection") == true
                         && r6.report?.userAction == "Check the internet connection." && r6.report?.details["error_code"] != nil, outcome(r6))
+
+                // A mirror that answers 503 just before its budget ends: the backoff
+                // crosses the deadline, so no second request goes to it.
+                setenv("BRIGLIA_PACK_TEST_BACKOFF_MS", "300", 1)
+                s.set("/late-503", .init(failFirst: 100, delayMicros: 850_000))
+                s.set("/good2", .init(body: body))
+                let (late, _) = fetch(["/late-503", "/good2"])
+                setenv("BRIGLIA_PACK_TEST_BACKOFF_MS", "20", 1)
+                var ok8 = false
+                if case .verified(_, let used) = late { ok8 = used == s.url("/good2") }
+                check("TF8", "stall: an address whose no-data budget ran out during the backoff gets no further request; the next address installs",
+                      ok8 && s.hits("/late-503") == 1 && s.hits("/good2") == 1, "\(late) hits \(s.hits("/late-503"))/\(s.hits("/good2"))")
 
                 let blocked = PackDownloadFailure(cause: .network_blocked, transient: false, details: ["url": "u"])
                 let hash = PackDownloadFailure(cause: .hash_mismatch, transient: false, details: ["url": "u"])
