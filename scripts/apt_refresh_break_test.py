@@ -86,6 +86,15 @@ BREAKS = [
     ("I7 an interrupted install does not end the run", "apt refresh (wizard): an interrupted install ends the run", LP,
      "            interruption = why\n            failure = \"Installation interrupted: \\(why)\"",
      "            failure = \"Installation interrupted: \\(why)\""),
+    # toolchain M5b on macOS: Briglia's pandoc pack replaces the Homebrew formula.
+    ("R8 the pandoc pack still gets a brew job", "apt refresh: macOS with Briglia's pandoc and Office", QE,
+     'if missing.contains("pandoc"), !packApplies("pandoc") { formulas.append("pandoc") }',
+     'if missing.contains("pandoc") { formulas.append("pandoc") }'),
+    ("R9 the pandoc pack job is dropped", "apt refresh: macOS with Briglia's pandoc and Office", QE,
+     'jobs += setupPackJobs(packRows)', 'jobs += setupPackJobs(packRows.filter { $0 != "pandoc" })'),
+    ("R10 no brew pandoc without Briglia's pack", "apt refresh: macOS unchanged", QE,
+     'if missing.contains("pandoc"), !packApplies("pandoc") { formulas.append("pandoc") }',
+     'if false, missing.contains("pandoc") { formulas.append("pandoc") }'),
 ]
 
 
