@@ -498,6 +498,7 @@ final class MacAppSupervisorRun {
                     last = f
                     guard f.transient, attempt < 3, !watch.abandons(f) else { break }
                     Thread.sleep(forTimeInterval: PackFetch.backoff[min(attempt - 1, PackFetch.backoff.count - 1)])
+                    try check()   // a cancel during the backoff stays a cancel, whatever the budget
                     if watch.expired { break }   // F1: no new request once this address's no-data budget is spent
                     continue
                 }

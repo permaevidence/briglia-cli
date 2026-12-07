@@ -915,7 +915,8 @@ actor MCPRegistry {
     /// `npx` starts npm, which turns on Node's compile cache: give it the
     /// private cache and temp folder. Every other entry is returned unchanged.
     nonisolated static func legacyPlaywrightEnvironment(_ config: MCPServerConfig, base: [String: String]) -> [String: String] {
-        guard case .legacyAuto = ManagedPlaywright.shape(of: config, layout: ManagedPlaywright.Layout()) else { return base }
+        guard config.name == ManagedPlaywright.serverName,
+              case .legacyAuto = ManagedPlaywright.shape(of: config, layout: ManagedPlaywright.Layout()) else { return base }
         return NodeEnvironment.privatized(base)
     }
 

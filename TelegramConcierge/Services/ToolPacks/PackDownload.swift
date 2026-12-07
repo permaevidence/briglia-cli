@@ -442,6 +442,7 @@ enum PackFetch {
                 last = f
                 if f.transient && attemptsHere < 3 && !watch.abandons(f) {
                     Thread.sleep(forTimeInterval: backoff[min(attemptsHere - 1, backoff.count - 1)])
+                    if shouldCancel() { return .failed(.init(cause: .cancelled, transient: false, details: [:])) }
                     if !watch.expired { continue }   // F1: no new request once this address's no-data budget is spent
                 }
                 index += 1; attemptsHere = 0
