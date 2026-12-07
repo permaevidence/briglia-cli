@@ -176,6 +176,21 @@ extension MacAppsHarness {
                 check("MO35", "kept: status counts kept downloads (incomplete pairs too); `briglia toolchain remove libreoffice` deletes them all",
                       before > 1000 && status.contains("kept download") && p.terminationStatus == 0 && text.contains("Removed")
                         && MacAppOutcome.keptDigests(.libreoffice).isEmpty && RuntimeFS.kind(orphan.path) == .absent, "\(before) \(text)")
+                // A removal that fails is reported as a failure, never as removed.
+                try Data(repeating: 7, count: 2000).write(to: orphan)
+                let slot = orphan.deletingLastPathComponent()
+                chmod(slot.path, 0o500)
+                let q = Process()
+                q.executableURL = URL(fileURLWithPath: selfBinary)
+                q.arguments = ["toolchain", "remove", "libreoffice"]
+                q.environment = installEnvironment()
+                let out2 = Pipe(); q.standardOutput = out2; q.standardError = out2
+                try q.run(); q.waitUntilExit()
+                chmod(slot.path, 0o700)
+                let text2 = String(decoding: out2.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                check("MO41", "kept: a removal that cannot delete the file exits non-zero and does not claim it was removed",
+                      q.terminationStatus != 0 && !text2.contains("Removed") && RuntimeFS.kind(orphan.path) == .regular, text2)
+                try? PackFS.unlinkFile(orphan)
                 _ = src
             }
         }
@@ -187,6 +202,43 @@ extension MacAppsHarness {
             MacAppInstallOwner.publishMemory(.libreoffice, nil)
             check("MO37", "status: a failure only the owner remembers (supervisor never ran) is shown with its cause and retry time",
                   lines.contains("the installer could not start") && lines.contains("tries again after"), lines)
+            // Before any store exists, and in `briglia doctor` (another process: the file in the data folder).
+            MacAppInstallOwner.publishMemory(.libreoffice, (rep, Date().addingTimeInterval(120)))
+            let saved = PackStorePaths.rootOverride
+            PackStorePaths.rootOverride = group.appendingPathComponent("no-store-here")
+            let noStore = MacAppStatus.statusLines().joined(separator: "\n")
+            PackStorePaths.rootOverride = saved
+            // `briglia doctor` is another process: only the file in the data folder reaches it.
+            MacAppInstallOwner.forgetLocalMemoryForTesting()
+            let dtext = MacAppStatus.doctorLines().joined(separator: "\n")
+            MacAppInstallOwner.publishMemory(.libreoffice, nil)
+            check("MO42", "status and doctor: an owner-only failure shows before the store exists and in `briglia doctor` (a separate process)",
+                  noStore.contains("the installer could not start") && dtext.contains("the installer could not start"), "\(noStore) || \(dtext.suffix(800))")
+        }
+        run("install outcome manual") {
+            try withAppServer { s in
+                let good = try makeAppImage(.libreoffice, version: "26.8.3.1")
+                s.set("/lo-current.dmg", .init(body: good))
+                try writeInstallSeam([fixtureSource(.libreoffice, server: s, dmg: good)])
+                let src = MacAppSource.compiled(.libreoffice)
+                // A refusal recorded, then the user installs a verified copy themselves.
+                _ = MacAppOutcome.recordFailure(.libreoffice, source: src, report: .make("libreoffice", step: .refused, cause: .hash_mismatch_repeated, details: [:]))
+                try MacAppsFixture.makeApp(in: userApps, .libreoffice, version: "26.8.3.1", signing: .valid)
+                MacAppDetector.invalidate()
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: selfBinary)
+                p.arguments = ["toolchain", "install", "libreoffice"]
+                p.environment = installEnvironment()
+                let out = Pipe(); p.standardOutput = out; p.standardError = out
+                try p.run(); p.waitUntilExit()
+                check("MO39", "manual: a verified app the user installed clears the old refusal when Briglia sees it",
+                      p.terminationStatus == 0 && record(.libreoffice) == nil, String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self))
+                try writeInstallSeam([fixtureSource(.libreoffice, server: s, dmg: good)], architecture: "x86_64")
+                let r = installApp(.libreoffice, retry: true, env: outcomeEnv(cooldownMs: 0))
+                check("MO40", "manual: a verified app wins over an unsupported Mac: already present, nothing refused",
+                      r.outcome == .alreadyPresent && record(.libreoffice) == nil, describe(r))
+                PacksFixture.forceRemove(target(.libreoffice))
+            }
         }
         run("install outcome unreadable") {
             try withAppServer { s in
@@ -343,6 +395,14 @@ extension MacAppsHarness {
             check("MO38", "browse: Chrome replaced in place changes the bundle stamp (the server is respawned); a launch config that cannot be written is never silent",
                   s1 != nil && s2 != nil && s1 != s2 && failed[ManagedBrowseRuntime.policyKey] == ManagedBrowseRuntime.failedPolicy
                     && failed["PLAYWRIGHT_MCP_CONFIG"] == nil, "\(String(describing: s1)) \(String(describing: s2)) \(failed)")
+        }
+        run("browse config refusal") {
+            let token = "0123456789abcdef"
+            let inv = ManagedPlaywright.managedInvocation(token: token, layout: ManagedPlaywright.Layout())
+            let managed = MCPServerConfig(name: "playwright", command: inv.command, arguments: inv.arguments, managed: ManagedPlaywright.managedMarker(token: token))
+            check("MO43", "browse: the final server without launch settings never gets the call; a configured one does",
+                  MCPRegistry.browseConfigRefusal(managed, policy: ManagedBrowseRuntime.failedPolicy) != nil
+                    && MCPRegistry.browseConfigRefusal(managed, policy: "reviewed") == nil)
         }
         run("toolchain status mac") {
             check("MO27", "status: lines for the user say `briglia toolchain`, lines for the agent keep `briglia-toolchain`",
