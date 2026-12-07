@@ -80,9 +80,17 @@ extension SIWCSelftest {
                 { if case .failure = QuickSetupHTTPServer.parseHead(line) { return true }; return false }())
         c.check("live1: the standard policy still refuses + in a query",
                 { if case .failure = QuickSetupHTTPServer.parseHead(Array("GET /x?a=b+c HTTP/1.1\r\nHost: x\r\n".utf8)) { return true }; return false }())
+        // Since F5 (fresh-Mac gate, plan §35.5) every server types its empty
+        // errors: an untyped empty error made Safari offer a download, the
+        // bug this listener's own refusal text fixed for the callback. The
+        // standard policy gives the status line as text; the sign-in hint
+        // stays the callback listener's.
         let standard400 = String(decoding: QuickSetupHTTPServer.serialize(.status(400)), as: UTF8.self)
-        c.check("live1: a standard 400 keeps its exact bytes (empty body, no Content-Type)",
-                standard400.contains("Content-Length: 0\r\n") && !standard400.contains("\r\nContent-Type:"))
+        let refusal = QuickSetupHTTPServer.Policy.oauthCallback.refusalText ?? "?"
+        c.check("live1: a standard 400 carries a short typed body (no untyped empty error), without the sign-in hint",
+                standard400.contains("\r\nContent-Type: text/plain; charset=utf-8\r\n") && standard400.hasSuffix("\r\n\r\n400 Bad Request\n")
+                    && !standard400.contains(refusal) && !standard400.contains("Content-Length: 0\r\n"),
+                standard400)
         _ = root
     }
 

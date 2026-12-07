@@ -439,6 +439,8 @@ BREAKS = [
      "            guard !compatibleKey.isEmpty else {", "live-startup"),
     ("L8 the polling gate requires the runtime key on the SIWC route", "live2: the polling gate accepts an SIWC-only login", S + "ConversationManager+Inbound.swift",
      "                    || ChatGPTRoute.isSIWCSelected(stored: KeychainHelper.loadSnapshot()))\n", "                    || false)\n", "live-startup"),
+    ("L13 a standard error goes out empty and untyped again (F5 typed-error rule off)", "live1: a standard 400 carries a short typed body", "TelegramConcierge/CLI/QuickSetup/QuickSetupHTTPServer.swift",
+     "        if response.status >= 400, response.body.isEmpty,", "        if false, response.body.isEmpty,", "live-listener"),
     ("L9 doctor requires the runtime key on the SIWC route", "live2: doctor counts the SIWC route", "TelegramConcierge/CLI/DoctorCommand.swift",
      "|| !(mainKey ?? \"\").isEmpty || ChatGPTRoute.isSIWCSelected(stored: stored))", "|| !(mainKey ?? \"\").isEmpty)", "live-startup"),
     ("L10 the key exemption covers today's ChatGPT route too", "live2: the legacy ChatGPT route without a key still refuses", W + "SIWCRoute.swift",
