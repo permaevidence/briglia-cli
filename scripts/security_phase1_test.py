@@ -141,10 +141,21 @@ def main(argv):
     ids = {c["id"] for c in client}
     check("inventory: AgentMail, Node and every Python lock entry are client-delivered pins",
           "github-release:agentmail-cli" in ids and "runtime:node" in ids and any(i.startswith("pypi:venv:") for i in ids), sorted(ids)[:10])
-    check("inventory: every client pin is watched by a kind the gate checks",
-          all(c["watch"] in ("osv", "github-repo-advisories", "node-releases") and c.get("version") for c in client))
+    # Toolchain plan v7.11 §34.2–§34.3: the toolchain packs are client pins too, watched by the
+    # gate's own feeds (toolpacks.WATCHES); data-only packs (fonts) carry the inert watch.
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import pin_gate  # noqa: E402
+    gate_watches = set(pin_gate.CLIENT_WATCHES) | {pin_gate.INERT_WATCH}
+    unwatched = [(c["id"], c["watch"]) for c in client if not (c["watch"] in gate_watches and c.get("version"))]
+    check("inventory: every client pin is watched by a kind the gate checks", not unwatched, unwatched)
+    # `pypi:venv:` = the private Python runtime lock, `pypi:pack:` = the Python pack's lock (toolchain
+    # M2): both install only into Briglia's own environments.
+    shared = [c["id"] for c in inv["components"] if c["id"].startswith("pypi:")
+              and not c["id"].startswith(("pypi:venv:", "pypi:pack:"))]
+    private = all(c["owner"] == "briglia-private" and c.get("converges") in ("startup", "bundle")
+                  for c in inv["components"] if c["id"].startswith(("pypi:venv:", "pypi:pack:")))
     check("inventory: no shared pip entries remain (Briglia never installs into the shared python3)",
-          not any(c["id"].startswith("pypi:") and not c["id"].startswith("pypi:venv:") for c in inv["components"]))
+          not shared and private, shared)
 
     shipped = [p for p in (ROOT / "TelegramConcierge").rglob("*") if p.is_file() and p.suffix in (".swift", ".py", ".md")
                and "Selftest" not in p.name]
