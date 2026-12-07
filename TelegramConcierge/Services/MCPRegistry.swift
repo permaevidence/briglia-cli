@@ -769,6 +769,7 @@ actor MCPRegistry {
             }
             #endif
         }
+        env = Self.legacyPlaywrightEnvironment(config, base: env)
         let resolved = Self.resolveExecutable(config: config)
         let client = MCPClient(config: resolved, resolvedEnvironment: env)
         if let browseLease { browseLeases[ObjectIdentifier(client)] = browseLease }
@@ -906,6 +907,16 @@ actor MCPRegistry {
             env["PLAYWRIGHT_MCP_USER_DATA_DIR"] = profile.path
         }
         return env
+    }
+
+    /// Plan §35.9 (F11): the unmodified `npx @playwright/mcp@latest` entry an
+    /// older Briglia wrote is Briglia's own too. It is still spawned while
+    /// the migration to the managed copy is pending or failed (offline), and
+    /// `npx` starts npm, which turns on Node's compile cache: give it the
+    /// private cache and temp folder. Every other entry is returned unchanged.
+    nonisolated static func legacyPlaywrightEnvironment(_ config: MCPServerConfig, base: [String: String]) -> [String: String] {
+        guard case .legacyAuto = ManagedPlaywright.shape(of: config, layout: ManagedPlaywright.Layout()) else { return base }
+        return NodeEnvironment.privatized(base)
     }
 
     /// Internal: `ManagedPlaywright` runs npm and its verification handshake
