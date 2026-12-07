@@ -111,12 +111,33 @@ enum ManagedBrowseRuntime {
     static func spawnEnvironment() async -> (env: [String: String], detection: MacAppDetection?) {
         #if os(macOS)
         let detection: MacAppDetection = await withCheckedContinuation { cont in
-            DispatchQueue.global(qos: .userInitiated).async { cont.resume(returning: MacAppDetector.cached(.chrome)) }
+            DispatchQueue.global(qos: .userInitiated).async { cont.resume(returning: verifiedDetection()) }
         }
         return (environment(detection), detection)
         #else
         return ([:], nil)
         #endif
+    }
+
+    /// The Info.plist stamp of each bundle at the moment detection last
+    /// verified it (review r2): a cached detection whose bundle changed since
+    /// is refreshed before its version decides the launch policy.
+    nonisolated(unsafe) private static var verifiedStamps: [String: String] = [:]
+    private static let stampLock = NSLock()
+
+    static func verifiedDetection() -> MacAppDetection {
+        var d = MacAppDetector.cached(.chrome)
+        if let b = d.selected?.bundle {
+            stampLock.lock(); let known = verifiedStamps[b]; stampLock.unlock()
+            if known == nil || known != stamp(b) {
+                MacAppDetector.invalidate(.chrome)
+                d = MacAppDetector.detect(.chrome)
+            }
+        }
+        if let b = d.selected?.bundle {
+            stampLock.lock(); verifiedStamps[b] = stamp(b) ?? "-"; stampLock.unlock()
+        }
+        return d
     }
 
     /// One line for telemetry and the MCP log: which browser, and which

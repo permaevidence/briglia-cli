@@ -216,6 +216,9 @@ final class OfficeEngine {
             }
         }
         guard let app = det.selected else { return .unavailable(releaseMismatch) }
+        // A verified app (installed by the user, too) ends an earlier
+        // failure of this pin (review r2).
+        if MacAppOutcome.blocking(.libreoffice, source: MacAppSource.compiled(.libreoffice)) != nil { MacAppOutcome.clearIfFree(.libreoffice) }
         var leases: [PackUseLease] = []
         var fontsDir: String?
         var fontsKey = "system"

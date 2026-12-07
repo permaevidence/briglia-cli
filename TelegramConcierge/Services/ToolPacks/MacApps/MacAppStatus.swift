@@ -18,7 +18,11 @@ enum MacAppStatus {
     /// `/status`: an install in progress (§26.3: the chat line first, then
     /// progress in `/status`) and the last HTML→PDF engine (§27).
     static func statusLines() -> [String] {
-        guard RuntimeFS.kind(PackStorePaths.root.path) != .absent else { return [] }
+        // Owner-only failures first: they may exist before any store does.
+        let memory = MacAppID.allCases.compactMap { app in
+            MacAppInstallOwner.memoryFailure(app).map { MacAppOutcome.statusLine(app, .init(report: $0.0, kind: .cooldown, retryAfter: $0.1)) }
+        }
+        guard RuntimeFS.kind(PackStorePaths.root.path) != .absent else { return memory }
         var out: [String] = []
         for app in MacAppID.allCases {
             if let what = installing(app) { out.append("📦 Installing \(MacAppSpec.compiled(app).displayName): \(what)") }
@@ -26,6 +30,7 @@ enum MacAppStatus {
             else if let m = MacAppInstallOwner.memoryFailure(app) {
                 out.append(MacAppOutcome.statusLine(app, .init(report: m.0, kind: .cooldown, retryAfter: m.1)))
             }
+            _ = memory
         }
         if let e = lastEngine() { out.append("🖨️ Last HTML→PDF: \(e)") }
         return out
@@ -34,8 +39,11 @@ enum MacAppStatus {
     /// `briglia doctor`, after the pack lines: what Briglia installed (the
     /// receipts) and the last HTML→PDF engine.
     static func doctorLines() -> [String] {
-        guard RuntimeFS.kind(PackStorePaths.root.path) != .absent else { return [] }
-        var out: [String] = []
+        let memory = MacAppID.allCases.compactMap { app in
+            MacAppInstallOwner.memoryFailure(app).map { "· " + MacAppOutcome.statusLine(app, .init(report: $0.0, kind: .cooldown, retryAfter: $0.1)) }
+        }
+        guard RuntimeFS.kind(PackStorePaths.root.path) != .absent else { return memory }
+        var out: [String] = memory
         for app in MacAppID.allCases {
             guard let r = try? PackFS.readJSON(MacAppReceipt.self, MacAppInstallRef.receipt(app)) else { continue }
             out.append("· \(MacAppSpec.compiled(app).displayName) \(r.version): installed by Briglia at \(r.path) on \(day(r.installedAt))")

@@ -147,17 +147,41 @@ actor MacAppInstallOwner {
     /// schedule (plan §35.2 item 3); a restart forgets it.
     private var memoryFailures: [MacAppID: (result: MacAppInstallResult, until: Date, count: Int)] = [:]
 
-    /// What `/status` and doctor can read synchronously (review r1): the
-    /// failures only this process remembers.
+    /// What `/status` and doctor can read synchronously (review r1/r2): the
+    /// failures only this assistant remembers, also written to its own data
+    /// folder so `briglia doctor` (another process) can show them. Not the
+    /// shared store: these are exactly the failures that may have happened
+    /// because the store could not be written.
+    struct MemoryEntry: Codable, Sendable { var report: PackFailureReport; var until: Date }
     private static let memoryLock = NSLock()
     nonisolated(unsafe) private static var memoryView: [MacAppID: (PackFailureReport, Date)] = [:]
+    static var memoryFile: URL { RuntimePaths.dataRoot.appendingPathComponent("macapps-owner-failures.json") }
+
     nonisolated static func publishMemory(_ app: MacAppID, _ v: (PackFailureReport, Date)?) {
-        memoryLock.lock(); memoryView[app] = v; memoryLock.unlock()
+        memoryLock.lock()
+        memoryView[app] = v
+        var all: [String: MemoryEntry] = [:]
+        for (k, e) in memoryView { all[k.rawValue] = MemoryEntry(report: e.0, until: e.1) }
+        memoryLock.unlock()
+        if all.isEmpty { try? FileManager.default.removeItem(at: memoryFile); return }
+        if let d = try? JSONEncoder().encode(all) {
+            try? PrivateStorage.ensureDirectory(memoryFile.deletingLastPathComponent())
+            _ = try? PrivateStorage.writeAtomically(d, to: memoryFile, mode: 0o600)
+        }
     }
+
+    /// Selftests: forget this process's copy, as another process would see it.
+    nonisolated static func forgetLocalMemoryForTesting() {
+        guard PackSeams.isDev else { return }
+        memoryLock.lock(); memoryView.removeAll(); memoryLock.unlock()
+    }
+
     nonisolated static func memoryFailure(_ app: MacAppID, now: Date = Date()) -> (PackFailureReport, Date)? {
-        memoryLock.lock(); defer { memoryLock.unlock() }
-        guard let v = memoryView[app], v.1 > now else { return nil }
-        return v
+        memoryLock.lock(); let local = memoryView[app]; memoryLock.unlock()
+        if let v = local { return v.1 > now ? v : nil }
+        guard let d = FileManager.default.contents(atPath: memoryFile.path),
+              let all = try? JSONDecoder().decode([String: MemoryEntry].self, from: d), let e = all[app.rawValue], e.until > now else { return nil }
+        return (e.report, e.until)
     }
 
     /// The owner's answer to a request, decided now (plan §35.3 item 1).

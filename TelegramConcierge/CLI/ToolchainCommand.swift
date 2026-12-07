@@ -40,6 +40,8 @@ struct ToolchainCommand: AsyncParsableCommand {
     static func runMacAppInstall(_ app: MacAppID, retry: Bool) throws {
         let name = MacAppSpec.compiled(app).displayName
         if let sel = MacAppDetector.detect(app).selected, !retry {
+            // The user's own install clears an earlier failure (review r2).
+            MacAppOutcome.clearIfFree(app)
             print("\(name) \(sel.version) is installed at \(sel.bundle).")
             return
         }
@@ -239,9 +241,14 @@ struct ToolchainCommand: AsyncParsableCommand {
                     throw ExitCode(1)
                 }
                 defer { lock.release() }
-                let freed = MacAppOutcome.removeAllKept(app)
-                print(freed > 0 ? "Removed \((freed + 999_999) / 1_000_000) MB of kept \(MacAppSpec.compiled(app).displayName) downloads. Briglia never removes the app itself."
-                                : "No kept \(MacAppSpec.compiled(app).displayName) download. Briglia never removes the app itself.")
+                let (freed, failures) = MacAppOutcome.removeAllKept(app)
+                let name = MacAppSpec.compiled(app).displayName
+                if freed > 0 { print("Removed \((freed + 999_999) / 1_000_000) MB of kept \(name) downloads.") }
+                if !failures.isEmpty {
+                    print("✖ Could not remove every kept \(name) download: \(failures.joined(separator: "; "))")
+                    throw ExitCode(1)
+                }
+                print(freed > 0 ? "Briglia never removes the app itself." : "No kept \(name) download. Briglia never removes the app itself.")
                 return
             }
             #endif

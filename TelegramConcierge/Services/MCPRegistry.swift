@@ -229,8 +229,7 @@ actor MCPRegistry {
         if Self.isManagedBrowse(entry.config), !entry.browseWithoutChrome, let spawned = entry.browsePolicy {
             // A Chrome replaced in place keeps its path: its Info.plist
             // identity says so, and detection is refreshed (review r1).
-            if let b = entry.browseBundle, ManagedBrowseRuntime.stamp(b) ?? "-" != entry.browseStamp { MacAppDetector.invalidate(.chrome) }
-            let now = ManagedBrowseRuntime.policy(major: MacAppDetector.cached(.chrome).selected.flatMap { ManagedBrowseRuntime.major($0.version) })
+            let now = ManagedBrowseRuntime.policy(major: ManagedBrowseRuntime.verifiedDetection().selected.flatMap { ManagedBrowseRuntime.major($0.version) })
             let stale = entry.browseBundle.map { ManagedBrowseRuntime.stamp($0) ?? "-" != entry.browseStamp } ?? false
             if now.rawValue != spawned || stale {
                 if let problem = await respawnServer(accepted.serverName) { return MCPToolCallResult(text: jsonError(problem), images: []) }
@@ -238,9 +237,6 @@ actor MCPRegistry {
                     return MCPToolCallResult(text: jsonError("MCP server '\(accepted.serverHandle)' unavailable (\(entries[accepted.serverName]?.failureReason ?? "respawn failed"))"), images: [])
                 }
                 entry = fresh
-            }
-            if entry.browsePolicy == ManagedBrowseRuntime.failedPolicy {
-                return MCPToolCallResult(text: jsonError("Browse cannot start: Briglia could not write Chrome's launch settings (\(ManagedBrowseRuntime.failedPolicy)); check the disk space and permissions of Briglia's data folder"), images: [])
             }
         }
         #endif
@@ -270,6 +266,11 @@ actor MCPRegistry {
             return MCPToolCallResult(text: jsonError("MCP tool '\(accepted.alias)' expected a JSON object for arguments"), images: [])
         }
 
+        // The final entry, after any repair or respawn, must carry Briglia's
+        // launch settings (review r2): never Playwright's defaults.
+        if let refusal = Self.browseConfigRefusal(entry.config, policy: entry.browsePolicy) {
+            return MCPToolCallResult(text: jsonError(refusal), images: [])
+        }
         do {
             return try await entry.client.callTool(name: accepted.toolName, arguments: args)
         } catch {
@@ -279,6 +280,17 @@ actor MCPRegistry {
 
     /// nil = the call may go on; else the refusal (macOS managed Browse
     /// without a GUI session, plan §35.7). Linux: always nil.
+    /// nil = forward; else why a managed Browse server must not get the
+    /// call (its Chrome launch settings could not be written, §35.6).
+    nonisolated static func browseConfigRefusal(_ config: MCPServerConfig, policy: String?) -> String? {
+        #if os(macOS)
+        if isManagedBrowse(config), policy == ManagedBrowseRuntime.failedPolicy {
+            return "Browse cannot start: Briglia could not write Chrome's launch settings; check the free space and permissions of Briglia's data folder"
+        }
+        #endif
+        return nil
+    }
+
     nonisolated static func browseDispatchRefusal(_ config: MCPServerConfig) -> String? {
         #if os(macOS)
         if isManagedBrowse(config), !WebKitPDFHelper.hasGUISession() { return noGUIRefusal }

@@ -246,14 +246,6 @@ final class MacAppSupervisorRun {
             break
         }
         defer { lock.release() }
-        guard let size else {
-            return finishLocked(fail(.download, .store_error, ["reason": "this release carries no usable download for \(spec.displayName)", "unsupported": "1"]))
-        }
-        if let archs = source.architectures, !archs.contains(MacAppInstallPaths.architecture) {
-            return finishLocked(fail(.download, .store_error, ["reason": "\(spec.displayName) is pinned for \(archs.joined(separator: ", ")) Macs only",
-                                                               "architecture": MacAppInstallPaths.architecture, "unsupported": "1"],
-                                     userAction: "Install \(spec.displayName) yourself from its official website; Briglia will use it."))
-        }
         return finishLocked(runLocked(size: size, appsDir: appsDir, stagingRoot: stagingRoot))
         #else
         return MacAppInstallResult(outcome: .failed, app: request.app,
@@ -263,7 +255,7 @@ final class MacAppSupervisorRun {
 
     #if os(macOS)
     // swiftlint:disable:next function_body_length cyclomatic_complexity
-    func runLocked(size: PackDownloadSize, appsDir: String, stagingRoot: String) -> MacAppInstallResult {
+    func runLocked(size sizeOrNil: PackDownloadSize?, appsDir: String, stagingRoot: String) -> MacAppInstallResult {
         let id = app
         // A dead attempt first: its workers, disk image, scratch and
         // reservation (M1b), then its staging folder.
@@ -285,6 +277,16 @@ final class MacAppSupervisorRun {
         MacAppDetector.invalidate(id)
         if let sel = MacAppDetector.detect(id).selected {
             return MacAppInstallResult(outcome: .alreadyPresent, app: id.rawValue, path: sel.bundle, version: sel.version)
+        }
+        // A verified app wins over an unusable source or Mac (review r2);
+        // otherwise these refusals are recorded (§35.2).
+        guard let size = sizeOrNil else {
+            return fail(.download, .store_error, ["reason": "this release carries no usable download for \(spec.displayName)", "unsupported": "1"])
+        }
+        if let archs = source.architectures, !archs.contains(MacAppInstallPaths.architecture) {
+            return fail(.download, .store_error, ["reason": "\(spec.displayName) is pinned for \(archs.joined(separator: ", ")) Macs only",
+                                                  "architecture": MacAppInstallPaths.architecture, "unsupported": "1"],
+                        userAction: "Install \(spec.displayName) yourself from its official website; Briglia will use it.")
         }
         // Plan §35.2: a legacy `refused` file becomes its own digest's
         // record; then this digest's record decides.

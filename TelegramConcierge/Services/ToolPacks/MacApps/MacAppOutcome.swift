@@ -280,17 +280,27 @@ enum MacAppOutcome {
     }
 
     /// `briglia toolchain remove <app>` (macOS): every kept image of the
-    /// app, complete or not. Callers hold the install lock.
-    @discardableResult
-    static func removeAllKept(_ app: MacAppID) -> Int64 {
-        let freed = keptBytes(app)
+    /// app, complete or not. Callers hold the install lock. Returns the bytes
+    /// actually removed and the failures (review r2: never report a removal
+    /// that did not happen).
+    static func removeAllKept(_ app: MacAppID) -> (freed: Int64, failures: [String]) {
         let stem = MacAppInstallRef.ref(app).stem + ".kept-"
         let dir = PackStorePaths.packDir(MacAppInstallRef.ref(app).pack)
-        for d16 in keptDigests(app) {
-            try? PackFS.unlinkFile(dir.appendingPathComponent(stem + d16 + ".dmg"))
-            try? PackFS.unlinkFile(dir.appendingPathComponent(stem + d16 + ".json"))
+        var failures: [String] = []
+        if RuntimeFS.kind(dir.path) != .absent, (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) == nil {
+            return (0, ["cannot list \(dir.path)"])
         }
-        return freed
+        var freed: Int64 = 0
+        for d16 in keptDigests(app) {
+            let image = dir.appendingPathComponent(stem + d16 + ".dmg")
+            let size = fileSize(image) ?? 0
+            do {
+                try PackFS.unlinkFile(image)
+                freed += size
+                try PackFS.unlinkFile(dir.appendingPathComponent(stem + d16 + ".json"))
+            } catch { failures.append("\(image.lastPathComponent): \(error)") }
+        }
+        return (freed, failures)
     }
 
     static func trimKept(_ app: MacAppID, keep digest: String) {
