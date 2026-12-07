@@ -977,9 +977,14 @@ MUTATIONS = [
     ("P910", "F1: the no-data watch never cancels a silent request", "TF1", "download stall",
      T + "PackDownload.swift",
      [("            if !cancelled && !stalled, let stall, stall.expired { stalled = true; task.cancel() }\n", "")]),
-    ("P911", "F1: a silent address is retried three times", "TF1", "download stall",
+    # P911 (only the abandon rule removed) is RETIRED, masked by design: the post-backoff budget check still
+    # stops the retry. The abandon rule stays as defence in depth; P919 (outer safeguard only) and P911b
+    # (both removed) are the planted bugs that must be caught instead.
+    ("P911b", "F1: a silent address is retried three times (abandon rule and post-backoff budget check both removed)", "TF1", "download stall",
      T + "PackDownload.swift",
-     [("                if f.transient && attemptsHere < 3 && !watch.abandons(f) {", "                if f.transient && attemptsHere < 3 {")]),
+     [("                if f.transient && attemptsHere < 3 && !watch.abandons(f) {", "                if f.transient && attemptsHere < 3 {"),
+      ("                    if !watch.expired { continue }   // F1: no new request once this address's no-data budget is spent",
+       "                    continue")]),
     ("P912", "F1: the watch also cuts downloads that are delivering", "TF4", "download stall",
      T + "PackDownload.swift",
      [("    var expired: Bool { deliveredNothing && Date().timeIntervalSince(started) >= limit }",

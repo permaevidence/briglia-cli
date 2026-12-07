@@ -318,9 +318,12 @@ MUTATIONS = [
     ("P767", "F6: the spawn takes the replacement's stamp instead of the verified one", "MO50", "browse config refusal", BROWSE,
      [("env[stampKey] = verifiedStamp ?? stamp(b) ?? \"-\" }", "env[stampKey] = stamp(b) ?? \"-\" }")]),
     # Fresh-Mac gate F1: planted bugs P916-P918.
-    ("P916", "F1: Chrome's moving download retries a silent address three times", "MO55", "install stall", SUP,
+    # P916 (only Chrome's abandon rule removed) is RETIRED, masked by design: the post-backoff budget check
+    # still stops the retry. P920 (outer safeguard only) and P916b (both removed) must be caught instead.
+    ("P916b", "F1: Chrome retries a silent address three times (abandon rule and post-backoff budget check both removed)", "MO55", "install stall", SUP,
      [("                    guard f.transient, attempt < 3, !watch.abandons(f) else { break }",
-       "                    guard f.transient, attempt < 3 else { break }")]),
+       "                    guard f.transient, attempt < 3 else { break }"),
+      ("                    if watch.expired { break }   // F1: no new request once this address's no-data budget is spent\n", "")]),
     ("P917", "F1: the Mac app report keeps the bare cause (no reason, no action)", "MO52", "install stall", SUP,
      [("cause: f.cause, details: f.reportDetails,\n                          userAction: f.userAction)",
        "cause: f.cause, details: f.details,\n                          userAction: nil)")]),
