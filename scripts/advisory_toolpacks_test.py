@@ -97,6 +97,10 @@ def checks(path):
           "6.0" not in closed and fails(t.ffmpeg_blockers, "6.0", closed) and t.ffmpeg_blockers("6.0", s) != [])
     master = []
     t.ffmpeg_sections(FF.encode(), master)
+    ev = t.ffmpeg_evidence(s, master)
+    check("ffmpeg: the evidence counts git-master fixes in no numbered release (the frozen capture has none)",
+          f"{len(set(master))} CVE(s) listed under git master, 0 of them in no numbered release" in ev
+          and "1 of them" in t.ffmpeg_evidence(s, master + ["CVE-2099-0001"]), ev)
     check("ffmpeg: the git-master fixes are collected for the report", len(master) > 0 and all(x.startswith("CVE-") for x in master), master[:3])
 
     # LibreOffice
@@ -136,6 +140,12 @@ def checks(path):
         check(f"TDF: an unreadable fix value ({text!r}) under a known label is unparsed and keeps its CVE (round-1 review 4)",
               not pv["advisories"]["CVE-2026-106535"]["parsed"] and "CVE-2026-106535" in t.libreoffice_blockers("26.8.3.1", pv, series)[1],
               pv["advisories"]["CVE-2026-106535"])
+    cut = TDF[:TDF.index("</details>") + len("</details>")]
+    check("TDF: a page cut off after the first </details> fails the feed (round-2 review 1)", fails(t.libreoffice_page, cut.encode()))
+    check("fetch: a body shorter than its Content-Length is a cut-off answer",
+          fails(t.check_length, "u", "162041", None, cut.encode()) and fails(t.check_length, "u", "x", None, b"a")
+          and t.check_length("u", str(len(TDF.encode())), None, TDF.encode()) is None
+          and t.check_length("u", "5", "gzip", b"longer than five") is None and t.check_length("u", None, None, b"z") is None)
     mut = TDF.replace("Stack-buffer-overflow in locale key construction", "Stack overflow in locale keys")
     mut = mut.replace("LibreOffice 26.8.0.0.alpha0+</p>", "</p>")
     unk = t.libreoffice_blockers("26.8.3.1", t.libreoffice_page(mut.encode()), series)[1]
@@ -195,6 +205,8 @@ BREAKS = [
     ("P638 ffmpeg absent old line cleared", '        raise FeedError(f"ffmpeg security page: the pinned line {line} is older than every line listed")', "        pass"),
     ("P639 LibreOffice any other text counts as another product", '            elif all(OTHER_ITEM_RE.match(x.strip()) for x in re.split(r",|\\band\\b|\\bor\\b", fixtext) if x.strip()):',
      "            elif True:"),
+    ("P644 a short read against Content-Length accepted", "    if n != len(raw):", "    if False:"),
+    ("P645 a cut-off TDF page parsed", '        raise FeedError("LibreOffice advisories: incomplete page (no closing </html>)")', "        pass"),
     ("P610 Feeds failure cached as clear", '''        if st == "failed":
             raise v''', '''        if st == "failed":
             return {}'''),

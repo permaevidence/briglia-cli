@@ -209,7 +209,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("briglia")
     ap.add_argument("--store", required=True, help="XDG_DATA_HOME with a ready libreoffice pack")
-    ap.add_argument("--python", help="the python pack's interpreter (builds the PPTX/XLSX cases)")
+    ap.add_argument("--python", help="the python pack's interpreter (builds the PPTX/XLSX cases; default: the pack in --store)")
     ap.add_argument("--json")
     ap.add_argument("--loopback-only", action="store_true", help="accept a machine without a non-loopback address")
     a = ap.parse_args()
@@ -217,6 +217,14 @@ def main():
     if not soffice:
         print("✖ no LibreOffice pack in the store")
         return 1
+    if not a.python:
+        # The PPTX/XLSX cases need python-pptx/openpyxl: the python pack in the
+        # same store; without it the run would silently skip two formats.
+        found = sorted(glob.glob(os.path.join(a.store, "briglia-packs", "python", "*-g*", "python", "bin", "python3")))
+        if not found:
+            print("✖ no python pack in the store (needed for the PPTX/XLSX cases); install it or pass --python")
+            return 1
+        a.python = found[-1]
     other = own_address()
     if other is None and not a.loopback_only:
         print("✖ no non-loopback address found: the canary would test loopback alone (pass --loopback-only to accept that)")
@@ -224,8 +232,8 @@ def main():
     hosts = ["127.0.0.1"] + ([other] if other else [])
     work = tempfile.mkdtemp(prefix="office-canary-")
     servers, rows, ok = [], [], True
-    cases = ["odt-linked-image", "odp-linked-image", "ods-webservice", "html-remote-image", "docx-external-image"] + \
-            (["pptx-linked-image", "xlsx-webservice"] if a.python else [])
+    cases = ["odt-linked-image", "odp-linked-image", "ods-webservice", "html-remote-image", "docx-external-image",
+             "pptx-linked-image", "xlsx-webservice"]
     try:
         for host in hosts:
             srv = http.server.ThreadingHTTPServer((host, 0), canary_for(host))

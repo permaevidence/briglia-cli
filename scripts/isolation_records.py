@@ -55,6 +55,32 @@ def _n(x):
     return x if isinstance(x, int) and not isinstance(x, bool) and x >= 0 else None
 
 
+PATHISH = re.compile(r"(?:^|[\s(:=\"'])(?:/|~/|[A-Za-z]:\\)[^\s]*")
+RAW_V4 = re.compile(r"(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?![\w.])")
+
+
+def privacy_problem(r):
+    """None when the record carries no local path and no address written
+    out (it ships in the public repository); else why. Applied to every
+    record in the file, passing or not (round-2 review 3)."""
+    if not isinstance(r, dict):
+        return "is not an object"
+    exe = r.get("executable")
+    if not isinstance(exe, str) or not exe or exe.startswith(("/", "~")) or re.match(r"^[A-Za-z]:", exe):
+        return "names an absolute executable path (a record states it inside the pack store)"
+    excl = r.get("excludedDestinations", [])
+    if not isinstance(excl, list) or not all(isinstance(x, str) and LABEL.match(x) for x in excl):
+        return "lists an excluded address written out (a record names its class and an opaque id)"
+    for c in r.get("cases") or []:
+        d = c.get("destination") if isinstance(c, dict) else None
+        if isinstance(d, str) and _ip_kind(d) == "raw":
+            return "carries an address written out (a record names its class and an opaque id, never the address)"
+        v = c.get("verdict") if isinstance(c, dict) else None
+        if isinstance(v, str) and (PATHISH.search(v) or any(m.group(0) != "127.0.0.1" for m in RAW_V4.finditer(v))):
+            return f"a verdict carries a path or an address ({c.get('name')})"
+    return None
+
+
 def record_problem(r, want, spec):
     """None when the record proves the configuration for its platform; else why not."""
     bad = [k for k, v in want.items() if r.get(k) != v]
@@ -64,12 +90,9 @@ def record_problem(r, want, spec):
         return "did not pass"
     if not isinstance(r.get("runner"), dict) or not r["runner"]:
         return "has no runner"
-    exe = r.get("executable")
-    if not isinstance(exe, str) or not exe or exe.startswith(("/", "~")) or re.match(r"^[A-Za-z]:", exe):
-        return "names an absolute executable path (a record states it inside the pack store)"
-    excl = r.get("excludedDestinations", [])
-    if not isinstance(excl, list) or not all(isinstance(x, str) and LABEL.match(x) for x in excl):
-        return "lists an excluded address written out (a record names its class and an opaque id)"
+    priv = privacy_problem(r)
+    if priv:
+        return priv
     if want["platform"].startswith("linux"):
         # The record must state the kernel setting the sandbox ran under; a
         # relaxed Ubuntu user-namespace restriction is not what users run.
@@ -151,6 +174,10 @@ def problems(packs_doc, iso_text, pin_digest):
             or not isinstance(spec.get("udp", []), list):
         return [f"{REL}: expected {{schema: 1, pack: {PACK}, configIds: {{…}}, cases: {{required, informational, global, udp}}, records: […]}}"]
     out = []
+    for i, r in enumerate(doc["records"]):
+        why = privacy_problem(r)
+        if why:                                    # any record, for any platform, passing or not
+            out.append(f"{REL}: record {i + 1} ({r.get('platform') if isinstance(r, dict) else '?'}) {why}")
     for plat in plats:
         cid = doc["configIds"].get(plat)
         if not isinstance(cid, str) or not HEX64.match(cid):

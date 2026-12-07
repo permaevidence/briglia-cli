@@ -699,6 +699,15 @@ final class HTMLPDFHarness {
                 return l.hasPrefix(cls + ":") && !l.contains(host) && l.count == cls.count + 17
                     && l.dropFirst(cls.count + 1).allSatisfy { "0123456789abcdef".contains($0) }
             }
+            let unreadable = HeadlessShellPDF.Print.inputUnreadable("/Users/someone/private/page.html")
+            let engineFailed = HeadlessShellPDF.Print.done(.failed("stderr: /home/someone/x: crashed"))
+            check("HP129", "a loopback alias (127.0.0.0/8) is loopback, never the required non-loopback destination; public verdicts carry no path or engine text",
+                  HTMLPDFMatrix.addressClass("127.0.0.2") == "loopback-ipv4" && !HTMLPDFMatrix.isTestedDestination("127.0.0.2")
+                  && !HTMLPDFMatrix.isTestedDestination("::ffff:127.0.0.3") && !HTMLPDFMatrix.isTestedDestination("127.0.0.1")
+                  && HTMLPDFMatrix.isTestedDestination("192.168.77.1") && HTMLPDFMatrix.isTestedDestination("2001:db8::5")
+                  && !HTMLPDFMatrix.publicReason(unreadable).contains("/") && !HTMLPDFMatrix.publicReason(engineFailed).contains("/")
+                  && HTMLPDFMatrix.publicReason(.refused(.metaRefresh)) == "refused (meta_refresh)",
+                  "\(HTMLPDFMatrix.publicReason(unreadable)) \(HTMLPDFMatrix.publicReason(engineFailed))")
             check("HP127", "records and logs carry no raw address: loopback as is, every other address as its class and a keyed id (distinct per address, unlinkable across runs); the executable inside the pack store",
                   labelled && lab.label("127.0.0.1") == "127.0.0.1" && lab.label("::1") == "::1" && lab.label("-") == "-"
                   && lab.label("203.0.113.9") != lab.label("198.51.100.4") && lab.label("203.0.113.9") != otherLab.label("203.0.113.9")

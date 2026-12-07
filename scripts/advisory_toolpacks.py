@@ -67,6 +67,7 @@ def fetch(url, limit=MAX_PAGE, timeout=60, retries=2):
                     raise FeedError(f"{url}: HTTP {r.status}")
                 if len(raw) > limit:
                     raise FeedError(f"{url}: larger than {limit} bytes")
+                check_length(url, r.headers.get("Content-Length"), r.headers.get("Content-Encoding"), raw)
                 return raw
         except urllib.error.HTTPError as e:
             last = f"HTTP {e.code}"
@@ -75,6 +76,19 @@ def fetch(url, limit=MAX_PAGE, timeout=60, retries=2):
         except (urllib.error.URLError, OSError) as e:
             last = f"{type(e).__name__}: {e}"
     raise FeedError(f"{url}: {last}")
+
+
+def check_length(url, advertised, encoding, raw):
+    """A body shorter (or longer) than its advertised length is a cut-off
+    answer, never a feed (round-2 review 1)."""
+    if advertised is None or (encoding or "identity").lower() != "identity":
+        return
+    try:
+        n = int(advertised)
+    except ValueError:
+        raise FeedError(f"{url}: malformed Content-Length {advertised!r}")
+    if n != len(raw):
+        raise FeedError(f"{url}: incomplete answer ({len(raw)} of {n} bytes)")
 
 
 def nums(v):
@@ -159,6 +173,15 @@ def ffmpeg_sections(raw, master=None):
     return out
 
 
+def ffmpeg_evidence(sections, master):
+    """The report line: release lines, and the git-master fixes not listed
+    under any numbered release (round-2 review 6)."""
+    released = {c for rels in sections.values() for cves in rels.values() for c in cves}
+    only = sorted(set(master) - released)
+    return (f"ffmpeg security page: {len(sections)} release lines; {len(set(master))} CVE(s) listed under git master, "
+            f"{len(only)} of them in no numbered release" + (f" ({', '.join(only[:8])}{' …' if len(only) > 8 else ''})" if only else ""))
+
+
 def ffmpeg_blockers(pin, sections):
     if not FF_VERSION_RE.match(pin or ""):
         raise FeedError(f"ffmpeg pin {pin!r} is not N.M[.P]")
@@ -221,6 +244,10 @@ def line_sha(line):
 
 def libreoffice_page(raw):
     """→ {"advisories": {CVE: {...}}, "odd": [(line sha256, line, [CVE…])]} — heading blocks only."""
+    text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
+    if not re.search(r"</html\s*>\s*$", text, re.I):
+        # A cut-off page can drop advisories and so clear a pin (round-2 review 1).
+        raise FeedError("LibreOffice advisories: incomplete page (no closing </html>)")
     lines = _lo_text(raw)
     heads = [i for i, l in enumerate(lines) if HEAD_RE.match(l) and i + 1 < len(lines) and lines[i + 1].startswith("Announced")]
     if not heads:
@@ -406,8 +433,7 @@ class Feeds:
             sec = self.ffmpeg()
             master = getattr(self, "ffmpeg_master", [])
             return {"tokens": ffmpeg_blockers(v, sec), "unknown": [],
-                    "evidence": f"ffmpeg security page: {len(sec)} release lines; git master lists {len(master)} CVE(s) not yet in a release"
-                                + (f" ({', '.join(master[:8])}{' …' if len(master) > 8 else ''})" if master else "")}
+                    "evidence": ffmpeg_evidence(sec, master)}
         if w == "libreoffice-tdf":
             if self.series is None:
                 raise FeedError("LibreOffice: the reviewed security/libreoffice-series.json was not supplied")

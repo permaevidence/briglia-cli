@@ -28,8 +28,13 @@ BREAKS = [
      "            if pt or pu:", "            if False:"),
     ("P633", "a record made with the restriction relaxed counts", "(P633)", IR,
      '        if userns not in ("1", "absent"):', "        if False:"),
-    ("P634", "a raw address in a record counts", "(P634)", IR,
-     '    if any(k == "raw" for k in kinds.values()):', "    if False:"),
+    # Two layers refuse a raw destination (privacy_problem, then C3's own
+    # kinds); removing one alone is masked by design, so P634 removes both.
+    ("P634", "a raw address in a record counts (both layers)", "(P634)", IR,
+     ['        if isinstance(d, str) and _ip_kind(d) == "raw":', '    if any(k == "raw" for k in kinds.values()):'],
+     ["        if False:", "    if False:"]),
+    ("P646", "only the selected record is checked for privacy", "(P646)", IR,
+     "    for i, r in enumerate(doc[\"records\"]):\n        why = privacy_problem(r)", "    for i, r in enumerate([]):\n        why = privacy_problem(r)"),
     ("P635", "C3 blocks --generate again", "(P635)", TP,
      "    return validate(src, True, isolation=False)", "    return validate(src, True)"),
     ("P642", "a platform-only mirror of a shared file is not probed", "(P642)", TP,
@@ -53,7 +58,9 @@ def layout(tmp, mutate=None):
         f, old, new = mutate
         p = os.path.join(root, f)
         text = open(p, encoding="utf-8").read()
-        open(p, "w", encoding="utf-8").write(text.replace(old, new, 1))
+        for o, n in (zip(old, new) if isinstance(old, list) else [(old, new)]):
+            text = text.replace(o, n, 1)
+        open(p, "w", encoding="utf-8").write(text)
     return root
 
 
@@ -72,10 +79,11 @@ def main():
             print(f"{b[0]}  {b[1]}")
         return 0
     for b in BREAKS:
-        n = open(os.path.join(ROOT, b[3]), encoding="utf-8").read().count(b[4])
-        if n != 1:
-            print(f"✖ {b[0]}: anchor found {n} times in {b[3]}")
-            return 1
+        src = open(os.path.join(ROOT, b[3]), encoding="utf-8").read()
+        for anchor in (b[4] if isinstance(b[4], list) else [b[4]]):
+            if src.count(anchor) != 1:
+                print(f"✖ {b[0]}: anchor found {src.count(anchor)} times in {b[3]}")
+                return 1
     tmp = tempfile.mkdtemp(prefix="pins-breaks-")
     try:
         rc, out = run(layout(tmp))

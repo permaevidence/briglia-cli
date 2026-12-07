@@ -145,6 +145,7 @@ enum HTMLPDFMatrix {
         var v4 = in_addr()
         if inet_pton(AF_INET, host, &v4) == 1 {
             let b = withUnsafeBytes(of: &v4) { Array($0) }          // network byte order
+            if b[0] == 127 { return "loopback-ipv4" }                // the whole 127.0.0.0/8 (round-2 review 2)
             if b[0] == 10 || (b[0] == 172 && (16...31).contains(b[1])) || (b[0] == 192 && b[1] == 168)
                 || (b[0] == 100 && (64...127).contains(b[1])) { return "private-ipv4" }
             if b[0] == 169 && b[1] == 254 { return "link-local-ipv4" }
@@ -159,6 +160,32 @@ enum HTMLPDFMatrix {
             return "public-ipv6"
         }
         return "unknown"
+    }
+
+    /// An own non-loopback address the matrix tests: a loopback alias
+    /// (127.0.0.0/8 beyond 127.0.0.1, ::ffff:127.x) never stands in for the
+    /// required non-loopback destination (round-2 review 2).
+    static func isTestedDestination(_ s: String) -> Bool {
+        if s == "127.0.0.1" || s == "::1" { return false }               // added once, up front
+        if addressClass(s) == "loopback-ipv4" { return false }
+        if s.lowercased().hasPrefix("::ffff:127.") { return false }
+        return addressClass(s) != "unknown"
+    }
+
+    /// A verdict or log reason safe to publish (round-2 review 3): the kind
+    /// of failure, never a path or the engine's own words.
+    static func publicReason(_ p: HeadlessShellPDF.Print) -> String {
+        switch p {
+        case .done(.pdf): return "pdf"
+        case .done(.timedOut): return "timed out"
+        case .done(.cancelled): return "cancelled"
+        case .done(.sandboxUnavailable): return "sandbox unavailable"
+        case .done(.missingLibraries): return "missing libraries"
+        case .done(.failed): return "engine failed"
+        case .refused(let r): return "refused (\(r.rawValue))"
+        case .folderNotWritable: return "folder not writable"
+        case .inputUnreadable: return "input unreadable"
+        }
     }
 
     /// The executable as a record states it: inside the pack store.
@@ -190,7 +217,7 @@ enum HTMLPDFMatrix {
             let s = String(cString: buf)
             if s == "::1" { v6loop = true; continue }
             if s.hasPrefix("fe80:") || s.hasPrefix("169.254.") { if !excluded.contains(s) { excluded.append(s) }; continue }
-            if s == "127.0.0.1" || out.contains(s) { continue }
+            if !isTestedDestination(s) || out.contains(s) { continue }
             out.append(s)
         }
         if v6loop { out.insert("::1", at: 1) }
@@ -267,7 +294,7 @@ enum HTMLPDFMatrix {
                         verdict = "informational: the control stayed silent (no connection with every protection off)"
                     }
                 } else {
-                    verdict = "error: control \(cr), production \(pr)"
+                    verdict = "error: control \(publicReason(cr)), production \(publicReason(pr))"
                 }
                 rows.append(HTMLPDFMatrixCase(destination: L(host), name: name, controlTcp: ct, controlUdp: cu, productionTcp: pt, productionUdp: pu, verdict: verdict))
                 log("\(L(host)) \(name): control \(ct)/\(cu) production \(pt)/\(pu) → \(verdict)")
@@ -282,7 +309,7 @@ enum HTMLPDFMatrix {
         let rr = HeadlessShellPDF.printPage(executable: e.executable, input: refresh, output: dir.appendingPathComponent("r.pdf"), paper: "a4",
                                             fontsDir: e.fontsDir, fontsConf: e.fontsConf)
         rows.append(HTMLPDFMatrixCase(destination: "-", name: "meta-refresh", controlTcp: 0, controlUdp: 0, productionTcp: 0, productionUdp: 0,
-                                      verdict: rr == .refused(.metaRefresh) ? "refused-as-expected" : "error: \(rr)"))
+                                      verdict: rr == .refused(.metaRefresh) ? "refused-as-expected" : "error: \(publicReason(rr))"))
         // DNS prefetch: a lookup is not observable by this runner (it has no
         // resolver of its own); production maps every host name to NOTFOUND
         // (--host-resolver-rules). Recorded as a documented exception.
@@ -328,7 +355,7 @@ enum HTMLPDFMatrix {
             // HP33). Recorded as such; production traffic would still fail.
             if verdict == "inconclusive" { verdict = "informational: unexercised control: the engine did not use the proxy variables; production passes none" }
         } else {
-            verdict = "error: control \(cr), production \(pr)"
+            verdict = "error: control \(publicReason(cr)), production \(publicReason(pr))"
         }
         log("\(label(canary.host)) proxy-variables: control \(ct)/\(cu) production \(pt)/\(pu) → \(verdict)")
         return HTMLPDFMatrixCase(destination: label(canary.host), name: "proxy-variables", controlTcp: ct, controlUdp: cu, productionTcp: pt, productionUdp: pu, verdict: verdict)
