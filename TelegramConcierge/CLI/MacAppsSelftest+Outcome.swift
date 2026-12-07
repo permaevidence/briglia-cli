@@ -473,6 +473,13 @@ extension MacAppsHarness {
             check("MO56", "env: the legacy auto-added Playwright entry (npx) runs with Briglia's compile cache and a private TMPDIR; a user's own server is unchanged",
                   got.contains("NODE_COMPILE_CACHE=" + NodeEnvironment.cacheDirectory(dataRoot: RuntimePaths.dataRoot).path + "\n")
                     && got.contains("TMPDIR=/var/folders/") && MCPRegistry.legacyPlaywrightEnvironment(mine, base: base) == base, got)
+            // Round 2: only Briglia's own entry (named `playwright`) is changed; a user's
+            // server under another name with the same npx invocation keeps its cache.
+            let other = MCPServerConfig(name: "browser-work", command: ManagedPlaywright.legacyCommand, arguments: ManagedPlaywright.legacyArguments,
+                                        environment: ["NODE_COMPILE_CACHE": "/Users/someone/my-cache"], disabled: false, secretRefs: [], description: nil, managed: nil)
+            let otherBase = base.merging(["NODE_COMPILE_CACHE": "/Users/someone/my-cache"]) { $1 }
+            check("MO58", "env: a user's own server under another name with the same npx invocation keeps its configured environment",
+                  MCPRegistry.legacyPlaywrightEnvironment(other, base: otherBase) == otherBase)
         }
         run("browse quiet launch") {
             let root = group.appendingPathComponent("quiet-root")

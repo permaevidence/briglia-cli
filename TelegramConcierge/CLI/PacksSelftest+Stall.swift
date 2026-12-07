@@ -83,7 +83,18 @@ extension PacksHarness {
                 s.set("/late-503", .init(failFirst: 100, delayMicros: 850_000))
                 s.set("/good2", .init(body: body))
                 let (late, _) = fetch(["/late-503", "/good2"])
+                // A cancel during that backoff stays a cancel (not the saved 503).
+                setenv("BRIGLIA_PACK_TEST_BACKOFF_MS", "600", 1)
+                s.set("/late-503b", .init(failFirst: 100, delayMicros: 700_000))
+                final class Flag: @unchecked Sendable { var on = false }
+                let flag = Flag()
+                DispatchQueue.global().asyncAfter(deadline: .now() + 0.95) { flag.on = true }
+                let a9 = PackArtifact(name: "stall.bin", urls: [s.url("/late-503b"), s.url("/good2")], sha256: sha, size: Int64(body.count), kind: "tar.gz", extract: [])
+                let cancelled9 = PackFetch.run(a9, hints: [], to: file, strict: false, shouldCancel: { flag.on }, progress: { _ in })
                 setenv("BRIGLIA_PACK_TEST_BACKOFF_MS", "20", 1)
+                let f9 = failure(cancelled9)
+                check("TF9", "stall: a cancel during the backoff ends as cancelled even when the budget has run out (one request, no fallback)",
+                      f9?.cause == .cancelled && s.hits("/late-503b") == 1, "\(cancelled9) hits \(s.hits("/late-503b"))")
                 var ok8 = false
                 if case .verified(_, let used) = late { ok8 = used == s.url("/good2") }
                 check("TF8", "stall: an address whose no-data budget ran out during the backoff gets no further request; the next address installs",

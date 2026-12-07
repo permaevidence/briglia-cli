@@ -222,6 +222,25 @@ extension MacAppsHarness {
                 let late = installApp(.chrome, env: stallEnv.merging(["BRIGLIA_PACK_TEST_BACKOFF_MS": "300"]) { $1 })
                 check("MO57", "stall: Chrome gets no second request once the address's no-data budget ran out during the backoff",
                       late.outcome == .failed && s.hits("/chrome-late.dmg") == 1, "\(describe(late)) hits \(s.hits("/chrome-late.dmg"))")
+                // Round 2: a cancel during that backoff stays a cancel (no cool-down written).
+                let src59 = fixtureSource(.chrome, server: s, dmg: Data(), paths: ["/chrome-late2.dmg"])
+                s.set("/chrome-late2.dmg", .init(failFirst: 100, delayMicros: 700_000))
+                try writeInstallSeam([src59])
+                let record = MacAppOutcome.recordURL(.chrome, digest: src59.digest)
+                let recordBefore = FileManager.default.contents(atPath: record.path)
+                let done59 = MacAppsResults()
+                Thread.detachNewThread {
+                    done59.add(self.installApp(.chrome, env: stallEnv.merging(["BRIGLIA_PACK_TEST_BACKOFF_MS": "600"]) { $1 }))
+                }
+                _ = waitFor(30) { s.hits("/chrome-late2.dmg") >= 1 }
+                Thread.sleep(forTimeInterval: 0.95)   // inside the 0.7 s + 0.6 s backoff, after the 1 s budget is gone
+                _ = try? PackCancel.request(MacAppInstallRef.ref(.chrome))
+                _ = waitFor(60) { done59.all.count == 1 }
+                let r59 = done59.all.first
+                check("MO59", "stall: a cancel during Chrome's backoff ends as cancelled even when the budget has run out; no cool-down is written",
+                      r59?.outcome == .cancelled && s.hits("/chrome-late2.dmg") == 1
+                        && FileManager.default.contents(atPath: record.path) == recordBefore,
+                      "\(r59.map(describe) ?? "no result") hits \(s.hits("/chrome-late2.dmg"))")
             }
         }
     }
