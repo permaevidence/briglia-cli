@@ -135,7 +135,18 @@ actor MacAppInstallOwner {
     private var childBinary: String?
     private var childEnvironment: [String: String]?
 
-    func setAnnouncer(_ a: Announcer?) { announcer = a }
+    /// Called when an assistant starts (also after `/restart`, an in-place
+    /// exec that keeps the pid): this owner enforces nothing yet, so the
+    /// previous owner's published cooldowns are dropped (review r4).
+    func setAnnouncer(_ a: Announcer?) {
+        announcer = a
+        if a != nil { Self.takeOwnership() }
+    }
+
+    nonisolated static func takeOwnership() {
+        memoryLock.lock(); let mine = memoryView.isEmpty; memoryLock.unlock()
+        if mine { try? FileManager.default.removeItem(at: memoryFile) }
+    }
 
     func setChildForSelftest(binary: String?, environment: [String: String]?) {
         guard PackSeams.isDev else { return }

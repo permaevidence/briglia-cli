@@ -41,8 +41,12 @@ struct ToolchainCommand: AsyncParsableCommand {
         let name = MacAppSpec.compiled(app).displayName
         if let sel = MacAppDetector.detect(app).selected, !retry {
             // The user's own install clears an earlier failure (review r2).
-            if MacAppOutcome.hasRecord(app, source: MacAppSource.compiled(app)) { MacAppOutcome.clearIfFree(app) }
+            var left: [String] = []
+            if MacAppOutcome.hasRecord(app, source: MacAppSource.compiled(app)) { left = MacAppOutcome.clearIfFree(app) }
             print("\(name) \(sel.version) is installed at \(sel.bundle).")
+            if !left.isEmpty {
+                print("⚠️ Briglia could not clear its record of the earlier failure (\(left.joined(separator: "; "))). \(name) works; check the permissions of Briglia's pack folder.")
+            }
             return
         }
         print(retry ? "Retrying the \(name) installation (one verified attempt)…" : "Installing \(name)…")

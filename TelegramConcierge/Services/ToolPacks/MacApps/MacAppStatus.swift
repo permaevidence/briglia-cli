@@ -26,7 +26,7 @@ enum MacAppStatus {
         var out: [String] = []
         for app in MacAppID.allCases {
             if let what = installing(app) { out.append("📦 Installing \(MacAppSpec.compiled(app).displayName): \(what)") }
-            else if let b = MacAppOutcome.blocking(app, source: MacAppSource.compiled(app)) { out.append(MacAppOutcome.statusLine(app, b)) }
+            else if let b = MacAppOutcome.blocking(app, source: MacAppSource.compiled(app)), !verifiedPresent(app) { out.append(MacAppOutcome.statusLine(app, b)) }
             else if let m = MacAppInstallOwner.memoryFailure(app) {
                 out.append(MacAppOutcome.statusLine(app, .init(report: m.0, kind: .cooldown, retryAfter: m.1)))
             }
@@ -49,13 +49,17 @@ enum MacAppStatus {
             out.append("· \(MacAppSpec.compiled(app).displayName) \(r.version): installed by Briglia at \(r.path) on \(day(r.installedAt))")
         }
         for app in MacAppID.allCases {
-            guard let b = MacAppOutcome.blocking(app, source: MacAppSource.compiled(app)) else { continue }
+            guard let b = MacAppOutcome.blocking(app, source: MacAppSource.compiled(app)), !verifiedPresent(app) else { continue }
             let d = b.report.details.filter { $0.key != "reason" }.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: ", ")
             out.append("· " + MacAppOutcome.statusLine(app, b) + (d.isEmpty ? "" : " [\(d)]"))
         }
         if let e = lastEngine() { out.append("· last HTML→PDF: \(e)") }
         return out
     }
+
+    /// A verified copy is in use: an earlier failure record that could not
+    /// be cleared (store not writable) is stale, not reported (review r4).
+    static func verifiedPresent(_ app: MacAppID) -> Bool { MacAppDetector.cached(app).selected != nil }
 
     /// The live install's phase, or nil when no supervisor holds the lock
     /// (a progress file left by a dead attempt says nothing).

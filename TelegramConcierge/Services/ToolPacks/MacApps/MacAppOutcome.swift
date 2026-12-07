@@ -138,22 +138,30 @@ enum MacAppOutcome {
 
     /// A verified app found outside an install (the user installed it):
     /// clears this digest's record when the install lock is free.
-    static func clearIfFree(_ app: MacAppID) {
-        guard case .acquired(let lock) = PackInstallLock.acquire(MacAppInstallRef.ref(app), timeout: 0) else { return }
+    @discardableResult
+    static func clearIfFree(_ app: MacAppID) -> [String] {
+        guard case .acquired(let lock) = PackInstallLock.acquire(MacAppInstallRef.ref(app), timeout: 0) else { return [] }
         defer { lock.release() }
-        clear(app, source: MacAppSource.compiled(app))
+        return clear(app, source: MacAppSource.compiled(app))
     }
 
     /// A success, an explicit retry or a verified app: this digest starts
     /// clean, including a legacy `refused` file for the same digest (review
     /// r3); a legacy refusal of another digest is kept.
-    static func clear(_ app: MacAppID, source: MacAppSource) {
-        try? PackFS.unlinkFile(recordURL(app, digest: source.digest))
+    /// Returns what could not be removed (review r4: never silent).
+    @discardableResult
+    static func clear(_ app: MacAppID, source: MacAppSource) -> [String] {
+        var failures: [String] = []
+        let rec = recordURL(app, digest: source.digest)
+        if RuntimeFS.kind(rec.path) != .absent {
+            do { try PackFS.unlinkFile(rec) } catch { failures.append("\(rec.lastPathComponent): \(error)") }
+        }
         let legacy = PackStorePaths.pinFile(MacAppInstallRef.ref(app), "refused")
         if RuntimeFS.kind(legacy.path) != .absent,
            let r = (try? PackFS.readJSON(PackRefusal.self, legacy)) ?? nil, r.pinDigest == source.digest {
-            try? PackFS.unlinkFile(legacy)
+            do { try PackFS.unlinkFile(legacy) } catch { failures.append("refused: \(error)") }
         }
+        return failures
     }
 
     /// Any record (refusal, cooldown, expired or not) or a legacy refusal of

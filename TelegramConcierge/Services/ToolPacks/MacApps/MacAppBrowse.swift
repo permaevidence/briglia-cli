@@ -19,11 +19,13 @@ enum ManagedBrowseRuntime {
 
     /// The runtime-only variables for one managed spawn. Linux is unchanged
     /// here (its pack Chromium fallback is M5a's Linux half).
-    static func environment(_ detection: MacAppDetection?, dataRoot: URL = StoragePaths.dataRoot) -> [String: String] {
+    /// `verifiedStamp`: the bundle stamp taken when detection verified this
+    /// version (review r4); a later replacement then differs at dispatch.
+    static func environment(_ detection: MacAppDetection?, verifiedStamp: String? = nil, dataRoot: URL = StoragePaths.dataRoot) -> [String: String] {
         #if os(macOS)
         var env = [executableKey: detection?.selected?.executable ?? notInstalledPath, sandboxKey: "1"]
         for (k, v) in quietLaunch(major: detection?.selected.flatMap { major($0.version) }, dataRoot: dataRoot) { env[k] = v }
-        if let b = detection?.selected?.bundle { env[bundleKey] = b; env[stampKey] = stamp(b) ?? "-" }
+        if let b = detection?.selected?.bundle { env[bundleKey] = b; env[stampKey] = verifiedStamp ?? stamp(b) ?? "-" }
         return env
         #else
         return [:]
@@ -110,10 +112,10 @@ enum ManagedBrowseRuntime {
     /// of Chrome takes seconds.
     static func spawnEnvironment() async -> (env: [String: String], detection: MacAppDetection?) {
         #if os(macOS)
-        let detection: MacAppDetection = await withCheckedContinuation { cont in
-            DispatchQueue.global(qos: .userInitiated).async { cont.resume(returning: verifiedDetection()) }
+        let v: (MacAppDetection, String?) = await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async { cont.resume(returning: verifiedDetectionWithStamp()) }
         }
-        return (environment(detection), detection)
+        return (environment(v.0, verifiedStamp: v.1), v.0)
         #else
         return ([:], nil)
         #endif
@@ -125,19 +127,31 @@ enum ManagedBrowseRuntime {
     nonisolated(unsafe) private static var verifiedStamps: [String: String] = [:]
     private static let stampLock = NSLock()
 
-    static func verifiedDetection() -> MacAppDetection {
+    static func verifiedDetection() -> MacAppDetection { verifiedDetectionWithStamp().0 }
+
+    /// Detection and the stamp its version belongs to: the stamp is read
+    /// before detection and again after; a change in between (an in-place
+    /// update) detects again, so the pair never mixes two copies.
+    static func verifiedDetectionWithStamp() -> (MacAppDetection, String?) {
         var d = MacAppDetector.cached(.chrome)
-        if let b = d.selected?.bundle {
+        for _ in 0..<3 {
+            guard let b = d.selected?.bundle else { return (d, nil) }
+            let before = stamp(b) ?? "-"
             stampLock.lock(); let known = verifiedStamps[b]; stampLock.unlock()
-            if known == nil || known != stamp(b) {
+            if known != before {
                 MacAppDetector.invalidate(.chrome)
                 d = MacAppDetector.detect(.chrome)
+                guard d.selected?.bundle == b else { continue }
             }
+            let after = stamp(b) ?? "-"
+            if after == before {
+                stampLock.lock(); verifiedStamps[b] = before; stampLock.unlock()
+                return (d, before)
+            }
+            stampLock.lock(); verifiedStamps[b] = nil; stampLock.unlock()
         }
-        if let b = d.selected?.bundle {
-            stampLock.lock(); verifiedStamps[b] = stamp(b) ?? "-"; stampLock.unlock()
-        }
-        return d
+        // Still changing: no stamp, so dispatch refuses and the next call retries.
+        return (d, "unsettled")
     }
 
     /// One line for telemetry and the MCP log: which browser, and which
