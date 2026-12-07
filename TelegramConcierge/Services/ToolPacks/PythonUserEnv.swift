@@ -583,13 +583,19 @@ enum PythonUserEnv {
     /// `Bundle.module`, which traps when the bundle is missing).
     static func bundledSkillsRoot() -> String? {
         let exe = URL(fileURLWithPath: PackInstaller.selfPath).resolvingSymlinksInPath()
-        #if os(Linux)
-        let bundle = "briglia-cli_briglia.resources"
-        #else
-        let bundle = "briglia-cli_briglia.bundle"
-        #endif
-        let p = exe.deletingLastPathComponent().appendingPathComponent(bundle).appendingPathComponent("BundledSkills").path
-        return RuntimeFS.kind(p) == .directory ? p : nil
+        return bundledSkillsRoot(bundle: exe.deletingLastPathComponent().appendingPathComponent(BundleCheck.bundleName))
+    }
+
+    /// Both SwiftPM layouts (the folder `SkillsRegistry` gets from
+    /// `Bundle.module.resourceURL`): a flat bundle (`--build-system
+    /// native`, Linux `.resources`) and `Contents/Resources` (the default
+    /// build system on macOS, used by the release workflow).
+    static func bundledSkillsRoot(bundle: URL) -> String? {
+        for sub in ["Contents/Resources/BundledSkills", "BundledSkills"] {
+            let p = bundle.appendingPathComponent(sub).path
+            if RuntimeFS.kind(p) == .directory { return p }
+        }
+        return nil
     }
 
     enum Target {
