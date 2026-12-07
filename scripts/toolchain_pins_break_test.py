@@ -35,6 +35,8 @@ BREAKS = [
      ["        if False:", "    if False:"]),
     ("P646", "only the selected record is checked for privacy", "(P646)", IR,
      "    for i, r in enumerate(doc[\"records\"]):\n        why = privacy_problem(r)", "    for i, r in enumerate([]):\n        why = privacy_problem(r)"),
+    ("P648", "the self-test takes the first record of a platform, not the proving one", "(P648)", TP,
+     "                     and iso.record_problem(r, plat_want, spec) is None), None)", "                     ), None)"),
     ("P635", "C3 blocks --generate again", "(P635)", TP,
      "    return validate(src, True, isolation=False)", "    return validate(src, True)"),
     ("P642", "a platform-only mirror of a shared file is not probed", "(P642)", TP,

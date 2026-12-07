@@ -1523,12 +1523,27 @@ def self_test():
     sys.path.insert(0, str(ROOT / "scripts"))
     import isolation_records as iso
     iso_doc = json.loads((ROOT / iso.REL).read_text(encoding="utf-8"))
-    mac = next(r for r in iso_doc["records"] if r["platform"] == "macos-arm64")
     chs = next(x for x in src["packs"] if x["id"] == "chrome-headless-shell")
     want = {"pack": iso.PACK, "version": chs["version"], "platform": "macos-arm64", "artifactSha256": chs["platforms"]["macos-arm64"]["artifacts"][0]["sha256"],
             "pinDigest": pin_digest(chs, "macos-arm64"), "isolationConfigId": iso_doc["configIds"]["macos-arm64"]}
     spec = iso_doc["cases"]
-    check("isolation record: the committed macOS record proves the pin", iso.record_problem(mac, want, spec) is None)
+
+    def proving(doc, plat_want):
+        """The record that proves the pin for that platform, whatever other
+        (loopback-only, failed, older) records the file keeps before it
+        (round-4 review)."""
+        return next((r for r in doc["records"] if r.get("platform") == plat_want["platform"]
+                     and iso.record_problem(r, plat_want, spec) is None), None)
+    mac = proving(iso_doc, want)
+    check("isolation record: the committed macOS record proves the pin", mac is not None)
+    noisy = json.loads(json.dumps(iso_doc))
+    loop_only = dict(json.loads(json.dumps(mac)), cases=[c for c in mac["cases"] if c["destination"] in ("127.0.0.1", "::1", "-")])
+    no_canary = dict(json.loads(json.dumps(mac)), passed=False,
+                     cases=[{"destination": "-", "name": "*", "controlTcp": 0, "controlUdp": 0, "productionTcp": 0, "productionUdp": 0,
+                             "verdict": "error: no delay canary"}])
+    noisy["records"] = [loop_only, no_canary] + noisy["records"]
+    check("isolation record: a loopback-only or failed record kept before the proving one changes neither --check nor the fixtures (P648)",
+          proving(noisy, want) == mac and isolation_records_problems(src, noisy) == [])
 
     def mutated(fn):
         r = json.loads(json.dumps(mac))
