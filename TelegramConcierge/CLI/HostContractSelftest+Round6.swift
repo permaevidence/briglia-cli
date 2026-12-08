@@ -237,11 +237,19 @@ enum HostContractRound6 {
         // read is under way (after that read's descriptor was opened): the
         // entry is looked at once more before the removal, and it stays.
         try? JSONSerialization.data(withJSONObject: restartRecord).write(to: HostFiles.exit)
+        // (The newer record is written into a file this check makes
+        // exclusively, under a name of its own, then renamed over the entry.)
+        final class Swapped: @unchecked Sendable { var done = false }
+        let renamedOver = Swapped()
         HostDir.afterFinalReadForTesting = { name in
-            guard name == HostFiles.exit.lastPathComponent else { return }
-            let beside = HostFiles.directory.appendingPathComponent("newer-during-read")
-            try? JSONSerialization.data(withJSONObject: newerRecord).write(to: beside)
-            _ = rename(beside.path, HostFiles.exit.path)
+            guard name == HostFiles.exit.lastPathComponent, let newer = try? JSONSerialization.data(withJSONObject: newerRecord) else { return }
+            let beside = HostFiles.directory.appendingPathComponent("newer-\(UUID().uuidString)").path
+            let fd = open(beside, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+            guard fd >= 0 else { return }
+            let written = newer.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) } == newer.count
+            close(fd)
+            renamedOver.done = written && rename(beside, HostFiles.exit.path) == 0
+            if !renamedOver.done { unlink(beside) }
         }
         HostContext.setForTesting(HostContractLab.hostedState(nonce: restartNonce))
         HostExitRecord.clearReexecAtStart()
@@ -249,7 +257,7 @@ enum HostContractRound6 {
         HostDir.afterFinalReadForTesting = nil
         let duringRead = (try? Data(contentsOf: HostFiles.exit)).flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
         log.check("HF15 a newer record renamed over the restart record during its last read stays: the entry is looked at once more right before the removal",
-                  duringRead?["reason"] as? String == "stop", "\(String(describing: duringRead))")
+                  renamedOver.done && duringRead?["reason"] as? String == "stop", "renamed=\(renamedOver.done) \(String(describing: duringRead))")
 
         // The intent, read by the folder's descriptor: absent with no `host`;
         // not known through a `host` that is a link (never the counter of
@@ -402,6 +410,9 @@ enum HostContractRound6 {
             if logFD >= 0 { close(logFD) }
             try? FileManager.default.removeItem(atPath: folder)
         }
+        log.check("HU40 a path names the lock only by its last component as given: a removed file's link (\"supervisor.lock (deleted)\") and a live file of that longer name do not, nor the log",
+                  SupervisorScan.isLockPath("/x/briglia-shared/supervisor.lock") && !SupervisorScan.isLockPath("/x/briglia-shared/supervisor.lock (deleted)")
+                  && !SupervisorScan.isLockPath("/x/briglia-shared/supervisor.log"))
         log.check("HU39 which files a process holds open is read without starting anything: this process holds the lock file it opened, not a lock file it did not open, and a file it holds under another name (as a supervisor holds its log) does not count",
                   opened && holdsIt == true && holdsOther == false && holdsOtherName == false,
                   "\(String(describing: holdsIt)) \(String(describing: holdsOther)) \(String(describing: holdsOtherName))")

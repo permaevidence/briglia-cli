@@ -99,6 +99,14 @@ enum SupervisorScan {
     /// The supervisor lock's file name.
     static let lockName = "supervisor.lock"
 
+    /// Whether the path an open file was found under names the lock: its
+    /// last component as given (on Linux a removed file's link reads
+    /// "<path> (deleted)", and a file removed is not the installation's
+    /// lock; a live file of that longer name is not either).
+    static func isLockPath(_ path: String) -> Bool {
+        URL(fileURLWithPath: path).lastPathComponent == lockName
+    }
+
     /// This installation's supervisor lock (`<shared root>/supervisor.lock`,
     /// the file the supervisor takes, links followed as it does): absent
     /// when there is none.
@@ -128,12 +136,11 @@ enum SupervisorScan {
                 continue
             }
             guard HostDir.FileIdentity(info) == file else { continue }
-            guard var target = try? FileManager.default.destinationOfSymbolicLink(atPath: link) else {
+            guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: link) else {
                 unknown = true
                 continue
             }
-            if target.hasSuffix(" (deleted)") { target = String(target.dropLast(" (deleted)".count)) }
-            if URL(fileURLWithPath: target).lastPathComponent == lockName { return true }
+            if isLockPath(target) { return true }
         }
         return unknown ? nil : false
         #else
@@ -157,7 +164,7 @@ enum SupervisorScan {
             let path = withUnsafePointer(to: &info.pvip.vip_path) {
                 $0.withMemoryRebound(to: CChar.self, capacity: capacity) { String(cString: $0) }
             }
-            if URL(fileURLWithPath: path).lastPathComponent == lockName { return true }
+            if isLockPath(path) { return true }
         }
         return unknown ? nil : false
         #endif
