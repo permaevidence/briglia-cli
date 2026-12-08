@@ -39,6 +39,7 @@ NODE = "TelegramConcierge/Services/NodeRuntime.swift"
 STATUS, HOOKS = T + "MacAppStatus.swift", "TelegramConcierge/Services/ToolPacks/PackStatusText.swift"
 HTMLSTATUS = "TelegramConcierge/Services/ToolPacks/HTMLPDF/HTMLPDFStatus.swift"
 MATRIX, MDNS, MRUN = T + "WebKitMatrix.swift", T + "WebKitMatrix+DNS.swift", T + "WebKitMatrix+Run.swift"
+MATRIXTEST = "TelegramConcierge/CLI/MacAppsSelftest+Matrix.swift"
 ADMIT, RENDER, WK, GROUP = (T + "HTMLPDFAdmission.swift", T + "HTMLPDFRender.swift", T + "WebKitPDF.swift", T + "GroupProcess.swift")
 # M6c (plan §35): fresh-Mac gate fixes.
 OUTCOME, CODECHECK, OFFICE = T + "MacAppOutcome.swift", T + "MacCodeCheck.swift", "TelegramConcierge/Services/ToolPacks/Office/OfficeEngine.swift"
@@ -338,6 +339,16 @@ MUTATIONS = [
      [("                    try check()   // a cancel during the backoff stays a cancel, whatever the budget\n", "")]),
     ("P924", "F11: a user's npx Playwright server under another name loses its cache setting", "MO58", "browse environment", REG,
      [("        guard config.name == ManagedPlaywright.serverName,\n              case .legacyAuto", "        guard case .legacyAuto")]),
+    # v0.2.75 public CI: MF41's CI mode (GitHub runner, smoke seam) relaxes admission only, never a leak.
+    ("P929", "the CI verdict tolerates every uncovered case, production included", "MF43", "matrix verdict", MATRIXTEST,
+     [('        guard !["production", "runs"].contains(c.id) else { return false }\n', "        return true\n"),
+      ("        for d in dests.sorted() where !r.cases.contains(where: { $0.id == \"production\" && $0.destination == d && $0.covered }) {",
+       "        for d in dests.sorted() where false && !r.cases.contains(where: { $0.id == \"production\" && $0.destination == d && $0.covered }) {")]),
+    # End to end in CI mode: the production render without the rule list reaches the canaries
+    # at every destination; MF41 must still fail on the real matrix (needs a GUI session).
+    ("P930", "CI mode: a real production leak (rule list off) passes MF41", "MF41", "matrix real", WK,
+     [("        guard !isControl else { open(); return }", "        guard !isControl, false else { open(); return }")],
+     {"BRIGLIA_PACK_TEST_CI_RUNNER": "1", "GITHUB_ACTIONS": "true"}),
 ]
 
 
@@ -347,10 +358,10 @@ def build():
     return r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
 
 
-def selftest(group):
+def selftest(group, extra_env=None):
     with tempfile.TemporaryDirectory() as tmp:
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("BRIGLIA_", "ADA_", "SM_"))}
-        env.update(HOME=tmp, XDG_CONFIG_HOME=f"{tmp}/c", XDG_DATA_HOME=f"{tmp}/d")
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("BRIGLIA_", "ADA_", "SM_", "GITHUB_ACTIONS"))}
+        env.update(HOME=tmp, XDG_CONFIG_HOME=f"{tmp}/c", XDG_DATA_HOME=f"{tmp}/d", **(extra_env or {}))
         r = subprocess.run([str(BIN), "__macapps-selftest", "--only", group], capture_output=True, text=True, env=env, timeout=900)
         return r.returncode, r.stdout + r.stderr
 
@@ -377,7 +388,9 @@ def main():
     pre = break_matcher.precondition_lines(ROOT, ["TelegramConcierge/CLI/MacAppsSelftest*.swift"])
     caught = total = 0
     missed = []
-    for mid, label, witness, group, rel, pairs in MUTATIONS:
+    for m in MUTATIONS:
+        mid, label, witness, group, rel, pairs = m[:6]
+        extra = m[6] if len(m) > 6 else None
         if chosen and mid not in chosen:
             continue
         total += 1
@@ -397,7 +410,7 @@ def main():
                 continue
             verdict = "inconclusive"
             for _ in range(2):
-                rc, out = selftest(group)
+                rc, out = selftest(group, extra)
                 verdict = break_matcher.judge(out, rc, witness, pre)
                 if verdict != "inconclusive":
                     break

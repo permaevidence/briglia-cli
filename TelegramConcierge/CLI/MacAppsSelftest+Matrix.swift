@@ -10,6 +10,7 @@ extension MacAppsHarness {
         runMatrixPrefetch()
         runMatrixDNSParsing()
         runMatrixAdmissionCache()
+        runMatrixVerdict()
         runMatrixReal()
     }
 
@@ -166,9 +167,108 @@ extension MacAppsHarness {
                   && (rec?.cases.contains { $0.id == "image-hostname" } ?? false)
                   && rec?.javaScriptWithRules["127.0.0.1"] != nil && rec?.prefetch.count == rec?.javaScriptWithRules.count,
                   "\(String(describing: rec?.problems))")
-            check("MF41", "on this Mac every case is covered and the build is admitted locally", a.admitted && uncovered.isEmpty,
-                  "\(uncovered.map { "\($0.id)@\($0.destination): \($0.reason)" }) \(rec?.problems ?? [])")
+            if MatrixVerdict.ciMode() {
+                // Release CI (a GitHub runner, set by the smoke harness): whether this runner's
+                // WebKit build can be admitted is a host capability; the security properties
+                // still block. Product admission (`WebKitMatrix.localAdmission`) is unchanged.
+                let v = MatrixVerdict.judge(admitted: a.admitted, record: rec, ciMode: true)
+                check("MF41", "on this CI runner no destination leaks and the admission follows the record (fail-closed)", v.ok, v.detail)
+            } else {
+                check("MF41", "on this Mac every case is covered and the build is admitted locally", a.admitted && uncovered.isEmpty,
+                      "\(uncovered.map { "\($0.id)@\($0.destination): \($0.reason)" }) \(rec?.problems ?? [])")
+            }
         }
+    }
+
+    /// The CI verdict on synthetic records (no WebKit needed).
+    func runMatrixVerdict() {
+        run("matrix verdict") {
+            func rec(_ cases: [WebKitMatrixCase], admitted: Bool, problems: [String] = []) -> WebKitMatrixRecord {
+                WebKitMatrixRecord(build: "B1", isolationConfigId: "c", network: "n", admitted: admitted, cases: cases,
+                                   prefetch: [], javaScriptWithRules: [:], problems: problems, at: Date())
+            }
+            func cs(_ id: String, _ d: String, _ ok: Bool, _ why: String) -> WebKitMatrixCase {
+                WebKitMatrixCase(id: id, destination: d, covered: ok, reason: why)
+            }
+            let dests = ["127.0.0.1", "::1", "192.0.2.14"]
+            func base(prodLeakAt leak: String? = nil) -> [WebKitMatrixCase] {
+                dests.flatMap { d in
+                    [d == leak ? cs("production", d, false, "production reached the canary: 3 TCP, 0 UDP, 0 preconnect, paths [\"/css\"]")
+                               : cs("production", d, true, "production recorded nothing"),
+                     cs("stylesheet", d, true, "control fired; production silent"),
+                     cs("prefetch", d, false, "the prefetch feature switches were not set and read back as on ([\"LinkPrefetchEnabled\": true]): no admission")]
+                } + [cs("dns-name", "dns", false, "calibration lookups not seen in the log (inconclusive)"),
+                     cs("proxy", "proxy", true, "control reached the proxy (2); production did not")]
+            }
+            let runner = rec(base(), admitted: false)
+            check("MF42", "CI mode: a refused build whose only gaps are host capabilities (prefetch switches, DNS log) passes; strict mode does not",
+                  MatrixVerdict.judge(admitted: false, record: runner, ciMode: true).ok
+                  && !MatrixVerdict.judge(admitted: false, record: runner, ciMode: false).ok,
+                  MatrixVerdict.judge(admitted: false, record: runner, ciMode: true).detail)
+            let leaks = dests.map { MatrixVerdict.judge(admitted: false, record: rec(base(prodLeakAt: $0), admitted: false), ciMode: true) }
+            check("MF43", "CI mode: production traffic at ANY destination fails (loopback v4, v6 and the LAN address)",
+                  leaks.allSatisfy { !$0.ok && $0.detail.contains("production") }, "\(leaks.map(\.detail))")
+            var proxyLeak = base(); proxyLeak[proxyLeak.count - 1] = cs("proxy", "proxy", false, "production reached the proxy (1)")
+            var dnsLeak = base(); dnsLeak[dnsLeak.count - 2] = cs("dns-name", "dns", false, "production looked the name up")
+            var jsOff = base(); jsOff.append(cs("fetch", "::1", false, "fired with page JavaScript off"))
+            var noRun = base().filter { !($0.id == "production" && $0.destination == "::1") }
+            noRun.append(cs("runs", "::1", false, "a helper run did not complete (control true, no-JS true, production false)"))
+            let others = [proxyLeak, dnsLeak, jsOff, noRun].map { MatrixVerdict.judge(admitted: false, record: rec($0, admitted: false), ciMode: true) }
+            check("MF44", "CI mode: a proxy or DNS leak, a mechanism firing with JavaScript off, or a destination without a production run fails",
+                  others.allSatisfy { !$0.ok }, "\(others.map(\.detail))")
+            let wrongAdmit = MatrixVerdict.judge(admitted: true, record: runner, ciMode: true)
+            let recordSays = MatrixVerdict.judge(admitted: false, record: rec(base(), admitted: true), ciMode: true)
+            let problems = MatrixVerdict.judge(admitted: false, record: rec(base(), admitted: false, problems: ["::1: listener"]), ciMode: true)
+            let none = MatrixVerdict.judge(admitted: false, record: nil, ciMode: true)
+            check("MF45", "CI mode: admission despite a gap, a record that disagrees, matrix problems or no record fail (fail-closed)",
+                  !wrongAdmit.ok && !recordSays.ok && !problems.ok && !none.ok,
+                  "\(wrongAdmit.detail) | \(recordSays.detail) | \(problems.detail) | \(none.detail)")
+            let ciEnv = [MatrixVerdict.key: "1", "GITHUB_ACTIONS": "true"]
+            check("MF46", "CI mode needs the dev-only smoke seam AND GitHub Actions, and is never on in a release version",
+                  MatrixVerdict.ciMode(environment: ciEnv, version: "1.0.0-dev")
+                  && !MatrixVerdict.ciMode(environment: ciEnv, version: "1.0.0")
+                  && !MatrixVerdict.ciMode(environment: ["GITHUB_ACTIONS": "true"], version: "1.0.0-dev")
+                  && !MatrixVerdict.ciMode(environment: [MatrixVerdict.key: "1"], version: "1.0.0-dev")
+                  && !MatrixVerdict.ciMode(environment: [MatrixVerdict.key: "1", "GITHUB_ACTIONS": "1"], version: "1.0.0-dev"))
+        }
+    }
+}
+
+/// MF41's verdict. Selftest code only: the product's admission
+/// (`WebKitMatrix.localAdmission`) never reads it.
+enum MatrixVerdict {
+    /// Set by the smoke harness only on GitHub Actions; a `BRIGLIA_PACK_TEST_` seam, so a
+    /// release version ignores it (PackSeams.env).
+    static let key = "BRIGLIA_PACK_TEST_CI_RUNNER"
+
+    static func ciMode(environment: [String: String] = ProcessInfo.processInfo.environment, version: String = adaCLIVersion) -> Bool {
+        PackSeams.env(key, environment: environment, version: version) == "1" && environment["GITHUB_ACTIONS"] == "true"
+    }
+
+    /// Gaps a runner may have without any traffic in production: a control that cannot
+    /// fire there (or whose switches do not exist in that WebKit build).
+    static func isCapabilityGap(_ c: WebKitMatrixCase) -> Bool {
+        guard !["production", "runs"].contains(c.id) else { return false }
+        return c.reason.contains("(inconclusive)") || c.reason.contains("were not set and read back as on")
+            || c.reason.hasPrefix("control did not fire")
+    }
+
+    static func judge(admitted: Bool, record: WebKitMatrixRecord?, ciMode: Bool) -> (ok: Bool, detail: String) {
+        guard let r = record else { return (false, "no matrix record") }
+        let uncovered = r.cases.filter { !$0.covered }
+        let text = "\(uncovered.map { "\($0.id)@\($0.destination): \($0.reason)" }) \(r.problems)"
+        guard ciMode else { return (admitted && uncovered.isEmpty, text) }
+        let complete = r.problems.isEmpty && !r.cases.isEmpty && uncovered.isEmpty
+        if admitted != r.admitted || admitted != complete { return (false, "admission \(admitted) does not follow the record (record \(r.admitted), complete \(complete)): " + text) }
+        if !r.problems.isEmpty { return (false, "matrix problems: \(r.problems)") }
+        let dests = Set(r.cases.map(\.destination)).subtracting(["dns", "proxy"])
+        for d in dests.sorted() where !r.cases.contains(where: { $0.id == "production" && $0.destination == d && $0.covered }) {
+            return (false, "production at \(d) is not proven silent: " + text)
+        }
+        if let bad = uncovered.first(where: { !isCapabilityGap($0) }) {
+            return (false, "\(bad.id)@\(bad.destination) is not a host-capability gap: \(bad.reason)")
+        }
+        return (true, "refused on this runner for host capabilities only: " + text)
     }
 }
 #endif

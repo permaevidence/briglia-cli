@@ -229,11 +229,16 @@ extension MacAppsHarness {
                 let record = MacAppOutcome.recordURL(.chrome, digest: src59.digest)
                 let recordBefore = FileManager.default.contents(atPath: record.path)
                 let done59 = MacAppsResults()
+                // The supervisor's cancel watcher polls once a second, so the backoff
+                // must outlast one poll after the request (0.6 s made it a race with
+                // the poll phase: failed on a GitHub runner). The 1 s budget is spent
+                // long before the 3 s backoff ends, so the order of the two checks
+                // after the backoff is still what decides (P923).
                 Thread.detachNewThread {
-                    done59.add(self.installApp(.chrome, env: stallEnv.merging(["BRIGLIA_PACK_TEST_BACKOFF_MS": "600"]) { $1 }))
+                    done59.add(self.installApp(.chrome, env: stallEnv.merging(["BRIGLIA_PACK_TEST_BACKOFF_MS": "3000"]) { $1 }))
                 }
                 _ = waitFor(30) { s.hits("/chrome-late2.dmg") >= 1 }
-                Thread.sleep(forTimeInterval: 0.95)   // inside the 0.7 s + 0.6 s backoff, after the 1 s budget is gone
+                Thread.sleep(forTimeInterval: 0.95)   // inside the 0.7 s + 3 s backoff, before the 1 s budget is gone
                 _ = try? PackCancel.request(MacAppInstallRef.ref(.chrome))
                 _ = waitFor(60) { done59.all.count == 1 }
                 let r59 = done59.all.first

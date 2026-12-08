@@ -1011,6 +1011,9 @@ MUTATIONS = [
     ("P922", "F1: a cancel during the backoff is reported as the saved failure", "TF9", "download stall",
      T + "PackDownload.swift",
      [("                    if shouldCancel() { return .failed(.init(cause: .cancelled, transient: false, details: [:])) }\n                    if !watch.expired", "                    if !watch.expired")]),
+    # v0.2.75 public CI (macOS 15 runner): TC23's setup now really plants the symlink.
+    ("P929", "readiness follows a version folder replaced by a symlink (no lstat kind check)", "TC23", "publication and selection", STORE,
+     [('        guard RuntimeFS.kind(dir.path) == .directory else { return "the version folder is not a directory" }\n', "")]),
 ]
 
 

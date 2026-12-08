@@ -54,6 +54,14 @@ struct MacAppsSelftest: ParsableCommand {
             print("✔ release configuration: macOS app seam inert for release versions (this build is -dev)")
             return
         }
+        #if os(macOS)
+        // MF41's CI relaxation is selftest-only and seam-gated: never on in a release version,
+        // whatever the environment says (the product's WebKit admission never reads it).
+        if MatrixVerdict.ciMode(environment: [MatrixVerdict.key: "1", "GITHUB_ACTIONS": "true"], version: "9.9.9")
+            || (!PackSeams.isDev && MatrixVerdict.ciMode()) {
+            print("✖ release configuration: the matrix CI mode applies to a release version"); throw ExitCode(1)
+        }
+        #endif
         if !PackSeams.isDev, MacAppSeams.overrides != nil {
             print("✖ release configuration: the macOS app seam changed the specs"); throw ExitCode(1)
         }
@@ -88,6 +96,10 @@ struct MacAppsSelftest: ParsableCommand {
             env.removeValue(forKey: k)
         }
         TestToolShims.carry(into: &env)
+        #if os(macOS)
+        // MF41's CI mode: only the smoke harness on GitHub Actions sets it (GITHUB_ACTIONS is kept).
+        if MatrixVerdict.ciMode() { env[MatrixVerdict.key] = "1" }
+        #endif
         // Before the child runs anything: a seam file with no folders and no
         // LaunchServices, so not even a stray call can look at real apps.
         let seam = root.appendingPathComponent("tmp/seam-empty.json")

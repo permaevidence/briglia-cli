@@ -97,15 +97,33 @@ extension PacksHarness {
         let refused = PackStore.isReady("alpha", table: table)
         try? PackFS.unlinkFile(PackStorePaths.pinFile(g2.pin, "refused"))
         check("TC22", "a refused pin is never ready (even with an unreadable refusal file)", refused == .refused(g2.pin), "\(refused)")
-        // The selected folder replaced by a link to elsewhere.
+        // The selected folder replaced by a link to elsewhere. The published
+        // folder is read-only (0555); macOS 15 refuses to rename a directory
+        // without write access to it (macOS 27 allows it), so the folder gets
+        // u+w for the move and its mode back afterwards. The setup is checked:
+        // a folder that was never replaced must not pass as a refusal.
         let dir = PackStorePaths.genDir(g2.pin, 2)
         let moved = PackStorePaths.packDir("alpha").appendingPathComponent("moved-g2")
-        _ = rename(dir.path, moved.path)
-        try? FileManager.default.createSymbolicLink(at: dir, withDestinationURL: moved)
+        var st = stat()
+        let mode0: mode_t = lstat(dir.path, &st) == 0 ? st.st_mode & 0o7777 : 0o555
+        _ = chmod(dir.path, mode0 | 0o200)
+        let renamed = rename(dir.path, moved.path) == 0 ? 0 : errno
+        _ = chmod(moved.path, mode0)
+        var linkError = ""
+        do { try FileManager.default.createSymbolicLink(at: dir, withDestinationURL: moved) } catch { linkError = "\(error)" }
+        let planted = renamed == 0 && linkError.isEmpty && RuntimeFS.kind(dir.path) == .symlink
         let linked = PackStore.isReady("alpha", table: table)
-        try? FileManager.default.removeItem(at: dir)
-        _ = rename(moved.path, dir.path)
-        check("TC23", "a version folder replaced by a symlink is not ready", !linked.isReady, "\(linked)")
+        if RuntimeFS.kind(dir.path) == .symlink { try? FileManager.default.removeItem(at: dir) }
+        if RuntimeFS.kind(moved.path) == .directory {
+            _ = chmod(moved.path, mode0 | 0o200)
+            _ = rename(moved.path, dir.path)
+            _ = chmod(dir.path, mode0)
+        }
+        if planted {
+            check("TC23", "a version folder replaced by a symlink is not ready", !linked.isReady, "\(linked)")
+        } else {
+            setupFailed("TC23", "could not replace the version folder by a symlink (rename errno \(renamed): \(String(cString: strerror(renamed))); link: \(linkError))")
+        }
         let tools = PacksFixture.pin("tools", "0", provider: .distro, distro: ["sh"])
         let gone = PacksFixture.pin("gone", "0", provider: .distro, distro: ["sh", "briglia-no-such-tool"])
         let none = PacksFixture.pin("none", "0", provider: .unsupported)

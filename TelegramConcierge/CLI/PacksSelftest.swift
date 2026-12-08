@@ -55,7 +55,7 @@ struct PacksSelftest: ParsableCommand {
                            "BRIGLIA_PACK_TEST_KILL_WINDOWS", "BRIGLIA_PACK_TEST_MISSING_TOOL", "BRIGLIA_PACK_TEST_NO_CANCEL_WATCHER",
                            "BRIGLIA_PACK_TEST_NOKILL", "BRIGLIA_PACK_TEST_PAUSE", "BRIGLIA_PACK_TEST_PINS", "BRIGLIA_PACK_TEST_WORKER_WRAP",
                            "BRIGLIA_PACK_TEST_CONSTRAINED", "BRIGLIA_PACK_TEST_SYSTEM_FALLBACK",
-                           "BRIGLIA_PACK_TEST_USER_ENV_FSYNC_FAIL",
+                           "BRIGLIA_PACK_TEST_USER_ENV_FSYNC_FAIL", "BRIGLIA_PACK_TEST_CI_RUNNER",
                            // The macOS official-app track (B1–B3): fixture folders, specs, sources, install
                            // folders and floors; the WebKit helper's test switches.
                            "BRIGLIA_PACK_TEST_MACAPPS", "BRIGLIA_PACK_TEST_MACAPP_COOLDOWN_MS", "BRIGLIA_PACK_TEST_ASSESS", "BRIGLIA_PACK_TEST_NO_GUI", "BRIGLIA_PACK_TEST_WEBKIT_HANG",
