@@ -46,7 +46,10 @@ enum PrivateStorage {
     static let groupOtherBits: mode_t = 0o077
 
     /// Children of the roots the sweep and the scope classification skip.
-    static let excludedRootChildren: Set<String> = ["projects", "toolchain", "runtime"]
+    /// `scratch` holds the assistant's git clones while the landing folder
+    /// (~/Documents/Briglia) is not available (`LandingAccess`): created
+    /// 0700, and its clones would only cost every start's sweep.
+    static let excludedRootChildren: Set<String> = ["projects", "toolchain", "runtime", "scratch"]
 
     /// Directories directly under the DATA root whose contents are harness
     /// state (written only through this helper). Everything else inside the

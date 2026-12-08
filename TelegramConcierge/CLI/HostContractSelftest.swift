@@ -12,8 +12,9 @@ import Darwin
 /// Hidden test of the host contract: the app-socket requests `host_status`,
 /// `quit` and `quit_cancel`, the intent file and the exit record, the
 /// recorded tool folders, `setup-api discover`, the keep-awake setting and
-/// its read-back, `setup-api telegram-pair`, and the independent start of
-/// the supervisor for other assistants.
+/// its read-back, `setup-api telegram-pair`, the independent start of
+/// the supervisor for other assistants, and the landing folder and other
+/// folders macOS guards with a privacy prompt.
 ///
 /// Every group runs in a child process of its own with fresh temporary
 /// roots (short, under /tmp: the socket path is capped), so no group sees
@@ -44,7 +45,7 @@ struct HostContractSelftest: AsyncParsableCommand {
     @Argument(parsing: .remaining, help: .hidden)
     var extra: [String] = []
 
-    static let groups = ["units", "quit", "socket", "discover", "keepawake", "telegram-pair", "daemon", "daemon-more", "supervisor"]
+    static let groups = ["units", "quit", "socket", "discover", "keepawake", "telegram-pair", "daemon", "daemon-more", "supervisor", "landing"]
 
     func run() async throws {
         AdaCLI.prepareIO()
@@ -99,6 +100,7 @@ struct HostContractSelftest: AsyncParsableCommand {
         case "daemon": await HostContractDaemon.run(log)
         case "daemon-more": await HostContractDaemon.runSecond(log)
         case "supervisor": HostContractSupervisor.run(log)
+        case "landing": await HostContractLanding.run(log)
         default: log.check("known group \(name)", false)
         }
     }

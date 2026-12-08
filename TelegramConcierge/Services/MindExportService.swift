@@ -64,6 +64,7 @@ actor MindExportService {
 
     /// Export user data to a ZIP file at the specified destination.
     func exportMind(to destination: URL, scope: ExportScope = .full) async throws {
+        ProtectedFolders.testHold(destination.deletingLastPathComponent().path)
         let fm = FileManager.default
         
         // Create a temporary directory for assembly

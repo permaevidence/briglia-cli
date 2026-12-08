@@ -325,6 +325,14 @@ struct Doctor: AsyncParsableCommand {
                 ? "\(storage.tightened) with group/other bits, e.g. \(storage.samples.prefix(3).joined(separator: ", ")) — start briglia once, the startup sweep fixes them"
                 : "unreadable: \(storage.errors.prefix(3).joined(separator: "; "))")
         if storage.truncated { note("storage scan stopped at its entry budget") }
+        // The landing folder (~/Documents/Briglia), as the running owner's own
+        // check found it. Doctor never touches the folder itself: macOS could
+        // hold that touch behind its privacy prompt. Said only when it is
+        // not available.
+        if let reply = try? OwnerSocket.request(["type": "host_status"], timeout: 5),
+           let line = LandingAccess.doctorLine(hostStatus: reply) {
+            check(line, ok: false)
+        }
 
         // Phone app (plan §12; PHONE_MENU_DEFAULT_ON_PLAN §3.6): always shown.
         // The switch comes from the running owner's own answer; the link is

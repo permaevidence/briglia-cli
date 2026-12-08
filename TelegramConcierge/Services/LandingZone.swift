@@ -61,9 +61,15 @@ enum LandingZone {
         root.appendingPathComponent(kind.directoryName, isDirectory: true)
     }
 
-    /// Idempotently create the root and all subdirectories.
-    /// Safe to call on every launch.
-    static func bootstrap() {
+    /// Idempotently create the root and all subdirectories; the error, if
+    /// one stopped it. Safe to call on every launch, but never on the main
+    /// thread or the startup path: under ~/Documents, macOS can hold this
+    /// until the user answers its privacy prompt. `LandingAccess` runs it.
+    /// (`reportFailure: false`: the background check's retries, which would
+    /// otherwise print the same failure every minute.)
+    @discardableResult
+    static func bootstrap(reportFailure: Bool = true) -> Error? {
+        ProtectedFolders.testHold(root.path)
         let fm = FileManager.default
         do {
             try fm.createDirectory(at: root, withIntermediateDirectories: true)
@@ -71,8 +77,10 @@ enum LandingZone {
                 try fm.createDirectory(at: directory(for: kind), withIntermediateDirectories: true)
             }
             try fm.createDirectory(at: scratchReposRoot, withIntermediateDirectories: true)
+            return nil
         } catch {
-            print("[LandingZone] bootstrap failed: \(error)")
+            if reportFailure { print("[LandingZone] bootstrap failed: \(error)") }
+            return error
         }
     }
 

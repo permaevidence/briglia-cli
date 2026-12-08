@@ -1,6 +1,6 @@
 import Foundation
 
-/// Watches `LandingZone.scratchReposRoot` for disk pressure. Does NOT delete anything
+/// Watches the assistant's scratch folder for git clones (`LandingAccess.scratchReposRoot`) for disk pressure. Does NOT delete anything
 /// itself — when the dir crosses `thresholdBytes`, it asks `ConversationManager` to
 /// inject a cleanup prompt so the agent (which knows what's still active work) picks
 /// which clones to remove.
@@ -21,32 +21,36 @@ enum ScratchDiskMonitor {
     /// mtime ascending (stalest first), so the agent sees the best candidates.
     static let maxEntriesInPrompt = 30
 
-    struct Entry {
+    struct Entry: Sendable {
         let path: String
         let name: String
         let sizeBytes: Int64
         let mtime: Date
     }
 
-    struct Measurement {
+    struct Measurement: Sendable {
         let totalBytes: Int64
         let entries: [Entry]  // stalest first (oldest mtime first)
+        /// The scratch folder that was walked.
+        var root: URL = LandingZone.scratchReposRoot
     }
 
     // MARK: - Measurement
 
-    /// Walk the top-level entries of `scratchReposRoot` and compute size per entry
+    /// Walk the top-level entries of the scratch folder `root` and compute size per entry
     /// plus total. "Top-level" = each direct child of the scratch dir is treated as
     /// a single unit (matches how clones are organised — one dir per clone).
-    static func measure() -> Measurement {
+    /// Never on the main thread: under ~/Documents macOS can hold the walk
+    /// until the user answers its privacy prompt (`measureAway`).
+    static func measure(root: URL = LandingZone.scratchReposRoot) -> Measurement {
+        ProtectedFolders.testHold(root.path)
         let fm = FileManager.default
-        let root = LandingZone.scratchReposRoot
         guard let children = try? fm.contentsOfDirectory(
             at: root,
             includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey, .isDirectoryKey],
             options: [.skipsHiddenFiles]
         ) else {
-            return Measurement(totalBytes: 0, entries: [])
+            return Measurement(totalBytes: 0, entries: [], root: root)
         }
 
         var entries: [Entry] = []
@@ -64,7 +68,42 @@ enum ScratchDiskMonitor {
             total += size
         }
         entries.sort { $0.mtime < $1.mtime }  // stalest first
-        return Measurement(totalBytes: total, entries: entries)
+        return Measurement(totalBytes: total, entries: entries, root: root)
+    }
+
+    private static let walkLock = NSLock()
+    nonisolated(unsafe) private static var walking = false
+    nonisolated(unsafe) private static var lateWalk: Measurement?
+
+    /// Selftests only: a walk that came back late is waiting for the next call.
+    static var lateWalkWaitingForTesting: Bool {
+        walkLock.lock(); defer { walkLock.unlock() }
+        return lateWalk != nil
+    }
+
+    /// `measure(root:)` on a thread of its own, waiting at most `bound`
+    /// seconds. One walk at a time: nil while one is still running. A walk
+    /// that came back after its caller stopped waiting is handed to the
+    /// next call (when it walked the same folder) instead of starting another.
+    static func measureAway(root: URL, bound: TimeInterval = 2) async -> Measurement? {
+        walkLock.lock()
+        if let late = lateWalk {
+            lateWalk = nil
+            walkLock.unlock()
+            return late.root == root ? late : nil
+        }
+        guard !walking else { walkLock.unlock(); return nil }
+        walking = true
+        walkLock.unlock()
+        let outcome = await ProtectedFolders.touch(bound: bound, { () -> Measurement in
+            let measurement = measure(root: root)
+            walkLock.lock(); walking = false; walkLock.unlock()
+            return measurement
+        }, late: { measurement in
+            walkLock.lock(); lateWalk = measurement; walkLock.unlock()
+        })
+        if case .done(let measurement) = outcome { return measurement }
+        return nil
     }
 
     private static func directorySize(at url: URL) -> Int64 {
@@ -122,7 +161,7 @@ enum ScratchDiskMonitor {
         var lines: [String] = []
         lines.append("[SCRATCH DISK PRESSURE — agent self-prompt]")
         lines.append("")
-        lines.append("The scratch dir at \(LandingZone.scratchReposRoot.path) is now \(totalGB) GB (threshold \(thresholdGB) GB).")
+        lines.append("The scratch dir at \(measurement.root.path) is now \(totalGB) GB (threshold \(thresholdGB) GB).")
         lines.append("Entries below are sorted stalest first. Delete the ones that are no longer part of active work.")
         lines.append("")
         lines.append("Candidates (stalest first, up to \(maxEntriesInPrompt)):")

@@ -644,13 +644,32 @@ extension ConversationManager {
     /// desktop Linux), the home directory otherwise (headless Linux,
     /// Ubuntu Touch — user decision, 2026-08-27).
     nonisolated static func mindExportDestinationDirectory() -> URL {
-        let home = FileManager.default.homeDirectoryForCurrentUser
+        let home = ProtectedFolders.homeFolder()
         let desktop = home.appendingPathComponent("Desktop", isDirectory: true)
         var isDir: ObjCBool = false
         if FileManager.default.fileExists(atPath: desktop.path, isDirectory: &isDir), isDir.boolValue {
             return desktop
         }
         return home
+    }
+
+    /// `mindExportDestinationDirectory()` for the running assistant: the
+    /// Desktop is used only when it opens within `ProtectedFolders.bound`,
+    /// checked on a thread of its own (macOS can hold a first touch of the
+    /// Desktop until the user answers its privacy prompt). Otherwise the
+    /// home folder, with the reason for the reply.
+    nonisolated static func mindExportDestinationChecked() async -> (directory: URL, note: String?) {
+        let chosen = mindExportDestinationDirectory()
+        let home = ProtectedFolders.homeFolder()
+        guard chosen.standardizedFileURL.path != home.standardizedFileURL.path else { return (chosen, nil) }
+        switch await ProtectedFolders.checkFolder(chosen.path) {
+        case .opens, .failed:
+            return (chosen, nil)
+        case .waiting:
+            return (home, "macOS is still asking whether Briglia may use your Desktop, so the backup is in your home folder instead.")
+        case .refused:
+            return (home, "macOS has not allowed Briglia to use your Desktop, so the backup is in your home folder instead.")
+        }
     }
 
     /// Non-destructive consistency barrier for /exportmind (Codex,
@@ -726,7 +745,8 @@ extension ConversationManager {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd-HHmmss"
         let baseName = scope == .lite ? "briglia-mind-lite" : "briglia-mind"
-        let destination = Self.mindExportDestinationDirectory()
+        let (destinationDirectory, destinationNote) = await Self.mindExportDestinationChecked()
+        let destination = destinationDirectory
             .appendingPathComponent("\(baseName)-\(formatter.string(from: Date())).\(MindExportService.fileExtension)")
         do {
             try await MindExportService.shared.exportMind(to: destination, scope: scope)
@@ -741,7 +761,7 @@ extension ConversationManager {
             try? await sendText("""
             💾 Memory backup saved\(sizeNote):
             \(destination.path)
-
+            \(destinationNote.map { "\n" + $0 + "\n" } ?? "")
             \(contents) Restore it anytime (on this machine or another Briglia) with:
             /importmind \(destination.path)
             """)
@@ -756,7 +776,13 @@ extension ConversationManager {
     /// read error must never be treated as EOF — a partial digest reported
     /// as the file's fingerprint would be a lie in both directions).
     nonisolated static func mindArchiveFingerprint(path: String) -> (sha256: String, bytes: Int64)? {
+        ProtectedFolders.testHold(path)
         guard let handle = FileHandle(forReadingAtPath: path) else { return nil }
+        return mindArchiveFingerprint(handle: handle)
+    }
+
+    /// The same over an open handle, which it closes.
+    nonisolated static func mindArchiveFingerprint(handle: FileHandle) -> (sha256: String, bytes: Int64)? {
         defer { try? handle.close() }
         var hasher = SHA256()
         var total: Int64 = 0
@@ -918,7 +944,18 @@ extension ConversationManager {
             try? await sendText("✖ File not found: \(expanded)\nNothing was changed.")
             return
         }
-        guard let fingerprint = Self.mindArchiveFingerprint(path: expanded) else {
+        // Opened and read away from the main thread: a backup in Downloads,
+        // Desktop or Documents is behind macOS's privacy prompt, which can
+        // hold the first open until the user answers it.
+        let opened = await ProtectedFolders.openForReading(expanded)
+        if opened == .waiting {
+            try? await sendText("⏳ macOS is asking whether Briglia may open \(expanded). Answer its prompt on this computer, then send /importmind \(expanded) again. Nothing was changed.")
+            return
+        }
+        guard case .opened(let descriptor) = opened,
+              let fingerprint = await Task.detached(operation: {
+                  Self.mindArchiveFingerprint(handle: FileHandle(fileDescriptor: descriptor, closeOnDealloc: true))
+              }).value else {
             try? await sendText("✖ Cannot read \(expanded) — check permissions. Nothing was changed.")
             return
         }

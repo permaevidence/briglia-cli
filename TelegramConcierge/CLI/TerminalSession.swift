@@ -171,7 +171,10 @@ final class TerminalSession {
         // managing program that takes this assistant over later (never
         // written by a start under a host).
         LastPath.recordAtStart()
-        LandingZone.bootstrap()
+        // The landing folder (~/Documents/Briglia) is created and checked on
+        // a thread of its own: macOS can hold the first touch of ~/Documents
+        // until the user answers its prompt, and this start never waits.
+        LandingAccess.shared.start()
         ProjectsZipAutoExtractor.shared.start()
 
         // Mark existing history as already seen so a restart doesn't replay

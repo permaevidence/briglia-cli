@@ -88,6 +88,11 @@ enum HostStatus {
             "pairing": pairing,
         ] as [String: Any]
         out["keep_awake"] = KeepAwake.statusBlock(settings: settings)
+        // The landing folder (~/Documents/Briglia), as this owner's own check
+        // last found it: available, waiting (macOS is asking), not_allowed,
+        // not_known (not back yet, or another failure, in landing_reason).
+        out["landing"] = LandingAccess.shared.hostValue
+        out["landing_reason"] = LandingAccess.shared.failureReason.map { $0 as Any } ?? NSNull()
         out["assistants"] = [
             "registry": HostStoredState.json(HostStoredState.registryPresent(), absent: false),
             "supervisor": HostStoredState.json(HostStoredState.supervisorRunning(), absent: false),

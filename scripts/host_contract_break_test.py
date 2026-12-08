@@ -67,6 +67,12 @@ MEMBER = "TelegramConcierge/CLI/MemberEntry.swift"
 MENUWF = "TelegramConcierge/CLI/Menu/MenuWorkflow.swift"
 READINESS = "TelegramConcierge/Services/ProviderReadiness.swift"
 SECURITY = "TelegramConcierge/Services/SecurityStatus+Components.swift"
+LANDING = "TelegramConcierge/Services/LandingAccess.swift"
+SCRATCH = "TelegramConcierge/Services/ScratchDiskMonitor.swift"
+AMBIENT = "TelegramConcierge/Services/ConversationManager+Ambient.swift"
+PREP = "TelegramConcierge/Services/OpenRouterService+Preparation.swift"
+MODELCMD = "TelegramConcierge/Services/ConversationManager+ModelCommands.swift"
+DOCTOR = "TelegramConcierge/CLI/DoctorCommand.swift"
 LOGS = Path.home() / ".cache" / "briglia-break-logs" / "host_contract"
 
 
@@ -502,6 +508,64 @@ BREAKS = [
     ("HB119 without the app a provider-loss text is changed", "HU30", READINESS,
      '               : "Restart Briglia to set one up (it starts in setup mode: run `briglia menu`)."\n',
      '               : "Restart Briglia to set one up (it starts in setup mode: open the menu)."\n', group("units"), False),
+    # The landing folder and the other folders macOS guards with a privacy prompt.
+    ("HB150 the landing folder is made on the startup path again (as in v0.2.75)", "LD1", SESSION,
+     "        LandingAccess.shared.start()\n",
+     "        LandingZone.bootstrap()\n        LandingAccess.shared.start()\n", group("landing"), False),
+    ("HB151 the landing check runs on the caller's thread", "LD1", LANDING,
+     "        let thread = Thread { [self] in\n            let outcome = Self.probe(quiet: number > 1)\n            self.finish(number, outcome)\n        }\n"
+     '        thread.name = "briglia.landing-check"\n        thread.start()\n',
+     "        let outcome = Self.probe(quiet: number > 1)\n        self.finish(number, outcome)\n", group("landing"), False),
+    ("HB152 the scratch-disk check walks the landing folder on the main thread (as in v0.2.75)", "LD1", AMBIENT,
+     "        guard let root = LandingAccess.shared.measurableScratchRoot,\n"
+     "              let measurement = await ScratchDiskMonitor.measureAway(root: root) else { return }\n",
+     "        let measurement = ScratchDiskMonitor.measure()\n", group("landing"), False),
+    ("HB153 a check that is not back never reads `waiting`", "LD2", LANDING,
+     "        guard checkRunning, checkNumber == number, state != .waiting else { lock.unlock(); return }\n",
+     "        guard false else { lock.unlock(); return }\n", group("landing"), False),
+    ("HB154 an answer that comes after `waiting` is not picked up", "LD8", LANDING,
+     "        state = outcome\n",
+     "        if previous != .waiting { state = outcome }\n", group("landing"), False),
+    ("HB155 a refused or failed folder is not checked again", "LD16", LANDING,
+     "        if outcome != .available {\n"
+     "            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + Self.retryInterval) { [self] in self.check() }\n"
+     "        }\n", "", group("landing"), False),
+    ("HB156 /importmind reads the file on the main thread (as in v0.2.75)", "LD6", CONTROL,
+     "        let opened = await ProtectedFolders.openForReading(expanded)\n"
+     "        if opened == .waiting {\n"
+     '            try? await sendText("⏳ macOS is asking whether Briglia may open \\(expanded). Answer its prompt on this computer, then send /importmind \\(expanded) again. Nothing was changed.")\n'
+     "            return\n"
+     "        }\n"
+     "        guard case .opened(let descriptor) = opened,\n"
+     "              let fingerprint = await Task.detached(operation: {\n"
+     "                  Self.mindArchiveFingerprint(handle: FileHandle(fileDescriptor: descriptor, closeOnDealloc: true))\n"
+     "              }).value else {\n",
+     "        guard let fingerprint = Self.mindArchiveFingerprint(path: expanded) else {\n", group("landing"), False),
+    ("HB157 /exportmind writes to the Desktop without checking it", "LD7", CONTROL,
+     "        let (destinationDirectory, destinationNote) = await Self.mindExportDestinationChecked()\n",
+     "        let (destinationDirectory, destinationNote): (URL, String?) = (Self.mindExportDestinationDirectory(), nil)\n",
+     group("landing"), False),
+    ("HB158 EPERM is read as another failure", "LU4", LANDING,
+     "        code == EPERM ? .notAllowed : .failed(String(cString: strerror(code)))\n",
+     "        .failed(String(cString: strerror(code)))\n", group("landing"), False),
+    ("HB159 the system prompt keeps naming the landing folder", "LU7", PREP,
+     "clone them with --depth 1 in \\(LandingAccess.shared.scratchReposRoot.path)/.",
+     "clone them with --depth 1 in \\(LandingZone.scratchReposRoot.path)/.", group("landing"), False),
+    ("HB160 /status says nothing while the folder is not available", "LD4", MODELCMD,
+     '        for line in LandingAccess.shared.statusLines() { contextLine += "\\n" + line }\n', "", group("landing"), False),
+    ("HB161 host_status leaves the landing folder out", "LD1", STATUS,
+     '        out["landing"] = LandingAccess.shared.hostValue\n', "", group("landing"), False),
+    ("HB162 doctor does not ask the running owner", "LD5", DOCTOR,
+     '        if let reply = try? OwnerSocket.request(["type": "host_status"], timeout: 5),\n',
+     '        if let reply = Optional([String: Any]()),\n', group("landing"), False),
+    ("HB163 the private scratch folder is not made", "LD4", LANDING,
+     "            try PrivateStorage.ensureDirectory(Self.fallbackScratchReposRoot)\n",
+     "            try PrivateStorage.ensureDirectory(URL(fileURLWithPath: NSTemporaryDirectory()))\n", group("landing"), False),
+    ("HB164 a second disk check waits on a walk that is held", "LU9", SCRATCH,
+     "        guard !walking else { walkLock.unlock(); return nil }\n", "", group("landing"), False),
+    ("HB165 a walk that came back late is thrown away", "LU10", SCRATCH,
+     "            walkLock.lock(); lateWalk = measurement; walkLock.unlock()\n",
+     "            _ = measurement\n", group("landing"), False),
 ]
 
 

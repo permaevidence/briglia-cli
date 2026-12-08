@@ -1068,7 +1068,14 @@ extension ConversationManager {
     func checkScratchDiskPressure() async {
         guard activeRunId == nil, activeProcessingTask == nil, workHeldReason == nil else { return }
 
-        let measurement = ScratchDiskMonitor.measure()
+        // The walk never runs here: under ~/Documents macOS can hold it until
+        // the user answers its privacy prompt. Nothing is walked while the
+        // landing folder's first check is out; a walk not back in time is
+        // used at a later check.
+        guard let root = LandingAccess.shared.measurableScratchRoot,
+              let measurement = await ScratchDiskMonitor.measureAway(root: root) else { return }
+        // A turn may have started while the walk ran.
+        guard activeRunId == nil, activeProcessingTask == nil, workHeldReason == nil else { return }
         guard ScratchDiskMonitor.shouldPromptNow(measurement: measurement) else { return }
 
         print("[ConversationManager] Scratch disk pressure: \(measurement.totalBytes) bytes across \(measurement.entries.count) entries — prompting agent")
