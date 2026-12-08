@@ -133,8 +133,9 @@ final class MenuPairingLease: @unchecked Sendable {
     /// The host contract's pairing session: the lock file must be a plain
     /// file of its own (`InstanceLease.acquire(plainFileOnly:)`).
     var plainFileOnly = false
-    /// Why the last `begin` did not take the lease.
-    private(set) var lastFailure: InstanceLease.LeaseError?
+    /// Why the last `begin` did not take the lease (set by `begin`; the
+    /// selftests set it beside `acquireOverride`).
+    var lastFailure: InstanceLease.LeaseError?
 
     func begin() -> Bool {
         if let acquireOverride { return acquireOverride() }

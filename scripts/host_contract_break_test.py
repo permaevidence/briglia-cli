@@ -426,17 +426,17 @@ BREAKS = [
      "            guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1 else {\n",
      "            guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {\n", group("telegram-pair"), False),
     ("HB129 an existing `host` is tightened when it is opened", "HF7", CONTEXT,
-     '            throw Refused("host was created but cannot be made 0700 (\\(String(cString: strerror(code))))")\n        }\n'
+     '        guard fd >= 0 else {\n            throw Refused("host is not a plain folder, or cannot be opened (\\(String(cString: strerror(errno)))); left alone")\n        }\n'
      '        if adaCLIVersion.hasSuffix("-dev") { afterOpenForTesting?() }\n',
-     '            throw Refused("host was created but cannot be made 0700 (\\(String(cString: strerror(code))))")\n        }\n'
+     '        guard fd >= 0 else {\n            throw Refused("host is not a plain folder, or cannot be opened (\\(String(cString: strerror(errno)))); left alone")\n        }\n'
      '        _ = fchmod(fd, 0o700)\n        if adaCLIVersion.hasSuffix("-dev") { afterOpenForTesting?() }\n', group("units"), False),
     ("HB130 a change other than the pairing session's sets the pairing receipt", "QA25", "TelegramConcierge/Services/Settings/SettingsWriter.swift",
      "            if change.writes[KeychainHelper.telegramPairOperationKey] != nil, !pairingReceiptAuthorized {\n",
      "            if false {\n", group("socket"), False),
     # Round 8.
     ("HB131 the pairing session opens a lock file it refused again to look at it", "TP19", PAIR,
-     "                if failure.storage { return .storage(failure.description) }\n",
-     "", group("telegram-pair"), False),
+     "                return .storage(failure.description)\n            }\n",
+     "            }\n", group("telegram-pair"), False),
     ("HB132 a trampoline's own program stands for its target", "HU35", SCAN,
      "            return isSupervisorInvocation(Array(rest.dropFirst(2)), ownName: ownName)\n",
      "            return isSupervisorInvocation(Array(rest.dropFirst(2)), ownName: ownName, runsOwnProgram: runsOwnProgram)\n",
@@ -462,27 +462,36 @@ BREAKS = [
      "        do { try requireAbsentOrPlain(name) } catch {\n            unlinkat(descriptor, temporary, 0)\n            throw error\n        }\n",
      "", group("units"), False),
     ("HB138 the restart record is removed by its name, whichever file has it now", "HF10", "TelegramConcierge/Services/Host/HostExitRecord.swift",
-     "        if (try? dir.remove(HostFiles.exit.lastPathComponent, ifStill: identity)) == nil {\n",
+     "        if (try? dir.remove(HostFiles.exit.lastPathComponent, ifStill: identity, contents: data)) == nil {\n",
      "        if (try? dir.remove(HostFiles.exit.lastPathComponent)) == nil, identity.inode >= 0 {\n", group("units"), False),
     ("HB139 the intent is read by its path", "HF11", INTENT,
      "        let dir: HostDir?\n        do { dir = try HostDir.openedIfPresent() } catch { return .notKnown }\n"
      "        guard let dir else { return .absent }\n        return decode(dir.read(HostFiles.intent.lastPathComponent))\n",
      "        return decode(HostFiles.read(HostFiles.intent))\n", group("units"), False),
     ("HB140 a `host` made under a strict umask keeps the umask's mode", "HF12", CONTEXT,
-     "        if made, fchmod(fd, 0o700) != 0 {\n", "        if made, fd < 0 {\n", group("units"), False),
+     "                guard fchmodat(root, \"host\", 0o700, 0) == 0 else {\n", "                guard true else {\n", group("units"), False),
     ("HB141 the intent's lock made under a strict umask keeps the umask's mode", "HF13", CONTEXT,
      "            guard fchmod(fd, 0o600) == 0 else { close(fd); return nil }\n", "", group("units"), False),
     ("HB142 a held lock sends the pairing session back to a look at the lock by its path", "TP20", PAIR,
      "                if failure.contended { return .running }\n", "", group("telegram-pair"), False),
     ("HB143 another installation's supervisor counts as this one's", "HU38", SCAN,
-     "            if sameInstallation(theirs, ownEnvironment) { return true }\n",
-     "            if !theirs.isEmpty || sameInstallation(theirs, ownEnvironment) { return true }\n", group("units"), False),
+     "            if held { return true }\n",
+     "            if held || pid > 0 { return true }\n", group("units"), False),
     ("HB144 the forced end is counted from when its task first runs", "QO15", SESSION,
      "        deadline = Task {\n            // Counted from the acceptance, however late this task first runs.\n"
      "            let remaining = due - ProcessInfo.processInfo.systemUptime\n",
      "        let armed = ProcessInfo.processInfo.systemUptime\n        deadline = Task {\n"
      "            // Counted from the acceptance, however late this task first runs.\n"
      "            let remaining = due - armed\n", group("quit"), False),
+    # Round 10.
+    ("HB145 the restart record is removed although it was rewritten in place", "HF14", CONTEXT,
+     "            guard now.identity == identity, data == contents else {\n", "            guard now.identity == identity else {\n",
+     group("units"), False),
+    ("HB146 the lock file the pairing session makes keeps the umask's mode", "TP21", "TelegramConcierge/CLI/InstanceLock.swift",
+     "            guard fchmod(fd, 0o600) == 0 else {\n", "            guard true else {\n", group("telegram-pair"), False),
+    ("HB147 another failure of the pairing session's own attempt sends it to a look at the lock by its path", "TP22", PAIR,
+     "                return .storage(failure.description)\n            }\n",
+     "                if failure.storage { return .storage(failure.description) }\n            }\n", group("telegram-pair"), False),
     ("HB119 without the app a provider-loss text is changed", "HU30", READINESS,
      '               : "Restart Briglia to set one up (it starts in setup mode: run `briglia menu`)."\n',
      '               : "Restart Briglia to set one up (it starts in setup mode: open the menu)."\n', group("units"), False),

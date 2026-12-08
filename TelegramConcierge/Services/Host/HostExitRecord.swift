@@ -68,14 +68,15 @@ enum HostExitRecord {
     static func clearReexecAtStart() {
         // (Read and removed by the folder's descriptor: a `host` that is a
         // link is not used, and one replaced after it was opened is not
-        // followed. The record removed is the file that was read: another
-        // file that took its name since is left alone.)
+        // followed. The record removed is the record that was read: another
+        // file that took its name since, or the same file rewritten in
+        // place, is left alone.)
         guard HostContext.isHosted, let nonce = HostContext.nonce, let dir = try? HostDir.opened(create: false) else { return }
         let read = dir.readIdentified(HostFiles.exit.lastPathComponent)
         guard case .value(let data) = read.stored, let identity = read.identity,
               let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               object["reason"] as? String == Reason.reexec.rawValue, object["nonce"] as? String == nonce else { return }
-        if (try? dir.remove(HostFiles.exit.lastPathComponent, ifStill: identity)) == nil {
+        if (try? dir.remove(HostFiles.exit.lastPathComponent, ifStill: identity, contents: data)) == nil {
             FileHandle.standardError.write(Data("[HostExitRecord] the restart record could not be removed from \(HostFiles.exit.path)\n".utf8))
         }
     }

@@ -103,14 +103,15 @@ final class TelegramPairSession {
         static func begin(_ pairing: MenuPairingLease) -> Lease {
             if pairing.begin() { return .held }
             if pairing.plainFileOnly, let failure = pairing.lastFailure {
-                // A lock file the session does not use (a link, a file with
-                // another name or of another kind): `storage`, and the file
-                // is not opened again to look at it.
-                if failure.storage { return .storage(failure.description) }
                 // Another process holds the lock (the acquisition's own
                 // descriptor said so): `running`, decided without opening
                 // the file again.
                 if failure.contended { return .running }
+                // Any other failure of its own attempt (a lock file the
+                // session does not use: a link, a file with another name or
+                // of another kind; an open or lock error): `storage`, and the
+                // file is not opened again to look at it.
+                return .storage(failure.description)
             }
             if adaCLIVersion.hasSuffix("-dev") { beforeProbeForTesting?() }
             switch UnleasedInstances.probe(StoragePaths.dataRoot) {

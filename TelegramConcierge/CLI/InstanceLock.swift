@@ -81,7 +81,7 @@ final class InstanceLease {
             return .failure(LeaseError("this process already holds the Briglia instance lease (\(label)) — release it before acquiring again"))
         }
         let url = lockURL
-        let fd = open(url.path, O_CREAT | O_RDWR | (plainFileOnly ? O_NOFOLLOW | O_NONBLOCK : 0), 0o600)
+        let fd = plainFileOnly ? openPlain(url) : open(url.path, O_CREAT | O_RDWR, 0o600)
         guard fd >= 0 else {
             var failure = LeaseError("cannot open \(url.path): \(String(cString: strerror(errno)))")
             failure.storage = true
@@ -126,6 +126,26 @@ final class InstanceLease {
         _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
         heldInProcess = true
         return .success(InstanceLease(fd: fd, label: label))
+    }
+
+    /// The pairing session's open of the lock file: never through a link,
+    /// never waiting (a FIFO). A file it makes (exclusively, so that it is
+    /// known to be new) is set to 0600 whatever the umask, so that every
+    /// later start can open it; an existing file is opened as it is. -1 with
+    /// `errno` set when it cannot be opened.
+    private static func openPlain(_ url: URL) -> Int32 {
+        let fd = open(url.path, O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_NONBLOCK, 0o600)
+        if fd >= 0 {
+            guard fchmod(fd, 0o600) == 0 else {
+                let code = errno
+                close(fd)
+                errno = code
+                return -1
+            }
+            return fd
+        }
+        guard errno == EEXIST else { return -1 }
+        return open(url.path, O_RDWR | O_NOFOLLOW | O_NONBLOCK)
     }
 
     /// The label the current holder wrote (`menu-pairing`, `daemon`, …), nil

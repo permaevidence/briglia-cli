@@ -48,6 +48,15 @@ final class Supervisor {
 
     static let supervisedKey = "BRIGLIA_SUPERVISED"
 
+    /// Development builds only: a file whose appearance stops this
+    /// supervisor as a SIGTERM does (its assistants first). The selftests
+    /// stop the supervisor they started this way, without signalling a
+    /// process that is not their child. Inert in a release build.
+    static var testStopFile: String? {
+        guard adaCLIVersion.hasSuffix("-dev") else { return nil }
+        return ProcessInfo.processInfo.environment["BRIGLIA_TEST_SUPERVISOR_STOP_FILE"]
+    }
+
     final class Child {
         let profile: String
         var display: String
@@ -265,6 +274,11 @@ final class Supervisor {
         }
         while true {
             withExtendedLifetime(sources) { queue.sync { tick() } }
+            if let stop = Self.testStopFile, FileManager.default.fileExists(atPath: stop) {
+                settings.output("Stopping every assistant…")
+                queue.sync { stopAll() }
+                exit(0)
+            }
             Thread.sleep(forTimeInterval: settings.tick)
         }
     }

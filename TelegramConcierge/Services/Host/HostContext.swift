@@ -252,9 +252,17 @@ final class HostDir {
     struct FileIdentity: Equatable {
         let device: UInt64
         let inode: UInt64
+        init(device: UInt64, inode: UInt64) {
+            self.device = device
+            self.inode = inode
+        }
         init(_ info: stat) {
-            device = UInt64(truncatingIfNeeded: info.st_dev)
-            inode = UInt64(truncatingIfNeeded: info.st_ino)
+            #if os(Linux)
+            device = UInt64(info.st_dev)
+            #else
+            device = UInt64(UInt32(bitPattern: info.st_dev))
+            #endif
+            inode = UInt64(info.st_ino)
         }
     }
 
@@ -266,10 +274,15 @@ final class HostDir {
         defer { close(root) }
         let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
         var fd = openat(root, "host", flags)
-        var made = false
         if fd < 0, errno == ENOENT, create {
             if mkdirat(root, "host", 0o700) == 0 {
-                made = true
+                // A folder this call made is 0700 whatever the umask
+                // (`mkdirat` applies it, and a strict one leaves a folder
+                // that cannot even be opened); set before it is opened. An
+                // existing folder is used as it is.
+                guard fchmodat(root, "host", 0o700, 0) == 0 else {
+                    throw Refused("host was created but cannot be made 0700 (\(String(cString: strerror(errno))))")
+                }
             } else if errno != EEXIST {
                 throw Refused("host cannot be created (\(String(cString: strerror(errno))))")
             }
@@ -277,13 +290,6 @@ final class HostDir {
         }
         guard fd >= 0 else {
             throw Refused("host is not a plain folder, or cannot be opened (\(String(cString: strerror(errno)))); left alone")
-        }
-        // A folder this call made is 0700 whatever the umask (`mkdirat`
-        // applies it); an existing one is used as it is.
-        if made, fchmod(fd, 0o700) != 0 {
-            let code = errno
-            close(fd)
-            throw Refused("host was created but cannot be made 0700 (\(String(cString: strerror(code))))")
         }
         if adaCLIVersion.hasSuffix("-dev") { afterOpenForTesting?() }
         return HostDir(descriptor: fd)
@@ -400,18 +406,21 @@ final class HostDir {
         guard fsync(descriptor) == 0 else { throw Refused("host was not flushed after removing host/\(name)") }
     }
 
-    /// Removes `name` only while it is still the file that was read
-    /// (`identity`, looked at right before the removal); another file in
-    /// its place is left alone. The folder is flushed after a removal.
-    func remove(_ name: String, ifStill identity: FileIdentity) throws {
+    /// Removes `name` only while it is still the record that was read: the
+    /// same file (`identity`) holding the same bytes (`contents`), both
+    /// looked at again right before the removal. Another file in its place,
+    /// or the same file rewritten in place, is left alone. The folder is
+    /// flushed after a removal.
+    func remove(_ name: String, ifStill identity: FileIdentity, contents: Data) throws {
         if adaCLIVersion.hasSuffix("-dev") { Self.beforeFinalLookForTesting?(name) }
-        var info = stat()
-        guard fstatat(descriptor, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
-            if errno == ENOENT { return }
-            throw Refused("host/\(name) cannot be examined (\(String(cString: strerror(errno)))); left alone")
-        }
-        guard info.st_mode & S_IFMT == S_IFREG, FileIdentity(info) == identity else {
-            throw Refused("host/\(name) is no longer the file that was read; left alone")
+        let now = readIdentified(name)
+        switch now.stored {
+        case .absent: return
+        case .notKnown: throw Refused("host/\(name) cannot be examined again; left alone")
+        case .value(let data):
+            guard now.identity == identity, data == contents else {
+                throw Refused("host/\(name) is no longer the record that was read; left alone")
+            }
         }
         guard unlinkat(descriptor, name, 0) == 0 || errno == ENOENT else {
             throw Refused("host/\(name) cannot be removed (\(String(cString: strerror(errno))))")

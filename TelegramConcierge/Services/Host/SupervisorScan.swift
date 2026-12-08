@@ -6,10 +6,11 @@ import Darwin
 #endif
 
 /// Whether the supervisor for other assistants (`briglia daemon --all`)
-/// runs for this user, for `setup-api discover` and `host_status`. Read-only
-/// and spawn-free: the process table and the arguments of this program's
-/// processes; the supervisor's lock is never looked at (a look at it can
-/// collide with a supervisor that takes it at that moment). Nothing else
+/// runs for this user and this installation, for `setup-api discover` and
+/// `host_status`. Read-only and spawn-free: the process table, the arguments
+/// of this program's processes and which files they hold open; the
+/// supervisor's lock is never opened or taken (a look at it can collide with
+/// a supervisor that takes it at that moment). Nothing else
 /// reads this: the restart clean-up (`LeftoverChildSweep`) is the released
 /// one and knows nothing of a supervisor, which is started with a life of
 /// its own (`AssistantControl.spawnSupervisor`, `__detach-spawn`) and is
@@ -45,22 +46,30 @@ enum SupervisorScan {
     /// Whether a supervisor for other assistants runs for this user and
     /// this installation now: a process of this user that runs this
     /// program, whose arguments are its supervisor invocation
-    /// (`isSupervisorInvocation`), and whose start environment puts its
-    /// data in the same place as this process's (`sameInstallation`: the
-    /// same assistants registry and supervisor lock). From the process
-    /// table and those processes' arguments and environment; the
-    /// supervisor's lock is not looked at (a look at it can collide with a
-    /// start: the assistants page and a starting supervisor both take it).
-    /// The first word is enough to know this program: a supervisor whose
-    /// program file was replaced or removed by an update still counts. nil:
-    /// the table cannot be read, or the arguments of a process that runs
-    /// this program cannot be, or a supervisor's environment cannot be.
+    /// (`isSupervisorInvocation`), and that holds this installation's
+    /// supervisor lock open (`holds`: the very file, by device and inode,
+    /// whatever path its process took to it). From the process table and
+    /// those processes' arguments and open files; the lock itself is never
+    /// opened or taken (a look at it can collide with a start: the
+    /// assistants page and a starting supervisor both take it). The first
+    /// word is enough to know this program: a supervisor whose program file
+    /// was replaced or removed by an update still counts. false: no
+    /// supervisor lock exists for this installation, or no supervisor holds
+    /// it. nil: the lock or the table cannot be looked at, or the arguments
+    /// or the open files of a process that could be this installation's
+    /// supervisor cannot be read.
     static func supervisorRuns(processes: () -> [(pid: Int32, name: String)]? = ownProcesses,
                                arguments: (Int32) -> [String]? = arguments(of:),
                                programName: (Int32) -> String? = programName(of:),
-                               environment: (Int32) -> [String: String]? = environment(of:),
-                               ownEnvironment: [String: String] = ProcessInfo.processInfo.environment,
+                               lock: () -> HostStored<HostDir.FileIdentity> = installationLock,
+                               holds: (Int32, HostDir.FileIdentity) -> Bool? = holds(_:_:),
                                ownName: String = ownProgramName, me: Int32 = getpid()) -> Bool? {
+        let ours: HostDir.FileIdentity
+        switch lock() {
+        case .absent: return false
+        case .notKnown: return nil
+        case .value(let identity): ours = identity
+        }
         guard let table = processes() else { return nil }
         var unknown = false
         // Only this program's processes are looked at further: by the name
@@ -77,66 +86,57 @@ enum SupervisorScan {
             let runsOwn = Self.isNameOf(ownName, process.name)
                 || words.first.map { URL(fileURLWithPath: $0).lastPathComponent == ownName } == true || programName(pid) == ownName
             guard isSupervisorInvocation(words, ownName: ownName, runsOwnProgram: runsOwn) else { continue }
-            // Another installation's supervisor (its data elsewhere) is not
-            // this one's.
-            guard let theirs = environment(pid) else {
+            // Another installation's supervisor holds another lock.
+            guard let held = holds(pid, ours) else {
                 unknown = true
                 continue
             }
-            if sameInstallation(theirs, ownEnvironment) { return true }
+            if held { return true }
         }
         return unknown ? nil : false
     }
 
-    /// Whether two start environments put a Briglia's data in the same
-    /// place: the same data base (`XDG_DATA_HOME`, else the user's
-    /// `~/.local/share`, as `AssistantProfile.dataBase` reads it), under
-    /// which the assistants registry and the supervisor's lock are.
-    static func sameInstallation(_ a: [String: String], _ b: [String: String]) -> Bool {
-        AssistantProfile.dataBase(a).resolvingSymlinksInPath().path == AssistantProfile.dataBase(b).resolvingSymlinksInPath().path
+    /// This installation's supervisor lock (`<shared root>/supervisor.lock`,
+    /// the file the supervisor takes, links followed as it does): absent
+    /// when there is none.
+    static func installationLock() -> HostStored<HostDir.FileIdentity> {
+        var info = stat()
+        let path = MachinePaths.sharedRoot().appendingPathComponent("supervisor.lock").path
+        guard stat(path, &info) == 0 else { return errno == ENOENT ? .absent : .notKnown }
+        return .value(HostDir.FileIdentity(info))
     }
 
-    /// The environment a process was started with; nil when it cannot be
-    /// read here (or is empty). Spawn-free, as `arguments(of:)`: sysctl on
-    /// macOS (the strings after the arguments in the process's argument
-    /// area), procfs on Linux. The first value of a name counts.
-    static func environment(of pid: Int32) -> [String: String]? {
-        var entries: [String] = []
+    /// Whether the process holds `file` open (by device and inode); nil when
+    /// its open files cannot be read here. Spawn-free: libproc on macOS,
+    /// `/proc/<pid>/fd` on Linux.
+    static func holds(_ pid: Int32, _ file: HostDir.FileIdentity) -> Bool? {
         #if os(Linux)
-        guard let data = FileManager.default.contents(atPath: "/proc/\(pid)/environ"), !data.isEmpty else { return nil }
-        entries = data.split(separator: 0).map { String(decoding: $0, as: UTF8.self) }
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: "/proc/\(pid)/fd") else { return nil }
+        for name in names {
+            var info = stat()
+            if stat("/proc/\(pid)/fd/\(name)", &info) == 0, HostDir.FileIdentity(info) == file { return true }
+        }
+        return false
         #else
-        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
-        var size = 0
-        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else { return nil }
-        var data = [UInt8](repeating: 0, count: size)
-        guard sysctl(&mib, 3, &data, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else { return nil }
-        let count = Int(data.withUnsafeBytes { $0.load(as: Int32.self) })
-        guard count > 0 else { return nil }
-        var i = MemoryLayout<Int32>.size
-        while i < size && data[i] != 0 { i += 1 }          // the executable's path
-        while i < size && data[i] == 0 { i += 1 }          // padding
-        var skipped = 0
-        while skipped < count && i < size {                // the arguments
-            while i < size && data[i] != 0 { i += 1 }
-            i += 1
-            skipped += 1
+        let bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+        guard bytes > 0 else { return nil }
+        let stride = MemoryLayout<proc_fdinfo>.stride
+        var entries = [proc_fdinfo](repeating: proc_fdinfo(), count: Int(bytes) / stride + 16)
+        let got = entries.withUnsafeMutableBytes { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, $0.baseAddress, Int32($0.count)) }
+        guard got > 0 else { return nil }
+        var unknown = false
+        for entry in entries.prefix(Int(got) / stride) where entry.proc_fdtype == UInt32(PROX_FDTYPE_VNODE) {
+            var info = vnode_fdinfowithpath()
+            let size = Int32(MemoryLayout<vnode_fdinfowithpath>.size)
+            guard proc_pidfdinfo(pid, entry.proc_fd, PROC_PIDFDVNODEPATHINFO, &info, size) == size else {
+                unknown = true
+                continue
+            }
+            let vnode = info.pvip.vip_vi.vi_stat
+            if HostDir.FileIdentity(device: UInt64(vnode.vst_dev), inode: UInt64(vnode.vst_ino)) == file { return true }
         }
-        while i < size {                                   // the environment
-            var j = i
-            while j < size && data[j] != 0 { j += 1 }
-            if j == i { break }
-            entries.append(String(decoding: data[i..<j], as: UTF8.self))
-            i = j + 1
-        }
+        return unknown ? nil : false
         #endif
-        var out: [String: String] = [:]
-        for entry in entries {
-            guard let equals = entry.firstIndex(of: "="), equals != entry.startIndex else { continue }
-            let name = String(entry[..<equals])
-            if out[name] == nil { out[name] = String(entry[entry.index(after: equals)...]) }
-        }
-        return out.isEmpty ? nil : out
     }
 
     /// Whether `name`, the short name the system keeps for a process (cut

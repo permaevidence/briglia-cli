@@ -392,6 +392,39 @@ enum HostContractPairing {
         func running(_ lease: TelegramPairSession.Lease) -> Bool { if case .running = lease { return true }; return false }
         log.check("TP20 a plain lock file held by another process answers running from the session's own attempt, without a second look at the lock by its path",
                   otherHolds && running(contended) && !probed.set, "\(contended) probed=\(probed.set)")
+
+        // Any other failure of its own attempt (here a lock error that is
+        // neither a refused file nor contention): storage, without a second
+        // look at the lock by its path.
+        let failing = MenuPairingLease()
+        failing.plainFileOnly = true
+        failing.acquireOverride = { false }
+        failing.lastFailure = InstanceLease.LeaseError("flock failed: No locks available")
+        probed.set = false
+        TelegramPairSession.Seams.beforeProbeForTesting = { probed.set = true }
+        let otherError = TelegramPairSession.Seams.begin(failing)
+        TelegramPairSession.Seams.beforeProbeForTesting = nil
+        log.check("TP22 any other failure of the session's own attempt answers storage, without a second look at the lock by its path",
+                  refused(otherError) && !probed.set, "\(otherError) probed=\(probed.set)")
+
+        // The first pairing under a strict umask: the lock file it makes is
+        // 0600, so an ordinary start afterwards opens it and takes the lease.
+        unlink(lockPath)
+        let maskBefore = umask(0o277)
+        let firstUnderMask = attempt()
+        umask(maskBefore)
+        var lockMode = stat()
+        _ = stat(lockPath, &lockMode)
+        var ordinaryStart = false
+        if case .success(let lease) = InstanceLease.acquire(label: "daemon") {
+            ordinaryStart = true
+            lease.release()
+        }
+        log.check("TP21 the lock file the pairing session makes under a strict umask (0277) is 0600, and an ordinary start afterwards takes the lease",
+                  held(firstUnderMask) && lockMode.st_mode & 0o777 == 0o600 && ordinaryStart,
+                  "\(firstUnderMask) mode=\(String(lockMode.st_mode & 0o777, radix: 8)) ordinary=\(ordinaryStart)")
+        unlink(lockPath)
+        if let saved { try? saved.write(to: URL(fileURLWithPath: lockPath)) }
     }
 
     /// The real child, with the development stand-in for Telegram.
@@ -1092,7 +1125,7 @@ enum HostContractSupervisor {
     static func run(_ log: HostCheckLog) {
         let shared = AssistantRegistry.Paths.live.root
         let experimental = [AssistantProfile.experimentalKey: "1"]
-        let home = URL(fileURLWithPath: HostContractRoles.labTemporary).appendingPathComponent("home-\(extra)").path
+        let home = URL(fileURLWithPath: HostContractRoles.labTemporary).appendingPathComponent("home-\(extra)-\(UUID().uuidString.prefix(8))").path
         let added = HostContractLab.run([HostContractLab.selfPath, "profiles", "add", extra, "--name", "Lab X", "--home", home],
                                         environment: HostContractLab.childEnvironment(experimental), timeout: 90)
         guard added.status == 0, let generation = generation() else {
@@ -1101,17 +1134,25 @@ enum HostContractSupervisor {
         }
         let members = MemberLeases.extraDirectory(extra, generation: generation)
         // This run's mark: every process the lab starts below carries it in
-        // its environment (the supervisor and its assistant inherit it), and
-        // the lab signals only a process that carries it.
+        // its environment (the supervisor and its assistant inherit it). The
+        // lab stops the supervisor it started through a stop file of its
+        // own (a development seam of the supervisor), never by a signal.
         let mark = UUID().uuidString
-        // Another installation's supervisor (its data elsewhere, no mark),
-        // running through the whole group: not this installation's for the
-        // status, and never signalled by the lab.
-        let otherRoot = URL(fileURLWithPath: HostContractRoles.labTemporary).appendingPathComponent("other-install").path
-        let decoy = HostContractLab.Child([HostContractLab.selfPath, "daemon", "--all", "--extras-only"],
-                                          environment: HostContractLab.childEnvironment(experimental.merging(
-                                              ["XDG_DATA_HOME": otherRoot + "/d", "XDG_CONFIG_HOME": otherRoot + "/c"]) { $1 }))
-        let decoyStarted = decoy.start() && HostContractLab.waitUntil(30) { decoy.text.contains("Briglia supervisor") }
+        // Another installation's supervisor (its data elsewhere, its own
+        // mark, an empty registry: it runs no assistant), running through
+        // the whole group: not this installation's for the status, never
+        // stopped by the lab's clean-ups. It is the lab's child, ended by
+        // its own handle at the end.
+        let otherRoot = URL(fileURLWithPath: HostContractRoles.labTemporary).appendingPathComponent("other-install-\(UUID().uuidString.prefix(8))").path
+        let otherMade = mkdir(otherRoot, 0o700) == 0
+        let otherMark = mark + "-other"
+        let otherEnvironment = HostContractLab.childEnvironment(experimental.merging(
+            ["XDG_DATA_HOME": otherRoot + "/d", "XDG_CONFIG_HOME": otherRoot + "/c", HostContractRoles.markKey: otherMark]) { $1 })
+        let otherShared = AssistantRegistry.Paths(root: MachinePaths.sharedRoot(otherEnvironment))
+        try? PrivateStorage.ensureDirectory(otherShared.root, mode: 0o700)
+        let seeded = otherMade && (try? AssistantRegistry.write(AssistantRegistry.Document(version: 1, records: []), otherShared)) != nil
+        let decoy = HostContractLab.Child([HostContractLab.selfPath, "daemon", "--all", "--extras-only"], environment: otherEnvironment)
+        let decoyStarted = seeded && decoy.start() && HostContractLab.waitUntil(30) { decoy.text.contains("Briglia supervisor") }
         defer { decoy.kill9() }
         let decoyArguments = SupervisorScan.arguments(of: decoy.pid)
         let statusWithDecoy = HostStoredState.supervisorRunning()
@@ -1120,8 +1161,10 @@ enum HostContractSupervisor {
         for (mode, hosted) in [("restart", true), ("upgrade", true), ("restart", false), ("released", false)] {
             let tag = mode + (hosted ? "-app" : "")
             let reportURL = URL(fileURLWithPath: shared.path + "-report-\(tag)")
+            let stopFile = HostContractRoles.labTemporary + "/stop-\(mark)-\(tag)"
             var environment = HostContractLab.childEnvironment(experimental.merging(["BRIGLIA_HOST_CONTRACT_REPORT": reportURL.path,
-                                                                                     HostContractRoles.markKey: mark]) { $1 })
+                                                                                     HostContractRoles.markKey: mark,
+                                                                                     "BRIGLIA_TEST_SUPERVISOR_STOP_FILE": stopFile]) { $1 })
             if hosted {
                 environment[HostContext.hostKey] = "mac-app/1"
                 environment[HostContext.nonceKey] = "sup-nonce-\(tag)"
@@ -1174,38 +1217,62 @@ enum HostContractSupervisor {
             // stops its assistant), each the lab's to end.
             if assistant.process.isRunning { kill(assistant.pid, SIGTERM) }
             if assistant.wait(40) == nil { log.check("SV0 the daemon of the exec (\(tag)) ends on SIGTERM", false, String(assistant.text.suffix(400))) }
-            stop(members: members, mark: mark)
+            if !stop(members: members, mark: mark, stopFile: stopFile) {
+                log.check("SV0 the lab's supervisor (\(tag)) stops on its stop file with its assistant", false)
+            }
             if target.hasPrefix(HostContractRoles.labTemporary) { try? FileManager.default.removeItem(at: URL(fileURLWithPath: target).deletingLastPathComponent()) }
             try? FileManager.default.removeItem(at: reportURL)
         }
-        log.check("SV10 the lab's clean-up signals only processes that carry this run's mark: the other installation's supervisor, of the same program, started the same way, still runs after every clean-up of the group",
+        log.check("SV10 the lab's clean-ups end only what this run started: the other installation's supervisor, of the same program, started the same way, still runs after every clean-up of the group",
                   decoyStarted && decoy.process.isRunning && SupervisorScan.arguments(of: decoy.pid) == decoyArguments,
                   "\(decoy.process.isRunning) \(decoy.text.suffix(300))")
-        decoy.kill9()
-        try? FileManager.default.removeItem(atPath: otherRoot)
+        // The other installation's supervisor, ended as a SIGTERM ends it
+        // (through the lab's own handle on its child): nothing of it is left.
+        if decoy.process.isRunning { kill(decoy.pid, SIGTERM) }
+        let decoyEnded = decoy.wait(40) != nil
+        let leftOfDecoy = HostContractRoles.processesCarrying(otherMark)
+        log.check("SV11 the other installation's supervisor ends on SIGTERM and leaves nothing of its own running (its registry is empty: it started no assistant)",
+                  decoyStarted && decoyEnded && leftOfDecoy == [], "\(decoyEnded) \(String(describing: leftOfDecoy)) \(decoy.text.suffix(300))")
+        if otherMade { try? FileManager.default.removeItem(atPath: otherRoot) }
         HostContractRound6.supervisorLock(log)
     }
 
-    /// Ends the lab's supervisor and its assistant: a SIGTERM to the
-    /// supervisor (it stops its assistants), then a SIGKILL for what is
-    /// left. Each is found again by what it was started with and by this
-    /// run's mark in its environment, both looked at again right before
-    /// each signal: a process of another run, of another installation or
-    /// of the user is never signalled (nor a reused pid).
-    private static func stop(members: URL, mark: String) {
-        func ours(_ pid: Int32, _ words: [String]) -> Bool {
-            guard pid > 1, let started = SupervisorScan.arguments(of: pid), started.first == HostContractLab.selfPath,
-                  words.allSatisfy(started.contains) else { return false }
-            return HostContractRoles.carriesMark(pid, mark)
-        }
-        let supervisorWords = ["daemon", "--all"], memberWords = ["--profile", extra, "daemon"]
+    /// Ends the lab's supervisor and its assistant: the supervisor's stop
+    /// file is created (the development seam: it stops its assistants, then
+    /// exits, as on a SIGTERM), and the lab waits for both to be gone. No
+    /// process is signalled. true: both ended; false: they did not end in
+    /// time (the group then fails, and the last resort below runs).
+    private static func stop(members: URL, mark: String, stopFile: String) -> Bool {
         let supervisor = { HostContractRoles.supervisorByArguments(mark: mark) }
-        if let pid = supervisor(), ours(pid, supervisorWords) { kill(pid, SIGTERM) }
-        _ = HostContractLab.waitUntil(40) { supervisor() == nil && memberPid(members) == nil }
-        if let pid = supervisor(), ours(pid, supervisorWords) { kill(pid, SIGKILL) }
-        if let pid = memberPid(members), ours(pid, memberWords) { kill(pid, SIGKILL) }
+        FileManager.default.createFile(atPath: stopFile, contents: Data())
+        defer { unlink(stopFile) }
+        let ended = HostContractLab.waitUntil(40) { supervisor() == nil && memberPid(members) == nil }
+        if !ended { lastResort(members: members, mark: mark) }
         _ = HostContractLab.waitUntil(10) {
             supervisor() == nil && memberPid(members) == nil && ProfileFileLock.probe(HostContractRoles.supervisorLock) == .dead
+        }
+        return ended
+    }
+
+    /// After a failed stop only (the group has already failed): a SIGKILL to
+    /// a process that still runs this binary with the expected words, still
+    /// carries this run's mark and still has the start time it had when it
+    /// was found, all looked at right before the signal. (A process that is
+    /// not the lab's child cannot be held by a handle on macOS: the instant
+    /// between that look and the signal remains.)
+    private static func lastResort(members: URL, mark: String) {
+        var found: [(pid: Int32, words: [String], started: String)] = []
+        if let pid = HostContractRoles.supervisorByArguments(mark: mark), let started = ProcessIdentity.startTime(pid) {
+            found.append((pid, ["daemon", "--all"], started))
+        }
+        if let pid = memberPid(members), HostContractRoles.carriesMark(pid, mark), let started = ProcessIdentity.startTime(pid) {
+            found.append((pid, ["--profile", extra, "daemon"], started))
+        }
+        for process in found {
+            guard let words = SupervisorScan.arguments(of: process.pid), words.first == HostContractLab.selfPath,
+                  process.words.allSatisfy(words.contains), HostContractRoles.carriesMark(process.pid, mark),
+                  ProcessIdentity.startTime(process.pid) == process.started else { continue }
+            kill(process.pid, SIGKILL)
         }
     }
 }
@@ -1279,7 +1346,57 @@ enum HostContractRoles {
 
     /// Whether the process was started with this run's mark.
     static func carriesMark(_ pid: Int32, _ mark: String) -> Bool {
-        SupervisorScan.environment(of: pid)?[markKey] == mark
+        startEnvironment(of: pid)?[markKey] == mark
+    }
+
+    /// The live processes of this binary that were started with `mark`; nil
+    /// when the table cannot be read.
+    static func processesCarrying(_ mark: String) -> [Int32]? {
+        guard let table = LeftoverChildSweep.snapshot() else { return nil }
+        return table.filter { !$0.zombie && SupervisorScan.arguments(of: $0.pid)?.first == HostContractLab.selfPath && carriesMark($0.pid, mark) }
+            .map(\.pid).sorted()
+    }
+
+    /// The environment a process was started with; nil when it cannot be
+    /// read here (or is empty). Spawn-free: the strings after the arguments
+    /// in `KERN_PROCARGS2` on macOS, `/proc/<pid>/environ` on Linux.
+    static func startEnvironment(of pid: Int32) -> [String: String]? {
+        var entries: [String] = []
+        #if os(Linux)
+        guard let data = FileManager.default.contents(atPath: "/proc/\(pid)/environ"), !data.isEmpty else { return nil }
+        entries = data.split(separator: 0).map { String(decoding: $0, as: UTF8.self) }
+        #else
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else { return nil }
+        var data = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, 3, &data, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else { return nil }
+        let count = Int(data.withUnsafeBytes { $0.load(as: Int32.self) })
+        guard count > 0 else { return nil }
+        var i = MemoryLayout<Int32>.size
+        while i < size && data[i] != 0 { i += 1 }          // the executable's path
+        while i < size && data[i] == 0 { i += 1 }          // padding
+        var skipped = 0
+        while skipped < count && i < size {                // the arguments
+            while i < size && data[i] != 0 { i += 1 }
+            i += 1
+            skipped += 1
+        }
+        while i < size {                                   // the environment
+            var j = i
+            while j < size && data[j] != 0 { j += 1 }
+            if j == i { break }
+            entries.append(String(decoding: data[i..<j], as: UTF8.self))
+            i = j + 1
+        }
+        #endif
+        var out: [String: String] = [:]
+        for entry in entries {
+            guard let equals = entry.firstIndex(of: "="), equals != entry.startIndex else { continue }
+            let name = String(entry[..<equals])
+            if out[name] == nil { out[name] = String(entry[entry.index(after: equals)...]) }
+        }
+        return out.isEmpty ? nil : out
     }
 
     /// The lab's supervisor by what it was started with (this binary as
@@ -1398,8 +1515,8 @@ enum HostContractRoles {
             // The next program: this binary at another path, under the same
             // private name, its resources beside it.
             let source = URL(fileURLWithPath: HostContractLab.selfPath).resolvingSymlinksInPath()
-            let next = URL(fileURLWithPath: labTemporary).appendingPathComponent("next-\(getpid())", isDirectory: true)
-            try? FileManager.default.createDirectory(at: next, withIntermediateDirectories: true)
+            let next = URL(fileURLWithPath: labTemporary).appendingPathComponent("next-\(UUID().uuidString.prefix(8))", isDirectory: true)
+            guard mkdir(next.path, 0o700) == 0 else { print("✖ the lab could not make its folder for the next program"); Foundation.exit(1) }
             let linked = next.appendingPathComponent(URL(fileURLWithPath: HostContractLab.selfPath).lastPathComponent)
             if link(source.path, linked.path) != 0 { try? FileManager.default.copyItem(at: source, to: linked) }
             SelftestBundle.linkBeside(linked, source: source)

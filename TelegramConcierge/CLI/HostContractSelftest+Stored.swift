@@ -320,8 +320,8 @@ enum HostContractDiscover {
             chmod(shared, 0o000)
             let a = HostDiscover.reply()["assistants"] as? [String: Any] ?? [:]
             chmod(shared, 0o700)
-            log.check("DN2 a registry that cannot be examined is not known, never false; whether a supervisor runs is read from the process table, not from that folder",
-                      a["registry"] as? String == nk && a["supervisor"] is Bool, "\(a)")
+            log.check("DN2 a shared folder that cannot be examined makes the registry not known, never false, and whether this installation's supervisor runs not known too (its lock file, the one a supervisor would hold, cannot be identified)",
+                      a["registry"] as? String == nk && a["supervisor"] as? String == nk, "\(a)")
         }
 
         // The settings store.

@@ -211,6 +211,28 @@ enum HostContractRound6 {
         log.check("HF10 the restart record removed at a hosted start is the file that was read: a newer record that took its name after it was read stays",
                   remaining?["reason"] as? String == "stop" && remaining?["request_id"] as? String == "r9", "\(String(describing: remaining))")
 
+        // The same file rewritten in place with a newer record (a restore
+        // that copies over it) after it was read: it stays too.
+        try? JSONSerialization.data(withJSONObject: restartRecord).write(to: HostFiles.exit)
+        var before = stat()
+        _ = stat(HostFiles.exit.path, &before)
+        HostDir.beforeFinalLookForTesting = { name in
+            guard name == HostFiles.exit.lastPathComponent, let handle = try? FileHandle(forWritingTo: HostFiles.exit),
+                  let newer = try? JSONSerialization.data(withJSONObject: newerRecord) else { return }
+            handle.truncateFile(atOffset: 0)
+            handle.write(newer)
+            handle.closeFile()
+        }
+        HostContext.setForTesting(HostContractLab.hostedState(nonce: restartNonce))
+        HostExitRecord.clearReexecAtStart()
+        HostContext.setForTesting(nil)
+        HostDir.beforeFinalLookForTesting = nil
+        var after = stat()
+        let sameFile = stat(HostFiles.exit.path, &after) == 0 && after.st_ino == before.st_ino
+        let rewritten = (try? Data(contentsOf: HostFiles.exit)).flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
+        log.check("HF14 the restart record is removed only while it holds the bytes that were read: the same file rewritten in place with a newer record stays",
+                  sameFile && rewritten?["reason"] as? String == "stop", "same=\(sameFile) \(String(describing: rewritten))")
+
         // The intent, read by the folder's descriptor: absent with no `host`;
         // not known through a `host` that is a link (never the counter of
         // the folder it points to); read in a plain `host`.
@@ -241,8 +263,16 @@ enum HostContractRound6 {
         umask(maskBefore)
         var madeFolder = stat()
         _ = stat(HostFiles.directory.path, &madeFolder)
-        log.check("HF12 a `host` made under a strict umask (0277) is 0700, and the record is written into it",
-                  wroteUnderMask && madeFolder.st_mode & 0o777 == 0o700, "wrote=\(wroteUnderMask) mode=\(String(madeFolder.st_mode & 0o777, radix: 8))")
+        try? fm.removeItem(at: HostFiles.directory)
+        let fullMask = umask(0o777)
+        let wroteUnderFullMask = LastPath.recordAtStart(environment: path)
+        umask(fullMask)
+        var madeUnderFull = stat()
+        _ = stat(HostFiles.directory.path, &madeUnderFull)
+        let recordUnderFull = fm.fileExists(atPath: HostFiles.lastPath.path)
+        log.check("HF12 a `host` made under a strict umask is 0700 and the record is written into it: under 0277, and under 0777 (where the folder could not even be opened as made)",
+                  wroteUnderMask && madeFolder.st_mode & 0o777 == 0o700 && wroteUnderFullMask && madeUnderFull.st_mode & 0o777 == 0o700 && recordUnderFull,
+                  "0277: wrote=\(wroteUnderMask) mode=\(String(madeFolder.st_mode & 0o777, radix: 8)); 0777: wrote=\(wroteUnderFullMask) mode=\(String(madeUnderFull.st_mode & 0o777, radix: 8))")
         HostContext.setForTesting(HostContractLab.hostedState(nonce: "nonce-mask"))
         let maskAgain = umask(0o277)
         let firstStop = HostIntent.writeStop(requestID: "m1")
@@ -295,16 +325,16 @@ enum HostContractRound6 {
                                            11: "briglia", 12: "briglia"]
         let programs: [Int32: String] = [5: ".briglia-upgrade-old-bin", 6: "briglia", 7: "git", 8: "briglia", 9: "briglia", 10: "other",
                                          11: "briglia", 12: "briglia"]
-        // Where each one keeps its data (11: another installation of the
-        // same user, its data elsewhere; 12: its environment cannot be read).
-        let ours = ["XDG_DATA_HOME": "/lab/one/data", "HOME": "/lab/home"]
-        let environments: [Int32: [String: String]] = [5: ours, 6: ours, 9: ["XDG_DATA_HOME": "/lab/one/data/"],
-                                                       11: ["XDG_DATA_HOME": "/lab/two/data", "HOME": "/lab/home"]]
+        // Which of them holds this installation's supervisor lock open (11:
+        // another installation's supervisor, holding its own; 12: its open
+        // files cannot be read).
+        let ourLock = HostDir.FileIdentity(device: 7, inode: 4242)
+        let holding: [Int32: Bool] = [5: true, 9: true, 11: false]
         var looked: [Int32] = []
-        func runs(_ pids: [Int32]?) -> Bool? {
+        func runs(_ pids: [Int32]?, lock: HostStored<HostDir.FileIdentity> = .value(HostDir.FileIdentity(device: 7, inode: 4242))) -> Bool? {
             SupervisorScan.supervisorRuns(processes: { pids.map { $0.map { ($0, shortNames[$0] ?? "") } } },
                                           arguments: { looked.append($0); return words[$0] }, programName: { programs[$0] },
-                                          environment: { environments[$0] }, ownEnvironment: ours,
+                                          lock: { lock }, holds: { pid, file in file == ourLock ? holding[pid] : false },
                                           ownName: "briglia", me: 1)
         }
         let renamed = runs([5, 6, 7])
@@ -316,15 +346,27 @@ enum HostContractRound6 {
                   renamed == true && withDefault == true && onlyAssistant == false && other == false && otherRead.isEmpty
                   && unreadable == nil && noTable == nil,
                   "\(String(describing: renamed)) \(String(describing: withDefault)) \(String(describing: onlyAssistant)) \(String(describing: other)) \(otherRead) \(String(describing: unreadable)) \(String(describing: noTable))")
-        let elsewhere = runs([11, 6]), bothInstallations = runs([11, 5]), environmentUnknown = runs([12])
-        log.check("HU38 only this installation's supervisor counts: one whose data is elsewhere (another XDG_DATA_HOME of the same user) is not this one's; with this installation's supervisor too, yes; one whose environment cannot be read makes the answer not known",
-                  elsewhere == false && bothInstallations == true && environmentUnknown == nil,
-                  "\(String(describing: elsewhere)) \(String(describing: bothInstallations)) \(String(describing: environmentUnknown))")
-        let mine = SupervisorScan.environment(of: getpid())
-        let env = ProcessInfo.processInfo.environment
-        log.check("HU39 the environment a process was started with is read without starting anything (this process's own: its data and settings folders as it was started)",
-                  env["XDG_DATA_HOME"] != nil && mine?["XDG_DATA_HOME"] == env["XDG_DATA_HOME"] && mine?["XDG_CONFIG_HOME"] == env["XDG_CONFIG_HOME"],
-                  "\(String(describing: mine?["XDG_DATA_HOME"])) \(String(describing: env["XDG_DATA_HOME"]))")
+        let elsewhere = runs([11, 6]), bothInstallations = runs([11, 5]), filesUnknown = runs([12])
+        let noLock = runs([5], lock: .absent), lockUnknown = runs([5], lock: .notKnown)
+        log.check("HU38 only the supervisor that holds this installation's lock counts: another installation's supervisor (holding its own lock) does not; with this one's too, yes; one whose open files cannot be read makes the answer not known; with no lock file for this installation, no; when the lock cannot be looked at, not known",
+                  elsewhere == false && bothInstallations == true && filesUnknown == nil && noLock == false && lockUnknown == nil,
+                  "\(String(describing: elsewhere)) \(String(describing: bothInstallations)) \(String(describing: filesUnknown)) \(String(describing: noLock)) \(String(describing: lockUnknown))")
+        // A file this process holds open, by its identity; one it does not.
+        let heldPath = StoragePaths.dataRoot.deletingLastPathComponent().appendingPathComponent("held-\(UUID().uuidString.prefix(6))").path
+        let otherPath = heldPath + "-not-open"
+        FileManager.default.createFile(atPath: heldPath, contents: Data())
+        FileManager.default.createFile(atPath: otherPath, contents: Data())
+        let heldFD = open(heldPath, O_RDONLY | O_CLOEXEC)
+        var heldInfo = stat(), otherInfo = stat()
+        _ = stat(heldPath, &heldInfo)
+        _ = stat(otherPath, &otherInfo)
+        let holdsIt = SupervisorScan.holds(getpid(), HostDir.FileIdentity(heldInfo))
+        let holdsOther = SupervisorScan.holds(getpid(), HostDir.FileIdentity(otherInfo))
+        if heldFD >= 0 { close(heldFD) }
+        unlink(heldPath)
+        unlink(otherPath)
+        log.check("HU39 which files a process holds open is read without starting anything: this process holds the file it opened, and not one it did not open",
+                  heldFD >= 0 && holdsIt == true && holdsOther == false, "\(String(describing: holdsIt)) \(String(describing: holdsOther))")
     }
 
     private static func entry(_ log: HostCheckLog) {
