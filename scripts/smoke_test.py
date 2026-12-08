@@ -1069,6 +1069,24 @@ def _section_phone_deleteuserdata():
           ("\n".join(bad_lines[:6]) or (result.stdout + result.stderr).strip()[-600:]))
 
 
+@section("host-contract")
+def _section_host_contract():
+    # The host contract (a managing program starts, watches and ends
+    # Briglia): `host_status`, `quit` and `quit_cancel` with the
+    # latest-attempt rule, the intent file and the exit record, the recorded
+    # tool folders, `setup-api discover` (strictly read-only), the keep-awake
+    # setting and its read-back, `setup-api telegram-pair` with its receipt,
+    # and the independent start of the supervisor for other assistants. Each
+    # group runs in a child of its own with temporary roots; the lab groups
+    # start a real daemon from this binary. Offline, loopback only.
+    result = run_selftest([os.path.abspath(ADA), "__host-contract-selftest"], capture_output=True,
+                          text=True, timeout=1800)
+    bad_lines = [line for line in result.stdout.splitlines() if line.startswith("✖")]
+    check("host-contract-selftest", result.returncode == 0 and not bad_lines
+          and "RESULT: host contract selftest passed (8 groups)" in result.stdout,
+          ("\n".join(bad_lines[:8]) or (result.stdout + result.stderr).strip()[-800:]))
+
+
 @section("status-spend")
 def _section_status_spend():
     # 3c5-quater-quater. /status never lists unknown-charge incidents; one

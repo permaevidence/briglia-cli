@@ -1,0 +1,327 @@
+import Foundation
+#if canImport(Glibc)
+import Glibc
+#else
+import Darwin
+#endif
+
+/// Pure rules: the environment reading, the recorded tool folders, the
+/// intent's stop record, the exit record's fields.
+enum HostContractUnits {
+    static func run(_ log: HostCheckLog) {
+        context(log)
+        lastPath(log)
+        records(log)
+    }
+
+    private static func context(_ log: HostCheckLog) {
+        let id = "0123456789abcdef0123456789abcdef"
+        let hosted = HostContext.read(environment: ["BRIGLIA_HOST": "mac-app/1", "BRIGLIA_HOST_NONCE": "n"], pid: 10, headless: true)
+        log.check("HU1 a first image makes its own instance id (128 bits, hex) and is image 1",
+                  HostContext.isInstanceID(hosted.instanceID) && hosted.image == 1 && hosted.hostValue == "mac-app/1" && hosted.nonce == "n")
+        let next = HostContext.read(environment: ["BRIGLIA_INSTANCE_ID": id, "BRIGLIA_IMAGE": "10:2"], pid: 10, headless: true)
+        log.check("HU2 the image after an in-place restart keeps the id and is one image on", next.instanceID == id && next.image == 2)
+        let other = HostContext.read(environment: ["BRIGLIA_INSTANCE_ID": id, "BRIGLIA_IMAGE": "10:2"], pid: 11, headless: true)
+        log.check("HU3 instance values that another process wrote are not believed", other.instanceID != id && other.image == 1)
+        for bad in ["10:1", "10:x", "10", ":2", "10:2:3"] {
+            let s = HostContext.read(environment: ["BRIGLIA_INSTANCE_ID": id, "BRIGLIA_IMAGE": bad], pid: 10, headless: true)
+            log.check("HU4 a malformed image value (\(bad)) starts a new instance", s.instanceID != id && s.image == 1)
+        }
+        let stripped = HostContext.independentEnvironment(["BRIGLIA_HOST": "h", "BRIGLIA_HOST_NONCE": "n", "BRIGLIA_INSTANCE_ID": id,
+                                                           "BRIGLIA_IMAGE": "1:2", "BRIGLIA_HOST_INHERITED": "1", "PATH": "/bin"])
+        log.check("HU5 an independent Briglia inherits none of the host and instance variables", stripped == ["PATH": "/bin"])
+
+        HostContext.setForTesting(hosted)
+        log.check("HU6 a daemon with the host variable is hosted and says its nonce", HostContext.isHosted && HostContext.nonce == "n" && HostContext.ownerKind == .host)
+        HostContext.setForTesting(HostContext.read(environment: ["BRIGLIA_HOST": "mac-app/1", "BRIGLIA_HOST_NONCE": "n"], pid: 10, headless: false))
+        log.check("HU7 a chat is never hosted", !HostContext.isHosted && HostContext.ownerKind == .terminalChat && HostContext.nonce == nil)
+        HostContext.setForTesting(HostContext.read(environment: ["BRIGLIA_HOST": "mac-app/1", "BRIGLIA_HOST_NONCE": "n", "BRIGLIA_HOST_INHERITED": "1"],
+                                                   pid: 10, headless: true))
+        log.check("HU8 a daemon started from a hosted daemon's own child is not the host's launch",
+                  !HostContext.isHosted && HostContext.ownerKind == .terminalDaemon)
+        HostContext.setForTesting(HostContext.read(environment: ["BRIGLIA_SUPERVISED": "1"], pid: 10, headless: true))
+        log.check("HU9 a supervised assistant says so", HostContext.ownerKind == .supervised && !HostContext.isHosted)
+        HostContext.setForTesting(HostContext.read(environment: [:], pid: 10, headless: true))
+        log.check("HU10 a daemon without a host is a terminal daemon", HostContext.ownerKind == .terminalDaemon)
+        HostContext.setForTesting(nil)
+    }
+
+    private static func lastPath(_ log: HostCheckLog) {
+        let long = "/" + String(repeating: "a", count: 1024)
+        let raw = ["/opt/homebrew/bin", "relative/bin", "", ".", "/usr/bin", "/opt/homebrew/bin", long, "/ctl\u{07}bell", "/open", "/sticky", "/usr/bin/"]
+            .joined(separator: ":")
+        let cleaned = LastPath.clean(raw) { $0 == "/open" }
+        log.check("LP1 relative, empty, dot, duplicate, over-long, control-character and open-to-everyone entries are dropped, the first of two kept",
+                  cleaned.entries == ["/opt/homebrew/bin", "/usr/bin", "/sticky", "/usr/bin/"] && cleaned.dropped == 7, "\(cleaned)")
+        let many = (0..<80).map { "/d\($0)" }.joined(separator: ":")
+        let capped = LastPath.clean(many) { _ in false }
+        log.check("LP2 at most 64 entries", capped.entries.count == 64 && capped.dropped == 16)
+        let fat = (0..<20).map { "/" + String(repeating: Character(UnicodeScalar(UInt8(97 + $0))), count: 1000) }.joined(separator: ":")
+        let slim = LastPath.clean(fat) { _ in false }
+        log.check("LP3 at most 8 KB in all", slim.entries.map { $0.utf8.count + 1 }.reduce(0, +) <= 8192 && slim.entries.count == 8 && slim.dropped == 12,
+                  "\(slim.entries.count) \(slim.dropped)")
+        // A real folder anyone can write to, with and without the sticky bit.
+        let base = NSTemporaryDirectory() + "lp-" + UUID().uuidString
+        try? FileManager.default.createDirectory(atPath: base + "/wide", withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(atPath: base + "/kept", withIntermediateDirectories: true)
+        chmod(base + "/wide", 0o777)
+        chmod(base + "/kept", 0o1777)
+        let real = LastPath.clean("\(base)/wide:\(base)/kept:\(base)/absent")
+        log.check("LP4 a folder anyone can write to is dropped unless it has the sticky bit; one that does not exist is kept",
+                  real.entries == ["\(base)/kept", "\(base)/absent"] && real.dropped == 1, "\(real)")
+        let payload = LastPath.payload(cleaned, now: 5)
+        let text = String(decoding: (try? JSONSerialization.data(withJSONObject: payload)) ?? Data(), as: UTF8.self)
+        log.check("LP5 the record holds the cleaned list and the number dropped, never a dropped entry's text",
+                  payload["schema"] as? Int == 1 && payload["dropped"] as? Int == 7 && !text.contains("relative") && !text.contains("bell")
+                  && !text.contains("/open") && !text.contains("aaaa"))
+    }
+
+    private static func records(_ log: HostCheckLog) {
+        let first = HostIntent.stopRecord(over: nil, requestID: "a", now: 1)
+        log.check("IN1 a stop over no file is generation 1, written by the CLI",
+                  first?.counter == 1 && first?.desired == "stopped" && first?.writer == "cli" && first?.requestID == "a")
+        let running = HostIntent.Record(desired: "running", counter: 7, writer: "starter", requestID: "op", at: 0)
+        log.check("IN2 a stop over `running` is the next generation", HostIntent.stopRecord(over: running, requestID: "a", now: 1)?.counter == 8)
+        let stopped = HostIntent.Record(desired: "stopped", counter: 8, writer: "cli", requestID: "a", at: 0)
+        log.check("IN3 a stop over an existing `stopped` of another request is a new generation",
+                  HostIntent.stopRecord(over: stopped, requestID: "b", now: 1)?.counter == 9)
+        log.check("IN4 the same request again writes nothing", HostIntent.stopRecord(over: stopped, requestID: "a", now: 1) == nil)
+        let sameIdRunning = HostIntent.Record(desired: "running", counter: 9, writer: "starter", requestID: "a", at: 0)
+        log.check("IN5 the same id over `running` still writes (only a `stopped` of that id is the write already made)",
+                  HostIntent.stopRecord(over: sameIdRunning, requestID: "a", now: 1)?.counter == 10)
+        for bad in ["{", "{\"schema\":2,\"desired\":\"stopped\",\"counter\":1,\"writer\":\"cli\",\"at\":1}",
+                    "{\"schema\":1,\"desired\":\"paused\",\"counter\":1,\"writer\":\"cli\",\"at\":1}",
+                    "{\"schema\":1,\"desired\":\"stopped\",\"counter\":0,\"writer\":\"cli\",\"at\":1}"] {
+            if case .notKnown = HostIntent.decode(.value(Data(bad.utf8))) { log.check("IN6 an intent that does not decode is not known", true) }
+            else { log.check("IN6 an intent that does not decode is not known", false, bad) }
+        }
+        for reason in HostExitRecord.Reason.allCases {
+            let p = HostExitRecord.payload(reason: reason, requestID: reason == .stop ? "att" : nil, intentCounter: 8,
+                                           detail: reason == .startFailed ? "why" : nil, nonce: "n", instanceID: "i", image: 2, now: 9)
+            log.check("EX1 the exit record for \(reason.rawValue) carries nonce, instance, image, reason, version and time",
+                      p["schema"] as? Int == 1 && p["nonce"] as? String == "n" && p["instance_id"] as? String == "i" && p["image"] as? Int == 2
+                      && p["reason"] as? String == reason.rawValue && p["version"] as? String == adaCLIVersion && p["at"] as? Int == 9
+                      && p["intent_counter"] as? Int == 8 && (reason != .stop || p["request_id"] as? String == "att")
+                      && (reason != .startFailed || p["detail"] as? String == "why"))
+        }
+        log.check("EX2 the seven reasons", Set(HostExitRecord.Reason.allCases.map(\.rawValue))
+                  == ["stop", "handover", "signal", "pairing_wait", "lease_held", "start_failed", "reexec"])
+        log.check("TP0 an operation id is letters, digits, '-' and '_', at most 128",
+                  TelegramPairSession.validOperation("op-1_A") && !TelegramPairSession.validOperation("") && !TelegramPairSession.validOperation("a b")
+                  && !TelegramPairSession.validOperation(String(repeating: "a", count: 129)))
+        log.check("KA0 the keep-awake choice is on unless it says false",
+                  KeepAwake.choice(fromStored: nil) && KeepAwake.choice(fromStored: "true") && !KeepAwake.choice(fromStored: "false"))
+    }
+}
+
+/// The latest-attempt rule and the intent file, over a stand-in surface and
+/// the real file under the group's roots.
+enum HostContractQuit {
+    @MainActor
+    final class Fake {
+        var task = false
+        var blocker: String?
+        var hosted = true
+        var closed = 0
+        var reopened = 0
+        var writes: [String] = []
+        let instance = "11111111111111111111111111111111"
+        var surface: HostQuit.Surface {
+            HostQuit.Surface(instanceID: instance, hosted: hosted, taskActive: { self.task }, restartBlocker: { self.blocker },
+                             closeAdmission: { self.closed += 1 }, reopenAdmission: { self.reopened += 1 },
+                             writeStopIntent: { self.writes.append($0); return HostIntent.writeStop(requestID: $0) })
+        }
+        func request(_ attempt: String, _ seq: Int64, stop: Bool = true, confirmed: Bool = false, instance other: String? = nil) -> HostQuit.Request {
+            HostQuit.Request(attempt: attempt, seq: seq, instanceID: other ?? instance, stop: stop, confirmed: confirmed)
+        }
+    }
+
+    static func intent() -> HostIntent.Record? { HostIntent.read().value }
+
+    static func seed(_ desired: String, counter: Int, id: String) {
+        try? HostFiles.ensureDirectory()
+        let record = HostIntent.Record(desired: desired, counter: counter, writer: "starter", requestID: id, at: 1)
+        try? PrivateStorage.writeAtomically((try? JSONEncoder().encode(record)) ?? Data(), to: HostFiles.intent, mode: 0o600)
+    }
+
+    @MainActor
+    static func fresh() -> (HostQuit, Fake) {
+        HostQuit.shared.resetForTesting()
+        unlink(HostFiles.intent.path)
+        return (HostQuit.shared, Fake())
+    }
+
+    @MainActor
+    static func run(_ log: HostCheckLog) async {
+        StoragePaths.ensureRoots()
+        HostContext.setForTesting(HostContractLab.hostedState())
+        rows(log)
+        cancels(log)
+        intentFile(log)
+        HostQuit.shared.resetForTesting()
+        HostContext.setForTesting(nil)
+    }
+
+    @MainActor
+    private static func rows(_ log: HostCheckLog) {
+        var (quit, fake) = fresh()
+        seed("running", counter: 7, id: "op")
+
+        // Row 6, then a new attempt when idle (row 7).
+        fake.task = true
+        let busy = quit.quit(fake.request("a1", 100), on: fake.surface)
+        log.check("QR6 a stop \"if idle\" with a task running is refused busy:task, and nothing is written or closed",
+                  busy == .refused("busy:task") && intent()?.counter == 7 && intent()?.desired == "running" && fake.closed == 0 && fake.writes.isEmpty && !quit.accepted)
+        log.check("QR2 the same attempt again gets its one decision, also once the task has ended (a busy attempt never takes effect)",
+                  { fake.task = false; return quit.quit(fake.request("a1", 100), on: fake.surface) }() == .refused("busy:task") && !quit.accepted && intent()?.counter == 7)
+        let ok = quit.quit(fake.request("a2", 101), on: fake.surface)
+        log.check("QR7 a new attempt when idle is accepted: admission closed, the intent `stopped` with this attempt's id, one generation on",
+                  ok == .accepted && quit.accepted && fake.closed == 1 && intent()?.desired == "stopped" && intent()?.counter == 8
+                  && intent()?.requestID == "a2" && intent()?.writer == "cli" && HostExitPlan.closing)
+        log.check("QR1 an attempt with a lower number is superseded and changes nothing",
+                  quit.quit(fake.request("a1", 100), on: fake.surface) == .superseded && intent()?.counter == 8)
+        log.check("QR2b the accepted attempt again is accepted again and writes nothing more",
+                  quit.quit(fake.request("a2", 101), on: fake.surface) == .accepted && intent()?.counter == 8 && fake.writes == ["a2"] && fake.closed == 1)
+        log.check("QR4 a later attempt after an accepted quit is refused closing",
+                  quit.quit(fake.request("a3", 102), on: fake.surface) == .refused("closing") && intent()?.counter == 8)
+
+        (quit, fake) = fresh()
+        seed("running", counter: 7, id: "op")
+        let stale = quit.quit(fake.request("s1", 10, instance: "22222222222222222222222222222222"), on: fake.surface)
+        log.check("QR3 another instance's id is stale, kept as that attempt's decision, nothing happens",
+                  stale == .stale && quit.quit(fake.request("s1", 10), on: fake.surface) == .stale && !quit.accepted && intent()?.counter == 7)
+
+        // Row 5: a hand-over while /restart would be refused.
+        fake.blocker = "archiving"
+        log.check("QR5 a hand-over while /restart would be refused is busy:<which>",
+                  quit.quit(fake.request("h1", 20, stop: false), on: fake.surface) == .refused("busy:archiving") && !quit.accepted && fake.closed == 0)
+        fake.blocker = nil
+        let hand = quit.quit(fake.request("h2", 21, stop: false), on: fake.surface)
+        log.check("QR7h an accepted hand-over closes admission and never writes the intent",
+                  hand == .accepted && fake.closed == 1 && fake.writes.isEmpty && intent()?.counter == 7 && intent()?.desired == "running")
+
+        // A confirmed stop with a task running.
+        (quit, fake) = fresh()
+        fake.task = true
+        log.check("QR7c a confirmed stop is accepted with a task running, over no file: generation 1",
+                  quit.quit(fake.request("c1", 5, confirmed: true), on: fake.surface) == .accepted && intent()?.counter == 1 && intent()?.requestID == "c1")
+
+        // A Briglia without a host.
+        (quit, fake) = fresh()
+        fake.hosted = false
+        log.check("QR7n a Briglia without a host accepts and writes no intent",
+                  quit.quit(fake.request("n1", 5), on: fake.surface) == .accepted && fake.closed == 1 && fake.writes.isEmpty
+                  && { if case .absent = HostIntent.read() { return true } else { return false } }())
+
+        // The Stop of the browser menu.
+        (quit, fake) = fresh()
+        seed("stopped", counter: 4, id: "old")
+        fake.task = true
+        let pressed = quit.stopPill(on: fake.surface)
+        let firstID = intent()?.requestID ?? ""
+        log.check("QP1 Stop in the menu writes the intent first, as a new generation also over `stopped`, with an id of its own",
+                  pressed && intent()?.counter == 5 && firstID.hasPrefix("pill-") && quit.accepted && fake.closed == 1)
+        log.check("QP2 a second press while closing does nothing", !quit.stopPill(on: fake.surface) && intent()?.counter == 5)
+        (quit, fake) = fresh()
+        seed("stopped", counter: 5, id: firstID)
+        _ = quit.stopPill(on: fake.surface)
+        log.check("QP3 each press has a new id (a new generation again)", intent()?.counter == 6 && intent()?.requestID != firstID)
+    }
+
+    @MainActor
+    private static func cancels(_ log: HostCheckLog) {
+        var (quit, fake) = fresh()
+        // A cancel that arrives before its (late) original.
+        log.check("QC1 a cancel for an attempt that has not arrived closes it as cancelled",
+                  quit.cancel(attempt: "x1", seq: 50).decision == "cancelled")
+        log.check("QC2 the late original then gets refused cancelled, and nothing happens",
+                  quit.quit(fake.request("x1", 50), on: fake.surface) == .refused("cancelled") && !quit.accepted && fake.closed == 0 && fake.writes.isEmpty)
+        log.check("QC3 an older cancel is superseded and changes nothing",
+                  quit.cancel(attempt: "x0", seq: 49).decision == "superseded" && quit.latest?.seq == 50)
+        (quit, fake) = fresh()
+        _ = quit.quit(fake.request("y1", 60), on: fake.surface)
+        log.check("QC4 a cancel of an accepted attempt answers accepted (it is carried out)",
+                  quit.cancel(attempt: "y1", seq: 60).decision == "accepted" && quit.accepted)
+        (quit, fake) = fresh()
+        fake.task = true
+        _ = quit.quit(fake.request("z1", 70), on: fake.surface)
+        fake.task = false
+        log.check("QC5 a cancel of a refused attempt closes it as cancelled; the attempt can never be accepted afterwards",
+                  quit.cancel(attempt: "z1", seq: 70).decision == "cancelled"
+                  && quit.quit(fake.request("z1", 70), on: fake.surface) == .refused("cancelled") && !quit.accepted)
+        // The in-place restart loses the kept value: the same attempt is decided afresh.
+        (quit, fake) = fresh()
+        fake.task = true
+        _ = quit.quit(fake.request("r1", 80), on: fake.surface)
+        quit.resetForTesting()
+        fake.task = false
+        log.check("QC6 after an in-place restart the same attempt is decided afresh",
+                  quit.quit(fake.request("r1", 80), on: fake.surface) == .accepted)
+    }
+
+    @MainActor
+    private static func intentFile(_ log: HostCheckLog) {
+        // A failed write.
+        var (quit, fake) = fresh()
+        seed("running", counter: 3, id: "op")
+        HostIntent.failWriteForTesting = true
+        let failed = quit.quit(fake.request("f1", 10), on: fake.surface)
+        log.check("IF1 a stop whose intent cannot be written is refused intent_write_failed: admission open again, not closing, the file as it was",
+                  failed == .refused("intent_write_failed") && !quit.accepted && fake.closed == 1 && fake.reopened == 1 && intent()?.counter == 3
+                  && intent()?.desired == "running" && !HostExitPlan.closing)
+        (quit, fake) = fresh()
+        seed("stopped", counter: 4, id: "other")
+        let held = quit.quit(fake.request("f2", 11), on: fake.surface)
+        log.check("IF2 the same failure with the file already saying `stopped` stays accepted (the stop is durable anyway)",
+                  held == .accepted && quit.accepted && fake.reopened == 0 && intent()?.counter == 4)
+        HostIntent.failWriteForTesting = false
+
+        // An unreadable intent.
+        (quit, fake) = fresh()
+        try? HostFiles.ensureDirectory()
+        try? PrivateStorage.writeAtomically(Data("{".utf8), to: HostFiles.intent, mode: 0o600)
+        log.check("IF3 an intent that cannot be read is never overwritten: intent_write_failed",
+                  quit.quit(fake.request("f3", 12), on: fake.surface) == .refused("intent_write_failed")
+                  && (try? Data(contentsOf: HostFiles.intent)) == Data("{".utf8))
+
+        // Both orders at the lock, from an existing `stopped` at generation 4.
+        // The other writer (a host's compare-and-write of `running`, prepared
+        // against generation 4) is played with the file itself.
+        (quit, fake) = fresh()
+        seed("stopped", counter: 4, id: "old")
+        _ = quit.quit(fake.request("o1", 20), on: fake.surface)
+        let afterStop = intent()
+        log.check("IF4 stop first: the stop is generation 5 over the existing `stopped`, so a write prepared against 4 finds its counter gone",
+                  afterStop?.counter == 5 && afterStop?.desired == "stopped" && afterStop?.requestID == "o1" && afterStop?.counter != 4)
+        (quit, fake) = fresh()
+        seed("stopped", counter: 4, id: "old")
+        seed("running", counter: 5, id: "promotion")       // the host's write lands first
+        _ = quit.quit(fake.request("o2", 21), on: fake.surface)
+        log.check("IF5 host first: the stop then writes generation 6 `stopped`: the stop wins in both orders",
+                  intent()?.counter == 6 && intent()?.desired == "stopped" && intent()?.requestID == "o2")
+
+        // The write is one step under the lock: another holder makes it wait.
+        (quit, fake) = fresh()
+        seed("running", counter: 1, id: "op")
+        var sawLockHeld = false
+        HostIntent.holdingLockForTesting = {
+            if case .busy = ProfileFileLock.take(HostFiles.intentLock) { sawLockHeld = true }
+        }
+        _ = quit.quit(fake.request("l1", 30), on: fake.surface)
+        HostIntent.holdingLockForTesting = nil
+        log.check("IF6 the read, the decision and the write happen with the intent lock held", sawLockHeld && intent()?.counter == 2)
+        guard case .acquired(let other) = ProfileFileLock.take(HostFiles.intentLock) else { return log.check("IF7 the lock can be taken", false) }
+        (quit, fake) = fresh()
+        seed("running", counter: 1, id: "op")
+        let started = Date()
+        let blocked = quit.quit(fake.request("l2", 31), on: fake.surface)
+        other.release()
+        log.check("IF7 a lock that stays held is a failed write after a bounded wait, never a write without the lock",
+                  blocked == .refused("intent_write_failed") && intent()?.counter == 1 && Date().timeIntervalSince(started) < 6)
+        var info = stat()
+        log.check("IF8 the intent, its lock and their folder are owner-only",
+                  stat(HostFiles.intent.path, &info) == 0 && info.st_mode & 0o077 == 0
+                  && stat(HostFiles.intentLock.path, &info) == 0 && info.st_mode & 0o077 == 0
+                  && stat(HostFiles.directory.path, &info) == 0 && info.st_mode & 0o077 == 0)
+    }
+}
