@@ -96,27 +96,46 @@ enum SupervisorScan {
         return unknown ? nil : false
     }
 
+    /// The supervisor lock's file name.
+    static let lockName = "supervisor.lock"
+
     /// This installation's supervisor lock (`<shared root>/supervisor.lock`,
     /// the file the supervisor takes, links followed as it does): absent
     /// when there is none.
     static func installationLock() -> HostStored<HostDir.FileIdentity> {
         var info = stat()
-        let path = MachinePaths.sharedRoot().appendingPathComponent("supervisor.lock").path
+        let path = MachinePaths.sharedRoot().appendingPathComponent(lockName).path
         guard stat(path, &info) == 0 else { return errno == ENOENT ? .absent : .notKnown }
         return .value(HostDir.FileIdentity(info))
     }
 
-    /// Whether the process holds `file` open (by device and inode); nil when
-    /// its open files cannot be read here. Spawn-free: libproc on macOS,
-    /// `/proc/<pid>/fd` on Linux.
+    /// Whether the process holds `file` open (by device and inode) under a
+    /// path whose last component is the lock's name (`lockName`: another
+    /// file of the process that happens to be `file`, such as its log when
+    /// a leftover link makes the lock path point there, does not count);
+    /// nil when its open files cannot be read here and none of those read
+    /// matches. Spawn-free: libproc on macOS, `/proc/<pid>/fd` on Linux.
     static func holds(_ pid: Int32, _ file: HostDir.FileIdentity) -> Bool? {
         #if os(Linux)
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: "/proc/\(pid)/fd") else { return nil }
+        var unknown = false
         for name in names {
+            let link = "/proc/\(pid)/fd/\(name)"
             var info = stat()
-            if stat("/proc/\(pid)/fd/\(name)", &info) == 0, HostDir.FileIdentity(info) == file { return true }
+            guard stat(link, &info) == 0 else {
+                // (A descriptor closed since the listing is no longer there.)
+                if errno != ENOENT { unknown = true }
+                continue
+            }
+            guard HostDir.FileIdentity(info) == file else { continue }
+            guard var target = try? FileManager.default.destinationOfSymbolicLink(atPath: link) else {
+                unknown = true
+                continue
+            }
+            if target.hasSuffix(" (deleted)") { target = String(target.dropLast(" (deleted)".count)) }
+            if URL(fileURLWithPath: target).lastPathComponent == lockName { return true }
         }
-        return false
+        return unknown ? nil : false
         #else
         let bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
         guard bytes > 0 else { return nil }
@@ -133,7 +152,12 @@ enum SupervisorScan {
                 continue
             }
             let vnode = info.pvip.vip_vi.vi_stat
-            if HostDir.FileIdentity(device: UInt64(vnode.vst_dev), inode: UInt64(vnode.vst_ino)) == file { return true }
+            guard HostDir.FileIdentity(device: UInt64(vnode.vst_dev), inode: UInt64(vnode.vst_ino)) == file else { continue }
+            let capacity = MemoryLayout.size(ofValue: info.pvip.vip_path)
+            let path = withUnsafePointer(to: &info.pvip.vip_path) {
+                $0.withMemoryRebound(to: CChar.self, capacity: capacity) { String(cString: $0) }
+            }
+            if URL(fileURLWithPath: path).lastPathComponent == lockName { return true }
         }
         return unknown ? nil : false
         #endif

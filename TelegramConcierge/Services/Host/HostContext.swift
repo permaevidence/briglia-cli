@@ -246,6 +246,10 @@ final class HostDir {
     /// entry that is about to be replaced or removed (the selftest swaps the
     /// entry there).
     nonisolated(unsafe) static var beforeFinalLookForTesting: ((String) -> Void)?
+    /// Development builds only: runs after the last read of a record that
+    /// is about to be removed, before its entry is looked at once more (the
+    /// selftest renames a newer record over it there).
+    nonisolated(unsafe) static var afterFinalReadForTesting: ((String) -> Void)?
 
     /// Which file an entry is (its device and inode), to tell a file that
     /// was read from one that took its name since.
@@ -407,10 +411,12 @@ final class HostDir {
     }
 
     /// Removes `name` only while it is still the record that was read: the
-    /// same file (`identity`) holding the same bytes (`contents`), both
-    /// looked at again right before the removal. Another file in its place,
-    /// or the same file rewritten in place, is left alone. The folder is
-    /// flushed after a removal.
+    /// same file (`identity`) holding the same bytes (`contents`), read
+    /// again, and then the entry itself looked at once more right before
+    /// the removal (a newer record renamed over it while it was being read
+    /// is another file). Another file in its place, or the same file
+    /// rewritten in place, is left alone. The folder is flushed after a
+    /// removal.
     func remove(_ name: String, ifStill identity: FileIdentity, contents: Data) throws {
         if adaCLIVersion.hasSuffix("-dev") { Self.beforeFinalLookForTesting?(name) }
         let now = readIdentified(name)
@@ -421,6 +427,15 @@ final class HostDir {
             guard now.identity == identity, data == contents else {
                 throw Refused("host/\(name) is no longer the record that was read; left alone")
             }
+        }
+        if adaCLIVersion.hasSuffix("-dev") { Self.afterFinalReadForTesting?(name) }
+        var entry = stat()
+        guard fstatat(descriptor, name, &entry, AT_SYMLINK_NOFOLLOW) == 0 else {
+            if errno == ENOENT { return }
+            throw Refused("host/\(name) cannot be examined again (\(String(cString: strerror(errno)))); left alone")
+        }
+        guard entry.st_mode & S_IFMT == S_IFREG, FileIdentity(entry) == identity else {
+            throw Refused("host/\(name) is no longer the record that was read; left alone")
         }
         guard unlinkat(descriptor, name, 0) == 0 || errno == ENOENT else {
             throw Refused("host/\(name) cannot be removed (\(String(cString: strerror(errno))))")

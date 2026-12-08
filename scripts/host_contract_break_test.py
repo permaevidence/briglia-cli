@@ -492,6 +492,13 @@ BREAKS = [
     ("HB147 another failure of the pairing session's own attempt sends it to a look at the lock by its path", "TP22", PAIR,
      "                return .storage(failure.description)\n            }\n",
      "                if failure.storage { return .storage(failure.description) }\n            }\n", group("telegram-pair"), False),
+    # Round 11.
+    ("HB148 the restart record's entry is not looked at again after its last read", "HF15", CONTEXT,
+     "        guard entry.st_mode & S_IFMT == S_IFREG, FileIdentity(entry) == identity else {\n",
+     "        guard entry.st_mode & S_IFMT == S_IFREG else {\n", group("units"), False),
+    ("HB149 any open file that is the lock file counts, whatever its name", "HU39", SCAN,
+     "            if URL(fileURLWithPath: path).lastPathComponent == lockName { return true }\n",
+     "            if !path.isEmpty || path.isEmpty { return true }\n", group("units"), False),
     ("HB119 without the app a provider-loss text is changed", "HU30", READINESS,
      '               : "Restart Briglia to set one up (it starts in setup mode: run `briglia menu`)."\n',
      '               : "Restart Briglia to set one up (it starts in setup mode: open the menu)."\n', group("units"), False),

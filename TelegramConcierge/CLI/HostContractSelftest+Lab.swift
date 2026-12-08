@@ -1146,15 +1146,22 @@ enum HostContractSupervisor {
         let otherRoot = URL(fileURLWithPath: HostContractRoles.labTemporary).appendingPathComponent("other-install-\(UUID().uuidString.prefix(8))").path
         let otherMade = mkdir(otherRoot, 0o700) == 0
         let otherMark = mark + "-other"
+        let otherStop = otherRoot + "/stop"
         let otherEnvironment = HostContractLab.childEnvironment(experimental.merging(
-            ["XDG_DATA_HOME": otherRoot + "/d", "XDG_CONFIG_HOME": otherRoot + "/c", HostContractRoles.markKey: otherMark]) { $1 })
+            ["XDG_DATA_HOME": otherRoot + "/d", "XDG_CONFIG_HOME": otherRoot + "/c", HostContractRoles.markKey: otherMark,
+             "BRIGLIA_TEST_SUPERVISOR_STOP_FILE": otherStop]) { $1 })
         let otherShared = AssistantRegistry.Paths(root: MachinePaths.sharedRoot(otherEnvironment))
         try? PrivateStorage.ensureDirectory(otherShared.root, mode: 0o700)
         let seeded = otherMade && (try? AssistantRegistry.write(AssistantRegistry.Document(version: 1, records: []), otherShared)) != nil
         let decoy = HostContractLab.Child([HostContractLab.selfPath, "daemon", "--all", "--extras-only"], environment: otherEnvironment)
         let decoyStarted = seeded && decoy.start() && HostContractLab.waitUntil(30) { decoy.text.contains("Briglia supervisor") }
-        defer { decoy.kill9() }
         let decoyArguments = SupervisorScan.arguments(of: decoy.pid)
+        // This installation's lock file is there (nobody holds it), so the
+        // status looks at the other installation's supervisor and its locks.
+        let localLock = HostContractRoles.supervisorLock.path
+        if !FileManager.default.fileExists(atPath: localLock) {
+            FileManager.default.createFile(atPath: localLock, contents: Data(), attributes: [.posixPermissions: 0o600])
+        }
         let statusWithDecoy = HostStoredState.supervisorRunning()
         log.check("SV9 another installation's supervisor (the same user and program, its data under another XDG_DATA_HOME) is not this installation's: the status says no supervisor runs",
                   decoyStarted && statusWithDecoy.value == false, "\(decoyStarted) \(statusWithDecoy) \(decoy.text.suffix(300))")
@@ -1162,9 +1169,14 @@ enum HostContractSupervisor {
             let tag = mode + (hosted ? "-app" : "")
             let reportURL = URL(fileURLWithPath: shared.path + "-report-\(tag)")
             let stopFile = HostContractRoles.labTemporary + "/stop-\(mark)-\(tag)"
+            // The upgrade's folder for the next program: made here,
+            // exclusively, and removed only by this group.
+            let nextFolder = HostContractRoles.labTemporary + "/next-\(UUID().uuidString.prefix(8))"
+            let nextMade = mode == "upgrade" && mkdir(nextFolder, 0o700) == 0
             var environment = HostContractLab.childEnvironment(experimental.merging(["BRIGLIA_HOST_CONTRACT_REPORT": reportURL.path,
                                                                                      HostContractRoles.markKey: mark,
-                                                                                     "BRIGLIA_TEST_SUPERVISOR_STOP_FILE": stopFile]) { $1 })
+                                                                                     "BRIGLIA_TEST_SUPERVISOR_STOP_FILE": stopFile,
+                                                                                     HostContractRoles.nextFolderKey: nextMade ? nextFolder : ""]) { $1 })
             if hosted {
                 environment[HostContext.hostKey] = "mac-app/1"
                 environment[HostContext.nonceKey] = "sup-nonce-\(tag)"
@@ -1220,20 +1232,21 @@ enum HostContractSupervisor {
             if !stop(members: members, mark: mark, stopFile: stopFile) {
                 log.check("SV0 the lab's supervisor (\(tag)) stops on its stop file with its assistant", false)
             }
-            if target.hasPrefix(HostContractRoles.labTemporary) { try? FileManager.default.removeItem(at: URL(fileURLWithPath: target).deletingLastPathComponent()) }
+            if nextMade { try? FileManager.default.removeItem(atPath: nextFolder) }
             try? FileManager.default.removeItem(at: reportURL)
         }
         log.check("SV10 the lab's clean-ups end only what this run started: the other installation's supervisor, of the same program, started the same way, still runs after every clean-up of the group",
                   decoyStarted && decoy.process.isRunning && SupervisorScan.arguments(of: decoy.pid) == decoyArguments,
                   "\(decoy.process.isRunning) \(decoy.text.suffix(300))")
-        // The other installation's supervisor, ended as a SIGTERM ends it
-        // (through the lab's own handle on its child): nothing of it is left.
-        if decoy.process.isRunning { kill(decoy.pid, SIGTERM) }
-        let decoyEnded = decoy.wait(40) != nil
+        // The other installation's supervisor, ended through its own stop
+        // file (no signal): nothing of it is left. One that does not end is
+        // reported, not signalled.
+        if otherMade { FileManager.default.createFile(atPath: otherStop, contents: Data()) }
+        let decoyEnded = HostContractLab.waitUntil(40) { !decoy.process.isRunning }
         let leftOfDecoy = HostContractRoles.processesCarrying(otherMark)
-        log.check("SV11 the other installation's supervisor ends on SIGTERM and leaves nothing of its own running (its registry is empty: it started no assistant)",
+        log.check("SV11 the other installation's supervisor ends on its stop file and leaves nothing of its own running (its registry is empty: it started no assistant)",
                   decoyStarted && decoyEnded && leftOfDecoy == [], "\(decoyEnded) \(String(describing: leftOfDecoy)) \(decoy.text.suffix(300))")
-        if otherMade { try? FileManager.default.removeItem(atPath: otherRoot) }
+        if otherMade && decoyEnded { try? FileManager.default.removeItem(atPath: otherRoot) }
         HostContractRound6.supervisorLock(log)
     }
 
@@ -1241,39 +1254,19 @@ enum HostContractSupervisor {
     /// file is created (the development seam: it stops its assistants, then
     /// exits, as on a SIGTERM), and the lab waits for both to be gone. No
     /// process is signalled. true: both ended; false: they did not end in
-    /// time (the group then fails, and the last resort below runs).
+    /// time (the group then fails, and what is left is named in the log,
+    /// not signalled).
     private static func stop(members: URL, mark: String, stopFile: String) -> Bool {
         let supervisor = { HostContractRoles.supervisorByArguments(mark: mark) }
         FileManager.default.createFile(atPath: stopFile, contents: Data())
         defer { unlink(stopFile) }
         let ended = HostContractLab.waitUntil(40) { supervisor() == nil && memberPid(members) == nil }
-        if !ended { lastResort(members: members, mark: mark) }
-        _ = HostContractLab.waitUntil(10) {
-            supervisor() == nil && memberPid(members) == nil && ProfileFileLock.probe(HostContractRoles.supervisorLock) == .dead
+        if !ended {
+            print("✖ the lab's supervisor did not stop on its stop file; left running (not signalled): \(String(describing: HostContractRoles.processesCarrying(mark)))")
+            return false
         }
-        return ended
-    }
-
-    /// After a failed stop only (the group has already failed): a SIGKILL to
-    /// a process that still runs this binary with the expected words, still
-    /// carries this run's mark and still has the start time it had when it
-    /// was found, all looked at right before the signal. (A process that is
-    /// not the lab's child cannot be held by a handle on macOS: the instant
-    /// between that look and the signal remains.)
-    private static func lastResort(members: URL, mark: String) {
-        var found: [(pid: Int32, words: [String], started: String)] = []
-        if let pid = HostContractRoles.supervisorByArguments(mark: mark), let started = ProcessIdentity.startTime(pid) {
-            found.append((pid, ["daemon", "--all"], started))
-        }
-        if let pid = memberPid(members), HostContractRoles.carriesMark(pid, mark), let started = ProcessIdentity.startTime(pid) {
-            found.append((pid, ["--profile", extra, "daemon"], started))
-        }
-        for process in found {
-            guard let words = SupervisorScan.arguments(of: process.pid), words.first == HostContractLab.selfPath,
-                  process.words.allSatisfy(words.contains), HostContractRoles.carriesMark(process.pid, mark),
-                  ProcessIdentity.startTime(process.pid) == process.started else { continue }
-            kill(process.pid, SIGKILL)
-        }
+        _ = HostContractLab.waitUntil(10) { ProfileFileLock.probe(HostContractRoles.supervisorLock) == .dead }
+        return true
     }
 }
 
@@ -1343,6 +1336,8 @@ enum HostContractRoles {
 
     /// The variable that marks the processes one run of the lab starts.
     static let markKey = "BRIGLIA_HOST_CONTRACT_RUN"
+    /// The folder (made by the group) where the upgrade's next program goes.
+    static let nextFolderKey = "BRIGLIA_HOST_CONTRACT_NEXT_FOLDER"
 
     /// Whether the process was started with this run's mark.
     static func carriesMark(_ pid: Int32, _ mark: String) -> Bool {
@@ -1515,8 +1510,10 @@ enum HostContractRoles {
             // The next program: this binary at another path, under the same
             // private name, its resources beside it.
             let source = URL(fileURLWithPath: HostContractLab.selfPath).resolvingSymlinksInPath()
-            let next = URL(fileURLWithPath: labTemporary).appendingPathComponent("next-\(UUID().uuidString.prefix(8))", isDirectory: true)
-            guard mkdir(next.path, 0o700) == 0 else { print("✖ the lab could not make its folder for the next program"); Foundation.exit(1) }
+            guard let folder = ProcessInfo.processInfo.environment[nextFolderKey], !folder.isEmpty else {
+                print("✖ the lab gave no folder for the next program"); Foundation.exit(1)
+            }
+            let next = URL(fileURLWithPath: folder, isDirectory: true)
             let linked = next.appendingPathComponent(URL(fileURLWithPath: HostContractLab.selfPath).lastPathComponent)
             if link(source.path, linked.path) != 0 { try? FileManager.default.copyItem(at: source, to: linked) }
             SelftestBundle.linkBeside(linked, source: source)

@@ -233,6 +233,24 @@ enum HostContractRound6 {
         log.check("HF14 the restart record is removed only while it holds the bytes that were read: the same file rewritten in place with a newer record stays",
                   sameFile && rewritten?["reason"] as? String == "stop", "same=\(sameFile) \(String(describing: rewritten))")
 
+        // A newer record renamed over the restart record while its last
+        // read is under way (after that read's descriptor was opened): the
+        // entry is looked at once more before the removal, and it stays.
+        try? JSONSerialization.data(withJSONObject: restartRecord).write(to: HostFiles.exit)
+        HostDir.afterFinalReadForTesting = { name in
+            guard name == HostFiles.exit.lastPathComponent else { return }
+            let beside = HostFiles.directory.appendingPathComponent("newer-during-read")
+            try? JSONSerialization.data(withJSONObject: newerRecord).write(to: beside)
+            _ = rename(beside.path, HostFiles.exit.path)
+        }
+        HostContext.setForTesting(HostContractLab.hostedState(nonce: restartNonce))
+        HostExitRecord.clearReexecAtStart()
+        HostContext.setForTesting(nil)
+        HostDir.afterFinalReadForTesting = nil
+        let duringRead = (try? Data(contentsOf: HostFiles.exit)).flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
+        log.check("HF15 a newer record renamed over the restart record during its last read stays: the entry is looked at once more right before the removal",
+                  duringRead?["reason"] as? String == "stop", "\(String(describing: duringRead))")
+
         // The intent, read by the folder's descriptor: absent with no `host`;
         // not known through a `host` that is a link (never the counter of
         // the folder it points to); read in a plain `host`.
@@ -351,22 +369,42 @@ enum HostContractRound6 {
         log.check("HU38 only the supervisor that holds this installation's lock counts: another installation's supervisor (holding its own lock) does not; with this one's too, yes; one whose open files cannot be read makes the answer not known; with no lock file for this installation, no; when the lock cannot be looked at, not known",
                   elsewhere == false && bothInstallations == true && filesUnknown == nil && noLock == false && lockUnknown == nil,
                   "\(String(describing: elsewhere)) \(String(describing: bothInstallations)) \(String(describing: filesUnknown)) \(String(describing: noLock)) \(String(describing: lockUnknown))")
-        // A file this process holds open, by its identity; one it does not.
-        let heldPath = StoragePaths.dataRoot.deletingLastPathComponent().appendingPathComponent("held-\(UUID().uuidString.prefix(6))").path
-        let otherPath = heldPath + "-not-open"
-        FileManager.default.createFile(atPath: heldPath, contents: Data())
-        FileManager.default.createFile(atPath: otherPath, contents: Data())
-        let heldFD = open(heldPath, O_RDONLY | O_CLOEXEC)
-        var heldInfo = stat(), otherInfo = stat()
-        _ = stat(heldPath, &heldInfo)
-        _ = stat(otherPath, &otherInfo)
-        let holdsIt = SupervisorScan.holds(getpid(), HostDir.FileIdentity(heldInfo))
-        let holdsOther = SupervisorScan.holds(getpid(), HostDir.FileIdentity(otherInfo))
-        if heldFD >= 0 { close(heldFD) }
-        unlink(heldPath)
-        unlink(otherPath)
-        log.check("HU39 which files a process holds open is read without starting anything: this process holds the file it opened, and not one it did not open",
-                  heldFD >= 0 && holdsIt == true && holdsOther == false, "\(String(describing: holdsIt)) \(String(describing: holdsOther))")
+        // Files this process holds open, by their identity, in a folder the
+        // check makes for itself: the lock's name opened, a file of another
+        // name opened (the same file under another name does not count), and
+        // a lock file it does not hold.
+        var template = Array((StoragePaths.dataRoot.deletingLastPathComponent().path + "/hu39-XXXXXX").utf8CString)
+        let folder: String? = template.withUnsafeMutableBufferPointer { buffer in
+            guard let base = buffer.baseAddress, let made = mkdtemp(base) else { return nil }
+            return String(cString: made)
+        }
+        var holdsIt: Bool?, holdsOther: Bool?, holdsOtherName: Bool?
+        var opened = false
+        if let folder {
+            let heldPath = folder + "/" + SupervisorScan.lockName
+            let otherPath = folder + "/other/" + SupervisorScan.lockName
+            let logPath = folder + "/supervisor.log"
+            try? FileManager.default.createDirectory(atPath: folder + "/other", withIntermediateDirectories: false)
+            FileManager.default.createFile(atPath: heldPath, contents: Data())
+            FileManager.default.createFile(atPath: otherPath, contents: Data())
+            FileManager.default.createFile(atPath: logPath, contents: Data())
+            let heldFD = open(heldPath, O_RDONLY | O_CLOEXEC)
+            let logFD = open(logPath, O_RDONLY | O_CLOEXEC)
+            opened = heldFD >= 0 && logFD >= 0
+            var heldInfo = stat(), otherInfo = stat(), logInfo = stat()
+            _ = stat(heldPath, &heldInfo)
+            _ = stat(otherPath, &otherInfo)
+            _ = stat(logPath, &logInfo)
+            holdsIt = SupervisorScan.holds(getpid(), HostDir.FileIdentity(heldInfo))
+            holdsOther = SupervisorScan.holds(getpid(), HostDir.FileIdentity(otherInfo))
+            holdsOtherName = SupervisorScan.holds(getpid(), HostDir.FileIdentity(logInfo))
+            if heldFD >= 0 { close(heldFD) }
+            if logFD >= 0 { close(logFD) }
+            try? FileManager.default.removeItem(atPath: folder)
+        }
+        log.check("HU39 which files a process holds open is read without starting anything: this process holds the lock file it opened, not a lock file it did not open, and a file it holds under another name (as a supervisor holds its log) does not count",
+                  opened && holdsIt == true && holdsOther == false && holdsOtherName == false,
+                  "\(String(describing: holdsIt)) \(String(describing: holdsOther)) \(String(describing: holdsOtherName))")
     }
 
     private static func entry(_ log: HostCheckLog) {
