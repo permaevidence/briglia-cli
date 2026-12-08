@@ -1,0 +1,83 @@
+import Foundation
+#if canImport(Glibc)
+import Glibc
+#else
+import Darwin
+#endif
+
+/// Why a hosted Briglia ended: `<data root>/host/exit.json`, written on
+/// every exit the process controls and flushed before the process ends. The
+/// host reads it once the process is gone; no record then means a crash.
+///
+/// `reexec` is the one record written by a process that goes on living: it
+/// is written just before the in-place `execv` of `/restart` or `/upgrade`
+/// and removed by the new image as its first act. Found with the process
+/// gone, it says the restart was interrupted (the `execv` failed, or the new
+/// image died before it had started; the record cannot tell which).
+///
+/// A Briglia that is not hosted writes nothing here.
+enum HostExitRecord {
+    enum Reason: String, CaseIterable {
+        case stop
+        case handover
+        case signal
+        case pairingWait = "pairing_wait"
+        case leaseHeld = "lease_held"
+        case startFailed = "start_failed"
+        case reexec
+    }
+
+    /// Selftests only: writes made (reason), in order.
+    nonisolated(unsafe) static var writtenForTesting: [String] = []
+
+    static func payload(reason: Reason, requestID: String?, intentCounter: Int?, detail: String?,
+                        nonce: String, instanceID: String, image: Int, now: Int) -> [String: Any] {
+        var out: [String: Any] = [
+            "schema": 1, "nonce": nonce, "instance_id": instanceID, "image": image,
+            "reason": reason.rawValue, "version": adaCLIVersion, "at": now,
+        ]
+        if let requestID { out["request_id"] = requestID }
+        if let intentCounter { out["intent_counter"] = intentCounter }
+        if let detail { out["detail"] = String(detail.prefix(300)) }
+        return out
+    }
+
+    /// Writes the record (hosted only). Best effort and never throws: an
+    /// exit is not held back by a record that cannot be written; the host
+    /// then reads the exit as a crash, which is the safe reading.
+    @discardableResult
+    static func write(_ reason: Reason, requestID: String? = nil, intentCounter: Int? = nil, detail: String? = nil) -> Bool {
+        guard HostContext.isHosted, let nonce = HostContext.nonce else { return false }
+        let counter = intentCounter ?? HostIntent.counter
+        let object = payload(reason: reason, requestID: requestID, intentCounter: counter, detail: detail, nonce: nonce,
+                             instanceID: HostContext.instanceID, image: HostContext.image, now: Int(Date().timeIntervalSince1970))
+        guard (try? HostFiles.ensureDirectory()) != nil,
+              let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
+              (try? PrivateStorage.writeAtomically(data, to: HostFiles.exit, mode: 0o600)) != nil else { return false }
+        writtenForTesting.append(reason.rawValue)
+        return true
+    }
+
+    /// The new image's first act: a `reexec` record of this launch is the
+    /// previous image's, and the restart it announced has happened. Any
+    /// other record there belongs to an earlier life and is left for the
+    /// host (which ignores a record of another nonce).
+    static func clearReexecAtStart() {
+        guard HostContext.isHosted, let nonce = HostContext.nonce,
+              case .value(let data) = HostFiles.read(HostFiles.exit),
+              let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              object["reason"] as? String == Reason.reexec.rawValue, object["nonce"] as? String == nonce else { return }
+        unlink(HostFiles.exit.path)
+        try? PrivateStorage.fsyncDirectory(HostFiles.directory.path)
+    }
+}
+
+/// Development builds only: makes the in-place `execv` fail, for the test of
+/// an interrupted restart. Inert in a release build.
+enum HostReexecSeam {
+    static let failKey = "BRIGLIA_TEST_HOST_REEXEC_FAIL"
+    static func path(_ real: String) -> String {
+        guard RuntimeSeams.isDev, ProcessInfo.processInfo.environment[failKey] == "1" else { return real }
+        return real + ".absent"
+    }
+}

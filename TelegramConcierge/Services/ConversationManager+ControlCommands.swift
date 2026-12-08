@@ -191,6 +191,12 @@ extension ConversationManager {
         let isCommand = token.hasPrefix("/")
         // Parked for an update (§6.4, Codex stage-2 R2): terminal/app commands
         // reach this without the poll loop; only read-only /status runs.
+        // A quit was accepted (host contract): this process is closing.
+        // No command runs any more, and above all no in-place restart.
+        if HostQuit.shared.accepted, isCommand, token != "/status" {
+            try? await sendText(HostQuit.closingText)
+            return true
+        }
         if admissionPaused, isCommand, token != "/status", !(token == "/upgrade" && upgradeCoordinatorTask != nil) {
             try? await sendText(Self.updatingRefusal)
             return true

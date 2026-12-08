@@ -70,7 +70,7 @@ struct AdaCLI: AsyncParsableCommand {
                       AdaService.self, Trigger.self, MediaSelftest.self, BundleCheck.self,
                       ToolchainCommand.self, ToolchainPrefixSelftest.self,
                       PhoneLinkBuildProbe.self, PhoneLinkSelftest.self, PhoneTransportSelftest.self, PhoneChannelSelftest.self, PhoneSimCommand.self, PhoneRelayCommand.self, PhoneCommand.self,
-                      SetsidExec.self, GateExec.self, TTYHandoffSelftest.self, GateTTYSelftest.self, BashPipelineSelftest.self, BashFloodSelftest.self,
+                      SetsidExec.self, GateExec.self, DetachSpawn.self, HostContractSelftest.self, TTYHandoffSelftest.self, GateTTYSelftest.self, BashPipelineSelftest.self, BashFloodSelftest.self,
                       BashGoldenSelftest.self, BashJobsSelftest.self, AmbientStatusSelftest.self, CacheBoundarySelftest.self,
                       TriggerSelftest.self, WatcherTriageSelftest.self, LaneSelftest.self,
                       AffinitySelftest.self, ChatWireSelftest.self, ChatAdapterSelftest.self, ChatRetrySelftest.self, PolishSelftest.self, SetupModeSelftest.self, ResponsesSelftest.self, ResponsesCacheSelftest.self, SubscriptionSelftest.self, RefreshSettleSelftest.self, SIWCSelftest.self,
@@ -627,6 +627,7 @@ struct Chat: AsyncParsableCommand {
         AdaCLI.prepareIO()
         try IdentityMigration.gateMutatingEntry()
         IdentityMigration.warnLegacyEnvironment()
+        HostContext.adopt(headless: false)
         let session = await TerminalSession(sweepLeftoversAtEntry: true)
         try await session.runChat()
     }
@@ -663,6 +664,11 @@ struct Daemon: AsyncParsableCommand {
         }
         SupervisedLog.redirectIfSupervised()
         AdaCLI.prepareIO()
+        // Host contract: who started this daemon, and (after an in-place
+        // restart) which instance and image it is. The previous image's
+        // restart record goes first of all.
+        HostContext.adopt(headless: true)
+        HostExitRecord.clearReexecAtStart()
         try IdentityMigration.gateMutatingEntry()
         IdentityMigration.warnLegacyEnvironment()
         let session = await TerminalSession(sweepLeftoversAtEntry: true)

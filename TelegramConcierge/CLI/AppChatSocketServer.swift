@@ -666,6 +666,18 @@ final class AppChatSocketServer {
                 client.send(event)
             }
 
+        // The host contract: who this Briglia is and what it is doing
+        // (read-only), and ending it on request. `quit` and `quit_cancel`
+        // are decided here in one step, without a suspension (HostQuit).
+        case "host_status":
+            var event = HostStatus.reply(manager: manager)
+            event["type"] = "host_status_result"
+            if let ref { event["ref"] = ref }
+            client.send(event)
+
+        case "quit", "quit_cancel":
+            HostQuit.shared.handle(type: type, object: object, ref: ref, manager: manager, client: client)
+
         case "ping":
             var event: [String: Any] = ["type": "pong"]
             if let ref { event["ref"] = ref }

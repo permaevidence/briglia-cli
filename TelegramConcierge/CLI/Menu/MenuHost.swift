@@ -27,7 +27,18 @@ final class MenuHost {
     static let busyAnswer: [String: Any] = ["ok": false, "error": ["code": "agent_busy",
         "message": "Briglia is busy with a message right now. Try again when it has answered."] as [String: Any]]
 
+    /// The hosted Stop of the manager this hub serves (set with the hub).
+    nonisolated(unsafe) static var hostedStop: (@MainActor () -> Void)?
+
     private init(manager: ConversationManager) async throws {
+        Self.hostedStop = { [weak manager] in
+            guard let manager else { return }
+            if HostQuit.shared.stopPill(on: .live(manager)) {
+                HostQuit.shared.carryOut(manager: manager) {}
+            } else if !HostQuit.shared.accepted {
+                print("✖ Stop could not be recorded on disk, so Briglia keeps running. Check the disk, then press Stop again.")
+            }
+        }
         guard let directory = QuickSetupPreflight.pageDirectory(),
               ["menu.html", "menu.js", "menu.css"].allSatisfy({ FileManager.default.fileExists(atPath: directory.appendingPathComponent($0).path) }) else {
             throw BrowserSettingsWorkflow.Invalid(text: "The menu page is missing from this installation. Reinstall Briglia.")
@@ -159,6 +170,14 @@ final class MenuHost {
     /// (systemd ends this process); a terminal Briglia shuts down gracefully
     /// through its own SIGTERM path.
     nonisolated static func stopRunningBriglia(mode: String) {
+        // Under a host (host contract): Stop writes the durable intent
+        // first, then ends this process with its exit record. A stop that
+        // cannot be recorded is not carried out: the host would only start
+        // Briglia again.
+        if HostContext.isHosted, let stop = hostedStop {
+            Task { @MainActor in stop() }
+            return
+        }
         #if os(Linux)
         if mode == "service" {
             Thread.detachNewThread {

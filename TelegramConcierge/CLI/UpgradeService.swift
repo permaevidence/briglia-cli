@@ -579,6 +579,17 @@ enum UpgradeService {
         // RestartArgv: the process's own argv, except for a chat promoted
         // from the menu / quick setup, which restarts as `briglia chat`.
         let restartArguments = RestartArgv.current
+        // Host contract: an accepted quit is never followed by an in-place
+        // restart. The commands refuse first; this is the last line for a
+        // restart that was already on its way (a coordinated update).
+        if HostQuit.refusesReexec {
+            AppChatSocketServer.shared.stop()
+            TerminalSession.shutdownChildProcesses()
+            TerminalSession.releaseLeaseForShutdown()
+            HostExitPlan.writeFinalRecord()
+            fflush(stdout)
+            exit(0)
+        }
         if adaCLIVersion.hasSuffix("-dev"), let intercept = restartInterceptForTesting {
             restartArgumentsForTesting = restartArguments
             intercept()
@@ -595,7 +606,13 @@ enum UpgradeService {
         fflush(stderr)
         var argv: [UnsafeMutablePointer<CChar>?] = restartArguments.map { strdup($0) }
         argv.append(nil)
-        execv(executableURL.path, argv)
+        // Host contract: the new image is the same instance, one image on;
+        // a hosted daemon records the restart, and the new image removes
+        // the record as its first act (found with the process gone, it
+        // says the restart was interrupted).
+        HostContext.prepareForReexec()
+        HostExitRecord.write(.reexec)
+        execv(HostReexecSeam.path(executableURL.path), argv)
         // Only reached when exec itself failed — the swapped binary exists
         // (bundle-check passed), so this is exotic. Exit loudly; the marker
         // stays for the user's manual relaunch to announce.

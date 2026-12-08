@@ -91,6 +91,9 @@ final class TerminalSession {
     }()
 
     private func start(headless: Bool, adopting adopted: InstanceLease?) async throws {
+        // Host contract (idempotent: the entry commands already did it; the
+        // menu's Start reaches this without them).
+        HostContext.adopt(headless: headless)
         if let adopted {
             precondition(adopted.held, "adopted lease must be held")
             lease = adopted
@@ -113,9 +116,11 @@ final class TerminalSession {
                 // (the supervisor retries without counting a failure).
                 if InstanceLease.holderLabel() == "menu-pairing" {
                     print("· Briglia stays off while the menu connects Telegram; it starts when that step is finished.")
+                    HostExitRecord.write(.pairingWait)
                     throw ExitCode(75)
                 }
                 print("✖ \(conflict)")
+                HostExitRecord.write(.leaseHeld)
                 throw ExitCode(1)
             }
         }
@@ -124,13 +129,14 @@ final class TerminalSession {
         // add`): enroll before anything touches state (Codex stage-2 R1).
         MemberEntry.enrollLateIfNeeded(kind: headless ? "daemon" : "chat")
         installSignalHandlers()
-        KeepAwake.holdForProcessLifetime(reason: "Briglia is running")
+        KeepAwake.follow(reason: "Briglia is running")
         // Both roots must be usable directories before anything writes;
         // a root that exists as something else is a hard startup error.
         do {
             try StoragePaths.ensureRootsChecked()
         } catch {
             print("✖ storage roots: \(error)")
+            HostExitRecord.write(.startFailed, detail: "storage roots")
             throw ExitCode(1)
         }
         // Private-by-default storage: every start strips group/other bits
@@ -144,6 +150,10 @@ final class TerminalSession {
             if !sweep.errors.isEmpty { line += " — \(sweep.errors.count) could not be changed: \(sweep.errors.prefix(3).joined(separator: "; "))" }
             print(line)
         }
+        // Host contract: the tool folders this start inherited, for a
+        // managing program that takes this assistant over later (never
+        // written by a start under a host).
+        LastPath.recordAtStart()
         LandingZone.bootstrap()
         ProjectsZipAutoExtractor.shared.start()
 
@@ -158,6 +168,7 @@ final class TerminalSession {
         if let error = manager.error {
             print("✖ \(error)")
             print("  Run `briglia menu` (or `briglia setup`) to configure Briglia, then try again.")
+            HostExitRecord.write(.startFailed, detail: error)
             throw ExitCode(1)
         }
 
@@ -589,6 +600,9 @@ final class TerminalSession {
             AppChatSocketServer.shared.stop()
             TerminalSession.shutdownChildProcesses()
             TerminalSession.releaseLeaseForShutdown()
+            // Host contract: why this process ended (an accepted quit's
+            // record, else `signal`), flushed before the end.
+            HostExitPlan.writeFinalRecord()
             exit(0)
         }, forceExit: {
             // Keep the lease until process teardown kills every in-process
@@ -596,8 +610,11 @@ final class TerminalSession {
             // Second Ctrl-C: the user wants out now — signals go out
             // immediately either way, only the wait is shortened.
             TerminalSession.shutdownChildProcesses(budgetSeconds: 3)
+            HostExitPlan.writeFinalRecord()
             exit(130)
         })
+        // An accepted `quit` (host contract) takes the same graceful path.
+        HostQuit.shutdownHandler = { shutdown.requestGraceful() }
         for sig in [SIGINT, SIGTERM] {
             signal(sig, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
@@ -726,6 +743,12 @@ final class ShutdownSignalCoordinator {
             finished = true; deadline?.cancel(); deadline = nil
             gracefulExit()
         }
+    }
+    /// The graceful request of an accepted `quit`: never the second press
+    /// that forces (a shutdown already on its way just goes on).
+    func requestGraceful() {
+        guard !requested else { return }
+        request()
     }
     private func force() {
         guard !finished else { return }

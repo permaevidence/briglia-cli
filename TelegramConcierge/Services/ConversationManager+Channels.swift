@@ -423,6 +423,7 @@ extension ConversationManager {
         }
 
         // The composer bypasses the poll loop, so it needs its own restore gate.
+        if HostQuit.shared.accepted { return .refused(HostQuit.closingText) }
         guard !admissionPaused else { return .refused(Self.updatingRefusal) }
         guard !isRestoringMind else {
             return .refused(browserSettingsMutation ? "browser settings are being updated — try again in a moment" : "memory restore in progress — try again in a moment")
