@@ -801,31 +801,42 @@ actor AgentMailService {
     /// human-readable failure. On success also reports the discovered inbox
     /// addresses through `inboxes`.
     static func probeKey(_ key: String) async -> (failure: String?, inboxes: [String]) {
+        let result = await probeKeyClassified(key)
+        return (result.failure, result.inboxes)
+    }
+
+    /// `probeKey` with the kind of failure as data, so a caller can tell a
+    /// key AgentMail refuses from an AgentMail that could not be reached:
+    /// `refused` (HTTP 401 or 403), `http_error` (any other status),
+    /// `unreachable` (no answer), `no_inboxes`, `unexpected_response`,
+    /// `internal`. nil with no failure.
+    static func probeKeyClassified(_ key: String) async -> (failure: String?, code: String?, inboxes: [String]) {
         guard let url = URL(string: apiBase + "/inboxes?limit=5") else {
-            return ("internal error: malformed probe URL", [])
+            return ("internal error: malformed probe URL", "internal", [])
         }
         var request = URLRequest(url: url)
         request.timeoutInterval = 30
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse else { return ("no HTTP response", []) }
+            guard let http = response as? HTTPURLResponse else { return ("no HTTP response", "unreachable", []) }
             guard http.statusCode == 200 else {
                 let body = String(data: data, encoding: .utf8)?
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                     .prefix(140) ?? ""
-                return ("AgentMail returned HTTP \(http.statusCode)\(body.isEmpty ? "" : " — \(body)")", [])
+                return ("AgentMail returned HTTP \(http.statusCode)\(body.isEmpty ? "" : " — \(body)")",
+                        http.statusCode == 401 || http.statusCode == 403 ? "refused" : "http_error", [])
             }
             guard let decoded = try? snakeDecoder().decode(InboxesResponse.self, from: data) else {
-                return ("unexpected /inboxes response shape", [])
+                return ("unexpected /inboxes response shape", "unexpected_response", [])
             }
             let ids = decoded.inboxes.map { $0.inboxId }
             guard !ids.isEmpty else {
-                return ("key is valid but has no inboxes — create one at agentmail.to first", [])
+                return ("key is valid but has no inboxes — create one at agentmail.to first", "no_inboxes", [])
             }
-            return (nil, ids)
+            return (nil, nil, ids)
         } catch {
-            return ("AgentMail unreachable: \(error.localizedDescription)", [])
+            return ("AgentMail unreachable: \(error.localizedDescription)", "unreachable", [])
         }
     }
 }

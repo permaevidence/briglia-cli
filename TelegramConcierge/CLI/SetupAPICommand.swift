@@ -65,6 +65,15 @@ struct SetupAPI: AsyncParsableCommand {
         switch verb {
         case "status":
             respond(await SetupAPICore.status())
+        // Host contract: stored facts for a managing program, strictly
+        // read-only (HostDiscover); and the Telegram pairing session, a
+        // dialogue of JSON lines on stdin and stdout (TelegramPairSession).
+        case "discover":
+            respond(HostDiscover.reply())
+        case "telegram-pair":
+            let code = await TelegramPairSession.runOverStandardStreams(output: realStdout)
+            fflush(stdout)
+            Foundation.exit(code)
         case "migrate":
             // Optional request object ({"rollback": true}); an empty stdin
             // means a forward migration/recovery.
@@ -508,8 +517,11 @@ enum SetupAPICore {
                 return payload
             case "agentmail":
                 let key = try require("api_key")
-                let (failure, inboxes) = await AgentMailService.probeKey(key)
+                // `reason_code` (additive): the kind of failure as data, so a
+                // caller can tell a refused key from an unreachable service.
+                let (failure, code, inboxes) = await AgentMailService.probeKeyClassified(key)
                 var payload = verdict(failure)
+                if let code { payload["reason_code"] = code }
                 if failure == nil { payload["inboxes"] = inboxes }
                 return payload
             default:
@@ -722,6 +734,20 @@ enum SetupAPICore {
                     throw APIError(code: "invalid_value", message: "phone_app.enabled must be true, false or \"default\"")
                 }
                 applied.append("phone_app")
+            }
+            if let section = request["keep_awake"] as? [String: Any] {
+                // Only `enabled` (true|false|"default"); on when absent.
+                guard let value = section["enabled"] else {
+                    throw APIError(code: "invalid_value", message: "keep_awake section supports {enabled: true|false|\"default\"}")
+                }
+                if let flag = value as? Bool {
+                    try KeychainHelper.save(key: KeychainHelper.keepAwakeEnabledKey, value: flag ? "true" : "false")
+                } else if let text = value as? String, text == "default" {
+                    try KeychainHelper.delete(key: KeychainHelper.keepAwakeEnabledKey)
+                } else {
+                    throw APIError(code: "invalid_value", message: "keep_awake.enabled must be true, false or \"default\"")
+                }
+                applied.append("keep_awake")
             }
             if let backend = request["web_search_backend"] {
                 guard let raw = nonEmptyString(backend),
@@ -1369,6 +1395,7 @@ enum SetupAPICore {
                     try KeychainHelper.saveBatch([
                         KeychainHelper.telegramBotTokenKey: String?.none,
                         KeychainHelper.telegramChatIdKey: String?.none,
+                        KeychainHelper.telegramPairOperationKey: String?.none,
                     ])
                 }
             } catch { throw identityRefused(error) }
@@ -1396,12 +1423,25 @@ enum SetupAPICore {
            AssistantRegistry.normalize(.bot, current ?? "") != AssistantRegistry.normalize(.bot, token) {
             throw APIError(code: "use_switchbot", message: liveBotChangeMessage)
         }
+        // A pairing session's receipt (host contract): the operation id
+        // goes into the SAME batch as the bot and the chat, so "this
+        // attempt paired" is on disk exactly when the pairing is. A pairing
+        // saved any other way clears an older receipt in that batch.
+        var batch: [String: String?] = [
+            KeychainHelper.telegramBotTokenKey: token,
+            KeychainHelper.telegramChatIdKey: chatId,
+        ]
+        if let operation = section["operation"] as? String {
+            guard TelegramPairSession.validOperation(operation) else {
+                throw APIError(code: "invalid_value", message: "telegram.operation must be 1–128 letters, digits, '-' or '_'")
+            }
+            batch[KeychainHelper.telegramPairOperationKey] = operation
+        } else if KeychainHelper.load(key: KeychainHelper.telegramPairOperationKey) != nil {
+            batch[KeychainHelper.telegramPairOperationKey] = String?.none
+        }
         do {
             try IdentityChange.apply(kind: .bot, rawValue: token) {
-                try KeychainHelper.saveBatch([
-                    KeychainHelper.telegramBotTokenKey: token,
-                    KeychainHelper.telegramChatIdKey: chatId,
-                ])
+                try KeychainHelper.saveBatch(batch)
             }
         } catch { throw identityRefused(error) }
     }
