@@ -172,13 +172,18 @@ enum HostContractDiscover {
     }
 
     private static func seededInstall(_ log: HostCheckLog) {
-        // A registry, and a supervisor's lock held by this process.
+        // A registry, and a supervisor for other assistants that runs (this
+        // binary, started as the assistants page starts it).
         let paths = AssistantRegistry.Paths.live
         try? PrivateStorage.ensureDirectory(paths.root, mode: 0o700)
         let document = AssistantRegistry.Document(version: 1, records: [AssistantRegistry.newRecord(name: AssistantProfile.defaultName, displayName: "Nora")])
         try? PrivateStorage.writeAtomically((try? JSONEncoder().encode(document)) ?? Data(), to: paths.registry, mode: 0o600)
-        guard case .acquired(let supervisor) = ProfileFileLock.take(paths.root.appendingPathComponent("supervisor.lock")) else {
-            return log.check("DI4 the lab holds a supervisor's lock", false)
+        let supervisor = HostContractLab.Child([HostContractLab.selfPath, "daemon", "--all", "--extras-only"],
+                                               environment: HostContractLab.childEnvironment([AssistantProfile.experimentalKey: "1"]))
+        _ = supervisor.start()
+        defer { supervisor.kill9() }
+        guard HostContractLab.waitUntil(30, { HostContractRoles.labSupervisor() != nil }) else {
+            return log.check("DI4 the lab runs a supervisor", false, supervisor.text)
         }
         let roots = HostContractLab.roots + [paths.root.path]
         let before = HostContractLab.treeFingerprint(roots)
@@ -190,7 +195,7 @@ enum HostContractDiscover {
                   && o["phones_paired"] as? Int == 2 && o["phone_switch_saved"] as? Bool == false && o["keep_awake"] as? Bool == false
                   && o["telegram_pair_operation"] as? String == "op-7", run.text)
         let assistants = o["assistants"] as? [String: Any] ?? [:]
-        log.check("DI5 an assistants registry and a held supervisor lock are reported",
+        log.check("DI5 an assistants registry and a running supervisor are reported (the supervisor from the process table)",
                   assistants["registry"] as? Bool == true && assistants["supervisor"] as? Bool == true, "\(assistants)")
         let display = o["display"] as? [String: Any] ?? [:]
         log.check("DI6 the display block: the assistant's name, the provider and model in the menu's words, the bot's handle, the phones' names",
@@ -224,8 +229,11 @@ enum HostContractDiscover {
         let inProcess = HostDiscover.reply()
         log.check("DI10 no program is run to answer (no child started, none collected)",
                   childFaults() == faults && liveChildren() == children && inProcess["phones_paired"] as? Int == 2)
-        supervisor.release()
-        log.check("DI11 a lock nobody holds is no supervisor", (HostDiscover.reply()["assistants"] as? [String: Any])?["supervisor"] as? Bool == false)
+        supervisor.kill9()
+        _ = supervisor.wait(10)
+        log.check("DI11 once that supervisor has ended, none is reported (its lock file stays, and is not looked at)",
+                  (HostDiscover.reply()["assistants"] as? [String: Any])?["supervisor"] as? Bool == false
+                  && FileManager.default.fileExists(atPath: paths.root.appendingPathComponent("supervisor.lock").path))
 
         // A store that names its provider only as older versions did.
         try? KeychainHelper.saveBatch([ProviderProfiles.activeProfileKey: String?.none, KeychainHelper.llmProviderKey: "openrouter"])
@@ -312,8 +320,8 @@ enum HostContractDiscover {
             chmod(shared, 0o000)
             let a = HostDiscover.reply()["assistants"] as? [String: Any] ?? [:]
             chmod(shared, 0o700)
-            log.check("DN2 a registry and a lock that cannot be examined are not known, never false",
-                      a["registry"] as? String == nk && a["supervisor"] as? String == nk, "\(a)")
+            log.check("DN2 a registry that cannot be examined is not known, never false; whether a supervisor runs is read from the process table, not from that folder",
+                      a["registry"] as? String == nk && a["supervisor"] is Bool, "\(a)")
         }
 
         // The settings store.

@@ -305,6 +305,43 @@ enum HostContractPairing {
                   carried["ok"] as? Bool == true && afterCarried is NSNull && odd["ok"] as? Bool == true
                   && stored(KeychainHelper.telegramChatIdKey) == "8" && receipt is NSNull,
                   "\(carried) \(String(describing: afterCarried)) \(odd)")
+        linkedLock(log)
+    }
+
+    /// The session's lease, as the real child takes it, when the instance
+    /// lock file is a link to a user's file, or that file under a second
+    /// name: refused, the file keeps its contents.
+    @MainActor
+    private static func linkedLock(_ log: HostCheckLog) {
+        let fm = FileManager.default
+        let lockPath = InstanceLease.lockURL.path
+        let base = StoragePaths.dataRoot.deletingLastPathComponent().appendingPathComponent("users-lock-\(UUID().uuidString.prefix(6))").path
+        try? fm.createDirectory(atPath: base, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(atPath: base) }
+        let userFile = base + "/notes.txt"
+        try? Data("keep".utf8).write(to: URL(fileURLWithPath: userFile))
+        let saved = try? Data(contentsOf: URL(fileURLWithPath: lockPath))
+        func attempt() -> TelegramPairSession.Lease {
+            let seams = TelegramPairSession.Seams.live()
+            let lease = seams.leaseBegin()
+            seams.leaseEnd()
+            return lease
+        }
+        unlink(lockPath)
+        symlink(userFile, lockPath)
+        let viaLink = attempt()
+        unlink(lockPath)
+        let hardLinked = link(userFile, lockPath) == 0
+        let viaSecondName = attempt()
+        unlink(lockPath)
+        if let saved { try? saved.write(to: URL(fileURLWithPath: lockPath)) }
+        let plain = attempt()
+        func refused(_ lease: TelegramPairSession.Lease) -> Bool { if case .storage = lease { return true }; return false }
+        func held(_ lease: TelegramPairSession.Lease) -> Bool { if case .held = lease { return true }; return false }
+        log.check("TP18 the pairing session takes its lease only on a plain lock file of its own: a link to a user's file, or that file under a second name, is refused (storage) and the file keeps its contents; a plain lock file is taken as before",
+                  refused(viaLink) && hardLinked && refused(viaSecondName) && held(plain)
+                  && (try? String(contentsOfFile: userFile, encoding: .utf8)) == "keep",
+                  "\(viaLink) \(viaSecondName) \(plain)")
     }
 
     /// The real child, with the development stand-in for Telegram.
@@ -738,7 +775,6 @@ enum HostContractDaemon {
         leasesWithoutHost(log)
         signalWithSlowReader(log)
         forcedEnd(log)
-        HostContractRound6.hardStop(log)
     }
 
     /// Without a host, a plain SIGTERM while the caller of a settings save
@@ -992,7 +1028,8 @@ enum HostContractSupervisor {
         let shared = AssistantRegistry.Paths.live.root
         for (mode, label) in [("legacy", "started as a direct child and not spared (the fault, reproduced)"),
                               ("direct-spared", "started as a direct child but holding the supervisor's lock (the second line)"),
-                              ("independent", "started independent (the correction)")] {
+                              ("independent", "started independent (the correction)"),
+                              ("shared-group", "started into the process group of a leftover of the old image")] {
             let environment = HostContractLab.childEnvironment([AssistantProfile.experimentalKey: "1", HostContext.hostKey: "mac-app/1",
                                                                 HostContext.nonceKey: "sup-nonce", "BRIGLIA_HOST_CONTRACT_REPORT": shared.path + "-report-\(mode)"])
             let result = HostContractLab.run([HostContractLab.selfPath, "__host-contract-selftest", "--role", "assistant", mode],
@@ -1011,6 +1048,10 @@ enum HostContractSupervisor {
                 log.check("SV2 \(label): the clean-up leaves it running, known by what it was started with (its lock says nothing about who holds it, as with a supervisor of the released version)",
                           pid > 1 && aliveAfter == true && parent != 1 && !spared.isEmpty && report["lock_empty"] as? Bool == true,
                           "\(report)\n\(result.output.suffix(500))")
+            case "shared-group":
+                log.check("SV7 \(label): the leftover is ended by a signal of its own, the group it shares with the supervisor is not signalled, and the supervisor keeps running",
+                          pid > 1 && aliveAfter == true && report["leftover_alive_after"] as? Bool == false && !spared.isEmpty
+                          && report["same_group"] as? Bool == true, "\(report)\n\(result.output.suffix(500))")
             default:
                 log.check("SV3 \(label): the stand-in reached its exec and ran the clean-up; the supervisor's parent is not the assistant, and it survives (the path of /restart and /upgrade)",
                           pid > 1 && report["same_process"] as? Bool == true && aliveAfter == true && parent != report["assistant"] as? Int && parent != nil,
@@ -1049,6 +1090,34 @@ enum HostContractRoles {
     static var reportPath: String { ProcessInfo.processInfo.environment["BRIGLIA_HOST_CONTRACT_REPORT"] ?? "/dev/null" }
 
     static var supervisorLock: URL { AssistantRegistry.Paths.live.root.appendingPathComponent("supervisor.lock") }
+
+    /// Starts `argv` (the program by its absolute path first) in the process
+    /// group `group` (0: a new group led by the child), with `environment`.
+    static func spawnInGroup(_ argv: [String], group: pid_t, environment: [String: String]) -> pid_t? {
+        #if os(Linux)
+        var attr = posix_spawnattr_t()
+        #else
+        var attr: posix_spawnattr_t? = nil
+        #endif
+        posix_spawnattr_init(&attr)
+        defer { posix_spawnattr_destroy(&attr) }
+        var defaultSignals = sigset_t()
+        sigfillset(&defaultSignals)
+        posix_spawnattr_setsigdefault(&attr, &defaultSignals)
+        var emptyMask = sigset_t()
+        sigemptyset(&emptyMask)
+        posix_spawnattr_setsigmask(&attr, &emptyMask)
+        posix_spawnattr_setpgroup(&attr, group)
+        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP) | Int16(POSIX_SPAWN_SETSIGDEF) | Int16(POSIX_SPAWN_SETSIGMASK))
+        var cargs: [UnsafeMutablePointer<CChar>?] = argv.map { strdup($0) }
+        cargs.append(nil)
+        var cenv: [UnsafeMutablePointer<CChar>?] = environment.map { strdup("\($0.key)=\($0.value)") }
+        cenv.append(nil)
+        defer { for pointer in cargs { free(pointer) }; for pointer in cenv { free(pointer) } }
+        var pid: pid_t = 0
+        guard posix_spawn(&pid, argv[0], nil, &attr, cargs, cenv) == 0 else { return nil }
+        return pid
+    }
 
     /// The lab's supervisor, once it holds its lock: the process that runs
     /// this binary as `daemon --all` (not the trampoline above it, if that
@@ -1106,7 +1175,18 @@ enum HostContractRoles {
         AssistantControl.executableOverride = HostContractLab.selfPath
         let paths = AssistantRegistry.Paths.live
         try? PrivateStorage.ensureDirectory(paths.root, mode: 0o700)
-        if mode == "independent" {
+        var leftover: Int32 = 0
+        if mode == "shared-group" {
+            // A leftover of the old image leads a process group of its own;
+            // the supervisor is started into that same group.
+            var environment = ProcessInfo.processInfo.environment
+            environment[AssistantProfile.experimentalKey] = "1"
+            guard let sleeper = spawnInGroup(["/bin/sleep", "120"], group: 0, environment: environment),
+                  spawnInGroup([HostContractLab.selfPath, "daemon", "--all", "--extras-only"], group: sleeper, environment: environment) != nil else {
+                print("✖ the lab could not start the two processes"); Foundation.exit(1)
+            }
+            leftover = sleeper
+        } else if mode == "independent" {
             // On a thread of its own: a start that does not return (it waits
             // on a supervisor that stayed its child) must still let this
             // stand-in reach its exec, so the clean-up's verdict is on record.
@@ -1134,7 +1214,7 @@ enum HostContractRoles {
         }
         guard supervisor > 1 else { print("✖ no supervisor took its lock"); Foundation.exit(1) }
         HostContext.prepareForReexec()
-        let argv = [HostContractLab.selfPath, "__host-contract-selftest", "--role", "after-exec", mode, "\(supervisor)", "\(getpid())"]
+        let argv = [HostContractLab.selfPath, "__host-contract-selftest", "--role", "after-exec", mode, "\(supervisor)", "\(getpid())", "\(leftover)"]
         var cargs: [UnsafeMutablePointer<CChar>?] = argv.map { strdup($0) }
         cargs.append(nil)
         execv(HostContractLab.selfPath, cargs)
@@ -1144,19 +1224,25 @@ enum HostContractRoles {
     /// The new image: what `TerminalSession` runs first after an in-place
     /// restart, then the report.
     private static func afterExec(_ arguments: [String]) {
-        guard arguments.count == 3, let supervisor = Int32(arguments[1]), let old = Int32(arguments[2]) else { Foundation.exit(64) }
+        guard arguments.count == 4, let supervisor = Int32(arguments[1]), let old = Int32(arguments[2]),
+              let leftover = Int32(arguments[3]) else { Foundation.exit(64) }
         let mode = arguments[0]
         let table = LeftoverChildSweep.snapshot() ?? []
         let parent = table.first { $0.pid == supervisor }?.ppid
         // (Nothing is written into the lock: what the clean-up has to go
         // on is what the supervisor was started with.)
         let lockEmpty = (try? Data(contentsOf: supervisorLock))?.isEmpty
+        let sameGroup = leftover > 1 && table.first { $0.pid == supervisor }?.pgid == leftover
         let sweep = mode == "legacy" ? LeftoverChildSweep.run(sparingSupervisors: false, log: { _ in }) : LeftoverChildSweep.run(log: { _ in })
         usleep(300_000)
+        // (A SIGTERM to the supervisor's group would end it gracefully a
+        // little later: watched for three seconds.)
+        if mode == "shared-group" { _ = HostContractLab.waitUntil(3) { !HostContractLab.alive(supervisor) } }
         var report: [String: Any] = [
             "assistant": Int(getpid()), "same_process": old == getpid(), "supervisor": Int(supervisor),
             "alive_after_sweep": HostContractLab.alive(supervisor), "supervisor_parent": parent.map { Int($0) } ?? -1,
             "spared": sweep.spared.map { Int($0) }, "lock_empty": lockEmpty.map { $0 as Any } ?? NSNull(),
+            "leftover_alive_after": leftover > 1 ? HostContractLab.alive(leftover) : NSNull(), "same_group": sameGroup,
         ]
         report["supervisor_environment_clean"] = environmentClean(of: supervisor)
         if let data = try? JSONSerialization.data(withJSONObject: report) { try? data.write(to: URL(fileURLWithPath: reportPath)) }

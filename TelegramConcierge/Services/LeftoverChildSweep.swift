@@ -197,9 +197,12 @@ enum LeftoverChildSweep {
 
         // SIGTERM the groups first (reaches the detached sessions the shims
         // spawned), then every pid individually (reaches anything that moved
-        // itself into a fresh group).
+        // itself into a fresh group). A group in which a process of a spared
+        // tree is (two inherited branches can share one) is not signalled:
+        // its processes of the ended trees get their own signal.
+        let groups = groupsToSignal(trees, spared: spared, table: table)
         for tree in trees {
-            for g in tree.groups { _ = Darwin.kill(-g, SIGTERM) }
+            for g in tree.groups where groups.contains(g) { _ = Darwin.kill(-g, SIGTERM) }
             _ = Darwin.kill(tree.child, SIGTERM)
             for pid in tree.descendants { _ = Darwin.kill(pid, SIGTERM) }
         }
@@ -210,8 +213,12 @@ enum LeftoverChildSweep {
         report.terminated = trees.count - pendingChildren.count
 
         if !pendingChildren.isEmpty || !liveDescendants.isEmpty {
+            // The groups again, as the spared trees are now (a process that
+            // joined one since is spared too; no table, no group signal).
+            let killGroups = spared.isEmpty ? groups
+                : (snapshot().map { groupsToSignal(trees, spared: spared, table: $0).intersection(groups) } ?? [])
             for tree in trees {
-                for g in tree.groups where Darwin.kill(-g, 0) == 0 { _ = Darwin.kill(-g, SIGKILL) }
+                for g in tree.groups where killGroups.contains(g) && Darwin.kill(-g, 0) == 0 { _ = Darwin.kill(-g, SIGKILL) }
             }
             for pid in pendingChildren { _ = Darwin.kill(pid, SIGKILL) }
             for pid in liveDescendants { _ = Darwin.kill(pid, SIGKILL) }
@@ -231,14 +238,16 @@ enum LeftoverChildSweep {
 
     /// The direct children whose trees the clean-up leaves alone: a tree in
     /// which a process was started as the supervisor for other assistants
-    /// (its assistants run below it, in that tree). Decided from what each
-    /// process was started with, never from the supervisor's lock: a look at
-    /// the lock, however brief, can make a supervisor that starts at that
-    /// moment refuse; and a supervisor started by an earlier version holds
-    /// its lock without saying who it is. A process whose arguments cannot
-    /// be read counts as a supervisor when it runs a program of this
-    /// program's name (it may be one; a leftover left alone is the lesser
-    /// harm).
+    /// (its assistants run below it, in that tree): this program with the
+    /// subcommand `daemon` and the option `--all`, directly or through one of
+    /// its detaching trampolines (`isSupervisorInvocation`). Decided from
+    /// what each process was started with, never from the supervisor's
+    /// lock: a look at the lock, however brief, can make a supervisor that
+    /// starts at that moment refuse; and a supervisor started by an earlier
+    /// version holds its lock without saying who it is. A process whose
+    /// arguments cannot be read counts as a supervisor when it runs a
+    /// program of this program's name (it may be one; a leftover left alone
+    /// is the lesser harm).
     static func sparedChildren(_ trees: [(child: Int32, descendants: [Int32], groups: [Int32])],
                                arguments: (Int32) -> [String]? = arguments(of:),
                                programName: (Int32) -> String? = programName(of:),
@@ -248,7 +257,9 @@ enum LeftoverChildSweep {
             for pid in [tree.child] + tree.descendants {
                 let mayBeSupervisor: Bool
                 if let words = arguments(pid) {
-                    mayBeSupervisor = startedAsSupervisor(words)
+                    mayBeSupervisor = isSupervisorInvocation(words) { word in
+                        URL(fileURLWithPath: word).lastPathComponent == ownName || programName(pid) == ownName
+                    }
                 } else {
                     mayBeSupervisor = programName(pid) == ownName
                 }
@@ -258,13 +269,94 @@ enum LeftoverChildSweep {
         return spared
     }
 
-    /// `… daemon --all …`: how the supervisor for other assistants is
-    /// started, directly or through the detaching trampoline
-    /// (`… __setsid-exec -- … daemon --all …`). Its assistants are started
-    /// with `--profile <name> daemon`, never with `--all`.
-    static func startedAsSupervisor(_ arguments: [String]) -> Bool {
-        let words = arguments.dropFirst()
-        return words.contains("daemon") && words.contains("--all")
+    /// How this program runs the supervisor for other assistants: the
+    /// program, then the subcommand `daemon` with the option `--all` among
+    /// its options (`<program> daemon … --all …`), or one of its detaching
+    /// trampolines around that (`<program> __setsid-exec -- <program> daemon
+    /// … --all …`, the same with `__detach-spawn`). Its assistants are
+    /// started with `--profile <name> daemon`, never with `--all`.
+    /// `isOwnProgram`: whether a first word names this program.
+    static func isSupervisorInvocation(_ words: [String], isOwnProgram: (String) -> Bool) -> Bool {
+        guard words.count >= 2, isOwnProgram(words[0]) else { return false }
+        if words[1] == "daemon" { return words.dropFirst(2).contains("--all") }
+        if words[1] == "__setsid-exec" || words[1] == "__detach-spawn", words.count >= 4, words[2] == "--" {
+            return isSupervisorInvocation(Array(words.dropFirst(3)), isOwnProgram: isOwnProgram)
+        }
+        return false
+    }
+
+    /// The process groups the clean-up may signal: those of the trees it
+    /// ends, except a group in which a process of a spared tree is (looked
+    /// up in `table`, the spared children with all their descendants).
+    static func groupsToSignal(_ trees: [(child: Int32, descendants: [Int32], groups: [Int32])],
+                               spared: Set<Int32>, table: [Entry]) -> Set<Int32> {
+        let all = Set(trees.flatMap(\.groups))
+        guard !spared.isEmpty else { return all }
+        var kept = Set<Int32>()
+        for child in spared {
+            kept.insert(child)
+            kept.formUnion(tree(rootPid: child, table: table).descendants)
+        }
+        return all.subtracting(Set(table.filter { kept.contains($0.pid) }.map(\.pgid)))
+    }
+
+    /// Whether a supervisor for other assistants runs for this user now: a
+    /// process of this user that runs this program and was started as the
+    /// supervisor (`isSupervisorInvocation`). From the process table and
+    /// the arguments of this program's processes; the supervisor's lock is
+    /// not looked at (a look at it can collide with a start: the
+    /// assistants page and a starting supervisor both take it). nil: the
+    /// table cannot be read, or the arguments of a process of this program
+    /// cannot be.
+    static func supervisorRuns(processes: () -> [Int32]? = ownProcessIDs,
+                               arguments: (Int32) -> [String]? = arguments(of:),
+                               programName: (Int32) -> String? = programName(of:),
+                               ownName: String = ownProgramName, me: Int32 = getpid()) -> Bool? {
+        guard let pids = processes() else { return nil }
+        var unknown = false
+        for pid in pids where pid != me {
+            let program = programName(pid)
+            if let program, program != ownName { continue }
+            guard let words = arguments(pid) else {
+                // (A process gone meanwhile has neither.)
+                if program != nil { unknown = true }
+                continue
+            }
+            if isSupervisorInvocation(words, isOwnProgram: { word in
+                program == ownName || URL(fileURLWithPath: word).lastPathComponent == ownName
+            }) { return true }
+        }
+        return unknown ? nil : false
+    }
+
+    /// The live processes of this user (zombies excluded); nil when the
+    /// table cannot be read. Spawn-free, as `snapshot`.
+    static func ownProcessIDs() -> [Int32]? {
+        let uid = getuid()
+        #if os(Linux)
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: "/proc") else { return nil }
+        var out: [Int32] = []
+        for name in names {
+            guard let pid = Int32(name) else { continue }
+            var info = stat()
+            guard stat("/proc/\(name)", &info) == 0, info.st_uid == uid else { continue }
+            if let stat = try? String(contentsOfFile: "/proc/\(name)/stat", encoding: .utf8),
+               let close = stat.range(of: ")", options: .backwards),
+               stat[close.upperBound...].split(separator: " ").first == "Z" { continue }
+            out.append(pid)
+        }
+        return out
+        #else
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_UID, Int32(bitPattern: uid)]
+        var size = 0
+        guard sysctl(&mib, 4, nil, &size, nil, 0) == 0 else { return nil }
+        if size == 0 { return [] }
+        var buffer = [kinfo_proc](repeating: kinfo_proc(), count: size / MemoryLayout<kinfo_proc>.stride + 16)
+        var actual = buffer.count * MemoryLayout<kinfo_proc>.stride
+        guard sysctl(&mib, 4, &buffer, &actual, nil, 0) == 0 else { return nil }
+        let count = actual / MemoryLayout<kinfo_proc>.stride
+        return buffer.prefix(count).filter { Int32($0.kp_proc.p_stat) != SZOMB }.map { $0.kp_proc.p_pid }
+        #endif
     }
 
     /// The arguments a process was started with (the program first); nil

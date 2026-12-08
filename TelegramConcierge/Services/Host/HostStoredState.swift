@@ -166,15 +166,14 @@ enum HostStoredState {
         return .value(true)
     }
 
-    /// Whether a supervisor for other assistants holds its lock: a shared,
-    /// non-blocking probe released at once (the file is never created).
+    /// Whether a supervisor for other assistants runs for this user, from
+    /// the process table (`LeftoverChildSweep.supervisorRuns`). Its lock is
+    /// not looked at: a look, however brief, can collide with the
+    /// assistants page's own look at a Start (which would then take the
+    /// look for a running supervisor) and with a supervisor that starts.
     static func supervisorRunning() -> HostStored<Bool> {
-        let path = AssistantRegistry.Paths.live.root.appendingPathComponent("supervisor.lock").path
-        let fd = open(path, O_RDONLY | O_CLOEXEC)
-        if fd < 0 { return errno == ENOENT ? .value(false) : .notKnown }
-        defer { close(fd) }
-        if flock(fd, LOCK_SH | LOCK_NB) == 0 { flock(fd, LOCK_UN); return .value(false) }
-        return errno == EWOULDBLOCK ? .value(true) : .notKnown
+        guard let runs = LeftoverChildSweep.supervisorRuns() else { return .notKnown }
+        return .value(runs)
     }
 
     /// The read-only block a window shows: the assistant's name, the

@@ -113,6 +113,8 @@ final class TelegramPairSession {
         static func live() -> Seams {
             let env = MenuEnvironment()
             let pairing = env.pairing
+            // (Its lock file is written only when it is a plain file of its own.)
+            pairing.plainFileOnly = true
             var seams = Seams(
                 probe: env.probe, scan: env.telegramScan, chatProbe: env.telegramChatProbe,
                 apply: { request, receipt, checkpoint in

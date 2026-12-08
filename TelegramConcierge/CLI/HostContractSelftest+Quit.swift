@@ -541,12 +541,11 @@ enum HostContractQuit {
         // settings writer waits for (10 s); the forced end starts after
         // the writer's limit and the save's answer, early enough to be
         // over inside the one bound.
-        log.check("QO10 the writer's limit after an accepted quit is longer than the 10 s a writer can wait itself; the forced end starts after the writer's limit plus the save's answer, its cleanup is over at 15 s, and the hard stop (with the record's moment) ends the process before the 16 s bound",
+        log.check("QO10 the writer's limit after an accepted quit is longer than the 10 s a writer can wait itself; the forced end starts after the writer's limit plus the save's answer, and every wait of its cleanup ends at 15 s, a second before the 16 s the exit aims at",
                   HostQuit.writerLimitSeconds > 10 + 1 && HostQuit.gracefulLimitSeconds == 16
                   && HostQuit.forceAfterSeconds >= HostQuit.writerLimitSeconds + HostQuit.saveReplySeconds
                   && HostQuit.forceAfterSeconds + HostQuit.forcedCleanupSeconds == HostQuit.cleanupLimitSeconds
-                  && HostQuit.forcedCleanupSeconds > 0 && HostQuit.cleanupLimitSeconds < HostQuit.hardStopSeconds
-                  && HostQuit.hardStopSeconds + HostQuit.hardStopRecordSeconds < HostQuit.gracefulLimitSeconds - 0.2)
+                  && HostQuit.forcedCleanupSeconds > 0 && HostQuit.cleanupLimitSeconds + 1 == HostQuit.gracefulLimitSeconds)
         var graceful = 0, forced = 0
         func coordinator(settleMilliseconds: UInt64) -> ShutdownSignalCoordinator {
             graceful = 0; forced = 0

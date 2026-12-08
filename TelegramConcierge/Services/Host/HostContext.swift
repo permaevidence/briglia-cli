@@ -222,10 +222,13 @@ enum HostFiles {
     }
 
     /// One of the host contract's files, written atomically and owner-only
-    /// inside a plain `host/`, never through a link (`requirePlain`).
+    /// inside a plain `host/`, never through a link (`requirePlain`). Both
+    /// are looked at before anything is created or tightened: a record that
+    /// is refused changes nothing.
     static func write(_ data: Data, to url: URL) throws {
-        try ensureDirectory()
+        try requirePlain(directory, folder: true)
         try requirePlain(url, folder: false)
+        try ensureDirectory()
         try PrivateStorage.writeAtomically(data, to: url, mode: 0o600)
     }
 

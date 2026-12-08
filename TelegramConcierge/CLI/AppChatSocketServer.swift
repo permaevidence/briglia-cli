@@ -647,6 +647,20 @@ final class AppChatSocketServer {
                 nack("malformed settings change")
                 return
             }
+            // The Telegram pairing receipt (host contract) is the pairing
+            // session's own write, made under its own lease and never
+            // through a running Briglia: a change forwarded here that would
+            // set it is refused, nothing written. One that removes it (with
+            // an ordinary Telegram save) is admitted.
+            if change.writes[KeychainHelper.telegramPairOperationKey] != nil {
+                var refused = SettingsCommitResult.refused("Only the Telegram pairing step writes its receipt; nothing was saved.")
+                refused.code = "not_allowed"
+                var event: [String: Any] = ["type": "settings_result"]
+                if let ref { event["ref"] = ref }
+                for (k, v) in refused.json { event[k] = v }
+                client.send(event)
+                return
+            }
             // The save's result is owed to its caller: the teardown of an
             // accepted quit closes this socket only after the result is
             // written to it (inside that quit's deadline; registered in

@@ -66,18 +66,32 @@ final class InstanceLease {
     /// Try to take the exclusive lease. `.failure` carries a human-readable
     /// reason when another instance (or another lease object in this
     /// process) already holds it.
-    static func acquire(label: String = "instance") -> Result<InstanceLease, LeaseError> {
+    ///
+    /// `plainFileOnly` (the Telegram pairing session of the host contract):
+    /// the lock file is opened without following a link, and one with
+    /// another name (a hard link) or of another kind is refused before
+    /// anything is written to it.
+    static func acquire(label: String = "instance", plainFileOnly: Bool = false) -> Result<InstanceLease, LeaseError> {
         lock.lock()
         defer { lock.unlock() }
         if heldInProcess {
             return .failure(LeaseError("this process already holds the Briglia instance lease (\(label)) — release it before acquiring again"))
         }
         let url = lockURL
-        let fd = open(url.path, O_CREAT | O_RDWR, 0o600)
+        let fd = open(url.path, O_CREAT | O_RDWR | (plainFileOnly ? O_NOFOLLOW : 0), 0o600)
         guard fd >= 0 else {
             var failure = LeaseError("cannot open \(url.path): \(String(cString: strerror(errno)))")
             failure.storage = true
             return .failure(failure)
+        }
+        if plainFileOnly {
+            var info = stat()
+            guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1 else {
+                close(fd)
+                var failure = LeaseError("\(url.path) is not a plain file of its own (a link, or a file with another name); it is left alone")
+                failure.storage = true
+                return .failure(failure)
+            }
         }
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
             // Best-effort: report the holder's pid recorded at acquire time.

@@ -130,12 +130,15 @@ final class MenuPairingLease: @unchecked Sendable {
 
     /// Selftest seam.
     var acquireOverride: (() -> Bool)?
+    /// The host contract's pairing session: the lock file must be a plain
+    /// file of its own (`InstanceLease.acquire(plainFileOnly:)`).
+    var plainFileOnly = false
 
     func begin() -> Bool {
         if let acquireOverride { return acquireOverride() }
         lock.lock(); defer { lock.unlock() }
         if lease?.held == true { return true }
-        if case .success(let held) = InstanceLease.acquire(label: "menu-pairing") { lease = held; return true }
+        if case .success(let held) = InstanceLease.acquire(label: "menu-pairing", plainFileOnly: plainFileOnly) { lease = held; return true }
         return false
     }
 

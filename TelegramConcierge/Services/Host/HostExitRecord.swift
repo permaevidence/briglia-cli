@@ -66,7 +66,10 @@ enum HostExitRecord {
     /// other record there belongs to an earlier life and is left for the
     /// host (which ignores a record of another nonce).
     static func clearReexecAtStart() {
+        // (Only from a plain `host` folder: a record found through a link
+        // belongs to wherever the link points, and is left there.)
         guard HostContext.isHosted, let nonce = HostContext.nonce,
+              (try? HostFiles.requirePlain(HostFiles.directory, folder: true)) != nil,
               case .value(let data) = HostFiles.read(HostFiles.exit),
               let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               object["reason"] as? String == Reason.reexec.rawValue, object["nonce"] as? String == nonce else { return }

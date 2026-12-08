@@ -358,13 +358,16 @@ BREAKS = [
      "        if let link = manager.phoneLink {\n", group("socket"), False),
     # Round 6.
     ("HB100 a host file is written through a link at its path", "HF1", CONTEXT,
-     "        try requirePlain(url, folder: false)\n        try PrivateStorage.writeAtomically(data, to: url, mode: 0o600)\n",
-     "        try PrivateStorage.writeAtomically(data, to: url, mode: 0o600)\n", group("units"), False),
+     "        try requirePlain(directory, folder: true)\n        try requirePlain(url, folder: false)\n        try ensureDirectory()\n",
+     "        try requirePlain(directory, folder: true)\n        try ensureDirectory()\n", group("units"), False),
     ("HB101 a `host` that is a link to another folder is used and tightened", "HF2", CONTEXT,
-     "        try requirePlain(directory, folder: true)\n", "", group("units"), False),
+     "        guard info.st_mode & S_IFMT == (folder ? S_IFDIR : S_IFREG) else {\n",
+     "        guard folder || info.st_mode & S_IFMT == S_IFREG else {\n", group("units"), False),
     ("HB102 the stop is written through links (the intent and its lock)", "HF3", INTENT,
-     "        guard (try? HostFiles.ensureDirectory()) != nil, (try? HostFiles.requirePlain(HostFiles.intentLock, folder: false)) != nil,\n"
-     "              (try? HostFiles.requirePlain(HostFiles.intent, folder: false)) != nil else { return .failed }\n"
+     "        guard (try? HostFiles.requirePlain(HostFiles.directory, folder: true)) != nil,\n"
+     "              (try? HostFiles.requirePlain(HostFiles.intentLock, folder: false)) != nil,\n"
+     "              (try? HostFiles.requirePlain(HostFiles.intent, folder: false)) != nil,\n"
+     "              (try? HostFiles.ensureDirectory()) != nil else { return .failed }\n"
      "        guard case .acquired(let lock) = ProfileFileLock.take(HostFiles.intentLock, waitSeconds: lockWaitSeconds, noFollow: true) else {\n",
      "        guard (try? HostFiles.ensureDirectory()) != nil else { return .failed }\n"
      "        guard case .acquired(let lock) = ProfileFileLock.take(HostFiles.intentLock, waitSeconds: lockWaitSeconds) else {\n",
@@ -395,8 +398,6 @@ BREAKS = [
      "                if BashTools.isJSONBoolean(value), let flag = value as? Bool {\n                    try KeychainHelper.save(key: KeychainHelper.keepAwakeEnabledKey",
      "                if let flag = value as? Bool {\n                    try KeychainHelper.save(key: KeychainHelper.keepAwakeEnabledKey",
      group("keepawake"), False),
-    ("HB110 no hard stop: a main thread held by the cleanup keeps the process past the bound", "DW4", QUIT,
-     "            HostExitPlan.armHardStop(at: at + hardStopSeconds, recordSeconds: hardStopRecordSeconds)\n", "", group("daemon-more"), False),
     ("HB111 a cancel after the teardown sealed is answered (unowed)", "QA22", QUIT,
      "        if sealed { return }\n", '        if sealed, type == "quit" { return }\n', group("socket"), False),
     ("HB112 a change saved in one tab loses its answer to a hosted Stop in another", "QA24", MENUWF,
@@ -422,6 +423,38 @@ BREAKS = [
     ("HB118 under the app the AI lanes' notice about a damaged server list names briglia doctor", "HU34", "TelegramConcierge/Resources/QuickSetup/menu.js",
      "      a.servers_damaged ? h('div', { class: 'notice bad' }, [hostedApp()\n", "      a.servers_damaged ? h('div', { class: 'notice bad' }, [false\n",
      group("units"), False),
+    # Round 7.
+    ("HB120 another program with the same words counts as the supervisor", "HU35", SWEEP,
+     "        guard words.count >= 2, isOwnProgram(words[0]) else { return false }\n",
+     "        guard words.count >= 2 else { return false }\n", group("units"), False),
+    ("HB121 `daemon` and `--all` anywhere make a supervisor", "HU32", SWEEP,
+     '        if words[1] == "daemon" { return words.dropFirst(2).contains("--all") }\n',
+     '        if words.contains("daemon") { return words.contains("--all") }\n', group("units"), False),
+    ("HB122 a group a spared tree shares is signalled", "HU36", SWEEP,
+     "        return all.subtracting(Set(table.filter { kept.contains($0.pid) }.map(\\.pgid)))\n",
+     "        return all\n", group("units"), False),
+    ("HB123 the clean-up signals every group of an ended tree", "SV7", SWEEP,
+     "            for g in tree.groups where groups.contains(g) { _ = Darwin.kill(-g, SIGTERM) }\n",
+     "            for g in tree.groups { _ = Darwin.kill(-g, SIGTERM) }\n", group("supervisor"), False),
+    ("HB124 a status read looks at the supervisor's lock", "SW4", STORED,
+     "        guard let runs = LeftoverChildSweep.supervisorRuns() else { return .notKnown }\n",
+     '        let probe = open(AssistantRegistry.Paths.live.root.appendingPathComponent("supervisor.lock").path, O_RDONLY | O_CLOEXEC)\n'
+     "        if probe >= 0 { if flock(probe, LOCK_SH | LOCK_NB) == 0 { flock(probe, LOCK_UN) }; close(probe) }\n"
+     "        guard let runs = LeftoverChildSweep.supervisorRuns() else { return .notKnown }\n", group("supervisor"), False),
+    ("HB125 a process of this program that cannot be read counts as no supervisor", "HU37", SWEEP,
+     "                if program != nil { unknown = true }\n", "", group("units"), False),
+    ("HB126 the pairing session's lease follows a link and writes through it", "TP18", PAIR,
+     "            pairing.plainFileOnly = true\n", "", group("telegram-pair"), False),
+    ("HB127 the pairing session's lease takes a lock file with a second name", "TP18", "TelegramConcierge/CLI/InstanceLock.swift",
+     "            guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1 else {\n",
+     "            guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {\n", group("telegram-pair"), False),
+    ("HB128 a restart record is removed through a `host` that is a link", "HF5", "TelegramConcierge/Services/Host/HostExitRecord.swift",
+     "              (try? HostFiles.requirePlain(HostFiles.directory, folder: true)) != nil,\n", "", group("units"), False),
+    ("HB129 a refused record tightens its folder first", "HF6", CONTEXT,
+     "        try requirePlain(directory, folder: true)\n        try requirePlain(url, folder: false)\n        try ensureDirectory()\n",
+     "        try ensureDirectory()\n        try requirePlain(url, folder: false)\n", group("units"), False),
+    ("HB130 a forwarded change sets the pairing receipt", "QA25", "TelegramConcierge/CLI/AppChatSocketServer.swift",
+     "            if change.writes[KeychainHelper.telegramPairOperationKey] != nil {\n", "            if false {\n", group("socket"), False),
     ("HB119 without the app a provider-loss text is changed", "HU30", READINESS,
      '               : "Restart Briglia to set one up (it starts in setup mode: run `briglia menu`)."\n',
      '               : "Restart Briglia to set one up (it starts in setup mode: open the menu)."\n', group("units"), False),

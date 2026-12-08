@@ -121,24 +121,20 @@ final class HostQuit {
     /// What is left after the writer's limit for a save's answer to reach
     /// its caller.
     static let saveReplySeconds: Double = 2
-    /// The ONE bound of an accepted quit, counted from its acceptance and
-    /// never moved: by then the process has exited (exit 0 all the same).
+    /// The bound an accepted quit aims at, counted from its acceptance and
+    /// never moved: its waits end inside it (exit 0 all the same).
     static let gracefulLimitSeconds: Double = 16
-    /// By when the cleanup of the child processes is over: what follows it
-    /// (the exit record, the exit) has the rest of the bound.
+    /// When every wait for the cleanup of the child processes ends: the
+    /// exit record and the exit follow, with the rest of the bound. Steps
+    /// that do not wait on a timer (the cleanup's walk of a process tree, as
+    /// a signal's shutdown has it; the record's write) are not cut by it.
     static let cleanupLimitSeconds: Double = 15
     /// What the forced end may spend on its children.
     static let forcedCleanupSeconds: Double = 1
-    /// When the forced end starts, so that its cleanup is over by
+    /// When the forced end starts, so that its cleanup's waits end by
     /// `cleanupLimitSeconds`: after the writer's limit plus the save's
     /// answer.
     static let forceAfterSeconds: Double = cleanupLimitSeconds - forcedCleanupSeconds
-    /// The last resort: a thread of its own ends the process here, whatever
-    /// still holds the main actor (a synchronous step of the cleanup, a
-    /// write that does not return). `HostExitPlan.armHardStop`.
-    static let hardStopSeconds: Double = 15.5
-    /// What the hard stop gives the final record before it ends the process.
-    static let hardStopRecordSeconds: Double = 0.25
 
     /// Until when the shutdown waits for a settings writer after an
     /// accepted quit (system uptime); nil without one.
@@ -444,17 +440,8 @@ final class HostQuit {
 
     /// Arms the one deadline of an accepted quit (installed by the chat or
     /// daemon session; called once, when the first quit is accepted): the
-    /// forced end on the main actor at `forceAfterSeconds`, and the hard
-    /// stop on a thread of its own at `hardStopSeconds`.
+    /// forced end at `forceAfterSeconds`.
     nonisolated(unsafe) static var deadlineHandler: (@MainActor () -> Void)?
-
-    /// The session's deadline handler: both, counted from the acceptance.
-    static func armDeadlines(forcedEnd: (UInt64) -> Void) {
-        forcedEnd(UInt64(forceAfterSeconds * 1_000_000_000))
-        if let at = shared.acceptedAt {
-            HostExitPlan.armHardStop(at: at + hardStopSeconds, recordSeconds: hardStopRecordSeconds)
-        }
-    }
 
     /// The process's graceful shutdown (the one a SIGTERM takes), installed
     /// by the chat or daemon session.
@@ -523,16 +510,9 @@ extension ConversationManager {
 enum HostExitPlan {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var plan: (reason: HostExitRecord.Reason, requestID: String, intentCounter: Int?)?
-    /// By when the cleanup of the child processes is over after an accepted
-    /// quit (system uptime): set once, with the first acceptance.
+    /// When every wait for the cleanup of the child processes ends after an
+    /// accepted quit (system uptime): set once, with the first acceptance.
     nonisolated(unsafe) private static var exitDeadline: Double?
-    nonisolated(unsafe) private static var hardStopArmed = false
-    /// The final record: 0 not begun, 1 being written, 2 done.
-    private static let recordState = NSCondition()
-    nonisolated(unsafe) private static var recordProgress = 0
-    /// Selftests (in this process): what the hard stop does instead of
-    /// ending the process.
-    nonisolated(unsafe) static var hardStopForTesting: (() -> Void)?
 
     static func setDeadline(_ uptime: Double) {
         lock.lock(); defer { lock.unlock() }
@@ -559,49 +539,6 @@ enum HostExitPlan {
         lock.lock(); defer { lock.unlock() }
         plan = nil
         exitDeadline = nil
-        hardStopArmed = false
-        recordState.lock(); recordProgress = 0; recordState.unlock()
-    }
-
-    /// The last resort of an accepted quit's one bound, armed once: at
-    /// `uptime` a thread of its own (the main actor may be held by a long
-    /// synchronous step of the cleanup) gives the final record
-    /// `recordSeconds` on another thread, then ends the process with
-    /// exit 0, whatever is still running. The ordinary paths have ended it
-    /// before; this one does not wait for anything that may not return.
-    static func armHardStop(at uptime: Double, recordSeconds: Double) {
-        lock.lock()
-        guard !hardStopArmed else { lock.unlock(); return }
-        hardStopArmed = true
-        lock.unlock()
-        Thread.detachNewThread {
-            while true {
-                let left = uptime - ProcessInfo.processInfo.systemUptime
-                if left <= 0 { break }
-                usleep(useconds_t(min(left, 0.05) * 1_000_000))
-            }
-            finishFinalRecord(within: recordSeconds, note: "[HostQuit] the accepted quit's bound is reached: this process ends now\n")
-            if let stand = hardStopForTesting { stand(); return }
-            _exit(0)
-        }
-    }
-
-    /// Waits at most `seconds` for the final record: the one being written,
-    /// or one this call starts on a thread of its own.
-    private static func finishFinalRecord(within seconds: Double, note: String) {
-        recordState.lock()
-        let begun = recordProgress != 0
-        recordState.unlock()
-        if !begun {
-            Thread.detachNewThread {
-                FileHandle.standardError.write(Data(note.utf8))
-                writeFinalRecord()
-            }
-        }
-        let until = Date(timeIntervalSinceNow: seconds)
-        recordState.lock()
-        while recordProgress != 2, recordState.wait(until: until) {}
-        recordState.unlock()
     }
 
     /// A quit was accepted: this process is closing.
@@ -609,16 +546,7 @@ enum HostExitPlan {
 
     /// The last act of a controlled shutdown, before `exit`: the accepted
     /// quit's record, or `signal`. Never touches the intent.
-    /// Once per process: a second call (the hard stop's, or another path's)
-    /// returns at once.
     static func writeFinalRecord() {
-        recordState.lock()
-        guard recordProgress == 0 else { recordState.unlock(); return }
-        recordProgress = 1
-        recordState.unlock()
-        defer {
-            recordState.lock(); recordProgress = 2; recordState.broadcast(); recordState.unlock()
-        }
         lock.lock()
         let current = plan
         lock.unlock()
