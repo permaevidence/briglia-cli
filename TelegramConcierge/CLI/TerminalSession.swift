@@ -111,19 +111,21 @@ final class TerminalSession {
             switch attempt {
             case .success(let acquired): lease = acquired
             case .failure(let conflict):
+                // One look at the lock decides what this start says, how it
+                // exits and what a host is told (the label in the lock file
+                // outlives its writer, so the label alone decides nothing).
+                let probe = UnleasedInstances.probe(StoragePaths.dataRoot)
+                let reason = Self.leaseFailureReason(conflict, pairingLabel: InstanceLease.holderLabel() == "menu-pairing", probe: probe)
                 // The offline menu's Telegram pairing step keeps Briglia off
                 // while it is open (plan B.9): a temporary condition, exit 75
                 // (the supervisor retries without counting a failure).
-                if InstanceLease.holderLabel() == "menu-pairing" {
+                if reason == .pairingWait {
                     print("· Briglia stays off while the menu connects Telegram; it starts when that step is finished.")
-                    // Host contract: "waiting for the pairing step" only
-                    // while that step really holds the lease (the label
-                    // outlives its writer).
-                    HostExitRecord.write(Self.leaseFailureReason(conflict, pairingLabel: true))
+                    HostExitRecord.write(reason)
                     throw ExitCode(75)
                 }
                 print("✖ \(conflict)")
-                HostExitRecord.write(Self.leaseFailureReason(conflict, pairingLabel: false), detail: conflict.storage ? "instance lock" : nil)
+                HostExitRecord.write(reason, detail: conflict.storage ? "instance lock" : nil)
                 throw ExitCode(1)
             }
         }
@@ -629,19 +631,31 @@ final class TerminalSession {
             exit(HostExitPlan.closing ? 0 : 130)
         })
         // An accepted `quit` (host contract) takes the same graceful path.
-        HostQuit.shutdownHandler = { shutdown.requestGraceful() }
+        HostQuit.shutdownHandler = { shutdown.requestGraceful(graceNanoseconds: UInt64(HostQuit.gracefulLimitSeconds * 1_000_000_000)) }
         for sig in [SIGINT, SIGTERM] {
             signal(sig, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
             source.setEventHandler {
-                // After an accepted quit (host contract) the shutdown is
-                // already on its way and stays graceful: a signal then is
-                // not the second press that forces.
-                Task { @MainActor in if HostExitPlan.closing { shutdown.requestGraceful() } else { shutdown.request() } }
+                Task { @MainActor in
+                    switch Self.signalAction(quitAccepted: HostExitPlan.closing) {
+                    case .joinAcceptedQuit: HostQuit.shared.askShutdown()
+                    case .request: shutdown.request()
+                    }
+                }
             }
             source.resume()
             signalSources.append(source)
         }
+    }
+
+    enum SignalAction: Equatable { case request, joinAcceptedQuit }
+
+    /// What SIGINT or SIGTERM does. After an accepted quit (host contract)
+    /// the shutdown belongs to that request: a signal then only joins it.
+    /// It is not the second press that forces, and it never starts the
+    /// shutdown ahead of the accepted request's reply.
+    nonisolated static func signalAction(quitAccepted: Bool) -> SignalAction {
+        quitAccepted ? .joinAcceptedQuit : .request
     }
 
     /// Release the instance lease after the poller stopped and the socket
@@ -747,14 +761,13 @@ final class ShutdownSignalCoordinator {
         self.graceNanoseconds = graceNanoseconds
         self.settle = settle; self.gracefulExit = gracefulExit; self.forceExit = forceExit
     }
-    func request() {
+    func request() { request(grace: graceNanoseconds) }
+
+    private func request(grace: UInt64) {
         guard !finished else { return }
         if requested { force(); return }
         requested = true
-        deadline = Task {
-            do { try await Task.sleep(nanoseconds: graceNanoseconds) } catch { return }
-            force()
-        }
+        armDeadline(grace)
         Task {
             await settle()
             guard !finished else { return }
@@ -762,11 +775,27 @@ final class ShutdownSignalCoordinator {
             gracefulExit()
         }
     }
+    private func armDeadline(_ grace: UInt64) {
+        deadline?.cancel()
+        deadline = Task {
+            do { try await Task.sleep(nanoseconds: grace) } catch { return }
+            force()
+        }
+    }
+
     /// The graceful request of an accepted `quit`: never the second press
-    /// that forces (a shutdown already on its way just goes on).
-    func requestGraceful() {
-        guard !requested else { return }
-        request()
+    /// that forces (a shutdown already on its way just goes on). Its bound
+    /// can be longer than a signal's: the settling it waits for includes a
+    /// settings save that is being written.
+    func requestGraceful(graceNanoseconds grace: UInt64? = nil) {
+        guard !finished else { return }
+        if requested {
+            // Already on its way (a signal came first): the accepted quit
+            // only lengthens the bound, counted from now.
+            if let grace, grace > graceNanoseconds { armDeadline(grace) }
+            return
+        }
+        request(grace: grace ?? graceNanoseconds)
     }
     private func force() {
         guard !finished else { return }

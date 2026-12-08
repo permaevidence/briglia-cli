@@ -166,14 +166,7 @@ enum ProviderProfiles {
         case .chatgpt:
             // Sign in with ChatGPT (SIWC plan §3.8): its own selection keys.
             if value(ChatGPTRoute.routeKey) == "siwc" { return SIWCSelection.isConfigured(SIWCSelection.selectionSnapshot(load: value)) }
-            guard let state = try? SubscriptionAuthStore().read(), state.credential != nil, state.requiresLogin != true else { return false }
-            // Several assistants (§25.4): a usable shared login can be chosen
-            // explicitly even when another assistant signed in again (the
-            // explicit choice rebinds; requests never switch silently).
-            if CoordinationMode.multi, SubscriptionSharing.scope() == .shared {
-                return value(subscriptionModelKey) != nil
-            }
-            return value(subscriptionModelKey) != nil && state.generation == value(subscriptionGenerationKey)
+            return chatgptLoginConfigured(try? SubscriptionAuthStore().read(), value: value)
         case .openai: return value(openaiApiKeyKey) != nil && value(openaiModelKey) != nil
         case .opencode:
             return value(opencodeApiKeyKey) != nil && value(opencodeModelKey) != nil
@@ -186,6 +179,19 @@ enum ProviderProfiles {
             return value(KeychainHelper.lmStudioBaseURLKey) != nil
                 && value(KeychainHelper.lmStudioModelKey) != nil
         }
+    }
+
+    /// The ChatGPT profile on the route of the earlier sign-in, judged from
+    /// a login state that was already read (`value`: the settings).
+    static func chatgptLoginConfigured(_ state: SubscriptionAuthState?, value: (String) -> String?) -> Bool {
+        guard let state, state.credential != nil, state.requiresLogin != true else { return false }
+        // Several assistants (§25.4): a usable shared login can be chosen
+        // explicitly even when another assistant signed in again (the
+        // explicit choice rebinds; requests never switch silently).
+        if CoordinationMode.multi, SubscriptionSharing.scope() == .shared {
+            return value(subscriptionModelKey) != nil
+        }
+        return value(subscriptionModelKey) != nil && state.generation == value(subscriptionGenerationKey)
     }
 
     /// The model a profile would run — nil when not configured (except

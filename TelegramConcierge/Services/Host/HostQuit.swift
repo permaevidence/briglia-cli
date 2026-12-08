@@ -83,6 +83,23 @@ final class HostQuit {
 
     private(set) var latest: (seq: Int64, attempt: String, decision: Decision)?
     private(set) var acceptedAttempt: String?
+    /// What was accepted is a stop (a hand-over accepted first can still
+    /// be followed by the page's Stop; never the other way round).
+    private(set) var acceptedStop = false
+
+    // The accepted request owns the shutdown: it starts once that request's
+    // reply is out (bounded), never before. Whatever else wants the process
+    // to end meanwhile (a restart that gives way, a signal) only waits.
+    private var openDeliveries = Set<Int>()
+    private var lastDelivery = 0
+    private var shutdownAsked = false
+    /// How long a reply may take to leave before the shutdown stops waiting
+    /// for it.
+    static let deliveryLimitSeconds: Double = 5
+    /// How long the graceful shutdown of an accepted quit may take before
+    /// it is forced: longer than the settings writer's own limit, so a save
+    /// that is being written finishes and gets its answer.
+    static let gracefulLimitSeconds: Double = ConversationManager.settingsShutdownLimitSeconds + 6
 
     /// A quit was accepted in this process: it is closing.
     var accepted: Bool { acceptedAttempt != nil }
@@ -132,8 +149,31 @@ final class HostQuit {
         }
         surface.closeAdmission()
         acceptedAttempt = requestID
+        acceptedStop = stop
         HostExitPlan.set(reason: stop ? .stop : .handover, requestID: requestID, intentCounter: counter)
+        resumeAcceptanceWaiters()
         return nil
+    }
+
+    private var acceptanceWaiters: [CheckedContinuation<Void, Never>] = []
+
+    private func resumeAcceptanceWaiters() {
+        let waiting = acceptanceWaiters
+        acceptanceWaiters.removeAll()
+        for waiter in waiting { waiter.resume() }
+    }
+
+    /// Development builds only (the restart's pause seam): returns when a
+    /// quit is accepted, or after `limitMilliseconds`.
+    func waitUntilAccepted(limitMilliseconds: UInt64) async {
+        guard !accepted else { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            acceptanceWaiters.append(continuation)
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: limitMilliseconds * 1_000_000)
+                self.resumeAcceptanceWaiters()
+            }
+        }
     }
 
     func cancel(attempt: String, seq: Int64) -> Decision {
@@ -145,20 +185,67 @@ final class HostQuit {
         return Decision(decision: "cancelled", reason: nil)
     }
 
+    enum PillOutcome: Equatable {
+        /// This press recorded the stop (a new generation, its own id).
+        case recorded
+        /// A stop was accepted before: the same outcome, nothing written.
+        case alreadyStopping
+        /// The intent could not be written: nothing is closed by this press.
+        case notRecorded
+    }
+
     /// Stop in the browser menu under a host: row 7 as a confirmed stop,
-    /// with an id of its own for each press. false: not carried out (a quit
-    /// was already accepted, or the intent could not be written).
-    func stopPill(on surface: Surface) -> Bool {
-        guard !accepted else { return false }
-        return accept(requestID: "pill-" + HostContext.newInstanceID(), stop: true, on: surface) == nil
+    /// with an id of its own for each press. A page that says "stopping"
+    /// has a recorded stop behind it, also when a hand-over was accepted
+    /// before the press: the stop is then written over it (the intent, and
+    /// the exit record's reason and id), so the host does not start Briglia
+    /// again after the page said it stops.
+    func stopPill(on surface: Surface) -> PillOutcome {
+        if accepted, acceptedStop { return .alreadyStopping }
+        return accept(requestID: "pill-" + HostContext.newInstanceID(), stop: true, on: surface) == nil ? .recorded : .notRecorded
     }
 
     /// Selftests only.
     func resetForTesting() {
         latest = nil
         acceptedAttempt = nil
+        acceptedStop = false
+        openDeliveries.removeAll()
+        shutdownAsked = false
         HostExitPlan.reset()
     }
+
+    // MARK: The shutdown's owner
+
+    /// An accepted request's reply is on its way. Until `endDelivery` (or
+    /// the limit) the shutdown does not start.
+    func beginDelivery(limitSeconds: Double = HostQuit.deliveryLimitSeconds) -> Int {
+        lastDelivery += 1
+        let id = lastDelivery
+        openDeliveries.insert(id)
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(limitSeconds * 1_000_000_000))
+            self.endDelivery(id)
+        }
+        return id
+    }
+
+    func endDelivery(_ id: Int) {
+        guard openDeliveries.remove(id) != nil else { return }
+        if openDeliveries.isEmpty, shutdownAsked { Self.requestShutdown() }
+    }
+
+    /// The graceful shutdown is wanted (the accepted request after its
+    /// reply; a signal that arrives while a quit is accepted): now when no
+    /// accepted reply is still on its way, else as soon as the last one is
+    /// out.
+    func askShutdown() {
+        shutdownAsked = true
+        if openDeliveries.isEmpty { Self.requestShutdown() }
+    }
+
+    var deliveriesOpenForTesting: Int { openDeliveries.count }
+    var shutdownAskedForTesting: Bool { shutdownAsked }
 
     // MARK: The socket requests
 
@@ -205,16 +292,21 @@ final class HostQuit {
         }
     }
 
-    /// Row 7 after the reply: the reply reaches the socket, a running task
-    /// is stopped as `/stop` stops it, and the graceful shutdown runs.
-    func carryOut(manager: ConversationManager, flush: @escaping @Sendable () -> Void) {
+    /// Row 7 after the decision, owned by the accepted request: its reply
+    /// leaves first (`delivery` returns when it is out, or gave up), then a
+    /// running task is stopped as `/stop` stops it, then the graceful
+    /// shutdown is asked for. The delivery is registered in this same step,
+    /// so nothing can start the shutdown ahead of the reply.
+    func carryOut(manager: ConversationManager, delivery: @escaping @MainActor () async -> Void) {
+        let token = beginDelivery()
         Task { @MainActor in
-            flush()
+            await delivery()
+            self.endDelivery(token)
             if manager.hostTaskActive, manager.beginSwitchSensitive() {
                 await manager.stopActiveExecution(notify: ConversationManager.appChannelAddress)
                 manager.endSwitchSensitive()
             }
-            Self.requestShutdown()
+            self.askShutdown()
         }
     }
 
@@ -227,13 +319,18 @@ final class HostQuit {
         FileHandle.standardError.write(Data("[HostQuit] no shutdown path is installed; the accepted quit cannot end this process\n".utf8))
     }
 
+    /// Selftests only: counts the restarts that gave way.
+    nonisolated(unsafe) static var parkedForTesting = 0
+
     /// The last suspension before an in-place restart's exec (every exec
     /// path awaits it on the line before the exec). After an accepted quit
-    /// the shutdown has one owner, the graceful path that quit started: the
-    /// restart never reaches its exec and never ends the process itself.
+    /// the restart only gives way: it never reaches its exec, and it starts
+    /// nothing. The shutdown belongs to the accepted request, which first
+    /// gets its reply out and lets a settings save finish.
     static func parkIfClosing() async {
         guard refusesReexec else { return }
-        requestShutdown()
+        parkedForTesting += 1
+        FileHandle.standardError.write(Data("[HostQuit] a quit was accepted: the restart gives way and does not replace this process\n".utf8))
         while true { try? await Task.sleep(nanoseconds: 3_600_000_000_000) }
     }
 }
@@ -301,6 +398,9 @@ enum HostExitPlan {
         let current = plan
         lock.unlock()
         if let current {
+            // A stop ends what a restart on its way had announced: the next
+            // start is not that restart completing.
+            if current.reason == .stop { UpgradeService.clearRestartMarker() }
             HostExitRecord.write(current.reason, requestID: current.requestID, intentCounter: current.intentCounter)
         } else {
             HostExitRecord.write(.signal)

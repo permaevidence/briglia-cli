@@ -298,6 +298,8 @@ enum UpgradeBarrier {
             // Already re-executed once for this installed identity and still
             // older: the installed record does not match the binary. Refuse.
             FileHandle.standardError.write(Data("✖ The installed Briglia (\(rec.version)) does not start as the recorded release; run `briglia upgrade --recover` or reinstall.\n".utf8))
+            // Host contract: a start that ends here was refused, not lost.
+            HostExitRecord.write(.startFailed, detail: "installed release")
             exit(75)
         }
         setenv(reexecGuardKey, "\(rec.binarySHA256):\(rec.sequence)", 1)
@@ -308,9 +310,20 @@ enum UpgradeBarrier {
            barrier.participants?.contains(where: { $0.lease == lease.uuid }) == true {
             setenv(reexecFromKey, "\(barrier.id) \(lease.uuid)", 1)
         }
+        // Host contract: the updated image is this same launch (the host's
+        // launch stays the host's launch: the same instance, the next
+        // image), exactly as across `/restart`.
+        if HostContext.isAdopted {
+            HostContext.prepareForReexec()
+            HostExitRecord.write(.reexec)
+        }
         exec(rec.executable, RestartArgv.current)
         // Only reached when exec failed: never continue on the old image.
-        FileHandle.standardError.write(Data("✖ Could not start the updated Briglia (\(String(cString: strerror(errno)))); try again in a minute.\n".utf8))
+        let failure = String(cString: strerror(errno))
+        FileHandle.standardError.write(Data("✖ Could not start the updated Briglia (\(failure)); try again in a minute.\n".utf8))
+        // A controlled refusal of this start, in place of the restart's
+        // record written just above.
+        HostExitRecord.write(.startFailed, detail: "update exec")
         exit(75)
     }
 

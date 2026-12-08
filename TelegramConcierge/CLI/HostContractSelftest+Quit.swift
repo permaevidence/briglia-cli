@@ -88,6 +88,25 @@ enum HostContractUnits {
         log.check("HU16 a token is never in a text the pairing child prints, whole or its secret half",
                   TelegramPairSession.scrub("GET https://api.telegram.org/bot123456789:SECRETsecretSECRET/getMe failed; SECRETsecretSECRET", token: "123456789:SECRETsecretSECRET")
                   == "GET https://api.telegram.org/bot•••/getMe failed; •••")
+        log.check("HU17 a signal while a quit is accepted joins that quit's shutdown (it is not a second press, and it does not start the shutdown itself); without one it is the ordinary request",
+                  TerminalSession.signalAction(quitAccepted: true) == .joinAcceptedQuit && TerminalSession.signalAction(quitAccepted: false) == .request)
+        // The page's texts under the Briglia app (read from the page's script).
+        let script = QuickSetupPreflight.pageDirectory().flatMap { try? String(contentsOf: $0.appendingPathComponent("menu.js"), encoding: .utf8) } ?? ""
+        let underApp = [
+            "To start it again, open the Briglia app and turn it on.", "Per riavviarlo, apri l’app Briglia e accendilo.",
+            "Close this page any time; open it again from the Briglia app.", "Chiudi questa pagina quando vuoi; riaprila dall’app Briglia.",
+            "then open these settings again from the Briglia app.", "poi riapri queste impostazioni dall’app Briglia.",
+            "You can close this page; open it again from the Briglia app any time.", "Puoi chiudere questa pagina; riaprila dall’app Briglia quando vuoi.",
+            "Open it again from the Briglia app.", "Riaprila dall’app Briglia.",
+            "Open the Briglia app to see what happened.", "Apri l’app Briglia per vedere cosa è successo.",
+        ]
+        let missing = underApp.filter { !script.contains($0) }
+        log.check("HU18 the page has its texts for the Briglia app, in English and Italian: the closing screens, the side note, the file-access step, the closed page and the lost connection",
+                  !script.isEmpty && missing.isEmpty, "missing: \(missing)")
+        log.check("HU19 under the app the Stop in the corner reports to its own notice, shown above every screen; without the app it reports where it did before",
+                  script.contains("if (hostedApp()) act('finish', { what: 'stop' }, 'power'); else finish('stop');")
+                  && script.contains("var powerNotice = notice('power');")
+                  && script.contains("function hostedApp() { return !!S && S.run_mode === 'app'; }"))
     }
 
     private static func lastPath(_ log: HostCheckLog) {
@@ -201,6 +220,7 @@ enum HostContractQuit {
         rows(log)
         cancels(log)
         intentFile(log)
+        await ownership(log)
         HostQuit.shared.resetForTesting()
         HostContext.setForTesting(nil)
     }
@@ -263,12 +283,108 @@ enum HostContractQuit {
         let pressed = quit.stopPill(on: fake.surface)
         let firstID = intent()?.requestID ?? ""
         log.check("QP1 Stop in the menu writes the intent first, as a new generation also over `stopped`, with an id of its own",
-                  pressed && intent()?.counter == 5 && firstID.hasPrefix("pill-") && quit.accepted && fake.closed == 1)
-        log.check("QP2 a second press while closing does nothing", !quit.stopPill(on: fake.surface) && intent()?.counter == 5)
+                  pressed == .recorded && intent()?.counter == 5 && firstID.hasPrefix("pill-") && quit.accepted && fake.closed == 1)
+        log.check("QP2 a second press while a stop is accepted is the same outcome and writes nothing more",
+                  quit.stopPill(on: fake.surface) == .alreadyStopping && intent()?.counter == 5)
         (quit, fake) = fresh()
         seed("stopped", counter: 5, id: firstID)
         _ = quit.stopPill(on: fake.surface)
         log.check("QP3 each press has a new id (a new generation again)", intent()?.counter == 6 && intent()?.requestID != firstID)
+
+        // A hand-over was accepted first (the intent still says running);
+        // then the page's Stop.
+        (quit, fake) = fresh()
+        seed("running", counter: 7, id: "op")
+        let moved = quit.quit(fake.request("h1", 40, stop: false), on: fake.surface)
+        let afterMove = intent()
+        let overMove = quit.stopPill(on: fake.surface)
+        let stopID = intent()?.requestID ?? ""
+        HostExitPlan.writeFinalRecord()
+        let record = HostContractLab.json(HostFiles.exit)
+        log.check("QP4 Stop in the menu after an accepted hand-over records the stop: the intent `stopped` at a new generation with the press's id, and the exit record says stop with that id",
+                  moved == .accepted && afterMove?.desired == "running" && afterMove?.counter == 7 && overMove == .recorded
+                  && intent()?.desired == "stopped" && intent()?.counter == 8 && stopID.hasPrefix("pill-")
+                  && record?["reason"] as? String == "stop" && record?["request_id"] as? String == stopID,
+                  "\(String(describing: intent())) \(String(describing: record))")
+        unlink(HostFiles.exit.path)
+        (quit, fake) = fresh()
+        seed("running", counter: 7, id: "op")
+        _ = quit.quit(fake.request("h2", 41, stop: false), on: fake.surface)
+        HostIntent.failWriteForTesting = true
+        let unsaved = quit.stopPill(on: fake.surface)
+        HostIntent.failWriteForTesting = false
+        HostExitPlan.writeFinalRecord()
+        let moveRecord = HostContractLab.json(HostFiles.exit)
+        log.check("QP5 the same press when the stop cannot be written is not recorded: the intent as it was, and the exit record still says handover",
+                  unsaved == .notRecorded && intent()?.desired == "running" && intent()?.counter == 7
+                  && moveRecord?["reason"] as? String == "handover" && moveRecord?["request_id"] as? String == "h2",
+                  "\(String(describing: moveRecord))")
+        unlink(HostFiles.exit.path)
+    }
+
+    /// The accepted request owns the shutdown: nothing starts it before the
+    /// request's reply is out.
+    @MainActor
+    private static func ownership(_ log: HostCheckLog) async {
+        let (quit, _) = fresh()
+        var asked = 0
+        let previous = HostQuit.shutdownHandler
+        HostQuit.shutdownHandler = { asked += 1 }
+        defer { HostQuit.shutdownHandler = previous }
+
+        let first = quit.beginDelivery(limitSeconds: 30)
+        quit.askShutdown()
+        log.check("QO1 a shutdown asked for while an accepted reply is still on its way does not start (a signal, a second owner)",
+                  asked == 0 && quit.deliveriesOpenForTesting == 1)
+        let second = quit.beginDelivery(limitSeconds: 30)
+        quit.endDelivery(first)
+        log.check("QO2 it waits for every reply that is on its way", asked == 0)
+        quit.endDelivery(second)
+        log.check("QO3 it starts when the last reply is out", asked == 1)
+        quit.endDelivery(second)
+        log.check("QO4 a delivery ends once", asked == 1)
+
+        quit.resetForTesting()
+        asked = 0
+        _ = quit.beginDelivery(limitSeconds: 0.2)
+        quit.askShutdown()
+        let bounded = await HostContractLab.waitUntilAsync(3) { asked == 1 }
+        log.check("QO5 a reply that never gets out holds the shutdown only up to its limit", bounded && quit.deliveriesOpenForTesting == 0)
+
+        quit.resetForTesting()
+        asked = 0
+        _ = quit.beginDelivery(limitSeconds: 0.2)
+        _ = await HostContractLab.waitUntilAsync(1) { quit.deliveriesOpenForTesting == 0 }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        log.check("QO6 the end of a delivery alone starts nothing: the shutdown is asked for by the accepted request", asked == 0)
+        quit.resetForTesting()
+
+        // The graceful bound of an accepted quit covers the settings
+        // writer's own limit.
+        log.check("QO7 the accepted quit's graceful bound is longer than the settings writer's limit",
+                  HostQuit.gracefulLimitSeconds > ConversationManager.settingsShutdownLimitSeconds + 1)
+        var graceful = 0, forced = 0
+        var coordinator = ShutdownSignalCoordinator(graceNanoseconds: 100_000_000,
+                                                    settle: { try? await Task.sleep(nanoseconds: 400_000_000) },
+                                                    gracefulExit: { graceful += 1 }, forceExit: { forced += 1 })
+        coordinator.requestGraceful(graceNanoseconds: 2_000_000_000)
+        _ = await HostContractLab.waitUntilAsync(3) { graceful + forced > 0 }
+        log.check("QO8 with that bound a settling longer than a signal's grace ends gracefully, not forced", graceful == 1 && forced == 0, "\(graceful) \(forced)")
+        graceful = 0; forced = 0
+        coordinator = ShutdownSignalCoordinator(graceNanoseconds: 100_000_000,
+                                                settle: { try? await Task.sleep(nanoseconds: 400_000_000) },
+                                                gracefulExit: { graceful += 1 }, forceExit: { forced += 1 })
+        coordinator.request()
+        coordinator.requestGraceful(graceNanoseconds: 2_000_000_000)
+        _ = await HostContractLab.waitUntilAsync(3) { graceful + forced > 0 }
+        log.check("QO9 an accepted quit behind a signal lengthens the bound and never forces", graceful == 1 && forced == 0, "\(graceful) \(forced)")
+        graceful = 0; forced = 0
+        coordinator = ShutdownSignalCoordinator(graceNanoseconds: 100_000_000,
+                                                settle: { try? await Task.sleep(nanoseconds: 400_000_000) },
+                                                gracefulExit: { graceful += 1 }, forceExit: { forced += 1 })
+        coordinator.request()
+        _ = await HostContractLab.waitUntilAsync(3) { graceful + forced > 0 }
+        log.check("QO10 without an accepted quit a signal's own grace is what it was (forced after it)", graceful == 0 && forced == 1, "\(graceful) \(forced)")
     }
 
     @MainActor
@@ -327,6 +443,14 @@ enum HostContractQuit {
         let unflushed = quit.quit(fake.request("f4", 13), on: fake.surface)
         log.check("IF9 over `running`, a `stopped` that this write's own unconfirmed rename left visible is NOT a durable stop: intent_write_failed, nothing closed",
                   unflushed == .refused("intent_write_failed") && !quit.accepted && fake.closed == 0 && !HostExitPlan.closing)
+        // The refused attempt's id is what the file now shows. Asked again
+        // while this process lives, the same attempt gets the decision that
+        // was kept: the visible id is no acceptance.
+        let writesBefore = fake.writes.count
+        let askedAgain = quit.quit(fake.request("f4", 13), on: fake.surface)
+        log.check("IF9b the same attempt asked again after that refusal answers intent_write_failed again (the kept decision), writes nothing and closes nothing, although the file shows its id",
+                  askedAgain == .refused("intent_write_failed") && fake.writes.count == writesBefore && !quit.accepted && fake.closed == 0
+                  && intent()?.requestID == "f4", "\(askedAgain) id=\(intent()?.requestID ?? "-")")
         (quit, fake) = fresh()
         seed("stopped", counter: 4, id: "other")
         let overStopped = quit.quit(fake.request("f5", 14), on: fake.surface)

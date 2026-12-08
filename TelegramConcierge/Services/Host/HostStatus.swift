@@ -84,7 +84,7 @@ enum HostStatus {
             "phone_switch_running": PhoneAppSwitch.effective(),
             "pairing": pairing,
         ] as [String: Any]
-        out["keep_awake"] = KeepAwake.statusBlock()
+        out["keep_awake"] = KeepAwake.statusBlock(settings: settings)
         out["assistants"] = [
             "registry": HostStoredState.json(HostStoredState.registryPresent(), absent: false),
             "supervisor": HostStoredState.json(HostStoredState.supervisorRunning(), absent: false),

@@ -41,12 +41,27 @@ import Darwin
 /// starts Briglia; end of input cancels, so a caller that dies takes the
 /// session with it and the lease is never left held.
 /// Set from any thread when the session is cancelled (a `cancel` line, the
-/// end of input, SIGTERM); read by the save's last checkpoint.
+/// end of input, SIGTERM). The cancel and the start of the save's durable
+/// phase are one ordered decision under this lock: a cancel that is set
+/// when the settings writer takes its last look saves nothing; once that
+/// look has let the durable phase begin, a later cancel finds the batch
+/// being written and the pairing is reported as made.
 final class TelegramPairCancel: @unchecked Sendable {
     private let lock = NSLock()
     private var value = false
+    private var durable = false
     var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
     func set() { lock.lock(); value = true; lock.unlock() }
+    /// The writer's last look: false when a cancel was seen (nothing is
+    /// written).
+    func enterDurable() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if value { return false }
+        durable = true
+        return true
+    }
+    /// The save's durable phase has begun.
+    var durableBegun: Bool { lock.lock(); defer { lock.unlock() }; return durable }
 }
 
 @MainActor
@@ -269,9 +284,12 @@ final class TelegramPairSession {
         // the write has begun the batch is wholly there or not at all.
         guard seams.leaseHeld() else { return refuse("no_token") }
         let cancel = self.cancel
+        // This child makes one commit: the writer's last look is the cancel.
+        SettingsWriter.lastLookBeforeDurable = { cancel.enterDurable() ? nil : "The pairing was cancelled; nothing was saved." }
         let result = await seams.apply(["telegram": ["token": token, "chat_id": candidate.chatId, "operation": operation]]) {
             if cancel.isSet { throw CancellationError() }
         }
+        SettingsWriter.lastLookBeforeDurable = nil
         guard result["ok"] as? Bool == true else {
             if cancel.isSet { return }
             let error = result["error"] as? [String: Any]

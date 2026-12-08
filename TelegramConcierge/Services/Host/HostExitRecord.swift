@@ -81,12 +81,14 @@ enum HostExitRecord {
 /// an interrupted restart. Inert in a release build.
 enum HostReexecSeam {
     static let failKey = "BRIGLIA_TEST_HOST_REEXEC_FAIL"
-    /// Milliseconds an in-place restart waits right before its exec (the
-    /// test of a quit accepted while a restart is on its way).
+    /// Milliseconds, at most, that an in-place restart holds right before
+    /// its exec; it goes on as soon as a quit is accepted (the test of a
+    /// quit in front of a restart: the restart then reaches its give-way
+    /// step while the process is still there).
     static let pauseKey = "BRIGLIA_TEST_HOST_REEXEC_PAUSE_MS"
     static func pauseBeforeExec() async {
         guard RuntimeSeams.isDev, let raw = ProcessInfo.processInfo.environment[pauseKey], let ms = UInt64(raw), ms > 0, ms <= 60_000 else { return }
-        try? await Task.sleep(nanoseconds: ms * 1_000_000)
+        await HostQuit.shared.waitUntilAccepted(limitMilliseconds: ms)
     }
     static func path(_ real: String) -> String {
         guard RuntimeSeams.isDev, ProcessInfo.processInfo.environment[failKey] == "1" else { return real }

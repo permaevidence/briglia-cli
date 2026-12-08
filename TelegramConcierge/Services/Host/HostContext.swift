@@ -125,6 +125,9 @@ enum HostContext {
         return state
     }
 
+    /// The entry of chat or daemon has read the start environment.
+    static var isAdopted: Bool { lock.lock(); defer { lock.unlock() }; return state.adopted }
+
     /// A `briglia daemon` launched by a host (and not by one of a hosted
     /// daemon's own children).
     static var isHosted: Bool { lock.lock(); defer { lock.unlock() }; return hostedLocked }

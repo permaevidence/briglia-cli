@@ -35,12 +35,14 @@ enum HostContractSocket {
         defer { server.stop() }
 
         await status(log, manager: manager, instance: instance)
+        await unflagged(log)
         await quitRows(log, manager: manager, instance: instance, shutdowns: { shutdowns }, restarts: { restarts })
         await afterAcceptance(log, manager: manager, instance: instance)
         exitRecords(log, manager: manager)
         lastPath(log)
         HostContext.setForTesting(HostContractLab.hostedState(nonce: "nonce-socket", instance: instance))
         await restartInFlight(log, manager: manager, instance: instance, shutdowns: { shutdowns }, restarts: { restarts })
+        await pageStopOverlaps(log, manager: manager, instance: instance, shutdowns: { shutdowns }, restarts: { restarts })
         HostQuit.shared.resetForTesting()
         HostContext.setForTesting(nil)
     }
@@ -240,7 +242,11 @@ enum HostContractSocket {
         HostContractQuit.seed("stopped", counter: 3, id: "earlier")
         // The page's Stop, as the live menu's action calls it: decided when
         // it is pressed. First a press that cannot be recorded.
-        let decide = MenuHost.hostedStopDecision(manager)
+        final class Answer: @unchecked Sendable { var out = false }
+        let answer = Answer()
+        let decide = MenuHost.hostedStopDecision(manager) { [answer] in
+            while !answer.out { try? await Task.sleep(nanoseconds: 20_000_000) }
+        }
         _ = manager.settingsWriter
         HostIntent.failWriteForTesting = true
         HostContractQuit.seed("running", counter: 3, id: "earlier")
@@ -255,6 +261,7 @@ enum HostContractSocket {
                   pill && HostQuitIntent.counter == 4 && (HostQuitIntent.id ?? "").hasPrefix("pill-") && manager.admissionPaused
                   && manager.settingsWriterStorage?.gate.admissionClosedReason != nil)
         log.check("QA3b a second press while closing still answers yes and writes nothing more", decide() && HostQuitIntent.counter == 4)
+        answer.out = true
         HostExitPlan.writeFinalRecord()
         let record = HostContractLab.json(HostFiles.exit)
         log.check("QA4 its exit record says stop, with the press's id and the intent generation",
@@ -336,16 +343,107 @@ enum HostContractSocket {
         }
         defer { ConversationManager.phoneBeforeExecDrainForTesting = nil }
         let before = shutdowns()
+        let parked = HostQuit.parkedForTesting
         Task { @MainActor in await manager.handleTerminalCommand("/restart") { _ in } }
         guard await HostContractLab.waitUntilAsync(10, { gate.reached && gate.release != nil }) else {
             return log.check("QS16 a /restart reaches its last step before the exec", false)
         }
         let accepted = await quit("x1", 9000, instance)
         gate.release?.resume()
+        let gaveWay = await HostContractLab.waitUntilAsync(5) { HostQuit.parkedForTesting > parked }
         let asked = await HostContractLab.waitUntilAsync(5) { shutdowns() > before }
         try? await Task.sleep(nanoseconds: 500_000_000)
-        log.check("QS16 a quit accepted while a /restart is suspended before its exec: the restart never execs, and the graceful shutdown is asked for",
-                  accepted?["decision"] as? String == "accepted" && asked && restarts() == 0 && HostQuitIntent.id == "x1", "\(String(describing: accepted)) \(restarts())")
+        log.check("QS16 a quit accepted while a /restart is suspended before its exec: the restart gives way and never execs; the shutdown is asked for once, by the accepted request after its reply",
+                  accepted?["decision"] as? String == "accepted" && gaveWay && asked && shutdowns() == before + 1 && restarts() == 0
+                  && HostQuitIntent.id == "x1", "\(String(describing: accepted)) gaveWay=\(gaveWay) shutdowns=\(shutdowns() - before) restarts=\(restarts())")
+    }
+
+    /// A connection that cannot get its close-on-exec flag is not kept: it
+    /// could outlive this image unread.
+    @MainActor
+    private static func unflagged(_ log: HostCheckLog) async {
+        AppChatSocketServer.failCloexecForTesting = true
+        let closed: Bool = await Task.detached {
+            guard let client = TestChatClient.connect(path: AppChatSocketServer.socketURL.path) else { return true }
+            defer { client.closeConnection() }
+            var chunk = [UInt8](repeating: 0, count: 4096)
+            var pfd = pollfd(fd: client.fd, events: Int16(POLLIN), revents: 0)
+            return poll(&pfd, 1, 3000) > 0 && read(client.fd, &chunk, chunk.count) <= 0
+        }.value
+        AppChatSocketServer.failCloexecForTesting = false
+        let answered = await ask(["type": "host_status"], reply: "host_status_result")
+        log.check("CX1 a connection whose close-on-exec flag cannot be set is closed at once, and the next one is served",
+                  closed && answered != nil)
+    }
+
+    /// The page's Stop next to what else can end the process: a hand-over
+    /// accepted before it, a restart that gives way, a signal. The stop is
+    /// recorded, and the shutdown waits for the page's answer.
+    @MainActor
+    private static func pageStopOverlaps(_ log: HostCheckLog, manager: ConversationManager, instance: String,
+                                         shutdowns: () -> Int, restarts: () -> Int) async {
+        // A hand-over accepted on the socket, then Stop in the page.
+        reset(manager)
+        try? HostFiles.ensureDirectory()
+        HostContractQuit.seed("running", counter: 6, id: "op")
+        final class Answer: @unchecked Sendable { var out = false }
+        var answer = Answer()
+        var decide = MenuHost.hostedStopDecision(manager) { [answer] in
+            while !answer.out { try? await Task.sleep(nanoseconds: 20_000_000) }
+        }
+        let moved = await quit("m1", 9100, instance, intent: "handover")
+        let before = HostQuitIntent.counter
+        let pressed = decide()
+        HostExitPlan.writeFinalRecord()
+        let record = HostContractLab.json(HostFiles.exit)
+        log.check("QA6 Stop in the page after a hand-over was accepted on the socket: the page's yes has a recorded stop behind it (intent `stopped`, a new generation, the press's id; the exit record says stop with that id)",
+                  moved?["decision"] as? String == "accepted" && before == 6 && pressed && HostQuitIntent.desired == "stopped"
+                  && HostQuitIntent.counter == 7 && (HostQuitIntent.id ?? "").hasPrefix("pill-")
+                  && record?["reason"] as? String == "stop" && record?["request_id"] as? String == HostQuitIntent.id,
+                  "\(String(describing: moved)) \(String(describing: record))")
+        answer.out = true
+        _ = await HostContractLab.waitUntilAsync(3) { HostQuit.shared.deliveriesOpenForTesting == 0 }
+
+        // Stop in the page; then a restart that was on its way gives way,
+        // and a signal arrives: nothing starts the shutdown before the page
+        // has its answer.
+        reset(manager)
+        HostContractQuit.seed("running", counter: 6, id: "op")
+        final class Gate { var reached = false; var release: CheckedContinuation<Void, Never>? }
+        let gate = Gate()
+        ConversationManager.phoneBeforeExecDrainForTesting = {
+            gate.reached = true
+            await withCheckedContinuation { gate.release = $0 }
+        }
+        defer { ConversationManager.phoneBeforeExecDrainForTesting = nil }
+        // (The last two lines of every restart path: the hook, then the
+        // exec. The command itself is exercised by QS16; a second one would
+        // queue behind that parked restart.)
+        Task { @MainActor in
+            await manager.settlePhoneLinkBeforeExec()
+            UpgradeService.restartNow()
+        }
+        guard await HostContractLab.waitUntilAsync(10, { gate.reached && gate.release != nil }) else {
+            return log.check("QA7 a restart reaches its last step before the exec", false)
+        }
+        answer = Answer()
+        decide = MenuHost.hostedStopDecision(manager) { [answer] in
+            while !answer.out { try? await Task.sleep(nanoseconds: 20_000_000) }
+        }
+        let asked = shutdowns()
+        let parked = HostQuit.parkedForTesting
+        let stop = decide()
+        gate.release?.resume()
+        let gaveWay = await HostContractLab.waitUntilAsync(5) { HostQuit.parkedForTesting > parked }
+        HostQuit.shared.askShutdown()                       // what a SIGTERM does while a quit is accepted
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        log.check("QA7 Stop in the page, then a restart on its way and a signal: the restart gives way without an exec, and neither starts the shutdown while the page's answer is still on its way",
+                  stop && gaveWay && restarts() == 0 && shutdowns() == asked && HostQuit.shared.deliveriesOpenForTesting == 1,
+                  "gaveWay=\(gaveWay) restarts=\(restarts()) shutdowns=\(shutdowns() - asked)")
+        answer.out = true
+        let started = await HostContractLab.waitUntilAsync(5) { shutdowns() > asked }
+        log.check("QA8 once the page has its answer the shutdown starts", started && restarts() == 0)
+        reset(manager)
     }
 
     private static func lastPath(_ log: HostCheckLog) {

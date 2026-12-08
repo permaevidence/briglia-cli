@@ -211,6 +211,31 @@ enum HostContractDiscover {
                                            KeychainHelper.llmProviderKey: had?[KeychainHelper.llmProviderKey]])
             log.check("DN1d ChatGPT chosen with no login file is \"not configured\"; with a login file that cannot be read it is not known",
                       signedOut as? Bool == false && unreadable as? String == nk, "\(String(describing: signedOut)) \(String(describing: unreadable))")
+
+            // The same on the route of the newer sign-in, whose records are
+            // files of their own.
+            let siwc = SIWCStore.resolved()
+            try? KeychainHelper.saveBatch([ProviderProfiles.activeProfileKey: "chatgpt", KeychainHelper.llmProviderKey: String?.none,
+                                           ChatGPTRoute.routeKey: "siwc"])
+            let noRecords = HostDiscover.reply()["provider_configured"]
+            try? PrivateStorage.ensureDirectory(siwc.registrationsFile.deletingLastPathComponent(), mode: 0o700)
+            var results: [Any?] = []
+            for file in [siwc.registrationsFile, siwc.tokenFile, siwc.keyFile] {
+                let existed = FileManager.default.fileExists(atPath: file.path)
+                if !existed { try? PrivateStorage.writeAtomically(Data("{}".utf8), to: file, mode: 0o600) }
+                var info = stat()
+                let mode = stat(file.path, &info) == 0 ? info.st_mode & 0o777 : 0o600
+                chmod(file.path, 0o000)
+                results.append(HostDiscover.reply()["provider_configured"])
+                chmod(file.path, mode)
+                if !existed { unlink(file.path) }
+            }
+            try? KeychainHelper.saveBatch([ProviderProfiles.activeProfileKey: had?[ProviderProfiles.activeProfileKey],
+                                           KeychainHelper.llmProviderKey: had?[KeychainHelper.llmProviderKey],
+                                           ChatGPTRoute.routeKey: had?[ChatGPTRoute.routeKey]])
+            log.check("DN1e the same for Sign in with ChatGPT: no records is \"not configured\"; registrations, sign-in records or the integrity key that cannot be read are each not known",
+                      noRecords as? Bool == false && results.count == 3 && results.allSatisfy { $0 as? String == nk },
+                      "\(String(describing: noRecords)) \(results)")
         }
 
         // The shared folder (registry and supervisor lock).
@@ -359,6 +384,10 @@ enum HostContractKeepAwake {
         let again = HostContractLab.waitUntil(1.5) { KeepAwake.isHeld }
         log.check("KA10 on when absent; a choice saved by this process applies at once, both ways", held && released && again)
         KeepAwake.stopFollowing()
+        log.check("KA11 the status says what is wanted from the settings as they were read: on when absent, off when saved off, and not_known when they cannot be read (never the default)",
+                  KeepAwake.statusBlock(settings: .value([:]))["wanted"] as? Bool == true
+                  && KeepAwake.statusBlock(settings: .value([KeychainHelper.keepAwakeEnabledKey: "false"]))["wanted"] as? Bool == false
+                  && KeepAwake.statusBlock(settings: .notKnown)["wanted"] as? String == HostStoredState.notKnown)
         holders(log)
         #else
         log.check("KA1 following holds nothing on this system and does not fail", !KeepAwake.isHeld && KeepAwake.isFollowing)

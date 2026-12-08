@@ -181,8 +181,18 @@ enum KeepAwake {
     }
 
     /// `host_status.keep_awake`, computed by the process about itself.
-    static func statusBlock() -> [String: Any] {
-        ["wanted": savedChoice(), "held": isHeld, "confirmed": confirmation().rawValue]
+    /// `wanted` is the saved choice as `settings` shows it: settings that
+    /// cannot be read give `not_known`, never the default.
+    static func statusBlock(settings: HostStored<[String: String]> = HostStoredState.settings()) -> [String: Any] {
+        let wanted: Any
+        if let reader = savedChoiceForTesting {
+            wanted = reader()
+        } else if let store = settings.value {
+            wanted = choice(fromStored: store[KeychainHelper.keepAwakeEnabledKey])
+        } else {
+            wanted = HostStoredState.notKnown
+        }
+        return ["wanted": wanted, "held": isHeld, "confirmed": confirmation().rawValue]
     }
 
     /// Evidence for the quick-setup keep-awake row and doctor: is an

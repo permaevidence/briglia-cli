@@ -71,7 +71,7 @@ struct HostContractSelftest: AsyncParsableCommand {
             defer { try? FileManager.default.removeItem(atPath: root) }
             let environment = HostContractLab.cleanEnvironment(root: root)
             let result = HostContractLab.run([HostContractLab.selfPath, "__host-contract-selftest", "--group", name],
-                                             environment: environment, timeout: 420, passThrough: true)
+                                             environment: environment, timeout: 660, passThrough: true)
             // A group that ended without its summary did not finish.
             if result.status != 0 || !result.output.contains("host contract checks passed (\(name))") { failed.append(name) }
         }
@@ -82,9 +82,9 @@ struct HostContractSelftest: AsyncParsableCommand {
 
     static func runGroup(_ name: String, _ log: HostCheckLog) async {
         let watchdog = Task.detached {
-            try? await Task.sleep(nanoseconds: 400_000_000_000)
+            try? await Task.sleep(nanoseconds: 640_000_000_000)
             if !Task.isCancelled {
-                print("✖ WATCHDOG: host contract group \(name) exceeded 400 s; aborting")
+                print("✖ WATCHDOG: host contract group \(name) exceeded 640 s; aborting")
                 Foundation.exit(3)
             }
         }

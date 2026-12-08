@@ -29,24 +29,45 @@ final class MenuHost {
 
     /// The page's Stop under a host, decided when it is pressed: true once
     /// the stop is recorded (the durable intent, a new generation per
-    /// press) or a quit was already accepted; false when it could not be
-    /// recorded, and then nothing is closed.
-    static func hostedStopDecision(_ manager: ConversationManager) -> @MainActor @Sendable () -> Bool {
+    /// press, also over a hand-over accepted before) or a stop was already
+    /// accepted; false when it could not be recorded, and then nothing is
+    /// closed by this press. A press that records the stop owns its page's
+    /// answer: the shutdown waits until `delivered` says the page has it.
+    static func hostedStopDecision(_ manager: ConversationManager,
+                                   delivered: @escaping @MainActor @Sendable () async -> Void = { await MenuHost.stopAnswerDelivered() })
+        -> @MainActor @Sendable () -> Bool {
         { [weak manager] in
             guard let manager else { return false }
-            return HostQuit.shared.accepted || HostQuit.shared.stopPill(on: .live(manager))
+            switch HostQuit.shared.stopPill(on: .live(manager)) {
+            case .notRecorded: return false
+            case .alreadyStopping: return true
+            case .recorded:
+                HostQuit.shared.carryOut(manager: manager, delivery: delivered)
+                return true
+            }
         }
     }
 
-    /// Under a host: carries out the Stop this hub's page already had
+    /// Under a host: the hub's page has its answer to Stop and the hub is
+    /// closed (set by the hub's watcher, through `hostedShutdown`).
+    nonisolated(unsafe) static var stopAnswerOut = false
+
+    /// Returns when the page has its answer to Stop, or after the delivery
+    /// limit.
+    static func stopAnswerDelivered() async {
+        let limit = ProcessInfo.processInfo.systemUptime + HostQuit.deliveryLimitSeconds
+        while !stopAnswerOut, ProcessInfo.processInfo.systemUptime < limit {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+    }
+
+    /// Under a host: called once the page has its answer to a Stop it had
     /// decided (set with the hub).
     nonisolated(unsafe) static var hostedShutdown: (@MainActor () -> Void)?
 
     private init(manager: ConversationManager) async throws {
-        Self.hostedShutdown = { [weak manager] in
-            guard let manager, HostQuit.shared.accepted else { return }
-            HostQuit.shared.carryOut(manager: manager) {}
-        }
+        Self.stopAnswerOut = false
+        Self.hostedShutdown = { Self.stopAnswerOut = true }
         guard let directory = QuickSetupPreflight.pageDirectory(),
               ["menu.html", "menu.js", "menu.css"].allSatisfy({ FileManager.default.fileExists(atPath: directory.appendingPathComponent($0).path) }) else {
             throw BrowserSettingsWorkflow.Invalid(text: "The menu page is missing from this installation. Reinstall Briglia.")

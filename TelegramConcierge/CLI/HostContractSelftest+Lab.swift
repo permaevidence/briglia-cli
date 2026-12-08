@@ -155,6 +155,41 @@ enum HostContractPairing {
         await session3.handle(line: "{\"op\":\"confirm\"}")
         log.check("TF3 once a cancel was seen, a later confirm is answered cancelled and saves nothing",
                   lab3.last()["cancelled"] as? Bool == true && lab3.applied.isEmpty && session3.finished && leaseFree)
+
+        // The cancel arrives while the settings writer is past its own
+        // checks and has not begun its durable phase (the other thread's
+        // cancel, played inside that interval).
+        let lab4 = Lab()
+        let session4 = await ready(lab4, "op-S")
+        var looked = 0
+        let cancel4 = session4.cancel
+        SettingsWriter.beforeLastLookForTesting = { looked += 1; cancel4.set() }
+        await session4.handle(line: "{\"op\":\"confirm\"}")
+        SettingsWriter.beforeLastLookForTesting = nil
+        await session4.handle(line: "{\"op\":\"cancel\"}")
+        log.check("TF4 a cancel between the writer's own checks and its durable phase: the last look refuses, nothing is saved, no receipt, not paired, answered cancelled",
+                  looked == 1 && lab4.applied.count == 1 && !session4.paired && !session4.cancel.durableBegun && leaseFree
+                  && stored(KeychainHelper.telegramChatIdKey) == before && receipt is NSNull
+                  && !lab4.out.contains { $0["paired"] as? Bool == true } && lab4.last()["cancelled"] as? Bool == true,
+                  "looked=\(looked) \(lab4.out)")
+        log.check("TF5 the writer's hook is taken down after the commit", SettingsWriter.lastLookBeforeDurable == nil)
+
+        // The cancel arrives after the durable phase began: the batch is
+        // wholly written and the pairing is reported as made.
+        let lab5 = Lab()
+        let session5 = await ready(lab5, "op-T")
+        let cancel5 = session5.cancel
+        let tokenBefore = stored(KeychainHelper.telegramBotTokenKey)
+        SettingsWriter.afterSecretsWriteForTesting = { cancel5.set() }
+        await session5.handle(line: "{\"op\":\"confirm\"}")
+        SettingsWriter.afterSecretsWriteForTesting = nil
+        log.check("TF6 a cancel after the durable phase began does not undo it: the bot, the chat and the receipt are saved in one batch and the answer is paired",
+                  session5.paired && session5.cancel.durableBegun && lab5.out.contains { $0["paired"] as? Bool == true }
+                  && stored(KeychainHelper.telegramChatIdKey) == "4242" && receipt as? String == "op-T" && leaseFree,
+                  "\(lab5.out) receipt=\(receipt)")
+        // (Back to what the next checks start from.)
+        try? KeychainHelper.saveBatch([KeychainHelper.telegramBotTokenKey: tokenBefore, KeychainHelper.telegramChatIdKey: before,
+                                       KeychainHelper.telegramPairOperationKey: nil])
     }
 
     @MainActor
@@ -373,6 +408,8 @@ enum HostContractDaemon {
         restartAndQuit(log)
         signalAndInterruptedRestart(log)
         restartOvertaken(log)
+        arrivingDuringRestart(log)
+        updateExecAtEntry(log)
         leases(log)
         fullMode(log)
     }
@@ -541,7 +578,7 @@ enum HostContractDaemon {
     private static func restartOvertaken(_ log: HostCheckLog) {
         unlink(HostFiles.exit.path)
         try? KeychainHelper.delete(key: KeychainHelper.keepAwakeEnabledKey)
-        let daemon = start([HostReexecSeam.pauseKey: "5000"], hosted: "lab-nonce-8")
+        let daemon = start([HostReexecSeam.pauseKey: "20000"], hosted: "lab-nonce-8")
         defer { daemon.kill9() }
         guard let first = ready(daemon) else { return log.check("DR1 the daemon starts", false, daemon.text) }
         let instance = first["instance_id"] as? String ?? ""
@@ -557,8 +594,12 @@ enum HostContractDaemon {
         let code = daemon.wait(40)
         _ = save.wait(60)
         let record = exitRecord()
-        log.check("DR1 a quit accepted while a /restart is held before its exec: the reply arrives, the restart never execs (image 1), exit 0 with the record `stop`",
-                  quit?["decision"] as? String == "accepted" && code == 0 && record?["reason"] as? String == "stop" && record?["image"] as? Int == 1
+        // (The pause ends when the quit is accepted, so the restart goes on
+        // to its last step while the process is still there: its line in
+        // the log is the proof that it gave way there, not that it slept.)
+        let gaveWay = daemon.text.contains("the restart gives way and does not replace this process")
+        log.check("DR1 a quit accepted while a /restart is held before its exec: the reply arrives, the restart reaches its last step and gives way (no exec: image 1), exit 0 with the record `stop`",
+                  quit?["decision"] as? String == "accepted" && gaveWay && code == 0 && record?["reason"] as? String == "stop" && record?["image"] as? Int == 1
                   && record?["request_id"] as? String == "z1" && record?["nonce"] as? String == "lab-nonce-8",
                   "\(String(describing: quit)) \(String(describing: code)) \(String(describing: record))\n\(daemon.text.suffix(500))")
         let answer = HostContractLab.lastJSONLine(save.text)
@@ -568,6 +609,101 @@ enum HostContractDaemon {
         log.check("DR2 the settings save that arrived with it gets its answer before the exit, and the answer is what the store says (saved, or plainly refused; never lost)",
                   (applied && saved == false) || (refused && saved == true), "\(save.text.suffix(400)) saved=\(String(describing: saved))")
         try? KeychainHelper.delete(key: KeychainHelper.keepAwakeEnabledKey)
+        // The stop took the displaced restart's announcement with it.
+        log.check("DR3 after the accepted stop no restart is left announced: the next start is not that restart completing",
+                  !FileManager.default.fileExists(atPath: StoragePaths.dataRoot.appendingPathComponent("upgrade_restart.json").path))
+    }
+
+    /// Connections that arrive while an in-place restart reaches its exec:
+    /// each one is answered or sees the end of its stream. None is left in
+    /// the new image unread.
+    private static func arrivingDuringRestart(_ log: HostCheckLog) {
+        unlink(HostFiles.exit.path)
+        // (Development switches: every accepted connection waits 300 ms for
+        // its close-on-exec flag, and the restart holds 1.5 s before its
+        // exec. Connections arrive faster than they are taken, so one is in
+        // that step when the exec comes.)
+        signal(SIGPIPE, SIG_IGN)
+        let daemon = start([AppChatSocketServer.acceptGapKey: "300", HostReexecSeam.pauseKey: "1500"], hosted: "lab-nonce-10")
+        defer { daemon.kill9() }
+        guard let first = ready(daemon, 120) else { return log.check("DC1 the daemon starts", false, daemon.text) }
+        Thread.detachNewThread { _ = HostContractLab.request(["type": "command", "line": "/restart"], reply: "command_result", timeout: 20) }
+        _ = HostContractLab.waitUntil(15) { daemon.text.contains("Restarting now") || FileManager.default.fileExists(atPath: StoragePaths.dataRoot.appendingPathComponent("upgrade_restart.json").path) }
+        var clients: [TestChatClient] = []
+        for _ in 0..<35 {
+            if let client = TestChatClient.connect(path: AppChatSocketServer.socketURL.path) { clients.append(client) }
+            usleep(100_000)
+        }
+        var second: [String: Any]?
+        _ = HostContractLab.waitUntil(90) {
+            second = status(8)
+            return second?["image"] as? Int == 2
+        }
+        // Every connection: an answer to `host_status`, or the end of the
+        // stream. Silence is a connection the new image holds and never reads.
+        var answered = 0, ended = 0, silent = 0
+        /// What is waiting on the connection is read away: true at the end
+        /// of the stream.
+        func atEnd(_ fd: Int32, waitMilliseconds: Int32) -> Bool {
+            var chunk = [UInt8](repeating: 0, count: 65536)
+            var wait = waitMilliseconds
+            while true {
+                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                guard poll(&pfd, 1, wait) > 0 else { return false }
+                if read(fd, &chunk, chunk.count) <= 0 { return true }
+                wait = 0
+            }
+        }
+        for var client in clients {
+            if atEnd(client.fd, waitMilliseconds: 0) { ended += 1; client.closeConnection(); continue }
+            let ref = UUID().uuidString
+            client.sendLine(["type": "host_status", "ref": ref])
+            if client.readEvent(ofType: "host_status_result", timeoutSeconds: 6, matching: { $0["ref"] as? String == ref }) != nil {
+                answered += 1
+            } else if atEnd(client.fd, waitMilliseconds: 1500) {
+                ended += 1
+            } else {
+                silent += 1
+            }
+            client.closeConnection()
+        }
+        log.check("DC1 connections made while a real /restart reaches its exec: each is answered or sees the end of its stream, none is left unread in the new image",
+                  second?["image"] as? Int == 2 && second?["instance_id"] as? String == first["instance_id"] as? String
+                  && silent == 0 && ended >= 1 && answered >= 1,
+                  "connections=\(clients.count) answered=\(answered) ended=\(ended) silent=\(silent)")
+        let quit = HostContractLab.quit(attempt: "c1", seq: 996, instance: first["instance_id"] as? String ?? "", condition: "confirmed")
+        let code = daemon.wait(40)
+        log.check("DC2 it then stops as asked", quit?["decision"] as? String == "accepted" && code == 0, "\(String(describing: quit)) \(String(describing: code))")
+    }
+
+    /// The update exec at a hosted daemon's entry: the updated image is the
+    /// same launch, and an exec that fails is a refused start.
+    private static func updateExecAtEntry(_ log: HostCheckLog) {
+        func run(_ mode: String) -> (status: Int32, report: [String: Any]?, text: String) {
+            unlink(HostFiles.exit.path)
+            let report = StoragePaths.dataRoot.appendingPathComponent("update-exec-\(mode).json")
+            unlink(report.path)
+            var environment = HostContractLab.childEnvironment(["BRIGLIA_HOST_CONTRACT_REPORT": report.path])
+            environment[HostContext.hostKey] = "mac-app/1"
+            environment[HostContext.nonceKey] = "lab-nonce-11"
+            let result = HostContractLab.run([HostContractLab.selfPath, "__host-contract-selftest", "--role", "update-exec", mode],
+                                             environment: environment, timeout: 60)
+            defer { unlink(report.path) }
+            return (result.status, HostContractLab.json(report), result.output)
+        }
+        let ok = run("ok")
+        log.check("DU1 the update exec at a hosted daemon's entry hands the launch on: the same instance, the next image, still the host's launch, and the restart's record is written before it",
+                  ok.status == 0 && ok.report?["instance"] as? String == ok.report?["instance_before"] as? String
+                  && (ok.report?["instance"] as? String ?? "").count == 32 && ok.report?["image"] as? Int == 2
+                  && ok.report?["hosted"] as? Bool == true && ok.report?["record"] as? String == "reexec",
+                  "status=\(ok.status) \(String(describing: ok.report)) \(ok.text.suffix(300))")
+        let failed = run("fail")
+        let record = exitRecord()
+        log.check("DU2 an update exec that fails ends the start with exit 75 and the exit record `start_failed` of this launch",
+                  failed.status == 75 && record?["reason"] as? String == "start_failed" && record?["detail"] as? String == "update exec"
+                  && record?["nonce"] as? String == "lab-nonce-11",
+                  "status=\(failed.status) \(String(describing: record)) \(failed.text.suffix(300))")
+        unlink(HostFiles.exit.path)
     }
 
     private static func leases(_ log: HostCheckLog) {
@@ -676,6 +812,7 @@ enum HostContractRoles {
         switch role {
         case "assistant": assistant(arguments.first ?? "independent")
         case "after-exec": afterExec(arguments)
+        case "update-exec": updateExec(arguments.first ?? "ok")
         case "hold-lease":
             // Another process on the instance lease, until its input closes.
             guard case .success(let lease) = InstanceLease.acquire(label: "daemon") else { Foundation.exit(1) }
@@ -687,6 +824,41 @@ enum HostContractRoles {
     }
 
     static var reportPath: String { ProcessInfo.processInfo.environment["BRIGLIA_HOST_CONTRACT_REPORT"] ?? "/dev/null" }
+
+    /// A daemon's entry that finds a newer installed release (a made-up
+    /// one): `reexecIfOlder` as the member entry calls it. `ok`: the exec
+    /// is caught and what the next image would read is reported. `fail`:
+    /// the exec fails.
+    private static func updateExec(_ mode: String) {
+        // (The report's path is read before the entry takes the variables.)
+        let report = reportPath
+        HostContext.adopt(headless: true)       // as `daemon` does, before the member entry
+        StoragePaths.ensureRoots()
+        let root = StoragePaths.dataRoot.appendingPathComponent("update-exec-\(getpid())", isDirectory: true)
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let binary = root.appendingPathComponent("briglia-next")
+        try? Data("the next image".utf8).write(to: binary)
+        let paths = UpgradeBarrier.Paths(root: root)
+        let installed = UpgradeBarrier.Installed(version: "9.9.9", sequence: ReleaseSequence.compiled + 1, executable: binary.path,
+                                                 binarySHA256: UpgradeBarrier.sha256(file: binary) ?? "", bundleHash: "absent")
+        try? UpgradeBarrier.encoder().encode(installed).write(to: paths.installed)
+        let before = HostContext.instanceID
+        UpgradeBarrier.reexecIfOlder(paths, runningSequence: ReleaseSequence.compiled) { path, _ in
+            guard mode == "ok" else { errno = ENOENT; return }
+            let next = HostContext.read(environment: ProcessInfo.processInfo.environment, pid: getpid(), headless: true)
+            let object: [String: Any] = [
+                "path": path, "instance_before": before, "instance": next.instanceID, "image": next.image,
+                "hosted": next.hostValue != nil && !next.inherited && !next.supervised,
+                "record": HostContractLab.json(HostFiles.exit)?["reason"] ?? NSNull(),
+            ]
+            if let data = try? JSONSerialization.data(withJSONObject: object) { try? data.write(to: URL(fileURLWithPath: report)) }
+            try? FileManager.default.removeItem(at: root)
+            Foundation.exit(0)
+        }
+        // Returned: the made-up release was not taken as installed.
+        Foundation.exit(3)
+    }
 
     /// Starts the supervisor as the assistants page does (or, for the
     /// controls, as a direct child), waits until it holds its lock, then

@@ -556,6 +556,12 @@ enum UpgradeService {
         }
     }
 
+    /// A restart that will not happen (a stop was accepted while it was on
+    /// its way): its announcement goes with it.
+    static func clearRestartMarker() {
+        try? FileManager.default.removeItem(at: restartMarkerURL)
+    }
+
     /// Returns the marker when this process is a post-exec restart, deleting
     /// it. Stale markers (an exec that never happened, a manual restart days
     /// later) are discarded silently.
@@ -581,13 +587,17 @@ enum UpgradeService {
         let restartArguments = RestartArgv.current
         // Host contract: an accepted quit is never followed by an in-place
         // restart. The commands refuse, and a restart already on its way
-        // parks at its last suspension (`HostQuit.parkIfClosing`), leaving
-        // the shutdown to the graceful path the quit started. Nothing
-        // reaches this line after an accepted quit; if something ever does,
-        // it waits for that path too instead of ending the process itself.
+        // gives way at its last suspension (`HostQuit.parkIfClosing`); the
+        // accepted request ends the process. Nothing reaches this line
+        // after an accepted quit (no suspension lies between that hook and
+        // this call). If something ever does, it gives way here too, starts
+        // nothing, and after a bound ends with the accepted quit's record.
         if HostQuit.refusesReexec {
-            HostQuit.requestShutdown()
-            while true { RunLoop.current.run(until: Date().addingTimeInterval(0.25)) }
+            let limit = Date().addingTimeInterval(HostQuit.gracefulLimitSeconds + HostQuit.deliveryLimitSeconds + 5)
+            while Date() < limit { RunLoop.current.run(until: Date().addingTimeInterval(0.25)) }
+            TerminalSession.releaseLeaseForShutdown()
+            HostExitPlan.writeFinalRecord()
+            exit(0)
         }
         if adaCLIVersion.hasSuffix("-dev"), let intercept = restartInterceptForTesting {
             restartArgumentsForTesting = restartArguments
@@ -611,6 +621,10 @@ enum UpgradeService {
         // says the restart was interrupted).
         HostContext.prepareForReexec()
         HostExitRecord.write(.reexec)
+        // No connection may be taken between here and the exec without its
+        // close-on-exec flag (the accepting thread holds this lock around
+        // `accept` and the flag).
+        ExecDescriptors.holdForExec()
         execv(HostReexecSeam.path(executableURL.path), argv)
         // Only reached when exec itself failed — the swapped binary exists
         // (bundle-check passed), so this is exotic. Exit loudly; the marker

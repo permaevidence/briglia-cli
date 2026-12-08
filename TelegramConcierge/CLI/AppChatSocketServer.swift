@@ -88,13 +88,42 @@ final class AppChatSocketServer {
         guard let fd = Self.makeListener(path: path) else { return }
         listenerFD = fd
         subscribe(to: manager)
-        startAcceptLoop(listenerFD: fd)
+        // A connection is taken with a lock held (`ExecDescriptors`), so
+        // the listener never blocks inside `accept`.
+        let flags = fcntl(fd, F_GETFL)
+        if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
+        if RuntimeSeams.isDev, let raw = ProcessInfo.processInfo.environment[Self.acceptGapKey], let ms = UInt32(raw), ms > 0, ms <= 5_000 {
+            Self.acceptGapMicrosecondsForTesting = ms * 1_000
+        }
+        let token = AcceptToken()
+        acceptToken = token
+        startAcceptLoop(listenerFD: fd, token: token)
     }
+
+    /// Says to an accept loop that its listener is closed (the descriptor's
+    /// number can be given to something else right after).
+    final class AcceptToken: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = false
+        var stopped: Bool { lock.lock(); defer { lock.unlock() }; return value }
+        func stop() { lock.lock(); value = true; lock.unlock() }
+    }
+    private var acceptToken: AcceptToken?
+
+    /// Development builds only: milliseconds between `accept` and the
+    /// close-on-exec flag (the test of a connection that arrives while an
+    /// in-place restart reaches its exec).
+    nonisolated static let acceptGapKey = "BRIGLIA_TEST_ACCEPT_GAP_MS"
+    nonisolated(unsafe) static var acceptGapMicrosecondsForTesting: UInt32?
+    /// Selftests only: the close-on-exec flag cannot be set.
+    nonisolated(unsafe) static var failCloexecForTesting = false
 
     /// Close the listener and every client. Used by shutdown and tests; a
     /// crashed process instead relies on the next start()'s stale unlink.
     func stop() {
         if listenerFD >= 0 {
+            acceptToken?.stop()
+            acceptToken = nil
             shutdown(listenerFD, Int32(SHUT_RDWR))
             close(listenerFD)
             listenerFD = -1
@@ -161,18 +190,47 @@ final class AppChatSocketServer {
         return fd
     }
 
-    private nonisolated func startAcceptLoop(listenerFD: Int32) {
+    private nonisolated func startAcceptLoop(listenerFD: Int32, token: AcceptToken) {
         Thread.detachNewThread { [weak self] in
             while true {
-                let fd = accept(listenerFD, nil, nil)
-                if fd < 0 {
+                // Wait for a connection without the lock; take it with it.
+                var waiting = pollfd(fd: listenerFD, events: Int16(POLLIN), revents: 0)
+                let ready = poll(&waiting, 1, 250)
+                if token.stopped { break }  // listener closed (stop())
+                if ready < 0 {
                     if errno == EINTR { continue }
-                    break  // listener closed (stop()) or fatal
+                    break
                 }
+                if ready == 0 { continue }
                 // A connection ends with the image that accepted it: across
                 // the in-place restart its peer sees the end of the stream,
-                // never silence from an image that no longer reads it.
-                _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+                // never silence from an image that no longer reads it. The
+                // descriptor gets its close-on-exec flag in the same locked
+                // step that creates it, and the exec path holds that lock
+                // from before its exec: no accepted descriptor exists
+                // without the flag when the image is replaced. One whose
+                // flag cannot be set is closed.
+                let taken: (fd: Int32, fatal: Bool) = ExecDescriptors.accepting {
+                    if token.stopped { return (-1, true) }
+                    let fd = accept(listenerFD, nil, nil)
+                    if fd < 0 {
+                        let code = errno
+                        return (-1, !(code == EINTR || code == EAGAIN || code == EWOULDBLOCK || code == ECONNABORTED))
+                    }
+                    if let gap = Self.acceptGapMicrosecondsForTesting { usleep(gap) }
+                    if Self.failCloexecForTesting || fcntl(fd, F_SETFD, FD_CLOEXEC) != 0 {
+                        close(fd)
+                        return (-1, false)
+                    }
+                    return (fd, false)
+                }
+                if taken.fatal { break }  // listener closed (stop()) or fatal
+                let fd = taken.fd
+                guard fd >= 0 else { continue }
+                // (A connection taken from a non-blocking listener inherits
+                // that mode on some systems; the connection itself blocks.)
+                let mode = fcntl(fd, F_GETFL)
+                if mode >= 0, mode & O_NONBLOCK != 0 { _ = fcntl(fd, F_SETFL, mode & ~O_NONBLOCK) }
                 guard let peer = Self.peerUID(of: fd), peer == getuid() else {
                     print("[AppChatSocket] refused connection: peer UID mismatch")
                     close(fd)
@@ -884,4 +942,22 @@ final class ClientHandle: @unchecked Sendable {
             close(fd)
         }
     }
+}
+
+/// Descriptors that `accept` makes are created without close-on-exec, and a
+/// thread other than the one that execs makes them. Both sides take this
+/// lock: the accepting side around `accept` and its flag, the exec path for
+/// good right before its `execv`. So the image is never replaced with a
+/// connection in it that the new image would hold and never read.
+enum ExecDescriptors {
+    private static let lock = NSLock()
+
+    static func accepting<T>(_ body: () -> T) -> T {
+        lock.lock(); defer { lock.unlock() }
+        return body()
+    }
+
+    /// Called once, by the path that is about to replace the image. Never
+    /// released: either the exec follows, or the process ends.
+    static func holdForExec() { lock.lock() }
 }

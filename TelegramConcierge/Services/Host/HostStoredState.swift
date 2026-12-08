@@ -56,10 +56,24 @@ enum HostStoredState {
     static func provider(_ store: [String: String]) -> HostStored<ProviderProfiles.Profile> {
         if let raw = nonEmpty(store, ProviderProfiles.activeProfileKey) {
             guard let profile = ProviderProfiles.Profile(rawValue: raw) else { return .notKnown }
-            // The ChatGPT login lives in a file of its own: one that cannot
-            // be read says nothing about whether the user is signed in.
-            if profile == .chatgpt, nonEmpty(store, ChatGPTRoute.routeKey) != "siwc" {
-                do { _ = try SubscriptionAuthStore().read() } catch { return .notKnown }
+            // The ChatGPT sign-in lives in files of its own, on either
+            // route: files that cannot be read say nothing about whether
+            // the user is signed in. Each is read once, and the answer is
+            // made of that read.
+            if profile == .chatgpt {
+                let value: (String) -> String? = { nonEmpty(store, $0) }
+                do {
+                    let configured: Bool
+                    if nonEmpty(store, ChatGPTRoute.routeKey) == "siwc" {
+                        configured = try SIWCSelection.configuredOrThrow(SIWCSelection.selectionSnapshot(load: value))
+                    } else {
+                        let login = try SubscriptionAuthStore().read()
+                        configured = ProviderProfiles.chatgptLoginConfigured(login, value: value)
+                    }
+                    return configured ? .value(profile) : .absent
+                } catch {
+                    return .notKnown
+                }
             }
             return ProviderProfiles.isConfigured(profile) ? .value(profile) : .absent
         }

@@ -629,6 +629,15 @@ final class SettingsWriter {
         return [URL(fileURLWithPath: op.store).standardizedFileURL.path]
     }
 
+    /// Set by a caller in a process of its own for the time of its one
+    /// commit: asked as the writer's last write-free act. A text refuses
+    /// the commit (nothing is written); nil lets the durable phase begin,
+    /// and the caller knows from then on that it has.
+    nonisolated(unsafe) static var lastLookBeforeDurable: (() -> String?)?
+    /// Selftests only: runs right before that last look (after the
+    /// decision point's own checks).
+    nonisolated(unsafe) static var beforeLastLookForTesting: (() -> Void)?
+
     /// Selftest seams for the durable steps.
     nonisolated(unsafe) static var authStoreForTesting: ((String) -> SubscriptionAuthStore)?
     nonisolated(unsafe) static var afterIntentForTesting: (() throws -> Void)?
@@ -764,6 +773,13 @@ final class SettingsWriter {
             }
             if routeChanged && !holdsBarrier && !immediate { return .needsBarrier }
 
+            // The last write-free act. A caller whose cancellation arrives on
+            // another thread (the Telegram pairing step of a managing
+            // program) is asked here, in this same step: a cancel seen up
+            // to this look saves nothing, and one that comes after it finds
+            // the batch being written.
+            Self.beforeLastLookForTesting?()
+            if let why = Self.lastLookBeforeDurable?() { return .refused(why, code: "admission") }
             // 8. Durable effects, in order. After 8.1 nothing restarts.
             enterDurable()
             let journal = change.hasAuthEffect || pending != nil

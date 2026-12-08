@@ -124,6 +124,24 @@ enum SIWCSelection {
         return store.usability(record, registration: registration, key: try? store.integrityKey(create: false)) == .usable
     }
 
+    /// `isConfigured` for a reader that must keep "could not be read" apart
+    /// from "not signed in" (the host contract's discovery and status): the
+    /// registrations, the sign-in records and the integrity key are each
+    /// read once, a failed read is thrown, and the answer is made of what
+    /// was read.
+    static func configuredOrThrow(_ selection: [String: String], store: SIWCStore = .resolved()) throws -> Bool {
+        let registrations = try store.readRegistrations()
+        let tokens = try store.readTokens()
+        let key = try store.integrityKey(create: false)
+        guard reactivationDelta(stored: selection) != nil,
+              let registrations, let active = registrations.active,
+              let registration = registrations.registration(active),
+              selection[ChatGPTRoute.siwcRegistrationKey] == SIWCEndpoint.registrationFingerprint(clientId: active),
+              selection[ChatGPTRoute.siwcIdentityKey] == SIWCEndpoint.identityFingerprint(clientId: active, sub: registration.sub),
+              let record = tokens?.record(active) else { return false }
+        return store.usability(record, registration: registration, key: key) == .usable
+    }
+
     /// Whether this assistant's saved ChatGPT selection is on the SIWC route.
     static func selectsSIWC(_ stored: [String: String]) -> Bool { stored[ChatGPTRoute.routeKey] == "siwc" }
 

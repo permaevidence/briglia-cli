@@ -251,9 +251,12 @@ extension ConversationManager: SettingsOwnerHost, SettingsApplyKicking {
         return await gate.acquireForLifecycle()
     }
 
+    /// How long a shutdown waits for a settings writer that holds the gate.
+    nonisolated static let settingsShutdownLimitSeconds: Double = 8
+
     /// Graceful shutdown: admission closes for good; a holder past its first
     /// durable write is waited for (bounded by the signal grace).
-    func settleSettingsForShutdown(timeoutSeconds: Double = 8) async {
+    func settleSettingsForShutdown(timeoutSeconds: Double = ConversationManager.settingsShutdownLimitSeconds) async {
         guard let writer = settingsWriterStorage else { return }
         writer.gate.closeAdmission(reason: "Briglia is stopping; try again when it is back.")
         let deadline = ProcessInfo.processInfo.systemUptime + timeoutSeconds
