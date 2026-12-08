@@ -138,6 +138,7 @@ enum ProfileProvisioning {
         KeychainHelper.visionPreprocessorReasoningEffortKey,
         KeychainHelper.serperApiKeyKey, KeychainHelper.jinaApiKeyKey, KeychainHelper.keylessSearchKey,
         KeychainHelper.phoneAppEnabledKey,
+        KeychainHelper.keepAwakeEnabledKey,
         KeychainHelper.webSearchOpenAIApiKeyKey, KeychainHelper.webSearchOpenCodeApiKeyKey,
         KeychainHelper.geminiApiKeyKey, KeychainHelper.imageGenerationProviderKey, KeychainHelper.geminiImageModelKey,
         KeychainHelper.geminiImageInputCostPerMillionTokensUSDKey, KeychainHelper.geminiImageOutputTextCostPerMillionTokensUSDKey,

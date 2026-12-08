@@ -67,6 +67,7 @@ enum SettingsKeyRoles {
 
     static let otherKeys: Set<String> = [
         KeychainHelper.telegramBotUsernameKey, KeychainHelper.assistantGreetingPendingKey,
+        KeychainHelper.telegramPairOperationKey,
         KeychainHelper.retiredWhatsappOwnerPhoneKey,
         KeychainHelper.balanceThresholdOpenRouterUSDKey, KeychainHelper.balanceThresholdSerperCreditsKey,
         KeychainHelper.balanceThresholdJinaTokensKey,
@@ -95,6 +96,9 @@ enum SettingsKeyRoles {
         // per process; a save changes what the NEXT process starts, nothing
         // a request of this one uses.
         KeychainHelper.phoneAppEnabledKey,
+        // The keep-awake choice: a power request of the process itself,
+        // followed while running; nothing a request to a model uses.
+        KeychainHelper.keepAwakeEnabledKey,
     ]
 
     // MARK: Generated key families

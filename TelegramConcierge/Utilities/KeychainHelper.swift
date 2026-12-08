@@ -367,6 +367,10 @@ enum KeychainHelper {
     }
 
     private static func notifyObserver(before: [String: String], after: [String: String]) {
+        // The keep-awake choice saved by this process applies at once.
+        if before[keepAwakeEnabledKey] != after[keepAwakeEnabledKey] {
+            KeepAwake.settingChanged(toStored: after[keepAwakeEnabledKey])
+        }
         guard let observer = writeObserver else { return }
         var changed = Set<String>()
         for (k, v) in after where before[k] != v { changed.insert(k) }
@@ -552,6 +556,10 @@ extension KeychainHelper {
     /// first pairing offer is made, with the phone app switched on.
     static let phoneLinkKeyKey = "phone_link_key"
     static let telegramChatIdKey = "telegram_chat_id"
+    /// The receipt of a pairing session (`setup-api telegram-pair`): the
+    /// operation id of the attempt that saved the bot and the chat, written
+    /// in the same batch as they are. Not a secret.
+    static let telegramPairOperationKey = "telegram_pair_operation"
     /// The bot's @username as last seen by getMe (display only; several
     /// assistants: the menu's Assistants cards and `/status`).
     static let telegramBotUsernameKey = "telegram_bot_username"
@@ -573,6 +581,9 @@ extension KeychainHelper {
     /// The phone app switch: "true" / "false"; absent = the build default
     /// (ON). Read once per process (`PhoneAppSwitch`).
     static let phoneAppEnabledKey = "ada.phoneApp.enabled"
+    /// "Keep this computer awake while Briglia runs": "true" / "false";
+    /// absent = on. Followed while running (`KeepAwake.follow`).
+    static let keepAwakeEnabledKey = "ada.keepAwake.enabled"
 
     // Low-balance warning thresholds (BalanceMonitor). Empty/unset → built-in
     // defaults ($5 / 200 credits / 1M tokens, settled 2026-07-07).

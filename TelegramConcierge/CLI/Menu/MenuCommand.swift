@@ -135,7 +135,7 @@ struct MenuCommand: AsyncParsableCommand {
             #endif
         }
 
-        KeepAwake.holdForProcessLifetime()
+        KeepAwake.follow()
         let runner = SetupJobRunner(secrets: [:])
         if let poison = SetupJobRunner.inheritLeftoverJournal(into: runner) {
             QuickSetupSession.printPoison(poison)
@@ -212,6 +212,9 @@ struct MenuCommand: AsyncParsableCommand {
                     if let link = await Self.liveHubLink() {
                         await menu.beginHandover(link: link)
                         handoverStarted = Date()
+                        // The Briglia that started has answered: it keeps
+                        // the computer awake from here on, not this menu.
+                        KeepAwake.stopFollowing()
                         print("\nBriglia started, so it now serves the menu itself. The page moves there; if it doesn't, open:\n  \(link)")
                     }
                 }

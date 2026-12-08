@@ -106,7 +106,7 @@ struct QuickSetup: AsyncParsableCommand {
         }
         defer { withExtendedLifetime(menuLock) {} }
 
-        KeepAwake.holdForProcessLifetime()   // the Mac's keep-awake row (as the menu)
+        KeepAwake.follow()   // the Mac's keep-awake row (as the menu)
         let runner = SetupJobRunner(secrets: secrets.redactions)
         if let poison = SetupJobRunner.inheritLeftoverJournal(into: runner) {
             QuickSetupSession.printPoison(poison)

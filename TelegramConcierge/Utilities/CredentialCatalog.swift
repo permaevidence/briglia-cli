@@ -113,6 +113,7 @@ enum CredentialCatalog {
         Entry(key: KeychainHelper.phoneLinkKeyKey, treatment: .redact, editProtected: true),
         Entry(key: KeychainHelper.telegramChatIdKey, treatment: .notSecret),
         Entry(key: KeychainHelper.telegramBotUsernameKey, treatment: .notSecret),
+        Entry(key: KeychainHelper.telegramPairOperationKey, treatment: .notSecret),
         Entry(key: KeychainHelper.assistantGreetingPendingKey, treatment: .notSecret),
         Entry(key: KeychainHelper.retiredWhatsappOwnerPhoneKey, treatment: .notSecret),  // retired 2026-10-24, until migrated
 
@@ -149,6 +150,7 @@ enum CredentialCatalog {
         Entry(key: KeychainHelper.jinaApiKeyKey, treatment: .visible),
         Entry(key: KeychainHelper.keylessSearchKey, treatment: .notSecret),
         Entry(key: KeychainHelper.phoneAppEnabledKey, treatment: .notSecret),
+        Entry(key: KeychainHelper.keepAwakeEnabledKey, treatment: .notSecret),
         // /websearch's choice (live menu plan B.4) and the settings writer's
         // bookkeeping (attempt markers, scope publication marker).
         Entry(key: WebSearchBackend.secretsSelectionKey, treatment: .notSecret),
