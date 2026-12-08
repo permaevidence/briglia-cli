@@ -24,7 +24,7 @@ enum HostContractSocket {
         var restarts = 0
         UpgradeService.restartInterceptForTesting = {
             restarts += 1
-            print("✖ an in-place restart was reached after an accepted quit")
+            print("✖ QS16 an in-place restart was reached after an accepted quit")
         }
         let instance = HostContext.newInstanceID()
         HostContext.setForTesting(HostContractLab.hostedState(nonce: "nonce-socket", instance: instance))
@@ -39,6 +39,8 @@ enum HostContractSocket {
         await afterAcceptance(log, manager: manager, instance: instance)
         exitRecords(log, manager: manager)
         lastPath(log)
+        HostContext.setForTesting(HostContractLab.hostedState(nonce: "nonce-socket", instance: instance))
+        await restartInFlight(log, manager: manager, instance: instance, shutdowns: { shutdowns }, restarts: { restarts })
         HostQuit.shared.resetForTesting()
         HostContext.setForTesting(nil)
     }
@@ -135,6 +137,7 @@ enum HostContractSocket {
         // Requests with a missing or invalid field decide nothing.
         for (label, body) in [("no attempt", ["type": "quit", "seq": 1, "instance_id": instance, "intent": "stop", "condition": "idle"] as [String: Any]),
                               ("no seq", ["type": "quit", "attempt": "a", "instance_id": instance, "intent": "stop", "condition": "idle"]),
+                              ("`true` for a seq", ["type": "quit", "attempt": "a", "seq": true, "instance_id": instance, "intent": "stop", "condition": "idle"]),
                               ("a wrong intent", ["type": "quit", "attempt": "a", "seq": 1, "instance_id": instance, "intent": "pause", "condition": "idle"]),
                               ("a wrong condition", ["type": "quit", "attempt": "a", "seq": 1, "instance_id": instance, "intent": "stop", "condition": "now"]),
                               ("a confirmed hand-over", ["type": "quit", "attempt": "a", "seq": 1, "instance_id": instance, "intent": "handover", "condition": "confirmed"]),
@@ -235,9 +238,23 @@ enum HostContractSocket {
         reset(manager)
         try? HostFiles.ensureDirectory()
         HostContractQuit.seed("stopped", counter: 3, id: "earlier")
-        let pill = HostQuit.shared.stopPill(on: .live(manager))
-        log.check("QA3 Stop in the menu under a host: the intent first, a new generation over `stopped`, admission closed",
-                  pill && HostQuitIntent.counter == 4 && (HostQuitIntent.id ?? "").hasPrefix("pill-") && manager.admissionPaused)
+        // The page's Stop, as the live menu's action calls it: decided when
+        // it is pressed. First a press that cannot be recorded.
+        let decide = MenuHost.hostedStopDecision(manager)
+        _ = manager.settingsWriter
+        HostIntent.failWriteForTesting = true
+        HostContractQuit.seed("running", counter: 3, id: "earlier")
+        let unrecorded = decide()
+        HostIntent.failWriteForTesting = false
+        log.check("QA3a a Stop pressed in the menu that cannot be recorded answers no: not closing, admission open, waiting settings writers untouched",
+                  !unrecorded && !HostQuit.shared.accepted && !manager.admissionPaused && manager.settingsWriterStorage?.gate.admissionClosedReason == nil
+                  && HostQuitIntent.desired == "running")
+        HostContractQuit.seed("stopped", counter: 3, id: "earlier")
+        let pill = decide()
+        log.check("QA3 Stop in the menu under a host is decided in the press: the intent first, a new generation over `stopped`, admission closed",
+                  pill && HostQuitIntent.counter == 4 && (HostQuitIntent.id ?? "").hasPrefix("pill-") && manager.admissionPaused
+                  && manager.settingsWriterStorage?.gate.admissionClosedReason != nil)
+        log.check("QA3b a second press while closing still answers yes and writes nothing more", decide() && HostQuitIntent.counter == 4)
         HostExitPlan.writeFinalRecord()
         let record = HostContractLab.json(HostFiles.exit)
         log.check("QA4 its exit record says stop, with the press's id and the intent generation",
@@ -249,9 +266,10 @@ enum HostContractSocket {
         HostIntent.failWriteForTesting = true
         let failed = await quit("w1", 5000, instance)
         HostIntent.failWriteForTesting = false
-        log.check("QA5 a stop whose intent cannot be written: refused intent_write_failed, admission open again, the intent unchanged",
+        log.check("QA5 a stop whose intent cannot be written: refused intent_write_failed, admission and waiting settings writers untouched, the intent unchanged",
                   failed?["decision"] as? String == "refused" && failed?["reason"] as? String == "intent_write_failed"
-                  && !manager.admissionPaused && !HostQuit.shared.accepted && HostQuitIntent.counter == 2 && HostQuitIntent.desired == "running")
+                  && !manager.admissionPaused && manager.settingsWriterStorage?.gate.admissionClosedReason == nil
+                  && !HostQuit.shared.accepted && HostQuitIntent.counter == 2 && HostQuitIntent.desired == "running")
 
         // A Briglia without a host honours quit and writes nothing.
         reset(manager)
@@ -302,6 +320,32 @@ enum HostContractSocket {
         unlink(HostFiles.exit.path)
         HostContext.setForTesting(HostContractLab.terminalState(headless: true))
         log.check("XR7 a Briglia without a host writes no exit record", !HostExitRecord.write(.signal) && !FileManager.default.fileExists(atPath: HostFiles.exit.path))
+    }
+
+    /// A `/restart` that is already on its way when a quit is accepted: it
+    /// never reaches its exec, and the shutdown is the graceful one.
+    @MainActor
+    private static func restartInFlight(_ log: HostCheckLog, manager: ConversationManager, instance: String,
+                                        shutdowns: () -> Int, restarts: () -> Int) async {
+        reset(manager)
+        final class Gate { var reached = false; var release: CheckedContinuation<Void, Never>? }
+        let gate = Gate()
+        ConversationManager.phoneBeforeExecDrainForTesting = {
+            gate.reached = true
+            await withCheckedContinuation { gate.release = $0 }
+        }
+        defer { ConversationManager.phoneBeforeExecDrainForTesting = nil }
+        let before = shutdowns()
+        Task { @MainActor in await manager.handleTerminalCommand("/restart") { _ in } }
+        guard await HostContractLab.waitUntilAsync(10, { gate.reached && gate.release != nil }) else {
+            return log.check("QS16 a /restart reaches its last step before the exec", false)
+        }
+        let accepted = await quit("x1", 9000, instance)
+        gate.release?.resume()
+        let asked = await HostContractLab.waitUntilAsync(5) { shutdowns() > before }
+        try? await Task.sleep(nanoseconds: 500_000_000)
+        log.check("QS16 a quit accepted while a /restart is suspended before its exec: the restart never execs, and the graceful shutdown is asked for",
+                  accepted?["decision"] as? String == "accepted" && asked && restarts() == 0 && HostQuitIntent.id == "x1", "\(String(describing: accepted)) \(restarts())")
     }
 
     private static func lastPath(_ log: HostCheckLog) {

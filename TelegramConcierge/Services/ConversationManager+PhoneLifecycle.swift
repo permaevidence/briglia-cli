@@ -27,6 +27,14 @@ extension ConversationManager {
     /// close-on-exec, and before this stage every restart left the relay
     /// connections open in the next image).
     func settlePhoneLinkBeforeExec() async {
+        await settlePhoneLinkBeforeExecBody()
+        await HostReexecSeam.pauseBeforeExec()   // development builds only
+        // Host contract: after an accepted quit no exec follows; the
+        // graceful shutdown that quit started is the only way out.
+        await HostQuit.parkIfClosing()
+    }
+
+    private func settlePhoneLinkBeforeExecBody() async {
         // Stage S8 (Codex round 1, R1): a phone's command that ends in the
         // exec (`/restart`, `/upgrade` alone or coordinated) hands its
         // captured result over first, so it is in the requesting phone's

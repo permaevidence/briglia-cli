@@ -94,7 +94,10 @@ enum KeepAwake {
             followReason = reason
             let timer = DispatchSource.makeTimerSource(queue: followQueue)
             timer.schedule(deadline: .now() + followIntervalSeconds, repeating: followIntervalSeconds)
-            timer.setEventHandler { reconcile(savedChoice(), reason: followReason) }
+            timer.setEventHandler {
+                guard isFollowing else { return }
+                reconcile(savedChoice(), reason: followReason)
+            }
             followTimer = timer
             timer.resume()
         }
@@ -111,7 +114,9 @@ enum KeepAwake {
         followTimer = nil
         lock.unlock()
         timer?.cancel()
-        release()
+        // After a handler that was already running (it may still take the
+        // request): the release is the queue's last word.
+        followQueue.sync { release() }
     }
 
     /// The choice was just saved by this process (the store's write hook):

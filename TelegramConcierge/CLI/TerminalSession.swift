@@ -116,11 +116,14 @@ final class TerminalSession {
                 // (the supervisor retries without counting a failure).
                 if InstanceLease.holderLabel() == "menu-pairing" {
                     print("· Briglia stays off while the menu connects Telegram; it starts when that step is finished.")
-                    HostExitRecord.write(.pairingWait)
+                    // Host contract: "waiting for the pairing step" only
+                    // while that step really holds the lease (the label
+                    // outlives its writer).
+                    HostExitRecord.write(Self.leaseFailureReason(conflict, pairingLabel: true))
                     throw ExitCode(75)
                 }
                 print("✖ \(conflict)")
-                HostExitRecord.write(.leaseHeld)
+                HostExitRecord.write(Self.leaseFailureReason(conflict, pairingLabel: false), detail: conflict.storage ? "instance lock" : nil)
                 throw ExitCode(1)
             }
         }
@@ -218,6 +221,16 @@ final class TerminalSession {
             print(text)
             await manager.announceMissedRestart(text)
         }
+    }
+
+    /// What a refused start records for a host: contention only when
+    /// another process is shown to hold the lease now. A lock file that
+    /// cannot be opened or examined, and a lease found free again (the
+    /// holder's label is still in the file), are a failed start.
+    nonisolated static func leaseFailureReason(_ conflict: InstanceLease.LeaseError, pairingLabel: Bool,
+                                               probe: UnleasedInstances.LockProbe = UnleasedInstances.probe(StoragePaths.dataRoot)) -> HostExitRecord.Reason {
+        guard !conflict.storage, probe == .held else { return .startFailed }
+        return pairingLabel ? .pairingWait : .leaseHeld
     }
 
     /// The daemon's log form of a status: without a trailing
@@ -611,7 +624,9 @@ final class TerminalSession {
             // immediately either way, only the wait is shortened.
             TerminalSession.shutdownChildProcesses(budgetSeconds: 3)
             HostExitPlan.writeFinalRecord()
-            exit(130)
+            // An accepted quit promised exit 0 (its settlement ran out of
+            // time, the quit itself holds); a forced signal exit is 130.
+            exit(HostExitPlan.closing ? 0 : 130)
         })
         // An accepted `quit` (host contract) takes the same graceful path.
         HostQuit.shutdownHandler = { shutdown.requestGraceful() }
@@ -619,7 +634,10 @@ final class TerminalSession {
             signal(sig, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
             source.setEventHandler {
-                Task { @MainActor in shutdown.request() }
+                // After an accepted quit (host contract) the shutdown is
+                // already on its way and stays graceful: a signal then is
+                // not the second press that forces.
+                Task { @MainActor in if HostExitPlan.closing { shutdown.requestGraceful() } else { shutdown.request() } }
             }
             source.resume()
             signalSources.append(source)

@@ -162,6 +162,11 @@ struct MenuLive {
     /// Stops the running Briglia once the page said goodbye. Linux service:
     /// stopped and off at boot; terminal: a graceful shutdown.
     var stop: @Sendable () -> Void
+    /// Under a host only (nil otherwise): decides the Stop now, in the
+    /// page's own action, by recording the durable intent. false: it could
+    /// not be recorded, Briglia keeps running and the page stays open with
+    /// the reason. `stop` then only carries the accepted shutdown out.
+    var hostedStop: (@MainActor @Sendable () -> Bool)? = nil
 }
 
 struct MenuEnvironment {
@@ -397,7 +402,10 @@ struct MenuEnvironment {
         s.setupComplete = SetupWizard.setupComplete()
         #if os(macOS)
         s.fdaGranted = PermissionsService.fullDiskAccessGranted()
-        s.terminalApp = QuickSetupEvidence.terminalAppName()
+        // Under the Briglia app (host contract) the access belongs to that
+        // app: the user must find "Briglia" in System Settings, not a
+        // terminal program.
+        s.terminalApp = HostContext.isHosted ? "Briglia" : QuickSetupEvidence.terminalAppName()
         s.keepAwakeOK = true
         s.keepAwakeSummary = "Briglia keeps this Mac awake while it runs (a closed lid or a manual sleep still stops it)"
         #else

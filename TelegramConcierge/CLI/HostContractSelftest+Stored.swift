@@ -1,3 +1,4 @@
+import BrigliaLink
 import Foundation
 #if canImport(Glibc)
 import Glibc
@@ -22,10 +23,16 @@ enum HostContractDiscover {
                        "telegram_configured", "phones_paired", "phone_switch_saved", "keep_awake", "telegram_pair_operation",
                        "assistants", "display", "email"]
 
+    /// What the children this process has collected so far cost (page
+    /// faults and context switches): it grows with every child that ran.
     static func childFaults() -> Int {
+        #if os(macOS)
         var usage = rusage()
         getrusage(RUSAGE_CHILDREN, &usage)
         return Int(usage.ru_minflt) + Int(usage.ru_majflt) + Int(usage.ru_nvcsw) + Int(usage.ru_nivcsw)
+        #else
+        return 0
+        #endif
     }
 
     static func liveChildren() -> Int {
@@ -96,11 +103,17 @@ enum HostContractDiscover {
             KeychainHelper.keepAwakeEnabledKey: "false", KeychainHelper.phoneAppEnabledKey: "false",
             KeychainHelper.telegramPairOperationKey: "op-7",
         ])
-        let link = "{\"v\":1,\"wipe\":0,\"pairings\":2,\"devices\":[{\"key\":\"\(String(repeating: "cd", count: 32))\",\"name\":\"Matteo's iPhone\","
+        try? PrivateStorage.writeAtomically(Data(pairings().utf8), to: StoragePaths.dataRoot.appendingPathComponent("phone-link.json"), mode: 0o600)
+    }
+
+    /// The phone link's pairings file with two phones, as the link writes
+    /// it (real keys: the link's own loader must accept it).
+    static func pairings(version: Int = 1, firstKey: String? = nil) -> String {
+        let keys = ["01", "02"].map { (try? LinkSecretKey(hex: String(repeating: $0, count: 32)))?.publicKey.hex ?? "" }
+        return "{\"v\":\(version),\"wipe\":0,\"pairings\":2,\"devices\":[{\"key\":\"\(firstKey ?? keys[0])\",\"name\":\"Matteo's iPhone\","
             + "\"paired\":1,\"pairing\":1,\"counter\":1,\"acked\":0,\"floor\":0,\"cutoff\":0,\"wipeAcked\":0},"
-            + "{\"key\":\"\(String(repeating: "ef", count: 32))\",\"name\":\"iPad\",\"paired\":2,\"pairing\":2,\"counter\":1,\"acked\":0,\"floor\":0,"
+            + "{\"key\":\"\(keys[1])\",\"name\":\"iPad\",\"paired\":2,\"pairing\":2,\"counter\":1,\"acked\":0,\"floor\":0,"
             + "\"cutoff\":0,\"wipeAcked\":0}],\"retired\":[]}"
-        try? PrivateStorage.writeAtomically(Data(link.utf8), to: StoragePaths.dataRoot.appendingPathComponent("phone-link.json"), mode: 0o600)
     }
 
     private static func seededInstall(_ log: HostCheckLog) {
@@ -136,7 +149,7 @@ enum HostContractDiscover {
         log.check("DI8 no key or token is in the output",
                   !run.text.contains(token) && !run.text.contains(providerKey) && !run.text.contains(mailKey) && !run.text.contains(phoneKey)
                   && !run.text.contains("SYNTHETIC"), run.text)
-        log.check("DI9 it wrote nothing: every file under the roots and the shared folder is byte for byte, mode and time what it was (no lease, no lock, no migration)",
+        log.check("DI9 it wrote nothing: every file under the roots and the shared folder has the bytes, size, mode and time it had (no lease, no lock, no migration)",
                   before == after && !before.isEmpty, "\(Set(after).symmetricDifference(Set(before)).sorted().prefix(6))")
 
         // In this process: no program is run.
@@ -163,12 +176,42 @@ enum HostContractDiscover {
 
     private static func unreadable(_ log: HostCheckLog) {
         let nk = "not_known"
-        // The pairings file.
-        let pairings = StoragePaths.dataRoot.appendingPathComponent("phone-link.json")
-        try? PrivateStorage.writeAtomically(Data("{\"devices\":".utf8), to: pairings, mode: 0o600)
+        // The pairings file, by the phone link's own rules.
+        let pairingsFile = StoragePaths.dataRoot.appendingPathComponent("phone-link.json")
+        func phones(_ contents: String) -> Any? {
+            try? PrivateStorage.writeAtomically(Data(contents.utf8), to: pairingsFile, mode: 0o600)
+            return HostDiscover.reply()["phones_paired"]
+        }
+        log.check("DN0 the lab's pairings file is one the phone link accepts (two phones)", phones(pairings()) as? Int == 2)
+        _ = phones("{\"devices\":")
         let p = HostDiscover.reply()
         log.check("DN1 phones that cannot be read are not known, never zero",
                   p["phones_paired"] as? String == nk && (p["display"] as? [String: Any])?["phones"] as? String == nk && p["telegram_configured"] as? Bool == true)
+        log.check("DN1b a pairings file of another version, or with a key the link rejects, is not known (a name alone is no paired phone)",
+                  phones(pairings(version: 2)) as? String == nk && phones(pairings(firstKey: String(repeating: "zz", count: 32))) as? String == nk)
+        _ = phones(pairings())
+        try? KeychainHelper.save(key: KeychainHelper.phoneLinkKeyKey, value: "not-a-key")
+        let badKey = HostDiscover.reply()["phones_paired"]
+        try? KeychainHelper.save(key: KeychainHelper.phoneLinkKeyKey, value: phoneKey)
+        log.check("DN1c a phone key the link would not accept is not known", badKey as? String == nk && HostDiscover.reply()["phones_paired"] as? Int == 2)
+
+        // The ChatGPT login file.
+        let auth = SubscriptionAuthStore().file
+        if getuid() != 0 {
+            let had = try? KeychainHelper.strictSnapshot()
+            try? KeychainHelper.saveBatch([ProviderProfiles.activeProfileKey: "chatgpt", KeychainHelper.llmProviderKey: String?.none])
+            let signedOut = HostDiscover.reply()["provider_configured"]
+            try? PrivateStorage.ensureDirectory(auth.deletingLastPathComponent(), mode: 0o700)
+            try? PrivateStorage.writeAtomically(Data("{}".utf8), to: auth, mode: 0o600)
+            chmod(auth.path, 0o000)
+            let unreadable = HostDiscover.reply()["provider_configured"]
+            chmod(auth.path, 0o600)
+            unlink(auth.path)
+            try? KeychainHelper.saveBatch([ProviderProfiles.activeProfileKey: had?[ProviderProfiles.activeProfileKey],
+                                           KeychainHelper.llmProviderKey: had?[KeychainHelper.llmProviderKey]])
+            log.check("DN1d ChatGPT chosen with no login file is \"not configured\"; with a login file that cannot be read it is not known",
+                      signedOut as? Bool == false && unreadable as? String == nk, "\(String(describing: signedOut)) \(String(describing: unreadable))")
+        }
 
         // The shared folder (registry and supervisor lock).
         // (Not as root: nothing is unreadable to root.)
@@ -197,6 +240,18 @@ enum HostContractDiscover {
                   && ["provider", "agentmail_key_last4", "agentmail_inbox"].allSatisfy { email[$0] as? String == nk }, run.text)
         log.check("DN4 the damaged file is left exactly as it was", (try? Data(contentsOf: store)) == Data("{ not json".utf8))
         if let saved { try? PrivateStorage.writeAtomically(saved, to: store, mode: 0o600) }
+
+        // The settings folder itself cannot be searched: nothing in it is
+        // known to be absent.
+        if getuid() != 0 {
+            chmod(StoragePaths.configRoot.path, 0o000)
+            let run = discoverChild()
+            chmod(StoragePaths.configRoot.path, 0o700)
+            let o = run.object ?? [:]
+            log.check("DN5 a settings folder that cannot be searched: not known, never \"nothing is set up\"",
+                      run.status == 0 && ["provider_configured", "name_configured", "telegram_configured", "phones_paired", "phone_switch_saved",
+                                          "keep_awake", "telegram_pair_operation"].allSatisfy { o[$0] as? String == nk }, run.text)
+        }
     }
 }
 

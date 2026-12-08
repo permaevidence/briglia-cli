@@ -32,7 +32,8 @@ enum LastPath {
     static func openToEveryone(_ path: String) -> Bool {
         var info = stat()
         guard stat(path, &info) == 0 else { return false }
-        return info.st_mode & S_IWOTH != 0 && info.st_mode & S_ISVTX == 0
+        // Write permission for "others" (0002) without the sticky bit (01000).
+        return info.st_mode & 0o002 != 0 && info.st_mode & 0o1000 == 0
     }
 
     /// Split on `:`; keep absolute paths only (an empty entry or `.` goes);

@@ -145,12 +145,15 @@ enum HostContext {
     }
 
     /// Right before the in-place `execv`: the new image is the same instance
-    /// and the next image, and it is the host's launch again.
+    /// and the next image, and (for the host's launch) the host's launch again.
     static func prepareForReexec() {
         let s = current()
         setenv(instanceKey, s.instanceID, 1)
         setenv(imageKey, "\(getpid()):\(s.image + 1)", 1)
-        unsetenv(inheritedKey)
+        // Only the host's own launch takes the marker off again (it set it
+        // for its children). A daemon that found the marker keeps it: its
+        // next image is still not the host's launch.
+        if isHosted { unsetenv(inheritedKey) }
     }
 
     /// The environment for a Briglia whose life is its own.

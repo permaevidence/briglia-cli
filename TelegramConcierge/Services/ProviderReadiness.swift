@@ -269,8 +269,18 @@ enum RunModeFile {
     static var url: URL { StoragePaths.dataRoot.appendingPathComponent("run-mode") }
 
     static func write(_ mode: RunMode) {
-        let text = "\(getpid()) \(mode.rawValue)\n"
+        // (Under a host a third word says so, for another process's
+        // wording; without a host the file is what it always was.)
+        let text = HostContext.isHosted ? "\(getpid()) \(mode.rawValue) host\n" : "\(getpid()) \(mode.rawValue)\n"
         _ = try? PrivateStorage.writeAtomically(Data(text.utf8), to: url)
+    }
+
+    /// Whether the live daemon was started by a host (the Briglia app).
+    static func liveIsHosted() -> Bool {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return false }
+        let parts = text.split(whereSeparator: { $0 == " " || $0 == "\n" })
+        guard parts.count >= 3, parts[2] == "host", let pid = Int32(parts[0]), pid > 0, kill(pid, 0) == 0 || errno == EPERM else { return false }
+        return true
     }
 
     /// The mode of a live daemon, nil when none runs (or the file is stale).

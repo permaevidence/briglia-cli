@@ -1287,6 +1287,13 @@ final class MenuWorkflow {
                 // The live hub: Briglia already runs. Stop ends it once the
                 // page has its answer; Close only closes the page.
                 guard what != "start" else { return (false, L("Briglia is already running.", "Briglia è già in funzione.")) }
+                // Under a host the Stop is decided here, before the page is
+                // told anything: a stop that cannot be recorded leaves the
+                // page open with the reason, and Briglia running.
+                if what == "stop", let decide = env.live?.hostedStop, !decide() {
+                    return (false, L("Briglia could not save the stop on this computer\u{2019}s disk, so it keeps running. Check the disk, then press Stop again.",
+                                     "Briglia non è riuscito a salvare l\u{2019}arresto sul disco di questo computer, quindi resta acceso. Controlla il disco, poi premi di nuovo Ferma."))
+                }
                 closing = what
                 validity.revokeAll()
                 loginTask?.cancel()

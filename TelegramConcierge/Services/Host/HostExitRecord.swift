@@ -53,7 +53,11 @@ enum HostExitRecord {
                              instanceID: HostContext.instanceID, image: HostContext.image, now: Int(Date().timeIntervalSince1970))
         guard (try? HostFiles.ensureDirectory()) != nil,
               let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
-              (try? PrivateStorage.writeAtomically(data, to: HostFiles.exit, mode: 0o600)) != nil else { return false }
+              (try? PrivateStorage.writeAtomically(data, to: HostFiles.exit, mode: 0o600)) != nil else {
+            // The host then has only the remaining evidence; the log says why.
+            FileHandle.standardError.write(Data("[HostExitRecord] the exit record (\(reason.rawValue)) could not be written to \(HostFiles.exit.path)\n".utf8))
+            return false
+        }
         writtenForTesting.append(reason.rawValue)
         return true
     }
@@ -67,8 +71,9 @@ enum HostExitRecord {
               case .value(let data) = HostFiles.read(HostFiles.exit),
               let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               object["reason"] as? String == Reason.reexec.rawValue, object["nonce"] as? String == nonce else { return }
-        unlink(HostFiles.exit.path)
-        try? PrivateStorage.fsyncDirectory(HostFiles.directory.path)
+        if unlink(HostFiles.exit.path) != 0 || (try? PrivateStorage.fsyncDirectory(HostFiles.directory.path)) == nil {
+            FileHandle.standardError.write(Data("[HostExitRecord] the restart record could not be removed from \(HostFiles.exit.path)\n".utf8))
+        }
     }
 }
 
@@ -76,6 +81,13 @@ enum HostExitRecord {
 /// an interrupted restart. Inert in a release build.
 enum HostReexecSeam {
     static let failKey = "BRIGLIA_TEST_HOST_REEXEC_FAIL"
+    /// Milliseconds an in-place restart waits right before its exec (the
+    /// test of a quit accepted while a restart is on its way).
+    static let pauseKey = "BRIGLIA_TEST_HOST_REEXEC_PAUSE_MS"
+    static func pauseBeforeExec() async {
+        guard RuntimeSeams.isDev, let raw = ProcessInfo.processInfo.environment[pauseKey], let ms = UInt64(raw), ms > 0, ms <= 60_000 else { return }
+        try? await Task.sleep(nanoseconds: ms * 1_000_000)
+    }
     static func path(_ real: String) -> String {
         guard RuntimeSeams.isDev, ProcessInfo.processInfo.environment[failKey] == "1" else { return real }
         return real + ".absent"

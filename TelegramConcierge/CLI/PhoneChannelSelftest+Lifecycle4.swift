@@ -115,6 +115,10 @@ extension PhoneManagerLab {
             // Children that are spawned; the process itself goes on.
             ExecSite(file: "CLI/MigrationEngine.swift", name: "posix_spawn"): 1,
             ExecSite(file: "Services/SetupJobRunner.swift", name: "posix_spawn"): 1,
+            // The independent start of the supervisor (`__detach-spawn`): a
+            // child in a session of its own, never POSIX_SPAWN_SETEXEC; the
+            // short-lived caller goes on and exits. No assistant is replaced.
+            ExecSite(file: "CLI/DetachSpawn.swift", name: "posix_spawn"): 1,
             // Private toolchain (traced for M6a): spawned children in a new
             // process group, never POSIX_SPAWN_SETEXEC, the caller goes on —
             // the macOS apps' and installers' group child, LibreOffice and

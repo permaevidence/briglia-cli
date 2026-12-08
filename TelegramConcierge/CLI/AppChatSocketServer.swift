@@ -131,6 +131,8 @@ final class AppChatSocketServer {
             print("[AppChatSocket] ✖ socket() failed (errno \(errno)) — app chat disabled")
             return nil
         }
+        // Not across the in-place restart: the new image binds its own.
+        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
         addr.sun_family = sa_family_t(AF_UNIX)
         withUnsafeMutableBytes(of: &addr.sun_path) { dst in
             pathBytes.withUnsafeBytes { src in
@@ -167,6 +169,10 @@ final class AppChatSocketServer {
                     if errno == EINTR { continue }
                     break  // listener closed (stop()) or fatal
                 }
+                // A connection ends with the image that accepted it: across
+                // the in-place restart its peer sees the end of the stream,
+                // never silence from an image that no longer reads it.
+                _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
                 guard let peer = Self.peerUID(of: fd), peer == getuid() else {
                     print("[AppChatSocket] refused connection: peer UID mismatch")
                     close(fd)

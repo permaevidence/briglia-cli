@@ -43,7 +43,51 @@ enum HostContractUnits {
         log.check("HU9 a supervised assistant says so", HostContext.ownerKind == .supervised && !HostContext.isHosted)
         HostContext.setForTesting(HostContext.read(environment: [:], pid: 10, headless: true))
         log.check("HU10 a daemon without a host is a terminal daemon", HostContext.ownerKind == .terminalDaemon)
+        // The marker across a restart: the host's launch takes it off, a
+        // daemon that found it keeps it.
+        setenv(HostContext.inheritedKey, "1", 1)
+        HostContext.setForTesting(HostContext.read(environment: ["BRIGLIA_HOST": "mac-app/1", "BRIGLIA_HOST_NONCE": "n", "BRIGLIA_HOST_INHERITED": "1"],
+                                                   pid: 10, headless: true))
+        HostContext.prepareForReexec()
+        let kept = ProcessInfo.processInfo.environment[HostContext.inheritedKey] == "1"
+        HostContext.setForTesting(hosted)
+        HostContext.prepareForReexec()
+        let removed = ProcessInfo.processInfo.environment[HostContext.inheritedKey] == nil
+        for key in HostContext.allKeys { unsetenv(key) }
+        log.check("HU10b a daemon started below a hosted one stays \"not the host's launch\" across its own restart; the host's launch takes the marker off",
+                  kept && removed)
         HostContext.setForTesting(nil)
+        wording(log)
+    }
+
+    /// What a refused start records, and the words under a host.
+    private static func wording(_ log: HostCheckLog) {
+        var storage = InstanceLease.LeaseError("cannot open")
+        storage.storage = true
+        let contention = InstanceLease.LeaseError("another instance")
+        log.check("HU11 a refused start is `lease_held` only when another process is shown to hold the lease now",
+                  TerminalSession.leaseFailureReason(contention, pairingLabel: false, probe: .held) == .leaseHeld
+                  && TerminalSession.leaseFailureReason(contention, pairingLabel: true, probe: .held) == .pairingWait)
+        log.check("HU12 a lock file that cannot be opened or examined is a failed start, never a holder",
+                  TerminalSession.leaseFailureReason(storage, pairingLabel: false, probe: .held) == .startFailed
+                  && TerminalSession.leaseFailureReason(contention, pairingLabel: false, probe: .unknown("x")) == .startFailed)
+        log.check("HU13 the label a released pairing step left behind is no pairing in progress",
+                  TerminalSession.leaseFailureReason(contention, pairingLabel: true, probe: .free) == .startFailed)
+        log.check("HU14 doctor's setup-mode hint names the Briglia app under a host, in English and Italian, and is what it was without one",
+                  Doctor.readinessHint("no provider", running: .setup, hosted: true).contains("open the Briglia app")
+                  && Doctor.readinessHint("no provider", running: .starting, hosted: true).contains("apri l\u{2019}app Briglia")
+                  && !Doctor.readinessHint("no provider", running: .setup, hosted: true).contains("briglia menu")
+                  && Doctor.readinessHint("no provider", running: .setup).contains("run `briglia menu`")
+                  && Doctor.readinessHint("no provider", running: .setup, hosted: false) == Doctor.readinessHint("no provider", running: .setup)
+                  && Doctor.readinessHint("no provider", running: .full, hosted: true) == Doctor.readinessHint("no provider", running: .full))
+        HostContext.setForTesting(HostContractLab.hostedState())
+        let hostedMode = MenuHost.runMode(environment: [:])
+        HostContext.setForTesting(nil)
+        log.check("HU15 the menu's run mode is `app` under a host and what it was without one",
+                  hostedMode == "app" && MenuHost.runMode(environment: [:]) == "terminal")
+        log.check("HU16 a token is never in a text the pairing child prints, whole or its secret half",
+                  TelegramPairSession.scrub("GET https://api.telegram.org/bot123456789:SECRETsecretSECRET/getMe failed; SECRETsecretSECRET", token: "123456789:SECRETsecretSECRET")
+                  == "GET https://api.telegram.org/bot•••/getMe failed; •••")
     }
 
     private static func lastPath(_ log: HostCheckLog) {
@@ -123,12 +167,11 @@ enum HostContractQuit {
         var blocker: String?
         var hosted = true
         var closed = 0
-        var reopened = 0
         var writes: [String] = []
         let instance = "11111111111111111111111111111111"
         var surface: HostQuit.Surface {
             HostQuit.Surface(instanceID: instance, hosted: hosted, taskActive: { self.task }, restartBlocker: { self.blocker },
-                             closeAdmission: { self.closed += 1 }, reopenAdmission: { self.reopened += 1 },
+                             closeAdmission: { self.closed += 1 },
                              writeStopIntent: { self.writes.append($0); return HostIntent.writeStop(requestID: $0) })
         }
         func request(_ attempt: String, _ seq: Int64, stop: Bool = true, confirmed: Bool = false, instance other: String? = nil) -> HostQuit.Request {
@@ -266,15 +309,43 @@ enum HostContractQuit {
         seed("running", counter: 3, id: "op")
         HostIntent.failWriteForTesting = true
         let failed = quit.quit(fake.request("f1", 10), on: fake.surface)
-        log.check("IF1 a stop whose intent cannot be written is refused intent_write_failed: admission open again, not closing, the file as it was",
-                  failed == .refused("intent_write_failed") && !quit.accepted && fake.closed == 1 && fake.reopened == 1 && intent()?.counter == 3
+        log.check("IF1 a stop whose intent cannot be written is refused intent_write_failed: admission never touched, not closing, the file as it was",
+                  failed == .refused("intent_write_failed") && !quit.accepted && fake.closed == 0 && intent()?.counter == 3
                   && intent()?.desired == "running" && !HostExitPlan.closing)
         (quit, fake) = fresh()
         seed("stopped", counter: 4, id: "other")
         let held = quit.quit(fake.request("f2", 11), on: fake.surface)
-        log.check("IF2 the same failure with the file already saying `stopped` stays accepted (the stop is durable anyway)",
-                  held == .accepted && quit.accepted && fake.reopened == 0 && intent()?.counter == 4)
+        log.check("IF2 the same failure with the file already saying `stopped` is refused too (no new generation, no acceptance): nothing closed, generation 4 as it was",
+                  held == .refused("intent_write_failed") && !quit.accepted && fake.closed == 0 && !HostExitPlan.closing
+                  && intent()?.counter == 4 && intent()?.requestID == "other")
         HostIntent.failWriteForTesting = false
+
+        // The file is replaced but its folder cannot be flushed.
+        (quit, fake) = fresh()
+        seed("running", counter: 3, id: "op")
+        HostIntent.failFlushForTesting = true
+        let unflushed = quit.quit(fake.request("f4", 13), on: fake.surface)
+        log.check("IF9 over `running`, a `stopped` that this write's own unconfirmed rename left visible is NOT a durable stop: intent_write_failed, nothing closed",
+                  unflushed == .refused("intent_write_failed") && !quit.accepted && fake.closed == 0 && !HostExitPlan.closing)
+        (quit, fake) = fresh()
+        seed("stopped", counter: 4, id: "other")
+        let overStopped = quit.quit(fake.request("f5", 14), on: fake.surface)
+        HostIntent.failFlushForTesting = false
+        log.check("IF10 the same failure over a `stopped` that was there before is refused too: intent_write_failed, nothing closed",
+                  overStopped == .refused("intent_write_failed") && !quit.accepted && fake.closed == 0 && !HostExitPlan.closing)
+        // The same request asking again finds its own generation in the
+        // file: accepted without another write, once the folder flushes.
+        quit.resetForTesting()
+        let again = quit.quit(fake.request("f5", 14), on: fake.surface)
+        log.check("IF11 the same request id asking again is accepted without a second write (generation 5 stays)",
+                  again == .accepted && quit.accepted && intent()?.counter == 5 && intent()?.requestID == "f5")
+        (quit, fake) = fresh()
+        seed("stopped", counter: 7, id: "f6")
+        HostIntent.failFlushForTesting = true
+        let unsure = quit.quit(fake.request("f6", 15), on: fake.surface)
+        HostIntent.failFlushForTesting = false
+        log.check("IF12 the same request id over its own generation whose folder still cannot be flushed is not accepted",
+                  unsure == .refused("intent_write_failed") && !quit.accepted && intent()?.counter == 7)
 
         // An unreadable intent.
         (quit, fake) = fresh()
@@ -318,6 +389,18 @@ enum HostContractQuit {
         other.release()
         log.check("IF7 a lock that stays held is a failed write after a bounded wait, never a write without the lock",
                   blocked == .refused("intent_write_failed") && intent()?.counter == 1 && Date().timeIntervalSince(started) < 6)
+        // The other writer holds the lock over `stopped` (it compared that
+        // generation and is about to write `running`): what the file shows
+        // without the lock decides nothing.
+        guard case .acquired(let promoter) = ProfileFileLock.take(HostFiles.intentLock) else { return log.check("IF7b the lock can be taken", false) }
+        (quit, fake) = fresh()
+        seed("stopped", counter: 4, id: "old")
+        let overHeldStop = quit.quit(fake.request("l3", 32), on: fake.surface)
+        seed("running", counter: 5, id: "promotion")
+        promoter.release()
+        log.check("IF7b a lock held over `stopped` is never an accepted stop: intent_write_failed, not closing, admission untouched",
+                  overHeldStop == .refused("intent_write_failed") && !quit.accepted && fake.closed == 0 && !HostExitPlan.closing
+                  && intent()?.desired == "running")
         var info = stat()
         log.check("IF8 the intent, its lock and their folder are owner-only",
                   stat(HostFiles.intent.path, &info) == 0 && info.st_mode & 0o077 == 0

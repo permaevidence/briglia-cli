@@ -111,7 +111,7 @@ struct Doctor: AsyncParsableCommand {
         let readinessProblem = Self.mainEndpointProblem(stored: KeychainHelper.loadSnapshot())
         check("main agent endpoint configured (\(model.isEmpty ? "—" : model))",
               ok: readinessProblem == nil,
-              hint: readinessProblem.map { Self.readinessHint($0, running: RunModeFile.readLive()) } ?? "")
+              hint: readinessProblem.map { Self.readinessHint($0, running: RunModeFile.readLive(), hosted: RunModeFile.liveIsHosted()) } ?? "")
         if let advisory = Self.legacyOpenCodeAliasAdvisory(model: model, baseURL: baseURL,
                                                             activeProfile: ProviderProfiles.activeProfile()) {
             note(advisory)
@@ -616,10 +616,13 @@ extension Doctor {
 
     /// The hint of a failing readiness check, by the running Briglia's mode
     /// (nil = none runs).
-    static func readinessHint(_ problem: String, running: RunMode?) -> String {
+    static func readinessHint(_ problem: String, running: RunMode?, hosted: Bool = false) -> String {
         switch running {
         case .full?:
             return "\(problem). \(SetupModeText.notReadyNowEN) / \(SetupModeText.notReadyNowIT)"
+        case .setup? where hosted, .starting? where hosted:
+            // Started by the Briglia app: the provider is added there.
+            return "\(problem). Briglia is running in setup mode: open the Briglia app to add a provider / Briglia è in modalità configurazione: apri l\u{2019}app Briglia per aggiungere un fornitore"
         case .setup?, .starting?:
             return "\(problem). Briglia is running in setup mode: run `briglia menu` to add a provider"
         case nil:

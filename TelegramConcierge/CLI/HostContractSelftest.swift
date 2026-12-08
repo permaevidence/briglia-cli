@@ -272,8 +272,9 @@ enum HostContractLab {
                 reply: "quit_result")
     }
 
-    /// Every file under the group's roots with its size, mode and
-    /// modification time (sockets and locks included).
+    /// Every file under the group's roots with its size, mode,
+    /// modification time and a digest of its bytes (sockets and locks
+    /// included, without a digest).
     static func treeFingerprint(_ roots: [String]) -> [String] {
         var out: [String] = []
         for root in roots {
@@ -287,7 +288,12 @@ enum HostContractLab {
                 #else
                 let stamp = "\(info.st_mtimespec.tv_sec).\(info.st_mtimespec.tv_nsec)"
                 #endif
-                out.append("\(path) \(info.st_size) \(String(info.st_mode, radix: 8)) \(stamp)")
+                // The bytes too (FNV-1a over a regular file's contents).
+                var digest: UInt64 = 0xcbf2_9ce4_8422_2325
+                if info.st_mode & S_IFMT == S_IFREG, let data = FileManager.default.contents(atPath: path) {
+                    for byte in data { digest = (digest ^ UInt64(byte)) &* 0x0000_0100_0000_01b3 }
+                }
+                out.append("\(path) \(info.st_size) \(String(info.st_mode, radix: 8)) \(stamp) \(String(digest, radix: 16))")
             }
         }
         return out.sorted()

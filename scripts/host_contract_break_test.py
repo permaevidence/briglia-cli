@@ -18,11 +18,21 @@ leaves nothing to restore); every selftest runs offline, on loopback, with
 temporary roots, under a private process name. The full output of a break
 that was NOT caught is kept under ~/.cache/briglia-break-logs/host_contract/.
 
-Usage: python3 scripts/host_contract_break_test.py [--keep-build DIR] [--only HB1,HB2] [--check-anchors] [--verbose]
+`--in-place` is for a machine short of disk: no copy and no second build
+tree. Each mutation is applied to the repository's own file and built in its
+own `.build`, and the file is put back whatever ends the run (an error, an
+interrupt, SIGTERM, SIGHUP). It refuses to start unless `git` shows the
+sources unmodified, records the file it is about to touch in
+`.build/host-contract-break.restore` (a run that finds that record first puts
+the file back with `git checkout`), verifies with `git` at the end that
+nothing is modified, and rebuilds the unmodified tree before it returns.
+
+Usage: python3 scripts/host_contract_break_test.py [--in-place | --keep-build DIR] [--only HB1,HB2] [--check-anchors] [--verbose]
 """
 import argparse
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -74,9 +84,12 @@ BREAKS = [
     ("HB5 an older cancel replaces a newer decision", "QC3", QUIT,
      "            if seq < kept.seq { return .superseded }\n", "", group("quit"), False),
     ("HB6 a stop whose intent could not be written is accepted", "IF1", QUIT,
-     "            case .failed(alreadyStopped: false, _):\n                surface.reopenAdmission()\n"
-     '                return .refused("intent_write_failed")\n',
-     "            case .failed(alreadyStopped: false, let c): counter = c\n", group("quit"), False),
+     '                return .refused("intent_write_failed")\n            }\n',
+     "                break\n            }\n", group("quit"), False),
+    ("HB50 a failed generation write is accepted over an existing `stopped`", "IF2", QUIT,
+     '                return .refused("intent_write_failed")\n            }\n',
+     '                if HostIntent.read().value?.desired != HostIntent.stopped { return .refused("intent_write_failed") }\n            }\n',
+     group("quit"), False),
     ("HB7 a Briglia without a host writes the intent", "QR7n", QUIT,
      "        if surface.hosted, stop {\n", "        if stop {\n", group("quit"), False),
     ("HB8 an accepted stop over an existing `stopped` writes nothing", "IN3", INTENT,
@@ -86,7 +99,8 @@ BREAKS = [
      '        if HostQuit.shared.accepted, isCommand, token != "/status" {\n',
      '        if false, HostQuit.shared.accepted, isCommand, token != "/status" {\n', group("socket"), False),
     ("HB10 the exit record for a held lease is missing", "DL2", SESSION,
-     "                HostExitRecord.write(.leaseHeld)\n", "", group("daemon"), False),
+     '                HostExitRecord.write(Self.leaseFailureReason(conflict, pairingLabel: false), detail: conflict.storage ? "instance lock" : nil)\n',
+     "", group("daemon"), False),
     ("HB11 the exit record for a signal is missing", "DS1", QUIT,
      "            HostExitRecord.write(.signal)\n", "            _ = 0\n", group("daemon"), False),
     ("HB12 the restart record is not written before the exec", "DS2", UPGRADE,
@@ -118,16 +132,16 @@ BREAKS = [
      "        let notKnown = HostStoredState.notKnown\n",
      "        let notKnown = HostStoredState.notKnown\n        StoragePaths.ensureRoots()\n", group("discover"), False),
     ("HB23 unreadable settings read as an empty store", "DN3", STORED,
-     "        guard let store = try? KeychainHelper.strictSnapshot() else { return .notKnown }\n",
-     "        guard let store = try? KeychainHelper.strictSnapshot() else { return .value([:]) }\n", group("discover"), False),
+     "            guard let store = try? JSONDecoder().decode([String: String].self, from: data) else { return .notKnown }\n",
+     "            guard let store = try? JSONDecoder().decode([String: String].self, from: data) else { return .value([:]) }\n", group("discover"), False),
     ("HB24 the receipt is reported whenever Telegram is configured", "TP8", DISCOVER,
      "KeychainHelper.telegramPairOperationKey).map { $0 as Any } ?? NSNull()\n",
      "KeychainHelper.telegramPairOperationKey).map { $0 as Any } ?? (HostStoredState.telegramConfigured(store) ? \"configured\" as Any : NSNull())\n",
      group("telegram-pair"), False),
     ("HB25 the receipt is saved outside the batch", "TP12", PAIR,
-     '        let result = await seams.apply(["telegram": ["token": token, "chat_id": candidate.chatId, "operation": operation]])\n',
-     '        let result = await seams.apply(["telegram": ["token": token, "chat_id": candidate.chatId]])\n'
-     "        try? KeychainHelper.save(key: KeychainHelper.telegramPairOperationKey, value: operation)\n", group("telegram-pair"), False),
+     '        let result = await seams.apply(["telegram": ["token": token, "chat_id": candidate.chatId, "operation": operation]]) {\n',
+     "        try? KeychainHelper.save(key: KeychainHelper.telegramPairOperationKey, value: operation)\n"
+     '        let result = await seams.apply(["telegram": ["token": token, "chat_id": candidate.chatId]]) {\n', group("telegram-pair"), False),
     ("HB26 the keep-awake status is taken from the saved value", "KA6", KEEP,
      '        ["wanted": savedChoice(), "held": isHeld, "confirmed": confirmation().rawValue]\n',
      '        ["wanted": savedChoice(), "held": isHeld, "confirmed": savedChoice() ? "yes" : "no"]\n', group("keepawake"), True),
@@ -140,8 +154,62 @@ BREAKS = [
     ("HB29 the daemon does not follow the switch", "DK2", SESSION,
      '        KeepAwake.follow(reason: "Briglia is running")\n',
      '        KeepAwake.holdForProcessLifetime(reason: "Briglia is running")\n', group("daemon"), True),
+    ("HB31 a stop is accepted on what the file shows without the lock", "IF7b", INTENT,
+     "            return .failed\n        }\n        defer { lock.release() }\n",
+     "            let seen = read().value\n            return seen?.desired == stopped ? .alreadyDone(counter: seen?.counter ?? 0) : .failed\n        }\n        defer { lock.release() }\n",
+     group("quit"), False),
+    ("HB32 a `stopped` left visible by this write's own unflushed rename is accepted", "IF9", INTENT,
+     "            return .failed\n        } catch {\n",
+     "            return .written(counter: next.counter)\n        } catch {\n", group("quit"), False),
+    ("HB51 the same request id is accepted over its own generation without the folder flushed", "IF12", INTENT,
+     "            guard !failFlushForTesting, (try? PrivateStorage.fsyncDirectory(HostFiles.directory.path)) != nil else { return .failed }\n            return .alreadyDone",
+     "            return .alreadyDone", group("quit"), False),
+    ("HB33 admission is closed before the stop is decided", "QA5", QUIT,
+     "        var counter: Int?\n        if surface.hosted, stop {\n",
+     "        surface.closeAdmission()\n        var counter: Int?\n        if surface.hosted, stop {\n", group("socket"), False),
+    ("HB34 a restart already on its way execs after an accepted quit", "QS16", QUIT,
+     "    nonisolated static var refusesReexec: Bool { HostExitPlan.closing }\n",
+     "    nonisolated static var refusesReexec: Bool { false }\n", group("socket"), False),
+    ("HB49 a real restart held before its exec still execs after an accepted quit", "DR1", QUIT,
+     "    nonisolated static var refusesReexec: Bool { HostExitPlan.closing }\n",
+     "    nonisolated static var refusesReexec: Bool { false }\n", group("daemon"), False),
+    ("HB35 a signal after an accepted quit forces the exit", "DA7", SESSION,
+     "                Task { @MainActor in if HostExitPlan.closing { shutdown.requestGraceful() } else { shutdown.request() } }\n",
+     "                Task { @MainActor in shutdown.request() }\n", group("daemon"), False),
+    ("HB36 accepted connections survive the in-place exec", "DA5b", "TelegramConcierge/CLI/AppChatSocketServer.swift",
+     "                _ = fcntl(fd, F_SETFD, FD_CLOEXEC)\n                guard let peer = Self.peerUID(of: fd), peer == getuid() else {",
+     "                guard let peer = Self.peerUID(of: fd), peer == getuid() else {", group("daemon"), False),
+    ("HB37 a start refused at the entry gate leaves no record", "DL6", MAIN,
+     '            HostExitRecord.write(.startFailed, detail: "entry gate")\n', "", group("daemon"), False),
+    ("HB38 a stale pairing label is taken for a pairing in progress", "HU13", SESSION,
+     "        guard !conflict.storage, probe == .held else { return .startFailed }\n",
+     "        guard !conflict.storage else { return .startFailed }\n", group("units"), False),
+    ("HB39 the settings folder that cannot be searched reads as an empty store", "DN5", "TelegramConcierge/Services/Host/HostContext.swift",
+     "        if lstat(url.path, &info) != 0 { return errno == ENOENT ? .absent : .notKnown }\n",
+     "        if lstat(url.path, &info) != 0 { return .absent }\n", group("discover"), False),
+    ("HB40 a ChatGPT login that cannot be read is \"not signed in\"", "DN1d", STORED,
+     "                do { _ = try SubscriptionAuthStore().read() } catch { return .notKnown }\n", "", group("discover"), False),
+    ("HB41 a paired phone is any record with a name", "DN1b", STORED,
+     "        if case .paused = link.currentPhase { return .notKnown }\n", "", group("discover"), False),
+    ("HB42 a cancel during the chat check still saves", "TF1", PAIR,
+     "        guard !finished, !cancel.isSet else { return }\n        if let failure = check.failure",
+     "        guard !finished else { return }\n        if let failure = check.failure", group("telegram-pair"), False),
+    ("HB43 the save has no cancellation checkpoint", "TF2", PAIR,
+     "            if cancel.isSet { throw CancellationError() }\n", "            _ = cancel\n", group("telegram-pair"), False),
+    ("HB44 every failed lease answers running", "TS3", PAIR,
+     "            case .unknown(let why): return .storage(why)\n", "            case .unknown: return .running\n", group("telegram-pair"), False),
+    ("HB45 the pairing child does not prepare the storage roots", "TS1", PAIR,
+     '            do { try StoragePaths.ensureRootsChecked(); return nil } catch { return "\\(error)" }\n', "            return nil\n", group("telegram-pair"), False),
+    ("HB46 a probe failure's text carries the token", "TS4", PAIR,
+     "            return refuse(\"token_refused\", reason.map { Self.scrub($0, token: raw) })\n",
+     "            return refuse(\"token_refused\", reason)\n", group("telegram-pair"), False),
+    ("HB47 the page is told Stop succeeded before it is decided", "QA3a", "TelegramConcierge/CLI/Menu/MenuHost.swift",
+     "            return HostQuit.shared.accepted || HostQuit.shared.stopPill(on: .live(manager))\n",
+     "            _ = HostQuit.shared.stopPill(on: .live(manager))\n            return true\n", group("socket"), False),
+    ("HB48 the inherited marker is dropped at a descendant's own restart", "HU10b", CONTEXT,
+     "        if isHosted { unsetenv(inheritedKey) }\n", "        unsetenv(inheritedKey)\n", group("units"), False),
     ("HB30 any open pairing state shows as an open code", "HS10", STATUS,
-     "        if let link = manager.phoneLink, link.snapshot().pairingOpen {\n",
+     "        if let link = manager.phoneLink, link.snapshot().pairingOpen, link.openOfferSerial != 0 {\n",
      "        if let link = manager.phoneLink {\n", group("socket"), False),
 ]
 
@@ -150,13 +218,58 @@ def run(cmd, cwd, timeout=None, env=None):
     return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env)
 
 
+IN_PLACE = False
+
+
 def build(tree, scratch):
+    if IN_PLACE:
+        # The repository's own build (the build system its ordinary builds use).
+        r = run(["swift", "build", "-j", "2"], tree, timeout=7200)
+        if r.returncode != 0:
+            errors = [line for line in (r.stdout + r.stderr).splitlines() if "error:" in line]
+            raise RuntimeError("build failed:\n" + ("\n".join(e[:300] for e in errors[:12]) or (r.stdout + r.stderr)[-3000:]))
+        return Path(tree) / ".build" / "debug" / "briglia"
     r = run(["swift", "build", "--build-system", "native", "-j", "2", "--scratch-path", str(scratch)], tree, timeout=7200)
     if r.returncode != 0:
         errors = [line for line in (r.stdout + r.stderr).splitlines() if "error:" in line]
         raise RuntimeError("build failed:\n" + ("\n".join(errors[:12]) or (r.stdout + r.stderr)[-3000:]))
     out = run(["swift", "build", "--build-system", "native", "--scratch-path", str(scratch), "--show-bin-path"], tree).stdout.strip()
     return Path(out) / "briglia"
+
+
+def copy_tree(source, target):
+    """A copy of a source folder; on macOS as clones (no blocks until a file changes)."""
+    if MAC and subprocess.run(["/bin/cp", "-c", "-R", str(source), str(target)], capture_output=True).returncode == 0:
+        return
+    shutil.rmtree(target, ignore_errors=True)
+    shutil.copytree(source, target)
+
+
+RESTORE_RECORD = ROOT / ".build" / "host-contract-break.restore"
+
+
+def sources_modified():
+    r = subprocess.run(["git", "status", "--porcelain", "--", "TelegramConcierge", "BrigliaLink", "Package.swift", "Package.resolved"],
+                       cwd=ROOT, capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else "git status failed"
+
+
+def restore_leftover():
+    """A file an earlier in-place run was killed on: put back from git."""
+    if RESTORE_RECORD.exists():
+        rel = RESTORE_RECORD.read_text(encoding="utf-8").strip()
+        if rel:
+            subprocess.run(["git", "checkout", "--", rel], cwd=ROOT, capture_output=True)
+            print(f"· put back {rel} (left by an interrupted run)", flush=True)
+        RESTORE_RECORD.unlink()
+
+
+class Interrupted(BaseException):
+    pass
+
+
+def _interrupt(signum, _frame):
+    raise Interrupted(f"signal {signum}")
 
 
 # On macOS the default profile's preferences follow the EXECUTABLE NAME, not
@@ -169,7 +282,8 @@ PRIVATE_NAME = f"briglia-host-breaks-{os.getpid()}"
 
 def private_binary(binary, workdir):
     """The freshly built binary under the private name, inside the scratch directory."""
-    linked = Path(workdir) / PRIVATE_NAME
+    # In place the resource bundle sits beside the binary: the link goes there.
+    linked = (Path(binary).parent if IN_PLACE else Path(workdir)) / PRIVATE_NAME
     if linked.exists() or linked.is_symlink():
         linked.unlink()
     try:
@@ -235,6 +349,7 @@ def mutate(tree, rel, old, new):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--keep-build")
+    ap.add_argument("--in-place", action="store_true")
     ap.add_argument("--only")
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--check-anchors", action="store_true")
@@ -261,14 +376,28 @@ def main():
         if unknown or not wanted:
             print(f"✖ --only names no known break: {sorted(unknown) or args.only}")
             return 2
+    global IN_PLACE
+    IN_PLACE = args.in_place
     work = Path(tempfile.mkdtemp(prefix="briglia-host-breaks-"))
-    tree = work / "tree"
-    tree.mkdir()
-    for name in ["Package.swift", "Package.resolved"]:
-        shutil.copy2(ROOT / name, tree / name)
-    shutil.copytree(ROOT / "TelegramConcierge", tree / "TelegramConcierge")
-    shutil.copytree(ROOT / "BrigliaLink", tree / "BrigliaLink")
-    scratch = Path(args.keep_build) if args.keep_build else work / "build"
+    if IN_PLACE:
+        restore_leftover()
+        dirty = sources_modified()
+        if dirty:
+            print("✖ --in-place needs unmodified sources (commit or stash first):\n" + dirty[:600])
+            shutil.rmtree(work, ignore_errors=True)
+            return 2
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, _interrupt)
+        tree = ROOT
+        scratch = ROOT / ".build"
+    else:
+        tree = work / "tree"
+        tree.mkdir()
+        for name in ["Package.swift", "Package.resolved"]:
+            shutil.copy2(ROOT / name, tree / name)
+        copy_tree(ROOT / "TelegramConcierge", tree / "TelegramConcierge")
+        copy_tree(ROOT / "BrigliaLink", tree / "BrigliaLink")
+        scratch = Path(args.keep_build) if args.keep_build else work / "build"
     failures = executed = 0
     kinds = {}
     preconditions = break_matcher.precondition_lines(ROOT, ["TelegramConcierge/CLI/HostContractSelftest*.swift"])
@@ -282,6 +411,8 @@ def main():
                 print((r.stdout + r.stderr)[-3000:])
                 return 1
         for label, check, rel, old, new, command, only in wanted:
+            if IN_PLACE:
+                RESTORE_RECORD.write_text(rel, encoding="utf-8")
             original = mutate(tree, rel, old, new)
             try:
                 binary = private_binary(build(tree, scratch), work)
@@ -312,11 +443,28 @@ def main():
                 print(f"✖ {label}: {str(e)[:1500]}", flush=True)
             finally:
                 (tree / rel).write_text(original, encoding="utf-8")
+                if IN_PLACE and RESTORE_RECORD.exists():
+                    RESTORE_RECORD.unlink()
         break_matcher.report(executed, failures, kinds)
         return 1 if failures else 0
+    except (KeyboardInterrupt, Interrupted) as stop:
+        print(f"✖ interrupted ({stop or 'Ctrl-C'}); the sources are put back", flush=True)
+        return 130
     finally:
         forget_private_domain()
-        if not args.keep_build:
+        if IN_PLACE:
+            left = sources_modified()
+            print(("✔ RESTORE the sources are unmodified (git)" if not left else "✖ RESTORE the sources differ from git:\n" + left[:600]), flush=True)
+            for stale in (ROOT / ".build" / "debug").glob("briglia-host-breaks-*"):
+                stale.unlink()
+            # The repository's build is the unmodified tree's again.
+            try:
+                build(ROOT, scratch)
+                print("✔ REBUILD the unmodified tree is built again", flush=True)
+            except (RuntimeError, subprocess.TimeoutExpired) as e:
+                print(f"✖ REBUILD failed: {str(e)[:400]}", flush=True)
+            shutil.rmtree(work, ignore_errors=True)
+        elif not args.keep_build:
             shutil.rmtree(work, ignore_errors=True)
         else:
             shutil.rmtree(tree, ignore_errors=True)

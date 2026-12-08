@@ -75,8 +75,9 @@ final class HostQuit {
         var taskActive: @MainActor () -> Bool
         /// Why `/restart` would be refused now, or nil.
         var restartBlocker: @MainActor () -> String?
+        /// Only after the stop is accepted: it refuses waiting settings
+        /// writers, which a refused stop must leave alone.
         var closeAdmission: @MainActor () -> Void
-        var reopenAdmission: @MainActor () -> Void
         var writeStopIntent: @MainActor (_ requestID: String) -> HostIntent.StopWrite
     }
 
@@ -112,20 +113,24 @@ final class HostQuit {
         return .accepted
     }
 
-    /// Row 7 up to the reply: admission closed, the intent written. nil:
-    /// accepted.
+    /// Row 7 up to the reply: the intent written, admission closed. nil:
+    /// accepted. Both happen in this one step on the main actor, so nothing
+    /// is admitted in between; the fallible write goes first, and only an
+    /// accepted stop touches admission (closing it refuses settings writers
+    /// that were waiting, which cannot be undone).
     private func accept(requestID: String, stop: Bool, on surface: Surface) -> Decision? {
-        surface.closeAdmission()
         var counter: Int?
         if surface.hosted, stop {
             switch surface.writeStopIntent(requestID) {
             case .written(let c), .alreadyDone(let c): counter = c
-            case .failed(alreadyStopped: true, let c): counter = c
-            case .failed(alreadyStopped: false, _):
-                surface.reopenAdmission()
+            case .failed:
+                // Also over a `stopped` that is already there: without a
+                // new generation the stop could lose to a write prepared
+                // against the old one.
                 return .refused("intent_write_failed")
             }
         }
+        surface.closeAdmission()
         acceptedAttempt = requestID
         HostExitPlan.set(reason: stop ? .stop : .handover, requestID: requestID, intentCounter: counter)
         return nil
@@ -166,8 +171,9 @@ final class HostQuit {
             client.send(event)
         }
         guard let attempt = object["attempt"] as? String, !attempt.isEmpty, attempt.utf8.count <= 128 else { return invalid("missing attempt") }
-        guard let number = object["seq"] as? NSNumber, number.doubleValue == Double(number.int64Value),
-              number.int64Value > 0 else { return invalid("missing seq") }
+        // (A JSON `true` is a number to the decoder; it is not a sequence.)
+        guard let number = object["seq"] as? NSNumber, String(cString: number.objCType) != "c",
+              number.doubleValue == Double(number.int64Value), number.int64Value > 0 else { return invalid("missing seq") }
         let seq = number.int64Value
         var reply: [String: Any] = ["attempt": attempt, "seq": seq]
         if let ref { reply["ref"] = ref }
@@ -220,30 +226,30 @@ final class HostQuit {
         if let handler = shutdownHandler { handler(); return }
         FileHandle.standardError.write(Data("[HostQuit] no shutdown path is installed; the accepted quit cannot end this process\n".utf8))
     }
+
+    /// The last suspension before an in-place restart's exec (every exec
+    /// path awaits it on the line before the exec). After an accepted quit
+    /// the shutdown has one owner, the graceful path that quit started: the
+    /// restart never reaches its exec and never ends the process itself.
+    static func parkIfClosing() async {
+        guard refusesReexec else { return }
+        requestShutdown()
+        while true { try? await Task.sleep(nanoseconds: 3_600_000_000_000) }
+    }
 }
 
 extension HostQuit.Surface {
     @MainActor
     static func live(_ manager: ConversationManager) -> HostQuit.Surface {
-        final class Before { var paused = false; var archive = false; var phone = false }
-        let before = Before()
-        return HostQuit.Surface(
+        HostQuit.Surface(
             instanceID: HostContext.instanceID,
             hosted: HostContext.isHosted,
             taskActive: { manager.hostTaskActive },
             restartBlocker: { manager.hostRestartBlocker() },
             closeAdmission: {
-                before.paused = manager.admissionPaused
-                before.archive = manager.archiveExitPending
-                before.phone = manager.phoneExitPending
                 manager.pauseAdmission()
                 manager.archiveExitPending = true
                 manager.phoneExitPending = true
-            },
-            reopenAdmission: {
-                manager.archiveExitPending = before.archive
-                manager.phoneExitPending = before.phone
-                if !before.paused { manager.resumeAdmission() }
             },
             writeStopIntent: { HostIntent.writeStop(requestID: $0) })
     }

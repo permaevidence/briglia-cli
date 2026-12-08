@@ -27,6 +27,9 @@ import Darwin
 final class InstanceLease {
     struct LeaseError: Error, CustomStringConvertible, LocalizedError {
         let description: String
+        /// The lock file could not be opened: no other instance is shown
+        /// to hold the lease (host contract: not "lease held").
+        var storage = false
         var errorDescription: String? { description }
         init(_ description: String) { self.description = description }
     }
@@ -72,7 +75,9 @@ final class InstanceLease {
         let url = lockURL
         let fd = open(url.path, O_CREAT | O_RDWR, 0o600)
         guard fd >= 0 else {
-            return .failure(LeaseError("cannot open \(url.path): \(String(cString: strerror(errno)))"))
+            var failure = LeaseError("cannot open \(url.path): \(String(cString: strerror(errno)))")
+            failure.storage = true
+            return .failure(failure)
         }
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
             // Best-effort: report the holder's pid recorded at acquire time.

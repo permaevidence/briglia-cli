@@ -14,8 +14,12 @@ import Darwin
 /// `counter` only grows: every write is one generation more, also a write
 /// that repeats the value already there. So a stop accepted here always
 /// makes a new generation, also over an existing `stopped`, and whatever the
-/// host had prepared against the old counter yields. Only the same request
-/// id asking again writes nothing: that write already happened.
+/// host had prepared against the old counter yields. A stop whose
+/// generation could not be written is therefore never accepted, also when
+/// the file already said `stopped`: an acceptance that leaves the counter
+/// as it was can lose to a write prepared against that counter. Only the
+/// same request id asking again writes nothing: that write already
+/// happened.
 enum HostIntent {
     struct Record: Codable, Equatable {
         var schema: Int = 1
@@ -36,14 +40,17 @@ enum HostIntent {
         case written(counter: Int)
         /// The file already carries this request id with `stopped`.
         case alreadyDone(counter: Int)
-        /// Nothing durable was written. `alreadyStopped`: the file was read
-        /// and says `stopped` (by someone else's request), so the stop holds
-        /// anyway.
-        case failed(alreadyStopped: Bool, counter: Int?)
+        /// No new generation is known to be durable: the lock was not
+        /// had, the file could not be read, or the write or its flush
+        /// failed. Whatever the file says, this stop is not accepted.
+        case failed
     }
 
-    /// Selftests only: makes the write (not the read) fail.
+    /// Selftests only: makes the write fail before anything is replaced.
     nonisolated(unsafe) static var failWriteForTesting = false
+    /// Selftests only: the file is replaced, but its folder cannot be
+    /// flushed (the rename is not known to be durable).
+    nonisolated(unsafe) static var failFlushForTesting = false
     /// Selftests only: runs with the lock held, after the read and before
     /// the write (the other writer's order at the lock).
     nonisolated(unsafe) static var holdingLockForTesting: (() -> Void)?
@@ -76,38 +83,46 @@ enum HostIntent {
         return Record(desired: stopped, counter: (current?.counter ?? 0) + 1, writer: "cli", requestID: requestID, at: now)
     }
 
-    /// A hosted Briglia accepted a stop: read, decide and write as one step
-    /// under the lock, flushed before it returns.
+    /// A hosted Briglia is about to accept a stop: read, decide and write as
+    /// one step under the lock, flushed before it returns. Without the lock
+    /// nothing is decided: a writer that holds it may be about to replace
+    /// what a read would show.
     static func writeStop(requestID: String, now: Int = Int(Date().timeIntervalSince1970)) -> StopWrite {
-        guard (try? HostFiles.ensureDirectory()) != nil else { return .failed(alreadyStopped: false, counter: nil) }
+        guard (try? HostFiles.ensureDirectory()) != nil else { return .failed }
         guard case .acquired(let lock) = ProfileFileLock.take(HostFiles.intentLock, waitSeconds: lockWaitSeconds) else {
-            // Not decided under the lock: what the file says now is only a hint.
-            let seen = read().value
-            return .failed(alreadyStopped: seen?.desired == stopped, counter: seen?.counter)
+            return .failed
         }
         defer { lock.release() }
         let current: Record?
         switch read() {
-        case .notKnown: return .failed(alreadyStopped: false, counter: nil)
+        case .notKnown: return .failed
         case .absent: current = nil
         case .value(let record): current = record
         }
         holdingLockForTesting?()
         guard let next = stopRecord(over: current, requestID: requestID, now: now) else {
+            // This request's own generation is in the file. An earlier try
+            // may have left it there with its folder not flushed: flush
+            // once more before leaning on it.
+            guard !failFlushForTesting, (try? PrivateStorage.fsyncDirectory(HostFiles.directory.path)) != nil else { return .failed }
             return .alreadyDone(counter: current?.counter ?? 0)
         }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard !failWriteForTesting, let data = try? encoder.encode(next) else { return .failed }
         do {
-            if failWriteForTesting { throw CocoaError(.fileWriteUnknown) }
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.sortedKeys]
-            try PrivateStorage.writeAtomically(try encoder.encode(next), to: HostFiles.intent, mode: 0o600)
+            try PrivateStorage.writeAtomicallyPhased(data, to: HostFiles.intent, mode: 0o600)
+            if failFlushForTesting { throw PrivateStorage.ReplacedButNotDurable(underlying: CocoaError(.fileWriteUnknown)) }
             return .written(counter: next.counter)
+        } catch is PrivateStorage.ReplacedButNotDurable {
+            // The new file is in place but its folder was not flushed: one
+            // more try; then this rename is not a durable stop.
+            if !failFlushForTesting, (try? PrivateStorage.fsyncDirectory(HostFiles.directory.path)) != nil {
+                return .written(counter: next.counter)
+            }
+            return .failed
         } catch {
-            // What the file says after the failure is what the host will
-            // read: a `stopped` there (the old one, or this one in place
-            // with its folder not flushed) holds the stop anyway.
-            let after = read().value ?? current
-            return .failed(alreadyStopped: after?.desired == stopped, counter: after?.counter)
+            return .failed
         }
     }
 }

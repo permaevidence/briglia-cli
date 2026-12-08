@@ -20,16 +20,32 @@ enum HostContractPairing {
         var tokenOK = true
         let pairing = MenuPairingLease()
 
+        /// Stand-ins the checks steer.
+        var storageProblem: String?
+        var lease: TelegramPairSession.Lease?
+        var probeReason = "Telegram refused this token"
+        var chatGate: CheckedContinuation<Void, Never>?
+        var holdChatProbe = false
+        var applyGate: CheckedContinuation<Void, Never>?
+        var holdApply = false
+
         func session(waitSeconds: Double = 2) -> TelegramPairSession {
             let seams = TelegramPairSession.Seams(
-                probe: { _ in self.tokenOK ? ["ok": true, "bot_username": "lab_bot"] : ["ok": false, "reason": "Telegram refused this token"] },
+                probe: { _ in self.tokenOK ? ["ok": true, "bot_username": "lab_bot"] : ["ok": false, "reason": self.probeReason] },
                 scan: { _, _ in self.scans += 1; return self.found },
-                chatProbe: { _, _ in SetupAPICore.TelegramChatProbe() },
-                apply: { request in
-                    self.applied.append(request)
-                    return await MenuSettings.apply(request, checkpoint: {}, origin: "telegram-pair")
+                chatProbe: { _, _ in
+                    if self.holdChatProbe { await withCheckedContinuation { self.chatGate = $0 } }
+                    return SetupAPICore.TelegramChatProbe()
                 },
-                leaseBegin: { self.pairing.begin() }, leaseEnd: { self.pairing.end() }, leaseHeld: { self.pairing.held },
+                apply: { request, checkpoint in
+                    self.applied.append(request)
+                    // (Held here: the request is being prepared, nothing is written yet.)
+                    if self.holdApply { await withCheckedContinuation { self.applyGate = $0 } }
+                    return await MenuSettings.apply(request, checkpoint: checkpoint, origin: "telegram-pair")
+                },
+                prepareStorage: { self.storageProblem ?? TelegramPairSession.Seams.prepareRoots() },
+                leaseBegin: { self.lease ?? TelegramPairSession.Seams.begin(self.pairing) },
+                leaseEnd: { self.pairing.end() }, leaseHeld: { self.pairing.held },
                 waitSeconds: waitSeconds, scanEverySeconds: 0.05)
             return TelegramPairSession(seams: seams) { self.out.append($0) }
         }
@@ -46,10 +62,99 @@ enum HostContractPairing {
 
     @MainActor
     static func run(_ log: HostCheckLog) async {
-        StoragePaths.ensureRoots()
+        await freshInstall(log)
         await cancelled(log)
+        await inFlight(log)
         await confirmed(log)
         child(log)
+    }
+
+    /// On an install with no roots yet, and with a lock that cannot be
+    /// taken: never "a Briglia is running".
+    @MainActor
+    private static func freshInstall(_ log: HostCheckLog) async {
+        let fm = FileManager.default
+        let lab = Lab()
+        var session = lab.session()
+        let absent = !fm.fileExists(atPath: StoragePaths.dataRoot.path)
+        await session.handle(line: "{\"op\":\"token\",\"operation\":\"op-0\",\"token\":\"\(token)\"}")
+        log.check("TS1 on an install with no storage yet the token step prepares it and takes the lease (never `running`)",
+                  absent && lab.last()["ok"] as? Bool == true && lab.pairing.held && fm.fileExists(atPath: StoragePaths.dataRoot.path), "\(lab.last())")
+        await session.end()
+        session = lab.session()
+        lab.storageProblem = "the data folder is not a folder"
+        await session.handle(line: "{\"op\":\"token\",\"operation\":\"op-0\",\"token\":\"\(token)\"}")
+        lab.storageProblem = nil
+        log.check("TS2 storage that cannot be prepared answers `storage` with the reason, and takes no lease",
+                  lab.last()["code"] as? String == "storage" && (lab.last()["message"] as? String)?.contains("not a folder") == true && leaseFree)
+        if getuid() != 0 {
+            let lock = InstanceLease.lockURL.path
+            chmod(lock, 0o000)
+            session = lab.session()
+            await session.handle(line: "{\"op\":\"token\",\"operation\":\"op-0\",\"token\":\"\(token)\"}")
+            chmod(lock, 0o600)
+            log.check("TS3 a lock file that cannot be opened answers `storage`, not `running`: nobody is shown to hold the lease",
+                      lab.last()["ok"] as? Bool == false && lab.last()["code"] as? String == "storage", "\(lab.last())")
+        }
+        // A probe failure that quotes the request.
+        session = lab.session()
+        lab.tokenOK = false
+        lab.probeReason = "HTTP 404 from https://api.telegram.org/bot\(token)/getMe"
+        await session.handle(line: "{\"op\":\"token\",\"operation\":\"op-0\",\"token\":\"\(token)\"}")
+        lab.tokenOK = true
+        let text = String(decoding: (try? JSONSerialization.data(withJSONObject: lab.last())) ?? Data(), as: UTF8.self)
+        log.check("TS4 a failure text that quotes the request never carries the token, whole or its secret half",
+                  lab.last()["code"] as? String == "token_refused" && !text.contains(token) && !text.contains(String(token.split(separator: ":")[1]))
+                  && text.contains("HTTP 404"), text)
+    }
+
+    /// A cancel while a step is in flight: nothing that was not already
+    /// being written is written afterwards.
+    @MainActor
+    private static func inFlight(_ log: HostCheckLog) async {
+        func ready(_ lab: Lab, _ operation: String) async -> TelegramPairSession {
+            let session = lab.session()
+            lab.found = .found(chatId: "4242", name: "Tester")
+            await session.handle(line: "{\"op\":\"token\",\"operation\":\"\(operation)\",\"token\":\"\(token)\"}")
+            await session.handle(line: "{\"op\":\"wait\"}")
+            _ = await lab.wait(3) { lab.last()["event"] as? String == "candidate" }
+            return session
+        }
+        let before = stored(KeychainHelper.telegramChatIdKey)
+
+        // While Telegram is asked about the chat.
+        let lab1 = Lab()
+        let session1 = await ready(lab1, "op-P")
+        lab1.holdChatProbe = true
+        let probing = Task { @MainActor in await session1.handle(line: "{\"op\":\"confirm\"}") }
+        _ = await lab1.wait(3) { lab1.chatGate != nil }
+        session1.requestCancel()
+        lab1.chatGate?.resume()
+        await probing.value
+        await session1.end()
+        log.check("TF1 a cancel while the chat is being checked: no settings request is made, nothing is paired, the lease is released",
+                  lab1.applied.isEmpty && !session1.paired && leaseFree && stored(KeychainHelper.telegramChatIdKey) == before && receipt is NSNull)
+
+        // While the save is being prepared (before its last checkpoint).
+        let lab2 = Lab()
+        let session2 = await ready(lab2, "op-Q")
+        lab2.holdApply = true
+        let saving = Task { @MainActor in await session2.handle(line: "{\"op\":\"confirm\"}") }
+        _ = await lab2.wait(3) { lab2.applyGate != nil }
+        session2.requestCancel()
+        lab2.applyGate?.resume()
+        await saving.value
+        await session2.end()
+        log.check("TF2 a cancel while the save is being prepared stops it at its checkpoint: nothing is written, no receipt, not paired",
+                  lab2.applied.count == 1 && !session2.paired && leaseFree && stored(KeychainHelper.telegramChatIdKey) == before && receipt is NSNull
+                  && !lab2.out.contains { $0["paired"] as? Bool == true })
+        // A line after the cancel is answered as cancelled.
+        let lab3 = Lab()
+        let session3 = await ready(lab3, "op-R")
+        session3.requestCancel()
+        await session3.handle(line: "{\"op\":\"confirm\"}")
+        log.check("TF3 once a cancel was seen, a later confirm is answered cancelled and saves nothing",
+                  lab3.last()["cancelled"] as? Bool == true && lab3.applied.isEmpty && session3.finished && leaseFree)
     }
 
     @MainActor
@@ -110,12 +215,17 @@ enum HostContractPairing {
                   timedOut && stillWaiting && lab.last()["code"] as? String == "no_candidate" && lab.applied.isEmpty)
         await session.end()
 
-        // A Briglia holds the lease.
-        guard case .success(let owner) = InstanceLease.acquire(label: "daemon") else { return log.check("TP11 the lab takes the lease", false) }
+        // A Briglia holds the lease (another process: a real child that takes it).
+        let holder = HostContractLab.Child([HostContractLab.selfPath, "__host-contract-selftest", "--role", "hold-lease"],
+                                           environment: HostContractLab.childEnvironment())
+        _ = holder.start()
+        let held = HostContractLab.waitUntil(20) { !leaseFree }
         session = lab.session()
         await session.handle(line: "{\"op\":\"token\",\"operation\":\"op-D\",\"token\":\"\(token)\"}")
-        log.check("TP11 with a Briglia running the token step answers `running`", lab.last()["ok"] as? Bool == false && lab.last()["code"] as? String == "running")
-        owner.release()
+        log.check("TP11 with a Briglia running the token step answers `running`",
+                  held && lab.last()["ok"] as? Bool == false && lab.last()["code"] as? String == "running", "\(lab.last())")
+        holder.closeInput()
+        _ = holder.wait(10)
         await session.end()
     }
 
@@ -203,6 +313,28 @@ enum HostContractPairing {
         kill(process.pid, SIGTERM)
         _ = process.wait(15)
         log.check("TC5 a signal after the save: the pairing is wholly there with its receipt", receipt as? String == "op-H" && leaseFree)
+
+        // During the confirmation (the chat check takes three seconds here):
+        // a signal, a cancel line, the end of input.
+        let slow = HostContractLab.childEnvironment([TelegramPairSession.fakeKey: "slow"])
+        for (label, how) in [("SIGTERM", 0), ("a cancel line", 1), ("the end of input", 2)] {
+            process = HostContractLab.Child(arguments, environment: slow)
+            _ = process.start()
+            process.send("{\"op\":\"token\",\"operation\":\"op-S\(how)\",\"token\":\"\(token)\"}")
+            process.send("{\"op\":\"wait\"}")
+            let found = HostContractLab.waitUntil(20) { process.text.contains("\"event\":\"candidate\"") }
+            process.send("{\"op\":\"confirm\"}")
+            usleep(700_000)
+            switch how {
+            case 0: kill(process.pid, SIGTERM)
+            case 1: process.send("{\"op\":\"cancel\"}")
+            default: process.closeInput()
+            }
+            let status = process.wait(20)
+            log.check("TC6 \(label) during the confirmation: nothing is paired, no receipt of this attempt, the lease is released, the child ends",
+                      found && status == (how == 0 ? 143 : 0) && !process.text.contains("\"paired\":true") && receipt as? String == "op-H" && leaseFree
+                      && (how != 1 || process.text.contains("\"cancelled\":true")), "\(String(describing: status)) \(process.text)")
+        }
     }
 }
 
@@ -240,7 +372,57 @@ enum HostContractDaemon {
     static func run(_ log: HostCheckLog) async {
         restartAndQuit(log)
         signalAndInterruptedRestart(log)
+        restartOvertaken(log)
         leases(log)
+        fullMode(log)
+    }
+
+    /// What the stand-in servers of `fullMode` were asked.
+    final class Asked: @unchecked Sendable {
+        private let lock = NSLock()
+        private var lines: [String] = []
+        func add(_ request: String) { lock.lock(); lines.append(String(request.prefix(200))); lock.unlock() }
+        func count(_ part: String) -> Int { lock.lock(); defer { lock.unlock() }; return lines.filter { $0.contains(part) }.count }
+    }
+
+    /// A hosted daemon with a provider and Telegram stored: full mode on
+    /// stand-ins bound to this machine only (a local model address that is
+    /// never asked at a start, and a Telegram stand-in).
+    private static func fullMode(_ log: HostCheckLog) {
+        unlink(HostFiles.exit.path)
+        let asked = Asked()
+        guard let server = LoopbackHTTP.start({ request in
+            asked.add(request)
+            return (200, request.contains("/getUpdates") ? "{\"ok\":true,\"result\":[]}" : "{\"ok\":true,\"result\":true}")
+        }) else { return log.check("DF0 the lab's loopback server starts", false) }
+        defer { server.stop() }
+        let base = "http://127.0.0.1:\(server.port)"
+        try? KeychainHelper.saveBatch([
+            KeychainHelper.llmProviderKey: "openai_compatible",
+            KeychainHelper.openAICompatibleBaseURLKey: base + "/v1",
+            KeychainHelper.openAICompatibleModelKey: "lab-model",
+            KeychainHelper.openAICompatibleApiKeyKey: "lab-key-SYNTHETIC",
+            KeychainHelper.assistantNameKey: "Nora",
+            KeychainHelper.telegramBotTokenKey: HostContractPairing.token, KeychainHelper.telegramChatIdKey: "4242",
+        ])
+        let daemon = start(["BRIGLIA_TELEGRAM_API_BASE": base + "/bot"], hosted: "lab-nonce-9")
+        defer { daemon.kill9() }
+        guard let first = ready(daemon) else { return log.check("DF1 a hosted daemon with a provider and Telegram stored starts", false, daemon.text) }
+        let channels = first["channels"] as? [String: Any] ?? [:]
+        let display = first["display"] as? [String: Any] ?? [:]
+        log.check("DF1 a hosted daemon with a local model address and Telegram stored answers host_status in full mode",
+                  first["mode"] as? String == "full" && channels["telegram"] as? Bool == true && display["model"] as? String == "lab-model"
+                  && display["assistant_name"] as? String == "Nora" && (first["owner"] as? [String: Any])?["kind"] as? String == "host", "\(first)")
+        _ = HostContractLab.waitUntil(15) { asked.count("/getUpdates") > 0 }
+        log.check("DF2 its Telegram requests go to the stand-in, and the model address is not asked at a start",
+                  asked.count("/getUpdates") > 0 && asked.count("/v1") == 0, "updates \(asked.count("/getUpdates")) model \(asked.count("/v1"))")
+        let quit = HostContractLab.quit(attempt: "f1", seq: 995, instance: first["instance_id"] as? String ?? "", condition: "confirmed")
+        let code = daemon.wait(40)
+        let record = exitRecord()
+        log.check("DF3 a confirmed stop ends it: accepted, exit 0, the record `stop`, the intent `stopped`",
+                  quit?["decision"] as? String == "accepted" && code == 0 && record?["reason"] as? String == "stop"
+                  && intent()?.desired == HostIntent.stopped && intent()?.requestID == "f1",
+                  "\(String(describing: quit)) \(String(describing: code)) \(String(describing: record))\n\(daemon.text.suffix(400))")
     }
 
     private static func restartAndQuit(_ log: HostCheckLog) {
@@ -261,7 +443,8 @@ enum HostContractDaemon {
         let closed = HostContractLab.quit(attempt: "r1", seq: 500, instance: instance)
         log.check("DA3 before the restart the cancelled attempt is refused", cancel?["decision"] as? String == "cancelled" && closed?["reason"] as? String == "cancelled")
 
-        // The in-place restart.
+        // The in-place restart, with a connection held across it.
+        let held = TestChatClient.connect(path: AppChatSocketServer.socketURL.path)
         _ = HostContractLab.request(["type": "command", "line": "/restart"], reply: "command_result", timeout: 15)
         var second: [String: Any]?
         let restarted = HostContractLab.waitUntil(90) {
@@ -274,13 +457,29 @@ enum HostContractDaemon {
                   && (second?["owner"] as? [String: Any])?["kind"] as? String == "host", "\(String(describing: second))\n\(daemon.text.suffix(600))")
         log.check("DA5 the restart's record is gone once the new image runs, and a hosted restart still records no tool folders",
                   exitRecord() == nil && !FileManager.default.fileExists(atPath: HostFiles.lastPath.path))
+        // The connection the old image accepted: its peer sees the end of
+        // the stream, not silence.
+        var ended = false
+        if let held {
+            let deadline = Date().addingTimeInterval(10)
+            var chunk = [UInt8](repeating: 0, count: 65536)
+            while Date() < deadline, !ended {
+                var pfd = pollfd(fd: held.fd, events: Int16(POLLIN), revents: 0)
+                if poll(&pfd, 1, 250) > 0 { ended = read(held.fd, &chunk, chunk.count) <= 0 }
+            }
+            held.closeConnection()
+        }
+        log.check("DA5b a connection held across the in-place restart sees the end of its stream", ended)
 
         // The same attempt across the restart is decided afresh; it ends the daemon.
         let afresh = HostContractLab.quit(attempt: "r1", seq: 500, instance: instance)
+        // A signal right after the accepted quit does not turn the promised
+        // graceful exit into a forced one.
+        kill(daemon.pid, SIGTERM)
         let code = daemon.wait(40)
         let record = exitRecord()
         log.check("DA6 the same attempt sent to the new image is decided afresh (accepted)", afresh?["decision"] as? String == "accepted", "\(String(describing: afresh))")
-        log.check("DA7 the daemon ends with exit 0", code == 0, "\(String(describing: code))\n\(daemon.text.suffix(600))")
+        log.check("DA7 the daemon ends with exit 0, also with a SIGTERM right behind the accepted quit", code == 0, "\(String(describing: code))\n\(daemon.text.suffix(600))")
         log.check("DA8 the intent says stopped with the attempt's id; the exit record says stop, this launch, this instance, image 2, that id and generation",
                   intent()?.desired == "stopped" && intent()?.requestID == "r1" && intent()?.writer == "cli" && intent()?.counter == 1
                   && record?["reason"] as? String == "stop" && record?["nonce"] as? String == "lab-nonce-1" && record?["instance_id"] as? String == instance
@@ -335,6 +534,42 @@ enum HostContractDaemon {
                   && left?["image"] as? Int == 1, "\(String(describing: ended)) \(String(describing: left))")
     }
 
+    /// A quit accepted while a real `/restart` is past its own steps and
+    /// about to exec (held there for a few seconds), with a settings save
+    /// arriving at the same time: no exec, the quit's reply and the save's
+    /// answer both arrive, and the exit is the graceful one.
+    private static func restartOvertaken(_ log: HostCheckLog) {
+        unlink(HostFiles.exit.path)
+        try? KeychainHelper.delete(key: KeychainHelper.keepAwakeEnabledKey)
+        let daemon = start([HostReexecSeam.pauseKey: "5000"], hosted: "lab-nonce-8")
+        defer { daemon.kill9() }
+        guard let first = ready(daemon) else { return log.check("DR1 the daemon starts", false, daemon.text) }
+        let instance = first["instance_id"] as? String ?? ""
+        Thread.detachNewThread { _ = HostContractLab.request(["type": "command", "line": "/restart"], reply: "command_result", timeout: 20) }
+        _ = HostContractLab.waitUntil(10) { daemon.text.contains("Restarting now") || FileManager.default.fileExists(atPath: StoragePaths.dataRoot.appendingPathComponent("upgrade_restart.json").path) }
+        usleep(800_000)
+        let save = HostContractLab.Child([HostContractLab.selfPath, "setup-api", "apply"], environment: HostContractLab.childEnvironment())
+        _ = save.start()
+        save.send("{\"keep_awake\":{\"enabled\":false}}")
+        save.closeInput()
+        usleep(150_000)
+        let quit = HostContractLab.quit(attempt: "z1", seq: 990, instance: instance)
+        let code = daemon.wait(40)
+        _ = save.wait(60)
+        let record = exitRecord()
+        log.check("DR1 a quit accepted while a /restart is held before its exec: the reply arrives, the restart never execs (image 1), exit 0 with the record `stop`",
+                  quit?["decision"] as? String == "accepted" && code == 0 && record?["reason"] as? String == "stop" && record?["image"] as? Int == 1
+                  && record?["request_id"] as? String == "z1" && record?["nonce"] as? String == "lab-nonce-8",
+                  "\(String(describing: quit)) \(String(describing: code)) \(String(describing: record))\n\(daemon.text.suffix(500))")
+        let answer = HostContractLab.lastJSONLine(save.text)
+        let saved = HostDiscover.reply()["keep_awake"] as? Bool
+        let applied = answer?["ok"] as? Bool == true && answer?["state"] == nil
+        let refused = answer?["ok"] as? Bool == false && ((answer?["error"] as? [String: Any])?["code"] as? String ?? "").isEmpty == false
+        log.check("DR2 the settings save that arrived with it gets its answer before the exit, and the answer is what the store says (saved, or plainly refused; never lost)",
+                  (applied && saved == false) || (refused && saved == true), "\(save.text.suffix(400)) saved=\(String(describing: saved))")
+        try? KeychainHelper.delete(key: KeychainHelper.keepAwakeEnabledKey)
+    }
+
     private static func leases(_ log: HostCheckLog) {
         unlink(HostFiles.exit.path)
         unlink(HostFiles.intent.path)
@@ -365,6 +600,30 @@ enum HostContractDaemon {
         pairing.release()
         log.check("DL4 a hosted start during the menu's Telegram pairing ends 75 with the exit record `pairing_wait`",
                   kept == 75 && exitRecord()?["reason"] as? String == "pairing_wait" && exitRecord()?["nonce"] as? String == "lab-nonce-5", "\(String(describing: kept))")
+
+        // The pairing step is over; its label is still in the lock file.
+        unlink(HostFiles.exit.path)
+        let after = start([:], hosted: "lab-nonce-6")
+        defer { after.kill9() }
+        let up = ready(after)
+        log.check("DL5 the label a finished pairing step left in the lock file is no holder: the next hosted start runs",
+                  InstanceLease.holderLabel() != nil && up != nil && exitRecord() == nil, after.text.suffix(400).description)
+        if let up {
+            _ = HostContractLab.quit(attempt: "u1", seq: 950, instance: up["instance_id"] as? String ?? "")
+            _ = after.wait(40)
+        }
+
+        // A start the entry refuses (the settings root is a file): a failed
+        // start on record, not a crash.
+        unlink(HostFiles.exit.path)
+        let broken = StoragePaths.dataRoot.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("c-broken").path
+        try? FileManager.default.createDirectory(atPath: broken, withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: broken + "/" + StoragePaths.productDirName, contents: Data("not a folder".utf8))
+        let refusedStart = start(["XDG_CONFIG_HOME": broken], hosted: "lab-nonce-7")
+        let refusedCode = refusedStart.wait(40)
+        log.check("DL6 a hosted start that the entry refuses (an unusable settings root) ends with the exit record `start_failed`",
+                  refusedCode != nil && refusedCode != 0 && exitRecord()?["reason"] as? String == "start_failed"
+                  && exitRecord()?["nonce"] as? String == "lab-nonce-7", "\(String(describing: refusedCode)) \(String(describing: exitRecord())) \(refusedStart.text.suffix(300))")
     }
 }
 
@@ -395,8 +654,9 @@ enum HostContractSupervisor {
                 log.check("SV2 \(label): the clean-up leaves it running",
                           pid > 1 && aliveAfter == true && parent != 1 && report["spared"] as? Int == Int(pid), "\(report)\n\(result.output.suffix(500))")
             default:
-                log.check("SV3 \(label): its parent is not the assistant, and it survives the assistant's in-place restart (the path of /restart and /upgrade)",
-                          pid > 1 && aliveAfter == true && parent != report["assistant"] as? Int && parent != nil, "\(report)\n\(result.output.suffix(500))")
+                log.check("SV3 \(label): the stand-in reached its exec and ran the clean-up; the supervisor's parent is not the assistant, and it survives (the path of /restart and /upgrade)",
+                          pid > 1 && report["same_process"] as? Bool == true && aliveAfter == true && parent != report["assistant"] as? Int && parent != nil,
+                          "\(report)\n\(result.output.suffix(500))")
                 log.check("SV4 the independent supervisor inherits none of the host and instance variables", environmentClean == true, "\(report)")
             }
             // The lab's own clean-up: the supervisor is the lab's to end.
@@ -416,6 +676,12 @@ enum HostContractRoles {
         switch role {
         case "assistant": assistant(arguments.first ?? "independent")
         case "after-exec": afterExec(arguments)
+        case "hold-lease":
+            // Another process on the instance lease, until its input closes.
+            guard case .success(let lease) = InstanceLease.acquire(label: "daemon") else { Foundation.exit(1) }
+            while readLine() != nil {}
+            lease.release()
+            Foundation.exit(0)
         default: Foundation.exit(64)
         }
     }
@@ -431,7 +697,12 @@ enum HostContractRoles {
         let paths = AssistantRegistry.Paths.live
         try? PrivateStorage.ensureDirectory(paths.root, mode: 0o700)
         if mode == "independent" {
-            do { try AssistantControl.spawnSupervisor(registryPaths: paths) } catch { print("✖ \(error)"); Foundation.exit(1) }
+            // On a thread of its own: a start that does not return (it waits
+            // on a supervisor that stayed its child) must still let this
+            // stand-in reach its exec, so the clean-up's verdict is on record.
+            Thread.detachNewThread {
+                do { try AssistantControl.spawnSupervisor(registryPaths: paths) } catch { print("✖ \(error)") }
+            }
         } else {
             // As it was: a direct child through the setsid trampoline, with
             // this process's whole environment.

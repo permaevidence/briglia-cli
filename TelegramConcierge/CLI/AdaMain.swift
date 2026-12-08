@@ -56,6 +56,12 @@ struct AdaCLI: AsyncParsableCommand {
             FakeHeadlessShell.run(fake, Array(CommandLine.arguments.dropFirst()))
         }
         let arguments = ProfileBootstrap.run()
+        // Host contract: a daemon learns who started it before the first
+        // gate that can refuse the start, so that a refusal is recorded as
+        // a failed start and not read as a crash.
+        if arguments.first(where: { !$0.hasPrefix("-") }) == "daemon", !arguments.contains("--all") {
+            HostContext.adopt(headless: true)
+        }
         // Member lease and entry protocol (MULTI_ASSISTANT_PLAN §4.4): before
         // ArgumentParser, before any command touches profile state.
         MemberEntry.enter(arguments: arguments)
@@ -669,7 +675,13 @@ struct Daemon: AsyncParsableCommand {
         // restart record goes first of all.
         HostContext.adopt(headless: true)
         HostExitRecord.clearReexecAtStart()
-        try IdentityMigration.gateMutatingEntry()
+        do {
+            try IdentityMigration.gateMutatingEntry()
+        } catch {
+            // A start this gate refuses is a controlled end, not a crash.
+            HostExitRecord.write(.startFailed, detail: "entry gate")
+            throw error
+        }
         IdentityMigration.warnLegacyEnvironment()
         let session = await TerminalSession(sweepLeftoversAtEntry: true)
         try await session.runDaemon()

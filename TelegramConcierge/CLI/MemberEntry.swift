@@ -104,6 +104,8 @@ enum MemberEntry {
     static func fail(_ message: String, code: Int32 = 2) -> Never {
         FileHandle.standardError.write(Data(("✖ " + message + "\n").utf8))
         current?.release()
+        // (A hosted daemon only: a start refused here is a failed start.)
+        HostExitRecord.write(.startFailed, detail: "assistant entry")
         exit(code)
     }
 

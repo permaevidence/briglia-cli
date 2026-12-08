@@ -27,17 +27,25 @@ final class MenuHost {
     static let busyAnswer: [String: Any] = ["ok": false, "error": ["code": "agent_busy",
         "message": "Briglia is busy with a message right now. Try again when it has answered."] as [String: Any]]
 
-    /// The hosted Stop of the manager this hub serves (set with the hub).
-    nonisolated(unsafe) static var hostedStop: (@MainActor () -> Void)?
+    /// The page's Stop under a host, decided when it is pressed: true once
+    /// the stop is recorded (the durable intent, a new generation per
+    /// press) or a quit was already accepted; false when it could not be
+    /// recorded, and then nothing is closed.
+    static func hostedStopDecision(_ manager: ConversationManager) -> @MainActor @Sendable () -> Bool {
+        { [weak manager] in
+            guard let manager else { return false }
+            return HostQuit.shared.accepted || HostQuit.shared.stopPill(on: .live(manager))
+        }
+    }
+
+    /// Under a host: carries out the Stop this hub's page already had
+    /// decided (set with the hub).
+    nonisolated(unsafe) static var hostedShutdown: (@MainActor () -> Void)?
 
     private init(manager: ConversationManager) async throws {
-        Self.hostedStop = { [weak manager] in
-            guard let manager else { return }
-            if HostQuit.shared.stopPill(on: .live(manager)) {
-                HostQuit.shared.carryOut(manager: manager) {}
-            } else if !HostQuit.shared.accepted {
-                print("✖ Stop could not be recorded on disk, so Briglia keeps running. Check the disk, then press Stop again.")
-            }
+        Self.hostedShutdown = { [weak manager] in
+            guard let manager, HostQuit.shared.accepted else { return }
+            HostQuit.shared.carryOut(manager: manager) {}
         }
         guard let directory = QuickSetupPreflight.pageDirectory(),
               ["menu.html", "menu.js", "menu.css"].allSatisfy({ FileManager.default.fileExists(atPath: directory.appendingPathComponent($0).path) }) else {
@@ -48,6 +56,12 @@ final class MenuHost {
         auth = try PageAuthorizer(runner: runner)
         let mode = Self.runMode()
         env.live = MenuLive(mode: mode, stop: { MenuHost.stopRunningBriglia(mode: mode) })
+        if HostContext.isHosted {
+            // Stop under a host: the intent is written in the page's own
+            // action (a new generation per press); a quit already accepted
+            // on the socket is the same outcome.
+            env.live?.hostedStop = Self.hostedStopDecision(manager)
+        }
         Self.wireLive(&env, manager: manager)
         menu = MenuWorkflow(env: env, runner: runner)
         let box = QuickSetupSession.PortBox()
@@ -159,6 +173,9 @@ final class MenuHost {
     /// "service" when this Briglia is the Linux background service (systemd
     /// sets INVOCATION_ID for its units), else "terminal".
     nonisolated static func runMode(environment: [String: String] = ProcessInfo.processInfo.environment) -> String {
+        // Started by the Briglia app (host contract): the page's words
+        // name the app, not a Terminal window.
+        if HostContext.isHosted { return "app" }
         #if os(Linux)
         return environment["INVOCATION_ID"].map { !$0.isEmpty } == true ? "service" : "terminal"
         #else
@@ -170,12 +187,11 @@ final class MenuHost {
     /// (systemd ends this process); a terminal Briglia shuts down gracefully
     /// through its own SIGTERM path.
     nonisolated static func stopRunningBriglia(mode: String) {
-        // Under a host (host contract): Stop writes the durable intent
-        // first, then ends this process with its exit record. A stop that
-        // cannot be recorded is not carried out: the host would only start
-        // Briglia again.
-        if HostContext.isHosted, let stop = hostedStop {
-            Task { @MainActor in stop() }
+        // Under a host (host contract): the page's action already recorded
+        // the stop; this only carries the accepted shutdown out, with its
+        // exit record.
+        if HostContext.isHosted, let shutdown = hostedShutdown {
+            Task { @MainActor in shutdown() }
             return
         }
         #if os(Linux)

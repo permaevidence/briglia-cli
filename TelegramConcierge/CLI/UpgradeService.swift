@@ -580,15 +580,14 @@ enum UpgradeService {
         // from the menu / quick setup, which restarts as `briglia chat`.
         let restartArguments = RestartArgv.current
         // Host contract: an accepted quit is never followed by an in-place
-        // restart. The commands refuse first; this is the last line for a
-        // restart that was already on its way (a coordinated update).
+        // restart. The commands refuse, and a restart already on its way
+        // parks at its last suspension (`HostQuit.parkIfClosing`), leaving
+        // the shutdown to the graceful path the quit started. Nothing
+        // reaches this line after an accepted quit; if something ever does,
+        // it waits for that path too instead of ending the process itself.
         if HostQuit.refusesReexec {
-            AppChatSocketServer.shared.stop()
-            TerminalSession.shutdownChildProcesses()
-            TerminalSession.releaseLeaseForShutdown()
-            HostExitPlan.writeFinalRecord()
-            fflush(stdout)
-            exit(0)
+            HostQuit.requestShutdown()
+            while true { RunLoop.current.run(until: Date().addingTimeInterval(0.25)) }
         }
         if adaCLIVersion.hasSuffix("-dev"), let intercept = restartInterceptForTesting {
             restartArgumentsForTesting = restartArguments

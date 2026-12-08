@@ -984,6 +984,9 @@ final class MenuSelftestContext {
         var e = env(w)
         let stopBox = MenuGenerationBox(); stopBox.value = 0
         e.live = MenuLive(mode: "service", stop: { stopBox.value += 1 })
+        // Under a host the page's own action decides the Stop (1: recorded).
+        let hostBox = MenuGenerationBox(); hostBox.value = 1
+        e.live?.hostedStop = { hostBox.value == 1 }
         // The host's idle gate: a busy agent answers agent_busy, nothing written.
         let inner = e.apply
         e.apply = { req, cp in busy ? MenuHost.busyAnswer : await inner(req, cp) }
@@ -1011,6 +1014,11 @@ final class MenuSelftestContext {
         check("a password-asking fix is refused live", !ok(r) && msg(r).contains("password"))
         r = await act(wf, ["action": "finish", "what": "start"])
         check("Start is refused: Briglia already runs", !ok(r) && msg(r).contains("already running") && wf.closing == nil)
+        hostBox.value = 0
+        r = await act(wf, ["action": "finish", "what": "stop"])
+        check("under a host, a Stop that cannot be recorded leaves the page open with the reason, and nothing is asked of the host",
+              !ok(r) && msg(r).contains("keeps running") && wf.closing == nil && !wf.stopRequested && stopBox.value == 0)
+        hostBox.value = 1
         r = await act(wf, ["action": "finish", "what": "stop"])
         check("Stop closes the page and asks the host to stop Briglia", ok(r) && wf.closing == "stop" && wf.stopRequested && stopBox.value == 0)
         _ = stops

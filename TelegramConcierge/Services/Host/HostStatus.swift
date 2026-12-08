@@ -70,14 +70,17 @@ enum HostStatus {
             phones = .notKnown
         }
         var pairing: [String: Any] = ["open": false, "serial": 0, "expires_at": NSNull()]
-        if let link = manager.phoneLink, link.snapshot().pairingOpen {
+        // A code whose number this image does not know (made before an
+        // in-place restart) cannot be shown by anyone: not open.
+        if let link = manager.phoneLink, link.snapshot().pairingOpen, link.openOfferSerial != 0 {
             pairing = ["open": true, "serial": link.openOfferSerial,
                        "expires_at": link.openOfferExpiresAt.map { $0 as Any } ?? NSNull()]
         }
         out["channels"] = [
             "telegram": settings.value.map { HostStoredState.telegramConfigured($0) as Any } ?? HostStoredState.notKnown,
             "phones_paired": phones.value.map { $0.count as Any } ?? HostStoredState.notKnown,
-            "phone_switch_saved": settings.value == nil ? HostStoredState.notKnown as Any : PhoneAppSwitch.saved().on,
+            "phone_switch_saved": settings.value.map { (PhoneAppSwitch.parse($0[KeychainHelper.phoneAppEnabledKey]) ?? PhoneAppSwitch.defaultOn) as Any }
+                ?? HostStoredState.notKnown,
             "phone_switch_running": PhoneAppSwitch.effective(),
             "pairing": pairing,
         ] as [String: Any]

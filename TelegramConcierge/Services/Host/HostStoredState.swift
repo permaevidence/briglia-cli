@@ -1,3 +1,4 @@
+import BrigliaLink
 import Foundation
 #if canImport(Glibc)
 import Glibc
@@ -23,11 +24,21 @@ enum HostStoredState {
         }
     }
 
-    /// One strict read of the settings store: no file is an empty store, a
-    /// file that cannot be read or decoded is not known.
+    /// The settings store's file.
+    static var settingsFile: URL { StoragePaths.configRoot.appendingPathComponent("secrets.json") }
+
+    /// One read of the settings store with the three outcomes kept apart:
+    /// only a confirmed "no such file" is an empty store; a folder that
+    /// cannot be searched, a file that cannot be read and a file that does
+    /// not decode are all not known.
     static func settings() -> HostStored<[String: String]> {
-        guard let store = try? KeychainHelper.strictSnapshot() else { return .notKnown }
-        return .value(store)
+        switch HostFiles.read(settingsFile) {
+        case .absent: return .value([:])
+        case .notKnown: return .notKnown
+        case .value(let data):
+            guard let store = try? JSONDecoder().decode([String: String].self, from: data) else { return .notKnown }
+            return .value(store)
+        }
     }
 
     static func nonEmpty(_ store: [String: String], _ key: String) -> String? {
@@ -45,6 +56,11 @@ enum HostStoredState {
     static func provider(_ store: [String: String]) -> HostStored<ProviderProfiles.Profile> {
         if let raw = nonEmpty(store, ProviderProfiles.activeProfileKey) {
             guard let profile = ProviderProfiles.Profile(rawValue: raw) else { return .notKnown }
+            // The ChatGPT login lives in a file of its own: one that cannot
+            // be read says nothing about whether the user is signed in.
+            if profile == .chatgpt, nonEmpty(store, ChatGPTRoute.routeKey) != "siwc" {
+                do { _ = try SubscriptionAuthStore().read() } catch { return .notKnown }
+            }
             return ProviderProfiles.isConfigured(profile) ? .value(profile) : .absent
         }
         return nonEmpty(store, KeychainHelper.llmProviderKey) == nil ? .absent : .notKnown
@@ -61,23 +77,34 @@ enum HostStoredState {
         }
     }
 
-    /// The paired phones' names, in stored order, from the phone link's
-    /// pairings file. No phone key or no file: none.
-    static func pairedPhoneNames(_ store: [String: String]) -> HostStored<[String]> {
-        guard nonEmpty(store, KeychainHelper.phoneLinkKeyKey) != nil else { return .value([]) }
-        switch HostFiles.read(StoragePaths.dataRoot.appendingPathComponent("phone-link.json")) {
-        case .absent: return .value([])
-        case .notKnown: return .notKnown
-        case .value(let data):
-            guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                  let devices = object["devices"] as? [[String: Any]] else { return .notKnown }
-            var names: [String] = []
-            for device in devices {
-                guard let name = device["name"] as? String else { return .notKnown }
-                names.append(ConversationManager.phoneDisplayName(name))
+    /// The phone link's files, for reading only: a save is refused, so
+    /// loading them through the link's own code can never repair or write.
+    struct ReadOnlyLinkFiles: LinkStorage {
+        func load(_ file: LinkFile) -> LinkStored {
+            switch HostFiles.read(StoragePaths.dataRoot.appendingPathComponent(file.rawValue)) {
+            case .absent: return .absent
+            case .notKnown: return .unreadable
+            case .value(let data): return .bytes(Array(data))
             }
-            return .value(names)
         }
+
+        mutating func save(_ file: LinkFile, _ bytes: [UInt8]) throws {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+    }
+
+    /// The paired phones' names, in stored order, as the phone link itself
+    /// would load them: its own decoders and rules decide what is a paired
+    /// phone (the key, the document version, every record). No phone key:
+    /// none. A key or a file the link would not accept, or files it could
+    /// only use after repairing them: not known.
+    static func pairedPhoneNames(_ store: [String: String]) -> HostStored<[String]> {
+        guard let hex = nonEmpty(store, KeychainHelper.phoneLinkKeyKey) else { return .value([]) }
+        guard let secret = try? LinkSecretKey(hex: hex) else { return .notKnown }
+        var link = AssistantLink(assistant: secret.publicKey, storage: ReadOnlyLinkFiles())
+        _ = link.beginRecovery()
+        if case .paused = link.currentPhase { return .notKnown }
+        return .value(link.devices.map { ConversationManager.phoneDisplayName($0.name) })
     }
 
     /// The email settings a window shows: the provider, the last four

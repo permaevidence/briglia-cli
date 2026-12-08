@@ -698,7 +698,9 @@
       h('div', { class: 'actions' }, [
         h('button', { class: 'btn ghost', type: 'button', onclick: function () { finish('quit'); } }, [T('Close this page', 'Chiudi questa pagina')]),
       ]),
-      h('p', { class: 'small', text: service
+      h('p', { class: 'small', text: S.run_mode === 'app'
+        ? T('Stop (top right) turns Briglia off. To start it again, open the Briglia app and turn it on.', 'Ferma (in alto a destra) spegne Briglia. Per riavviarlo, apri l\u2019app Briglia e accendilo.')
+        : service
         ? T('Stop (top right) turns Briglia off, also after a restart of this computer. To start it again, type briglia menu.', 'Ferma (in alto a destra) spegne Briglia, anche dopo un riavvio del computer. Per riavviarlo, scrivi briglia menu.')
         : T('Stop (top right) closes Briglia in its Terminal window. To start it again, type briglia menu.', 'Ferma (in alto a destra) chiude Briglia nella sua finestra del Terminale. Per riavviarlo, scrivi briglia menu.') }),
     ];
