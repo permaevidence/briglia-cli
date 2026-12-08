@@ -147,6 +147,12 @@ extension ConversationManager {
     /// not).
     func runPhoneRequest(_ request: ControlMessage, context: PhoneRequestContext,
                          deliver: @escaping @MainActor (PhoneRequestResult) -> Void) async -> PhoneRequestResult {
+        // The phone is told what a change of its route did: the result is
+        // owed from here until the link has it. (The link takes the result
+        // in the step this call returns in; the task below runs after that
+        // step.)
+        let owed = request.type == .routeSet ? HostQuit.shared.beginSave() : 0
+        defer { if owed != 0 { Task { @MainActor in HostQuit.shared.endSave(owed) } } }
         // (Codex round 1, R2: at the handler's start, nothing runs for a
         // request that lost its authority while it waited for its task.)
         if let hook = Self.phoneRequestStartForTesting { await hook(request) }
@@ -179,10 +185,14 @@ extension ConversationManager {
     /// nothing). The request's key lives only in this call: nothing of it
     /// is recorded, printed or sent back.
     func runPhoneProviderRequest(_ request: ControlMessage, context: PhoneRequestContext) async -> PhoneProviderResult {
-        if let hook = Self.phoneRequestStartForTesting { await hook(request) }
-        guard context.validity.isValid else { return .refused("revoked") }
         // (Stage S9b: a `siwc status` asks, as a check does.)
         let saves = request.type != .serverCheck && request.requestClass != .inquiry
+        // (As for a route change: a save's result is owed until the link
+        // has it.)
+        let owed = saves ? HostQuit.shared.beginSave() : 0
+        defer { if owed != 0 { Task { @MainActor in HostQuit.shared.endSave(owed) } } }
+        if let hook = Self.phoneRequestStartForTesting { await hook(request) }
+        guard context.validity.isValid else { return .refused("revoked") }
         if saves {
             noteUserActivity(on: context.address)
             phoneRequestsRunForTesting += 1

@@ -92,9 +92,14 @@ final class HostQuit {
     // leaves, then a running task is stopped (with its stop on record),
     // then the graceful shutdown is asked for. Whatever else wants the
     // process to end meanwhile (a restart that gives way, a signal) changes
-    // nothing in that order. The teardown closes nothing while a reply is
-    // still on its way (`seal`), and from then on no quit is admitted.
+    // nothing in that order. After an accepted quit the teardown closes
+    // nothing while an answer is still owed (`seal`), and from then on no
+    // quit is admitted. Without an accepted quit nothing is owed: a
+    // shutdown that a signal started waits for none of this.
     private var openDeliveries = Set<Int>()
+    /// Results of settings saves on their way to their callers (the socket,
+    /// the page, a phone).
+    private var openSaves = Set<Int>()
     private var lastDelivery = 0
     /// Accepted requests between their reply and the end of their task stop.
     private var carrying = 0
@@ -104,21 +109,26 @@ final class HostQuit {
     private(set) var joinedBySignal = false
     /// When the first quit was accepted (system uptime).
     private(set) var acceptedAt: Double?
-    /// How long a reply may take to leave before the shutdown stops waiting
-    /// for it.
+    /// How long the page's answer to Stop may take to leave before the
+    /// teardown stops waiting for it.
     static let deliveryLimitSeconds: Double = 5
+    /// The same for an answer on the socket.
+    static let socketReplySeconds: Double = 2
     /// How long, from the acceptance, the shutdown waits for a settings
     /// save that was admitted before it: longer than the longest thing a
     /// writer waits for itself (the mail poller it replaces: 10 s).
     static let writerLimitSeconds: Double = 12
-    /// How long a save's answer may take to reach its caller.
+    /// What is left after the writer's limit for a save's answer to reach
+    /// its caller.
     static let saveReplySeconds: Double = 2
-    /// A save's answer is owed for at most this long from its start.
-    static let saveLimitSeconds: Double = writerLimitSeconds + saveReplySeconds + 1
-    /// The ONE deadline of an accepted quit, counted from its acceptance
-    /// and never moved: after it the shutdown is forced (exit 0 all the
-    /// same). It covers the writer's limit and the save's answer.
-    static let gracefulLimitSeconds: Double = writerLimitSeconds + saveReplySeconds + 2
+    /// The ONE bound of an accepted quit, counted from its acceptance and
+    /// never moved: by then the process has exited (exit 0 all the same).
+    static let gracefulLimitSeconds: Double = 16
+    /// What the forced end may spend on its children.
+    static let forcedCleanupSeconds: Double = 2
+    /// When the forced end starts, so that it is over inside the bound: at
+    /// the end of the writer's limit plus the save's answer.
+    static let forceAfterSeconds: Double = gracefulLimitSeconds - forcedCleanupSeconds
 
     /// Until when the shutdown waits for a settings writer after an
     /// accepted quit (system uptime); nil without one.
@@ -174,7 +184,9 @@ final class HostQuit {
         acceptedAttempt = requestID
         acceptedStop = stop
         if acceptedAt == nil {
-            acceptedAt = ProcessInfo.processInfo.systemUptime
+            let now = ProcessInfo.processInfo.systemUptime
+            acceptedAt = now
+            HostExitPlan.setDeadline(now + Self.gracefulLimitSeconds)
             Self.deadlineHandler?()
         }
         HostExitPlan.set(reason: stop ? .stop : .handover, requestID: requestID, intentCounter: counter)
@@ -232,8 +244,10 @@ final class HostQuit {
     /// the exit record's reason and id), so the host does not start Briglia
     /// again after the page said it stops.
     func stopPill(on surface: Surface) -> PillOutcome {
-        if accepted, acceptedStop { return .alreadyStopping }
+        // Sealed: the page's server is closing, so no press can be owed
+        // its answer any more. None is admitted, also over an earlier stop.
         if sealed { return .closing }
+        if accepted, acceptedStop { return .alreadyStopping }
         return accept(requestID: "pill-" + HostContext.newInstanceID(), stop: true, on: surface) == nil ? .recorded : .notRecorded
     }
 
@@ -243,6 +257,7 @@ final class HostQuit {
         acceptedAttempt = nil
         acceptedStop = false
         openDeliveries.removeAll()
+        openSaves.removeAll()
         carrying = 0
         sealed = false
         joinedBySignal = false
@@ -252,10 +267,11 @@ final class HostQuit {
 
     // MARK: The shutdown's owner
 
-    /// A reply is on its way (an accepted request's, the page's answer to
-    /// Stop, a settings save's result). Until `endDelivery` (or the limit)
-    /// the teardown closes neither the page's server nor the socket. Once
-    /// the teardown is sealed nothing is registered any more (0).
+    /// An answer to an accepted quit is on its way (its reply, the same
+    /// reply asked again, the answer to its cancel, the page's answer to
+    /// Stop). Until `endDelivery` (or the limit) the teardown closes neither
+    /// the page's server nor the socket. Once the teardown is sealed nothing
+    /// is registered any more (0).
     func beginDelivery(limitSeconds: Double = HostQuit.deliveryLimitSeconds) -> Int {
         guard !sealed else { return 0 }
         lastDelivery += 1
@@ -270,25 +286,69 @@ final class HostQuit {
 
     func endDelivery(_ id: Int) { openDeliveries.remove(id) }
 
+    /// The result of a settings save is on its way to its caller, from the
+    /// request's arrival until the result is written. It has no limit of
+    /// its own: after an accepted quit it is owed until that quit's one
+    /// deadline; without an accepted quit it holds nothing up.
+    func beginSave() -> Int {
+        guard !sealed else { return 0 }
+        lastDelivery += 1
+        openSaves.insert(lastDelivery)
+        return lastDelivery
+    }
+
+    func endSave(_ id: Int) { openSaves.remove(id) }
+
+    /// The same for a page served by this process: the answer to one of
+    /// its actions, from the request to the response's write.
+    nonisolated static let pageAnswers = QuickSetupHTTPServer.OwedAnswer(
+        begin: { await MainActor.run { HostQuit.shared.beginSave() } },
+        end: { id in await MainActor.run { HostQuit.shared.endSave(id) } })
+
+    /// An answer on the socket that tells its sender this process is
+    /// closing, owed through its write (bounded). Nothing is carried out
+    /// for it.
+    private func owe(_ client: ClientHandle) {
+        let token = beginDelivery(limitSeconds: Self.socketReplySeconds)
+        Task { @MainActor in
+            await client.whenWritten(timeout: Self.socketReplySeconds)
+            self.endDelivery(token)
+        }
+    }
+
     /// A signal while a quit is accepted: on record, and nothing else. The
     /// accepted request carries its own order through (reply, task stop,
     /// shutdown) and its one deadline bounds it.
     func signalJoined() { joinedBySignal = true }
 
     /// The teardown's step before it closes the page's server and the
-    /// socket: every registered reply is out (each bounded by its own
-    /// limit) and every accepted request is past its task stop. In the same
-    /// step the teardown is sealed: a quit or Stop that arrives later is
-    /// not admitted, it sees its connection end.
+    /// socket. After an accepted quit: every answer that is owed is out
+    /// (a quit's answer bounded by its own limit, a save's result by the
+    /// quit's deadline) and every accepted request is past its task stop.
+    /// Without an accepted quit nothing is owed and nothing is waited for
+    /// (a signal's shutdown is what it always was). In the same step the
+    /// teardown is sealed: a quit or Stop that arrives later is not
+    /// admitted, it sees its connection end.
     func seal() async {
-        while !(openDeliveries.isEmpty && carrying == 0) {
+        while acceptedAt != nil, !(openDeliveries.isEmpty && openSaves.isEmpty && carrying == 0) {
             try? await Task.sleep(nanoseconds: 20_000_000)
         }
         sealed = true
     }
 
+    /// Before the interactive chat closes anything on its own exit (its
+    /// input ended, `/quit`): an accepted quit that is being carried out
+    /// goes first, as before a signal's teardown. Sealed from here: a quit
+    /// that arrives while the chat closes is not admitted (nothing it could
+    /// be told would still reach it). Without an accepted quit this waits
+    /// for nothing.
+    func settleBeforeOwnExit() async {
+        await seal()
+    }
+
     var deliveriesOpenForTesting: Int { openDeliveries.count }
     var carryingForTesting: Int { carrying }
+    var savesOpenForTesting: Int { openSaves.count }
 
     // MARK: The socket requests
 
@@ -313,9 +373,13 @@ final class HostQuit {
         if sealed, type == "quit" { return }
 
         if type == "quit_cancel" {
+            let decision = cancel(attempt: attempt, seq: seq).decision
             reply["type"] = "quit_cancel_result"
-            reply["decision"] = cancel(attempt: attempt, seq: seq).decision
+            reply["decision"] = decision
             client.send(reply)
+            // "accepted": the attempt is being carried out. The sender
+            // must get that answer before its connection ends.
+            if decision == Decision.accepted.decision { owe(client) }
             return
         }
 
@@ -335,7 +399,12 @@ final class HostQuit {
         reply["reason"] = decision.reason ?? NSNull()
         client.send(reply)
         if !wasAccepted, accepted {
-            carryOut(manager: manager) { client.waitForPendingWrites(timeout: 2) }
+            carryOut(manager: manager) { await client.whenWritten(timeout: Self.socketReplySeconds) }
+        } else if decision == .accepted {
+            // The kept decision, asked again (its first reply was lost,
+            // often on a new connection): this answer is owed like the
+            // first, and nothing is carried out twice.
+            owe(client)
         }
     }
 
@@ -431,6 +500,25 @@ extension ConversationManager {
 enum HostExitPlan {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var plan: (reason: HostExitRecord.Reason, requestID: String, intentCounter: Int?)?
+    /// By when the process has exited after an accepted quit (system
+    /// uptime): set once, with the first acceptance.
+    nonisolated(unsafe) private static var exitDeadline: Double?
+
+    static func setDeadline(_ uptime: Double) {
+        lock.lock(); defer { lock.unlock() }
+        if exitDeadline == nil { exitDeadline = uptime }
+    }
+
+    static var deadline: Double? { lock.lock(); defer { lock.unlock() }; return exitDeadline }
+
+    /// What the cleanup of child processes may take. Without an accepted
+    /// quit: `ordinary`, as ever. After one: no more than what is left of
+    /// its bound, so the exit itself stays inside it (no new wait starts
+    /// when the settling is over).
+    static func cleanupBudget(ordinary: Double) -> Double {
+        guard let deadline else { return ordinary }
+        return min(ordinary, max(0, deadline - ProcessInfo.processInfo.systemUptime))
+    }
 
     static func set(reason: HostExitRecord.Reason, requestID: String, intentCounter: Int?) {
         lock.lock(); defer { lock.unlock() }
@@ -440,6 +528,7 @@ enum HostExitPlan {
     static func reset() {
         lock.lock(); defer { lock.unlock() }
         plan = nil
+        exitDeadline = nil
     }
 
     /// A quit was accepted: this process is closing.

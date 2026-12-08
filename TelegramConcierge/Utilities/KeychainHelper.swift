@@ -469,7 +469,8 @@ enum KeychainHelper {
     nonisolated(unsafe) static var _testLenientReadEmpty = false
 
     private static func storeLocked() -> [String: String] {
-        if _testLenientReadEmpty { return [:] }
+        // (Development builds only: a release build never takes this.)
+        if _testLenientReadEmpty, adaCLIVersion.hasSuffix("-dev") { return [:] }
         // Cache hit only while the file on disk is byte-for-byte the state
         // this cache was built from (nil == nil covers a still-absent file).
         if let cache, cacheStamp == statStore() { return cache }

@@ -157,6 +157,9 @@ final class MenuWorkflow {
 
     /// Localized text: English or Italian.
     func L(_ en: String, _ it: String) -> String { lang == "it" ? it : en }
+    /// This page is served by a Briglia that the Briglia app started: its
+    /// words name the app, never a Terminal command.
+    var underApp: Bool { env.live?.mode == "app" }
 
     private(set) var snapshot = MenuSnapshot()
 
@@ -1345,6 +1348,10 @@ final class MenuWorkflow {
     private func liveRefusal(_ action: String, _ body: [String: Any]) -> String? {
         switch action {
         case "telegram_token", "telegram_wait", "telegram_manual", "telegram_confirm":
+            if underApp {
+                return L("Briglia is running, and meanwhile a Telegram bot can\u{2019}t be connected or changed on this page. To change the bot, send /switchbot to Briglia on Telegram. Telegram is set up before the Briglia app takes over, or while Briglia is off.",
+                         "Briglia è in funzione, e intanto da questa pagina non si può collegare né cambiare un bot Telegram. Per cambiare bot, invia /switchbot a Briglia su Telegram. Telegram si configura prima che l\u{2019}app Briglia ne prenda il controllo, oppure mentre Briglia non è in funzione.")
+            }
             return L("Briglia is using this Telegram bot right now. To connect a different one, press Stop, then open briglia menu again \u{2014} or send /switchbot to Briglia on Telegram.",
                      "Briglia sta usando questo bot Telegram. Per collegarne un altro premi Ferma, poi riapri briglia menu, oppure invia /switchbot a Briglia su Telegram.")
         case "keepawake" where str(body, "how") == "mask":
@@ -2538,8 +2545,11 @@ final class MenuWorkflow {
                 let f = PythonRuntime.homebrewPythonFormula
                 self.toolchain = after
                 self.busy = nil
-                self.toolsError = self.L("Homebrew installed \(f), but the tools check still can\u{2019}t run Python. If Homebrew says it isn\u{2019}t linked, run brew link \(f) in the terminal, then choose Check again.",
-                                         "Homebrew ha installato \(f), ma il controllo degli strumenti non riesce ancora a usare Python. Se Homebrew dice che non è collegato, esegui brew link \(f) nel terminale, poi scegli Ricontrolla.")
+                self.toolsError = self.underApp
+                    ? self.L("Homebrew installed \(f), but the tools check still can\u{2019}t run Python. Choose Check again. If it still fails, ask Briglia to run brew link \(f) on this Mac, then choose Check again.",
+                             "Homebrew ha installato \(f), ma il controllo degli strumenti non riesce ancora a usare Python. Scegli Ricontrolla. Se non funziona ancora, chiedi a Briglia di eseguire brew link \(f) su questo Mac, poi scegli Ricontrolla.")
+                    : self.L("Homebrew installed \(f), but the tools check still can\u{2019}t run Python. If Homebrew says it isn\u{2019}t linked, run brew link \(f) in the terminal, then choose Check again.",
+                             "Homebrew ha installato \(f), ma il controllo degli strumenti non riesce ancora a usare Python. Se Homebrew dice che non è collegato, esegui brew link \(f) nel terminale, poi scegli Ricontrolla.")
                 self.markCompleteIfReady()
                 return
             }

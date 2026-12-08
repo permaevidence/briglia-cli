@@ -87,6 +87,14 @@ final class QuickSetupHTTPServer: @unchecked Sendable {
     let policy: Policy
     private let reuseAddress: Bool
     private let handler: (Request) async -> Response
+    /// Set by a page served from a running Briglia, before `start` (nil
+    /// for every other server): the answer to a POST is owed from the
+    /// request's arrival until it is written to the browser.
+    struct OwedAnswer: Sendable {
+        let begin: @Sendable () async -> Int
+        let end: @Sendable (Int) async -> Void
+    }
+    var owedAnswer: OwedAnswer?
     private var listenFD: Int32 = -1
     private(set) var port: UInt16 = 0
     private let lock = NSLock()
@@ -252,12 +260,20 @@ final class QuickSetupHTTPServer: @unchecked Sendable {
         let done = DispatchSemaphore(value: 0)
         var response = Response(status: 500)
         let handler = self.handler
+        let owed = request.method == "POST" ? owedAnswer : nil
+        final class Owed: @unchecked Sendable { var id = 0 }
+        let token = Owed()
         Task.detached {
+            if let owed { token.id = await owed.begin() }
             response = await handler(request)
             done.signal()
         }
         done.wait()
         writeResponse(response, to: fd)
+        if let owed {
+            let id = token.id
+            Task.detached { await owed.end(id) }
+        }
     }
 
     // MARK: Parser (pure, selftest-callable)

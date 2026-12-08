@@ -64,12 +64,16 @@ enum HostStoredState {
             // made of that read.
             if profile == .chatgpt {
                 let value: (String) -> String? = { nonEmpty(store, $0) }
+                // Which sign-in files are this assistant's (the computer's,
+                // or an extra assistant's own) is in the same snapshot.
+                let directory = SubscriptionSharing.storeDirectory(stored: store)
                 do {
                     let configured: Bool
                     if nonEmpty(store, ChatGPTRoute.routeKey) == "siwc" {
-                        configured = try SIWCSelection.configuredOrThrow(SIWCSelection.selectionSnapshot(load: value))
+                        configured = try SIWCSelection.configuredOrThrow(SIWCSelection.selectionSnapshot(load: value),
+                                                                         store: SIWCStore(directory: directory))
                     } else {
-                        let login = try SubscriptionAuthStore().read()
+                        let login = try SubscriptionAuthStore(directory: directory).read()
                         configured = ProviderProfiles.chatgptLoginConfigured(login, value: value, stored: store)
                     }
                     return configured ? .value(profile) : .absent

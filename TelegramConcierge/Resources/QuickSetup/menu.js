@@ -674,9 +674,13 @@
     if (!sec) return null;
     var reasons = (lang() === 'it' ? sec.attention_it : sec.attention) || [];
     var text;
-    if (reasons.length) text = T('🛡️ Security needs attention: ', '🛡️ Sicurezza, da controllare: ') + reasons.join('; ') + T('. Details: type briglia doctor in a terminal.', '. Dettagli: scrivi briglia doctor in un terminale.');
+    if (reasons.length) text = T('🛡️ Security needs attention: ', '🛡️ Sicurezza, da controllare: ') + reasons.join('; ') + (hostedApp()
+      ? T('. Details: send /status to Briglia.', '. Dettagli: invia /status a Briglia.')
+      : T('. Details: type briglia doctor in a terminal.', '. Dettagli: scrivi briglia doctor in un terminale.'));
     else if (sec.checking) text = T('🛡️ Security: checking this computer’s updates…', '🛡️ Sicurezza: controllo degli aggiornamenti di questo computer in corso…');
-    else text = T('🛡️ Security: the local checks found nothing to fix. Details: type briglia doctor in a terminal.', '🛡️ Sicurezza: i controlli locali non hanno trovato nulla da sistemare. Dettagli: scrivi briglia doctor in un terminale.');
+    else text = hostedApp()
+      ? T('🛡️ Security: the local checks found nothing to fix. Details: send /status to Briglia.', '🛡️ Sicurezza: i controlli locali non hanno trovato nulla da sistemare. Dettagli: invia /status a Briglia.')
+      : T('🛡️ Security: the local checks found nothing to fix. Details: type briglia doctor in a terminal.', '🛡️ Sicurezza: i controlli locali non hanno trovato nulla da sistemare. Dettagli: scrivi briglia doctor in un terminale.');
     var note = h('p', { class: 'small security' + (reasons.length ? ' attention' : ''), text: text });
     if (typeof sec.update_check !== 'boolean') return note;
     // Update-check switch (security plan v8 §5.6): Briglia checks for a new
@@ -1087,7 +1091,9 @@
     var kind = l.kind === 'server' ? 'server' : l.kind;
     var confirming = confirmRemove === l.key;
     var editIt = function () {
-      if (l.kind === 'openai') { local.dashboard = local.dashboard || {}; local.dashboard.notice = { kind: 'info', text: T('The OpenAI API was set up with briglia setup in the terminal: change it there.', 'L’API di OpenAI è stata configurata con briglia setup nel terminale: modificala da lì.') }; render(); return; }
+      if (l.kind === 'openai') { local.dashboard = local.dashboard || {}; local.dashboard.notice = { kind: 'info', text: hostedApp()
+        ? T('The OpenAI API was set up outside this page and can’t be changed here. To use something else, add another AI lane and switch to it.', 'L’API di OpenAI è stata configurata fuori da questa pagina e non si può modificare da qui. Per usare altro, aggiungi un altro fornitore AI e passa a quello.')
+        : T('The OpenAI API was set up with briglia setup in the terminal: change it there.', 'L’API di OpenAI è stata configurata con briglia setup nel terminale: modificala da lì.') }; render(); return; }
       edit = { lane: l.kind === 'server' ? 'local' : l.kind, id: l.id || null };
       delete local.srv; delete local['srv-url']; delete local['local-key'];
       openStep('ai', false);

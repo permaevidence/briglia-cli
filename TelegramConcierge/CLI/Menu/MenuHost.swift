@@ -99,6 +99,10 @@ final class MenuHost {
         let router = QuickSetupRouter(workflow: auth, pageDirectory: directory) { box.port }
         router.menu = menu
         server = QuickSetupHTTPServer { await router.handle($0) }
+        // What the page saves, it is told: the answer to each of its
+        // actions is owed until it is written (an accepted quit's teardown
+        // revokes the page and closes this server only after that).
+        server.owedAnswer = HostQuit.pageAnswers
         try server.start()
         box.port = server.port
         await menu.start()

@@ -45,6 +45,12 @@ enum SubscriptionSharing {
         return scope() == .own ? StoragePaths.configRoot : MachinePaths.defaultConfigRoot()
     }
 
+    /// The same, decided from settings that were already read.
+    static func storeDirectory(stored: [String: String]) -> URL {
+        if AssistantProfile.isDefault { return StoragePaths.configRoot }
+        return scope(stored: stored) == .own ? StoragePaths.configRoot : MachinePaths.defaultConfigRoot()
+    }
+
     static var machineStoreDirectory: URL { MachinePaths.defaultConfigRoot() }
 
     /// Both stores this assistant must protect (file tools, redaction):

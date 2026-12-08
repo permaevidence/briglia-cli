@@ -153,6 +153,21 @@ enum HostContractUnits {
                   && hostedFinish.contains("finish('quit')") && hostedFinish.contains("backToDashboard")
                   && !hostedFinish.contains("finish('start')") && !hostedFinish.contains("Terminal") && !hostedFinish.contains("briglia menu"),
                   hostedFinish)
+        let appOnly = [
+            ". Details: send /status to Briglia.", ". Dettagli: invia /status a Briglia.",
+            "🛡️ Security: the local checks found nothing to fix. Details: send /status to Briglia.",
+            "🛡️ Sicurezza: i controlli locali non hanno trovato nulla da sistemare. Dettagli: invia /status a Briglia.",
+            "The OpenAI API was set up outside this page and can’t be changed here. To use something else, add another AI lane and switch to it.",
+            "L’API di OpenAI è stata configurata fuori da questa pagina e non si può modificare da qui. Per usare altro, aggiungi un altro fornitore AI e passa a quello.",
+        ]
+        let kept = [
+            "T('. Details: type briglia doctor in a terminal.', '. Dettagli: scrivi briglia doctor in un terminale.')",
+            "T('🛡️ Security: the local checks found nothing to fix. Details: type briglia doctor in a terminal.', '🛡️ Sicurezza: i controlli locali non hanno trovato nulla da sistemare. Dettagli: scrivi briglia doctor in un terminale.')",
+            "T('The OpenAI API was set up with briglia setup in the terminal: change it there.', 'L’API di OpenAI è stata configurata con briglia setup nel terminale: modificala da lì.')",
+        ]
+        log.check("HU25 under the app the security line and the OpenAI lane's Edit name Briglia and the page, in English and Italian; the texts without the app are still in the script, unchanged",
+                  appOnly.allSatisfy { script.contains($0) } && kept.allSatisfy { script.contains($0) },
+                  "missing: \(appOnly.filter { !script.contains($0) } + kept.filter { !script.contains($0) })")
         // The app socket's listener: both flags, or no listener.
         StoragePaths.ensureRoots()
         let scratch = StoragePaths.dataRoot.appendingPathComponent("flags-\(getpid()).sock").path
@@ -169,6 +184,23 @@ enum HostContractUnits {
         unlink(scratch)
         log.check("HU24 the app socket's listener is non-blocking and close-on-exec before it gets its name; when a flag cannot be set there is no listener and no socket file",
                   refused == nil && noName && made != nil && flagsSet)
+        // The chat's own exit (its input ended, `/quit`), in the production
+        // source: an accepted quit that is being carried out is settled
+        // after the input loop and before anything is closed (QA18 is the
+        // behaviour of that step; this is where it is called).
+        let session = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("TerminalSession.swift")
+        let source = (try? String(contentsOf: session, encoding: .utf8)) ?? ""
+        var order: [Int] = []
+        if let start = source.range(of: "    func runChat(adopting lease: InstanceLease? = nil) async throws {\n"),
+           let end = source.range(of: "\n    }\n", range: start.upperBound..<source.endIndex) {
+            let body = String(source[start.upperBound..<end.upperBound])
+            for step in ["        await inputLoop()\n", "        await HostQuit.shared.settleBeforeOwnExit()\n",
+                         "        Self.shutdownChildProcesses(", "        await releaseLease()\n"] {
+                order.append(body.components(separatedBy: step).count == 2 ? body.distance(from: body.startIndex, to: body.range(of: step)!.lowerBound) : -1)
+            }
+        }
+        log.check("HU26 the chat's own exit settles an accepted quit right after its input ends, before it ends any child or closes the page, the socket or the lease (in the source of `runChat`)",
+                  order.count == 4 && !order.contains(-1) && order == order.sorted(), "\(order) \(session.path)")
     }
 
     private static func lastPath(_ log: HostCheckLog) {
@@ -406,26 +438,54 @@ enum HostContractQuit {
             Task { @MainActor in await HostQuit.shared.seal(); flag.done = true }
             return flag
         }
+        // Without an accepted quit nothing is owed: a signal's teardown
+        // passes at once, whatever answers are on their way.
+        _ = quit.beginSave()
+        sealedFlag = sealInBackground()
+        let unowed = await HostContractLab.waitUntilAsync(1) { sealedFlag.done }
+        log.check("QO0 without an accepted quit the teardown's seal waits for nothing: a save's answer on its way holds no signal's shutdown up",
+                  unowed && quit.sealed && quit.savesOpenForTesting == 1)
+
+        (quit, fake) = fresh()
+        seed("running", counter: 7, id: "op")
+        _ = quit.quit(fake.request("h3", 78, stop: false), on: fake.surface)
         let first = quit.beginDelivery(limitSeconds: 30)
         let second = quit.beginDelivery(limitSeconds: 30)
         sealedFlag = sealInBackground()
         try? await Task.sleep(nanoseconds: 150_000_000)
-        log.check("QO1 the teardown's seal waits while a reply is still on its way: nothing is closed and nothing is sealed",
+        log.check("QO1 after an accepted quit the teardown's seal waits while an answer is still on its way: nothing is closed and nothing is sealed",
                   !sealedFlag.done && !quit.sealed && quit.deliveriesOpenForTesting == 2)
         quit.endDelivery(first)
         try? await Task.sleep(nanoseconds: 150_000_000)
-        log.check("QO2 it waits for every reply that is owed", !sealedFlag.done && !quit.sealed)
+        log.check("QO2 it waits for every answer that is owed", !sealedFlag.done && !quit.sealed)
         quit.endDelivery(second)
         let passed = await HostContractLab.waitUntilAsync(2) { sealedFlag.done }
         log.check("QO3 when the last one is out the teardown goes on, sealed", passed && quit.sealed)
-        log.check("QO4 once sealed no reply is registered any more, and the end of a delivery starts no shutdown by itself",
-                  quit.beginDelivery(limitSeconds: 30) == 0 && quit.deliveriesOpenForTesting == 0 && asked == 0)
+        log.check("QO4 once sealed nothing is registered any more (no answer, no save), and the end of a delivery starts no shutdown by itself",
+                  quit.beginDelivery(limitSeconds: 30) == 0 && quit.beginSave() == 0 && quit.deliveriesOpenForTesting == 0
+                  && quit.savesOpenForTesting == 0 && asked == 0)
 
         (quit, fake) = fresh()
+        seed("running", counter: 7, id: "op")
+        _ = quit.quit(fake.request("h4", 79, stop: false), on: fake.surface)
         _ = quit.beginDelivery(limitSeconds: 0.2)
         sealedFlag = sealInBackground()
         let bounded = await HostContractLab.waitUntilAsync(3) { sealedFlag.done }
-        log.check("QO5 a reply that never gets out holds the teardown only up to its limit", bounded && quit.deliveriesOpenForTesting == 0)
+        log.check("QO5 an answer to a quit that never gets out holds the teardown only up to its own limit", bounded && quit.deliveriesOpenForTesting == 0)
+
+        // A save's result has no limit of its own: after an accepted quit
+        // it is owed until it is out (the quit's one deadline bounds it).
+        (quit, fake) = fresh()
+        seed("running", counter: 7, id: "op")
+        let save = quit.beginSave()
+        _ = quit.quit(fake.request("h7", 83, stop: false), on: fake.surface)
+        sealedFlag = sealInBackground()
+        try? await Task.sleep(nanoseconds: 600_000_000)
+        let owedStill = !sealedFlag.done && !quit.sealed && quit.savesOpenForTesting == 1
+        quit.endSave(save)
+        let afterSave = await HostContractLab.waitUntilAsync(2) { sealedFlag.done }
+        log.check("QO5b a save admitted before the quit was accepted is owed its answer: the seal waits for it without a limit of its own, and goes on when it is out",
+                  owedStill && afterSave && quit.sealed)
 
         // Sealed: a Stop in the page is not admitted, and writes nothing.
         (quit, fake) = fresh()
@@ -438,15 +498,19 @@ enum HostContractQuit {
         (quit, fake) = fresh()
         seed("running", counter: 7, id: "op")
         _ = quit.quit(fake.request("s5", 81, confirmed: true), on: fake.surface)
+        let early = quit.stopPill(on: fake.surface)
         await quit.seal()
-        log.check("QO6b after a stop was accepted the same late press is told it is stopping", quit.stopPill(on: fake.surface) == .alreadyStopping)
+        log.check("QO6b a press over a stop accepted before is told it is stopping while its answer can still be owed; after the seal no press is admitted (none could be owed its answer)",
+                  early == .alreadyStopping && quit.stopPill(on: fake.surface) == .closing && fake.writes == ["s5"])
 
         // A signal while a quit is accepted joins it and starts nothing.
         (quit, fake) = fresh()
         seed("running", counter: 7, id: "op")
         asked = 0
         armed = 0
-        log.check("QO7 no quit accepted: no deadline, no writer limit", quit.acceptedAt == nil && quit.writerDeadline == nil && armed == 0)
+        log.check("QO7 no quit accepted: no deadline, no writer limit, and the children's cleanup has the budget it always had",
+                  quit.acceptedAt == nil && quit.writerDeadline == nil && armed == 0 && HostExitPlan.deadline == nil
+                  && HostExitPlan.cleanupBudget(ordinary: 15) == 15 && HostExitPlan.cleanupBudget(ordinary: 3) == 3)
         let before = ProcessInfo.processInfo.systemUptime
         _ = quit.quit(fake.request("h6", 82, stop: false), on: fake.surface)
         quit.signalJoined()
@@ -454,17 +518,32 @@ enum HostContractQuit {
                   quit.joinedBySignal && asked == 0)
         let over = quit.stopPill(on: fake.surface)
         let at = quit.acceptedAt ?? 0
-        log.check("QO9 the accepted quit's deadline is armed once, at the first acceptance, and a second acceptance (the page's Stop over a hand-over) does not arm it again or move the writer's limit",
+        log.check("QO9 the accepted quit's deadline is armed once, at the first acceptance, and a second acceptance (the page's Stop over a hand-over) does not arm it again or move the writer's limit or the bound on the exit",
                   over == .recorded && armed == 1 && at >= before && at <= ProcessInfo.processInfo.systemUptime
-                  && quit.writerDeadline == at + HostQuit.writerLimitSeconds)
+                  && quit.writerDeadline == at + HostQuit.writerLimitSeconds && HostExitPlan.deadline == at + HostQuit.gracefulLimitSeconds)
+        // The bound is on the exit: what is left of it is all the cleanup
+        // of the children gets, and nothing after it.
+        let left = HostExitPlan.cleanupBudget(ordinary: 15)
+        let forcedBudget = HostExitPlan.cleanupBudget(ordinary: 3)
+        HostExitPlan.reset()
+        HostExitPlan.setDeadline(ProcessInfo.processInfo.systemUptime + 1)
+        let short = HostExitPlan.cleanupBudget(ordinary: 15)
+        HostExitPlan.reset()
+        HostExitPlan.setDeadline(ProcessInfo.processInfo.systemUptime - 5)
+        let none = HostExitPlan.cleanupBudget(ordinary: 15)
+        log.check("QO9b after an accepted quit the cleanup of child processes gets what is left of the quit's bound and no more (none once it is over): no new wait starts when the settling ends",
+                  left == 15 && forcedBudget == 3 && short > 0 && short <= 1 && none == 0, "\(left) \(forcedBudget) \(short) \(none)")
         quit.resetForTesting()
 
         // The numbers: the writer's limit covers the longest thing a
-        // settings writer waits for (10 s), and the one deadline covers the
-        // writer's limit and the save's answer.
-        log.check("QO10 the writer's limit after an accepted quit is longer than the 10 s a writer can wait itself, and the quit's one deadline covers it and the save's answer",
-                  HostQuit.writerLimitSeconds > 10 + 1 && HostQuit.saveLimitSeconds > HostQuit.writerLimitSeconds + HostQuit.saveReplySeconds
-                  && HostQuit.gracefulLimitSeconds == 16 && HostQuit.gracefulLimitSeconds > HostQuit.writerLimitSeconds + HostQuit.saveReplySeconds)
+        // settings writer waits for (10 s); the forced end starts after
+        // the writer's limit and the save's answer, early enough to be
+        // over inside the one bound.
+        log.check("QO10 the writer's limit after an accepted quit is longer than the 10 s a writer can wait itself; the forced end starts after the writer's limit plus the save's answer and leaves its own cleanup inside the 16 s bound on the exit",
+                  HostQuit.writerLimitSeconds > 10 + 1 && HostQuit.gracefulLimitSeconds == 16
+                  && HostQuit.forceAfterSeconds >= HostQuit.writerLimitSeconds + HostQuit.saveReplySeconds
+                  && HostQuit.forceAfterSeconds + HostQuit.forcedCleanupSeconds == HostQuit.gracefulLimitSeconds
+                  && HostQuit.forcedCleanupSeconds > 0)
         var graceful = 0, forced = 0
         func coordinator(settleMilliseconds: UInt64) -> ShutdownSignalCoordinator {
             graceful = 0; forced = 0

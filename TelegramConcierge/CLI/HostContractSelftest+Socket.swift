@@ -1,3 +1,4 @@
+import BrigliaLink
 import Foundation
 #if canImport(Glibc)
 import Glibc
@@ -45,6 +46,9 @@ enum HostContractSocket {
         await pageStopOverlaps(log, manager: manager, instance: instance, shutdowns: { shutdowns }, restarts: { restarts })
         await signalDuringDelivery(log, manager: manager, shutdowns: { shutdowns })
         await savesAndTheTeardown(log, manager: manager, instance: instance)
+        await answersAskedAgain(log, manager: manager, instance: instance, shutdowns: { shutdowns })
+        await ownExitAndPhone(log, manager: manager, instance: instance)
+        await wordsUnderTheApp(log)
         await teardownAndLateStop(log, manager: manager, instance: instance)
         HostQuit.shutdownHandler = { shutdowns += 1 }
         HostQuit.shared.resetForTesting()
@@ -530,17 +534,15 @@ enum HostContractSocket {
             saved.reply = reply
             saved.done = true
         }
-        let owed = await HostContractLab.waitUntilAsync(5) { HostQuit.shared.deliveriesOpenForTesting == 1 }
-        final class Flag: @unchecked Sendable { var done = false }
-        let seal = Flag()
-        Task { @MainActor in await HostQuit.shared.seal(); seal.done = true }
+        let owed = await HostContractLab.waitUntilAsync(5) { HostQuit.shared.savesOpenForTesting == 1 }
         try? await Task.sleep(nanoseconds: 300_000_000)
-        let held = !seal.done && !HostQuit.shared.sealed && !saved.done
+        let held = !saved.done && HostQuit.shared.savesOpenForTesting == 1 && HostQuit.shared.deliveriesOpenForTesting == 0
         manager.settingsWriter.gate.release(holder)
-        let finished = await HostContractLab.waitUntilAsync(8) { saved.done && seal.done }
-        log.check("QA14 a settings save forwarded on the socket is owed its result: the teardown does not seal (and so closes no socket) until the result is written to its caller",
-                  owed && held && finished && saved.reply != nil && HostQuit.shared.sealed && HostQuit.shared.deliveriesOpenForTesting == 0,
-                  "owed=\(owed) held=\(held) finished=\(finished) reply=\(String(describing: saved.reply))")
+        let finished = await HostContractLab.waitUntilAsync(8) { saved.done }
+        let released = await HostContractLab.waitUntilAsync(3) { HostQuit.shared.savesOpenForTesting == 0 }
+        log.check("QA14 a settings save forwarded on the socket is owed its result from its arrival (also while it waits behind another writer) until the result is written to its caller, with no limit of its own",
+                  owed && held && finished && saved.reply != nil && released,
+                  "owed=\(owed) held=\(held) finished=\(finished) released=\(released) reply=\(String(describing: saved.reply))")
         manager.settingsWriterStorage?.gate.reopenAdmission()
         reset(manager)
 
@@ -575,6 +577,168 @@ enum HostContractSocket {
         HostQuit.shutdownHandler = counting
         manager.settingsWriterStorage?.gate.reopenAdmission()
         reset(manager)
+    }
+
+    /// The accepted answer asked again on another connection (its first
+    /// reply was lost), and the answer to its cancel: each is owed through
+    /// its write, and nothing is carried out a second time.
+    @MainActor
+    private static func answersAskedAgain(_ log: HostCheckLog, manager: ConversationManager, instance: String, shutdowns: () -> Int) async {
+        reset(manager)
+        try? HostFiles.ensureDirectory()
+        HostContractQuit.seed("running", counter: 6, id: "op")
+        let stop = await quit("r1", 9600, instance, condition: "confirmed")
+        _ = await HostContractLab.waitUntilAsync(5) { HostQuit.shared.deliveriesOpenForTesting == 0 && HostQuit.shared.carryingForTesting == 0 }
+        let carried = shutdowns()
+        // A connection whose answers do not leave: nobody reads it, and
+        // enough is written to it first to fill what the system buffers.
+        let path = AppChatSocketServer.socketURL.path
+        guard let slow = await Task.detached(operation: { () -> TestChatClient? in
+            guard let client = TestChatClient.connect(path: path) else { return nil }
+            for index in 0..<400 { client.sendLine(["type": "host_status", "ref": "flood-\(index)"]) }
+            return client
+        }).value else { return log.check("QA16 the lab connects again", false) }
+        nonisolated(unsafe) let unread = slow
+        try? await Task.sleep(nanoseconds: 700_000_000)
+        unread.sendLine(["type": "quit", "attempt": "r1", "seq": 9600, "instance_id": instance, "intent": "stop", "condition": "confirmed"])
+        let replayOwed = await HostContractLab.waitUntilAsync(3) { HostQuit.shared.deliveriesOpenForTesting == 1 }
+        let once = HostQuit.shared.carryingForTesting == 0 && shutdowns() == carried
+        log.check("QA16 the accepted attempt asked again on another connection: the kept answer is owed through its write, and nothing is carried out a second time (no second task stop, no second shutdown request)",
+                  stop?["decision"] as? String == "accepted" && replayOwed && once,
+                  "\(String(describing: stop)) owed=\(replayOwed) once=\(once)")
+        unread.sendLine(["type": "quit_cancel", "attempt": "r1", "seq": 9600])
+        let cancelOwed = await HostContractLab.waitUntilAsync(3) { HostQuit.shared.deliveriesOpenForTesting == 2 }
+        final class Flag: @unchecked Sendable { var done = false }
+        let seal = Flag()
+        Task { @MainActor in await HostQuit.shared.seal(); seal.done = true }
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        let waited = !seal.done && !HostQuit.shared.sealed
+        let bounded = await HostContractLab.waitUntilAsync(HostQuit.socketReplySeconds + 2) { seal.done }
+        log.check("QA17 the answer `accepted` to a cancel of the accepted attempt is owed the same way; the teardown waits for both answers, each only up to the socket's limit",
+                  cancelOwed && waited && bounded && HostQuit.shared.deliveriesOpenForTesting == 0,
+                  "owed=\(cancelOwed) waited=\(waited) bounded=\(bounded)")
+        unread.closeConnection()
+        manager.settingsWriterStorage?.gate.reopenAdmission()
+        reset(manager)
+    }
+
+    /// The chat's own exit while an accepted Stop is being carried out, and
+    /// a phone's change of the route: the first waits for the task's stop,
+    /// the second is owed its result.
+    @MainActor
+    private static func ownExitAndPhone(_ log: HostCheckLog, manager: ConversationManager, instance: String) async {
+        final class Flag: @unchecked Sendable { var done = false }
+        // No quit accepted: the chat's exit waits for nothing; a quit that
+        // arrives while the chat closes is not admitted.
+        reset(manager)
+        let plain = Flag()
+        Task { @MainActor in await HostQuit.shared.settleBeforeOwnExit(); plain.done = true }
+        let atOnce = await HostContractLab.waitUntilAsync(1) { plain.done }
+        HostContractQuit.seed("running", counter: 6, id: "op")
+        let lateQuit = await Task.detached {
+            HostContractLab.request(["type": "quit", "attempt": "c0", "seq": 9690, "instance_id": instance, "intent": "stop", "condition": "confirmed"],
+                                    reply: "quit_result", timeout: 2)
+        }.value
+        log.check("QA18a with no quit accepted the chat's own exit waits for nothing; from then on a quit is not admitted (no decision, no reply, nothing written)",
+                  atOnce && HostQuit.shared.sealed && lateQuit == nil && !HostQuit.shared.accepted && HostQuit.shared.latest == nil
+                  && HostIntent.read().value?.counter == 6, "\(String(describing: lateQuit))")
+
+        reset(manager)
+        try? HostFiles.ensureDirectory()
+        HostContractQuit.seed("running", counter: 6, id: "op")
+        try? StopMarkerStore.replace([])
+        manager.stopEntries.removeAll()
+        let trigger = Message(role: .user, content: "work on that")
+        manager.activeRunId = UUID()
+        manager.activeTurnTriggerMessage = trigger
+        final class Hold { var reached = false; var go: CheckedContinuation<Void, Never>? }
+        let hold = Hold()
+        ConversationManager.stopCutoffInterleaveForTesting = {
+            hold.reached = true
+            await withCheckedContinuation { hold.go = $0 }
+        }
+        func onRecord() -> Bool { StopMarkerStore.load().entries.contains { $0.stoppedTurnTriggerId == trigger.id } }
+        let stop = await quit("c1", 9700, instance, condition: "confirmed")
+        let atStop = await HostContractLab.waitUntilAsync(5) { hold.reached && hold.go != nil }
+        // The input ends (or `/quit` is typed) now.
+        let exit = Flag()
+        var recordedAtExit = false
+        Task { @MainActor in
+            await HostQuit.shared.settleBeforeOwnExit()
+            recordedAtExit = onRecord()
+            exit.done = true
+        }
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        let waits = !exit.done && !onRecord()
+        hold.go?.resume()
+        ConversationManager.stopCutoffInterleaveForTesting = nil
+        let went = await HostContractLab.waitUntilAsync(8) { exit.done }
+        log.check("QA18 the chat's own exit (its input ended, /quit) while an accepted Stop is stopping the task: it closes nothing before the task's stop is done, and by then the stopped turn is on record on disk",
+                  stop?["decision"] as? String == "accepted" && atStop && waits && went && recordedAtExit,
+                  "\(String(describing: stop)) atStop=\(atStop) waits=\(waits) went=\(went) recorded=\(recordedAtExit)")
+        try? StopMarkerStore.replace([])
+        manager.stopEntries.removeAll()
+        manager.activeTurnTriggerMessage = nil
+        manager.settingsWriterStorage?.gate.reopenAdmission()
+        reset(manager)
+
+        // A phone's change of the route: owed from the request's start
+        // until the link has its result.
+        guard let secret = try? LinkSecretKey(hex: String(repeating: "07", count: 32)),
+              let message = try? ControlMessage(.routeSet, [.init("id", .string("lab-route-1")), .init("effort", .string("high")),
+                                                            .init("expect", PhoneRoute.current().json)]) else {
+            return log.check("QA19 the lab makes a phone's request", false)
+        }
+        let context = PhoneRequestContext(device: secret.publicKey, requestID: "lab-route-1", pairingGeneration: 1, wipeGeneration: 0,
+                                          validity: PhoneRequestValidity())
+        let start = Hold()
+        ConversationManager.phoneRequestStartForTesting = { _ in
+            start.reached = true
+            await withCheckedContinuation { start.go = $0 }
+        }
+        let answered = Flag()
+        Task { @MainActor in
+            _ = await manager.runPhoneRequest(message, context: context, deliver: { _ in })
+            answered.done = true
+        }
+        let began = await HostContractLab.waitUntilAsync(5) { start.reached && start.go != nil }
+        let owedWhileRunning = HostQuit.shared.savesOpenForTesting == 1
+        // (Its authority ends here, so the lab's settings stay as they are.)
+        context.validity.revoke()
+        start.go?.resume()
+        ConversationManager.phoneRequestStartForTesting = nil
+        let returned = await HostContractLab.waitUntilAsync(5) { answered.done }
+        let released = await HostContractLab.waitUntilAsync(3) { HostQuit.shared.savesOpenForTesting == 0 }
+        log.check("QA19 a phone's change of the route is owed its result from the request's start until its result is handed back to the link",
+                  began && owedWhileRunning && returned && released, "began=\(began) owed=\(owedWhileRunning) returned=\(returned) released=\(released)")
+        reset(manager)
+    }
+
+    /// The live page's refusal to take a Telegram bot while Briglia runs:
+    /// under the app it names no Terminal command; without the app it is
+    /// the text it always was.
+    @MainActor
+    private static func wordsUnderTheApp(_ log: HostCheckLog) async {
+        func refusal(mode: String, lang: String) async -> String {
+            var env = MenuEnvironment()
+            env.live = MenuLive(mode: mode, stop: {})
+            let page = MenuWorkflow(env: env, runner: SetupJobRunner(secrets: [:]))
+            _ = await page.handle(["action": "lang", "lang": lang])
+            let reply = await page.handle(["action": "telegram_token", "token": "1234567:not-a-token"])
+            return reply?["message"] as? String ?? ""
+        }
+        let appEN = await refusal(mode: "app", lang: "en")
+        let appIT = await refusal(mode: "app", lang: "it")
+        let plainEN = await refusal(mode: "terminal", lang: "en")
+        let plainIT = await refusal(mode: "terminal", lang: "it")
+        log.check("QA20 the live page's refusal of a Telegram bot under the app says when Telegram is set up (before the app takes over, or while Briglia is off), with no Terminal command and no step of the app (English and Italian)",
+                  appEN == "Briglia is running, and meanwhile a Telegram bot can\u{2019}t be connected or changed on this page. To change the bot, send /switchbot to Briglia on Telegram. Telegram is set up before the Briglia app takes over, or while Briglia is off."
+                  && appIT == "Briglia è in funzione, e intanto da questa pagina non si può collegare né cambiare un bot Telegram. Per cambiare bot, invia /switchbot a Briglia su Telegram. Telegram si configura prima che l\u{2019}app Briglia ne prenda il controllo, oppure mentre Briglia non è in funzione.",
+                  "\(appEN) | \(appIT)")
+        log.check("QA21 without the app the same refusal is the text it always was, byte for byte",
+                  plainEN == "Briglia is using this Telegram bot right now. To connect a different one, press Stop, then open briglia menu again \u{2014} or send /switchbot to Briglia on Telegram."
+                  && plainIT == "Briglia sta usando questo bot Telegram. Per collegarne un altro premi Ferma, poi riapri briglia menu, oppure invia /switchbot a Briglia su Telegram.",
+                  "\(plainEN) | \(plainIT)")
     }
 
     /// The production teardown and requests that arrive while it runs: it
@@ -648,6 +812,7 @@ enum HostContractSocket {
         manager.settingsWriter.gate.release(writer)
         try? await Task.sleep(nanoseconds: 1_200_000_000)
         let waitedForAnswer = !teardown.closed && !HostQuit.shared.sealed && !press.done
+        let pageActionOwed = HostQuit.shared.savesOpenForTesting >= 1
         let began = ProcessInfo.processInfo.systemUptime
         pageHold.go?.resume()
         MenuWorkflow.afterPerformForTesting = nil
@@ -663,6 +828,9 @@ enum HostContractSocket {
                   && (answer?["status"] as? [String: Any])?["closing"] as? String == "stop" && !press.closedWhenAnswered
                   && MenuHost.stopAnswerOut && took < HostQuit.deliveryLimitSeconds - 1 && HostQuit.shared.sealed && HostQuit.shared.deliveriesOpenForTesting == 0,
                   "closed=\(closed) status=\(String(describing: press.reply?.status)) ok=\(String(describing: answer?["ok"])) closedWhenAnswered=\(press.closedWhenAnswered) out=\(MenuHost.stopAnswerOut) took=\(took)")
+        let pageActionOut = await HostContractLab.waitUntilAsync(3) { HostQuit.shared.savesOpenForTesting == 0 }
+        log.check("QA12b the page's action is owed its answer from the request's arrival until the answer is written: registered while it is on its way, gone once it is out",
+                  pageActionOwed && pageActionOut, "owed=\(pageActionOwed) out=\(pageActionOut)")
         // Sealed: a quit on the socket is not admitted. No decision, no
         // reply; the kept attempt is still the hand-over's.
         let late = await Task.detached {

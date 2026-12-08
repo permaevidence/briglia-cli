@@ -647,11 +647,12 @@ final class AppChatSocketServer {
                 nack("malformed settings change")
                 return
             }
-            // The save's result is owed to its caller: a shutdown that
-            // comes meanwhile closes this socket only after the result is
-            // written to it (bounded; registered in this step, before the
-            // save can suspend).
-            let owed = HostQuit.shared.beginDelivery(limitSeconds: HostQuit.saveLimitSeconds)
+            // The save's result is owed to its caller: the teardown of an
+            // accepted quit closes this socket only after the result is
+            // written to it (inside that quit's deadline; registered in
+            // this step, before the save can suspend). Without an accepted
+            // quit this holds nothing up.
+            let owed = HostQuit.shared.beginSave()
             Task { @MainActor in
                 // Forwarded commits are always classified (D21: the
                 // immediate policy is never taken from a request).
@@ -661,7 +662,7 @@ final class AppChatSocketServer {
                 for (k, v) in result.json { event[k] = v }
                 client.send(event)
                 await client.whenWritten()
-                HostQuit.shared.endDelivery(owed)
+                HostQuit.shared.endSave(owed)
             }
 
         case "settings_result":
@@ -918,6 +919,27 @@ final class ClientHandle: @unchecked Sendable {
     func whenWritten() async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             writeQueue.async { continuation.resume() }
+        }
+    }
+
+    /// The same, for at most `timeout` seconds.
+    func whenWritten(timeout: Double) async {
+        final class Once: @unchecked Sendable {
+            private let lock = NSLock()
+            private var continuation: CheckedContinuation<Void, Never>?
+            init(_ continuation: CheckedContinuation<Void, Never>) { self.continuation = continuation }
+            func resume() {
+                lock.lock()
+                let waiting = continuation
+                continuation = nil
+                lock.unlock()
+                waiting?.resume()
+            }
+        }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let once = Once(continuation)
+            writeQueue.async { once.resume() }
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { once.resume() }
         }
     }
 

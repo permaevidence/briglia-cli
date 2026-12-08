@@ -593,8 +593,10 @@ enum UpgradeService {
         // this call). If something ever does, it gives way here too, starts
         // nothing, and after a bound ends with the accepted quit's record.
         if HostQuit.refusesReexec {
-            let limit = Date().addingTimeInterval(HostQuit.gracefulLimitSeconds + HostQuit.deliveryLimitSeconds + 5)
-            while Date() < limit { RunLoop.current.run(until: Date().addingTimeInterval(0.25)) }
+            // (Until the accepted quit's own bound: by then it has ended
+            // the process. No wait of its own is added.)
+            let limit = HostExitPlan.deadline ?? ProcessInfo.processInfo.systemUptime
+            while ProcessInfo.processInfo.systemUptime < limit { RunLoop.current.run(until: Date().addingTimeInterval(0.25)) }
             TerminalSession.releaseLeaseForShutdown()
             HostExitPlan.writeFinalRecord()
             exit(0)

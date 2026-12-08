@@ -46,6 +46,60 @@ enum HostContractDiscover {
         seededInstall(log)
         unreadable(log)
         mailProbe(log)
+        extraOwnLogin(log)
+    }
+
+    /// An extra assistant whose own settings say it signed in to ChatGPT by
+    /// itself (`own`): which sign-in files are read is decided from those
+    /// settings, never from a second, lenient look at them (which, failing,
+    /// points at the computer's files). Here the computer's store is empty
+    /// and the assistant's own sign-in cannot be read: not known on both
+    /// routes, never "not configured". Last in the group: it selects
+    /// another assistant in this process while it runs.
+    private static func extraOwnLogin(_ log: HostCheckLog) {
+        guard getuid() != 0 else { return }
+        func outcome(_ stored: HostStored<ProviderProfiles.Profile>) -> String {
+            switch stored {
+            case .value: return "configured"
+            case .absent: return "absent"
+            case .notKnown: return "not_known"
+            }
+        }
+        // The roots this process resolved stand for the extra's own; the
+        // computer's store is resolved afresh, from an empty folder.
+        let own = StoragePaths.configRoot
+        let machineHome = StoragePaths.dataRoot.deletingLastPathComponent().appendingPathComponent("machine-config")
+        try? FileManager.default.createDirectory(at: machineHome, withIntermediateDirectories: true)
+        let savedHome = ProcessInfo.processInfo.environment["XDG_CONFIG_HOME"]
+        setenv("XDG_CONFIG_HOME", machineHome.path, 1)
+        AssistantProfile.select("work")
+        defer {
+            AssistantProfile.select(AssistantProfile.defaultName)
+            if let savedHome { setenv("XDG_CONFIG_HOME", savedHome, 1) } else { unsetenv("XDG_CONFIG_HOME") }
+            KeychainHelper._testLenientReadEmpty = false
+        }
+        let apart = AssistantProfile.isExtra && MachinePaths.defaultConfigRoot().standardizedFileURL.path != own.standardizedFileURL.path
+        try? PrivateStorage.ensureDirectory(own, mode: 0o700)
+        var results: [String: String] = [:]
+        for (route, file) in [("legacy", SubscriptionAuthStore(directory: own).file), ("siwc", SIWCStore(directory: own).registrationsFile)] {
+            let existed = FileManager.default.fileExists(atPath: file.path)
+            if !existed { try? PrivateStorage.writeAtomically(Data("{}".utf8), to: file, mode: 0o600) }
+            chmod(file.path, 0o000)
+            // (A second, lenient look at the settings would find nothing.)
+            KeychainHelper._testLenientReadEmpty = true
+            var store = [ProviderProfiles.activeProfileKey: "chatgpt", SubscriptionSharing.scopeKey: SubscriptionSharing.Scope.own.rawValue]
+            if route == "siwc" { store[ChatGPTRoute.routeKey] = "siwc" }
+            results[route + "-own"] = outcome(HostStoredState.provider(store))
+            store.removeValue(forKey: SubscriptionSharing.scopeKey)
+            results[route + "-shared"] = outcome(HostStoredState.provider(store))
+            KeychainHelper._testLenientReadEmpty = false
+            chmod(file.path, 0o600)
+            if !existed { unlink(file.path) }
+        }
+        log.check("DN1f an extra assistant with its own ChatGPT sign-in that cannot be read is not known on both routes, also when a second look at its settings would find nothing (that look would point at the computer's empty store); without `own` the computer's store is read",
+                  apart && results["legacy-own"] == "not_known" && results["siwc-own"] == "not_known"
+                  && results["legacy-shared"] == "absent" && results["siwc-shared"] == "absent",
+                  "apart=\(apart) \(results)")
     }
 
     /// `setup-api probe {"kind":"agentmail"}` says the KIND of failure as

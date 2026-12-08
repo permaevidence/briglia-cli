@@ -63,7 +63,11 @@ final class TerminalSession {
         try await start(headless: false, adopting: lease)
         printWelcome()
         await inputLoop()
-        Self.shutdownChildProcesses()
+        // Host contract: an accepted quit that is being carried out (its
+        // reply, the task's stop on record) goes first; this exit closes
+        // nothing before it, and stays inside that quit's bound.
+        await HostQuit.shared.settleBeforeOwnExit()
+        Self.shutdownChildProcesses(budgetSeconds: HostExitPlan.cleanupBudget(ordinary: Self.childShutdownBudgetSeconds))
         await releaseLease()
     }
 
@@ -114,7 +118,9 @@ final class TerminalSession {
                 // The lease did not come within the grace. What holds it now
                 // decides: a holder that left in the meantime is no holder
                 // (the free lease is taken), the rest ends this start.
-                switch await Self.settleLeaseFailure(conflict, label: label, hosted: HostContext.isAdopted) {
+                // (Hosted: launched by a host. A start of its own, also a
+                // supervised or service one, ends as it always did.)
+                switch await Self.settleLeaseFailure(conflict, label: label, hosted: HostContext.isHosted) {
                 case .acquired(let acquired): lease = acquired
                 case .ended(let end):
                     print(end.line)
@@ -271,17 +277,23 @@ final class TerminalSession {
     /// After the final acquisition failed: read the holder's label, look at
     /// the lock once, and when the lock is free (the holder left between the
     /// acquisition and this look) take the lease instead of ending the
-    /// start. Bounded; a lease that is held again ends the start on what
-    /// holds it then.
+    /// start. Bounded. A start that ends without the lease: without a host,
+    /// on the label and the conflict it met first, as it always did (a
+    /// retry that failed changes neither the exit nor the line); under a
+    /// host, on what holds the lock at the end.
     static func settleLeaseFailure(_ first: InstanceLease.LeaseError, label: String, hosted: Bool) async -> LeaseSettlement {
         var conflict = first
+        var met: (conflict: InstanceLease.LeaseError, pairingLabel: Bool)?
         var round = 0
         while true {
             LeaseStepSeam.reached("failed")
             let pairingLabel = InstanceLease.holderLabel() == "menu-pairing"
+            let original = met ?? (conflict, pairingLabel)
+            met = original
             let probe = UnleasedInstances.probe(StoragePaths.dataRoot)
             guard !conflict.storage, probe == .free, round < leaseRetryRounds else {
-                return .ended(leaseEnd(conflict, pairingLabel: pairingLabel, probe: probe, hosted: hosted))
+                if !hosted { return .ended(leaseEnd(original.conflict, pairingLabel: original.pairingLabel, probe: probe, hosted: false)) }
+                return .ended(leaseEnd(conflict, pairingLabel: pairingLabel, probe: probe, hosted: true))
             }
             round += 1
             LeaseStepSeam.reached("probed")
@@ -666,7 +678,9 @@ final class TerminalSession {
             await TerminalSession.settleBeforeClosing(settingsOwner)
         }, gracefulExit: {
             AppChatSocketServer.shared.stop()
-            TerminalSession.shutdownChildProcesses()
+            // (After an accepted quit: what is left of its bound, not a
+            // wait of its own. Otherwise the budget it always had.)
+            TerminalSession.shutdownChildProcesses(budgetSeconds: HostExitPlan.cleanupBudget(ordinary: TerminalSession.childShutdownBudgetSeconds))
             TerminalSession.releaseLeaseForShutdown()
             // Host contract: why this process ended (an accepted quit's
             // record, else `signal`), flushed before the end.
@@ -677,16 +691,17 @@ final class TerminalSession {
             // callback. Never unlock while an unsettled save can still write.
             // Second Ctrl-C: the user wants out now — signals go out
             // immediately either way, only the wait is shortened.
-            TerminalSession.shutdownChildProcesses(budgetSeconds: 3)
+            TerminalSession.shutdownChildProcesses(budgetSeconds: HostExitPlan.cleanupBudget(ordinary: 3))
             HostExitPlan.writeFinalRecord()
             // An accepted quit promised exit 0 (its settlement ran out of
             // time, the quit itself holds); a forced signal exit is 130.
             exit(HostExitPlan.closing ? 0 : 130)
         })
         // An accepted `quit` (host contract) takes the same graceful path,
-        // inside its one deadline, armed when it is accepted.
+        // inside its one bound, counted from its acceptance: the forced end
+        // starts early enough to be over by then.
         HostQuit.shutdownHandler = { shutdown.requestGraceful() }
-        HostQuit.deadlineHandler = { shutdown.armAbsoluteDeadline(UInt64(HostQuit.gracefulLimitSeconds * 1_000_000_000)) }
+        HostQuit.deadlineHandler = { shutdown.armAbsoluteDeadline(UInt64(HostQuit.forceAfterSeconds * 1_000_000_000)) }
         for sig in [SIGINT, SIGTERM] {
             signal(sig, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
@@ -705,11 +720,12 @@ final class TerminalSession {
 
     /// What a graceful shutdown settles before it closes anything, in this
     /// order: no new settings commit, and one already past its first
-    /// durable write finishes (plan B.4b shutdown rule; after an accepted
-    /// quit it gets the time a writer takes, counted from the acceptance);
-    /// then every reply that is owed is out (an accepted quit's, the page's
-    /// answer to Stop, a save's result) and from there no quit is admitted;
-    /// only then the page servers close. The socket closes after this.
+    /// durable write finishes (plan B.4b shutdown rule); then the page
+    /// servers close; the socket closes after this. That is all of it for a
+    /// shutdown without an accepted quit, as it always was. After an
+    /// accepted quit (host contract) the writer gets the time a writer
+    /// takes, counted from the acceptance, and `seal` waits until every
+    /// answer that is owed is out; from `seal` on no quit is admitted.
     static func settleBeforeClosing(_ manager: ConversationManager) async {
         await manager.settleSettingsForShutdown(orUntil: { HostQuit.shared.writerDeadline })
         await HostQuit.shared.seal()

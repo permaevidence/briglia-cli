@@ -40,6 +40,7 @@ final class BrowserSettingsHost {
         let router = QuickSetupRouter(workflow: auth, pageDirectory: directory) { box.port }
         router.settings = settings
         server = QuickSetupHTTPServer { await router.handle($0) }
+        server.owedAnswer = HostQuit.pageAnswers
         try server.start()
         box.port = server.port
     }

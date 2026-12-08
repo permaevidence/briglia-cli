@@ -680,6 +680,44 @@ enum HostContractDaemon {
         log.check("DL9 without a host, the same order with the lease taken again before the retry: exit 75 with the pairing line, never the other instance's message",
                   againFailed && againProbed && wasRetaken && againCode == 75 && again.text.contains(pairingLine) && !again.text.contains("✖") && exitRecord() == nil,
                   "failed=\(againFailed) probed=\(againProbed) retaken=\(wasRetaken) \(String(describing: againCode)) \(again.text.suffix(300))")
+        again.kill9()
+
+        // The same order, but the one that takes the free lease before the
+        // retry is a chat, not a pairing step: what the start met first
+        // decides, as the released CLI decided at that moment.
+        guard case .success(let step4) = InstanceLease.acquire(label: "menu-pairing") else { return log.check("DL11 the lab takes the lease", false) }
+        folder = steps("c")
+        let raced = start([LeaseStepSeam.key: folder], hosted: nil)
+        defer { raced.kill9() }
+        let racedFailed = reached(folder, "failed")
+        step4.release()
+        go(folder, "failed")
+        let racedProbed = reached(folder, "probed")
+        let chat = InstanceLease.acquire(label: "chat")
+        go(folder, "probed")
+        let racedCode = raced.wait(30)
+        var chatHeld = false
+        if case .success(let held) = chat { chatHeld = true; held.release() }
+        log.check("DL11 without a host, the pairing step ends and a chat takes the free lease before the retry: exit 75 with the pairing line the start met first, never the chat's message and exit 1",
+                  racedFailed && racedProbed && chatHeld && racedCode == 75 && raced.text.contains(pairingLine) && !raced.text.contains("✖") && exitRecord() == nil,
+                  "failed=\(racedFailed) probed=\(racedProbed) chat=\(chatHeld) \(String(describing: racedCode)) \(raced.text.suffix(300))")
+
+        // A lock file that can be read but not opened for writing (the
+        // volume became read-only after a pairing step wrote its label in
+        // it): the released CLI read the label and waited for the pairing
+        // step. (Not as root: nothing is unwritable to root.)
+        if getuid() != 0 {
+            guard case .success(let step5) = InstanceLease.acquire(label: "menu-pairing") else { return log.check("DL10 the lab takes the lease", false) }
+            step5.release()
+            let lock = InstanceLease.lockURL.path
+            chmod(lock, 0o400)
+            let readOnly = start([:], hosted: nil)
+            let readOnlyCode = readOnly.wait(30)
+            chmod(lock, 0o600)
+            log.check("DL10 without a host, a lock file that can be read but not opened for writing, with a pairing step's label in it: exit 75 with the pairing line as the released CLI, never \"✖ cannot open\" and exit 1",
+                      readOnlyCode == 75 && readOnly.text.contains(pairingLine) && !readOnly.text.contains("✖") && exitRecord() == nil,
+                      "\(String(describing: readOnlyCode)) \(readOnly.text.suffix(300))")
+        }
     }
 
     /// The second batch of real-daemon checks (a group of its own, so each
@@ -687,6 +725,64 @@ enum HostContractDaemon {
     static func runSecond(_ log: HostCheckLog) async {
         slowSave(log)
         leasesWithoutHost(log)
+        signalWithSlowReader(log)
+        forcedEnd(log)
+    }
+
+    /// Without a host, a plain SIGTERM while the caller of a settings save
+    /// reads none of its answers (more than its connection's buffers hold
+    /// is waiting to be written to it): the shutdown waits for no answer
+    /// and ends as the released CLI does, exit 0, before the signal's own
+    /// 5 s grace could force it (exit 130).
+    private static func signalWithSlowReader(_ log: HostCheckLog) {
+        unlink(HostFiles.exit.path)
+        let daemon = start([:], hosted: nil)
+        defer { daemon.kill9() }
+        guard ready(daemon) != nil else { return log.check("DS3 a daemon without a host starts", false, daemon.text) }
+        guard let slow = TestChatClient.connect(path: AppChatSocketServer.socketURL.path) else { return log.check("DS3 the lab connects", false) }
+        defer { slow.closeConnection() }
+        for index in 0..<300 { slow.sendLine(["type": "host_status", "ref": "flood-\(index)"]) }
+        let change = PreparedChange(origin: "lab", label: "lab", epoch: 0)
+        let payload = (try? change.encoded()).flatMap { try? JSONSerialization.jsonObject(with: $0) } ?? [String: Any]()
+        slow.sendLine(["type": "settings_commit", "ref": "slow-save", "change": payload])
+        usleep(2_000_000)
+        let began = ProcessInfo.processInfo.systemUptime
+        kill(daemon.pid, SIGTERM)
+        let code = daemon.wait(30)
+        let took = ProcessInfo.processInfo.systemUptime - began
+        log.check("DS3 without a host, a SIGTERM while a settings save's caller reads none of its answers: exit 0 as quickly as the released CLI (no wait for that answer; the signal's 5 s grace is never reached), no exit record",
+                  code == 0 && took < 4.5 && exitRecord() == nil && daemon.text.contains("Shutting down"),
+                  "code=\(String(describing: code)) took=\(took) \(daemon.text.suffix(400))")
+    }
+
+    /// A save that holds the writer past every limit of an accepted quit:
+    /// the writer is waited for until 12 s after the acceptance, the forced
+    /// end starts at 14 s, and the process has exited inside the 16 s bound
+    /// (exit 0, the record `stop`). Nothing arms a wait of its own after
+    /// the settling is over.
+    private static func forcedEnd(_ log: HostCheckLog) {
+        unlink(HostFiles.exit.path)
+        try? KeychainHelper.delete(key: KeychainHelper.keepAwakeEnabledKey)
+        let daemon = start([SettingsWriter.reconcileHoldKey: "30000"], hosted: "lab-nonce-13")
+        defer { daemon.kill9() }
+        guard let first = ready(daemon) else { return log.check("DW3 the daemon starts", false, daemon.text) }
+        let save = HostContractLab.Child([HostContractLab.selfPath, "setup-api", "apply"], environment: HostContractLab.childEnvironment())
+        _ = save.start()
+        defer { save.kill9() }
+        save.send("{\"keep_awake\":{\"enabled\":false}}")
+        save.closeInput()
+        let written = HostContractLab.waitUntil(30) { HostDiscover.reply()["keep_awake"] as? Bool == false }
+        let began = ProcessInfo.processInfo.systemUptime
+        let quit = HostContractLab.quit(attempt: "w3", seq: 998, instance: first["instance_id"] as? String ?? "", condition: "confirmed")
+        let code = daemon.wait(40)
+        let took = ProcessInfo.processInfo.systemUptime - began
+        let record = exitRecord()
+        log.check("DW3 a save that holds the writer past every limit of an accepted quit: the forced end starts at 14 s from the acceptance and the process has exited inside the 16 s bound, exit 0 with the record `stop`",
+                  written && quit?["decision"] as? String == "accepted" && code == 0 && took > 13.5 && took < 15.5
+                  && record?["reason"] as? String == "stop" && record?["request_id"] as? String == "w3",
+                  "written=\(written) \(String(describing: quit)) code=\(String(describing: code)) took=\(took) \(String(describing: record))\n\(daemon.text.suffix(300))")
+        _ = save.wait(30)
+        try? KeychainHelper.delete(key: KeychainHelper.keepAwakeEnabledKey)
     }
 
     /// A settings save that is being written when a quit is accepted, and
