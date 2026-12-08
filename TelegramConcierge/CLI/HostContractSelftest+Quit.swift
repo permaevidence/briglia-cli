@@ -12,6 +12,7 @@ enum HostContractUnits {
         context(log)
         lastPath(log)
         records(log)
+        HostContractRound6.units(log)
     }
 
     private static func context(_ log: HostCheckLog) {
@@ -520,7 +521,7 @@ enum HostContractQuit {
         let at = quit.acceptedAt ?? 0
         log.check("QO9 the accepted quit's deadline is armed once, at the first acceptance, and a second acceptance (the page's Stop over a hand-over) does not arm it again or move the writer's limit or the bound on the exit",
                   over == .recorded && armed == 1 && at >= before && at <= ProcessInfo.processInfo.systemUptime
-                  && quit.writerDeadline == at + HostQuit.writerLimitSeconds && HostExitPlan.deadline == at + HostQuit.gracefulLimitSeconds)
+                  && quit.writerDeadline == at + HostQuit.writerLimitSeconds && HostExitPlan.deadline == at + HostQuit.cleanupLimitSeconds)
         // The bound is on the exit: what is left of it is all the cleanup
         // of the children gets, and nothing after it.
         let left = HostExitPlan.cleanupBudget(ordinary: 15)
@@ -531,19 +532,21 @@ enum HostContractQuit {
         HostExitPlan.reset()
         HostExitPlan.setDeadline(ProcessInfo.processInfo.systemUptime - 5)
         let none = HostExitPlan.cleanupBudget(ordinary: 15)
-        log.check("QO9b after an accepted quit the cleanup of child processes gets what is left of the quit's bound and no more (none once it is over): no new wait starts when the settling ends",
-                  left == 15 && forcedBudget == 3 && short > 0 && short <= 1 && none == 0, "\(left) \(forcedBudget) \(short) \(none)")
+        log.check("QO9b after an accepted quit the cleanup of child processes gets what is left until the cleanup's limit (15 s from the acceptance) and no more (none once it is over): no new wait starts when the settling ends",
+                  left > HostQuit.cleanupLimitSeconds - 0.5 && left <= HostQuit.cleanupLimitSeconds && forcedBudget == 3 && short > 0 && short <= 1 && none == 0,
+                  "\(left) \(forcedBudget) \(short) \(none)")
         quit.resetForTesting()
 
         // The numbers: the writer's limit covers the longest thing a
         // settings writer waits for (10 s); the forced end starts after
         // the writer's limit and the save's answer, early enough to be
         // over inside the one bound.
-        log.check("QO10 the writer's limit after an accepted quit is longer than the 10 s a writer can wait itself; the forced end starts after the writer's limit plus the save's answer and leaves its own cleanup inside the 16 s bound on the exit",
+        log.check("QO10 the writer's limit after an accepted quit is longer than the 10 s a writer can wait itself; the forced end starts after the writer's limit plus the save's answer, its cleanup is over at 15 s, and the hard stop (with the record's moment) ends the process before the 16 s bound",
                   HostQuit.writerLimitSeconds > 10 + 1 && HostQuit.gracefulLimitSeconds == 16
                   && HostQuit.forceAfterSeconds >= HostQuit.writerLimitSeconds + HostQuit.saveReplySeconds
-                  && HostQuit.forceAfterSeconds + HostQuit.forcedCleanupSeconds == HostQuit.gracefulLimitSeconds
-                  && HostQuit.forcedCleanupSeconds > 0)
+                  && HostQuit.forceAfterSeconds + HostQuit.forcedCleanupSeconds == HostQuit.cleanupLimitSeconds
+                  && HostQuit.forcedCleanupSeconds > 0 && HostQuit.cleanupLimitSeconds < HostQuit.hardStopSeconds
+                  && HostQuit.hardStopSeconds + HostQuit.hardStopRecordSeconds < HostQuit.gracefulLimitSeconds - 0.2)
         var graceful = 0, forced = 0
         func coordinator(settleMilliseconds: UInt64) -> ShutdownSignalCoordinator {
             graceful = 0; forced = 0

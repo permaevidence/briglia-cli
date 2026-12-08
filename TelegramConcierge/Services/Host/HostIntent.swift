@@ -88,8 +88,11 @@ enum HostIntent {
     /// nothing is decided: a writer that holds it may be about to replace
     /// what a read would show.
     static func writeStop(requestID: String, now: Int = Int(Date().timeIntervalSince1970)) -> StopWrite {
-        guard (try? HostFiles.ensureDirectory()) != nil else { return .failed }
-        guard case .acquired(let lock) = ProfileFileLock.take(HostFiles.intentLock, waitSeconds: lockWaitSeconds) else {
+        // (Never through a link: the folder, the lock and the record are
+        // plain, or the stop is not written.)
+        guard (try? HostFiles.ensureDirectory()) != nil, (try? HostFiles.requirePlain(HostFiles.intentLock, folder: false)) != nil,
+              (try? HostFiles.requirePlain(HostFiles.intent, folder: false)) != nil else { return .failed }
+        guard case .acquired(let lock) = ProfileFileLock.take(HostFiles.intentLock, waitSeconds: lockWaitSeconds, noFollow: true) else {
             return .failed
         }
         defer { lock.release() }

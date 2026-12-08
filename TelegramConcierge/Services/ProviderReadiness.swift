@@ -210,7 +210,18 @@ enum SetupModeText {
     /// The reply to a message while no provider is set up: one message, EN
     /// then IT, with the app sentence only when a phone is paired (the
     /// switch on and a known, non-empty list of phones: `setupTextPhoneOn`).
-    static func reply(phoneOn: Bool) -> String {
+    ///
+    /// `hosted`: a Briglia that the Briglia app on the computer runs (host
+    /// contract) points to that app's settings instead of a command typed
+    /// in a terminal; every other Briglia says what it always said.
+    static func reply(phoneOn: Bool, hosted: Bool = HostContext.isHosted) -> String {
+        if hosted {
+            let en = "I can't answer yet: no AI provider is set up. On the computer, open Briglia’s settings from the Briglia app and add one (OpenRouter is the quickest)."
+                + (phoneOn ? " You can also add one in the Briglia app on your phone: Settings → Provider." : "")
+            let it = "Non posso ancora rispondere: nessun fornitore AI è configurato. Sul computer, apri le impostazioni di Briglia dall’app Briglia e aggiungine uno (OpenRouter è il più rapido)."
+                + (phoneOn ? " Puoi aggiungerlo anche nell'app Briglia sul telefono: Impostazioni → Fornitore." : "")
+            return en + "\n\n" + it
+        }
         let en = "I can't answer yet: no AI provider is set up. On the computer, run `briglia menu` and add one (OpenRouter is the quickest)."
             + (phoneOn ? " You can also add one in the Briglia app: Settings → Provider." : "")
         let it = "Non posso ancora rispondere: nessun fornitore AI è configurato. Sul computer esegui `briglia menu` e aggiungine uno (OpenRouter è il più rapido)."
@@ -218,13 +229,22 @@ enum SetupModeText {
         return en + "\n\n" + it
     }
 
-    static let startupLine = "⚠ No AI provider is set up yet: Briglia runs in setup mode. Messages get a short reply saying how to add one (`briglia menu`)."
+    static var startupLine: String { startupLine(hosted: HostContext.isHosted) }
+    static func startupLine(hosted: Bool) -> String {
+        hosted
+            ? "⚠ No AI provider is set up yet: Briglia runs in setup mode. Messages get a short reply saying how to add one (Briglia’s settings, from the Briglia app)."
+            : "⚠ No AI provider is set up yet: Briglia runs in setup mode. Messages get a short reply saying how to add one (`briglia menu`)."
+    }
 
     static let pruneRefusal = "No AI provider is set up yet, so there is nothing to summarize."
 
     /// `/status` first line in setup mode.
-    static func statusSetupLine(phoneOn: Bool) -> String {
-        "⚠️ No AI provider set up yet — Briglia is in setup mode. Run `briglia menu` on the computer" + (phoneOn ? " or Settings → Provider in the app" : "")
+    static func statusSetupLine(phoneOn: Bool, hosted: Bool = HostContext.isHosted) -> String {
+        if hosted {
+            return "⚠️ No AI provider set up yet — Briglia is in setup mode. Open Briglia’s settings from the Briglia app on the computer"
+                + (phoneOn ? ", or Settings → Provider in the phone app" : "")
+        }
+        return "⚠️ No AI provider set up yet — Briglia is in setup mode. Run `briglia menu` on the computer" + (phoneOn ? " or Settings → Provider in the app" : "")
     }
 
     /// `/status` and doctor after a kind-(a) change in full mode.
@@ -232,16 +252,42 @@ enum SetupModeText {
     static let notReadyNowIT = "Nessun fornitore AI configurato ora: riavvia Briglia (si avvierà in modalità di configurazione)"
 
     /// The turn's failure text for `ProviderNotReady` (§1.5).
-    static let turnFailure = "No AI provider is set up now. Restart Briglia to set one up (it starts in setup mode: run `briglia menu`).\n\n"
-        + "Ora non c'è nessun fornitore AI configurato. Riavvia Briglia per configurarne uno (si avvia in modalità di configurazione: esegui `briglia menu`)."
+    static var turnFailure: String { turnFailure(hosted: HostContext.isHosted) }
+    static func turnFailure(hosted: Bool) -> String {
+        "No AI provider is set up now. " + restartToSetUpEN(hosted) + "\n\n"
+            + "Ora non c'è nessun fornitore AI configurato. " + restartToSetUpIT(hosted)
+    }
+
+    /// How to get a provider back: restart (it starts in setup mode), then
+    /// the settings, as this Briglia reaches them.
+    private static func restartToSetUpEN(_ hosted: Bool) -> String {
+        hosted ? "Turn Briglia off and on again in the Briglia app to set one up (it starts in setup mode: then add one in Briglia’s settings, from the app)."
+               : "Restart Briglia to set one up (it starts in setup mode: run `briglia menu`)."
+    }
+    private static func restartToSetUpIT(_ hosted: Bool) -> String {
+        hosted ? "Spegni e riaccendi Briglia dall’app Briglia per configurarne uno (si avvia in modalità di configurazione: poi aggiungine uno nelle impostazioni di Briglia, dall’app)."
+               : "Riavvia Briglia per configurarne uno (si avvia in modalità di configurazione: esegui `briglia menu`)."
+    }
 
     /// The wipe's added lines (§1.4).
-    static let wipeSignedOutStillReady = "ChatGPT was signed out. To keep using Briglia, sign in again or choose another provider with `briglia menu`.\n\n"
-        + "ChatGPT è stato disconnesso. Per continuare a usare Briglia, accedi di nuovo o scegli un altro fornitore con `briglia menu`."
-    static let wipeSelectionCleared = "This assistant no longer uses the shared ChatGPT login, so no AI provider is set up now. Restart Briglia to set one up (it starts in setup mode: run `briglia menu`).\n\n"
-        + "Questo assistente non usa più l'accesso ChatGPT condiviso, quindi ora non c'è nessun fornitore AI configurato. Riavvia Briglia per configurarne uno (si avvia in modalità di configurazione: esegui `briglia menu`)."
-    static let wipeSignedOutAndCleared = "ChatGPT was signed out and this assistant no longer uses it, so no AI provider is set up now. Restart Briglia to set one up (it starts in setup mode: run `briglia menu`).\n\n"
-        + "ChatGPT è stato disconnesso e questo assistente non lo usa più, quindi ora non c'è nessun fornitore AI configurato. Riavvia Briglia per configurarne uno (si avvia in modalità di configurazione: esegui `briglia menu`)."
+    static var wipeSignedOutStillReady: String { wipeSignedOutStillReady(hosted: HostContext.isHosted) }
+    static func wipeSignedOutStillReady(hosted: Bool) -> String {
+        hosted
+            ? "ChatGPT was signed out. To keep using Briglia, sign in again or choose another provider in Briglia’s settings, from the Briglia app.\n\n"
+                + "ChatGPT è stato disconnesso. Per continuare a usare Briglia, accedi di nuovo o scegli un altro fornitore nelle impostazioni di Briglia, dall’app Briglia."
+            : "ChatGPT was signed out. To keep using Briglia, sign in again or choose another provider with `briglia menu`.\n\n"
+                + "ChatGPT è stato disconnesso. Per continuare a usare Briglia, accedi di nuovo o scegli un altro fornitore con `briglia menu`."
+    }
+    static var wipeSelectionCleared: String { wipeSelectionCleared(hosted: HostContext.isHosted) }
+    static func wipeSelectionCleared(hosted: Bool) -> String {
+        "This assistant no longer uses the shared ChatGPT login, so no AI provider is set up now. " + restartToSetUpEN(hosted) + "\n\n"
+            + "Questo assistente non usa più l'accesso ChatGPT condiviso, quindi ora non c'è nessun fornitore AI configurato. " + restartToSetUpIT(hosted)
+    }
+    static var wipeSignedOutAndCleared: String { wipeSignedOutAndCleared(hosted: HostContext.isHosted) }
+    static func wipeSignedOutAndCleared(hosted: Bool) -> String {
+        "ChatGPT was signed out and this assistant no longer uses it, so no AI provider is set up now. " + restartToSetUpEN(hosted) + "\n\n"
+            + "ChatGPT è stato disconnesso e questo assistente non lo usa più, quindi ora non c'è nessun fornitore AI configurato. " + restartToSetUpIT(hosted)
+    }
 
     /// The wipe's added line, if any (§1.4): only when ChatGPT was the
     /// active provider and its step reported no failure; the kind is

@@ -75,17 +75,18 @@ final class Supervisor {
 
     enum Start: Equatable { case ok, refused(String) }
 
+    /// How long a start waits for the supervisor lock before it says that
+    /// another supervisor runs.
+    nonisolated(unsafe) static var lockWaitSeconds: Double = 2
+
     func acquire() -> Start {
         do { try PrivateStorage.ensureDirectory(settings.registryPaths.root, mode: 0o700) } catch { return .refused("\(error)") }
-        switch ProfileFileLock.take(settings.registryPaths.root.appendingPathComponent("supervisor.lock")) {
-        case .acquired(let l):
-            lock = l
-            // Who holds it, for an assistant's restart clean-up (which
-            // leaves the supervisor alone): `<pid>\n`.
-            let text = "\(getpid())\n"
-            _ = ftruncate(l.fd, 0)
-            _ = text.withCString { pwrite(l.fd, $0, strlen($0), 0) }
-            return .ok
+        // The lock is only taken, as it always was: nothing is written to
+        // its file. The wait is for a brief look at the lock by someone
+        // else (whether a supervisor runs), which must not read as a
+        // supervisor already running; one that runs holds it for its life.
+        switch ProfileFileLock.take(settings.registryPaths.root.appendingPathComponent("supervisor.lock"), waitSeconds: Self.lockWaitSeconds) {
+        case .acquired(let l): lock = l; return .ok
         case .busy: return .refused("Another `briglia daemon --all` is already running on this computer.")
         case .failed(let why): return .refused(why)
         }

@@ -78,9 +78,10 @@ final class TelegramPairSession {
         var probe: ([String: Any]) async -> [String: Any]
         var scan: (_ token: String, _ since: Date) async -> MenuTelegramScan
         var chatProbe: (_ token: String, _ chatId: String) async -> SetupAPICore.TelegramChatProbe
-        /// The settings request and its checkpoint (called while the change
-        /// is prepared and right before it is committed).
-        var apply: ([String: Any], @escaping @Sendable () throws -> Void) async -> [String: Any]
+        /// The settings request, this attempt's receipt (saved in the same
+        /// batch) and the checkpoint (called while the change is prepared
+        /// and right before it is committed).
+        var apply: ([String: Any], String, @escaping @Sendable () throws -> Void) async -> [String: Any]
         /// The storage roots, as a command that writes prepares them. nil: ready.
         var prepareStorage: () -> String?
         var leaseBegin: () -> Lease
@@ -114,7 +115,9 @@ final class TelegramPairSession {
             let pairing = env.pairing
             var seams = Seams(
                 probe: env.probe, scan: env.telegramScan, chatProbe: env.telegramChatProbe,
-                apply: { request, checkpoint in await MenuSettings.apply(request, checkpoint: checkpoint, origin: "telegram-pair") },
+                apply: { request, receipt, checkpoint in
+                    await MenuSettings.apply(request, checkpoint: checkpoint, origin: "telegram-pair", pairingReceipt: receipt)
+                },
                 prepareStorage: { prepareRoots() },
                 leaseBegin: { begin(pairing) }, leaseEnd: { pairing.end() }, leaseHeld: { pairing.held })
             // Development builds only: a stand-in for Telegram, so the
@@ -286,7 +289,7 @@ final class TelegramPairSession {
         let cancel = self.cancel
         // This child makes one commit: the writer's last look is the cancel.
         SettingsWriter.lastLookBeforeDurable = { cancel.enterDurable() ? nil : "The pairing was cancelled; nothing was saved." }
-        let result = await seams.apply(["telegram": ["token": token, "chat_id": candidate.chatId, "operation": operation]]) {
+        let result = await seams.apply(["telegram": ["token": token, "chat_id": candidate.chatId]], operation) {
             if cancel.isSet { throw CancellationError() }
         }
         SettingsWriter.lastLookBeforeDurable = nil

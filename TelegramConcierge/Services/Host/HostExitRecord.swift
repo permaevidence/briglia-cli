@@ -51,9 +51,8 @@ enum HostExitRecord {
         let counter = intentCounter ?? HostIntent.counter
         let object = payload(reason: reason, requestID: requestID, intentCounter: counter, detail: detail, nonce: nonce,
                              instanceID: HostContext.instanceID, image: HostContext.image, now: Int(Date().timeIntervalSince1970))
-        guard (try? HostFiles.ensureDirectory()) != nil,
-              let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
-              (try? PrivateStorage.writeAtomically(data, to: HostFiles.exit, mode: 0o600)) != nil else {
+        guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
+              (try? HostFiles.write(data, to: HostFiles.exit)) != nil else {
             // The host then has only the remaining evidence; the log says why.
             FileHandle.standardError.write(Data("[HostExitRecord] the exit record (\(reason.rawValue)) could not be written to \(HostFiles.exit.path)\n".utf8))
             return false

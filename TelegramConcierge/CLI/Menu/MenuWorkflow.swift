@@ -171,7 +171,11 @@ final class MenuWorkflow {
     var siwcEditPending = false
 
     /// Set by a write whose change was staged (see init).
-    final class PendingBox: @unchecked Sendable { var pending = false }
+    final class PendingBox: @unchecked Sendable {
+        var pending = false
+        /// This request's settings change was saved (`ok` from the save).
+        var committed = false
+    }
 
     /// Stage S8 (Codex round 1, R4): what one phone request carries into
     /// the page's step, per request (never a field shared by concurrent
@@ -321,12 +325,14 @@ final class MenuWorkflow {
             let scope = MenuWorkflow.requestScope, box = MenuWorkflow.requestPending
             let reply = await apply(request, checkpoint)
             if reply["state"] as? String == "pending" { box?.pending = true; scope?.markPending() }
+            if reply["ok"] as? Bool == true { box?.committed = true }
             return reply
         }
         env.subscription = { request, checkpoint in
             let scope = MenuWorkflow.requestScope, box = MenuWorkflow.requestPending
             let reply = await subscription(request, checkpoint)
             if reply["state"] as? String == "pending" { box?.pending = true; scope?.markPending() }
+            if reply["ok"] as? Bool == true { box?.committed = true }
             return reply
         }
         self.env = env
@@ -951,6 +957,16 @@ final class MenuWorkflow {
         } catch MenuValidity.Voided.superseded {
             return ["ok": false, "superseded": true, "status": status(generation: g)]
         } catch {
+            // Under a host, Stop (pressed in another tab) voids this request
+            // after its change was saved: the save keeps its answer. The
+            // process ends after that answer is out (it is owed), and the
+            // page must not read a saved change as lost. Any other voided
+            // request gets no answer, as ever.
+            if hostedStopTaken, pending.committed, case .revoked? = error as? MenuValidity.Voided {
+                var out: [String: Any] = ["ok": true, "status": status(generation: g)]
+                if pending.pending { out["message"] = pendingNote }
+                return out
+            }
             return nil
         }
         if result.0, pending.pending { result.1 = pendingNote }
@@ -1295,7 +1311,7 @@ final class MenuWorkflow {
                 // page open with the reason, and Briglia running.
                 if what == "stop", let decide = env.live?.hostedStop {
                     switch decide() {
-                    case .stopping: break
+                    case .stopping: hostedStopTaken = true
                     case .notSaved:
                         return (false, L("Briglia could not save the stop on this computer\u{2019}s disk, so it keeps running. Check the disk, then press Stop again.",
                                          "Briglia non è riuscito a salvare l\u{2019}arresto sul disco di questo computer, quindi resta acceso. Controlla il disco, poi premi di nuovo Ferma."))
@@ -1340,6 +1356,8 @@ final class MenuWorkflow {
     /// Stop was chosen on the live hub: the host stops Briglia after the
     /// page received its answer.
     private(set) var stopRequested = false
+    /// Stop under a host was decided in this page (the process ends).
+    private(set) var hostedStopTaken = false
 
     /// Actions the live hub can't do while Briglia runs, with why. The bot
     /// Briglia is polling can't be swapped under it (and scanning it would

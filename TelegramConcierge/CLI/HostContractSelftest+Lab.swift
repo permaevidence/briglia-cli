@@ -15,6 +15,7 @@ enum HostContractPairing {
     final class Lab {
         var out: [[String: Any]] = []
         var applied: [[String: Any]] = []
+        var receipts: [String] = []
         var scans = 0
         var found: MenuTelegramScan = .waiting
         var tokenOK = true
@@ -37,11 +38,12 @@ enum HostContractPairing {
                     if self.holdChatProbe { await withCheckedContinuation { self.chatGate = $0 } }
                     return SetupAPICore.TelegramChatProbe()
                 },
-                apply: { request, checkpoint in
+                apply: { request, receipt, checkpoint in
                     self.applied.append(request)
+                    self.receipts.append(receipt)
                     // (Held here: the request is being prepared, nothing is written yet.)
                     if self.holdApply { await withCheckedContinuation { self.applyGate = $0 } }
-                    return await MenuSettings.apply(request, checkpoint: checkpoint, origin: "telegram-pair")
+                    return await MenuSettings.apply(request, checkpoint: checkpoint, origin: "telegram-pair", pairingReceipt: receipt)
                 },
                 prepareStorage: { self.storageProblem ?? TelegramPairSession.Seams.prepareRoots() },
                 leaseBegin: { self.lease ?? TelegramPairSession.Seams.begin(self.pairing) },
@@ -274,9 +276,9 @@ enum HostContractPairing {
         _ = await lab.wait(3) { lab.last()["event"] as? String == "candidate" }
         await session.handle(line: "{\"op\":\"confirm\"}")
         let request = lab.applied.first?["telegram"] as? [String: Any] ?? [:]
-        log.check("TP12 confirm saves the bot, the chat and the receipt in ONE settings request, then answers paired",
+        log.check("TP12 confirm saves the bot, the chat and the receipt in ONE settings request (the receipt passed by the session itself, never as a field of the request), then answers paired",
                   lab.last()["paired"] as? Bool == true && lab.applied.count == 1 && request["token"] as? String == token
-                  && request["chat_id"] as? String == "4242" && request["operation"] as? String == "op-E", "\(lab.out)")
+                  && request["chat_id"] as? String == "4242" && request["operation"] == nil && lab.receipts == ["op-E"], "\(lab.out) \(lab.receipts)")
         log.check("TP13 the pairing and its receipt are on disk together; the lease is released; the session is over",
                   stored(KeychainHelper.telegramBotTokenKey) == token && stored(KeychainHelper.telegramChatIdKey) == "4242"
                   && stored(KeychainHelper.telegramPairOperationKey) == "op-E" && receipt as? String == "op-E" && leaseFree && session.finished && session.paired)
@@ -285,7 +287,7 @@ enum HostContractPairing {
 
         // The receipt lives in the same batch as the bot and the chat.
         let (change, _) = await SettingsCapture.prepare(origin: "selftest", label: "Telegram", acceptPending: true) {
-            await SetupAPICore.apply(["telegram": ["token": token, "chat_id": "5", "operation": "op-F"]], ownsLease: true)
+            await SetupAPICore.apply(["telegram": ["token": token, "chat_id": "5"]], ownsLease: true, pairingReceipt: "op-F")
         }
         log.check("TP15 one prepared change carries the token, the chat and the receipt",
                   change?.touchedKeys.isSuperset(of: [KeychainHelper.telegramChatIdKey, KeychainHelper.telegramPairOperationKey]) == true
@@ -294,6 +296,15 @@ enum HostContractPairing {
         let plain = await MenuSettings.apply(["telegram": ["token": token, "chat_id": "6"]], checkpoint: {}, origin: "selftest")
         log.check("TP16 a pairing saved without a session clears the older receipt in the same save",
                   plain["ok"] as? Bool == true && stored(KeychainHelper.telegramChatIdKey) == "6" && receipt is NSNull)
+        // A save that is not the session's, carrying a field named
+        // `operation`: ignored, as every unknown field always was.
+        let carried = await MenuSettings.apply(["telegram": ["token": token, "chat_id": "7", "operation": "op-G"]], checkpoint: {}, origin: "selftest")
+        let afterCarried = receipt
+        let odd = await MenuSettings.apply(["telegram": ["token": token, "chat_id": "8", "operation": "import/1"]], checkpoint: {}, origin: "selftest")
+        log.check("TP17 a Telegram save that is not the pairing session's ignores a field named `operation`, as every unknown field always was: it writes no receipt, and a value no receipt could be is no refusal",
+                  carried["ok"] as? Bool == true && afterCarried is NSNull && odd["ok"] as? Bool == true
+                  && stored(KeychainHelper.telegramChatIdKey) == "8" && receipt is NSNull,
+                  "\(carried) \(String(describing: afterCarried)) \(odd)")
     }
 
     /// The real child, with the development stand-in for Telegram.
@@ -727,6 +738,7 @@ enum HostContractDaemon {
         leasesWithoutHost(log)
         signalWithSlowReader(log)
         forcedEnd(log)
+        HostContractRound6.hardStop(log)
     }
 
     /// Without a host, a plain SIGTERM while the caller of a settings save
@@ -990,13 +1002,15 @@ enum HostContractSupervisor {
             let aliveAfter = report["alive_after_sweep"] as? Bool
             let parent = report["supervisor_parent"] as? Int
             let environmentClean = report["supervisor_environment_clean"] as? Bool
+            let spared = report["spared"] as? [Int] ?? []
             switch mode {
             case "legacy":
                 log.check("SV1 \(label): an ordinary in-place restart of the assistant ends the supervisor",
                           pid > 1 && aliveAfter == false && report["same_process"] as? Bool == true, "\(report)\n\(result.output.suffix(500))")
             case "direct-spared":
-                log.check("SV2 \(label): the clean-up leaves it running",
-                          pid > 1 && aliveAfter == true && parent != 1 && report["spared"] as? Int == Int(pid), "\(report)\n\(result.output.suffix(500))")
+                log.check("SV2 \(label): the clean-up leaves it running, known by what it was started with (its lock says nothing about who holds it, as with a supervisor of the released version)",
+                          pid > 1 && aliveAfter == true && parent != 1 && !spared.isEmpty && report["lock_empty"] as? Bool == true,
+                          "\(report)\n\(result.output.suffix(500))")
             default:
                 log.check("SV3 \(label): the stand-in reached its exec and ran the clean-up; the supervisor's parent is not the assistant, and it survives (the path of /restart and /upgrade)",
                           pid > 1 && report["same_process"] as? Bool == true && aliveAfter == true && parent != report["assistant"] as? Int && parent != nil,
@@ -1009,8 +1023,9 @@ enum HostContractSupervisor {
                 _ = HostContractLab.waitUntil(10) { !HostContractLab.alive(pid) }
                 if HostContractLab.alive(pid) { kill(pid, SIGKILL) }
             }
-            _ = HostContractLab.waitUntil(5) { LeftoverChildSweep.supervisorPid() == nil }
+            _ = HostContractLab.waitUntil(5) { ProfileFileLock.probe(HostContractRoles.supervisorLock) == .dead }
         }
+        HostContractRound6.supervisorLock(log)
     }
 }
 
@@ -1032,6 +1047,21 @@ enum HostContractRoles {
     }
 
     static var reportPath: String { ProcessInfo.processInfo.environment["BRIGLIA_HOST_CONTRACT_REPORT"] ?? "/dev/null" }
+
+    static var supervisorLock: URL { AssistantRegistry.Paths.live.root.appendingPathComponent("supervisor.lock") }
+
+    /// The lab's supervisor, once it holds its lock: the process that runs
+    /// this binary as `daemon --all` (not the trampoline above it, if that
+    /// stayed).
+    static func labSupervisor() -> Int32? {
+        guard ProfileFileLock.probe(supervisorLock) == .live, let table = LeftoverChildSweep.snapshot() else { return nil }
+        for entry in table where !entry.zombie {
+            guard let words = LeftoverChildSweep.arguments(of: entry.pid), words.count >= 3, words[0] == HostContractLab.selfPath,
+                  words[1] == "daemon", words.contains("--all") else { continue }
+            return entry.pid
+        }
+        return nil
+    }
 
     /// A daemon's entry that finds a newer installed release (a made-up
     /// one): `reexecIfOlder` as the member entry calls it. `ok`: the exec
@@ -1099,7 +1129,7 @@ enum HostContractRoles {
         }
         var supervisor: Int32 = 0
         _ = HostContractLab.waitUntil(30) {
-            supervisor = LeftoverChildSweep.supervisorPid() ?? 0
+            supervisor = labSupervisor() ?? 0
             return supervisor > 1
         }
         guard supervisor > 1 else { print("✖ no supervisor took its lock"); Foundation.exit(1) }
@@ -1118,13 +1148,15 @@ enum HostContractRoles {
         let mode = arguments[0]
         let table = LeftoverChildSweep.snapshot() ?? []
         let parent = table.first { $0.pid == supervisor }?.ppid
-        let spared = LeftoverChildSweep.supervisorPid()
-        if mode == "legacy" { LeftoverChildSweep.run(sparing: nil, log: { _ in }) } else { LeftoverChildSweep.run(log: { _ in }) }
+        // (Nothing is written into the lock: what the clean-up has to go
+        // on is what the supervisor was started with.)
+        let lockEmpty = (try? Data(contentsOf: supervisorLock))?.isEmpty
+        let sweep = mode == "legacy" ? LeftoverChildSweep.run(sparingSupervisors: false, log: { _ in }) : LeftoverChildSweep.run(log: { _ in })
         usleep(300_000)
         var report: [String: Any] = [
             "assistant": Int(getpid()), "same_process": old == getpid(), "supervisor": Int(supervisor),
             "alive_after_sweep": HostContractLab.alive(supervisor), "supervisor_parent": parent.map { Int($0) } ?? -1,
-            "spared": spared.map { Int($0) } ?? 0,
+            "spared": sweep.spared.map { Int($0) }, "lock_empty": lockEmpty.map { $0 as Any } ?? NSNull(),
         ]
         report["supervisor_environment_clean"] = environmentClean(of: supervisor)
         if let data = try? JSONSerialization.data(withJSONObject: report) { try? data.write(to: URL(fileURLWithPath: reportPath)) }

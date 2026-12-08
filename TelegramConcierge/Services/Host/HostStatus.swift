@@ -61,8 +61,11 @@ enum HostStatus {
 
         let settings = HostStoredState.settings()
         // The phones: the running link when it can say, else stored state.
+        // A link that is not there, or that found no key, says nothing:
+        // what it could not read may be what is missing (the stored state,
+        // read strictly, tells absence from a failed read).
         let phones: HostStored<[String]>
-        if let entries = manager.pairedPhoneEntries() {
+        if let link = manager.phoneLink, link.snapshot().pause != .noKey, let entries = manager.pairedPhoneEntries() {
             phones = .value(entries.map(\.name))
         } else if let store = settings.value {
             phones = HostStoredState.pairedPhoneNames(store)

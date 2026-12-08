@@ -30,9 +30,9 @@ enum MenuSettings {
 
     @MainActor
     static func apply(_ request: [String: Any], checkpoint: @escaping () throws -> Void, commit: Commit = defaultCommit,
-                      origin: String = "menu") async -> [String: Any] {
+                      origin: String = "menu", pairingReceipt: String? = nil) async -> [String: Any] {
         await SettingsClient.prepareAndCommit(origin: origin, label: label(request), acceptPending: true, checkpoint: checkpoint, commit: commit) {
-            await SetupAPICore.apply(request, ownsLease: true, checkpoint: checkpoint)
+            await SetupAPICore.apply(request, ownsLease: true, checkpoint: checkpoint, pairingReceipt: pairingReceipt)
         }
     }
 

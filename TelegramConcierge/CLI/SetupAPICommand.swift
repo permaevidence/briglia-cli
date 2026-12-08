@@ -623,7 +623,12 @@ enum SetupAPICore {
     /// authorization was revoked mid-section aborts with nothing further
     /// written. A throw surfaces as `superseded` with `applied` listing what
     /// committed before it. `setup-api` and the UT app pass nothing.
-    static func apply(_ request: [String: Any], ownsLease: Bool = false, checkpoint generationCheckpoint: () throws -> Void = {}) async -> [String: Any] {
+    ///
+    /// `pairingReceipt`: only the Telegram pairing session passes it (host
+    /// contract): its operation id, saved in the same batch as the bot and
+    /// the chat. Nothing in the request itself can set it.
+    static func apply(_ request: [String: Any], ownsLease: Bool = false, checkpoint generationCheckpoint: () throws -> Void = {},
+                      pairingReceipt: String? = nil) async -> [String: Any] {
         if let refusal = migrationRefusal() { return refusal }
         if Task.isCancelled && !OpenRouterPinMap.broken(32) {
             var payload = errorResponse(code: "cancelled", message: "cancelled before anything was saved")
@@ -699,7 +704,7 @@ enum SetupAPICore {
                 applied.append("assistant")
             }
             if let section = request["telegram"] as? [String: Any] {
-                try applyTelegram(section)
+                try applyTelegram(section, pairingReceipt: pairingReceipt)
                 applied.append("telegram")
             }
             if let section = request["email_calendar"] as? [String: Any] {
@@ -740,7 +745,8 @@ enum SetupAPICore {
                 guard let value = section["enabled"] else {
                     throw APIError(code: "invalid_value", message: "keep_awake section supports {enabled: true|false|\"default\"}")
                 }
-                if let flag = value as? Bool {
+                // A JSON true or false only: a number (0, 1) is not one.
+                if BashTools.isJSONBoolean(value), let flag = value as? Bool {
                     try KeychainHelper.save(key: KeychainHelper.keepAwakeEnabledKey, value: flag ? "true" : "false")
                 } else if let text = value as? String, text == "default" {
                     try KeychainHelper.delete(key: KeychainHelper.keepAwakeEnabledKey)
@@ -1382,7 +1388,7 @@ enum SetupAPICore {
         return saveFailed(error)
     }
 
-    private static func applyTelegram(_ section: [String: Any]) throws {
+    private static func applyTelegram(_ section: [String: Any], pairingReceipt: String? = nil) throws {
         if section["remove"] as? Bool == true {
             // Removing the bot of a running assistant with several assistants
             // set up: its poller keeps the bot until a restart (S2-3 extended
@@ -1425,16 +1431,15 @@ enum SetupAPICore {
         }
         // A pairing session's receipt (host contract): the operation id
         // goes into the SAME batch as the bot and the chat, so "this
-        // attempt paired" is on disk exactly when the pairing is. A pairing
-        // saved any other way clears an older receipt in that batch.
+        // attempt paired" is on disk exactly when the pairing is. It comes
+        // from the session's own call, never from the request (a field the
+        // request carries is ignored, as every unknown field always was). A
+        // pairing saved any other way clears an older receipt in that batch.
         var batch: [String: String?] = [
             KeychainHelper.telegramBotTokenKey: token,
             KeychainHelper.telegramChatIdKey: chatId,
         ]
-        if let operation = section["operation"] as? String {
-            guard TelegramPairSession.validOperation(operation) else {
-                throw APIError(code: "invalid_value", message: "telegram.operation must be 1–128 letters, digits, '-' or '_'")
-            }
+        if let operation = pairingReceipt, TelegramPairSession.validOperation(operation) {
             batch[KeychainHelper.telegramPairOperationKey] = operation
         } else if KeychainHelper.load(key: KeychainHelper.telegramPairOperationKey) != nil {
             batch[KeychainHelper.telegramPairOperationKey] = String?.none

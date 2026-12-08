@@ -46,6 +46,7 @@ enum HostContractDiscover {
         seededInstall(log)
         unreadable(log)
         mailProbe(log)
+        HostContractRound6.registryNotKnown(log)
         extraOwnLogin(log)
     }
 
@@ -460,6 +461,7 @@ enum HostContractKeepAwake {
         KeepAwake.stopFollowing()
         #endif
         KeepAwake.followIntervalSeconds = 5
+        await HostContractRound6.keepAwakeValues(log)
     }
 
     #if os(macOS)

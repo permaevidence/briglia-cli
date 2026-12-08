@@ -48,6 +48,9 @@ enum LeftoverChildSweep {
         var unreaped: [Int32] = []
         /// Descendants still alive after SIGKILL and the budget.
         var survivingDescendants: [Int32] = []
+        /// Direct children whose trees were left alone (a supervisor for
+        /// other assistants runs in them). Not part of the summary.
+        var spared: [Int32] = []
         var isEmpty: Bool {
             reaped == 0 && terminated == 0 && descendantsKilled == 0
                 && unreaped.isEmpty && survivingDescendants.isEmpty
@@ -171,7 +174,7 @@ enum LeftoverChildSweep {
     /// Synchronous by design: it runs before the session has any concurrency
     /// to protect, and the budget is small (grace + one more second).
     @discardableResult
-    static func run(graceNanos: UInt64 = 1_000_000_000, sparing spared: Int32? = supervisorPid(),
+    static func run(graceNanos: UInt64 = 1_000_000_000, sparingSupervisors: Bool = true,
                     log: (String) -> Void = { print($0) }) -> Report {
         var report = Report()
         report.reaped = reapZombies()
@@ -181,12 +184,12 @@ enum LeftoverChildSweep {
             return report
         }
         // The supervisor for other assistants is no leftover: it and its
-        // assistants have a life of their own, whoever their parent is.
-        // (Also when it sits below a trampoline that stayed as its parent.)
-        let trees = leftoverTrees(parent: getpid(), table: table).filter { tree in
-            guard let spared else { return true }
-            return tree.child != spared && !tree.descendants.contains(spared)
-        }
+        // assistants have a life of their own, whoever their parent is
+        // (also below a trampoline that stayed as its parent).
+        let all = leftoverTrees(parent: getpid(), table: table)
+        let spared = sparingSupervisors ? sparedChildren(all) : []
+        report.spared = spared.sorted()
+        let trees = all.filter { !spared.contains($0.child) }
         guard !trees.isEmpty else {
             if report.reaped > 0 { log("startup: \(report.summary)") }
             return report
@@ -226,21 +229,92 @@ enum LeftoverChildSweep {
         return report
     }
 
-    /// The process that holds the lock of the supervisor for other
-    /// assistants, as that supervisor wrote it; nil when nobody holds the
-    /// lock or the holder did not say who it is. A shared, non-blocking
-    /// probe, released at once; the file is never created.
-    static func supervisorPid(lockURL: URL = AssistantRegistry.Paths.live.root.appendingPathComponent("supervisor.lock")) -> Int32? {
-        let fd = open(lockURL.path, O_RDONLY | O_CLOEXEC)
-        guard fd >= 0 else { return nil }
-        defer { close(fd) }
-        if flock(fd, LOCK_SH | LOCK_NB) == 0 { flock(fd, LOCK_UN); return nil }
-        guard errno == EWOULDBLOCK else { return nil }
-        var buffer = [UInt8](repeating: 0, count: 32)
-        let n = pread(fd, &buffer, buffer.count, 0)
-        guard n > 0, let text = String(bytes: buffer[0..<n], encoding: .utf8),
-              let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 1 else { return nil }
-        return pid
+    /// The direct children whose trees the clean-up leaves alone: a tree in
+    /// which a process was started as the supervisor for other assistants
+    /// (its assistants run below it, in that tree). Decided from what each
+    /// process was started with, never from the supervisor's lock: a look at
+    /// the lock, however brief, can make a supervisor that starts at that
+    /// moment refuse; and a supervisor started by an earlier version holds
+    /// its lock without saying who it is. A process whose arguments cannot
+    /// be read counts as a supervisor when it runs a program of this
+    /// program's name (it may be one; a leftover left alone is the lesser
+    /// harm).
+    static func sparedChildren(_ trees: [(child: Int32, descendants: [Int32], groups: [Int32])],
+                               arguments: (Int32) -> [String]? = arguments(of:),
+                               programName: (Int32) -> String? = programName(of:),
+                               ownName: String = ownProgramName) -> Set<Int32> {
+        var spared = Set<Int32>()
+        for tree in trees {
+            for pid in [tree.child] + tree.descendants {
+                let mayBeSupervisor: Bool
+                if let words = arguments(pid) {
+                    mayBeSupervisor = startedAsSupervisor(words)
+                } else {
+                    mayBeSupervisor = programName(pid) == ownName
+                }
+                if mayBeSupervisor { spared.insert(tree.child); break }
+            }
+        }
+        return spared
+    }
+
+    /// `… daemon --all …`: how the supervisor for other assistants is
+    /// started, directly or through the detaching trampoline
+    /// (`… __setsid-exec -- … daemon --all …`). Its assistants are started
+    /// with `--profile <name> daemon`, never with `--all`.
+    static func startedAsSupervisor(_ arguments: [String]) -> Bool {
+        let words = arguments.dropFirst()
+        return words.contains("daemon") && words.contains("--all")
+    }
+
+    /// The arguments a process was started with (the program first); nil
+    /// when they cannot be read here. Spawn-free: sysctl on macOS (the
+    /// process's argument area), procfs on Linux.
+    static func arguments(of pid: Int32) -> [String]? {
+        #if os(Linux)
+        guard let data = FileManager.default.contents(atPath: "/proc/\(pid)/cmdline"), !data.isEmpty else { return nil }
+        var words = data.split(separator: 0, omittingEmptySubsequences: false).map { String(decoding: $0, as: UTF8.self) }
+        if words.last == "" { words.removeLast() }
+        return words.isEmpty ? nil : words
+        #else
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else { return nil }
+        var data = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, 3, &data, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else { return nil }
+        let count = Int(data.withUnsafeBytes { $0.load(as: Int32.self) })
+        guard count > 0 else { return nil }
+        var i = MemoryLayout<Int32>.size
+        while i < size && data[i] != 0 { i += 1 }          // the executable's path
+        while i < size && data[i] == 0 { i += 1 }          // padding
+        var words: [String] = []
+        while words.count < count && i < size {
+            var j = i
+            while j < size && data[j] != 0 { j += 1 }
+            words.append(String(decoding: data[i..<j], as: UTF8.self))
+            i = j + 1
+        }
+        return words.count == count ? words : nil
+        #endif
+    }
+
+    /// The last component of the program a process runs; nil when unknown.
+    static func programName(of pid: Int32) -> String? {
+        #if os(Linux)
+        guard let path = try? FileManager.default.destinationOfSymbolicLink(atPath: "/proc/\(pid)/exe") else { return nil }
+        // (A replaced program reads "<path> (deleted)".)
+        let name = URL(fileURLWithPath: path).lastPathComponent
+        return name.hasSuffix(" (deleted)") ? String(name.dropLast(" (deleted)".count)) : name
+        #else
+        var buffer = [CChar](repeating: 0, count: 4096)
+        guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return nil }
+        return URL(fileURLWithPath: String(cString: buffer)).lastPathComponent
+        #endif
+    }
+
+    /// This program's own name (as `programName` reads another's).
+    static var ownProgramName: String {
+        programName(of: getpid()) ?? URL(fileURLWithPath: CommandLine.arguments.first ?? "briglia").lastPathComponent
     }
 
     // MARK: - Private

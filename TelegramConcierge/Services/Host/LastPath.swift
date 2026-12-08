@@ -74,9 +74,10 @@ enum LastPath {
               environment[HostContext.inheritedKey] == nil, environment[HostContext.nonceKey] == nil,
               let raw = environment["PATH"] else { return false }
         let object = payload(clean(raw), now: Int(Date().timeIntervalSince1970))
-        guard (try? HostFiles.ensureDirectory()) != nil,
-              let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
-              (try? PrivateStorage.writeAtomically(data, to: HostFiles.lastPath, mode: 0o600)) != nil else { return false }
+        // (A `host` folder or a record that is a link is left alone, and
+        // nothing is recorded: see `HostFiles.write`.)
+        guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
+              (try? HostFiles.write(data, to: HostFiles.lastPath)) != nil else { return false }
         return true
     }
 }

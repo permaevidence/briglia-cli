@@ -74,7 +74,20 @@ enum HostStoredState {
                                                                          store: SIWCStore(directory: directory))
                     } else {
                         let login = try SubscriptionAuthStore(directory: directory).read()
-                        configured = ProviderProfiles.chatgptLoginConfigured(login, value: value, stored: store)
+                        // Whether several assistants are set up can decide
+                        // it: read once, here, as this reply reports it.
+                        // When it cannot be read, an answer that depends
+                        // on it is not known.
+                        let single = ProviderProfiles.chatgptLoginConfigured(login, value: value, stored: store, multi: false)
+                        let several = ProviderProfiles.chatgptLoginConfigured(login, value: value, stored: store, multi: true)
+                        if single == several {
+                            configured = single
+                        } else {
+                            switch registryPresent() {
+                            case .value(let present): configured = present ? several : single
+                            case .absent, .notKnown: return .notKnown
+                            }
+                        }
                     }
                     return configured ? .value(profile) : .absent
                 } catch {

@@ -49,6 +49,7 @@ enum HostContractSocket {
         await answersAskedAgain(log, manager: manager, instance: instance, shutdowns: { shutdowns })
         await ownExitAndPhone(log, manager: manager, instance: instance)
         await wordsUnderTheApp(log)
+        await HostContractRound6.socket(log, manager: manager, instance: instance)
         await teardownAndLateStop(log, manager: manager, instance: instance)
         HostQuit.shutdownHandler = { shutdowns += 1 }
         HostQuit.shared.resetForTesting()

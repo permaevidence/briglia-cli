@@ -193,13 +193,40 @@ enum HostFiles {
 
     /// `host/` (0700) inside a data root that already exists. The data root
     /// itself is never created for these files: a start that was refused
-    /// before the roots existed leaves no trace.
+    /// before the roots existed leaves no trace. A `host` that is a link,
+    /// or anything but a plain folder, is left alone: nothing is created,
+    /// written or tightened through it.
     static func ensureDirectory() throws {
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: StoragePaths.dataRoot.path, isDirectory: &isDirectory), isDirectory.boolValue else {
             throw CocoaError(.fileNoSuchFile)
         }
+        try requirePlain(directory, folder: true)
         try PrivateStorage.ensureDirectory(directory, mode: 0o700)
+    }
+
+    /// Where a folder or a file of the host contract belongs there is that,
+    /// a plain one, or nothing yet. A link (to anywhere) or another kind of
+    /// entry refuses: these files are this program's own, and a write
+    /// through a link would change something else.
+    static func requirePlain(_ url: URL, folder: Bool) throws {
+        var info = stat()
+        if lstat(url.path, &info) != 0 {
+            let code = errno
+            if code == ENOENT { return }
+            throw PrivateStorage.StorageError(description: "\(url.path) cannot be examined (\(String(cString: strerror(code)))); left alone")
+        }
+        guard info.st_mode & S_IFMT == (folder ? S_IFDIR : S_IFREG) else {
+            throw PrivateStorage.StorageError(description: "\(url.path) is not a plain \(folder ? "folder" : "file") (a link, or another kind of entry); left alone")
+        }
+    }
+
+    /// One of the host contract's files, written atomically and owner-only
+    /// inside a plain `host/`, never through a link (`requirePlain`).
+    static func write(_ data: Data, to url: URL) throws {
+        try ensureDirectory()
+        try requirePlain(url, folder: false)
+        try PrivateStorage.writeAtomically(data, to: url, mode: 0o600)
     }
 
     /// Reads a file: only a confirmed "no such file" is absence.

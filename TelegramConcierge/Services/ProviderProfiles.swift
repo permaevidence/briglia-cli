@@ -194,13 +194,15 @@ enum ProviderProfiles {
 
     /// The ChatGPT profile on the route of the earlier sign-in, judged from
     /// a login state that was already read (`value`: the settings).
+    /// `multi`: whether several assistants are set up, when the caller
+    /// already knows (nil: looked up here).
     static func chatgptLoginConfigured(_ state: SubscriptionAuthState?, value: (String) -> String?,
-                                       stored: [String: String]? = nil) -> Bool {
+                                       stored: [String: String]? = nil, multi: Bool? = nil) -> Bool {
         guard let state, state.credential != nil, state.requiresLogin != true else { return false }
         // Several assistants (§25.4): a usable shared login can be chosen
         // explicitly even when another assistant signed in again (the
         // explicit choice rebinds; requests never switch silently).
-        if CoordinationMode.multi, (stored.map { SubscriptionSharing.scope(stored: $0) } ?? SubscriptionSharing.scope()) == .shared {
+        if multi ?? CoordinationMode.multi, (stored.map { SubscriptionSharing.scope(stored: $0) } ?? SubscriptionSharing.scope()) == .shared {
             return value(subscriptionModelKey) != nil
         }
         return value(subscriptionModelKey) != nil && state.generation == value(subscriptionGenerationKey)

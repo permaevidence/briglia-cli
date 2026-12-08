@@ -1157,8 +1157,12 @@
       h('h2', { class: 'section', text: T('Your AI lanes', 'I tuoi fornitori AI') }),
       h('p', { class: 'small', text: list.length > 1 ? T('Briglia thinks with the one marked In use. Switch with “Briglia is using” at the top; the others stay saved.', 'Briglia ragiona con quello segnato In uso. Cambia con “Briglia sta usando” in alto; gli altri restano salvati.')
         : T('Add more to switch between them any time.', 'Aggiungine altri per passare dall’uno all’altro quando vuoi.') }),
-      a.servers_damaged ? h('div', { class: 'notice bad' }, [T('The saved server list can’t be read (provider_servers in secrets.json is damaged). Run briglia doctor.', 'L’elenco dei server salvati non si legge (provider_servers in secrets.json è danneggiato). Esegui briglia doctor.')]) : null,
-      a.other ? h('div', { class: 'notice info' }, [T('Right now Briglia uses ' + a.other + ' (set up with briglia setup).', 'Adesso Briglia usa ' + a.other + ' (configurato con briglia setup).')]) : null,
+      a.servers_damaged ? h('div', { class: 'notice bad' }, [hostedApp()
+        ? T('The saved server list can’t be read (provider_servers in secrets.json is damaged). Fix it or remove it, then add your servers again.', 'L’elenco dei server salvati non si legge (provider_servers in secrets.json è danneggiato). Correggilo o rimuovilo, poi aggiungi di nuovo i tuoi server.')
+        : T('The saved server list can’t be read (provider_servers in secrets.json is damaged). Run briglia doctor.', 'L’elenco dei server salvati non si legge (provider_servers in secrets.json è danneggiato). Esegui briglia doctor.')]) : null,
+      a.other ? h('div', { class: 'notice info' }, [hostedApp()
+        ? T('Right now Briglia uses ' + a.other + ' (set up outside this page).', 'Adesso Briglia usa ' + a.other + ' (configurato fuori da questa pagina).')
+        : T('Right now Briglia uses ' + a.other + ' (set up with briglia setup).', 'Adesso Briglia usa ' + a.other + ' (configurato con briglia setup).')]) : null,
       list.length ? h('div', { class: 'lanegrid' }, list.map(laneHomeCard)) : h('p', { class: 'lead', text: T('No AI set up yet.', 'Nessuna AI configurata.') }),
       h('button', { class: 'addlane', type: 'button', id: 'add-lane', disabled: inflight > 0, onclick: function () { cancelTimers(); confirmRemove = null; view = { kind: 'addlane' }; render(); window.scrollTo(0, 0); } },
         ['+ ' + T('Add a lane', 'Aggiungi un fornitore')]),

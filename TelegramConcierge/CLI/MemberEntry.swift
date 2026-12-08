@@ -57,9 +57,12 @@ enum MemberEntry {
         switch first {
         case "help", "__release-identity", "__setsid-exec", "__gate-exec", "__detach-spawn":
             return nil
-        case "setup-api" where words.contains("discover"):
+        case "setup-api" where words == ["setup-api", "discover"]:
             // Host contract: strictly read-only (it joins no assistant and
-            // writes nothing, not even a member lease).
+            // writes nothing, not even a member lease). Only the verb as it
+            // is accepted, alone: any other shape (`setup-api status
+            // discover`, an extra argument) enters as every `setup-api`
+            // command always did.
             return nil
         case "chat":
             return .assistant(kind: "chat")

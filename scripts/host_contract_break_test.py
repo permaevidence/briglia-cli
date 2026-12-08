@@ -60,6 +60,12 @@ CONTROL = "TelegramConcierge/Services/ConversationManager+ControlCommands.swift"
 ASSISTANTS = "TelegramConcierge/CLI/AssistantControl.swift"
 SWEEP = "TelegramConcierge/Services/LeftoverChildSweep.swift"
 PAIR = "TelegramConcierge/CLI/TelegramPairSession.swift"
+SUPERVISOR = "TelegramConcierge/CLI/Supervisor.swift"
+SETUPAPI = "TelegramConcierge/CLI/SetupAPICommand.swift"
+MEMBER = "TelegramConcierge/CLI/MemberEntry.swift"
+MENUWF = "TelegramConcierge/CLI/Menu/MenuWorkflow.swift"
+READINESS = "TelegramConcierge/Services/ProviderReadiness.swift"
+SECURITY = "TelegramConcierge/Services/SecurityStatus+Components.swift"
 LOGS = Path.home() / ".cache" / "briglia-break-logs" / "host_contract"
 
 
@@ -119,7 +125,7 @@ BREAKS = [
      '        ["__detach-spawn", "--", executable, "daemon", "--all", "--extras-only"]\n',
      '        ["__setsid-exec", "--", executable, "daemon", "--all", "--extras-only"]\n', group("supervisor"), False),
     ("HB18 the restart clean-up does not spare the supervisor", "SV2", SWEEP,
-     "            return tree.child != spared && !tree.descendants.contains(spared)\n", "            return true\n", group("supervisor"), False),
+     "        let spared = sparingSupervisors ? sparedChildren(all) : []\n", "        let spared: Set<Int32> = []\n", group("supervisor"), False),
     ("HB19 the tool folders are recorded under a host", "LP7", LASTPATH,
      "        guard !HostContext.hostVariablePresent, environment[HostContext.hostKey] == nil,\n",
      "        guard environment[HostContext.hostKey] == nil,\n", group("socket"), False),
@@ -139,9 +145,9 @@ BREAKS = [
      "KeychainHelper.telegramPairOperationKey).map { $0 as Any } ?? (HostStoredState.telegramConfigured(store) ? \"configured\" as Any : NSNull())\n",
      group("telegram-pair"), False),
     ("HB25 the receipt is saved outside the batch", "TP12", PAIR,
-     '        let result = await seams.apply(["telegram": ["token": token, "chat_id": candidate.chatId, "operation": operation]]) {\n',
+     '        let result = await seams.apply(["telegram": ["token": token, "chat_id": candidate.chatId]], operation) {\n',
      "        try? KeychainHelper.save(key: KeychainHelper.telegramPairOperationKey, value: operation)\n"
-     '        let result = await seams.apply(["telegram": ["token": token, "chat_id": candidate.chatId]]) {\n', group("telegram-pair"), False),
+     '        let result = await seams.apply(["telegram": ["token": token, "chat_id": candidate.chatId]], "") {\n', group("telegram-pair"), False),
     ("HB26 the keep-awake status is taken from the saved value", "KA6", KEEP,
      '        return ["wanted": wanted, "held": isHeld, "confirmed": confirmation().rawValue]\n',
      '        return ["wanted": wanted, "held": isHeld, "confirmed": (wanted as? Bool) == true ? "yes" : "no"]\n', group("keepawake"), True),
@@ -260,7 +266,7 @@ BREAKS = [
     ("HB70 a Stop in the page over an accepted stop is not owed its page's answer", "QA3b", "TelegramConcierge/CLI/Menu/MenuHost.swift",
      "                let token = HostQuit.shared.beginDelivery()\n", "                let token = 0\n", group("socket"), False),
     ("HB71 a quit is still decided after the teardown sealed", "QA13", QUIT,
-     '        if sealed, type == "quit" { return }\n', "", group("socket"), False),
+     '        if sealed { return }\n', "", group("socket"), False),
     ("HB72 a Stop in the page is still recorded after the teardown sealed", "QO6", QUIT,
      "        if sealed { return .closing }\n", "", group("quit"), False),
     ("HB73 after an accepted quit the teardown waits for a writer only as long as a signal's shutdown", "QA15", SESSION,
@@ -291,8 +297,8 @@ BREAKS = [
      "        guard !finished, !absolute else { return }\n        absolute = true\n",
      "        guard !finished else { return }\n        absolute = true\n", group("quit"), False),
     ("HB82 a second acceptance arms the quit's deadline again", "QO9", QUIT,
-     "            HostExitPlan.setDeadline(now + Self.gracefulLimitSeconds)\n            Self.deadlineHandler?()\n        }\n",
-     "            HostExitPlan.setDeadline(now + Self.gracefulLimitSeconds)\n        }\n        Self.deadlineHandler?()\n", group("quit"), False),
+     "            HostExitPlan.setDeadline(now + Self.cleanupLimitSeconds)\n            Self.deadlineHandler?()\n        }\n",
+     "            HostExitPlan.setDeadline(now + Self.cleanupLimitSeconds)\n        }\n        Self.deadlineHandler?()\n", group("quit"), False),
     ("HB83 a save that is being written at an accepted quit loses its answer (the writer's wait ends early and its result is not owed)", "DW2", SESSION,
      "        await manager.settleSettingsForShutdown(orUntil: { HostQuit.shared.writerDeadline })\n        await HostQuit.shared.seal()\n",
      "        await manager.settleSettingsForShutdown()\n", group("daemon-more"), False),
@@ -332,7 +338,7 @@ BREAKS = [
      "        let owed = request.type == .routeSet ? HostQuit.shared.beginSave() : 0\n",
      "        let owed = 0\n", group("socket"), False),
     ("HB94 the forced end starts at the bound itself (the exit falls past it)", "DW3", QUIT,
-     "    static let forceAfterSeconds: Double = gracefulLimitSeconds - forcedCleanupSeconds\n",
+     "    static let forceAfterSeconds: Double = cleanupLimitSeconds - forcedCleanupSeconds\n",
      "    static let forceAfterSeconds: Double = gracefulLimitSeconds\n", group("daemon-more"), False),
     ("HB95 the children's cleanup after an accepted quit gets a fresh wait of its own", "QO9b", QUIT,
      "        return min(ordinary, max(0, deadline - ProcessInfo.processInfo.systemUptime))\n",
@@ -350,6 +356,75 @@ BREAKS = [
     ("HB30 any open pairing state shows as an open code", "HS10", STATUS,
      "        if let link = manager.phoneLink, link.snapshot().pairingOpen, link.openOfferSerial != 0 {\n",
      "        if let link = manager.phoneLink {\n", group("socket"), False),
+    # Round 6.
+    ("HB100 a host file is written through a link at its path", "HF1", CONTEXT,
+     "        try requirePlain(url, folder: false)\n        try PrivateStorage.writeAtomically(data, to: url, mode: 0o600)\n",
+     "        try PrivateStorage.writeAtomically(data, to: url, mode: 0o600)\n", group("units"), False),
+    ("HB101 a `host` that is a link to another folder is used and tightened", "HF2", CONTEXT,
+     "        try requirePlain(directory, folder: true)\n", "", group("units"), False),
+    ("HB102 the stop is written through links (the intent and its lock)", "HF3", INTENT,
+     "        guard (try? HostFiles.ensureDirectory()) != nil, (try? HostFiles.requirePlain(HostFiles.intentLock, folder: false)) != nil,\n"
+     "              (try? HostFiles.requirePlain(HostFiles.intent, folder: false)) != nil else { return .failed }\n"
+     "        guard case .acquired(let lock) = ProfileFileLock.take(HostFiles.intentLock, waitSeconds: lockWaitSeconds, noFollow: true) else {\n",
+     "        guard (try? HostFiles.ensureDirectory()) != nil else { return .failed }\n"
+     "        guard case .acquired(let lock) = ProfileFileLock.take(HostFiles.intentLock, waitSeconds: lockWaitSeconds) else {\n",
+     group("units"), False),
+    ("HB103 the supervisor writes its pid into its lock file", "SV6", SUPERVISOR,
+     "        case .acquired(let l): lock = l; return .ok\n",
+     '        case .acquired(let l): lock = l; _ = ftruncate(l.fd, 0); _ = "\\(getpid())\\n".withCString { pwrite(l.fd, $0, strlen($0), 0) }; return .ok\n',
+     group("supervisor"), False),
+    ("HB104 a process of this program whose arguments cannot be read is cleaned up", "HU31", SWEEP,
+     "                    mayBeSupervisor = programName(pid) == ownName\n", "                    mayBeSupervisor = false\n", group("units"), False),
+    ("HB105 the restart clean-up looks at the supervisor's lock", "SW1", SWEEP,
+     "        var spared = Set<Int32>()\n        for tree in trees {\n",
+     "        var spared = Set<Int32>()\n"
+     '        let probe = open(AssistantRegistry.Paths.live.root.appendingPathComponent("supervisor.lock").path, O_RDONLY | O_CLOEXEC)\n'
+     "        if probe >= 0 { if flock(probe, LOCK_SH | LOCK_NB) == 0 { flock(probe, LOCK_UN) }; close(probe) }\n"
+     "        for tree in trees {\n", group("supervisor"), False),
+    ("HB106 a starting supervisor refuses at a brief look at its lock", "SW2", SUPERVISOR,
+     "    nonisolated(unsafe) static var lockWaitSeconds: Double = 2\n",
+     "    nonisolated(unsafe) static var lockWaitSeconds: Double = 0\n", group("supervisor"), False),
+    ("HB107 an ordinary Telegram save takes a receipt from a field of the request", "TP17", SETUPAPI,
+     "        if let operation = pairingReceipt, TelegramPairSession.validOperation(operation) {\n",
+     '        if let operation = pairingReceipt ?? (section["operation"] as? String), TelegramPairSession.validOperation(operation) {\n',
+     group("telegram-pair"), False),
+    ("HB108 `discover` anywhere in the arguments skips the member entry", "HU28", MEMBER,
+     '        case "setup-api" where words == ["setup-api", "discover"]:\n',
+     '        case "setup-api" where words.contains("discover"):\n', group("units"), False),
+    ("HB109 keep_awake.enabled takes the numbers 0 and 1", "KA12", SETUPAPI,
+     "                if BashTools.isJSONBoolean(value), let flag = value as? Bool {\n                    try KeychainHelper.save(key: KeychainHelper.keepAwakeEnabledKey",
+     "                if let flag = value as? Bool {\n                    try KeychainHelper.save(key: KeychainHelper.keepAwakeEnabledKey",
+     group("keepawake"), False),
+    ("HB110 no hard stop: a main thread held by the cleanup keeps the process past the bound", "DW4", QUIT,
+     "            HostExitPlan.armHardStop(at: at + hardStopSeconds, recordSeconds: hardStopRecordSeconds)\n", "", group("daemon-more"), False),
+    ("HB111 a cancel after the teardown sealed is answered (unowed)", "QA22", QUIT,
+     "        if sealed { return }\n", '        if sealed, type == "quit" { return }\n', group("socket"), False),
+    ("HB112 a change saved in one tab loses its answer to a hosted Stop in another", "QA24", MENUWF,
+     "            if hostedStopTaken, pending.committed, case .revoked? = error as? MenuValidity.Voided {\n",
+     "            if hostedStopTaken, pending.committed, false, case .revoked? = error as? MenuValidity.Voided {\n", group("socket"), False),
+    ("HB113 a sign-in that depends on the registry is decided while the registry cannot be looked up", "DN1g", STORED,
+     "                            case .absent, .notKnown: return .notKnown\n",
+     "                            case .absent, .notKnown: configured = several\n", group("discover"), False),
+    ("HB114 host_status takes a missing link's empty list for the phones", "DN1h", STATUS,
+     "        if let link = manager.phoneLink, link.snapshot().pause != .noKey, let entries = manager.pairedPhoneEntries() {\n",
+     "        if let entries = manager.pairedPhoneEntries() {\n", group("socket"), False),
+    ("HB115 under the app the setup-mode start line names the Terminal command", "HU30b", READINESS,
+     "            ? \"⚠ No AI provider is set up yet: Briglia runs in setup mode. Messages get a short reply saying how to add one (Briglia’s settings, from the Briglia app).\"\n",
+     "            ? \"⚠ No AI provider is set up yet: Briglia runs in setup mode. Messages get a short reply saying how to add one (`briglia menu`).\"\n",
+     group("units"), False),
+    ("HB116 under the app the security line suggests briglia doctor", "HU30b", SECURITY,
+     '            parts.append(hosted ? "OS updates: checking… (ask again in a moment)"\n',
+     '            parts.append(false ? "OS updates: checking… (ask again in a moment)"\n', group("units"), False),
+    ("HB117 under the app the daemon's start line sends the user to briglia setup", "HU30b", SESSION,
+     '            ? "⚠ Telegram is not configured — the daemon will listen only on the companion-app socket. Telegram is set up before the Briglia app takes over, or while Briglia is off."\n',
+     '            ? "⚠ Telegram is not configured — the daemon will listen only on the companion-app socket. Run `briglia setup` to add Telegram."\n',
+     group("units"), False),
+    ("HB118 under the app the AI lanes' notice about a damaged server list names briglia doctor", "HU34", "TelegramConcierge/Resources/QuickSetup/menu.js",
+     "      a.servers_damaged ? h('div', { class: 'notice bad' }, [hostedApp()\n", "      a.servers_damaged ? h('div', { class: 'notice bad' }, [false\n",
+     group("units"), False),
+    ("HB119 without the app a provider-loss text is changed", "HU30", READINESS,
+     '               : "Restart Briglia to set one up (it starts in setup mode: run `briglia menu`)."\n',
+     '               : "Restart Briglia to set one up (it starts in setup mode: open the menu)."\n', group("units"), False),
 ]
 
 

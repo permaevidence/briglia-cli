@@ -71,13 +71,22 @@ final class TerminalSession {
         await releaseLease()
     }
 
+    /// The daemon's start line when Telegram is not set up. Under the
+    /// Briglia app (host contract) it names no terminal command: Telegram
+    /// is set up before the app takes over, or while Briglia is off.
+    nonisolated static func noTelegramLine(hosted: Bool) -> String {
+        hosted
+            ? "⚠ Telegram is not configured — the daemon will listen only on the companion-app socket. Telegram is set up before the Briglia app takes over, or while Briglia is off."
+            : "⚠ Telegram is not configured — the daemon will listen only on the companion-app socket. Run `briglia setup` to add Telegram."
+    }
+
     func runDaemon() async throws {
         // Telegram used to be a hard requirement here. With the companion-app
         // socket the daemon is reachable without it (app-only setups), so a
         // missing pairing is a loud warning instead of a refusal.
         let telegramConfigured = TelegramConfig.isConfigured
         if !telegramConfigured {
-            print("⚠ Telegram is not configured — the daemon will listen only on the companion-app socket. Run `briglia setup` to add Telegram.")
+            print(Self.noTelegramLine(hosted: HostContext.isHosted))
         }
         try await start(headless: true, adopting: nil)
         print("Briglia daemon running — listening on \(telegramConfigured ? "Telegram and the app socket" : "the app socket"). Ctrl-C to stop.")
@@ -701,7 +710,7 @@ final class TerminalSession {
         // inside its one bound, counted from its acceptance: the forced end
         // starts early enough to be over by then.
         HostQuit.shutdownHandler = { shutdown.requestGraceful() }
-        HostQuit.deadlineHandler = { shutdown.armAbsoluteDeadline(UInt64(HostQuit.forceAfterSeconds * 1_000_000_000)) }
+        HostQuit.deadlineHandler = { HostQuit.armDeadlines(forcedEnd: { shutdown.armAbsoluteDeadline($0) }) }
         for sig in [SIGINT, SIGTERM] {
             signal(sig, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
@@ -787,6 +796,21 @@ final class TerminalSession {
     /// owned server before any waiting happens.
     static let childShutdownBudgetSeconds: Double = 15
 
+    /// Development builds only: the cleanup holds the thread that calls it
+    /// this many milliseconds first (at most 60 000), as a long synchronous
+    /// step of it can (the walk of a large process tree).
+    nonisolated static let cleanupHoldKey = "BRIGLIA_TEST_CLEANUP_HOLD_MS"
+    private static func holdCleanupForTesting() {
+        guard adaCLIVersion.hasSuffix("-dev"), let raw = ProcessInfo.processInfo.environment[cleanupHoldKey],
+              let ms = Int(raw), ms > 0, ms <= 60_000 else { return }
+        var left = ms
+        while left > 0 {
+            let step = min(left, 500)
+            usleep(UInt32(step * 1000))
+            left -= step
+        }
+    }
+
     /// One monotonic deadline for the whole call (Codex round 2 R-C). The
     /// three registries shut down CONCURRENTLY — background bash jobs,
     /// language servers and MCP servers are independent process trees, and
@@ -798,6 +822,7 @@ final class TerminalSession {
     /// semaphore below waits until that same instant, not a fresh budget.
     static func shutdownChildProcesses(includeMCP: Bool = true,
                                        budgetSeconds: Double = childShutdownBudgetSeconds) {
+        holdCleanupForTesting()
         let deadline = ShutdownDeadline.after(seconds: budgetSeconds)
         ToolExecutor.terminateAllRegisteredProcesses()
         let sem = DispatchSemaphore(value: 0)

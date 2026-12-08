@@ -198,9 +198,11 @@ extension SecurityStatus {
         attentionReasons(components, host, binary: binary, update: update, tools: tools).map(\.en)
     }
 
-    /// One line for /status and doctor's header.
+    /// One line for /status and doctor's header. `hosted`: a Briglia that
+    /// the Briglia app runs (host contract) names no terminal command.
     static func summaryLine(components: [Component], host: HostReport?, now: Date, binary: BinaryInfo? = nil,
-                            update: UpdateNoticeText.Status? = nil, tools: LocalToolsText.Status? = nil) -> String {
+                            update: UpdateNoticeText.Status? = nil, tools: LocalToolsText.Status? = nil,
+                            hosted: Bool = HostContext.isHosted) -> String {
         let unpinned = components.filter { $0.state == .unpinned }.map(\.name)
         let pinned = components.filter { $0.state == .pinned }.count
         var parts: [String] = []
@@ -214,7 +216,8 @@ extension SecurityStatus {
         if let host {
             parts += host.updates.map { describe($0, now: now) }
         } else {
-            parts.append("OS updates: checking… (ask again in a moment, or run `briglia doctor`)")
+            parts.append(hosted ? "OS updates: checking… (ask again in a moment)"
+                                : "OS updates: checking… (ask again in a moment, or run `briglia doctor`)")
         }
         let reasons = needsAttention(components, host, binary: binary, update: update, tools: tools)
         let head = reasons.isEmpty ? "🛡️ Security" : "🛡️ Security — needs attention (\(reasons.joined(separator: "; ")))"

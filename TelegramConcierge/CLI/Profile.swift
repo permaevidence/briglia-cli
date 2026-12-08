@@ -265,8 +265,9 @@ final class ProfileFileLock {
     /// Try to take the lock; when `waitSeconds` > 0 retry every 50 ms until
     /// the deadline.
     /// `shared`: LOCK_SH (any number of holders; excludes an exclusive one).
-    static func take(_ url: URL, waitSeconds: Double = 0, shared: Bool = false) -> Outcome {
-        let fd = open(url.path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+    /// `noFollow`: a link at the path fails the open (`O_NOFOLLOW`).
+    static func take(_ url: URL, waitSeconds: Double = 0, shared: Bool = false, noFollow: Bool = false) -> Outcome {
+        let fd = open(url.path, O_RDWR | O_CREAT | O_CLOEXEC | (noFollow ? O_NOFOLLOW : 0), 0o600)
         guard fd >= 0 else { return .failed("cannot open \(url.path): \(String(cString: strerror(errno)))") }
         let deadline = Date().addingTimeInterval(waitSeconds)
         while true {
