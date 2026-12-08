@@ -104,6 +104,10 @@ extension PacksHarness {
         // a folder that was never replaced must not pass as a refusal.
         let dir = PackStorePaths.genDir(g2.pin, 2)
         let moved = PackStorePaths.packDir("alpha").appendingPathComponent("moved-g2")
+        // The selection as made before the swap, so the folder check of
+        // selectedProblem is exercised directly too (the selector itself
+        // already skips a non-directory generation).
+        let selBefore = PackStore.select("alpha", table: table)
         var st = stat()
         let mode0: mode_t = lstat(dir.path, &st) == 0 ? st.st_mode & 0o7777 : 0o555
         _ = chmod(dir.path, mode0 | 0o200)
@@ -113,17 +117,25 @@ extension PacksHarness {
         do { try FileManager.default.createSymbolicLink(at: dir, withDestinationURL: moved) } catch { linkError = "\(error)" }
         let planted = renamed == 0 && linkError.isEmpty && RuntimeFS.kind(dir.path) == .symlink
         let linked = PackStore.isReady("alpha", table: table)
+        let problem = selBefore.flatMap { sel in
+            a.platform(PacksFixture.platform).flatMap { pp in a.digest(for: PacksFixture.platform).flatMap { PackStore.selectedProblem(sel, pp, ownDigest: $0) } }
+        }
         if RuntimeFS.kind(dir.path) == .symlink { try? FileManager.default.removeItem(at: dir) }
         if RuntimeFS.kind(moved.path) == .directory {
             _ = chmod(moved.path, mode0 | 0o200)
             _ = rename(moved.path, dir.path)
             _ = chmod(dir.path, mode0)
         }
+        var after = stat()
+        let restored = lstat(dir.path, &after) == 0 && (after.st_mode & S_IFMT) == S_IFDIR && (after.st_mode & 0o7777) == mode0
         if planted {
             check("TC23", "a version folder replaced by a symlink is not ready", !linked.isReady, "\(linked)")
+            check("TC23b", "the readiness folder check itself refuses a selected generation whose folder became a symlink",
+                  selBefore?.gen == g2 && problem == "the version folder is not a directory", "\(String(describing: selBefore)) \(String(describing: problem))")
         } else {
             setupFailed("TC23", "could not replace the version folder by a symlink (rename errno \(renamed): \(String(cString: strerror(renamed))); link: \(linkError))")
         }
+        if !restored { setupFailed("TC23-restore", "the version folder was not put back as a directory with mode \(String(mode0, radix: 8))") }
         let tools = PacksFixture.pin("tools", "0", provider: .distro, distro: ["sh"])
         let gone = PacksFixture.pin("gone", "0", provider: .distro, distro: ["sh", "briglia-no-such-tool"])
         let none = PacksFixture.pin("none", "0", provider: .unsupported)

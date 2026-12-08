@@ -341,12 +341,16 @@ MUTATIONS = [
      [("        guard config.name == ManagedPlaywright.serverName,\n              case .legacyAuto", "        guard case .legacyAuto")]),
     # v0.2.75 public CI: MF41's CI mode (GitHub runner, smoke seam) relaxes admission only, never a leak.
     ("P929", "the CI verdict tolerates every uncovered case, production included", "MF43", "matrix verdict", MATRIXTEST,
-     [('        guard !["production", "runs"].contains(c.id) else { return false }\n', "        return true\n"),
+     [("        if c.id == \"prefetch\" {", "        if true { return true }\n        if c.id == \"prefetch\" {"),
       ("        for d in dests.sorted() where !r.cases.contains(where: { $0.id == \"production\" && $0.destination == d && $0.covered }) {",
        "        for d in dests.sorted() where false && !r.cases.contains(where: { $0.id == \"production\" && $0.destination == d && $0.covered }) {")]),
+    ("P931", "the CI verdict takes any 'inconclusive' reason as a runner gap", "MF44", "matrix verdict", MATRIXTEST,
+     [("        if c.id == \"prefetch\" {", "        if c.reason.contains(\"(inconclusive)\") { return true }\n        if c.id == \"prefetch\" {")]),
+    ("P932", "the CI verdict checks only destinations that appear in the record", "MF44", "matrix verdict", MATRIXTEST,
+     [(".subtracting([\"dns\", \"proxy\"]).union(expected)", ".subtracting([\"dns\", \"proxy\"])")]),
     # End to end in CI mode: the production render without the rule list reaches the canaries
     # at every destination; MF41 must still fail on the real matrix (needs a GUI session).
-    ("P930", "CI mode: a real production leak (rule list off) passes MF41", "MF41", "matrix real", WK,
+    ("P930", "CI mode: a real production leak (rule list off) passes MF41c", "MF41c", "matrix real", WK,
      [("        guard !isControl else { open(); return }", "        guard !isControl, false else { open(); return }")],
      {"BRIGLIA_PACK_TEST_CI_RUNNER": "1", "GITHUB_ACTIONS": "true"}),
 ]
