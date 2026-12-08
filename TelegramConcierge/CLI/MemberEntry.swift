@@ -55,7 +55,11 @@ enum MemberEntry {
         // No subcommand = chat (the default command).
         guard let first = words.first(where: { !$0.hasPrefix("-") }) else { return .assistant(kind: "chat") }
         switch first {
-        case "help", "__release-identity", "__setsid-exec", "__gate-exec":
+        case "help", "__release-identity", "__setsid-exec", "__gate-exec", "__detach-spawn":
+            return nil
+        case "setup-api" where words.contains("discover"):
+            // Host contract: strictly read-only (it joins no assistant and
+            // writes nothing, not even a member lease).
             return nil
         case "chat":
             return .assistant(kind: "chat")

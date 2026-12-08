@@ -503,6 +503,8 @@ final class PhoneLinkService: ChatChannel {
     /// say whose code a phone used (`MenuPhone.phoneStatus`).
     private var offers = 0
     private var openOffer = 0
+    /// When the offer numbered `openOffer` ends (seconds), as it was made.
+    private var openOfferExpires: Int64 = 0
     private var idleUnplugs = 0
     /// Stage S8: typed requests of a phone whose handler is still running
     /// (a `state_get` being read, a `command`, `route_set` or `stop`).
@@ -1264,6 +1266,7 @@ final class PhoneLinkService: ChatChannel {
         plug()
         offers += 1
         openOffer = Self.nextOfferNumber()
+        openOfferExpires = offer.expiresAt
         return .success(payload)
     }
 
@@ -1374,6 +1377,12 @@ final class PhoneLinkService: ChatChannel {
     var openOfferSerial: Int {
         guard started, pause == nil, let link = machine, link.pairingIsOpen(now: clock.now()) else { return 0 }
         return openOffer
+    }
+
+    /// When the open offer ends (seconds); nil when none is open or the
+    /// open one's number is not known (see `openOfferSerial`).
+    var openOfferExpiresAt: Int64? {
+        openOfferSerial == 0 ? nil : openOfferExpires
     }
 
     /// A notice for the phones that are paired now, never for `except`

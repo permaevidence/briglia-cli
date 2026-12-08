@@ -168,11 +168,17 @@ enum AssistantControl {
     /// `briglia __setsid-exec -- briglia daemon --all --extras-only`, its own
     /// session, output appended to `briglia-shared/supervisor.log`. Never
     /// runs the default assistant (that one belongs to its window/menu).
+    ///
+    /// The supervisor's life is its own (host contract): it is started
+    /// through `__detach-spawn`, which exits at once, so its parent is the
+    /// system's first process and not this assistant (whose clean-up after
+    /// an in-place restart ends every direct child with its tree); and it
+    /// gets none of the host and instance variables of this process.
     static func spawnSupervisor(registryPaths: AssistantRegistry.Paths) throws {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: executable)
-        p.arguments = ["__setsid-exec", "--", executable, "daemon", "--all", "--extras-only"]
-        var env = ProcessInfo.processInfo.environment
+        p.arguments = supervisorArguments(executable: executable)
+        var env = HostContext.independentEnvironment()
         env.removeValue(forKey: AssistantProfile.environmentKey)
         env[AssistantProfile.experimentalKey] = "1"
         p.environment = env
@@ -184,6 +190,14 @@ enum AssistantControl {
         p.standardOutput = handle
         p.standardError = handle
         do { try p.run() } catch { throw ControlError("could not start the assistants supervisor: \(error)") }
+        // The trampoline ends at once; collected here so it is no zombie.
+        p.waitUntilExit()
+        guard p.terminationStatus == 0 else { throw ControlError("could not start the assistants supervisor (see \(log.path))") }
+    }
+
+    /// How the supervisor is started (see `spawnSupervisor`).
+    static func supervisorArguments(executable: String) -> [String] {
+        ["__detach-spawn", "--", executable, "daemon", "--all", "--extras-only"]
     }
 
     // MARK: - Listing (menu Assistants cards)

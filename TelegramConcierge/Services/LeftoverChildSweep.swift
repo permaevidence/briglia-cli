@@ -171,7 +171,8 @@ enum LeftoverChildSweep {
     /// Synchronous by design: it runs before the session has any concurrency
     /// to protect, and the budget is small (grace + one more second).
     @discardableResult
-    static func run(graceNanos: UInt64 = 1_000_000_000, log: (String) -> Void = { print($0) }) -> Report {
+    static func run(graceNanos: UInt64 = 1_000_000_000, sparing spared: Int32? = supervisorPid(),
+                    log: (String) -> Void = { print($0) }) -> Report {
         var report = Report()
         report.reaped = reapZombies()
 
@@ -179,7 +180,13 @@ enum LeftoverChildSweep {
             if report.reaped > 0 { log("startup: \(report.summary)") }
             return report
         }
-        let trees = leftoverTrees(parent: getpid(), table: table)
+        // The supervisor for other assistants is no leftover: it and its
+        // assistants have a life of their own, whoever their parent is.
+        // (Also when it sits below a trampoline that stayed as its parent.)
+        let trees = leftoverTrees(parent: getpid(), table: table).filter { tree in
+            guard let spared else { return true }
+            return tree.child != spared && !tree.descendants.contains(spared)
+        }
         guard !trees.isEmpty else {
             if report.reaped > 0 { log("startup: \(report.summary)") }
             return report
@@ -217,6 +224,23 @@ enum LeftoverChildSweep {
         }
         log("startup: \(report.summary)")
         return report
+    }
+
+    /// The process that holds the lock of the supervisor for other
+    /// assistants, as that supervisor wrote it; nil when nobody holds the
+    /// lock or the holder did not say who it is. A shared, non-blocking
+    /// probe, released at once; the file is never created.
+    static func supervisorPid(lockURL: URL = AssistantRegistry.Paths.live.root.appendingPathComponent("supervisor.lock")) -> Int32? {
+        let fd = open(lockURL.path, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        if flock(fd, LOCK_SH | LOCK_NB) == 0 { flock(fd, LOCK_UN); return nil }
+        guard errno == EWOULDBLOCK else { return nil }
+        var buffer = [UInt8](repeating: 0, count: 32)
+        let n = pread(fd, &buffer, buffer.count, 0)
+        guard n > 0, let text = String(bytes: buffer[0..<n], encoding: .utf8),
+              let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 1 else { return nil }
+        return pid
     }
 
     // MARK: - Private

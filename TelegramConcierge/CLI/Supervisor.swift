@@ -78,7 +78,14 @@ final class Supervisor {
     func acquire() -> Start {
         do { try PrivateStorage.ensureDirectory(settings.registryPaths.root, mode: 0o700) } catch { return .refused("\(error)") }
         switch ProfileFileLock.take(settings.registryPaths.root.appendingPathComponent("supervisor.lock")) {
-        case .acquired(let l): lock = l; return .ok
+        case .acquired(let l):
+            lock = l
+            // Who holds it, for an assistant's restart clean-up (which
+            // leaves the supervisor alone): `<pid>\n`.
+            let text = "\(getpid())\n"
+            _ = ftruncate(l.fd, 0)
+            _ = text.withCString { pwrite(l.fd, $0, strlen($0), 0) }
+            return .ok
         case .busy: return .refused("Another `briglia daemon --all` is already running on this computer.")
         case .failed(let why): return .refused(why)
         }
@@ -189,7 +196,9 @@ final class Supervisor {
         let p = Process()
         p.executableURL = settings.executable
         p.arguments = ["__setsid-exec", "--", settings.executable.path, "--profile", child.profile, "daemon"]
-        var env = ProcessInfo.processInfo.environment
+        // An assistant with a life of its own: none of a host's or of
+        // another instance's variables (host contract).
+        var env = HostContext.independentEnvironment()
         env.removeValue(forKey: AssistantProfile.environmentKey)
         env[Self.supervisedKey] = "1"
         p.environment = env
