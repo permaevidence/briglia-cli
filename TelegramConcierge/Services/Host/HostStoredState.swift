@@ -167,12 +167,12 @@ enum HostStoredState {
     }
 
     /// Whether a supervisor for other assistants runs for this user, from
-    /// the process table (`LeftoverChildSweep.supervisorRuns`). Its lock is
+    /// the process table (`SupervisorScan.supervisorRuns`). Its lock is
     /// not looked at: a look, however brief, can collide with the
     /// assistants page's own look at a Start (which would then take the
     /// look for a running supervisor) and with a supervisor that starts.
     static func supervisorRunning() -> HostStored<Bool> {
-        guard let runs = LeftoverChildSweep.supervisorRuns() else { return .notKnown }
+        guard let runs = SupervisorScan.supervisorRuns() else { return .notKnown }
         return .value(runs)
     }
 

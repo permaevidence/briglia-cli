@@ -66,14 +66,14 @@ enum HostExitRecord {
     /// other record there belongs to an earlier life and is left for the
     /// host (which ignores a record of another nonce).
     static func clearReexecAtStart() {
-        // (Only from a plain `host` folder: a record found through a link
-        // belongs to wherever the link points, and is left there.)
-        guard HostContext.isHosted, let nonce = HostContext.nonce,
-              (try? HostFiles.requirePlain(HostFiles.directory, folder: true)) != nil,
-              case .value(let data) = HostFiles.read(HostFiles.exit),
+        // (Read and removed by the folder's descriptor: a `host` that is a
+        // link is not used, and one replaced after it was opened is not
+        // followed; the record removed is the record read.)
+        guard HostContext.isHosted, let nonce = HostContext.nonce, let dir = try? HostDir.opened(create: false),
+              case .value(let data) = dir.read(HostFiles.exit.lastPathComponent),
               let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               object["reason"] as? String == Reason.reexec.rawValue, object["nonce"] as? String == nonce else { return }
-        if unlink(HostFiles.exit.path) != 0 || (try? PrivateStorage.fsyncDirectory(HostFiles.directory.path)) == nil {
+        if (try? dir.remove(HostFiles.exit.lastPathComponent)) == nil {
             FileHandle.standardError.write(Data("[HostExitRecord] the restart record could not be removed from \(HostFiles.exit.path)\n".utf8))
         }
     }

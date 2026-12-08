@@ -102,6 +102,10 @@ final class TelegramPairSession {
         /// shown to hold it.
         static func begin(_ pairing: MenuPairingLease) -> Lease {
             if pairing.begin() { return .held }
+            // A lock file the session does not use (a link, a file with
+            // another name or of another kind): `storage`, and the file is
+            // not opened again to look at it.
+            if pairing.plainFileOnly, let failure = pairing.lastFailure, failure.storage { return .storage(failure.description) }
             switch UnleasedInstances.probe(StoragePaths.dataRoot) {
             case .held: return .running
             case .free: return pairing.begin() ? .held : .storage("the instance lock could not be taken")
@@ -289,11 +293,14 @@ final class TelegramPairSession {
         // the write has begun the batch is wholly there or not at all.
         guard seams.leaseHeld() else { return refuse("no_token") }
         let cancel = self.cancel
-        // This child makes one commit: the writer's last look is the cancel.
+        // This child makes one commit: the writer's last look is the cancel,
+        // and only this commit may write the pairing receipt.
         SettingsWriter.lastLookBeforeDurable = { cancel.enterDurable() ? nil : "The pairing was cancelled; nothing was saved." }
+        SettingsWriter.pairingReceiptAuthorized = true
         let result = await seams.apply(["telegram": ["token": token, "chat_id": candidate.chatId]], operation) {
             if cancel.isSet { throw CancellationError() }
         }
+        SettingsWriter.pairingReceiptAuthorized = false
         SettingsWriter.lastLookBeforeDurable = nil
         guard result["ok"] as? Bool == true else {
             if cancel.isSet { return }

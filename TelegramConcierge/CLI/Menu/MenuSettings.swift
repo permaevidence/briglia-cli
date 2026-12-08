@@ -133,13 +133,17 @@ final class MenuPairingLease: @unchecked Sendable {
     /// The host contract's pairing session: the lock file must be a plain
     /// file of its own (`InstanceLease.acquire(plainFileOnly:)`).
     var plainFileOnly = false
+    /// Why the last `begin` did not take the lease.
+    private(set) var lastFailure: InstanceLease.LeaseError?
 
     func begin() -> Bool {
         if let acquireOverride { return acquireOverride() }
         lock.lock(); defer { lock.unlock() }
         if lease?.held == true { return true }
-        if case .success(let held) = InstanceLease.acquire(label: "menu-pairing", plainFileOnly: plainFileOnly) { lease = held; return true }
-        return false
+        switch InstanceLease.acquire(label: "menu-pairing", plainFileOnly: plainFileOnly) {
+        case .success(let held): lease = held; lastFailure = nil; return true
+        case .failure(let failure): lastFailure = failure; return false
+        }
     }
 
     /// The lease is released after a local settings commit that borrowed it

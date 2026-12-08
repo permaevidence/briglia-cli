@@ -191,45 +191,20 @@ enum HostFiles {
     static var exit: URL { directory.appendingPathComponent("exit.json") }
     static var lastPath: URL { directory.appendingPathComponent("last-path.json") }
 
-    /// `host/` (0700) inside a data root that already exists. The data root
-    /// itself is never created for these files: a start that was refused
-    /// before the roots existed leaves no trace. A `host` that is a link,
-    /// or anything but a plain folder, is left alone: nothing is created,
-    /// written or tightened through it.
+    /// `host/` inside a data root that already exists, created 0700 when
+    /// absent. The data root itself is never created for these files: a
+    /// start that was refused before the roots existed leaves no trace. A
+    /// `host` that is a link, or anything but a plain folder, is refused;
+    /// an existing one is used as it is (its mode is not changed).
     static func ensureDirectory() throws {
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: StoragePaths.dataRoot.path, isDirectory: &isDirectory), isDirectory.boolValue else {
-            throw CocoaError(.fileNoSuchFile)
-        }
-        try requirePlain(directory, folder: true)
-        try PrivateStorage.ensureDirectory(directory, mode: 0o700)
+        _ = try HostDir.opened(create: true)
     }
 
-    /// Where a folder or a file of the host contract belongs there is that,
-    /// a plain one, or nothing yet. A link (to anywhere) or another kind of
-    /// entry refuses: these files are this program's own, and a write
-    /// through a link would change something else.
-    static func requirePlain(_ url: URL, folder: Bool) throws {
-        var info = stat()
-        if lstat(url.path, &info) != 0 {
-            let code = errno
-            if code == ENOENT { return }
-            throw PrivateStorage.StorageError(description: "\(url.path) cannot be examined (\(String(cString: strerror(code)))); left alone")
-        }
-        guard info.st_mode & S_IFMT == (folder ? S_IFDIR : S_IFREG) else {
-            throw PrivateStorage.StorageError(description: "\(url.path) is not a plain \(folder ? "folder" : "file") (a link, or another kind of entry); left alone")
-        }
-    }
-
-    /// One of the host contract's files, written atomically and owner-only
-    /// inside a plain `host/`, never through a link (`requirePlain`). Both
-    /// are looked at before anything is created or tightened: a record that
-    /// is refused changes nothing.
+    /// One of the host contract's files, replaced atomically and owner-only
+    /// inside the plain `host/`, by its descriptor (`HostDir`): never
+    /// through a link, and nothing is created or changed when it is refused.
     static func write(_ data: Data, to url: URL) throws {
-        try requirePlain(directory, folder: true)
-        try requirePlain(url, folder: false)
-        try ensureDirectory()
-        try PrivateStorage.writeAtomically(data, to: url, mode: 0o600)
+        try HostDir.opened(create: true).replace(url.lastPathComponent, with: data)
     }
 
     /// Reads a file: only a confirmed "no such file" is absence.
@@ -239,4 +214,154 @@ enum HostFiles {
         guard info.st_mode & S_IFMT == S_IFREG, let data = try? Data(contentsOf: url) else { return .notKnown }
         return .value(data)
     }
+}
+
+/// The host folder, used by its descriptor: `<data root>/host` is opened
+/// once, without following a link, and every file of the host contract is
+/// then read, created, replaced, locked and removed relative to that
+/// descriptor. A `host` that is (or becomes) a link, or that is anything
+/// but a plain folder, is never used; one that is moved or replaced after
+/// it was opened is not followed either. An existing folder's mode is left
+/// as it is.
+final class HostDir {
+    let descriptor: Int32
+
+    private init(descriptor: Int32) { self.descriptor = descriptor }
+    deinit { close(descriptor) }
+
+    struct Refused: Error, CustomStringConvertible {
+        let description: String
+        /// The new file is in place, but the folder could not be flushed.
+        var replacedButNotDurable = false
+        init(_ description: String, replacedButNotDurable: Bool = false) {
+            self.description = description
+            self.replacedButNotDurable = replacedButNotDurable
+        }
+    }
+
+    /// Development builds only: runs right after the folder was opened
+    /// (the selftest replaces `host` by a link there).
+    nonisolated(unsafe) static var afterOpenForTesting: (() -> Void)?
+
+    /// Opens `<data root>/host`. `create`: made (0700) when absent; the data
+    /// root itself must exist.
+    static func opened(create: Bool) throws -> HostDir {
+        let root = open(StoragePaths.dataRoot.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard root >= 0 else { throw Refused("the data root cannot be opened (\(String(cString: strerror(errno))))") }
+        defer { close(root) }
+        let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        var fd = openat(root, "host", flags)
+        if fd < 0, errno == ENOENT, create {
+            if mkdirat(root, "host", 0o700) != 0, errno != EEXIST {
+                throw Refused("host cannot be created (\(String(cString: strerror(errno))))")
+            }
+            fd = openat(root, "host", flags)
+        }
+        guard fd >= 0 else {
+            throw Refused("host is not a plain folder, or cannot be opened (\(String(cString: strerror(errno)))); left alone")
+        }
+        if adaCLIVersion.hasSuffix("-dev") { afterOpenForTesting?() }
+        return HostDir(descriptor: fd)
+    }
+
+    /// The file `name` inside: absent, its bytes, or not known (a link,
+    /// another kind of entry, a read that failed).
+    func read(_ name: String) -> HostStored<Data> {
+        let fd = openat(descriptor, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        if fd < 0 { return errno == ENOENT ? .absent : .notKnown }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size <= 1 << 20 else { return .notKnown }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 16_384)
+        while true {
+            let n = hostDirRead(fd, &buffer, buffer.count)
+            if n < 0 { if errno == EINTR { continue }; return .notKnown }
+            if n == 0 { break }
+            data.append(contentsOf: buffer[0..<n])
+        }
+        return .value(data)
+    }
+
+    /// Whether `name` is absent or a plain file (a link or another kind of
+    /// entry refuses).
+    private func requireAbsentOrPlain(_ name: String) throws {
+        var info = stat()
+        if fstatat(descriptor, name, &info, AT_SYMLINK_NOFOLLOW) != 0 {
+            if errno == ENOENT { return }
+            throw Refused("host/\(name) cannot be examined (\(String(cString: strerror(errno)))); left alone")
+        }
+        guard info.st_mode & S_IFMT == S_IFREG else { throw Refused("host/\(name) is not a plain file (a link, or another kind of entry); left alone") }
+    }
+
+    /// Replaces `name` with `data`: a new owner-only file in this folder,
+    /// written and flushed, renamed over the old entry, the folder flushed.
+    /// A link or another kind of entry at `name` refuses before anything
+    /// is created. `Refused.replacedButNotDurable`: the new file is in
+    /// place, the folder's flush failed.
+    func replace(_ name: String, with data: Data) throws {
+        try requireAbsentOrPlain(name)
+        let temporary = ".\(name).tmp-\(UUID().uuidString)"
+        let fd = openat(descriptor, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw Refused("host/\(name) cannot be written (\(String(cString: strerror(errno))))") }
+        var failure: String?
+        data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            var offset = 0
+            while offset < raw.count, let base = raw.baseAddress {
+                let n = write(fd, base + offset, raw.count - offset)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    failure = "write failed (\(String(cString: strerror(errno))))"
+                    return
+                }
+                offset += n
+            }
+        }
+        if failure == nil, fchmod(fd, 0o600) != 0 { failure = "its mode cannot be set (\(String(cString: strerror(errno))))" }
+        if failure == nil, fsync(fd) != 0 { failure = "fsync failed (\(String(cString: strerror(errno))))" }
+        close(fd)
+        if let failure {
+            unlinkat(descriptor, temporary, 0)
+            throw Refused("host/\(name) was not written: \(failure)")
+        }
+        guard renameat(descriptor, temporary, descriptor, name) == 0 else {
+            let code = errno
+            unlinkat(descriptor, temporary, 0)
+            throw Refused("host/\(name) was not replaced (\(String(cString: strerror(code))))")
+        }
+        guard fsync(descriptor) == 0 else { throw Refused("host was not flushed after host/\(name)", replacedButNotDurable: true) }
+    }
+
+    /// Flushes the folder (true: done).
+    func flush() -> Bool { fsync(descriptor) == 0 }
+
+    /// Removes `name` (a plain file only) and flushes the folder.
+    func remove(_ name: String) throws {
+        try requireAbsentOrPlain(name)
+        guard unlinkat(descriptor, name, 0) == 0 || errno == ENOENT else {
+            throw Refused("host/\(name) cannot be removed (\(String(cString: strerror(errno))))")
+        }
+        guard fsync(descriptor) == 0 else { throw Refused("host was not flushed after removing host/\(name)") }
+    }
+
+    /// Takes the `flock` of `name` (created 0600 when absent, never through
+    /// a link, a plain file of its own), waiting at most `waitSeconds` on
+    /// the monotonic clock.
+    func lock(_ name: String, waitSeconds: Double) -> ProfileFileLock? {
+        let fd = openat(descriptor, name, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return nil }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1 else { close(fd); return nil }
+        let deadline = ProcessInfo.processInfo.systemUptime + waitSeconds
+        while true {
+            if flock(fd, LOCK_EX | LOCK_NB) == 0 { return ProfileFileLock.adopting(fd, path: HostFiles.directory.appendingPathComponent(name).path) }
+            guard errno == EWOULDBLOCK || errno == EINTR, ProcessInfo.processInfo.systemUptime < deadline else { close(fd); return nil }
+            usleep(50_000)
+        }
+    }
+}
+
+/// The system's `read` (a name the class above uses for its own method).
+private func hostDirRead(_ fd: Int32, _ buffer: UnsafeMutableRawPointer, _ count: Int) -> Int {
+    read(fd, buffer, count)
 }

@@ -13,7 +13,7 @@ enum HostContractRound6 {
 
     static func units(_ log: HostCheckLog) {
         links(log)
-        sweepRules(log)
+        supervisorScan(log)
         entry(log)
         words(log)
     }
@@ -71,6 +71,8 @@ enum HostContractRound6 {
         var intentFailed = false
         if case .failed = HostIntent.writeStop(requestID: "r6") { intentFailed = true }
         unlink(HostFiles.intent.path)
+        // (The attempt above took the lock first: its plain file is there.)
+        unlink(HostFiles.intentLock.path)
         let wouldBeCreated = base + "/made-by-a-lock"
         symlink(wouldBeCreated, HostFiles.intentLock.path)
         var lockFailed = false
@@ -126,74 +128,97 @@ enum HostContractRound6 {
         HostContext.setForTesting(nil)
         log.check("HF5 a daemon's start does not remove a restart record through a `host` that is a link (the record stays where the link points); in a plain `host` it removes it as before",
                   kept && !fm.fileExists(atPath: HostFiles.exit.path), "kept=\(kept)")
+
+        // An existing `host` is used as it is: its mode is never changed,
+        // when the record is written and when it cannot be.
+        try? fm.removeItem(at: HostFiles.directory)
+        try? fm.createDirectory(at: HostFiles.directory, withIntermediateDirectories: true)
+        chmod(HostFiles.directory.path, 0o755)
+        let writtenWide = LastPath.recordAtStart(environment: path)
+        var wide = stat()
+        _ = stat(HostFiles.directory.path, &wide)
+        try? fm.removeItem(at: HostFiles.directory)
+        try? fm.createDirectory(at: HostFiles.directory, withIntermediateDirectories: true)
+        chmod(HostFiles.directory.path, 0o555)
+        let writtenReadOnly = getuid() == 0 ? false : LastPath.recordAtStart(environment: path)
+        var readOnly = stat()
+        _ = stat(HostFiles.directory.path, &readOnly)
+        chmod(HostFiles.directory.path, 0o700)
+        log.check("HF7 an existing `host` keeps its mode: written into at 0755 (the record is there, the folder still 0755), and at 0555, where the record cannot be written, still 0555 with nothing in it",
+                  writtenWide && wide.st_mode & 0o777 == 0o755 && (getuid() == 0 || (!writtenReadOnly && readOnly.st_mode & 0o777 == 0o555))
+                  && ((try? fm.contentsOfDirectory(atPath: HostFiles.directory.path)) ?? ["?"]).isEmpty,
+                  "wide=\(String(wide.st_mode & 0o777, radix: 8)) readOnly=\(String(readOnly.st_mode & 0o777, radix: 8)) \(writtenWide) \(writtenReadOnly)")
+
+        // `host` replaced by a link to a user's folder after it was opened:
+        // the record goes into the folder that was opened, never through
+        // the link.
+        try? fm.removeItem(at: HostFiles.directory)
+        try? HostFiles.ensureDirectory()
+        let movedAway = base + "/opened-host"
+        let usersFolder = base + "/users-folder"
+        try? fm.createDirectory(atPath: usersFolder, withIntermediateDirectories: true)
+        HostDir.afterOpenForTesting = {
+            _ = rename(HostFiles.directory.path, movedAway)
+            symlink(usersFolder, HostFiles.directory.path)
+        }
+        let swapped = LastPath.recordAtStart(environment: path)
+        HostDir.afterOpenForTesting = nil
+        let inOpened = fm.fileExists(atPath: movedAway + "/last-path.json")
+        let inUsers = ((try? fm.contentsOfDirectory(atPath: usersFolder)) ?? ["?"]).isEmpty == false
+        unlink(HostFiles.directory.path)
+        try? fm.removeItem(atPath: movedAway)
+        log.check("HF8 a `host` replaced by a link after it was opened is not followed: the record lands in the folder that was opened, and nothing in the folder the link points to",
+                  swapped && inOpened && !inUsers, "written=\(swapped) inOpened=\(inOpened) inUsers=\(inUsers)")
         try? fm.removeItem(at: HostFiles.directory)
     }
 
-    /// Which trees the restart clean-up leaves alone, from what each process
-    /// was started with; which process groups it signals; whether a
-    /// supervisor runs, without its lock.
-    private static func sweepRules(_ log: HostCheckLog) {
-        let trees: [(child: Int32, descendants: [Int32], groups: [Int32])] = [
-            (10, [11, 12], []), (20, [21], []), (30, [], []), (40, [41], []), (50, [], []), (60, [61, 62], []), (70, [71], []),
-        ]
-        let arguments: [Int32: [String]] = [
-            // The trampoline stayed above the supervisor; its assistant below.
-            10: ["/x/briglia", "__setsid-exec", "--", "/x/briglia", "daemon", "--all", "--extras-only"],
-            11: ["/x/briglia", "daemon", "--all", "--extras-only"],
-            12: ["/x/briglia", "--profile", "work", "daemon"],
-            20: ["/usr/local/bin/node", "server.js"], 21: ["/bin/sh", "-c", "sleep 100"],
-            40: ["/x/briglia", "--profile", "work", "daemon"], 41: ["/bin/zsh"],
-            // A supervisor started by itself, deep in a leftover's tree.
-            60: ["/bin/sh", "-c", "briglia daemon --all"], 61: ["/x/briglia", "daemon", "--all"], 62: ["/x/briglia", "--profile", "home", "daemon"],
-            // A history search across all refs for a path named `daemon`.
-            70: ["/usr/bin/git", "log", "--all", "--", "daemon"], 71: ["/usr/bin/less"],
-            // 30 and 50: their arguments cannot be read.
-        ]
-        let names: [Int32: String] = [10: "briglia", 11: "briglia", 12: "briglia", 30: "briglia", 40: "briglia", 50: "node",
-                                      61: "briglia", 62: "briglia", 70: "git"]
-        let spared = LeftoverChildSweep.sparedChildren(trees, arguments: { arguments[$0] }, programName: { names[$0] }, ownName: "briglia")
-        log.check("HU31 the restart clean-up leaves alone every tree in which this program was started as the supervisor (below the trampoline, or deeper), and a tree with a program of this program's name whose arguments cannot be read; an assistant's tree, a server, a history search over all refs of a path named `daemon` and an unreadable program of another name are cleaned up",
-                  spared == [10, 30, 60], "\(spared.sorted())")
-        let own: (String) -> Bool = { URL(fileURLWithPath: $0).lastPathComponent == "briglia" }
-        func isSupervisor(_ words: [String]) -> Bool { LeftoverChildSweep.isSupervisorInvocation(words, isOwnProgram: own) }
-        log.check("HU32 the supervisor's invocation: this program, then `daemon`, with `--all` among its options; through either trampoline too. Not an assistant (`--profile <name> daemon`), not a plain daemon, not `--all` before the subcommand",
+    /// What the supervisor's invocation is, and whether a supervisor runs,
+    /// from the process table and without its lock (for `discover` and
+    /// `host_status`; the restart clean-up is the released one).
+    private static func supervisorScan(_ log: HostCheckLog) {
+        func isSupervisor(_ words: [String], runs: Bool = false) -> Bool {
+            SupervisorScan.isSupervisorInvocation(words, ownName: "briglia", runsOwnProgram: runs)
+        }
+        log.check("HU32 the supervisor's invocation: this program, then `daemon`, with `--all` among its options; with the default profile's option before it (both spellings); through either trampoline. Not an assistant (`--profile <name> daemon`), not a plain daemon, not `--all` before the subcommand, not another profile",
                   isSupervisor(["/b/briglia", "daemon", "--all"]) && isSupervisor(["briglia", "daemon", "--extras-only", "--all"])
+                  && isSupervisor(["/b/briglia", "--profile", "default", "daemon", "--all"]) && isSupervisor(["/b/briglia", "--profile=default", "daemon", "--all"])
                   && isSupervisor(["/b/briglia", "__setsid-exec", "--", "/b/briglia", "daemon", "--all", "--extras-only"])
                   && isSupervisor(["/b/briglia", "__detach-spawn", "--", "/b/briglia", "daemon", "--all", "--extras-only"])
                   && !isSupervisor(["/b/briglia", "--profile", "work", "daemon"]) && !isSupervisor(["/b/briglia", "daemon"])
-                  && !isSupervisor(["/b/briglia", "--all", "daemon"]) && !isSupervisor(["/b/briglia", "__setsid-exec", "/b/briglia", "daemon", "--all"]))
-        log.check("HU35 another program is never the supervisor, whatever its arguments: a history search across all refs for a path named `daemon`, a program with the same subcommand, a trampoline around another program",
+                  && !isSupervisor(["/b/briglia", "--all", "daemon"]) && !isSupervisor(["/b/briglia", "__setsid-exec", "/b/briglia", "daemon", "--all"])
+                  && !isSupervisor(["/b/briglia", "--profile", "work", "daemon", "--all"]))
+        log.check("HU35 another program is never the supervisor, whatever its arguments: a history search across all refs for a path named `daemon`, a program with the same subcommand, and a trampoline of this program that is waiting for another program with those words (its own name stands for itself, never for its target)",
                   !isSupervisor(["/usr/bin/git", "log", "--all", "--", "daemon"]) && !isSupervisor(["/usr/local/bin/other", "daemon", "--all"])
-                  && !isSupervisor(["/b/briglia", "__setsid-exec", "--", "/usr/local/bin/other", "daemon", "--all"])
-                  && !isSupervisor(["git", "daemon", "--all"]))
-        let ownArguments = LeftoverChildSweep.arguments(of: getpid())
+                  && !isSupervisor(["/b/briglia", "__setsid-exec", "--", "/usr/local/bin/other", "daemon", "--all"], runs: true)
+                  && !isSupervisor(["git", "daemon", "--all"]) && isSupervisor(["/b/old-name", "daemon", "--all"], runs: true))
+        let ownArguments = SupervisorScan.arguments(of: getpid())
         log.check("HU33 the arguments of a process are read without starting anything (this process's own, as it was started), and its program's name",
-                  ownArguments == CommandLine.arguments && LeftoverChildSweep.programName(of: getpid()) != nil,
+                  ownArguments == CommandLine.arguments && SupervisorScan.programName(of: getpid()) != nil,
                   "\(String(describing: ownArguments)) vs \(CommandLine.arguments)")
-
-        // Process groups: one shared by a spared tree and an ended tree is
-        // not signalled; the ended tree's own group is.
-        typealias E = LeftoverChildSweep.Entry
-        let table = [E(pid: 10, ppid: 1, pgid: 100, zombie: false), E(pid: 11, ppid: 10, pgid: 500, zombie: false),
-                     E(pid: 20, ppid: 1, pgid: 200, zombie: false), E(pid: 21, ppid: 20, pgid: 500, zombie: false),
-                     E(pid: 22, ppid: 20, pgid: 600, zombie: false)]
-        let ended: [(child: Int32, descendants: [Int32], groups: [Int32])] = [(20, [21, 22], [200, 500, 600])]
-        let groups = LeftoverChildSweep.groupsToSignal(ended, spared: [10], table: table)
-        let nothingSpared = LeftoverChildSweep.groupsToSignal(ended, spared: [], table: table)
-        log.check("HU36 a process group in which a process of a spared tree is (two inherited branches sharing one) is not signalled; the ended tree's other groups are, and with nothing spared every group is, as before",
-                  groups == [200, 600] && nothingSpared == [200, 500, 600], "\(groups.sorted()) \(nothingSpared.sorted())")
 
         // Whether a supervisor runs, from the process table.
         let words: [Int32: [String]] = [5: ["/x/briglia", "daemon", "--all", "--extras-only"], 6: ["/x/briglia", "--profile", "work", "daemon"],
-                                        7: ["/usr/bin/git", "log", "--all", "--", "daemon"]]
-        let programs: [Int32: String] = [5: "briglia", 6: "briglia", 7: "git", 8: "briglia"]
-        let running = LeftoverChildSweep.supervisorRuns(processes: { [5, 6, 7] }, arguments: { words[$0] }, programName: { programs[$0] }, ownName: "briglia", me: 1)
-        let none = LeftoverChildSweep.supervisorRuns(processes: { [6, 7] }, arguments: { words[$0] }, programName: { programs[$0] }, ownName: "briglia", me: 1)
-        let unreadable = LeftoverChildSweep.supervisorRuns(processes: { [6, 8] }, arguments: { words[$0] }, programName: { programs[$0] }, ownName: "briglia", me: 1)
-        let noTable = LeftoverChildSweep.supervisorRuns(processes: { nil }, arguments: { words[$0] }, programName: { programs[$0] }, ownName: "briglia", me: 1)
-        log.check("HU37 whether a supervisor runs comes from the process table: yes with one started as the supervisor; no with only an assistant and another program; not known when a process of this program cannot be read, or the table cannot be",
-                  running == true && none == false && unreadable == nil && noTable == nil,
-                  "\(String(describing: running)) \(String(describing: none)) \(String(describing: unreadable)) \(String(describing: noTable))")
+                                        7: ["/usr/bin/git", "log", "--all", "--", "daemon"], 9: ["/x/briglia", "--profile=default", "daemon", "--all"],
+                                        10: ["/usr/local/bin/other", "daemon", "--all"]]
+        // The short names the system keeps (5: started as `briglia`, its
+        // file since renamed by an update), and the programs they run now.
+        let shortNames: [Int32: String] = [5: "briglia", 6: "briglia", 7: "git", 8: "briglia", 9: "briglia", 10: "other"]
+        let programs: [Int32: String] = [5: ".briglia-upgrade-old-bin", 6: "briglia", 7: "git", 8: "briglia", 9: "briglia", 10: "other"]
+        var looked: [Int32] = []
+        func runs(_ pids: [Int32]?) -> Bool? {
+            SupervisorScan.supervisorRuns(processes: { pids.map { $0.map { ($0, shortNames[$0] ?? "") } } },
+                                          arguments: { looked.append($0); return words[$0] }, programName: { programs[$0] },
+                                          ownName: "briglia", me: 1)
+        }
+        let renamed = runs([5, 6, 7])
+        looked.removeAll()
+        let other = runs([7, 10])
+        let otherRead = looked
+        let withDefault = runs([9]), onlyAssistant = runs([6, 7]), unreadable = runs([6, 8]), noTable = runs(nil)
+        log.check("HU37 whether a supervisor runs comes from the process table and the arguments of this program's processes only: yes with one started as the supervisor, also when its program file was renamed by an update or it was started with `--profile=default`; no with only an assistant and other programs (whose arguments are not read); not known when a process of this program cannot be read, or the table cannot be",
+                  renamed == true && withDefault == true && onlyAssistant == false && other == false && otherRead.isEmpty
+                  && unreadable == nil && noTable == nil,
+                  "\(String(describing: renamed)) \(String(describing: withDefault)) \(String(describing: onlyAssistant)) \(String(describing: other)) \(otherRead) \(String(describing: unreadable)) \(String(describing: noTable))")
     }
 
     private static func entry(_ log: HostCheckLog) {
@@ -269,9 +294,8 @@ enum HostContractRound6 {
 
     // MARK: The supervisor's lock
 
-    /// A supervisor writes nothing into its lock file; the restart clean-up
-    /// never takes that lock; a supervisor that starts while someone looks
-    /// at its lock waits for the look.
+    /// A supervisor writes nothing into its lock file and takes it as the
+    /// released version does; a status read never looks at it.
     static func supervisorLock(_ log: HostCheckLog) {
         let fm = FileManager.default
         let root = StoragePaths.dataRoot.deletingLastPathComponent().appendingPathComponent("lock-lab-\(UUID().uuidString.prefix(6))", isDirectory: true)
@@ -293,33 +317,19 @@ enum HostContractRound6 {
                   linked == .ok && contents(userFile) == "keep", "\(linked) \(String(describing: contents(userFile)))")
         unlink(lockURL.path)
 
-        // A brief look at the lock (as the assistants page, discover or
-        // `host_status` take one) while a supervisor starts.
-        if case .acquired(let look) = ProfileFileLock.take(lockURL, shared: true) {
-            DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) { look.release() }
-            let started = Date()
-            let outcome = Supervisor(settings: settings).acquire()
-            let took = Date().timeIntervalSince(started)
-            log.check("SW2 a supervisor that starts while someone briefly looks at its lock waits for the look and starts (no false \"already running\")",
-                      outcome == .ok && took >= 0.25 && took < Supervisor.lockWaitSeconds, "\(outcome) \(took)")
-        } else {
-            log.check("SW2 the lab looks at the lock", false)
-        }
-        // A supervisor that runs: the second one is refused with the same
-        // words as ever, after the wait.
+        // A supervisor that runs: the second one is refused at once with the
+        // same words as ever (as in the released version, no wait).
         let running = Supervisor(settings: settings)
         withExtendedLifetime(running) {
             let first = running.acquire()
-            let started = Date()
+            let started = ProcessInfo.processInfo.systemUptime
             let second = Supervisor(settings: settings).acquire()
-            let took = Date().timeIntervalSince(started)
-            log.check("SW3 while a supervisor runs another is refused with the same words as before (after the short wait)",
-                      first == .ok && second == .refused("Another `briglia daemon --all` is already running on this computer.")
-                      && took >= Supervisor.lockWaitSeconds - 0.2 && took < Supervisor.lockWaitSeconds + 1.5, "\(first) \(second) \(took)")
+            let took = ProcessInfo.processInfo.systemUptime - started
+            log.check("SW3 while a supervisor runs another is refused at once with the same words as before",
+                      first == .ok && second == .refused("Another `briglia daemon --all` is already running on this computer.") && took < 0.5,
+                      "\(first) \(second) \(took)")
         }
 
-        // The restart clean-up's decision, over and over, while a supervisor
-        // tries to take its lock with no wait at all.
         let live = AssistantRegistry.Paths.live.root
         try? PrivateStorage.ensureDirectory(live, mode: 0o700)
         let liveLock = live.appendingPathComponent("supervisor.lock")
@@ -328,29 +338,6 @@ enum HostContractRound6 {
             var stop = false
             var looks = 0
         }
-        let box = Box()
-        let me = getpid()
-        Thread.detachNewThread {
-            while true {
-                box.lock.lock(); let stop = box.stop; box.lock.unlock()
-                if stop { break }
-                _ = LeftoverChildSweep.sparedChildren([(child: me, descendants: [], groups: [])])
-                box.lock.lock(); box.looks += 1; box.lock.unlock()
-            }
-        }
-        var busy = 0, tries = 0
-        let until = Date().addingTimeInterval(1.2)
-        while Date() < until {
-            switch ProfileFileLock.take(liveLock, waitSeconds: 0) {
-            case .acquired(let l): l.release()
-            case .busy: busy += 1
-            case .failed: busy += 1000
-            }
-            tries += 1
-        }
-        box.lock.lock(); box.stop = true; let looks = box.looks; box.lock.unlock()
-        log.check("SW1 the restart clean-up's decision never takes the supervisor's lock: a supervisor taking it with no wait gets it every time (\(tries) tries while the decision ran \(looks) times)",
-                  busy == 0 && looks > 20 && tries > 100, "busy=\(busy) looks=\(looks) tries=\(tries)")
 
         // `discover` and `host_status` read whether a supervisor runs over
         // and over, while the assistants page looks at the lock as its Start
@@ -416,11 +403,38 @@ enum HostContractRound6 {
         let removed = await forwarded(removing)
         let afterRemove = KeychainHelper.load(key: KeychainHelper.telegramPairOperationKey)
         try? KeychainHelper.delete(key: KeychainHelper.telegramPairOperationKey)
-        log.check("QA25 a settings change forwarded on the socket that would set the Telegram pairing receipt is refused (`not_allowed`) and writes nothing; one that removes the receipt is admitted",
+        log.check("QA25 a settings change forwarded on the socket that would set the Telegram pairing receipt is refused where every commit is decided (`not_allowed`, through the save's ordinary answer) and writes nothing; one that removes the receipt is admitted",
                   set?["state"] as? String == "refused" && set?["code"] as? String == "not_allowed" && afterSet == nil
                   && removed?["state"] as? String == "applied" && afterRemove == nil,
                   "\(String(describing: set)) \(String(describing: afterSet)) \(String(describing: removed)) \(String(describing: afterRemove))")
         HostContractSocket.reset(manager)
+
+        // An edit of the settings file (the agent's file tools) that adds
+        // the receipt; one that removes it.
+        func storeText() -> String {
+            let store = (try? KeychainHelper.strictSnapshot()) ?? [:]
+            return String(decoding: (try? JSONSerialization.data(withJSONObject: store, options: [.sortedKeys])) ?? Data("{}".utf8), as: UTF8.self)
+        }
+        let before = storeText()
+        var withReceipt = (try? KeychainHelper.strictSnapshot()) ?? [:]
+        withReceipt[KeychainHelper.telegramPairOperationKey] = "op-edit"
+        let edited = String(decoding: (try? JSONSerialization.data(withJSONObject: withReceipt, options: [.sortedKeys])) ?? Data(), as: UTF8.self)
+        let addOutcome = await SettingsAgentEdit.commit(originalText: before, updatedText: edited)
+        let afterEdit = KeychainHelper.load(key: KeychainHelper.telegramPairOperationKey)
+        try? KeychainHelper.save(key: KeychainHelper.telegramPairOperationKey, value: "op-old")
+        let withOld = storeText()
+        var withoutReceipt = (try? KeychainHelper.strictSnapshot()) ?? [:]
+        withoutReceipt.removeValue(forKey: KeychainHelper.telegramPairOperationKey)
+        let removedText = String(decoding: (try? JSONSerialization.data(withJSONObject: withoutReceipt, options: [.sortedKeys])) ?? Data(), as: UTF8.self)
+        let removeOutcome = await SettingsAgentEdit.commit(originalText: withOld, updatedText: removedText)
+        let afterRemoval = KeychainHelper.load(key: KeychainHelper.telegramPairOperationKey)
+        try? KeychainHelper.delete(key: KeychainHelper.telegramPairOperationKey)
+        var addRefused = false, removeApplied = false
+        if case .refused = addOutcome { addRefused = true }
+        if case .applied = removeOutcome { removeApplied = true }
+        log.check("QA26 an edit of the settings file that adds the pairing receipt is refused and writes nothing; one that removes it is applied",
+                  addRefused && afterEdit == nil && removeApplied && afterRemoval == nil,
+                  "\(addOutcome) \(String(describing: afterEdit)) \(removeOutcome) \(String(describing: afterRemoval))")
 
         await savedThenStopped(log)
 

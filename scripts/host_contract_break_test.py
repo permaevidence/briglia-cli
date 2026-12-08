@@ -58,7 +58,8 @@ MAIN = "TelegramConcierge/CLI/AdaMain.swift"
 UPGRADE = "TelegramConcierge/CLI/UpgradeService.swift"
 CONTROL = "TelegramConcierge/Services/ConversationManager+ControlCommands.swift"
 ASSISTANTS = "TelegramConcierge/CLI/AssistantControl.swift"
-SWEEP = "TelegramConcierge/Services/LeftoverChildSweep.swift"
+SCAN = H + "SupervisorScan.swift"
+DETACH = "TelegramConcierge/CLI/DetachSpawn.swift"
 PAIR = "TelegramConcierge/CLI/TelegramPairSession.swift"
 SUPERVISOR = "TelegramConcierge/CLI/Supervisor.swift"
 SETUPAPI = "TelegramConcierge/CLI/SetupAPICommand.swift"
@@ -124,8 +125,6 @@ BREAKS = [
     ("HB17 the supervisor is started as a direct child", "SV3", ASSISTANTS,
      '        ["__detach-spawn", "--", executable, "daemon", "--all", "--extras-only"]\n',
      '        ["__setsid-exec", "--", executable, "daemon", "--all", "--extras-only"]\n', group("supervisor"), False),
-    ("HB18 the restart clean-up does not spare the supervisor", "SV2", SWEEP,
-     "        let spared = sparingSupervisors ? sparedChildren(all) : []\n", "        let spared: Set<Int32> = []\n", group("supervisor"), False),
     ("HB19 the tool folders are recorded under a host", "LP7", LASTPATH,
      "        guard !HostContext.hostVariablePresent, environment[HostContext.hostKey] == nil,\n",
      "        guard environment[HostContext.hostKey] == nil,\n", group("socket"), False),
@@ -168,7 +167,7 @@ BREAKS = [
      "            return .failed\n        } catch {\n",
      "            return .written(counter: next.counter)\n        } catch {\n", group("quit"), False),
     ("HB51 the same request id is accepted over its own generation without the folder flushed", "IF12", INTENT,
-     "            guard !failFlushForTesting, (try? PrivateStorage.fsyncDirectory(HostFiles.directory.path)) != nil else { return .failed }\n            return .alreadyDone",
+     "            guard !failFlushForTesting, dir.flush() else { return .failed }\n            return .alreadyDone",
      "            return .alreadyDone", group("quit"), False),
     ("HB33 admission is closed before the stop is decided", "QA5", QUIT,
      "        var counter: Int?\n        if surface.hosted, stop {\n",
@@ -357,36 +356,19 @@ BREAKS = [
      "        if let link = manager.phoneLink, link.snapshot().pairingOpen, link.openOfferSerial != 0 {\n",
      "        if let link = manager.phoneLink {\n", group("socket"), False),
     # Round 6.
-    ("HB100 a host file is written through a link at its path", "HF1", CONTEXT,
-     "        try requirePlain(directory, folder: true)\n        try requirePlain(url, folder: false)\n        try ensureDirectory()\n",
-     "        try requirePlain(directory, folder: true)\n        try ensureDirectory()\n", group("units"), False),
-    ("HB101 a `host` that is a link to another folder is used and tightened", "HF2", CONTEXT,
-     "        guard info.st_mode & S_IFMT == (folder ? S_IFDIR : S_IFREG) else {\n",
-     "        guard folder || info.st_mode & S_IFMT == S_IFREG else {\n", group("units"), False),
-    ("HB102 the stop is written through links (the intent and its lock)", "HF3", INTENT,
-     "        guard (try? HostFiles.requirePlain(HostFiles.directory, folder: true)) != nil,\n"
-     "              (try? HostFiles.requirePlain(HostFiles.intentLock, folder: false)) != nil,\n"
-     "              (try? HostFiles.requirePlain(HostFiles.intent, folder: false)) != nil,\n"
-     "              (try? HostFiles.ensureDirectory()) != nil else { return .failed }\n"
-     "        guard case .acquired(let lock) = ProfileFileLock.take(HostFiles.intentLock, waitSeconds: lockWaitSeconds, noFollow: true) else {\n",
-     "        guard (try? HostFiles.ensureDirectory()) != nil else { return .failed }\n"
-     "        guard case .acquired(let lock) = ProfileFileLock.take(HostFiles.intentLock, waitSeconds: lockWaitSeconds) else {\n",
-     group("units"), False),
+    ("HB100 a host file is written through a link at its path, or through a `host` replaced after it was looked at", "HF1", CONTEXT,
+     "        try HostDir.opened(create: true).replace(url.lastPathComponent, with: data)\n",
+     "        try ensureDirectory()\n        try PrivateStorage.writeAtomically(data, to: url, mode: 0o600)\n", group("units"), False),
+    ("HB101 a `host` that is a link to another folder is opened and used", "HF2", CONTEXT,
+     "        let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC\n",
+     "        let flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC\n", group("units"), False),
+    ("HB102 the intent's lock is opened through a link", "HF3", CONTEXT,
+     "        let fd = openat(descriptor, name, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)\n",
+     "        let fd = openat(descriptor, name, O_RDWR | O_CREAT | O_NONBLOCK | O_CLOEXEC, 0o600)\n", group("units"), False),
     ("HB103 the supervisor writes its pid into its lock file", "SV6", SUPERVISOR,
      "        case .acquired(let l): lock = l; return .ok\n",
      '        case .acquired(let l): lock = l; _ = ftruncate(l.fd, 0); _ = "\\(getpid())\\n".withCString { pwrite(l.fd, $0, strlen($0), 0) }; return .ok\n',
      group("supervisor"), False),
-    ("HB104 a process of this program whose arguments cannot be read is cleaned up", "HU31", SWEEP,
-     "                    mayBeSupervisor = programName(pid) == ownName\n", "                    mayBeSupervisor = false\n", group("units"), False),
-    ("HB105 the restart clean-up looks at the supervisor's lock", "SW1", SWEEP,
-     "        var spared = Set<Int32>()\n        for tree in trees {\n",
-     "        var spared = Set<Int32>()\n"
-     '        let probe = open(AssistantRegistry.Paths.live.root.appendingPathComponent("supervisor.lock").path, O_RDONLY | O_CLOEXEC)\n'
-     "        if probe >= 0 { if flock(probe, LOCK_SH | LOCK_NB) == 0 { flock(probe, LOCK_UN) }; close(probe) }\n"
-     "        for tree in trees {\n", group("supervisor"), False),
-    ("HB106 a starting supervisor refuses at a brief look at its lock", "SW2", SUPERVISOR,
-     "    nonisolated(unsafe) static var lockWaitSeconds: Double = 2\n",
-     "    nonisolated(unsafe) static var lockWaitSeconds: Double = 0\n", group("supervisor"), False),
     ("HB107 an ordinary Telegram save takes a receipt from a field of the request", "TP17", SETUPAPI,
      "        if let operation = pairingReceipt, TelegramPairSession.validOperation(operation) {\n",
      '        if let operation = pairingReceipt ?? (section["operation"] as? String), TelegramPairSession.validOperation(operation) {\n',
@@ -424,37 +406,60 @@ BREAKS = [
      "      a.servers_damaged ? h('div', { class: 'notice bad' }, [hostedApp()\n", "      a.servers_damaged ? h('div', { class: 'notice bad' }, [false\n",
      group("units"), False),
     # Round 7.
-    ("HB120 another program with the same words counts as the supervisor", "HU35", SWEEP,
-     "        guard words.count >= 2, isOwnProgram(words[0]) else { return false }\n",
+    ("HB120 another program with the same words counts as the supervisor", "HU35", SCAN,
+     "        guard words.count >= 2, runsOwnProgram || URL(fileURLWithPath: words[0]).lastPathComponent == ownName else { return false }\n",
      "        guard words.count >= 2 else { return false }\n", group("units"), False),
-    ("HB121 `daemon` and `--all` anywhere make a supervisor", "HU32", SWEEP,
-     '        if words[1] == "daemon" { return words.dropFirst(2).contains("--all") }\n',
-     '        if words.contains("daemon") { return words.contains("--all") }\n', group("units"), False),
-    ("HB122 a group a spared tree shares is signalled", "HU36", SWEEP,
-     "        return all.subtracting(Set(table.filter { kept.contains($0.pid) }.map(\\.pgid)))\n",
-     "        return all\n", group("units"), False),
-    ("HB123 the clean-up signals every group of an ended tree", "SV7", SWEEP,
-     "            for g in tree.groups where groups.contains(g) { _ = Darwin.kill(-g, SIGTERM) }\n",
-     "            for g in tree.groups { _ = Darwin.kill(-g, SIGTERM) }\n", group("supervisor"), False),
+    ("HB121 `daemon` and `--all` anywhere make a supervisor", "HU32", SCAN,
+     '        if command == "daemon" { return rest.dropFirst().contains("--all") }\n',
+     '        if rest.contains("daemon") { return rest.contains("--all") }\n', group("units"), False),
     ("HB124 a status read looks at the supervisor's lock", "SW4", STORED,
-     "        guard let runs = LeftoverChildSweep.supervisorRuns() else { return .notKnown }\n",
+     "        guard let runs = SupervisorScan.supervisorRuns() else { return .notKnown }\n",
      '        let probe = open(AssistantRegistry.Paths.live.root.appendingPathComponent("supervisor.lock").path, O_RDONLY | O_CLOEXEC)\n'
      "        if probe >= 0 { if flock(probe, LOCK_SH | LOCK_NB) == 0 { flock(probe, LOCK_UN) }; close(probe) }\n"
-     "        guard let runs = LeftoverChildSweep.supervisorRuns() else { return .notKnown }\n", group("supervisor"), False),
-    ("HB125 a process of this program that cannot be read counts as no supervisor", "HU37", SWEEP,
-     "                if program != nil { unknown = true }\n", "", group("units"), False),
+     "        guard let runs = SupervisorScan.supervisorRuns() else { return .notKnown }\n", group("supervisor"), False),
+    ("HB125 a process of this program that cannot be read counts as no supervisor", "HU37", SCAN,
+     "            guard let words = arguments(pid) else {\n                unknown = true\n                continue\n            }\n",
+     "            guard let words = arguments(pid) else {\n                continue\n            }\n", group("units"), False),
     ("HB126 the pairing session's lease follows a link and writes through it", "TP18", PAIR,
      "            pairing.plainFileOnly = true\n", "", group("telegram-pair"), False),
     ("HB127 the pairing session's lease takes a lock file with a second name", "TP18", "TelegramConcierge/CLI/InstanceLock.swift",
      "            guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1 else {\n",
      "            guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {\n", group("telegram-pair"), False),
-    ("HB128 a restart record is removed through a `host` that is a link", "HF5", "TelegramConcierge/Services/Host/HostExitRecord.swift",
-     "              (try? HostFiles.requirePlain(HostFiles.directory, folder: true)) != nil,\n", "", group("units"), False),
-    ("HB129 a refused record tightens its folder first", "HF6", CONTEXT,
-     "        try requirePlain(directory, folder: true)\n        try requirePlain(url, folder: false)\n        try ensureDirectory()\n",
-     "        try ensureDirectory()\n        try requirePlain(url, folder: false)\n", group("units"), False),
-    ("HB130 a forwarded change sets the pairing receipt", "QA25", "TelegramConcierge/CLI/AppChatSocketServer.swift",
-     "            if change.writes[KeychainHelper.telegramPairOperationKey] != nil {\n", "            if false {\n", group("socket"), False),
+    ("HB128 a restart record is read and removed by its path (through a `host` that is a link)", "HF5", "TelegramConcierge/Services/Host/HostExitRecord.swift",
+     "        guard HostContext.isHosted, let nonce = HostContext.nonce, let dir = try? HostDir.opened(create: false),\n"
+     "              case .value(let data) = dir.read(HostFiles.exit.lastPathComponent),\n",
+     "        guard HostContext.isHosted, let nonce = HostContext.nonce, let dir = Optional(HostFiles.exit),\n"
+     "              case .value(let data) = HostFiles.read(dir),\n", group("units"), False),
+    ("HB129 an existing `host` is tightened when it is opened", "HF7", CONTEXT,
+     '        if adaCLIVersion.hasSuffix("-dev") { afterOpenForTesting?() }\n',
+     '        _ = fchmod(fd, 0o700)\n        if adaCLIVersion.hasSuffix("-dev") { afterOpenForTesting?() }\n', group("units"), False),
+    ("HB130 a change other than the pairing session's sets the pairing receipt", "QA25", "TelegramConcierge/Services/Settings/SettingsWriter.swift",
+     "            if change.writes[KeychainHelper.telegramPairOperationKey] != nil, !pairingReceiptAuthorized {\n",
+     "            if false {\n", group("socket"), False),
+    # Round 8.
+    ("HB131 the pairing session opens a lock file it refused again to look at it", "TP19", PAIR,
+     "            if pairing.plainFileOnly, let failure = pairing.lastFailure, failure.storage { return .storage(failure.description) }\n",
+     "", group("telegram-pair"), False),
+    ("HB132 a trampoline's own program stands for its target", "HU35", SCAN,
+     "            return isSupervisorInvocation(Array(rest.dropFirst(2)), ownName: ownName)\n",
+     "            return isSupervisorInvocation(Array(rest.dropFirst(2)), ownName: ownName, runsOwnProgram: runsOwnProgram)\n",
+     group("units"), False),
+    ("HB133 the default profile's option hides a supervisor", "HU32", SCAN,
+     '        if rest.count >= 2, rest[0] == "--profile", rest[1] == AssistantProfile.defaultName {\n'
+     "            rest.removeFirst(2)\n"
+     '        } else if rest.first == "--profile=" + AssistantProfile.defaultName {\n'
+     "            rest.removeFirst()\n"
+     "        }\n", "", group("units"), False),
+    ("HB134 a supervisor whose program file was renamed by an update is not seen", "HU37", SCAN,
+     "            && (Self.isNameOf(ownName, process.name) || programName(process.pid) == ownName) {\n",
+     "            && (programName(process.pid) == ownName) {\n", group("units"), False),
+    ("HB135 the status reads the arguments of every process of the user", "HU37", SCAN,
+     "        for process in table where process.pid != me\n            && (Self.isNameOf(ownName, process.name) || programName(process.pid) == ownName) {\n",
+     "        for process in table where process.pid != me {\n", group("units"), False),
+    # Round 8, with the released clean-up: the supervisor survives only by being nobody's child.
+    ("HB136 the detach trampoline waits for the supervisor (it stays the supervisor's parent, a child of the assistant)", "SV3", DETACH,
+     "        // Not waited for: the program is on its own from here.\n        Foundation.exit(0)\n",
+     "        var status: Int32 = 0\n        _ = waitpid(pid, &status, 0)\n        Foundation.exit(0)\n", group("supervisor"), False),
     ("HB119 without the app a provider-loss text is changed", "HU30", READINESS,
      '               : "Restart Briglia to set one up (it starts in setup mode: run `briglia menu`)."\n',
      '               : "Restart Briglia to set one up (it starts in setup mode: open the menu)."\n', group("units"), False),

@@ -88,18 +88,15 @@ enum HostIntent {
     /// nothing is decided: a writer that holds it may be about to replace
     /// what a read would show.
     static func writeStop(requestID: String, now: Int = Int(Date().timeIntervalSince1970)) -> StopWrite {
-        // (Never through a link: the folder, the lock and the record are
-        // plain, or nothing is created or written and the stop is not.)
-        guard (try? HostFiles.requirePlain(HostFiles.directory, folder: true)) != nil,
-              (try? HostFiles.requirePlain(HostFiles.intentLock, folder: false)) != nil,
-              (try? HostFiles.requirePlain(HostFiles.intent, folder: false)) != nil,
-              (try? HostFiles.ensureDirectory()) != nil else { return .failed }
-        guard case .acquired(let lock) = ProfileFileLock.take(HostFiles.intentLock, waitSeconds: lockWaitSeconds, noFollow: true) else {
+        // The folder by its descriptor (`HostDir`): the lock and the record
+        // are taken, read and replaced relative to it, never through a link.
+        guard let dir = try? HostDir.opened(create: true),
+              let lock = dir.lock(HostFiles.intentLock.lastPathComponent, waitSeconds: lockWaitSeconds) else {
             return .failed
         }
         defer { lock.release() }
         let current: Record?
-        switch read() {
+        switch decode(dir.read(HostFiles.intent.lastPathComponent)) {
         case .notKnown: return .failed
         case .absent: current = nil
         case .value(let record): current = record
@@ -109,22 +106,20 @@ enum HostIntent {
             // This request's own generation is in the file. An earlier try
             // may have left it there with its folder not flushed: flush
             // once more before leaning on it.
-            guard !failFlushForTesting, (try? PrivateStorage.fsyncDirectory(HostFiles.directory.path)) != nil else { return .failed }
+            guard !failFlushForTesting, dir.flush() else { return .failed }
             return .alreadyDone(counter: current?.counter ?? 0)
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         guard !failWriteForTesting, let data = try? encoder.encode(next) else { return .failed }
         do {
-            try PrivateStorage.writeAtomicallyPhased(data, to: HostFiles.intent, mode: 0o600)
-            if failFlushForTesting { throw PrivateStorage.ReplacedButNotDurable(underlying: CocoaError(.fileWriteUnknown)) }
+            try dir.replace(HostFiles.intent.lastPathComponent, with: data)
+            if failFlushForTesting { throw HostDir.Refused("selftest", replacedButNotDurable: true) }
             return .written(counter: next.counter)
-        } catch is PrivateStorage.ReplacedButNotDurable {
+        } catch let refused as HostDir.Refused where refused.replacedButNotDurable {
             // The new file is in place but its folder was not flushed: one
             // more try; then this rename is not a durable stop.
-            if !failFlushForTesting, (try? PrivateStorage.fsyncDirectory(HostFiles.directory.path)) != nil {
-                return .written(counter: next.counter)
-            }
+            if !failFlushForTesting, dir.flush() { return .written(counter: next.counter) }
             return .failed
         } catch {
             return .failed

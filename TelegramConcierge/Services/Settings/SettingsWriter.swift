@@ -644,6 +644,9 @@ final class SettingsWriter {
     /// the commit (nothing is written); nil lets the durable phase begin,
     /// and the caller knows from then on that it has.
     nonisolated(unsafe) static var lastLookBeforeDurable: (() -> String?)?
+    /// Set by the Telegram pairing session (a process of its own) for the
+    /// time of its one commit: it may write the pairing receipt.
+    nonisolated(unsafe) static var pairingReceiptAuthorized = false
     /// Selftests only: runs right before that last look (after the
     /// decision point's own checks).
     nonisolated(unsafe) static var beforeLastLookForTesting: (() -> Void)?
@@ -683,6 +686,15 @@ final class SettingsWriter {
             // running daemon's bot changes only through /switchbot.
             if ProcessKind.isDaemon, !change.touchedKeys.isDisjoint(with: [KeychainHelper.telegramBotTokenKey, KeychainHelper.telegramChatIdKey]) {
                 return .refused("Briglia is using this Telegram bot right now; use /switchbot to change it.")
+            }
+            // The Telegram pairing receipt (host contract) is written only by
+            // the pairing session, in a process of its own, with its
+            // authority set for the time of its one commit. Any other change
+            // that would set it (forwarded on the app socket, staged, an
+            // edit of the settings file) is refused here, where every commit
+            // is decided; one that removes it is not.
+            if change.writes[KeychainHelper.telegramPairOperationKey] != nil, !pairingReceiptAuthorized {
+                return .refused("Only the Telegram pairing step writes its receipt; nothing was saved.", code: "not_allowed")
             }
             for expectation in change.subscriptionExpectations {
                 let state: SubscriptionAuthState?
