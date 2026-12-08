@@ -429,7 +429,7 @@ enum HostContractQuit {
         defer { HostQuit.shutdownHandler = previous }
         var armed = 0
         let previousDeadline = HostQuit.deadlineHandler
-        HostQuit.deadlineHandler = { armed += 1 }
+        HostQuit.deadlineHandler = { _ in armed += 1 }
         defer { HostQuit.deadlineHandler = previousDeadline }
 
         final class Flag: @unchecked Sendable { var done = false }
@@ -554,21 +554,21 @@ enum HostContractQuit {
                                              gracefulExit: { graceful += 1 }, forceExit: { forced += 1 })
         }
         var shutdown = coordinator(settleMilliseconds: 400)
-        shutdown.armAbsoluteDeadline(2_000_000_000)
+        shutdown.armAbsoluteDeadline(due: ProcessInfo.processInfo.systemUptime + 2.0)
         shutdown.requestGraceful()
         _ = await HostContractLab.waitUntilAsync(3) { graceful + forced > 0 }
         log.check("QO11 inside the quit's deadline a settling longer than a signal's grace ends gracefully, not forced", graceful == 1 && forced == 0, "\(graceful) \(forced)")
         shutdown = coordinator(settleMilliseconds: 400)
         shutdown.request()
-        shutdown.armAbsoluteDeadline(2_000_000_000)
+        shutdown.armAbsoluteDeadline(due: ProcessInfo.processInfo.systemUptime + 2.0)
         shutdown.requestGraceful()
         _ = await HostContractLab.waitUntilAsync(3) { graceful + forced > 0 }
         log.check("QO12 a quit accepted behind a signal replaces the signal's short grace with its own deadline and never forces", graceful == 1 && forced == 0, "\(graceful) \(forced)")
         shutdown = coordinator(settleMilliseconds: 3_000)
-        shutdown.armAbsoluteDeadline(300_000_000)
+        shutdown.armAbsoluteDeadline(due: ProcessInfo.processInfo.systemUptime + 0.3)
         shutdown.requestGraceful()
         try? await Task.sleep(nanoseconds: 100_000_000)
-        shutdown.armAbsoluteDeadline(5_000_000_000)      // a later arrival: must move nothing
+        shutdown.armAbsoluteDeadline(due: ProcessInfo.processInfo.systemUptime + 5.0)      // a later arrival: must move nothing
         shutdown.requestGraceful()
         let start = ProcessInfo.processInfo.systemUptime
         _ = await HostContractLab.waitUntilAsync(2) { graceful + forced > 0 }
@@ -578,6 +578,19 @@ enum HostContractQuit {
         shutdown.request()
         _ = await HostContractLab.waitUntilAsync(3) { graceful + forced > 0 }
         log.check("QO14 without an accepted quit a signal's own grace is what it was (forced after it)", graceful == 0 && forced == 1, "\(graceful) \(forced)")
+        // The deadline counts from the acceptance: armed 0.6 s ahead, then
+        // the main actor held for a second (as a synchronous read can hold
+        // it) before the deadline's task first runs. Forced as soon as the
+        // actor is free, not 0.6 s later.
+        shutdown = coordinator(settleMilliseconds: 3_000)
+        shutdown.armAbsoluteDeadline(due: ProcessInfo.processInfo.systemUptime + 0.6)
+        shutdown.requestGraceful()
+        usleep(1_000_000)
+        let freed = ProcessInfo.processInfo.systemUptime
+        _ = await HostContractLab.waitUntilAsync(2) { graceful + forced > 0 }
+        let afterFree = ProcessInfo.processInfo.systemUptime - freed
+        log.check("QO15 the forced end is due counted from the acceptance, however late its task first runs: with the main actor held past the due time, it comes as soon as the actor is free",
+                  graceful == 0 && forced == 1 && afterFree < 0.4, "\(graceful) \(forced) \(afterFree)")
         // (Let the settles of the coordinators above run out.)
         try? await Task.sleep(nanoseconds: 100_000_000)
     }

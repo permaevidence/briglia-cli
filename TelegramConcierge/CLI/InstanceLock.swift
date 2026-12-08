@@ -30,6 +30,9 @@ final class InstanceLease {
         /// The lock file could not be opened: no other instance is shown
         /// to hold the lease (host contract: not "lease held").
         var storage = false
+        /// The lock file was opened and another process holds its `flock`
+        /// (the descriptor said so; host contract: "lease held").
+        var contended = false
         var errorDescription: String? { description }
         init(_ description: String) { self.description = description }
     }
@@ -94,6 +97,7 @@ final class InstanceLease {
             }
         }
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            let held = errno == EWOULDBLOCK
             // Best-effort: report the holder's pid recorded at acquire time.
             var holder = ""
             var buf = [UInt8](repeating: 0, count: 32)
@@ -103,9 +107,11 @@ final class InstanceLease {
                 holder = " (pid \(pid))"
             }
             close(fd)
-            return .failure(LeaseError("another Briglia instance\(holder) is already running — `briglia` chat and "
+            var failure = LeaseError("another Briglia instance\(holder) is already running — `briglia` chat and "
                 + "`briglia daemon` share one conversation and one Telegram poller, so only "
-                + "one can be active. Quit the other instance first."))
+                + "one can be active. Quit the other instance first.")
+            failure.contended = held
+            return .failure(failure)
         }
         // `<pid> <label>` (KEYLESS_WEB_AND_LIVE_MENU plan B.9): readers parse
         // the first token, so the old pid-only format still parses.

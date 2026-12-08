@@ -102,16 +102,27 @@ final class TelegramPairSession {
         /// shown to hold it.
         static func begin(_ pairing: MenuPairingLease) -> Lease {
             if pairing.begin() { return .held }
-            // A lock file the session does not use (a link, a file with
-            // another name or of another kind): `storage`, and the file is
-            // not opened again to look at it.
-            if pairing.plainFileOnly, let failure = pairing.lastFailure, failure.storage { return .storage(failure.description) }
+            if pairing.plainFileOnly, let failure = pairing.lastFailure {
+                // A lock file the session does not use (a link, a file with
+                // another name or of another kind): `storage`, and the file
+                // is not opened again to look at it.
+                if failure.storage { return .storage(failure.description) }
+                // Another process holds the lock (the acquisition's own
+                // descriptor said so): `running`, decided without opening
+                // the file again.
+                if failure.contended { return .running }
+            }
+            if adaCLIVersion.hasSuffix("-dev") { beforeProbeForTesting?() }
             switch UnleasedInstances.probe(StoragePaths.dataRoot) {
             case .held: return .running
             case .free: return pairing.begin() ? .held : .storage("the instance lock could not be taken")
             case .unknown(let why): return .storage(why)
             }
         }
+
+        /// Development builds only: runs right before `begin` looks at the
+        /// lock by its path (the selftest records that the look happened).
+        nonisolated(unsafe) static var beforeProbeForTesting: (() -> Void)?
 
         @MainActor
         static func live() -> Seams {

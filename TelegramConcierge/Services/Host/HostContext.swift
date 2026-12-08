@@ -242,6 +242,21 @@ final class HostDir {
     /// Development builds only: runs right after the folder was opened
     /// (the selftest replaces `host` by a link there).
     nonisolated(unsafe) static var afterOpenForTesting: (() -> Void)?
+    /// Development builds only: runs right before the last look at an
+    /// entry that is about to be replaced or removed (the selftest swaps the
+    /// entry there).
+    nonisolated(unsafe) static var beforeFinalLookForTesting: ((String) -> Void)?
+
+    /// Which file an entry is (its device and inode), to tell a file that
+    /// was read from one that took its name since.
+    struct FileIdentity: Equatable {
+        let device: UInt64
+        let inode: UInt64
+        init(_ info: stat) {
+            device = UInt64(truncatingIfNeeded: info.st_dev)
+            inode = UInt64(truncatingIfNeeded: info.st_ino)
+        }
+    }
 
     /// Opens `<data root>/host`. `create`: made (0700) when absent; the data
     /// root itself must exist.
@@ -251,13 +266,42 @@ final class HostDir {
         defer { close(root) }
         let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
         var fd = openat(root, "host", flags)
+        var made = false
         if fd < 0, errno == ENOENT, create {
-            if mkdirat(root, "host", 0o700) != 0, errno != EEXIST {
+            if mkdirat(root, "host", 0o700) == 0 {
+                made = true
+            } else if errno != EEXIST {
                 throw Refused("host cannot be created (\(String(cString: strerror(errno))))")
             }
             fd = openat(root, "host", flags)
         }
         guard fd >= 0 else {
+            throw Refused("host is not a plain folder, or cannot be opened (\(String(cString: strerror(errno)))); left alone")
+        }
+        // A folder this call made is 0700 whatever the umask (`mkdirat`
+        // applies it); an existing one is used as it is.
+        if made, fchmod(fd, 0o700) != 0 {
+            let code = errno
+            close(fd)
+            throw Refused("host was created but cannot be made 0700 (\(String(cString: strerror(code))))")
+        }
+        if adaCLIVersion.hasSuffix("-dev") { afterOpenForTesting?() }
+        return HostDir(descriptor: fd)
+    }
+
+    /// Opens `<data root>/host` when it is there. nil: it (or the data
+    /// root) is absent. Refused: it cannot be opened safely (a link, another
+    /// kind of entry, an error).
+    static func openedIfPresent() throws -> HostDir? {
+        let root = open(StoragePaths.dataRoot.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        if root < 0 {
+            if errno == ENOENT { return nil }
+            throw Refused("the data root cannot be opened (\(String(cString: strerror(errno))))")
+        }
+        defer { close(root) }
+        let fd = openat(root, "host", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if fd < 0 {
+            if errno == ENOENT { return nil }
             throw Refused("host is not a plain folder, or cannot be opened (\(String(cString: strerror(errno)))); left alone")
         }
         if adaCLIVersion.hasSuffix("-dev") { afterOpenForTesting?() }
@@ -266,21 +310,24 @@ final class HostDir {
 
     /// The file `name` inside: absent, its bytes, or not known (a link,
     /// another kind of entry, a read that failed).
-    func read(_ name: String) -> HostStored<Data> {
+    func read(_ name: String) -> HostStored<Data> { readIdentified(name).stored }
+
+    /// As `read`, with the identity of the file whose bytes these are.
+    func readIdentified(_ name: String) -> (stored: HostStored<Data>, identity: FileIdentity?) {
         let fd = openat(descriptor, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        if fd < 0 { return errno == ENOENT ? .absent : .notKnown }
+        if fd < 0 { return (errno == ENOENT ? .absent : .notKnown, nil) }
         defer { close(fd) }
         var info = stat()
-        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size <= 1 << 20 else { return .notKnown }
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size <= 1 << 20 else { return (.notKnown, nil) }
         var data = Data()
         var buffer = [UInt8](repeating: 0, count: 16_384)
         while true {
             let n = hostDirRead(fd, &buffer, buffer.count)
-            if n < 0 { if errno == EINTR { continue }; return .notKnown }
+            if n < 0 { if errno == EINTR { continue }; return (.notKnown, nil) }
             if n == 0 { break }
             data.append(contentsOf: buffer[0..<n])
         }
-        return .value(data)
+        return (.value(data), FileIdentity(info))
     }
 
     /// Whether `name` is absent or a plain file (a link or another kind of
@@ -297,8 +344,9 @@ final class HostDir {
     /// Replaces `name` with `data`: a new owner-only file in this folder,
     /// written and flushed, renamed over the old entry, the folder flushed.
     /// A link or another kind of entry at `name` refuses before anything
-    /// is created. `Refused.replacedButNotDurable`: the new file is in
-    /// place, the folder's flush failed.
+    /// is created, and again right before the rename (the new file is then
+    /// removed). `Refused.replacedButNotDurable`: the new file is in place,
+    /// the folder's flush failed.
     func replace(_ name: String, with data: Data) throws {
         try requireAbsentOrPlain(name)
         let temporary = ".\(name).tmp-\(UUID().uuidString)"
@@ -324,6 +372,14 @@ final class HostDir {
             unlinkat(descriptor, temporary, 0)
             throw Refused("host/\(name) was not written: \(failure)")
         }
+        // The last look, right before the rename: an entry that became a
+        // link or another kind of entry while the new file was written is
+        // left alone.
+        if adaCLIVersion.hasSuffix("-dev") { Self.beforeFinalLookForTesting?(name) }
+        do { try requireAbsentOrPlain(name) } catch {
+            unlinkat(descriptor, temporary, 0)
+            throw error
+        }
         guard renameat(descriptor, temporary, descriptor, name) == 0 else {
             let code = errno
             unlinkat(descriptor, temporary, 0)
@@ -344,11 +400,37 @@ final class HostDir {
         guard fsync(descriptor) == 0 else { throw Refused("host was not flushed after removing host/\(name)") }
     }
 
+    /// Removes `name` only while it is still the file that was read
+    /// (`identity`, looked at right before the removal); another file in
+    /// its place is left alone. The folder is flushed after a removal.
+    func remove(_ name: String, ifStill identity: FileIdentity) throws {
+        if adaCLIVersion.hasSuffix("-dev") { Self.beforeFinalLookForTesting?(name) }
+        var info = stat()
+        guard fstatat(descriptor, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+            if errno == ENOENT { return }
+            throw Refused("host/\(name) cannot be examined (\(String(cString: strerror(errno)))); left alone")
+        }
+        guard info.st_mode & S_IFMT == S_IFREG, FileIdentity(info) == identity else {
+            throw Refused("host/\(name) is no longer the file that was read; left alone")
+        }
+        guard unlinkat(descriptor, name, 0) == 0 || errno == ENOENT else {
+            throw Refused("host/\(name) cannot be removed (\(String(cString: strerror(errno))))")
+        }
+        guard fsync(descriptor) == 0 else { throw Refused("host was not flushed after removing host/\(name)") }
+    }
+
     /// Takes the `flock` of `name` (created 0600 when absent, never through
     /// a link, a plain file of its own), waiting at most `waitSeconds` on
     /// the monotonic clock.
     func lock(_ name: String, waitSeconds: Double) -> ProfileFileLock? {
-        let fd = openat(descriptor, name, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
+        // Created here (exclusively, so that it is known to be new): 0600
+        // whatever the umask. Otherwise the existing file, as it is.
+        var fd = openat(descriptor, name, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
+        if fd >= 0 {
+            guard fchmod(fd, 0o600) == 0 else { close(fd); return nil }
+        } else if errno == EEXIST {
+            fd = openat(descriptor, name, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        }
         guard fd >= 0 else { return nil }
         var info = stat()
         guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1 else { close(fd); return nil }

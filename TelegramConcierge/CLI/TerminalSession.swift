@@ -710,7 +710,7 @@ final class TerminalSession {
         // inside its one bound, counted from its acceptance: the forced end
         // starts early enough to be over by then.
         HostQuit.shutdownHandler = { shutdown.requestGraceful() }
-        HostQuit.deadlineHandler = { shutdown.armAbsoluteDeadline(UInt64(HostQuit.forceAfterSeconds * 1_000_000_000)) }
+        HostQuit.deadlineHandler = { acceptedAt in shutdown.armAbsoluteDeadline(due: acceptedAt + HostQuit.forceAfterSeconds) }
         for sig in [SIGINT, SIGTERM] {
             signal(sig, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
@@ -884,14 +884,24 @@ final class ShutdownSignalCoordinator {
         }
     }
 
-    /// The one deadline of an accepted `quit`, counted from its acceptance:
-    /// it replaces a signal's shorter one (the settling it bounds includes
-    /// a settings save that is being written) and is armed once. Nothing
-    /// that arrives later moves it.
-    func armAbsoluteDeadline(_ grace: UInt64) {
+    /// The one deadline of an accepted `quit`: the forced end is due at
+    /// `due` (monotonic, as `ProcessInfo.systemUptime`), counted from the
+    /// acceptance however late its task first runs on the main actor. It
+    /// replaces a signal's shorter one (the settling it bounds includes a
+    /// settings save that is being written) and is armed once. Nothing that
+    /// arrives later moves it.
+    func armAbsoluteDeadline(due: TimeInterval) {
         guard !finished, !absolute else { return }
         absolute = true
-        armDeadline(grace)
+        deadline?.cancel()
+        deadline = Task {
+            // Counted from the acceptance, however late this task first runs.
+            let remaining = due - ProcessInfo.processInfo.systemUptime
+            if remaining > 0 {
+                do { try await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000)) } catch { return }
+            }
+            force()
+        }
     }
 
     /// The graceful request of an accepted `quit`: never the second press

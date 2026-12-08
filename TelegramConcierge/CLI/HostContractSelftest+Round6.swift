@@ -169,6 +169,94 @@ enum HostContractRound6 {
         try? fm.removeItem(atPath: movedAway)
         log.check("HF8 a `host` replaced by a link after it was opened is not followed: the record lands in the folder that was opened, and nothing in the folder the link points to",
                   swapped && inOpened && !inUsers, "written=\(swapped) inOpened=\(inOpened) inUsers=\(inUsers)")
+
+        // A record that becomes a link while the new one is written: the
+        // last look, right before the rename, leaves it alone.
+        try? fm.removeItem(at: HostFiles.directory)
+        try? HostFiles.ensureDirectory()
+        try? Data("{\"schema\":1}".utf8).write(to: HostFiles.lastPath)
+        HostDir.beforeFinalLookForTesting = { name in
+            guard name == HostFiles.lastPath.lastPathComponent else { return }
+            unlink(HostFiles.lastPath.path)
+            symlink(userFile, HostFiles.lastPath.path)
+        }
+        let late = LastPath.recordAtStart(environment: path)
+        HostDir.beforeFinalLookForTesting = nil
+        let temporaries = ((try? fm.contentsOfDirectory(atPath: HostFiles.directory.path)) ?? ["?"]).filter { $0.hasPrefix(".") || $0 == "?" }
+        log.check("HF9 a record that becomes a link while the new one is written is left alone: the last look, right before the rename, refuses; the link stays, the file it points to keeps its contents, and no temporary file is left",
+                  !late && isLink(HostFiles.lastPath.path) && contents(userFile) == "keep" && temporaries.isEmpty, "late=\(late) \(temporaries)")
+
+        // The restart record removed at the start is the file that was read:
+        // another file that took its name since (a newer record of the same
+        // launch) stays.
+        try? fm.removeItem(at: HostFiles.directory)
+        try? HostFiles.ensureDirectory()
+        let restartNonce = "nonce-reexec-9"
+        let restartRecord = HostExitRecord.payload(reason: .reexec, requestID: nil, intentCounter: 0, detail: nil, nonce: restartNonce,
+                                                   instanceID: "i", image: 1, now: 1)
+        let newerRecord = HostExitRecord.payload(reason: .stop, requestID: "r9", intentCounter: 2, detail: nil, nonce: restartNonce,
+                                                 instanceID: "i", image: 2, now: 2)
+        try? JSONSerialization.data(withJSONObject: restartRecord).write(to: HostFiles.exit)
+        HostDir.beforeFinalLookForTesting = { name in
+            guard name == HostFiles.exit.lastPathComponent else { return }
+            let beside = HostFiles.directory.appendingPathComponent("newer-record")
+            try? JSONSerialization.data(withJSONObject: newerRecord).write(to: beside)
+            _ = rename(beside.path, HostFiles.exit.path)
+        }
+        HostContext.setForTesting(HostContractLab.hostedState(nonce: restartNonce))
+        HostExitRecord.clearReexecAtStart()
+        HostContext.setForTesting(nil)
+        HostDir.beforeFinalLookForTesting = nil
+        let remaining = (try? Data(contentsOf: HostFiles.exit)).flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
+        log.check("HF10 the restart record removed at a hosted start is the file that was read: a newer record that took its name after it was read stays",
+                  remaining?["reason"] as? String == "stop" && remaining?["request_id"] as? String == "r9", "\(String(describing: remaining))")
+
+        // The intent, read by the folder's descriptor: absent with no `host`;
+        // not known through a `host` that is a link (never the counter of
+        // the folder it points to); read in a plain `host`.
+        try? fm.removeItem(at: HostFiles.directory)
+        let noFolder = HostIntent.read()
+        let linkedHost = base + "/linked-host"
+        try? fm.createDirectory(atPath: linkedHost, withIntermediateDirectories: true)
+        let foreign = HostIntent.Record(desired: HostIntent.stopped, counter: 7, writer: "starter", requestID: "f", at: 1)
+        try? JSONEncoder().encode(foreign).write(to: URL(fileURLWithPath: linkedHost + "/intent.json"))
+        symlink(linkedHost, HostFiles.directory.path)
+        let throughLink = HostIntent.read()
+        unlink(HostFiles.directory.path)
+        try? HostFiles.ensureDirectory()
+        try? JSONEncoder().encode(foreign).write(to: HostFiles.intent)
+        let plainFolder = HostIntent.read()
+        var absentOK = false, linkNotKnown = false
+        if case .absent = noFolder { absentOK = true }
+        if case .notKnown = throughLink { linkNotKnown = true }
+        log.check("HF11 the intent is read by the folder's descriptor: absent with no `host`, not known through a `host` that is a link (never the linked folder's counter), read in a plain `host`",
+                  absentOK && linkNotKnown && plainFolder.value?.counter == 7, "\(noFolder) \(throughLink) \(plainFolder)")
+
+        // A strict umask: a `host` this start makes is 0700 and the record
+        // goes into it; the intent's lock it makes is 0600 and is taken
+        // again by the next stop.
+        try? fm.removeItem(at: HostFiles.directory)
+        let maskBefore = umask(0o277)
+        let wroteUnderMask = LastPath.recordAtStart(environment: path)
+        umask(maskBefore)
+        var madeFolder = stat()
+        _ = stat(HostFiles.directory.path, &madeFolder)
+        log.check("HF12 a `host` made under a strict umask (0277) is 0700, and the record is written into it",
+                  wroteUnderMask && madeFolder.st_mode & 0o777 == 0o700, "wrote=\(wroteUnderMask) mode=\(String(madeFolder.st_mode & 0o777, radix: 8))")
+        HostContext.setForTesting(HostContractLab.hostedState(nonce: "nonce-mask"))
+        let maskAgain = umask(0o277)
+        let firstStop = HostIntent.writeStop(requestID: "m1")
+        umask(maskAgain)
+        let secondStop = HostIntent.writeStop(requestID: "m2")
+        HostContext.setForTesting(nil)
+        var lockFile = stat()
+        _ = stat(HostFiles.intentLock.path, &lockFile)
+        var firstWritten = false, secondWritten = false
+        if case .written = firstStop { firstWritten = true }
+        if case .written = secondStop { secondWritten = true }
+        log.check("HF13 the intent's lock made under a strict umask is 0600, and the next stop takes it again",
+                  firstWritten && secondWritten && lockFile.st_mode & 0o777 == 0o600,
+                  "\(firstStop) \(secondStop) mode=\(String(lockFile.st_mode & 0o777, radix: 8))")
         try? fm.removeItem(at: HostFiles.directory)
     }
 
@@ -199,15 +287,24 @@ enum HostContractRound6 {
         // Whether a supervisor runs, from the process table.
         let words: [Int32: [String]] = [5: ["/x/briglia", "daemon", "--all", "--extras-only"], 6: ["/x/briglia", "--profile", "work", "daemon"],
                                         7: ["/usr/bin/git", "log", "--all", "--", "daemon"], 9: ["/x/briglia", "--profile=default", "daemon", "--all"],
-                                        10: ["/usr/local/bin/other", "daemon", "--all"]]
+                                        10: ["/usr/local/bin/other", "daemon", "--all"], 11: ["/x/briglia", "daemon", "--all", "--extras-only"],
+                                        12: ["/x/briglia", "daemon", "--all"]]
         // The short names the system keeps (5: started as `briglia`, its
         // file since renamed by an update), and the programs they run now.
-        let shortNames: [Int32: String] = [5: "briglia", 6: "briglia", 7: "git", 8: "briglia", 9: "briglia", 10: "other"]
-        let programs: [Int32: String] = [5: ".briglia-upgrade-old-bin", 6: "briglia", 7: "git", 8: "briglia", 9: "briglia", 10: "other"]
+        let shortNames: [Int32: String] = [5: "briglia", 6: "briglia", 7: "git", 8: "briglia", 9: "briglia", 10: "other",
+                                           11: "briglia", 12: "briglia"]
+        let programs: [Int32: String] = [5: ".briglia-upgrade-old-bin", 6: "briglia", 7: "git", 8: "briglia", 9: "briglia", 10: "other",
+                                         11: "briglia", 12: "briglia"]
+        // Where each one keeps its data (11: another installation of the
+        // same user, its data elsewhere; 12: its environment cannot be read).
+        let ours = ["XDG_DATA_HOME": "/lab/one/data", "HOME": "/lab/home"]
+        let environments: [Int32: [String: String]] = [5: ours, 6: ours, 9: ["XDG_DATA_HOME": "/lab/one/data/"],
+                                                       11: ["XDG_DATA_HOME": "/lab/two/data", "HOME": "/lab/home"]]
         var looked: [Int32] = []
         func runs(_ pids: [Int32]?) -> Bool? {
             SupervisorScan.supervisorRuns(processes: { pids.map { $0.map { ($0, shortNames[$0] ?? "") } } },
                                           arguments: { looked.append($0); return words[$0] }, programName: { programs[$0] },
+                                          environment: { environments[$0] }, ownEnvironment: ours,
                                           ownName: "briglia", me: 1)
         }
         let renamed = runs([5, 6, 7])
@@ -219,6 +316,15 @@ enum HostContractRound6 {
                   renamed == true && withDefault == true && onlyAssistant == false && other == false && otherRead.isEmpty
                   && unreadable == nil && noTable == nil,
                   "\(String(describing: renamed)) \(String(describing: withDefault)) \(String(describing: onlyAssistant)) \(String(describing: other)) \(otherRead) \(String(describing: unreadable)) \(String(describing: noTable))")
+        let elsewhere = runs([11, 6]), bothInstallations = runs([11, 5]), environmentUnknown = runs([12])
+        log.check("HU38 only this installation's supervisor counts: one whose data is elsewhere (another XDG_DATA_HOME of the same user) is not this one's; with this installation's supervisor too, yes; one whose environment cannot be read makes the answer not known",
+                  elsewhere == false && bothInstallations == true && environmentUnknown == nil,
+                  "\(String(describing: elsewhere)) \(String(describing: bothInstallations)) \(String(describing: environmentUnknown))")
+        let mine = SupervisorScan.environment(of: getpid())
+        let env = ProcessInfo.processInfo.environment
+        log.check("HU39 the environment a process was started with is read without starting anything (this process's own: its data and settings folders as it was started)",
+                  env["XDG_DATA_HOME"] != nil && mine?["XDG_DATA_HOME"] == env["XDG_DATA_HOME"] && mine?["XDG_CONFIG_HOME"] == env["XDG_CONFIG_HOME"],
+                  "\(String(describing: mine?["XDG_DATA_HOME"])) \(String(describing: env["XDG_DATA_HOME"]))")
     }
 
     private static func entry(_ log: HostCheckLog) {

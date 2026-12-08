@@ -42,19 +42,24 @@ enum SupervisorScan {
         return false
     }
 
-    /// Whether a supervisor for other assistants runs for this user now: a
-    /// process of this user that runs this program and whose arguments are
-    /// its supervisor invocation (`isSupervisorInvocation`). From the
-    /// process table and those processes' arguments; the supervisor's lock
-    /// is not looked at (a look at it can collide with a start: the
-    /// assistants page and a starting supervisor both take it). The first
-    /// word is enough to know this program: a supervisor whose program file
-    /// was replaced or removed by an update still counts. nil: the table
-    /// cannot be read, or the arguments of a process that runs this program
-    /// cannot be.
+    /// Whether a supervisor for other assistants runs for this user and
+    /// this installation now: a process of this user that runs this
+    /// program, whose arguments are its supervisor invocation
+    /// (`isSupervisorInvocation`), and whose start environment puts its
+    /// data in the same place as this process's (`sameInstallation`: the
+    /// same assistants registry and supervisor lock). From the process
+    /// table and those processes' arguments and environment; the
+    /// supervisor's lock is not looked at (a look at it can collide with a
+    /// start: the assistants page and a starting supervisor both take it).
+    /// The first word is enough to know this program: a supervisor whose
+    /// program file was replaced or removed by an update still counts. nil:
+    /// the table cannot be read, or the arguments of a process that runs
+    /// this program cannot be, or a supervisor's environment cannot be.
     static func supervisorRuns(processes: () -> [(pid: Int32, name: String)]? = ownProcesses,
                                arguments: (Int32) -> [String]? = arguments(of:),
                                programName: (Int32) -> String? = programName(of:),
+                               environment: (Int32) -> [String: String]? = environment(of:),
+                               ownEnvironment: [String: String] = ProcessInfo.processInfo.environment,
                                ownName: String = ownProgramName, me: Int32 = getpid()) -> Bool? {
         guard let table = processes() else { return nil }
         var unknown = false
@@ -71,9 +76,67 @@ enum SupervisorScan {
             }
             let runsOwn = Self.isNameOf(ownName, process.name)
                 || words.first.map { URL(fileURLWithPath: $0).lastPathComponent == ownName } == true || programName(pid) == ownName
-            if isSupervisorInvocation(words, ownName: ownName, runsOwnProgram: runsOwn) { return true }
+            guard isSupervisorInvocation(words, ownName: ownName, runsOwnProgram: runsOwn) else { continue }
+            // Another installation's supervisor (its data elsewhere) is not
+            // this one's.
+            guard let theirs = environment(pid) else {
+                unknown = true
+                continue
+            }
+            if sameInstallation(theirs, ownEnvironment) { return true }
         }
         return unknown ? nil : false
+    }
+
+    /// Whether two start environments put a Briglia's data in the same
+    /// place: the same data base (`XDG_DATA_HOME`, else the user's
+    /// `~/.local/share`, as `AssistantProfile.dataBase` reads it), under
+    /// which the assistants registry and the supervisor's lock are.
+    static func sameInstallation(_ a: [String: String], _ b: [String: String]) -> Bool {
+        AssistantProfile.dataBase(a).resolvingSymlinksInPath().path == AssistantProfile.dataBase(b).resolvingSymlinksInPath().path
+    }
+
+    /// The environment a process was started with; nil when it cannot be
+    /// read here (or is empty). Spawn-free, as `arguments(of:)`: sysctl on
+    /// macOS (the strings after the arguments in the process's argument
+    /// area), procfs on Linux. The first value of a name counts.
+    static func environment(of pid: Int32) -> [String: String]? {
+        var entries: [String] = []
+        #if os(Linux)
+        guard let data = FileManager.default.contents(atPath: "/proc/\(pid)/environ"), !data.isEmpty else { return nil }
+        entries = data.split(separator: 0).map { String(decoding: $0, as: UTF8.self) }
+        #else
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else { return nil }
+        var data = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, 3, &data, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else { return nil }
+        let count = Int(data.withUnsafeBytes { $0.load(as: Int32.self) })
+        guard count > 0 else { return nil }
+        var i = MemoryLayout<Int32>.size
+        while i < size && data[i] != 0 { i += 1 }          // the executable's path
+        while i < size && data[i] == 0 { i += 1 }          // padding
+        var skipped = 0
+        while skipped < count && i < size {                // the arguments
+            while i < size && data[i] != 0 { i += 1 }
+            i += 1
+            skipped += 1
+        }
+        while i < size {                                   // the environment
+            var j = i
+            while j < size && data[j] != 0 { j += 1 }
+            if j == i { break }
+            entries.append(String(decoding: data[i..<j], as: UTF8.self))
+            i = j + 1
+        }
+        #endif
+        var out: [String: String] = [:]
+        for entry in entries {
+            guard let equals = entry.firstIndex(of: "="), equals != entry.startIndex else { continue }
+            let name = String(entry[..<equals])
+            if out[name] == nil { out[name] = String(entry[entry.index(after: equals)...]) }
+        }
+        return out.isEmpty ? nil : out
     }
 
     /// Whether `name`, the short name the system keeps for a process (cut

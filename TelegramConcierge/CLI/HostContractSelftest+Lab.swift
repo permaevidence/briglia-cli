@@ -377,6 +377,21 @@ enum HostContractPairing {
         log.check("TP19 a lock file it refuses is not opened again: a link to a file someone holds locked answers storage (not running), and a FIFO answers storage at once (nothing waits on it)",
                   heldElsewhere && refused(viaLockedLink) && fifo && fifoFinished && refused(viaFifo) && fifoTook < 2,
                   "\(viaLockedLink) \(viaFifo) \(fifoTook)")
+
+        // The plain lock file, held by someone else: `running`, decided from
+        // the acquisition's own descriptor; the lock is not looked at again
+        // by its path.
+        let other = open(lockPath, O_RDWR | O_CLOEXEC)
+        let otherHolds = other >= 0 && flock(other, LOCK_EX | LOCK_NB) == 0
+        final class Flag: @unchecked Sendable { var set = false }
+        let probed = Flag()
+        TelegramPairSession.Seams.beforeProbeForTesting = { probed.set = true }
+        let contended = attempt()
+        TelegramPairSession.Seams.beforeProbeForTesting = nil
+        if other >= 0 { close(other) }
+        func running(_ lease: TelegramPairSession.Lease) -> Bool { if case .running = lease { return true }; return false }
+        log.check("TP20 a plain lock file held by another process answers running from the session's own attempt, without a second look at the lock by its path",
+                  otherHolds && running(contended) && !probed.set, "\(contended) probed=\(probed.set)")
     }
 
     /// The real child, with the development stand-in for Telegram.
@@ -1085,10 +1100,28 @@ enum HostContractSupervisor {
             return HostContractRound6.supervisorLock(log)
         }
         let members = MemberLeases.extraDirectory(extra, generation: generation)
+        // This run's mark: every process the lab starts below carries it in
+        // its environment (the supervisor and its assistant inherit it), and
+        // the lab signals only a process that carries it.
+        let mark = UUID().uuidString
+        // Another installation's supervisor (its data elsewhere, no mark),
+        // running through the whole group: not this installation's for the
+        // status, and never signalled by the lab.
+        let otherRoot = URL(fileURLWithPath: HostContractRoles.labTemporary).appendingPathComponent("other-install").path
+        let decoy = HostContractLab.Child([HostContractLab.selfPath, "daemon", "--all", "--extras-only"],
+                                          environment: HostContractLab.childEnvironment(experimental.merging(
+                                              ["XDG_DATA_HOME": otherRoot + "/d", "XDG_CONFIG_HOME": otherRoot + "/c"]) { $1 }))
+        let decoyStarted = decoy.start() && HostContractLab.waitUntil(30) { decoy.text.contains("Briglia supervisor") }
+        defer { decoy.kill9() }
+        let decoyArguments = SupervisorScan.arguments(of: decoy.pid)
+        let statusWithDecoy = HostStoredState.supervisorRunning()
+        log.check("SV9 another installation's supervisor (the same user and program, its data under another XDG_DATA_HOME) is not this installation's: the status says no supervisor runs",
+                  decoyStarted && statusWithDecoy.value == false, "\(decoyStarted) \(statusWithDecoy) \(decoy.text.suffix(300))")
         for (mode, hosted) in [("restart", true), ("upgrade", true), ("restart", false), ("released", false)] {
             let tag = mode + (hosted ? "-app" : "")
             let reportURL = URL(fileURLWithPath: shared.path + "-report-\(tag)")
-            var environment = HostContractLab.childEnvironment(experimental.merging(["BRIGLIA_HOST_CONTRACT_REPORT": reportURL.path]) { $1 })
+            var environment = HostContractLab.childEnvironment(experimental.merging(["BRIGLIA_HOST_CONTRACT_REPORT": reportURL.path,
+                                                                                     HostContractRoles.markKey: mark]) { $1 })
             if hosted {
                 environment[HostContext.hostKey] = "mac-app/1"
                 environment[HostContext.nonceKey] = "sup-nonce-\(tag)"
@@ -1141,30 +1174,38 @@ enum HostContractSupervisor {
             // stops its assistant), each the lab's to end.
             if assistant.process.isRunning { kill(assistant.pid, SIGTERM) }
             if assistant.wait(40) == nil { log.check("SV0 the daemon of the exec (\(tag)) ends on SIGTERM", false, String(assistant.text.suffix(400))) }
-            stop(members: members)
+            stop(members: members, mark: mark)
             if target.hasPrefix(HostContractRoles.labTemporary) { try? FileManager.default.removeItem(at: URL(fileURLWithPath: target).deletingLastPathComponent()) }
             try? FileManager.default.removeItem(at: reportURL)
         }
+        log.check("SV10 the lab's clean-up signals only processes that carry this run's mark: the other installation's supervisor, of the same program, started the same way, still runs after every clean-up of the group",
+                  decoyStarted && decoy.process.isRunning && SupervisorScan.arguments(of: decoy.pid) == decoyArguments,
+                  "\(decoy.process.isRunning) \(decoy.text.suffix(300))")
+        decoy.kill9()
+        try? FileManager.default.removeItem(atPath: otherRoot)
         HostContractRound6.supervisorLock(log)
     }
 
     /// Ends the lab's supervisor and its assistant: a SIGTERM to the
     /// supervisor (it stops its assistants), then a SIGKILL for what is
-    /// left. Each is found again by what it was started with, and signalled
-    /// only while it still runs that (never a reused pid).
-    private static func stop(members: URL) {
-        func runs(_ pid: Int32, _ words: [String]) -> Bool {
-            guard pid > 1, let started = SupervisorScan.arguments(of: pid), started.first == HostContractLab.selfPath else { return false }
-            return words.allSatisfy(started.contains)
+    /// left. Each is found again by what it was started with and by this
+    /// run's mark in its environment, both looked at again right before
+    /// each signal: a process of another run, of another installation or
+    /// of the user is never signalled (nor a reused pid).
+    private static func stop(members: URL, mark: String) {
+        func ours(_ pid: Int32, _ words: [String]) -> Bool {
+            guard pid > 1, let started = SupervisorScan.arguments(of: pid), started.first == HostContractLab.selfPath,
+                  words.allSatisfy(started.contains) else { return false }
+            return HostContractRoles.carriesMark(pid, mark)
         }
         let supervisorWords = ["daemon", "--all"], memberWords = ["--profile", extra, "daemon"]
-        if let supervisor = HostContractRoles.supervisorByArguments(), runs(supervisor, supervisorWords) { kill(supervisor, SIGTERM) }
-        _ = HostContractLab.waitUntil(40) { HostContractRoles.supervisorByArguments() == nil && memberPid(members) == nil }
-        if let supervisor = HostContractRoles.supervisorByArguments(), runs(supervisor, supervisorWords) { kill(supervisor, SIGKILL) }
-        if let member = memberPid(members), runs(member, memberWords) { kill(member, SIGKILL) }
+        let supervisor = { HostContractRoles.supervisorByArguments(mark: mark) }
+        if let pid = supervisor(), ours(pid, supervisorWords) { kill(pid, SIGTERM) }
+        _ = HostContractLab.waitUntil(40) { supervisor() == nil && memberPid(members) == nil }
+        if let pid = supervisor(), ours(pid, supervisorWords) { kill(pid, SIGKILL) }
+        if let pid = memberPid(members), ours(pid, memberWords) { kill(pid, SIGKILL) }
         _ = HostContractLab.waitUntil(10) {
-            HostContractRoles.supervisorByArguments() == nil && memberPid(members) == nil
-                && ProfileFileLock.probe(HostContractRoles.supervisorLock) == .dead
+            supervisor() == nil && memberPid(members) == nil && ProfileFileLock.probe(HostContractRoles.supervisorLock) == .dead
         }
     }
 }
@@ -1233,13 +1274,22 @@ enum HostContractRoles {
         return nil
     }
 
+    /// The variable that marks the processes one run of the lab starts.
+    static let markKey = "BRIGLIA_HOST_CONTRACT_RUN"
+
+    /// Whether the process was started with this run's mark.
+    static func carriesMark(_ pid: Int32, _ mark: String) -> Bool {
+        SupervisorScan.environment(of: pid)?[markKey] == mark
+    }
+
     /// The lab's supervisor by what it was started with (this binary as
-    /// `daemon --all`), without a look at its lock.
-    static func supervisorByArguments() -> Int32? {
+    /// `daemon --all`, this run's mark in its environment), without a look
+    /// at its lock.
+    static func supervisorByArguments(mark: String) -> Int32? {
         guard let table = LeftoverChildSweep.snapshot() else { return nil }
         for entry in table where !entry.zombie {
             guard let words = SupervisorScan.arguments(of: entry.pid), words.count >= 3, words[0] == HostContractLab.selfPath,
-                  words[1] == "daemon", words.contains("--all") else { continue }
+                  words[1] == "daemon", words.contains("--all"), carriesMark(entry.pid, mark) else { continue }
             return entry.pid
         }
         return nil
@@ -1330,13 +1380,14 @@ enum HostContractRoles {
             }
         }
         let members = MemberLeases.extraDirectory(HostContractSupervisor.extra, generation: HostContractSupervisor.generation() ?? "")
+        let mark = ProcessInfo.processInfo.environment[markKey] ?? "(no mark)"
         var supervisor: Int32 = 0, member: Int32 = 0
         // (Found by what it was started with, never by a look at its lock: a
         // look can make a supervisor that starts at that instant refuse. Its
         // assistant runs only once it holds the lock.)
         _ = HostContractLab.waitUntil(60) {
-            supervisor = supervisorByArguments() ?? 0
-            member = HostContractSupervisor.memberPid(members) ?? 0
+            supervisor = supervisorByArguments(mark: mark) ?? 0
+            member = HostContractSupervisor.memberPid(members).flatMap { carriesMark($0, mark) ? $0 : nil } ?? 0
             return supervisor > 1 && member > 1
         }
         guard supervisor > 1, member > 1 else {

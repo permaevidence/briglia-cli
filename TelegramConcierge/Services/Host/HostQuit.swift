@@ -193,7 +193,7 @@ final class HostQuit {
             let now = ProcessInfo.processInfo.systemUptime
             acceptedAt = now
             HostExitPlan.setDeadline(now + Self.cleanupLimitSeconds)
-            Self.deadlineHandler?()
+            Self.deadlineHandler?(now)
         }
         HostExitPlan.set(reason: stop ? .stop : .handover, requestID: requestID, intentCounter: counter)
         resumeAcceptanceWaiters()
@@ -439,9 +439,10 @@ final class HostQuit {
     }
 
     /// Arms the one deadline of an accepted quit (installed by the chat or
-    /// daemon session; called once, when the first quit is accepted): the
-    /// forced end at `forceAfterSeconds`.
-    nonisolated(unsafe) static var deadlineHandler: (@MainActor () -> Void)?
+    /// daemon session; called once, when the first quit is accepted, with
+    /// the acceptance's monotonic time): the forced end `forceAfterSeconds`
+    /// after the acceptance.
+    nonisolated(unsafe) static var deadlineHandler: (@MainActor (TimeInterval) -> Void)?
 
     /// The process's graceful shutdown (the one a SIGTERM takes), installed
     /// by the chat or daemon session.

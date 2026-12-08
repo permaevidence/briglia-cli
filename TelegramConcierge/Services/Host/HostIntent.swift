@@ -70,8 +70,16 @@ enum HostIntent {
         }
     }
 
-    /// The intent as it is stored now (no lock: one atomic file).
-    static func read() -> HostStored<Record> { decode(HostFiles.read(HostFiles.intent)) }
+    /// The intent as it is stored now (no lock: one atomic file), read by
+    /// the folder's descriptor: absent when `host` or the record is absent;
+    /// not known when `host` cannot be opened safely (a link, another kind
+    /// of entry) or the record cannot be read.
+    static func read() -> HostStored<Record> {
+        let dir: HostDir?
+        do { dir = try HostDir.openedIfPresent() } catch { return .notKnown }
+        guard let dir else { return .absent }
+        return decode(dir.read(HostFiles.intent.lastPathComponent))
+    }
 
     /// The stored generation, for replies: nil when absent or not known.
     static var counter: Int? { read().value?.counter }
