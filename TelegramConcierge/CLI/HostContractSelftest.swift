@@ -44,7 +44,7 @@ struct HostContractSelftest: AsyncParsableCommand {
     @Argument(parsing: .remaining, help: .hidden)
     var extra: [String] = []
 
-    static let groups = ["units", "quit", "socket", "discover", "keepawake", "telegram-pair", "daemon", "supervisor"]
+    static let groups = ["units", "quit", "socket", "discover", "keepawake", "telegram-pair", "daemon", "daemon-more", "supervisor"]
 
     func run() async throws {
         AdaCLI.prepareIO()
@@ -97,6 +97,7 @@ struct HostContractSelftest: AsyncParsableCommand {
         case "keepawake": await HostContractKeepAwake.run(log)
         case "telegram-pair": await HostContractPairing.run(log)
         case "daemon": await HostContractDaemon.run(log)
+        case "daemon-more": await HostContractDaemon.runSecond(log)
         case "supervisor": HostContractSupervisor.run(log)
         default: log.check("known group \(name)", false)
         }

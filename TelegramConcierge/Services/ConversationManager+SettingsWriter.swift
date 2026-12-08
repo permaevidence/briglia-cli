@@ -255,12 +255,16 @@ extension ConversationManager: SettingsOwnerHost, SettingsApplyKicking {
     nonisolated static let settingsShutdownLimitSeconds: Double = 8
 
     /// Graceful shutdown: admission closes for good; a holder past its first
-    /// durable write is waited for (bounded by the signal grace).
-    func settleSettingsForShutdown(timeoutSeconds: Double = ConversationManager.settingsShutdownLimitSeconds) async {
+    /// durable write is waited for (bounded by the signal grace). `later`
+    /// can name a later end of the wait (system uptime), read on every
+    /// look: after an accepted quit the writer gets its full time, counted
+    /// from that acceptance, also when the quit arrives during this wait.
+    func settleSettingsForShutdown(timeoutSeconds: Double = ConversationManager.settingsShutdownLimitSeconds,
+                                   orUntil later: @MainActor () -> Double? = { nil }) async {
         guard let writer = settingsWriterStorage else { return }
         writer.gate.closeAdmission(reason: "Briglia is stopping; try again when it is back.")
         let deadline = ProcessInfo.processInfo.systemUptime + timeoutSeconds
-        while writer.gate.isHeld && ProcessInfo.processInfo.systemUptime < deadline {
+        while writer.gate.isHeld && ProcessInfo.processInfo.systemUptime < max(deadline, later() ?? 0) {
             try? await Task.sleep(nanoseconds: 50_000_000)
         }
     }

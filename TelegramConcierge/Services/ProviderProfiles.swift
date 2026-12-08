@@ -167,6 +167,17 @@ enum ProviderProfiles {
             // Sign in with ChatGPT (SIWC plan §3.8): its own selection keys.
             if value(ChatGPTRoute.routeKey) == "siwc" { return SIWCSelection.isConfigured(SIWCSelection.selectionSnapshot(load: value)) }
             return chatgptLoginConfigured(try? SubscriptionAuthStore().read(), value: value)
+        case .openai, .opencode, .openrouter, .custom, .local:
+            return keysConfigured(profile, value: value)
+        }
+    }
+
+    /// A profile whose setup is all in the settings (every one but
+    /// ChatGPT, whose sign-in lives in files of its own), judged from
+    /// settings that were already read (`value`).
+    static func keysConfigured(_ profile: Profile, value: (String) -> String?) -> Bool {
+        switch profile {
+        case .chatgpt: return false
         case .openai: return value(openaiApiKeyKey) != nil && value(openaiModelKey) != nil
         case .opencode:
             return value(opencodeApiKeyKey) != nil && value(opencodeModelKey) != nil
@@ -183,12 +194,13 @@ enum ProviderProfiles {
 
     /// The ChatGPT profile on the route of the earlier sign-in, judged from
     /// a login state that was already read (`value`: the settings).
-    static func chatgptLoginConfigured(_ state: SubscriptionAuthState?, value: (String) -> String?) -> Bool {
+    static func chatgptLoginConfigured(_ state: SubscriptionAuthState?, value: (String) -> String?,
+                                       stored: [String: String]? = nil) -> Bool {
         guard let state, state.credential != nil, state.requiresLogin != true else { return false }
         // Several assistants (§25.4): a usable shared login can be chosen
         // explicitly even when another assistant signed in again (the
         // explicit choice rebinds; requests never switch silently).
-        if CoordinationMode.multi, SubscriptionSharing.scope() == .shared {
+        if CoordinationMode.multi, (stored.map { SubscriptionSharing.scope(stored: $0) } ?? SubscriptionSharing.scope()) == .shared {
             return value(subscriptionModelKey) != nil
         }
         return value(subscriptionModelKey) != nil && state.generation == value(subscriptionGenerationKey)
@@ -196,13 +208,16 @@ enum ProviderProfiles {
 
     /// The model a profile would run — nil when not configured (except
     /// OpenRouter, which reports its runtime default).
-    static func configuredModel(_ profile: Profile) -> String? {
+    static func configuredModel(_ profile: Profile) -> String? { configuredModel(profile, value: value) }
+
+    /// The same, from settings that were already read (`value`).
+    static func configuredModel(_ profile: Profile, value: (String) -> String?) -> String? {
         switch profile {
         case .chatgpt: return value(ChatGPTRoute.routeKey) == "siwc" ? value(ChatGPTRoute.siwcModelKey) : value(subscriptionModelKey)
         case .openai: return value(openaiModelKey)
         case .opencode: return value(opencodeModelKey)
         case .openrouter:
-            guard isConfigured(.openrouter) else { return nil }
+            guard keysConfigured(.openrouter, value: value) else { return nil }
             // Runtime fallback for a profile saved without a model id: kept
             // equal to OpenRouterService's, so existing installs don't move.
             return value(KeychainHelper.openRouterModelKey) ?? "google/gemini-3-flash-preview"

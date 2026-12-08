@@ -163,10 +163,20 @@ struct MenuLive {
     /// stopped and off at boot; terminal: a graceful shutdown.
     var stop: @Sendable () -> Void
     /// Under a host only (nil otherwise): decides the Stop now, in the
-    /// page's own action, by recording the durable intent. false: it could
-    /// not be recorded, Briglia keeps running and the page stays open with
-    /// the reason. `stop` then only carries the accepted shutdown out.
-    var hostedStop: (@MainActor @Sendable () -> Bool)? = nil
+    /// page's own action, by recording the durable intent. Anything but
+    /// `stopping`: it was not recorded, and the page stays open with the
+    /// reason. `stop` then only carries the accepted shutdown out.
+    var hostedStop: (@MainActor @Sendable () -> HostedStop)? = nil
+
+    enum HostedStop: Equatable, Sendable {
+        /// The stop is recorded (by this press or before it).
+        case stopping
+        /// The intent could not be written: Briglia keeps running.
+        case notSaved
+        /// Briglia is already closing for another reason and this press
+        /// came too late to be recorded.
+        case closing
+    }
 }
 
 struct MenuEnvironment {

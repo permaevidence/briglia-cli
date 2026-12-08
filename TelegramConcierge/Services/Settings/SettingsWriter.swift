@@ -214,6 +214,7 @@ final class SettingsWriter {
                     // routes are read live by the next request).
                     await host.reconcile(after: change, routeChanged: routeChanged && barrier)
                     await duringReconciliationForTesting?()
+                    await Self.reconcileHoldForTesting()
                 }
                 if barrier { host?.endRouteBarrier() }
                 return result
@@ -623,6 +624,15 @@ final class SettingsWriter {
 
     /// Selftest seam: the order in which auth locks were taken (lock-order pin).
     nonisolated(unsafe) static var lockOrderForTesting: ((String) -> Void)?
+    /// Development builds only: a save that wrote holds the writer this
+    /// many milliseconds more, as a reconciliation that waits for the old
+    /// mail poller does.
+    static let reconcileHoldKey = "BRIGLIA_TEST_SETTINGS_RECONCILE_HOLD_MS"
+    static func reconcileHoldForTesting() async {
+        guard adaCLIVersion.hasSuffix("-dev"), let raw = ProcessInfo.processInfo.environment[reconcileHoldKey],
+              let ms = UInt64(raw), ms > 0, ms <= 30_000 else { return }
+        try? await Task.sleep(nanoseconds: ms * 1_000_000)
+    }
 
     nonisolated static func siwcStoresToLock(_ change: PreparedChange) -> [String] {
         guard let op = change.siwc else { return [] }

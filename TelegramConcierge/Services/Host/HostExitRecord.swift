@@ -86,8 +86,13 @@ enum HostReexecSeam {
     /// quit in front of a restart: the restart then reaches its give-way
     /// step while the process is still there).
     static let pauseKey = "BRIGLIA_TEST_HOST_REEXEC_PAUSE_MS"
+    /// On the main actor, like its caller and the give-way step after it:
+    /// no change of executor lies between the restart's last own step and
+    /// that step.
+    @MainActor
     static func pauseBeforeExec() async {
         guard RuntimeSeams.isDev, let raw = ProcessInfo.processInfo.environment[pauseKey], let ms = UInt64(raw), ms > 0, ms <= 60_000 else { return }
+        FileHandle.standardError.write(Data("[HostReexecSeam] the restart is held before its exec\n".utf8))
         await HostQuit.shared.waitUntilAccepted(limitMilliseconds: ms)
     }
     static func path(_ real: String) -> String {

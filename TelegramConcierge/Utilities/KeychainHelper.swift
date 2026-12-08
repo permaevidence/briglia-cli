@@ -464,7 +464,12 @@ enum KeychainHelper {
         return "\(s.inode):\(s.mtimeSec).\(s.mtimeNSec):\(s.size)"
     }
 
+    /// Selftests only: the lenient read finds nothing (as when the file
+    /// could not be read at that moment).
+    nonisolated(unsafe) static var _testLenientReadEmpty = false
+
     private static func storeLocked() -> [String: String] {
+        if _testLenientReadEmpty { return [:] }
         // Cache hit only while the file on disk is byte-for-byte the state
         // this cache was built from (nil == nil covers a still-absent file).
         if let cache, cacheStamp == statStore() { return cache }

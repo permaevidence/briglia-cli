@@ -583,8 +583,9 @@ enum HostContractDaemon {
         guard let first = ready(daemon) else { return log.check("DR1 the daemon starts", false, daemon.text) }
         let instance = first["instance_id"] as? String ?? ""
         Thread.detachNewThread { _ = HostContractLab.request(["type": "command", "line": "/restart"], reply: "command_result", timeout: 20) }
-        _ = HostContractLab.waitUntil(10) { daemon.text.contains("Restarting now") || FileManager.default.fileExists(atPath: StoragePaths.dataRoot.appendingPathComponent("upgrade_restart.json").path) }
-        usleep(800_000)
+        // (The restart says when it is held at its last step.)
+        _ = HostContractLab.waitUntil(20) { daemon.text.contains("the restart is held before its exec") }
+        usleep(300_000)
         let save = HostContractLab.Child([HostContractLab.selfPath, "setup-api", "apply"], environment: HostContractLab.childEnvironment())
         _ = save.start()
         save.send("{\"keep_awake\":{\"enabled\":false}}")
@@ -612,6 +613,117 @@ enum HostContractDaemon {
         // The stop took the displaced restart's announcement with it.
         log.check("DR3 after the accepted stop no restart is left announced: the next start is not that restart completing",
                   !FileManager.default.fileExists(atPath: StoragePaths.dataRoot.appendingPathComponent("upgrade_restart.json").path))
+    }
+
+    /// The lease cases without a host: what the released CLI does, and the
+    /// start that takes a lease its holder left in the meantime.
+    private static func leasesWithoutHost(_ log: HostCheckLog) {
+        unlink(HostFiles.intent.path)
+        // Without a host, the same lease cases: the outcome of the released
+        // CLI. The line is written out here, not taken from the product.
+        let pairingLine = "· Briglia stays off while the menu connects Telegram; it starts when that step is finished."
+        func steps(_ name: String) -> String {
+            let folder = StoragePaths.dataRoot.appendingPathComponent("lease-steps-\(name)").path
+            try? FileManager.default.removeItem(atPath: folder)
+            try? FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+            return folder
+        }
+        func reached(_ folder: String, _ step: String) -> Bool {
+            HostContractLab.waitUntil(30) { FileManager.default.fileExists(atPath: folder + "/" + step) }
+        }
+        func go(_ folder: String, _ step: String) { FileManager.default.createFile(atPath: folder + "/" + step + ".go", contents: nil) }
+        unlink(HostFiles.exit.path)
+        guard case .success(let step1) = InstanceLease.acquire(label: "menu-pairing") else { return log.check("DL7 the lab takes the lease", false) }
+        let plain = start([:], hosted: nil)
+        let plainCode = plain.wait(30)
+        log.check("DL7 without a host, a start during the menu's Telegram pairing ends 75 with the pairing line, no other instance's message and no exit record",
+                  plainCode == 75 && plain.text.contains(pairingLine) && !plain.text.contains("✖") && exitRecord() == nil,
+                  "\(String(describing: plainCode)) \(plain.text.suffix(300))")
+
+        // The pairing step ends after the start's last acquisition failed
+        // and before its look at the lock: the start takes the free lease.
+        var folder = steps("a")
+        let late = start([LeaseStepSeam.key: folder], hosted: nil)
+        defer { late.kill9() }
+        let lateFailed = reached(folder, "failed")
+        step1.release()
+        go(folder, "failed")
+        let lateProbed = reached(folder, "probed")
+        go(folder, "probed")
+        let lateUp = ready(late)
+        log.check("DL8 without a host, a pairing step that ends between the failed acquisition and the look at the lock: the start takes the lease and runs",
+                  lateFailed && lateProbed && lateUp != nil && (lateUp?["owner"] as? [String: Any])?["kind"] as? String == "terminal_daemon"
+                  && InstanceLease.holderLabel() == "daemon" && exitRecord() == nil,
+                  "failed=\(lateFailed) probed=\(lateProbed) \(late.text.suffix(300))")
+        if let lateUp {
+            _ = HostContractLab.quit(attempt: "l1", seq: 960, instance: lateUp["instance_id"] as? String ?? "")
+            _ = late.wait(40)
+        }
+
+        // The same order, and the lease is taken again (another pairing
+        // step) before the start can take it: the pairing wait, as ever.
+        late.kill9()
+        guard case .success(let step2) = InstanceLease.acquire(label: "menu-pairing") else { return log.check("DL9 the lab takes the lease", false) }
+        folder = steps("b")
+        let again = start([LeaseStepSeam.key: folder], hosted: nil)
+        defer { again.kill9() }
+        let againFailed = reached(folder, "failed")
+        step2.release()
+        go(folder, "failed")
+        let againProbed = reached(folder, "probed")
+        let retaken = InstanceLease.acquire(label: "menu-pairing")
+        go(folder, "probed")
+        let againCode = again.wait(30)
+        if case .success(let step3) = retaken { step3.release() }
+        var wasRetaken = false
+        if case .success = retaken { wasRetaken = true }
+        log.check("DL9 without a host, the same order with the lease taken again before the retry: exit 75 with the pairing line, never the other instance's message",
+                  againFailed && againProbed && wasRetaken && againCode == 75 && again.text.contains(pairingLine) && !again.text.contains("✖") && exitRecord() == nil,
+                  "failed=\(againFailed) probed=\(againProbed) retaken=\(wasRetaken) \(String(describing: againCode)) \(again.text.suffix(300))")
+    }
+
+    /// The second batch of real-daemon checks (a group of its own, so each
+    /// stays well inside the group limit).
+    static func runSecond(_ log: HostCheckLog) async {
+        slowSave(log)
+        leasesWithoutHost(log)
+    }
+
+    /// A settings save that is being written when a quit is accepted, and
+    /// that holds the writer longer than a signal's shutdown would wait
+    /// (as a save that waits for the old mail poller can): the exit waits
+    /// for it inside the quit's one deadline, and the save's caller gets
+    /// the real answer before the socket closes.
+    private static func slowSave(_ log: HostCheckLog) {
+        unlink(HostFiles.exit.path)
+        try? KeychainHelper.delete(key: KeychainHelper.keepAwakeEnabledKey)
+        let daemon = start([SettingsWriter.reconcileHoldKey: "9500"], hosted: "lab-nonce-12")
+        defer { daemon.kill9() }
+        guard let first = ready(daemon) else { return log.check("DW1 the daemon starts", false, daemon.text) }
+        let save = HostContractLab.Child([HostContractLab.selfPath, "setup-api", "apply"], environment: HostContractLab.childEnvironment())
+        _ = save.start()
+        save.send("{\"keep_awake\":{\"enabled\":false}}")
+        save.closeInput()
+        // The save has written (the store says so) and holds the writer.
+        let written = HostContractLab.waitUntil(30) { HostDiscover.reply()["keep_awake"] as? Bool == false }
+        let began = ProcessInfo.processInfo.systemUptime
+        let quit = HostContractLab.quit(attempt: "w1", seq: 997, instance: first["instance_id"] as? String ?? "", condition: "confirmed")
+        let replied = ProcessInfo.processInfo.systemUptime - began
+        let code = daemon.wait(40)
+        let took = ProcessInfo.processInfo.systemUptime - began
+        let saveCode = save.wait(30)
+        let record = exitRecord()
+        log.check("DW1 a quit accepted while a settings save holds the writer for 9.5 s more: the quit is answered at once; the exit waits for the save, longer than the 8 s a signal's shutdown waits and inside the quit's one deadline; exit 0 with the record `stop`",
+                  written && quit?["decision"] as? String == "accepted" && replied < 3 && code == 0
+                  && took > 8.3 && took < HostQuit.gracefulLimitSeconds
+                  && record?["reason"] as? String == "stop" && record?["request_id"] as? String == "w1",
+                  "written=\(written) \(String(describing: quit)) replied=\(replied) code=\(String(describing: code)) took=\(took) \(String(describing: record))\n\(daemon.text.suffix(300))")
+        let answer = HostContractLab.lastJSONLine(save.text)
+        log.check("DW2 the save's caller gets its real answer before the socket closes: applied, never \"the result is unknown\"",
+                  saveCode == 0 && answer?["ok"] as? Bool == true && answer?["state"] == nil && !save.text.contains("unknown")
+                  && HostDiscover.reply()["keep_awake"] as? Bool == false,
+                  "code=\(String(describing: saveCode)) \(save.text.suffix(400))")
+        try? KeychainHelper.delete(key: KeychainHelper.keepAwakeEnabledKey)
     }
 
     /// Connections that arrive while an in-place restart reaches its exec:

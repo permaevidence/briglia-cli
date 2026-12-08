@@ -20,8 +20,12 @@ enum HostDiscover {
             "config_root": StoragePaths.configRoot.path,
         ]
         let phones: HostStored<[String]>
+        // One provider decision for the whole reply.
+        var provider: HostStored<ProviderProfiles.Profile>?
         if let store = settings.value {
-            switch HostStoredState.provider(store) {
+            let decided = HostStoredState.provider(store)
+            provider = decided
+            switch decided {
             case .value: out["provider_configured"] = true
             case .absent: out["provider_configured"] = false
             case .notKnown: out["provider_configured"] = notKnown
@@ -42,7 +46,7 @@ enum HostDiscover {
             "registry": HostStoredState.json(HostStoredState.registryPresent(), absent: false),
             "supervisor": HostStoredState.json(HostStoredState.supervisorRunning(), absent: false),
         ] as [String: Any]
-        out["display"] = HostStoredState.display(settings: settings, phones: phones)
+        out["display"] = HostStoredState.display(settings: settings, phones: phones, provider: provider)
         out["email"] = HostStoredState.email(settings)
         return out
     }

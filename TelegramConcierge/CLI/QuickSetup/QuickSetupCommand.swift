@@ -58,13 +58,25 @@ final class QuickSetupRouter: @unchecked Sendable {
 
     /// A used or unknown one-time menu link (plan §35.5): a plain page, never
     /// an empty body a browser would offer to download. Same 404 status.
-    static var usedLinkPage: Response { Response(status: 404, headers: [("Content-Type", "text/html; charset=utf-8")], body: Data("""
+    /// Under the Briglia app (host contract) the way back is the app, not a
+    /// Terminal command.
+    static var usedLinkPage: Response { usedLinkPage(hostedApp: HostContext.isHosted) }
+
+    static func usedLinkPage(hostedApp: Bool) -> Response {
+        let english = hostedApp
+            ? "This menu link was already used. Use the Briglia menu tab that is already open, or open the settings again from the Briglia app."
+            : "This menu link was already used. Use the Briglia menu tab that is already open, or run <code>briglia menu</code> again."
+        let italian = hostedApp
+            ? "Questo link del menu è già stato usato. Usa la scheda del menu di Briglia già aperta, oppure riapri le impostazioni dall\u{2019}app Briglia."
+            : "Questo link del menu è già stato usato. Usa la scheda del menu di Briglia già aperta, oppure esegui di nuovo <code>briglia menu</code>."
+        return Response(status: 404, headers: [("Content-Type", "text/html; charset=utf-8")], body: Data("""
         <!doctype html><html><head><meta charset="utf-8"><title>Briglia</title></head><body>
-        <p>This menu link was already used. Use the Briglia menu tab that is already open, or run <code>briglia menu</code> again.</p>
-        <p lang="it">Questo link del menu è già stato usato. Usa la scheda del menu di Briglia già aperta, oppure esegui di nuovo <code>briglia menu</code>.</p>
+        <p>\(english)</p>
+        <p lang="it">\(italian)</p>
         </body></html>
 
-        """.utf8)) }
+        """.utf8))
+    }
 
     /// Fresh-Mac gate F5: the live-menu hand-off moves the open page from the
     /// menu's server to the assistant's, on another loopback port. Browsers

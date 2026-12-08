@@ -721,6 +721,21 @@
 
   function finishView() {
     var mac = S.platform !== 'linux';
+    // Started by the Briglia app: Briglia already runs, there is nothing to
+    // start and no Terminal window to keep. Close, or back to the settings.
+    if (hostedApp()) {
+      return [
+        h('div', { class: 'celebrate' }, [svg(CHECK, { width: '3' })]),
+        h('h1', { text: T('Everything’s ready!', 'È tutto pronto!') }),
+        h('p', { class: 'lead', text: T('Briglia is running, started by the Briglia app. You can close this page.', 'Briglia è in funzione, avviato dall’app Briglia. Puoi chiudere questa pagina.') }),
+        h('p', { class: 'small', text: T('To change anything later, open the settings from the Briglia app.', 'Per cambiare qualcosa in futuro, apri le impostazioni dall’app Briglia.') }),
+        notice('finish'),
+        h('div', { class: 'actions' }, [
+          h('button', { class: 'btn primary', type: 'button', onclick: function () { finish('quit'); } }, [T('Close', 'Chiudi')]),
+          h('button', { class: 'btn ghost', type: 'button', onclick: backToDashboard }, [T('See all settings', 'Vedi tutte le impostazioni')]),
+        ]),
+      ];
+    }
     return [
       h('div', { class: 'celebrate' }, [svg(CHECK, { width: '3' })]),
       h('h1', { text: T('Everything’s ready!', 'È tutto pronto!') }),

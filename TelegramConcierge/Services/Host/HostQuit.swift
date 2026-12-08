@@ -30,7 +30,8 @@ import Darwin
 ///     writes the intent (`HostIntent`), and if that cannot be made durable
 ///     the answer is refused, `intent_write_failed`, with admission open
 ///     again; then the reply, then a running task is stopped, then the
-///     ordinary graceful shutdown with its exit record.
+///     ordinary graceful shutdown with its exit record, in that order
+///     whatever else arrives, inside one deadline counted from here.
 ///
 /// A cancel closes its attempt as refused (`cancelled`) unless that attempt
 /// was accepted; an older cancel changes nothing.
@@ -87,19 +88,41 @@ final class HostQuit {
     /// be followed by the page's Stop; never the other way round).
     private(set) var acceptedStop = false
 
-    // The accepted request owns the shutdown: it starts once that request's
-    // reply is out (bounded), never before. Whatever else wants the process
-    // to end meanwhile (a restart that gives way, a signal) only waits.
+    // The accepted request owns the shutdown. Its order is fixed: the reply
+    // leaves, then a running task is stopped (with its stop on record),
+    // then the graceful shutdown is asked for. Whatever else wants the
+    // process to end meanwhile (a restart that gives way, a signal) changes
+    // nothing in that order. The teardown closes nothing while a reply is
+    // still on its way (`seal`), and from then on no quit is admitted.
     private var openDeliveries = Set<Int>()
     private var lastDelivery = 0
-    private var shutdownAsked = false
+    /// Accepted requests between their reply and the end of their task stop.
+    private var carrying = 0
+    /// The teardown is committed to closing: no quit or Stop is admitted.
+    private(set) var sealed = false
+    /// A signal arrived after a quit was accepted. It only joined.
+    private(set) var joinedBySignal = false
+    /// When the first quit was accepted (system uptime).
+    private(set) var acceptedAt: Double?
     /// How long a reply may take to leave before the shutdown stops waiting
     /// for it.
     static let deliveryLimitSeconds: Double = 5
-    /// How long the graceful shutdown of an accepted quit may take before
-    /// it is forced: longer than the settings writer's own limit, so a save
-    /// that is being written finishes and gets its answer.
-    static let gracefulLimitSeconds: Double = ConversationManager.settingsShutdownLimitSeconds + 6
+    /// How long, from the acceptance, the shutdown waits for a settings
+    /// save that was admitted before it: longer than the longest thing a
+    /// writer waits for itself (the mail poller it replaces: 10 s).
+    static let writerLimitSeconds: Double = 12
+    /// How long a save's answer may take to reach its caller.
+    static let saveReplySeconds: Double = 2
+    /// A save's answer is owed for at most this long from its start.
+    static let saveLimitSeconds: Double = writerLimitSeconds + saveReplySeconds + 1
+    /// The ONE deadline of an accepted quit, counted from its acceptance
+    /// and never moved: after it the shutdown is forced (exit 0 all the
+    /// same). It covers the writer's limit and the save's answer.
+    static let gracefulLimitSeconds: Double = writerLimitSeconds + saveReplySeconds + 2
+
+    /// Until when the shutdown waits for a settings writer after an
+    /// accepted quit (system uptime); nil without one.
+    var writerDeadline: Double? { acceptedAt.map { $0 + Self.writerLimitSeconds } }
 
     /// A quit was accepted in this process: it is closing.
     var accepted: Bool { acceptedAttempt != nil }
@@ -150,6 +173,10 @@ final class HostQuit {
         surface.closeAdmission()
         acceptedAttempt = requestID
         acceptedStop = stop
+        if acceptedAt == nil {
+            acceptedAt = ProcessInfo.processInfo.systemUptime
+            Self.deadlineHandler?()
+        }
         HostExitPlan.set(reason: stop ? .stop : .handover, requestID: requestID, intentCounter: counter)
         resumeAcceptanceWaiters()
         return nil
@@ -192,6 +219,10 @@ final class HostQuit {
         case alreadyStopping
         /// The intent could not be written: nothing is closed by this press.
         case notRecorded
+        /// The process is already closing its page and socket for another
+        /// reason (a hand-over, a signal): this press is not admitted and
+        /// nothing is written.
+        case closing
     }
 
     /// Stop in the browser menu under a host: row 7 as a confirmed stop,
@@ -202,6 +233,7 @@ final class HostQuit {
     /// again after the page said it stops.
     func stopPill(on surface: Surface) -> PillOutcome {
         if accepted, acceptedStop { return .alreadyStopping }
+        if sealed { return .closing }
         return accept(requestID: "pill-" + HostContext.newInstanceID(), stop: true, on: surface) == nil ? .recorded : .notRecorded
     }
 
@@ -211,15 +243,21 @@ final class HostQuit {
         acceptedAttempt = nil
         acceptedStop = false
         openDeliveries.removeAll()
-        shutdownAsked = false
+        carrying = 0
+        sealed = false
+        joinedBySignal = false
+        acceptedAt = nil
         HostExitPlan.reset()
     }
 
     // MARK: The shutdown's owner
 
-    /// An accepted request's reply is on its way. Until `endDelivery` (or
-    /// the limit) the shutdown does not start.
+    /// A reply is on its way (an accepted request's, the page's answer to
+    /// Stop, a settings save's result). Until `endDelivery` (or the limit)
+    /// the teardown closes neither the page's server nor the socket. Once
+    /// the teardown is sealed nothing is registered any more (0).
     func beginDelivery(limitSeconds: Double = HostQuit.deliveryLimitSeconds) -> Int {
+        guard !sealed else { return 0 }
         lastDelivery += 1
         let id = lastDelivery
         openDeliveries.insert(id)
@@ -230,22 +268,27 @@ final class HostQuit {
         return id
     }
 
-    func endDelivery(_ id: Int) {
-        guard openDeliveries.remove(id) != nil else { return }
-        if openDeliveries.isEmpty, shutdownAsked { Self.requestShutdown() }
-    }
+    func endDelivery(_ id: Int) { openDeliveries.remove(id) }
 
-    /// The graceful shutdown is wanted (the accepted request after its
-    /// reply; a signal that arrives while a quit is accepted): now when no
-    /// accepted reply is still on its way, else as soon as the last one is
-    /// out.
-    func askShutdown() {
-        shutdownAsked = true
-        if openDeliveries.isEmpty { Self.requestShutdown() }
+    /// A signal while a quit is accepted: on record, and nothing else. The
+    /// accepted request carries its own order through (reply, task stop,
+    /// shutdown) and its one deadline bounds it.
+    func signalJoined() { joinedBySignal = true }
+
+    /// The teardown's step before it closes the page's server and the
+    /// socket: every registered reply is out (each bounded by its own
+    /// limit) and every accepted request is past its task stop. In the same
+    /// step the teardown is sealed: a quit or Stop that arrives later is
+    /// not admitted, it sees its connection end.
+    func seal() async {
+        while !(openDeliveries.isEmpty && carrying == 0) {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        sealed = true
     }
 
     var deliveriesOpenForTesting: Int { openDeliveries.count }
-    var shutdownAskedForTesting: Bool { shutdownAsked }
+    var carryingForTesting: Int { carrying }
 
     // MARK: The socket requests
 
@@ -264,6 +307,10 @@ final class HostQuit {
         let seq = number.int64Value
         var reply: [String: Any] = ["attempt": attempt, "seq": seq]
         if let ref { reply["ref"] = ref }
+
+        // The teardown is already closing connections: a quit is not
+        // admitted any more (nothing decided, nothing kept, no reply).
+        if sealed, type == "quit" { return }
 
         if type == "quit_cancel" {
             reply["type"] = "quit_cancel_result"
@@ -292,13 +339,15 @@ final class HostQuit {
         }
     }
 
-    /// Row 7 after the decision, owned by the accepted request: its reply
-    /// leaves first (`delivery` returns when it is out, or gave up), then a
-    /// running task is stopped as `/stop` stops it, then the graceful
-    /// shutdown is asked for. The delivery is registered in this same step,
-    /// so nothing can start the shutdown ahead of the reply.
+    /// Row 7 after the decision, owned by the accepted request, in this
+    /// order and no other: its reply leaves (`delivery` returns when it is
+    /// out, or gave up), then a running task is stopped as `/stop` stops it
+    /// (its stop is on record before anything ends), then the graceful
+    /// shutdown is asked for. Registered in the step of the decision, so
+    /// nothing gets ahead of the reply; a signal meanwhile only joins.
     func carryOut(manager: ConversationManager, delivery: @escaping @MainActor () async -> Void) {
         let token = beginDelivery()
+        carrying += 1
         Task { @MainActor in
             await delivery()
             self.endDelivery(token)
@@ -306,9 +355,14 @@ final class HostQuit {
                 await manager.stopActiveExecution(notify: ConversationManager.appChannelAddress)
                 manager.endSwitchSensitive()
             }
-            self.askShutdown()
+            self.carrying -= 1
+            if self.carrying == 0 { Self.requestShutdown() }
         }
     }
+
+    /// Arms the one deadline of an accepted quit (installed by the chat or
+    /// daemon session; called once, when the first quit is accepted).
+    nonisolated(unsafe) static var deadlineHandler: (@MainActor () -> Void)?
 
     /// The process's graceful shutdown (the one a SIGTERM takes), installed
     /// by the chat or daemon session.

@@ -73,6 +73,24 @@ enum HostContractUnits {
                   && TerminalSession.leaseFailureReason(contention, pairingLabel: false, probe: .unknown("x")) == .startFailed)
         log.check("HU13 the label a released pairing step left behind is no pairing in progress",
                   TerminalSession.leaseFailureReason(contention, pairingLabel: true, probe: .free) == .startFailed)
+        // Without a host the label alone decides the exit, whatever the
+        // lock looks like a moment later (the released CLI's rule); under a
+        // host the exit code follows the record.
+        let probes: [UnleasedInstances.LockProbe] = [.held, .free, .unknown("x")]
+        log.check("HU20 without a host, a start that fails on the pairing label always ends 75 with the pairing line; any other label ends 1 with the other instance's message",
+                  probes.allSatisfy { probe in
+                      let wait = TerminalSession.leaseEnd(contention, pairingLabel: true, probe: probe, hosted: false)
+                      let other = TerminalSession.leaseEnd(contention, pairingLabel: false, probe: probe, hosted: false)
+                      return wait.code == 75 && wait.line == "· Briglia stays off while the menu connects Telegram; it starts when that step is finished."
+                          && other.code == 1 && other.line == "✖ \(contention)"
+                  }
+                  && TerminalSession.leaseEnd(storage, pairingLabel: true, probe: .held, hosted: false).code == 75)
+        log.check("HU21 under a host the exit code and the record agree: 75 only with `pairing_wait`",
+                  TerminalSession.leaseEnd(contention, pairingLabel: true, probe: .held, hosted: true) == TerminalSession.LeaseEnd(code: 75, line: TerminalSession.pairingWaitLine, reason: .pairingWait, detail: nil)
+                  && TerminalSession.leaseEnd(contention, pairingLabel: true, probe: .free, hosted: true).code == 1
+                  && TerminalSession.leaseEnd(contention, pairingLabel: true, probe: .free, hosted: true).reason == .startFailed
+                  && TerminalSession.leaseEnd(storage, pairingLabel: true, probe: .held, hosted: true) == TerminalSession.LeaseEnd(code: 1, line: "✖ \(storage)", reason: .startFailed, detail: "instance lock")
+                  && TerminalSession.leaseEnd(contention, pairingLabel: false, probe: .held, hosted: true).reason == .leaseHeld)
         log.check("HU14 doctor's setup-mode hint names the Briglia app under a host, in English and Italian, and is what it was without one",
                   Doctor.readinessHint("no provider", running: .setup, hosted: true).contains("open the Briglia app")
                   && Doctor.readinessHint("no provider", running: .starting, hosted: true).contains("apri l\u{2019}app Briglia")
@@ -107,6 +125,50 @@ enum HostContractUnits {
                   script.contains("if (hostedApp()) act('finish', { what: 'stop' }, 'power'); else finish('stop');")
                   && script.contains("var powerNotice = notice('power');")
                   && script.contains("function hostedApp() { return !!S && S.run_mode === 'app'; }"))
+        // The two pages that still named the Terminal under the app.
+        let used = String(decoding: QuickSetupRouter.usedLinkPage(hostedApp: true).body, as: UTF8.self)
+        let usedPlain = String(decoding: QuickSetupRouter.usedLinkPage(hostedApp: false).body, as: UTF8.self)
+        HostContext.setForTesting(HostContractLab.hostedState())
+        let usedUnderHost = String(decoding: QuickSetupRouter.usedLinkPage.body, as: UTF8.self)
+        HostContext.setForTesting(nil)
+        let usedWithoutHost = String(decoding: QuickSetupRouter.usedLinkPage.body, as: UTF8.self)
+        log.check("HU22 a used menu link under the app sends the user back to the Briglia app, in English and Italian, with no Terminal command; without the app the page is what it was",
+                  QuickSetupRouter.usedLinkPage(hostedApp: true).status == 404 && usedUnderHost == used && usedWithoutHost == usedPlain
+                  && used.contains("This menu link was already used. Use the Briglia menu tab that is already open, or open the settings again from the Briglia app.")
+                  && used.contains("Questo link del menu è già stato usato. Usa la scheda del menu di Briglia già aperta, oppure riapri le impostazioni dall\u{2019}app Briglia.")
+                  && !used.contains("briglia menu")
+                  && usedPlain.contains("or run <code>briglia menu</code> again.") && usedPlain.contains("oppure esegui di nuovo <code>briglia menu</code>."),
+                  used)
+        var hostedFinish = ""
+        if let from = script.range(of: "function finishView() {"),
+           let open = script.range(of: "if (hostedApp()) {", range: from.upperBound..<script.endIndex),
+           let close = script.range(of: "\n    }\n", range: open.upperBound..<script.endIndex) {
+            hostedFinish = String(script[open.lowerBound..<close.upperBound])
+        }
+        log.check("HU23 the guided setup's last screen under the app offers Close and the settings: no Start, no Terminal window to keep open (English and Italian)",
+                  hostedFinish.contains("Briglia is running, started by the Briglia app. You can close this page.")
+                  && hostedFinish.contains("Briglia è in funzione, avviato dall’app Briglia. Puoi chiudere questa pagina.")
+                  && hostedFinish.contains("To change anything later, open the settings from the Briglia app.")
+                  && hostedFinish.contains("Per cambiare qualcosa in futuro, apri le impostazioni dall’app Briglia.")
+                  && hostedFinish.contains("finish('quit')") && hostedFinish.contains("backToDashboard")
+                  && !hostedFinish.contains("finish('start')") && !hostedFinish.contains("Terminal") && !hostedFinish.contains("briglia menu"),
+                  hostedFinish)
+        // The app socket's listener: both flags, or no listener.
+        StoragePaths.ensureRoots()
+        let scratch = StoragePaths.dataRoot.appendingPathComponent("flags-\(getpid()).sock").path
+        AppChatSocketServer.failListenerFlagsForTesting = true
+        let refused = AppChatSocketServer.makeListener(path: scratch)
+        AppChatSocketServer.failListenerFlagsForTesting = false
+        let noName = !FileManager.default.fileExists(atPath: scratch)
+        let made = AppChatSocketServer.makeListener(path: scratch)
+        var flagsSet = false
+        if let made {
+            flagsSet = fcntl(made, F_GETFL) & O_NONBLOCK != 0 && fcntl(made, F_GETFD) & FD_CLOEXEC != 0
+            close(made)
+        }
+        unlink(scratch)
+        log.check("HU24 the app socket's listener is non-blocking and close-on-exec before it gets its name; when a flag cannot be set there is no listener and no socket file",
+                  refused == nil && noName && made != nil && flagsSet)
     }
 
     private static func lastPath(_ log: HostCheckLog) {
@@ -322,69 +384,121 @@ enum HostContractQuit {
         unlink(HostFiles.exit.path)
     }
 
-    /// The accepted request owns the shutdown: nothing starts it before the
-    /// request's reply is out.
+    /// The teardown closes nothing while a reply is owed, is sealed from
+    /// then on, and an accepted quit has one deadline. (The order of an
+    /// accepted request itself, with a real manager: the socket group.)
     @MainActor
     private static func ownership(_ log: HostCheckLog) async {
-        let (quit, _) = fresh()
+        var (quit, fake) = fresh()
         var asked = 0
         let previous = HostQuit.shutdownHandler
         HostQuit.shutdownHandler = { asked += 1 }
         defer { HostQuit.shutdownHandler = previous }
+        var armed = 0
+        let previousDeadline = HostQuit.deadlineHandler
+        HostQuit.deadlineHandler = { armed += 1 }
+        defer { HostQuit.deadlineHandler = previousDeadline }
 
+        final class Flag: @unchecked Sendable { var done = false }
+        var sealedFlag = Flag()
+        func sealInBackground() -> Flag {
+            let flag = Flag()
+            Task { @MainActor in await HostQuit.shared.seal(); flag.done = true }
+            return flag
+        }
         let first = quit.beginDelivery(limitSeconds: 30)
-        quit.askShutdown()
-        log.check("QO1 a shutdown asked for while an accepted reply is still on its way does not start (a signal, a second owner)",
-                  asked == 0 && quit.deliveriesOpenForTesting == 1)
         let second = quit.beginDelivery(limitSeconds: 30)
+        sealedFlag = sealInBackground()
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        log.check("QO1 the teardown's seal waits while a reply is still on its way: nothing is closed and nothing is sealed",
+                  !sealedFlag.done && !quit.sealed && quit.deliveriesOpenForTesting == 2)
         quit.endDelivery(first)
-        log.check("QO2 it waits for every reply that is on its way", asked == 0)
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        log.check("QO2 it waits for every reply that is owed", !sealedFlag.done && !quit.sealed)
         quit.endDelivery(second)
-        log.check("QO3 it starts when the last reply is out", asked == 1)
-        quit.endDelivery(second)
-        log.check("QO4 a delivery ends once", asked == 1)
+        let passed = await HostContractLab.waitUntilAsync(2) { sealedFlag.done }
+        log.check("QO3 when the last one is out the teardown goes on, sealed", passed && quit.sealed)
+        log.check("QO4 once sealed no reply is registered any more, and the end of a delivery starts no shutdown by itself",
+                  quit.beginDelivery(limitSeconds: 30) == 0 && quit.deliveriesOpenForTesting == 0 && asked == 0)
 
-        quit.resetForTesting()
-        asked = 0
+        (quit, fake) = fresh()
         _ = quit.beginDelivery(limitSeconds: 0.2)
-        quit.askShutdown()
-        let bounded = await HostContractLab.waitUntilAsync(3) { asked == 1 }
-        log.check("QO5 a reply that never gets out holds the shutdown only up to its limit", bounded && quit.deliveriesOpenForTesting == 0)
+        sealedFlag = sealInBackground()
+        let bounded = await HostContractLab.waitUntilAsync(3) { sealedFlag.done }
+        log.check("QO5 a reply that never gets out holds the teardown only up to its limit", bounded && quit.deliveriesOpenForTesting == 0)
 
-        quit.resetForTesting()
+        // Sealed: a Stop in the page is not admitted, and writes nothing.
+        (quit, fake) = fresh()
+        seed("running", counter: 7, id: "op")
+        _ = quit.quit(fake.request("h5", 80, stop: false), on: fake.surface)
+        await quit.seal()
+        let late = quit.stopPill(on: fake.surface)
+        log.check("QO6 a Stop in the page after the teardown sealed (a hand-over is closing the process) is not admitted: nothing is written, the intent and the plan stay",
+                  late == .closing && fake.writes.isEmpty && intent()?.desired == "running" && intent()?.counter == 7 && !quit.acceptedStop)
+        (quit, fake) = fresh()
+        seed("running", counter: 7, id: "op")
+        _ = quit.quit(fake.request("s5", 81, confirmed: true), on: fake.surface)
+        await quit.seal()
+        log.check("QO6b after a stop was accepted the same late press is told it is stopping", quit.stopPill(on: fake.surface) == .alreadyStopping)
+
+        // A signal while a quit is accepted joins it and starts nothing.
+        (quit, fake) = fresh()
+        seed("running", counter: 7, id: "op")
         asked = 0
-        _ = quit.beginDelivery(limitSeconds: 0.2)
-        _ = await HostContractLab.waitUntilAsync(1) { quit.deliveriesOpenForTesting == 0 }
-        try? await Task.sleep(nanoseconds: 100_000_000)
-        log.check("QO6 the end of a delivery alone starts nothing: the shutdown is asked for by the accepted request", asked == 0)
+        armed = 0
+        log.check("QO7 no quit accepted: no deadline, no writer limit", quit.acceptedAt == nil && quit.writerDeadline == nil && armed == 0)
+        let before = ProcessInfo.processInfo.systemUptime
+        _ = quit.quit(fake.request("h6", 82, stop: false), on: fake.surface)
+        quit.signalJoined()
+        log.check("QO8 a signal after an accepted quit only joins it: on record, and no shutdown is started by it",
+                  quit.joinedBySignal && asked == 0)
+        let over = quit.stopPill(on: fake.surface)
+        let at = quit.acceptedAt ?? 0
+        log.check("QO9 the accepted quit's deadline is armed once, at the first acceptance, and a second acceptance (the page's Stop over a hand-over) does not arm it again or move the writer's limit",
+                  over == .recorded && armed == 1 && at >= before && at <= ProcessInfo.processInfo.systemUptime
+                  && quit.writerDeadline == at + HostQuit.writerLimitSeconds)
         quit.resetForTesting()
 
-        // The graceful bound of an accepted quit covers the settings
-        // writer's own limit.
-        log.check("QO7 the accepted quit's graceful bound is longer than the settings writer's limit",
-                  HostQuit.gracefulLimitSeconds > ConversationManager.settingsShutdownLimitSeconds + 1)
+        // The numbers: the writer's limit covers the longest thing a
+        // settings writer waits for (10 s), and the one deadline covers the
+        // writer's limit and the save's answer.
+        log.check("QO10 the writer's limit after an accepted quit is longer than the 10 s a writer can wait itself, and the quit's one deadline covers it and the save's answer",
+                  HostQuit.writerLimitSeconds > 10 + 1 && HostQuit.saveLimitSeconds > HostQuit.writerLimitSeconds + HostQuit.saveReplySeconds
+                  && HostQuit.gracefulLimitSeconds == 16 && HostQuit.gracefulLimitSeconds > HostQuit.writerLimitSeconds + HostQuit.saveReplySeconds)
         var graceful = 0, forced = 0
-        var coordinator = ShutdownSignalCoordinator(graceNanoseconds: 100_000_000,
-                                                    settle: { try? await Task.sleep(nanoseconds: 400_000_000) },
-                                                    gracefulExit: { graceful += 1 }, forceExit: { forced += 1 })
-        coordinator.requestGraceful(graceNanoseconds: 2_000_000_000)
+        func coordinator(settleMilliseconds: UInt64) -> ShutdownSignalCoordinator {
+            graceful = 0; forced = 0
+            return ShutdownSignalCoordinator(graceNanoseconds: 100_000_000,
+                                             settle: { try? await Task.sleep(nanoseconds: settleMilliseconds * 1_000_000) },
+                                             gracefulExit: { graceful += 1 }, forceExit: { forced += 1 })
+        }
+        var shutdown = coordinator(settleMilliseconds: 400)
+        shutdown.armAbsoluteDeadline(2_000_000_000)
+        shutdown.requestGraceful()
         _ = await HostContractLab.waitUntilAsync(3) { graceful + forced > 0 }
-        log.check("QO8 with that bound a settling longer than a signal's grace ends gracefully, not forced", graceful == 1 && forced == 0, "\(graceful) \(forced)")
-        graceful = 0; forced = 0
-        coordinator = ShutdownSignalCoordinator(graceNanoseconds: 100_000_000,
-                                                settle: { try? await Task.sleep(nanoseconds: 400_000_000) },
-                                                gracefulExit: { graceful += 1 }, forceExit: { forced += 1 })
-        coordinator.request()
-        coordinator.requestGraceful(graceNanoseconds: 2_000_000_000)
+        log.check("QO11 inside the quit's deadline a settling longer than a signal's grace ends gracefully, not forced", graceful == 1 && forced == 0, "\(graceful) \(forced)")
+        shutdown = coordinator(settleMilliseconds: 400)
+        shutdown.request()
+        shutdown.armAbsoluteDeadline(2_000_000_000)
+        shutdown.requestGraceful()
         _ = await HostContractLab.waitUntilAsync(3) { graceful + forced > 0 }
-        log.check("QO9 an accepted quit behind a signal lengthens the bound and never forces", graceful == 1 && forced == 0, "\(graceful) \(forced)")
-        graceful = 0; forced = 0
-        coordinator = ShutdownSignalCoordinator(graceNanoseconds: 100_000_000,
-                                                settle: { try? await Task.sleep(nanoseconds: 400_000_000) },
-                                                gracefulExit: { graceful += 1 }, forceExit: { forced += 1 })
-        coordinator.request()
+        log.check("QO12 a quit accepted behind a signal replaces the signal's short grace with its own deadline and never forces", graceful == 1 && forced == 0, "\(graceful) \(forced)")
+        shutdown = coordinator(settleMilliseconds: 3_000)
+        shutdown.armAbsoluteDeadline(300_000_000)
+        shutdown.requestGraceful()
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        shutdown.armAbsoluteDeadline(5_000_000_000)      // a later arrival: must move nothing
+        shutdown.requestGraceful()
+        let start = ProcessInfo.processInfo.systemUptime
+        _ = await HostContractLab.waitUntilAsync(2) { graceful + forced > 0 }
+        log.check("QO13 the quit's deadline is absolute: armed once, nothing that arrives later moves it, and at its end the shutdown is forced",
+                  graceful == 0 && forced == 1 && ProcessInfo.processInfo.systemUptime - start < 1.0, "\(graceful) \(forced)")
+        shutdown = coordinator(settleMilliseconds: 400)
+        shutdown.request()
         _ = await HostContractLab.waitUntilAsync(3) { graceful + forced > 0 }
-        log.check("QO10 without an accepted quit a signal's own grace is what it was (forced after it)", graceful == 0 && forced == 1, "\(graceful) \(forced)")
+        log.check("QO14 without an accepted quit a signal's own grace is what it was (forced after it)", graceful == 0 && forced == 1, "\(graceful) \(forced)")
+        // (Let the settles of the coordinators above run out.)
+        try? await Task.sleep(nanoseconds: 100_000_000)
     }
 
     @MainActor

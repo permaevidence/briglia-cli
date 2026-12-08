@@ -111,22 +111,19 @@ final class TerminalSession {
             switch attempt {
             case .success(let acquired): lease = acquired
             case .failure(let conflict):
-                // One look at the lock decides what this start says, how it
-                // exits and what a host is told (the label in the lock file
-                // outlives its writer, so the label alone decides nothing).
-                let probe = UnleasedInstances.probe(StoragePaths.dataRoot)
-                let reason = Self.leaseFailureReason(conflict, pairingLabel: InstanceLease.holderLabel() == "menu-pairing", probe: probe)
-                // The offline menu's Telegram pairing step keeps Briglia off
-                // while it is open (plan B.9): a temporary condition, exit 75
-                // (the supervisor retries without counting a failure).
-                if reason == .pairingWait {
-                    print("· Briglia stays off while the menu connects Telegram; it starts when that step is finished.")
-                    HostExitRecord.write(reason)
+                // The lease did not come within the grace. What holds it now
+                // decides: a holder that left in the meantime is no holder
+                // (the free lease is taken), the rest ends this start.
+                switch await Self.settleLeaseFailure(conflict, label: label, hosted: HostContext.isAdopted) {
+                case .acquired(let acquired): lease = acquired
+                case .ended(let end):
+                    print(end.line)
+                    HostExitRecord.write(end.reason, detail: end.detail)
+                    // The pairing wait is a temporary condition, exit 75
+                    // (the supervisor retries without counting a failure).
+                    guard end.code == 75 else { throw ExitCode(end.code) }
                     throw ExitCode(75)
                 }
-                print("✖ \(conflict)")
-                HostExitRecord.write(reason, detail: conflict.storage ? "instance lock" : nil)
-                throw ExitCode(1)
             }
         }
         Self.leaseForSignalHandler = lease
@@ -233,6 +230,66 @@ final class TerminalSession {
                                                probe: UnleasedInstances.LockProbe = UnleasedInstances.probe(StoragePaths.dataRoot)) -> HostExitRecord.Reason {
         guard !conflict.storage, probe == .held else { return .startFailed }
         return pairingLabel ? .pairingWait : .leaseHeld
+    }
+
+    /// How a start that did not get the lease ends: its exit code, the line
+    /// it prints, and what a host is told.
+    struct LeaseEnd: Equatable {
+        let code: Int32
+        let line: String
+        let reason: HostExitRecord.Reason
+        let detail: String?
+    }
+
+    enum LeaseSettlement {
+        case acquired(InstanceLease)
+        case ended(LeaseEnd)
+    }
+
+    /// The line of a start that waits for the menu's Telegram pairing step.
+    nonisolated static let pairingWaitLine = "· Briglia stays off while the menu connects Telegram; it starts when that step is finished."
+    /// A lease found free after the failed acquisition is tried again this
+    /// many times, each for at most this long.
+    nonisolated static let leaseRetryRounds = 3
+    nonisolated static let leaseRetrySeconds: Double = 1
+
+    /// The end of a start without the lease. Without a host the label in the
+    /// lock file alone decides, as it always has: the menu's pairing step is
+    /// a temporary wait (exit 75), anything else is the other instance's
+    /// message and exit 1. Under a host the exit code follows what the host
+    /// is told, so the two never disagree (the label outlives its writer;
+    /// a lock that is not held is no pairing wait for a host).
+    nonisolated static func leaseEnd(_ conflict: InstanceLease.LeaseError, pairingLabel: Bool,
+                                     probe: UnleasedInstances.LockProbe, hosted: Bool) -> LeaseEnd {
+        let reason = leaseFailureReason(conflict, pairingLabel: pairingLabel, probe: probe)
+        if hosted ? reason == .pairingWait : pairingLabel {
+            return LeaseEnd(code: 75, line: pairingWaitLine, reason: reason, detail: nil)
+        }
+        return LeaseEnd(code: 1, line: "✖ \(conflict)", reason: reason, detail: conflict.storage ? "instance lock" : nil)
+    }
+
+    /// After the final acquisition failed: read the holder's label, look at
+    /// the lock once, and when the lock is free (the holder left between the
+    /// acquisition and this look) take the lease instead of ending the
+    /// start. Bounded; a lease that is held again ends the start on what
+    /// holds it then.
+    static func settleLeaseFailure(_ first: InstanceLease.LeaseError, label: String, hosted: Bool) async -> LeaseSettlement {
+        var conflict = first
+        var round = 0
+        while true {
+            LeaseStepSeam.reached("failed")
+            let pairingLabel = InstanceLease.holderLabel() == "menu-pairing"
+            let probe = UnleasedInstances.probe(StoragePaths.dataRoot)
+            guard !conflict.storage, probe == .free, round < leaseRetryRounds else {
+                return .ended(leaseEnd(conflict, pairingLabel: pairingLabel, probe: probe, hosted: hosted))
+            }
+            round += 1
+            LeaseStepSeam.reached("probed")
+            switch await InstanceLease.acquire(label: label, waitSeconds: leaseRetrySeconds) {
+            case .success(let acquired): return .acquired(acquired)
+            case .failure(let again): conflict = again
+            }
+        }
     }
 
     /// The daemon's log form of a status: without a trailing
@@ -606,11 +663,7 @@ final class TerminalSession {
         let settingsOwner = manager
         let shutdown = ShutdownSignalCoordinator(settle: {
             print("\nShutting down… (press Ctrl-C again to force exit)")
-            // No new settings commit; one already past its first durable
-            // write finishes (plan B.4b shutdown rule).
-            await settingsOwner.settleSettingsForShutdown()
-            await BrowserSettingsHost.stopShared()
-            await MenuHost.stopShared()
+            await TerminalSession.settleBeforeClosing(settingsOwner)
         }, gracefulExit: {
             AppChatSocketServer.shared.stop()
             TerminalSession.shutdownChildProcesses()
@@ -630,15 +683,17 @@ final class TerminalSession {
             // time, the quit itself holds); a forced signal exit is 130.
             exit(HostExitPlan.closing ? 0 : 130)
         })
-        // An accepted `quit` (host contract) takes the same graceful path.
-        HostQuit.shutdownHandler = { shutdown.requestGraceful(graceNanoseconds: UInt64(HostQuit.gracefulLimitSeconds * 1_000_000_000)) }
+        // An accepted `quit` (host contract) takes the same graceful path,
+        // inside its one deadline, armed when it is accepted.
+        HostQuit.shutdownHandler = { shutdown.requestGraceful() }
+        HostQuit.deadlineHandler = { shutdown.armAbsoluteDeadline(UInt64(HostQuit.gracefulLimitSeconds * 1_000_000_000)) }
         for sig in [SIGINT, SIGTERM] {
             signal(sig, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
             source.setEventHandler {
                 Task { @MainActor in
                     switch Self.signalAction(quitAccepted: HostExitPlan.closing) {
-                    case .joinAcceptedQuit: HostQuit.shared.askShutdown()
+                    case .joinAcceptedQuit: HostQuit.shared.signalJoined()
                     case .request: shutdown.request()
                     }
                 }
@@ -648,12 +703,27 @@ final class TerminalSession {
         }
     }
 
+    /// What a graceful shutdown settles before it closes anything, in this
+    /// order: no new settings commit, and one already past its first
+    /// durable write finishes (plan B.4b shutdown rule; after an accepted
+    /// quit it gets the time a writer takes, counted from the acceptance);
+    /// then every reply that is owed is out (an accepted quit's, the page's
+    /// answer to Stop, a save's result) and from there no quit is admitted;
+    /// only then the page servers close. The socket closes after this.
+    static func settleBeforeClosing(_ manager: ConversationManager) async {
+        await manager.settleSettingsForShutdown(orUntil: { HostQuit.shared.writerDeadline })
+        await HostQuit.shared.seal()
+        await BrowserSettingsHost.stopShared()
+        await MenuHost.stopShared()
+    }
+
     enum SignalAction: Equatable { case request, joinAcceptedQuit }
 
     /// What SIGINT or SIGTERM does. After an accepted quit (host contract)
     /// the shutdown belongs to that request: a signal then only joins it.
-    /// It is not the second press that forces, and it never starts the
-    /// shutdown ahead of the accepted request's reply.
+    /// It is not the second press that forces, it starts nothing (the
+    /// request's own order holds: reply, task stop, shutdown), and it does
+    /// not move the request's deadline.
     nonisolated static func signalAction(quitAccepted: Bool) -> SignalAction {
         quitAccepted ? .joinAcceptedQuit : .request
     }
@@ -753,6 +823,8 @@ final class ShutdownSignalCoordinator {
     private let graceNanoseconds: UInt64
     private var requested = false
     private var finished = false
+    /// An accepted quit armed its deadline: the only one from then on.
+    private var absolute = false
     private var deadline: Task<Void, Never>?
 
     init(graceNanoseconds: UInt64 = 5_000_000_000,
@@ -761,13 +833,17 @@ final class ShutdownSignalCoordinator {
         self.graceNanoseconds = graceNanoseconds
         self.settle = settle; self.gracefulExit = gracefulExit; self.forceExit = forceExit
     }
-    func request() { request(grace: graceNanoseconds) }
 
-    private func request(grace: UInt64) {
+    /// A signal: the first starts the graceful shutdown, the second forces.
+    func request() {
         guard !finished else { return }
         if requested { force(); return }
+        start()
+    }
+
+    private func start() {
         requested = true
-        armDeadline(grace)
+        if !absolute { armDeadline(graceNanoseconds) }
         Task {
             await settle()
             guard !finished else { return }
@@ -783,23 +859,45 @@ final class ShutdownSignalCoordinator {
         }
     }
 
+    /// The one deadline of an accepted `quit`, counted from its acceptance:
+    /// it replaces a signal's shorter one (the settling it bounds includes
+    /// a settings save that is being written) and is armed once. Nothing
+    /// that arrives later moves it.
+    func armAbsoluteDeadline(_ grace: UInt64) {
+        guard !finished, !absolute else { return }
+        absolute = true
+        armDeadline(grace)
+    }
+
     /// The graceful request of an accepted `quit`: never the second press
-    /// that forces (a shutdown already on its way just goes on). Its bound
-    /// can be longer than a signal's: the settling it waits for includes a
-    /// settings save that is being written.
-    func requestGraceful(graceNanoseconds grace: UInt64? = nil) {
-        guard !finished else { return }
-        if requested {
-            // Already on its way (a signal came first): the accepted quit
-            // only lengthens the bound, counted from now.
-            if let grace, grace > graceNanoseconds { armDeadline(grace) }
-            return
-        }
-        request(grace: grace ?? graceNanoseconds)
+    /// that forces (a shutdown already on its way just goes on), and it
+    /// arms nothing when the quit's deadline is running.
+    func requestGraceful() {
+        guard !finished, !requested else { return }
+        start()
     }
     private func force() {
         guard !finished else { return }
         finished = true; deadline?.cancel(); deadline = nil
         forceExit()
+    }
+
+    var deadlineIsAbsoluteForTesting: Bool { absolute }
+}
+
+/// Selftest seam (dev builds only): the steps of a start that did not get
+/// the lease, held one at a time. With `BRIGLIA_TEST_LEASE_STEPS=<folder>`
+/// each step, the first time it is reached, leaves `<folder>/<step>` and
+/// waits (at most 20 s) for `<folder>/<step>.go`.
+enum LeaseStepSeam {
+    static let key = "BRIGLIA_TEST_LEASE_STEPS"
+
+    static func reached(_ step: String) {
+        guard adaCLIVersion.hasSuffix("-dev"), let folder = ProcessInfo.processInfo.environment[key], !folder.isEmpty else { return }
+        let mark = folder + "/" + step
+        guard !FileManager.default.fileExists(atPath: mark) else { return }
+        try? PrivateStorage.writeAtomically(Data(), to: URL(fileURLWithPath: mark), mode: 0o600)
+        let deadline = ProcessInfo.processInfo.systemUptime + 20
+        while !FileManager.default.fileExists(atPath: mark + ".go"), ProcessInfo.processInfo.systemUptime < deadline { usleep(20_000) }
     }
 }

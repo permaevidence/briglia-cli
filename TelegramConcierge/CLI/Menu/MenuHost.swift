@@ -27,23 +27,33 @@ final class MenuHost {
     static let busyAnswer: [String: Any] = ["ok": false, "error": ["code": "agent_busy",
         "message": "Briglia is busy with a message right now. Try again when it has answered."] as [String: Any]]
 
-    /// The page's Stop under a host, decided when it is pressed: true once
-    /// the stop is recorded (the durable intent, a new generation per
+    /// The page's Stop under a host, decided when it is pressed: `stopping`
+    /// once the stop is recorded (the durable intent, a new generation per
     /// press, also over a hand-over accepted before) or a stop was already
-    /// accepted; false when it could not be recorded, and then nothing is
-    /// closed by this press. A press that records the stop owns its page's
-    /// answer: the shutdown waits until `delivered` says the page has it.
+    /// accepted; otherwise it was not recorded, and nothing is closed by
+    /// this press. Every press that is told `stopping` is owed its page's
+    /// answer: the teardown does not close the page's server until
+    /// `delivered` says the page has it (bounded).
     static func hostedStopDecision(_ manager: ConversationManager,
                                    delivered: @escaping @MainActor @Sendable () async -> Void = { await MenuHost.stopAnswerDelivered() })
-        -> @MainActor @Sendable () -> Bool {
+        -> @MainActor @Sendable () -> MenuLive.HostedStop {
         { [weak manager] in
-            guard let manager else { return false }
+            guard let manager else { return .notSaved }
             switch HostQuit.shared.stopPill(on: .live(manager)) {
-            case .notRecorded: return false
-            case .alreadyStopping: return true
+            case .notRecorded: return .notSaved
+            case .closing: return .closing
+            case .alreadyStopping:
+                // The stop is another request's; this page's answer is
+                // owed all the same.
+                let token = HostQuit.shared.beginDelivery()
+                Task { @MainActor in
+                    await delivered()
+                    HostQuit.shared.endDelivery(token)
+                }
+                return .stopping
             case .recorded:
                 HostQuit.shared.carryOut(manager: manager, delivery: delivered)
-                return true
+                return .stopping
             }
         }
     }

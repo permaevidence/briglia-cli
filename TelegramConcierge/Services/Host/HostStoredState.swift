@@ -50,8 +50,10 @@ enum HostStoredState {
         nonEmpty(store, KeychainHelper.telegramBotTokenKey) != nil && nonEmpty(store, KeychainHelper.telegramChatIdKey) != nil
     }
 
-    /// The active provider profile, when it is set up. A store that still
-    /// names a provider only in the form older versions wrote is not known
+    /// The active provider profile, when it is set up, decided from `store`
+    /// alone (the one snapshot the caller read) and the sign-in files; no
+    /// second read of the settings is behind it. A store that still names
+    /// a provider only in the form older versions wrote is not known
     /// (telling needs the migration, which a read does not run).
     static func provider(_ store: [String: String]) -> HostStored<ProviderProfiles.Profile> {
         if let raw = nonEmpty(store, ProviderProfiles.activeProfileKey) {
@@ -68,14 +70,14 @@ enum HostStoredState {
                         configured = try SIWCSelection.configuredOrThrow(SIWCSelection.selectionSnapshot(load: value))
                     } else {
                         let login = try SubscriptionAuthStore().read()
-                        configured = ProviderProfiles.chatgptLoginConfigured(login, value: value)
+                        configured = ProviderProfiles.chatgptLoginConfigured(login, value: value, stored: store)
                     }
                     return configured ? .value(profile) : .absent
                 } catch {
                     return .notKnown
                 }
             }
-            return ProviderProfiles.isConfigured(profile) ? .value(profile) : .absent
+            return ProviderProfiles.keysConfigured(profile, value: { nonEmpty(store, $0) }) ? .value(profile) : .absent
         }
         return nonEmpty(store, KeychainHelper.llmProviderKey) == nil ? .absent : .notKnown
     }
@@ -160,17 +162,20 @@ enum HostStoredState {
 
     /// The read-only block a window shows: the assistant's name, the
     /// provider and model in the menu's words, the bot's handle, the paired
-    /// phones' names. No key or token is in it.
-    static func display(settings: HostStored<[String: String]>, phones: HostStored<[String]>) -> [String: Any] {
+    /// phones' names. No key or token is in it. `decided`: the provider
+    /// decision the caller already made from these settings, so one reply
+    /// never carries two (nil: made here).
+    static func display(settings: HostStored<[String: String]>, phones: HostStored<[String]>,
+                        provider decided: HostStored<ProviderProfiles.Profile>? = nil) -> [String: Any] {
         guard let store = settings.value else {
             return ["assistant_name": notKnown, "provider": notKnown, "model": notKnown, "telegram_bot": notKnown,
                     "phones": json(phones, absent: [String]())]
         }
         var out: [String: Any] = ["assistant_name": AssistantName.current(load: { store[$0] })]
-        switch provider(store) {
+        switch decided ?? provider(store) {
         case .value(let profile):
             out["provider"] = profile.displayName
-            out["model"] = ProviderProfiles.configuredModel(profile).map { modelLabel(profile, $0) } ?? notKnown
+            out["model"] = ProviderProfiles.configuredModel(profile, value: { nonEmpty(store, $0) }).map { modelLabel(profile, $0) } ?? notKnown
         case .absent:
             out["provider"] = NSNull()
             out["model"] = NSNull()

@@ -43,6 +43,10 @@ enum HostContractSocket {
         HostContext.setForTesting(HostContractLab.hostedState(nonce: "nonce-socket", instance: instance))
         await restartInFlight(log, manager: manager, instance: instance, shutdowns: { shutdowns }, restarts: { restarts })
         await pageStopOverlaps(log, manager: manager, instance: instance, shutdowns: { shutdowns }, restarts: { restarts })
+        await signalDuringDelivery(log, manager: manager, shutdowns: { shutdowns })
+        await savesAndTheTeardown(log, manager: manager, instance: instance)
+        await teardownAndLateStop(log, manager: manager, instance: instance)
+        HostQuit.shutdownHandler = { shutdowns += 1 }
         HostQuit.shared.resetForTesting()
         HostContext.setForTesting(nil)
     }
@@ -253,15 +257,19 @@ enum HostContractSocket {
         let unrecorded = decide()
         HostIntent.failWriteForTesting = false
         log.check("QA3a a Stop pressed in the menu that cannot be recorded answers no: not closing, admission open, waiting settings writers untouched",
-                  !unrecorded && !HostQuit.shared.accepted && !manager.admissionPaused && manager.settingsWriterStorage?.gate.admissionClosedReason == nil
+                  unrecorded == .notSaved && !HostQuit.shared.accepted && !manager.admissionPaused && manager.settingsWriterStorage?.gate.admissionClosedReason == nil
                   && HostQuitIntent.desired == "running")
         HostContractQuit.seed("stopped", counter: 3, id: "earlier")
         let pill = decide()
         log.check("QA3 Stop in the menu under a host is decided in the press: the intent first, a new generation over `stopped`, admission closed",
-                  pill && HostQuitIntent.counter == 4 && (HostQuitIntent.id ?? "").hasPrefix("pill-") && manager.admissionPaused
+                  pill == .stopping && HostQuitIntent.counter == 4 && (HostQuitIntent.id ?? "").hasPrefix("pill-") && manager.admissionPaused
                   && manager.settingsWriterStorage?.gate.admissionClosedReason != nil)
-        log.check("QA3b a second press while closing still answers yes and writes nothing more", decide() && HostQuitIntent.counter == 4)
+        let openBefore = HostQuit.shared.deliveriesOpenForTesting
+        let secondPress = decide()
+        log.check("QA3b a second press while closing still answers yes, writes nothing more, and is owed its page's answer too",
+                  secondPress == .stopping && HostQuitIntent.counter == 4 && openBefore == 1 && HostQuit.shared.deliveriesOpenForTesting == 2)
         answer.out = true
+        _ = await HostContractLab.waitUntilAsync(3) { HostQuit.shared.deliveriesOpenForTesting == 0 }
         HostExitPlan.writeFinalRecord()
         let record = HostContractLab.json(HostFiles.exit)
         log.check("QA4 its exit record says stop, with the press's id and the intent generation",
@@ -397,7 +405,7 @@ enum HostContractSocket {
         HostExitPlan.writeFinalRecord()
         let record = HostContractLab.json(HostFiles.exit)
         log.check("QA6 Stop in the page after a hand-over was accepted on the socket: the page's yes has a recorded stop behind it (intent `stopped`, a new generation, the press's id; the exit record says stop with that id)",
-                  moved?["decision"] as? String == "accepted" && before == 6 && pressed && HostQuitIntent.desired == "stopped"
+                  moved?["decision"] as? String == "accepted" && before == 6 && pressed == .stopping && HostQuitIntent.desired == "stopped"
                   && HostQuitIntent.counter == 7 && (HostQuitIntent.id ?? "").hasPrefix("pill-")
                   && record?["reason"] as? String == "stop" && record?["request_id"] as? String == HostQuitIntent.id,
                   "\(String(describing: moved)) \(String(describing: record))")
@@ -435,14 +443,236 @@ enum HostContractSocket {
         let stop = decide()
         gate.release?.resume()
         let gaveWay = await HostContractLab.waitUntilAsync(5) { HostQuit.parkedForTesting > parked }
-        HostQuit.shared.askShutdown()                       // what a SIGTERM does while a quit is accepted
+        HostQuit.shared.signalJoined()                      // what a SIGTERM does while a quit is accepted
         try? await Task.sleep(nanoseconds: 400_000_000)
         log.check("QA7 Stop in the page, then a restart on its way and a signal: the restart gives way without an exec, and neither starts the shutdown while the page's answer is still on its way",
-                  stop && gaveWay && restarts() == 0 && shutdowns() == asked && HostQuit.shared.deliveriesOpenForTesting == 1,
+                  stop == .stopping && gaveWay && restarts() == 0 && shutdowns() == asked && HostQuit.shared.deliveriesOpenForTesting == 1,
                   "gaveWay=\(gaveWay) restarts=\(restarts()) shutdowns=\(shutdowns() - asked)")
         answer.out = true
         let started = await HostContractLab.waitUntilAsync(5) { shutdowns() > asked }
         log.check("QA8 once the page has its answer the shutdown starts", started && restarts() == 0)
+        reset(manager)
+    }
+
+    /// A confirmed Stop during a task, and a signal while its reply is still
+    /// on its way: the order stays reply, task stop (on record), shutdown.
+    @MainActor
+    private static func signalDuringDelivery(_ log: HostCheckLog, manager: ConversationManager, shutdowns: () -> Int) async {
+        reset(manager)
+        try? HostFiles.ensureDirectory()
+        HostContractQuit.seed("running", counter: 6, id: "op")
+        try? StopMarkerStore.replace([])
+        manager.stopEntries.removeAll()
+        let trigger = Message(role: .user, content: "work on this")
+        manager.activeRunId = UUID()
+        manager.activeTurnTriggerMessage = trigger
+        final class Hold { var reached = false; var go: CheckedContinuation<Void, Never>? }
+        let hold = Hold()
+        ConversationManager.stopCutoffInterleaveForTesting = {
+            hold.reached = true
+            await withCheckedContinuation { hold.go = $0 }
+        }
+        defer { ConversationManager.stopCutoffInterleaveForTesting = nil }
+        func onRecord() -> Bool { StopMarkerStore.load().entries.contains { $0.stoppedTurnTriggerId == trigger.id } }
+        final class Answer: @unchecked Sendable { var out = false }
+        let answer = Answer()
+        let decide = MenuHost.hostedStopDecision(manager) { [answer] in
+            while !answer.out { try? await Task.sleep(nanoseconds: 20_000_000) }
+        }
+        let asked = shutdowns()
+        let pressed = decide()                              // a confirmed Stop, a task running
+        HostQuit.shared.signalJoined()                      // SIGTERM while its reply is on its way
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        let quietDuringDelivery = shutdowns() == asked && !hold.reached
+        answer.out = true                                   // the reply is out
+        let atStop = await HostContractLab.waitUntilAsync(5) { hold.reached && hold.go != nil }
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        // The task stop is at its first suspension, its stop not yet on
+        // record: this is where a shutdown started by the signal would end
+        // the process.
+        let quietDuringStop = shutdowns() == asked && !onRecord()
+        log.check("QA9 a confirmed Stop during a task, and a signal while its reply is on its way: the signal starts nothing, neither during the delivery nor while the task stop is under way",
+                  pressed == .stopping && HostQuit.shared.joinedBySignal && quietDuringDelivery && atStop && quietDuringStop,
+                  "delivery=\(quietDuringDelivery) atStop=\(atStop) stop=\(quietDuringStop)")
+        var recordedAtShutdown = false
+        let counting = HostQuit.shutdownHandler
+        HostQuit.shutdownHandler = { recordedAtShutdown = onRecord(); counting?() }
+        hold.go?.resume()
+        let started = await HostContractLab.waitUntilAsync(8) { shutdowns() > asked }
+        HostQuit.shutdownHandler = counting
+        log.check("QA10 the shutdown is asked for only after the task stop: the stopped turn is on record on disk by then (what the next start reads), and the task is over",
+                  started && recordedAtShutdown && manager.activeRunId == nil && HostQuit.shared.carryingForTesting == 0,
+                  "started=\(started) recorded=\(recordedAtShutdown)")
+        try? StopMarkerStore.replace([])
+        manager.stopEntries.removeAll()
+        manager.activeTurnTriggerMessage = nil
+        reset(manager)
+    }
+
+    /// Settings saves and the teardown: a forwarded save's result is owed
+    /// to its caller, and after an accepted quit the production teardown
+    /// waits for a writer longer than a signal's shutdown does.
+    @MainActor
+    private static func savesAndTheTeardown(_ log: HostCheckLog, manager: ConversationManager, instance: String) async {
+        reset(manager)
+        try? HostFiles.ensureDirectory()
+        HostContractQuit.seed("running", counter: 6, id: "op")
+        // A save forwarded on the socket while another writer holds the
+        // gate: its result is owed from the moment it arrives.
+        guard let holder = await manager.settingsWriter.gate.acquire() else { return log.check("QA14 a writer holds the gate", false) }
+        final class Saved: @unchecked Sendable { var reply: [String: Any]?; var done = false }
+        let saved = Saved()
+        let change = PreparedChange(origin: "lab", label: "lab", epoch: 0)
+        let object = (try? change.encoded()).flatMap { try? JSONSerialization.jsonObject(with: $0) } ?? [String: Any]()
+        nonisolated(unsafe) let payload = object
+        Task.detached {
+            let reply = HostContractLab.request(["type": "settings_commit", "change": payload], reply: "settings_result", timeout: 10)
+            saved.reply = reply
+            saved.done = true
+        }
+        let owed = await HostContractLab.waitUntilAsync(5) { HostQuit.shared.deliveriesOpenForTesting == 1 }
+        final class Flag: @unchecked Sendable { var done = false }
+        let seal = Flag()
+        Task { @MainActor in await HostQuit.shared.seal(); seal.done = true }
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        let held = !seal.done && !HostQuit.shared.sealed && !saved.done
+        manager.settingsWriter.gate.release(holder)
+        let finished = await HostContractLab.waitUntilAsync(8) { saved.done && seal.done }
+        log.check("QA14 a settings save forwarded on the socket is owed its result: the teardown does not seal (and so closes no socket) until the result is written to its caller",
+                  owed && held && finished && saved.reply != nil && HostQuit.shared.sealed && HostQuit.shared.deliveriesOpenForTesting == 0,
+                  "owed=\(owed) held=\(held) finished=\(finished) reply=\(String(describing: saved.reply))")
+        manager.settingsWriterStorage?.gate.reopenAdmission()
+        reset(manager)
+
+        // After an accepted quit the production teardown gives a writer the
+        // time a writer takes, counted from the acceptance: still waiting
+        // past the 8 s of a signal's shutdown.
+        HostContractQuit.seed("running", counter: 6, id: "op")
+        guard let writer = await manager.settingsWriter.gate.acquire() else { return log.check("QA15 a writer holds the gate", false) }
+        final class Teardown: @unchecked Sendable { var started = false; var closed = false }
+        let teardown = Teardown()
+        let counting = HostQuit.shutdownHandler
+        HostQuit.shutdownHandler = {
+            guard !teardown.started else { return }
+            teardown.started = true
+            Task { @MainActor in
+                await TerminalSession.settleBeforeClosing(manager)
+                teardown.closed = true
+            }
+        }
+        let stop = await quit("w7", 9500, instance, condition: "confirmed")
+        let acceptedAt = HostQuit.shared.acceptedAt ?? ProcessInfo.processInfo.systemUptime
+        while ProcessInfo.processInfo.systemUptime < acceptedAt + ConversationManager.settingsShutdownLimitSeconds + 0.8 {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        let stillWaiting = teardown.started && !teardown.closed && !HostQuit.shared.sealed
+        manager.settingsWriter.gate.release(writer)
+        let closed = await HostContractLab.waitUntilAsync(3) { teardown.closed }
+        let took = ProcessInfo.processInfo.systemUptime - acceptedAt
+        log.check("QA15 after an accepted quit the production teardown waits for a settings writer past the 8 s of a signal's shutdown (up to the writer's limit, counted from the acceptance), and goes on as soon as the writer is done",
+                  stop?["decision"] as? String == "accepted" && stillWaiting && closed && took < HostQuit.writerLimitSeconds,
+                  "\(String(describing: stop)) waiting=\(stillWaiting) closed=\(closed) took=\(took)")
+        HostQuit.shutdownHandler = counting
+        manager.settingsWriterStorage?.gate.reopenAdmission()
+        reset(manager)
+    }
+
+    /// The production teardown and requests that arrive while it runs: it
+    /// is waiting for a settings writer when Stop is pressed in the real
+    /// page. The page gets its answer before its server closes; after the
+    /// teardown sealed, a quit is not admitted.
+    @MainActor
+    private static func teardownAndLateStop(_ log: HostCheckLog, manager: ConversationManager, instance: String) async {
+        reset(manager)
+        try? HostFiles.ensureDirectory()
+        HostContractQuit.seed("running", counter: 6, id: "op")
+        guard let link = try? await MenuHost.open(manager: manager), let url = URLComponents(string: link), let port = url.port,
+              let token = url.queryItems?.first(where: { $0.name == "t" })?.value else {
+            return log.check("QA11 the live menu opens in the lab", false)
+        }
+        let host = "127.0.0.1:\(port)"
+        let opened = await Task.detached {
+            PageClient.request(port: port, "GET /start?t=\(token) HTTP/1.1\r\nHost: \(host)\r\n\r\n")
+        }.value
+        var cookie = ""
+        if let set = opened?.headers["set-cookie"], let at = set.range(of: "bqs=") {
+            cookie = String(set[at.upperBound...].prefix(while: { $0 != ";" }))
+        }
+        let session = cookie
+        // A settings writer holds the gate (a save that is being written).
+        guard !cookie.isEmpty, let writer = await manager.settingsWriter.gate.acquire() else {
+            await MenuHost.stopShared()
+            return log.check("QA11 the page has its session and a writer holds the gate", false, "\(String(describing: opened?.status))")
+        }
+        // The shutdown, when it is asked for, is the production teardown.
+        final class Teardown: @unchecked Sendable { var started = false; var closed = false }
+        let teardown = Teardown()
+        HostQuit.shutdownHandler = {
+            guard !teardown.started else { return }
+            teardown.started = true
+            Task { @MainActor in
+                await TerminalSession.settleBeforeClosing(manager)
+                teardown.closed = true
+            }
+        }
+        // A hand-over is accepted on the socket and answered; the teardown
+        // starts and waits for the writer.
+        let moved = await quit("m7", 9300, instance, intent: "handover")
+        let waiting = await HostContractLab.waitUntilAsync(5) { teardown.started && manager.settingsWriterStorage?.gate.admissionClosedReason != nil }
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        let heldByWriter = waiting && !teardown.closed && !HostQuit.shared.sealed
+        // Stop in the page, over HTTP as the browser sends it.
+        final class Press: @unchecked Sendable { var reply: PageClient.Reply?; var closedWhenAnswered = true; var done = false }
+        let press = Press()
+        final class PageHold { var reached = false; var go: CheckedContinuation<Void, Never>? }
+        let pageHold = PageHold()
+        MenuWorkflow.afterPerformForTesting = { action in
+            guard action == "finish", !pageHold.reached else { return }
+            pageHold.reached = true
+            await withCheckedContinuation { pageHold.go = $0 }
+        }
+        defer { MenuWorkflow.afterPerformForTesting = nil }
+        let body = "{\"action\":\"finish\",\"what\":\"stop\"}"
+        Task.detached {
+            let reply = PageClient.request(port: port, "POST /api/menu HTTP/1.1\r\nHost: \(host)\r\nOrigin: http://\(host)\r\nContent-Type: application/json\r\nX-Briglia-Quick-Setup: 1\r\nCookie: bqs=\(session)\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)")
+            press.closedWhenAnswered = teardown.closed
+            press.reply = reply
+            press.done = true
+        }
+        // The press is decided (recorded over the hand-over) and its answer
+        // is held on its way out. Only now the writer lets go: nothing but
+        // the owed answer keeps the teardown from closing the page's server.
+        let decided = await HostContractLab.waitUntilAsync(5) {
+            HostQuit.shared.acceptedStop && HostQuit.shared.deliveriesOpenForTesting >= 1 && pageHold.reached && pageHold.go != nil
+        }
+        manager.settingsWriter.gate.release(writer)
+        try? await Task.sleep(nanoseconds: 1_200_000_000)
+        let waitedForAnswer = !teardown.closed && !HostQuit.shared.sealed && !press.done
+        let began = ProcessInfo.processInfo.systemUptime
+        pageHold.go?.resume()
+        MenuWorkflow.afterPerformForTesting = nil
+        let closed = await HostContractLab.waitUntilAsync(12) { teardown.closed && press.done }
+        let took = ProcessInfo.processInfo.systemUptime - began
+        let answer = (press.reply?.body).flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
+        log.check("QA11 the production teardown, waiting for a settings writer after an accepted hand-over, and then Stop in the page: the stop is recorded, and with the writer done the teardown still closes nothing while the page's answer is on its way",
+                  moved?["decision"] as? String == "accepted" && heldByWriter && decided && waitedForAnswer
+                  && HostQuitIntent.desired == "stopped" && (HostQuitIntent.id ?? "").hasPrefix("pill-"),
+                  "moved=\(String(describing: moved)) held=\(heldByWriter) decided=\(decided) waited=\(waitedForAnswer)")
+        log.check("QA12 the page gets its answer (200, ok, closing) while its server is still up; the teardown closes the server only after the page said goodbye (well inside the limit of a reply that never leaves), and is sealed",
+                  closed && press.reply?.status == 200 && answer?["ok"] as? Bool == true
+                  && (answer?["status"] as? [String: Any])?["closing"] as? String == "stop" && !press.closedWhenAnswered
+                  && MenuHost.stopAnswerOut && took < HostQuit.deliveryLimitSeconds - 1 && HostQuit.shared.sealed && HostQuit.shared.deliveriesOpenForTesting == 0,
+                  "closed=\(closed) status=\(String(describing: press.reply?.status)) ok=\(String(describing: answer?["ok"])) closedWhenAnswered=\(press.closedWhenAnswered) out=\(MenuHost.stopAnswerOut) took=\(took)")
+        // Sealed: a quit on the socket is not admitted. No decision, no
+        // reply; the kept attempt is still the hand-over's.
+        let late = await Task.detached {
+            HostContractLab.request(["type": "quit", "attempt": "late", "seq": 9400, "instance_id": instance, "intent": "stop", "condition": "confirmed"],
+                                    reply: "quit_result", timeout: 1.5)
+        }.value
+        log.check("QA13 once the teardown is sealed a quit is not admitted any more: no reply and nothing decided",
+                  late == nil && HostQuit.shared.latest?.attempt == "m7")
+        await MenuHost.stopShared()
+        manager.settingsWriterStorage?.gate.reopenAdmission()
         reset(manager)
     }
 
@@ -466,5 +696,63 @@ enum HostContractSocket {
                   && !LastPath.recordAtStart(environment: ["PATH": "/usr/bin", "BRIGLIA_HOST_NONCE": "n"])
                   && !FileManager.default.fileExists(atPath: HostFiles.lastPath.path))
         HostContext.setForTesting(nil)
+    }
+}
+
+
+/// A browser's request to the live menu, as bytes on a loopback connection.
+enum PageClient {
+    struct Reply: Sendable { var status: Int; var headers: [String: String]; var body: Data }
+
+    static func request(port: Int, _ text: String, timeoutSeconds: Double = 8) -> Reply? {
+        #if canImport(Glibc)
+        let fd = socket(AF_INET, Int32(SOCK_STREAM.rawValue), 0)
+        #else
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        #endif
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = UInt16(port).bigEndian
+        address.sin_addr = in_addr(s_addr: UInt32(0x7F000001).bigEndian)
+        let connected = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+        }
+        guard connected == 0 else { return nil }
+        let bytes = Array(text.utf8)
+        var sent = 0
+        while sent < bytes.count {
+            let n = bytes.withUnsafeBytes { write(fd, $0.baseAddress!.advanced(by: sent), bytes.count - sent) }
+            if n <= 0 { return nil }
+            sent += n
+        }
+        var received = Data()
+        var chunk = [UInt8](repeating: 0, count: 65536)
+        let deadline = ProcessInfo.processInfo.systemUptime + timeoutSeconds
+        func parsed() -> Reply? {
+            guard let split = received.range(of: Data("\r\n\r\n".utf8)),
+                  let head = String(data: received[..<split.lowerBound], encoding: .utf8) else { return nil }
+            let lines = head.components(separatedBy: "\r\n")
+            let status = Int(lines.first?.split(separator: " ").dropFirst().first ?? "0") ?? 0
+            var headers: [String: String] = [:]
+            for line in lines.dropFirst() {
+                if let colon = line.firstIndex(of: ":") {
+                    headers[line[..<colon].lowercased()] = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                }
+            }
+            let body = Data(received[split.upperBound...])
+            if let length = headers["content-length"].flatMap({ Int($0) }), body.count < length { return nil }
+            return Reply(status: status, headers: headers, body: body)
+        }
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            if poll(&descriptor, 1, 200) <= 0 { continue }
+            let n = chunk.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
+            if n <= 0 { break }
+            received.append(contentsOf: chunk[0..<n])
+            if let reply = parsed(), reply.headers["content-length"] != nil { return reply }
+        }
+        return parsed()
     }
 }

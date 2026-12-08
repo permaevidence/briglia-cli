@@ -88,10 +88,8 @@ final class AppChatSocketServer {
         guard let fd = Self.makeListener(path: path) else { return }
         listenerFD = fd
         subscribe(to: manager)
-        // A connection is taken with a lock held (`ExecDescriptors`), so
-        // the listener never blocks inside `accept`.
-        let flags = fcntl(fd, F_GETFL)
-        if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
+        // (The listener is non-blocking and close-on-exec, or there is
+        // none: `makeListener`.)
         if RuntimeSeams.isDev, let raw = ProcessInfo.processInfo.environment[Self.acceptGapKey], let ms = UInt32(raw), ms > 0, ms <= 5_000 {
             Self.acceptGapMicrosecondsForTesting = ms * 1_000
         }
@@ -117,6 +115,8 @@ final class AppChatSocketServer {
     nonisolated(unsafe) static var acceptGapMicrosecondsForTesting: UInt32?
     /// Selftests only: the close-on-exec flag cannot be set.
     nonisolated(unsafe) static var failCloexecForTesting = false
+    /// Selftests only: the listener's flags cannot be set.
+    nonisolated(unsafe) static var failListenerFlagsForTesting = false
 
     /// Close the listener and every client. Used by shutdown and tests; a
     /// crashed process instead relies on the next start()'s stale unlink.
@@ -137,7 +137,7 @@ final class AppChatSocketServer {
         heldWhilePrivate.removeAll()
     }
 
-    private nonisolated static func makeListener(path: String) -> Int32? {
+    nonisolated static func makeListener(path: String) -> Int32? {
         // sockaddr_un caps the path (104/108 bytes). The production path
         // (~/.local/share/briglia/app-chat.sock) is far below it; exotic
         // $XDG_DATA_HOME overrides get a readable refusal, not a crash.
@@ -160,8 +160,19 @@ final class AppChatSocketServer {
             print("[AppChatSocket] ✖ socket() failed (errno \(errno)) — app chat disabled")
             return nil
         }
-        // Not across the in-place restart: the new image binds its own.
-        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+        // Two flags, both checked before the socket gets its name. Not
+        // across the in-place restart: the new image binds its own. And
+        // non-blocking: a connection is taken with a lock held
+        // (`ExecDescriptors`) that the restart needs, so the listener must
+        // never block inside `accept`. Without either there is no app
+        // socket rather than one that can hold a restart or outlive it.
+        let flags = fcntl(fd, F_GETFL)
+        guard !failListenerFlagsForTesting, fcntl(fd, F_SETFD, FD_CLOEXEC) == 0,
+              flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else {
+            print("[AppChatSocket] ✖ the socket's flags could not be set (errno \(errno)) — app chat disabled")
+            close(fd)
+            return nil
+        }
         addr.sun_family = sa_family_t(AF_UNIX)
         withUnsafeMutableBytes(of: &addr.sun_path) { dst in
             pathBytes.withUnsafeBytes { src in
@@ -636,6 +647,11 @@ final class AppChatSocketServer {
                 nack("malformed settings change")
                 return
             }
+            // The save's result is owed to its caller: a shutdown that
+            // comes meanwhile closes this socket only after the result is
+            // written to it (bounded; registered in this step, before the
+            // save can suspend).
+            let owed = HostQuit.shared.beginDelivery(limitSeconds: HostQuit.saveLimitSeconds)
             Task { @MainActor in
                 // Forwarded commits are always classified (D21: the
                 // immediate policy is never taken from a request).
@@ -644,6 +660,8 @@ final class AppChatSocketServer {
                 if let ref { event["ref"] = ref }
                 for (k, v) in result.json { event[k] = v }
                 client.send(event)
+                await client.whenWritten()
+                HostQuit.shared.endDelivery(owed)
             }
 
         case "settings_result":
@@ -892,6 +910,15 @@ final class ClientHandle: @unchecked Sendable {
         let done = DispatchSemaphore(value: 0)
         writeQueue.async { done.signal() }
         _ = done.wait(timeout: .now() + timeout)
+    }
+
+    /// Returns once every event queued so far has been written (or
+    /// failed), without blocking the caller's thread. Unbounded by itself:
+    /// the caller's own limit applies.
+    func whenWritten() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            writeQueue.async { continuation.resume() }
+        }
     }
 
     func send(_ event: [String: Any]) {

@@ -142,6 +142,18 @@ enum HostContractDiscover {
                   display["assistant_name"] as? String == "Nora" && display["provider"] as? String == ProviderProfiles.Profile.openrouter.displayName
                   && display["model"] as? String == HostStoredState.modelLabel(.openrouter, ProviderProfiles.openRouterSetupDefaultModel)
                   && display["telegram_bot"] as? String == "@nora_bot" && display["phones"] as? [String] == ["Matteo's iPhone", "iPad"], "\(display)")
+        // The settings are read once. A second, lenient look that finds
+        // nothing (the file not readable at that moment) changes no answer.
+        KeychainHelper._testLenientReadEmpty = true
+        let once = HostDiscover.reply()
+        let lenientIsEmpty = KeychainHelper.load(key: KeychainHelper.openRouterApiKeyKey) == nil
+        KeychainHelper._testLenientReadEmpty = false
+        let onceDisplay = once["display"] as? [String: Any] ?? [:]
+        log.check("DI6b the provider and its model come from the one snapshot that was read: a lenient second read that finds nothing does not turn a configured provider into absent, and the reply's two fields agree",
+                  lenientIsEmpty && once["provider_configured"] as? Bool == true
+                  && onceDisplay["provider"] as? String == ProviderProfiles.Profile.openrouter.displayName
+                  && onceDisplay["model"] as? String == HostStoredState.modelLabel(.openrouter, ProviderProfiles.openRouterSetupDefaultModel),
+                  "\(String(describing: once["provider_configured"])) \(onceDisplay)")
         let email = o["email"] as? [String: Any] ?? [:]
         log.check("DI7 the email block: the provider, the key's last four characters, the inbox",
                   email["provider"] as? String == "agentmail" && email["agentmail_key_last4"] as? String == "wxyz"
