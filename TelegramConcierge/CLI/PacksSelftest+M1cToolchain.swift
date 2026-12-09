@@ -94,6 +94,17 @@ extension PacksHarness {
                       && !r.lines.contains { $0.contains("installing here") }, "\(r)")
             }
         }
+        // 0.2.76 (follow-up 18, Codex round 1): where no tool packs exist, the
+        // bare command and --packs say so in one sentence; nothing else does.
+        runShort("toolchain status on a platform without packs") {
+            let status = ToolchainCommand.Status.self
+            check("TS2", "toolchain: one sentence for the bare command and --packs where no tool packs exist; a pack, JSON or a platform with packs keep their answers",
+                  status.noPacksSentence(pack: nil, json: false, platform: nil)
+                    && !status.noPacksSentence(pack: "ripgrep", json: false, platform: nil)
+                    && !status.noPacksSentence(pack: nil, json: true, platform: nil)
+                    && !status.noPacksSentence(pack: nil, json: false, platform: .linuxX64)
+                    && !status.noPacksSentence(pack: nil, json: false, platform: .macosArm64))
+        }
         #if os(Linux)
         // 0.2.76 (follow-up 18): the user's `briglia toolchain status` without
         // arguments is the pack view on Linux too (macOS: MO28 in the macapps

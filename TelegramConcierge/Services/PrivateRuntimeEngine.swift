@@ -99,25 +99,31 @@ enum PrivateRuntimeEngine {
     static func startedHere() -> Set<String> { hereLock.lock(); defer { hereLock.unlock() }; return startedInThisImage }
 
     /// A deliberate stop (Ctrl-C, an accepted quit, the end of a chat):
-    /// this image's attempts still in flight are recorded as stopped. Writes
-    /// only when there is such an attempt; waits at most a second for the
-    /// selection lock (a commit in progress), else leaves the record as is.
+    /// this image's attempts still in flight are recorded as stopped. Waits
+    /// at most `lockTimeout` for the selection lock (a commit in progress),
+    /// else leaves the record as it is. Under the lock it reads the file as
+    /// it is now (an attempt may have finished meanwhile; a damaged file is
+    /// left alone) and writes it only when an attempt of ours is still in
+    /// flight, changing only that component.
     static func stopOwnAttempts(lockTimeout: TimeInterval = 1) {
         let mine = startedHere()
         guard !mine.isEmpty, let peek = RuntimeSelectionStore.peek(),
               RuntimeComponent.allCases.contains(where: { c in peek[c].attempts.contains { $0.result == nil && mine.contains($0.attemptId) } }),
-              let lock = try? RuntimeLock.acquire(RuntimePaths.selectionLock, timeout: lockTimeout) else { return }
+              let lock = try? RuntimeLock.acquire(RuntimePaths.selectionLock, timeout: max(0, lockTimeout)) else { return }
         defer { lock.release() }
-        _ = try? RuntimeSelectionStore.update(holding: true) { sel in
-            for c in RuntimeComponent.allCases {
-                var st = sel[c]
-                for i in st.attempts.indices where st.attempts[i].result == nil && mine.contains(st.attempts[i].attemptId) {
-                    st.attempts[i].result = stoppedExit
-                    st.attempts[i].finishedAt = Date()
-                }
-                sel[c] = st
+        guard var sel = try? RuntimeFS.readJSON(RuntimeSelectionFile.self, RuntimePaths.selectionFile) else { return }
+        var changed = false
+        for c in RuntimeComponent.allCases {
+            var st = sel[c]
+            var touched = false
+            for i in st.attempts.indices where st.attempts[i].result == nil && mine.contains(st.attempts[i].attemptId) {
+                st.attempts[i].result = stoppedExit
+                st.attempts[i].finishedAt = Date()
+                touched = true
             }
+            if touched { sel[c] = st; changed = true }
         }
+        if changed { try? RuntimeSelectionStore.save(sel) }
     }
 
     /// Briglia's own interruption, which the automatic throttle does not count.

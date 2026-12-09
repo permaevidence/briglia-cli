@@ -32,6 +32,24 @@ extension BackgroundArchiveHarness {
             check("BK1c /upgrade sent while the startup recovery ends goes on to the update check instead of being refused",
                   checked.contains("Already up to date (0.0.0-test)") && !checked.contains("archiving is in flight"), checked)
         }
+        // A phone's command whose phone lost its authority during the wait
+        // ends there: nothing answered, nothing done (Codex round 1, finding 1).
+        m._svSetStalledConfirm(1)
+        var phoneLines: [[String]?] = []
+        for command in ["/restart", "/upgrade"] {
+            let validity = PhoneRequestValidity()
+            m._baHoldRecovery(seconds: 0.4)
+            Task { try? await Task.sleep(nanoseconds: 100_000_000); validity.revoke() }
+            await m.handleTerminalCommand(command, followUps: nil, validity: validity, deliver: { phoneLines.append($0) })
+        }
+        let stillValid = PhoneRequestValidity()
+        m._baHoldRecovery(seconds: 0.4)
+        var validLines: [String]?
+        await m.handleTerminalCommand("/restart", followUps: nil, validity: stillValid, deliver: { validLines = $0 })
+        m._svSetStalledConfirm(nil)
+        check("BK1d a phone's /restart or /upgrade whose phone lost its authority during the wait ends there; one that kept it goes on",
+              phoneLines.count == 2 && phoneLines.allSatisfy { $0 == [] } && (validLines ?? []).contains { $0.contains("can't persist state") },
+              "\(phoneLines) | \(validLines ?? [])")
         let saved = ConversationManager.startupArchiveWait
         ConversationManager.startupArchiveWait = 1
         m._baHoldRecovery(seconds: 30)

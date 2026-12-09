@@ -467,7 +467,9 @@ final class MacAppSupervisorRun {
                 throw MacAppRefusalRaised(details: ["sha256_expected": sha, "sha256_actual": actual.joined(separator: ","), "url": urls.joined(separator: " ")],
                                           what: "did not match its fingerprint")
             case .failed(let f):
-                try check()   // a cancel that came during the fetch is a cancel, not this failure
+                // A cancel that came during the fetch is a cancel, not this
+                // failure; one the download itself saw keeps its own report.
+                if f.cause != .cancelled { try check() }
                 throw downloadFailure(f)
             }
         }

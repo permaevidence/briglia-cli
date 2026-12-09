@@ -68,7 +68,7 @@ final class TerminalSession {
         // nothing before it, and stays inside that quit's bound.
         await HostQuit.shared.settleBeforeOwnExit()
         Self.shutdownChildProcesses(budgetSeconds: HostExitPlan.cleanupBudget(ordinary: Self.childShutdownBudgetSeconds))
-        PrivateRuntimeEngine.stopOwnAttempts()   // follow-up 14: our own stop is not a failed install
+        PrivateRuntimeEngine.stopOwnAttempts(lockTimeout: HostExitPlan.cleanupBudget(ordinary: 1))   // follow-up 14: our own stop is not a failed install
         await releaseLease()
     }
 
@@ -694,7 +694,7 @@ final class TerminalSession {
             // (After an accepted quit: what is left of its bound, not a
             // wait of its own. Otherwise the budget it always had.)
             TerminalSession.shutdownChildProcesses(budgetSeconds: HostExitPlan.cleanupBudget(ordinary: TerminalSession.childShutdownBudgetSeconds))
-            PrivateRuntimeEngine.stopOwnAttempts()   // follow-up 14: our own stop is not a failed install
+            PrivateRuntimeEngine.stopOwnAttempts(lockTimeout: HostExitPlan.cleanupBudget(ordinary: 1))   // follow-up 14: our own stop is not a failed install
             TerminalSession.releaseLeaseForShutdown()
             // Host contract: why this process ended (an accepted quit's
             // record, else `signal`), flushed before the end.
@@ -706,7 +706,7 @@ final class TerminalSession {
             // Second Ctrl-C: the user wants out now — signals go out
             // immediately either way, only the wait is shortened.
             TerminalSession.shutdownChildProcesses(budgetSeconds: HostExitPlan.cleanupBudget(ordinary: 3))
-            PrivateRuntimeEngine.stopOwnAttempts()   // follow-up 14 (one second at most)
+            PrivateRuntimeEngine.stopOwnAttempts(lockTimeout: HostExitPlan.cleanupBudget(ordinary: 1))   // follow-up 14, within what is left of the bound
             HostExitPlan.writeFinalRecord()
             // An accepted quit promised exit 0 (its settlement ran out of
             // time, the quit itself holds); a forced signal exit is 130.

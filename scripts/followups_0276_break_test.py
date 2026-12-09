@@ -14,7 +14,9 @@ follows the executable name. The archive breaks keep a durability stall or
 the archive refusal in front of every `/restart` and `/upgrade`, so no break
 can restart the process or reach the network.
 
-Breaks marked Linux run only on Linux (their witness is a Linux check).
+A break with a platform runs only there: F12 on Linux (its witness is a
+Linux check), the Mac app breaks on macOS (their selftest runs those checks
+only there).
 
 Usage: python3 scripts/followups_0276_break_test.py [--keep-build DIR] [--only F1,F2] [--verbose] [--dry-anchors]
 """
@@ -38,41 +40,51 @@ MACAPPS_ENV = ["__macapps-selftest", "--only", "browse environment"]
 RUNTIME = ["__private-runtime-selftest", "--only", "own interruptions"]
 PACKS = ["__packs-selftest", "--only", "toolchain status without arguments"]
 PHONE = ["__phone-channel-selftest", "--only", "manager-fallback"]
+PACKS2 = ["__packs-selftest", "--only", "toolchain status on a platform without packs"]
 
 # (id label, failing check prefix, [(file, old, new), ...], selftest args, platform or None)
 BREAKS = [
     ("F1 /upgrade refuses at once again while the startup recovery ends", "BK1a", [(S + "ConversationManager+ControlCommands.swift",
-        "            return\n        }\n        await awaitStartupArchiveRecovery()\n        guard activeRunId == nil, activeProcessingTask == nil else {\n            try? await sendText(\"⏳ A turn is running — send /upgrade again",
+        "            return\n        }\n        guard await awaitStartupArchiveRecovery() else { return }\n        guard activeRunId == nil, activeProcessingTask == nil else {\n            try? await sendText(\"⏳ A turn is running — send /upgrade again",
         "            return\n        }\n        guard activeRunId == nil, activeProcessingTask == nil else {\n            try? await sendText(\"⏳ A turn is running — send /upgrade again")], ARCHIVE, None),
     ("F2 /restart refuses at once again while the startup recovery ends", "BK1a", [(S + "ConversationManager+ControlCommands.swift",
-        "    private func handleRestartCommand() async {\n        await awaitStartupArchiveRecovery()\n",
+        "    private func handleRestartCommand() async {\n        guard await awaitStartupArchiveRecovery() else { return }\n",
         "    private func handleRestartCommand() async {\n")], ARCHIVE, None),
     ("F3 the wait returns before the recovery has ended", "BK1a", [(S + "ConversationManager+ControlCommands.swift",
-        "        while archiveRecoveryTask != nil, Date() < deadline, !Task.isCancelled {",
-        "        while archiveRecoveryTask != nil, Date() < deadline.addingTimeInterval(-3600), !Task.isCancelled {")], ARCHIVE, None),
+        "            if left <= 0 { break }\n", "            if left <= 3_600 { break }\n")], ARCHIVE, None),
     ("F4 the Browse server is started with the default file mask again", "MO63", [(S + "MCPRegistry.swift",
-        "        if server { env[\"BRIGLIA_CHILD_UMASK\"] = \"077\" }\n", "")], MACAPPS_ENV, None),
+        "        if server { env[\"BRIGLIA_CHILD_UMASK\"] = \"077\" }\n", "")], MACAPPS_ENV, "darwin"),
     ("F5 __office-convert's detail is the bare reason again", "MO60", [(S + "ToolPacks/Office/OfficeEngine.swift",
         "                                  detail: installFailedLine(rep, retryAfter: retryAfter),",
-        "                                  detail: \"LibreOffice could not be installed: \\(rep.details[\"reason\"] ?? rep.cause.rawValue)\",")], MACAPPS_STALL, None),
+        "                                  detail: \"LibreOffice could not be installed: \\(rep.details[\"reason\"] ?? rep.cause.rawValue)\",")], MACAPPS_STALL, "darwin"),
     ("F6 the Office line promises a first-use install during a cooldown", "MO61", [(S + "ToolPacks/Office/OfficeStatus.swift",
         "        if let b = MacAppOutcome.blocking(.libreoffice, source: MacAppSource.compiled(.libreoffice)) {",
-        "        if CommandLine.arguments.isEmpty, let b = MacAppOutcome.blocking(.libreoffice, source: MacAppSource.compiled(.libreoffice)) {")], MACAPPS_STALL, None),
+        "        if CommandLine.arguments.isEmpty, let b = MacAppOutcome.blocking(.libreoffice, source: MacAppSource.compiled(.libreoffice)) {")], MACAPPS_STALL, "darwin"),
     ("F7 the installer's check reads only the watcher's flag again", "MO62", [(S + "ToolPacks/MacApps/MacAppSupervisor.swift",
         "        if cancelled || cancelRequested() { throw PackRecipeFailure(step: .download, cause: .cancelled, details: [:]) }",
-        "        if cancelled { throw PackRecipeFailure(step: .download, cause: .cancelled, details: [:]) }")], MACAPPS_STALL, None),
+        "        if cancelled { throw PackRecipeFailure(step: .download, cause: .cancelled, details: [:]) }")], MACAPPS_STALL, "darwin"),
     ("F8 an earlier image's attempt stays in flight (throttled for an hour)", "own interruption: an attempt an earlier image", [(S + "PrivateRuntimeEngine.swift",
         "            } else if st.attempts[i].pid == getpid(), !here.contains(st.attempts[i].attemptId) {",
         "            } else if st.attempts[i].pid == getpid(), !here.contains(st.attempts[i].attemptId), here.isEmpty, !here.isEmpty {")], RUNTIME, None),
     ("F9 the automatic throttle counts Briglia's own stop", "own interruption: after Briglia's own stop", [(S + "PrivateRuntimeEngine.swift",
         "last.result != \"converged\", !stoppedByBriglia(last),", "last.result != \"converged\",")], RUNTIME, None),
     ("F10 a deliberate stop records nothing", "own interruption: a deliberate stop records", [(S + "PrivateRuntimeEngine.swift",
-        "                    st.attempts[i].result = stoppedExit\n", "")], RUNTIME, None),
+        "                st.attempts[i].result = stoppedExit\n", "")], RUNTIME, None),
     ("F11 attempts are not noted as this image's", "own interruption: a deliberate stop records", [(S + "PrivateRuntimeEngine.swift",
         "        noteStartedHere(id)\n", "")], RUNTIME, None),
     ("F12 the bare toolchain status lists the Ubuntu Touch toolchain again (Linux)", "TS1", [(CLI + "ToolchainCommand.swift",
         "            if pack == nil && !packs && !json {\n                try AssistantProfile.requireDefault(AssistantProfile.toolchainMessage)\n",
         "            if pack == nil && !packs && !json {\n                try AssistantProfile.requireDefault(AssistantProfile.toolchainMessage)\n                print(\"Media toolchain:\")\n")], PACKS, "linux"),
+    ("F14 a phone's command goes on after its phone lost its authority during the wait", "BK1d", [(S + "ConversationManager+ControlCommands.swift",
+        "        return Self.commandCapture?.validity?.isValid ?? true\n", "        return true\n")], ARCHIVE, None),
+    ("F15 the stop saves the record although no attempt of ours is in flight any more", "own interruption: an attempt that finished while the stop waited", [(S + "PrivateRuntimeEngine.swift",
+        "        if changed { try? RuntimeSelectionStore.save(sel) }", "        _ = changed; try? RuntimeSelectionStore.save(sel)")], RUNTIME, None),
+    ("F16 the stop writes every component back", "own interruption: the stop writes only the component", [(S + "PrivateRuntimeEngine.swift",
+        "            if touched { sel[c] = st; changed = true }", "            sel[c] = st; if touched { changed = true }")], RUNTIME, None),
+    ("F17 a LibreOffice download that saw the cancel loses its own report", "MO64", [(S + "ToolPacks/MacApps/MacAppSupervisor.swift",
+        "                if f.cause != .cancelled { try check() }", "                try check()")], MACAPPS_STALL, "darwin"),
+    ("F18 JSON on a platform without packs gets the one sentence too", "TS2", [(CLI + "ToolchainCommand.swift",
+        "            pack == nil && !json && platform == nil", "            pack == nil && platform == nil")], PACKS2, None),
     ("F13 the relay list compares addresses as written again", "TF6b", [(CLI + "PhoneCommand.swift",
         "            let entry = health.first { ($0[\"address\"] as? String).map(RelayEndpoint.canonicalText) == key }",
         "            let entry = health.first { ($0[\"address\"] as? String) == address && !key.isEmpty }")], PHONE, None),
@@ -133,7 +145,7 @@ def selftest(binary, workdir, args):
 
 
 def runs_here(platform):
-    return platform is None or (platform == "linux" and sys.platform.startswith("linux"))
+    return platform is None or sys.platform.startswith(platform)
 
 
 def check_anchors():

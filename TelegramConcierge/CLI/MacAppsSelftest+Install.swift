@@ -291,6 +291,25 @@ extension MacAppsHarness {
                       r62?.outcome == .cancelled && s.hits("/chrome-late3.dmg") == 1
                         && FileManager.default.contents(atPath: record62.path) == before62,
                       "\(r62.map(describe) ?? "no result") hits \(s.hits("/chrome-late3.dmg"))")
+                // (Codex round 1, finding 3) A LibreOffice download that saw the
+                // cancel itself keeps its own report (with its URL).
+                let slow = dmg.count / 1024 + 1
+                s.set("/lo-slow.dmg", .init(body: dmg, chunk: 1024, pauseMicros: useconds_t(max(10_000, 4_000_000 / slow))))
+                let src64 = fixtureSource(.libreoffice, server: s, dmg: dmg, paths: ["/lo-slow.dmg"])
+                try writeInstallSeam([src64])
+                let record64 = MacAppOutcome.recordURL(.libreoffice, digest: src64.digest)
+                let before64 = FileManager.default.contents(atPath: record64.path)
+                let done64 = MacAppsResults()
+                Thread.detachNewThread { done64.add(self.installApp(.libreoffice)) }
+                _ = waitFor(30) { s.hits("/lo-slow.dmg") >= 1 }
+                Thread.sleep(forTimeInterval: 0.5)   // well inside the four-second transfer
+                _ = try? PackCancel.request(MacAppInstallRef.ref(.libreoffice))
+                _ = waitFor(60) { done64.all.count == 1 }
+                let r64 = done64.all.first
+                check("MO64", "cancel: a LibreOffice download that saw the cancel itself ends as cancelled with its own report (its URL kept), no cool-down",
+                      r64?.outcome == .cancelled && r64?.report?.cause == .cancelled && r64?.report?.details["url"]?.contains("/lo-slow.dmg") == true
+                        && FileManager.default.contents(atPath: record64.path) == before64,
+                      "\(r64.map(describe) ?? "no result") \(String(describing: r64?.report?.details))")
             }
         }
     }

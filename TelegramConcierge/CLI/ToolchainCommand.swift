@@ -17,7 +17,7 @@ struct ToolchainCommand: AsyncParsableCommand {
     /// a pack argument the older userdata toolchain commands run as before.
     static func runPacks(_ args: [String]) throws {
         guard PackPlatform.current != nil else {
-            print("Tool packs are not available on this platform; `briglia toolchain install|upgrade|remove` without a pack works as before.")
+            print("Tool packs are not available on this platform; `briglia toolchain status|install|upgrade|remove` without a pack works as before.")
             throw ExitCode(PackRun.exitFailure)
         }
         let code = PackToolchainCLI.run(args, table: PackPinTable.compiled, emit: { print(userSpelling($0)) })
@@ -105,7 +105,20 @@ struct ToolchainCommand: AsyncParsableCommand {
         @Flag(name: .long, help: "Show Briglia's tool packs (the same as without it).") var packs = false
         @Flag(name: .long, help: "Tool packs as JSON.") var json = false
 
+        /// 0.2.76 (follow-up 18): the bare command and `--packs` on a
+        /// platform without tool packs say so in one sentence.
+        static func noPacksSentence(pack: String?, json: Bool, platform: PackPlatform?) -> Bool {
+            pack == nil && !json && platform == nil
+        }
+
         func run() throws {
+            if Self.noPacksSentence(pack: pack, json: json, platform: PackPlatform.current) {
+                #if !os(macOS)
+                if !packs { try AssistantProfile.requireDefault(AssistantProfile.toolchainMessage) }
+                #endif
+                print("Tool packs are not available on this platform.")
+                throw ExitCode(PackRun.exitFailure)
+            }
             #if os(macOS)
             // Plan §35.8: the legacy userdata toolchain (poppler-utils,
             // imagemagick) is not how a Mac gets its tools any more.
@@ -128,10 +141,6 @@ struct ToolchainCommand: AsyncParsableCommand {
             // default-assistant check.
             if pack == nil && !packs && !json {
                 try AssistantProfile.requireDefault(AssistantProfile.toolchainMessage)
-                guard PackPlatform.current != nil else {
-                    print("Tool packs are not available on this platform.")
-                    throw ExitCode(PackRun.exitFailure)
-                }
             }
             try ToolchainCommand.runPacks(["status"] + (pack.map { [$0] } ?? []) + (json ? ["--json"] : []))
         }

@@ -213,6 +213,45 @@ final class RuntimeHarness {
         check("own interruption: after Briglia's own stop the automatic attempt is not throttled",
               { if case .converged = stopped { return true }; return false }(), "\(stopped)")
 
+        // Codex round 1, finding 2: the decision is made again under the lock.
+        // An attempt that finished while the stop waited for the lock is left
+        // as it is and nothing is written; a contended lock is waited for only
+        // as long as asked; a write changes only the component concerned.
+        resetRuntime()
+        let racing = PrivateRuntimeEngine.newAttempt(amSpec(), kind: "auto", generation: 0)
+        try seed([racing])
+        let held = try RuntimeLock.acquire(RuntimePaths.selectionLock)
+        let t0 = Date()
+        PrivateRuntimeEngine.stopOwnAttempts(lockTimeout: 0.3)
+        let boundedWait = Date().timeIntervalSince(t0)
+        let untouched = sel()[.agentmail].attempts.first { $0.attemptId == racing.attemptId }?.result == nil
+        let stopper = Thread { PrivateRuntimeEngine.stopOwnAttempts(lockTimeout: 5) }
+        stopper.start()                             // it sees the attempt in flight, then waits for the lock
+        Thread.sleep(forTimeInterval: 0.3)
+        var finished = sel()                        // meanwhile the install finishes (we hold the lock)
+        finished.components["agentmail"]?.attempts[0].result = "converged"
+        try RuntimeSelectionStore.save(finished)
+        let fileBefore = try Data(contentsOf: RuntimePaths.selectionFile)
+        func inode() -> UInt64 { var st = stat(); return stat(RuntimePaths.selectionFile.path, &st) == 0 ? UInt64(st.st_ino) : 0 }
+        let inodeBefore = inode()
+        held.release()
+        Thread.sleep(forTimeInterval: 0.5)
+        let fileAfter = try Data(contentsOf: RuntimePaths.selectionFile)
+        let inodeAfter = inode()
+        check("own interruption: a contended lock is waited for only as long as asked, and nothing is written meanwhile",
+              boundedWait < 1.5 && untouched, "\(boundedWait) s")
+        check("own interruption: an attempt that finished while the stop waited for the lock is not rewritten (the file is not saved again)",
+              fileBefore == fileAfter && inodeBefore == inodeAfter && inodeBefore != 0 && sel()[.agentmail].attempts.first?.result == "converged")
+        resetRuntime()
+        let only = PrivateRuntimeEngine.newAttempt(amSpec(), kind: "auto", generation: 0)
+        try seed([only])
+        PrivateRuntimeEngine.stopOwnAttempts()
+        let written = try Data(contentsOf: RuntimePaths.selectionFile)
+        let keys = ((try? JSONSerialization.jsonObject(with: written)) as? [String: Any])?["components"] as? [String: Any]
+        check("own interruption: the stop writes only the component whose attempt it records",
+              keys.map { Set($0.keys) } == ["agentmail"] && sel()[.agentmail].attempts.first?.result == PrivateRuntimeEngine.stoppedExit,
+              "\(keys.map { Array($0.keys) } ?? [])")
+
         // Nothing in flight: nothing is written (no runtime state appears).
         resetRuntime()
         PrivateRuntimeEngine.stopOwnAttempts()

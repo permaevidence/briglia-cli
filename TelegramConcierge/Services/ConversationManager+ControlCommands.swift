@@ -1591,20 +1591,26 @@ extension ConversationManager {
     /// 0.2.76 (follow-up 3): the archive recovery every start schedules
     /// usually ends within moments of the prompt. A `/restart` or `/upgrade`
     /// sent in that instant waits for it (at most `startupArchiveWait`
-    /// seconds) instead of being refused; a background archive job is never
-    /// waited for (it is refused at once, as before).
+    /// seconds, on the monotonic clock) instead of being refused; a
+    /// background archive job is never waited for (it is refused at once,
+    /// as before). Returns false when it waited and the request came from a
+    /// phone that lost its authority meanwhile: the command then ends there,
+    /// as a phone request whose authority ended does (nothing is answered).
     nonisolated(unsafe) static var startupArchiveWait: TimeInterval = 5
 
-    func awaitStartupArchiveRecovery() async {
-        guard archiveRecoveryTask != nil, !maintenanceActivities.contains(where: { $0.kind == .summarizingHistory }) else { return }
-        let deadline = Date().addingTimeInterval(Self.startupArchiveWait)
-        while archiveRecoveryTask != nil, Date() < deadline, !Task.isCancelled {
-            try? await Task.sleep(nanoseconds: 50_000_000)
+    func awaitStartupArchiveRecovery() async -> Bool {
+        guard archiveRecoveryTask != nil, !maintenanceActivities.contains(where: { $0.kind == .summarizingHistory }) else { return true }
+        let deadline = ProcessInfo.processInfo.systemUptime + Self.startupArchiveWait
+        while archiveRecoveryTask != nil, !Task.isCancelled {
+            let left = deadline - ProcessInfo.processInfo.systemUptime
+            if left <= 0 { break }
+            try? await Task.sleep(nanoseconds: UInt64(min(0.05, left) * 1_000_000_000))
         }
+        return Self.commandCapture?.validity?.isValid ?? true
     }
 
     private func handleRestartCommand() async {
-        await awaitStartupArchiveRecovery()
+        guard await awaitStartupArchiveRecovery() else { return }
         guard activeRunId == nil, activeProcessingTask == nil else {
             try? await sendText("⏳ A turn is running — send /restart again when Briglia is idle (or /stop first).")
             return
@@ -1681,7 +1687,7 @@ extension ConversationManager {
             try? await sendText("Updates are installed for the whole computer from your default assistant — send /upgrade there.")
             return
         }
-        await awaitStartupArchiveRecovery()
+        guard await awaitStartupArchiveRecovery() else { return }
         guard activeRunId == nil, activeProcessingTask == nil else {
             try? await sendText("⏳ A turn is running — send /upgrade again when Briglia is idle (or /stop first).")
             return
