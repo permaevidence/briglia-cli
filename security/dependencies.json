@@ -1193,11 +1193,11 @@
    "id": "runtime:node",
    "name": "node",
    "owner": "briglia-private",
-   "pin": "compiled archive SHA-256 per platform: darwin-arm64=ff6e17d4874b, darwin-x64=977614af0504, linux-arm64=261af2af250d, linux-x64=061ec3e30621",
+   "pin": "compiled archive SHA-256 per platform: darwin-arm64=a729e07b7a04, darwin-x64=584e8ea7a28a, linux-arm64=b6f6681e3560, linux-x64=dde10a3a9dc4",
    "pin_kind": "exact",
    "scope": "runtime-managed",
    "source": "TelegramConcierge/Services/NodeRuntime.swift",
-   "version": "24.22.3",
+   "version": "24.24.0",
    "watch": "node-releases"
   },
   {

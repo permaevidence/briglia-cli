@@ -748,7 +748,7 @@ final class RuntimeHarness {
             case "node":
                 setenv("BRIGLIA_NODE_TEST_ARCHIVE", scratch.appendingPathComponent("no-such-node.tar.gz").path, 1)
                 setenv("BRIGLIA_NODE_TEST_SHA256", String(repeating: "2", count: 64), 1)
-                setenv("BRIGLIA_NODE_TEST_VERSION", "24.22.3", 1)
+                setenv("BRIGLIA_NODE_TEST_VERSION", "24.24.0", 1)
                 if let np = NodeRuntime.runtimePin { _ = await PrivateRuntimeEngine.converge(NodeRuntime.spec(pin: np), trigger: .explicit) }
                 unsetenv("BRIGLIA_NODE_TEST_ARCHIVE"); unsetenv("BRIGLIA_NODE_TEST_SHA256"); unsetenv("BRIGLIA_NODE_TEST_VERSION")
             case "generic update":
@@ -849,7 +849,7 @@ final class RuntimeHarness {
             #endif
         }
         let why = await NodeRuntime.probe(directory: top, version: "99.0.0")
-        let pin = RuntimePin(triple: NodeRuntime.platform, version: "24.22.3", archiveSHA256: String(repeating: "0", count: 64))
+        let pin = RuntimePin(triple: NodeRuntime.platform, version: "24.24.0", archiveSHA256: String(repeating: "0", count: 64))
         let (shared, _) = await NodeRuntime.acceptableShared(pin: pin, candidates: [bin.appendingPathComponent("node").path])
         let runtimeRuns = records()
         check("F11: the private Node's probe and a shared Node's check each ran node and npm (fixture ran)",
@@ -874,10 +874,10 @@ final class RuntimeHarness {
 
     func nodeSelection() async throws {
         resetRuntime()
-        let fx = try nodeFixture("24.22.3")
+        let fx = try nodeFixture("24.24.0")
         setenv("BRIGLIA_NODE_TEST_ARCHIVE", fx.path, 1)
         setenv("BRIGLIA_NODE_TEST_SHA256", fx.sha, 1)
-        setenv("BRIGLIA_NODE_TEST_VERSION", "24.22.3", 1)
+        setenv("BRIGLIA_NODE_TEST_VERSION", "24.24.0", 1)
         // Legacy ~/.local/node (an older Briglia's copy) that must never change.
         let legacy = URL(fileURLWithPath: home + "/.local/node/bin", isDirectory: true)
         try fm.createDirectory(at: legacy, withIntermediateDirectories: true)
@@ -895,8 +895,8 @@ final class RuntimeHarness {
         let older = try sharedNode("22.20.0")
         setenv("BRIGLIA_NODE_TEST_SHARED_DIRS", older + ":" + legacy.path, 1)
         let r2 = await NodeRuntime.select()
-        check("only Nodes older than the pin (22.x, the legacy copy) → private 24.22.3 installed and selected",
-              r2.providerClass == "private-exact" && r2.version == "24.22.3" && receipt(.node)?.verifiedRecord?.version == "24.22.3", "\(r2)")
+        check("only Nodes older than the pin (22.x, the legacy copy) → private 24.24.0 installed and selected",
+              r2.providerClass == "private-exact" && r2.version == "24.24.0" && receipt(.node)?.verifiedRecord?.version == "24.24.0", "\(r2)")
         check("…fallback shims point at the concrete verified runtime/node/v/<name>/bin (never through current)",
               RuntimeFS.readLink(RuntimePaths.fallbackBinDir.appendingPathComponent("node"))
                 == receipt(.node)?.verifiedRecord.map { RuntimePaths.dir(.node).appendingPathComponent($0.directory).appendingPathComponent("bin/node").path })
@@ -931,7 +931,7 @@ final class RuntimeHarness {
             let stale = RuntimePaths.dir(.node).appendingPathComponent(".staging-\(id)", isDirectory: true)
             try RuntimeFS.ensureDir(stale.appendingPathComponent("payload/lib", isDirectory: true))
             try Data("x".utf8).write(to: stale.appendingPathComponent("payload/lib/file"))
-            let pin = RuntimePin(triple: NodeRuntime.platform, version: "24.22.3", archiveSHA256: fx.sha)
+            let pin = RuntimePin(triple: NodeRuntime.platform, version: "24.24.0", archiveSHA256: fx.sha)
             _ = try RuntimeSelectionStore.update { f in
                 var st = f[.node]
                 st.attempts.append(RuntimeAttempt(attemptId: id, kind: "auto", pin: pin, pid: gone.processIdentifier, processStart: nil,
