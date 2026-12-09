@@ -655,10 +655,6 @@ class Interrupted(BaseException):
     pass
 
 
-def _interrupt(signum, _frame):
-    raise Interrupted(f"signal {signum}")
-
-
 # On macOS the default profile's preferences follow the EXECUTABLE NAME, not
 # the XDG roots: a binary named `briglia` would read and write the live
 # assistant's domain. Every selftest therefore runs through a hard link (copy as
@@ -773,8 +769,6 @@ def main():
             print("✖ --in-place needs unmodified sources (commit or stash first):\n" + dirty[:600])
             shutil.rmtree(work, ignore_errors=True)
             return 2
-        for sig in (signal.SIGTERM, signal.SIGHUP):
-            signal.signal(sig, _interrupt)
         tree = ROOT
         scratch = ROOT / ".build"
     else:
@@ -800,8 +794,9 @@ def main():
         for label, check, rel, old, new, command, only in wanted:
             if IN_PLACE:
                 RESTORE_RECORD.write_text(rel, encoding="utf-8")
-            original = mutate(tree, rel, old, new)
+            original = (tree / rel).read_text(encoding="utf-8")
             try:
+                mutate(tree, rel, old, new)   # inside the try: the finally puts the file back whatever happens next
                 binary = private_binary(build(tree, scratch), work)
                 try:
                     r = selftest(binary, work, command, only)

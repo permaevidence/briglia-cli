@@ -392,42 +392,45 @@ def main():
     pre = break_matcher.precondition_lines(ROOT, ["TelegramConcierge/CLI/MacAppsSelftest*.swift"])
     caught = total = 0
     missed = []
-    for m in MUTATIONS:
-        mid, label, witness, group, rel, pairs = m[:6]
-        extra = m[6] if len(m) > 6 else None
-        if chosen and mid not in chosen:
-            continue
-        total += 1
-        path = ROOT / rel
-        original = path.read_text()
-        mutated, err = apply(path, pairs)
-        if err:
-            print(f"✖ {mid} {label}: {err}")
-            missed.append(mid)
-            continue
-        try:
-            path.write_text(mutated)
-            ok, out = build()
-            if not ok:
-                print(f"✖ {mid} {label}: mutated tree does not compile (break not meaningful)\n{out[-800:]}")
+    try:
+        for m in MUTATIONS:
+            mid, label, witness, group, rel, pairs = m[:6]
+            extra = m[6] if len(m) > 6 else None
+            if chosen and mid not in chosen:
+                continue
+            total += 1
+            path = ROOT / rel
+            original = path.read_text()
+            mutated, err = apply(path, pairs)
+            if err:
+                print(f"✖ {mid} {label}: {err}")
                 missed.append(mid)
                 continue
-            verdict = "inconclusive"
-            for _ in range(2):
-                rc, out = selftest(group, extra)
-                verdict = break_matcher.judge(out, rc, witness, pre)
-                if verdict != "inconclusive":
-                    break
-            if verdict in ("assertion", "precondition"):
-                caught += 1
-                line = next((l for l in out.splitlines() if l.startswith(f"✖ {witness} ")), "")
-                print(f"✔ {mid} caught by {witness} ({verdict}): {label} — {line[:120]}", flush=True)
-            else:
-                missed.append(mid)
-                print(f"✖ {mid} {verdict.upper()}: {label} (witness {witness})", flush=True)
-        finally:
-            path.write_text(original)
-    ok, _ = build()
+            try:
+                path.write_text(mutated)
+                ok, out = build()
+                if not ok:
+                    print(f"✖ {mid} {label}: mutated tree does not compile (break not meaningful)\n{out[-800:]}")
+                    missed.append(mid)
+                    continue
+                verdict = "inconclusive"
+                for _ in range(2):
+                    rc, out = selftest(group, extra)
+                    verdict = break_matcher.judge(out, rc, witness, pre)
+                    if verdict != "inconclusive":
+                        break
+                if verdict in ("assertion", "precondition"):
+                    caught += 1
+                    line = next((l for l in out.splitlines() if l.startswith(f"✖ {witness} ")), "")
+                    print(f"✔ {mid} caught by {witness} ({verdict}): {label} — {line[:120]}", flush=True)
+                else:
+                    missed.append(mid)
+                    print(f"✖ {mid} {verdict.upper()}: {label} (witness {witness})", flush=True)
+            finally:
+                path.write_text(original)
+    finally:
+        # Also after an interruption or an error: the restored tree's build replaces a planted one.
+        ok, _ = build()
     print(f"\n{caught}/{total} planted bugs caught; restored tree {'builds' if ok else 'DOES NOT BUILD'}"
           + (f"; missed: {','.join(missed)}" if missed else ""))
     return 0 if caught == total and ok else 1

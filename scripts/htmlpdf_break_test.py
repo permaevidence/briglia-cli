@@ -273,46 +273,49 @@ def main():
     caught = total = 0
     missed = []
     here = "darwin" if sys.platform == "darwin" else "linux"
-    for mid, label, witness, group, rel, pairs, plat in MUTATIONS:
-        if chosen and mid not in chosen:
-            continue
-        if plat not in (ANY, here):
-            print(f"· {mid} skipped here ({plat} only): {label}")
-            continue
-        total += 1
-        path = ROOT / rel
-        original = path.read_text()
-        mutated, err = apply(path, pairs)
-        if err:
-            print(f"✖ {mid} {label}: {err}", flush=True)
-            missed.append(mid)
-            continue
-        try:
-            path.write_text(mutated)
-            ok, out = build()
-            if not ok:
-                print(f"✖ {mid} {label}: mutated tree does not compile (break not meaningful)\n{out[-800:]}")
+    try:
+        for mid, label, witness, group, rel, pairs, plat in MUTATIONS:
+            if chosen and mid not in chosen:
+                continue
+            if plat not in (ANY, here):
+                print(f"· {mid} skipped here ({plat} only): {label}")
+                continue
+            total += 1
+            path = ROOT / rel
+            original = path.read_text()
+            mutated, err = apply(path, pairs)
+            if err:
+                print(f"✖ {mid} {label}: {err}", flush=True)
                 missed.append(mid)
                 continue
-            verdict = "inconclusive"
-            for _ in range(2):
-                rc, out = selftest(group)
-                verdict = break_matcher.judge(out, rc, witness, pre)
-                if verdict != "inconclusive":
-                    break
-            if verdict in ("assertion", "precondition"):
-                caught += 1
-                line = next((l for l in out.splitlines() if l.startswith(f"✖ {witness} ")), "")
-                print(f"✔ {mid} caught by {witness} ({verdict}): {label} — {line[:120]}", flush=True)
-            else:
+            try:
+                path.write_text(mutated)
+                ok, out = build()
+                if not ok:
+                    print(f"✖ {mid} {label}: mutated tree does not compile (break not meaningful)\n{out[-800:]}")
+                    missed.append(mid)
+                    continue
+                verdict = "inconclusive"
+                for _ in range(2):
+                    rc, out = selftest(group)
+                    verdict = break_matcher.judge(out, rc, witness, pre)
+                    if verdict != "inconclusive":
+                        break
+                if verdict in ("assertion", "precondition"):
+                    caught += 1
+                    line = next((l for l in out.splitlines() if l.startswith(f"✖ {witness} ")), "")
+                    print(f"✔ {mid} caught by {witness} ({verdict}): {label} — {line[:120]}", flush=True)
+                else:
+                    missed.append(mid)
+                    print(f"✖ {mid} {verdict.upper()}: {label} (witness {witness})", flush=True)
+            except Exception as e:  # noqa: BLE001 — one broken bug must not skip the restore build
                 missed.append(mid)
-                print(f"✖ {mid} {verdict.upper()}: {label} (witness {witness})", flush=True)
-        except Exception as e:  # noqa: BLE001 — one broken bug must not skip the restore build
-            missed.append(mid)
-            print(f"✖ {mid} ERROR: {label}: {e!r}", flush=True)
-        finally:
-            path.write_text(original)
-    ok, _ = build()        # always runs: every exception above is caught per bug
+                print(f"✖ {mid} ERROR: {label}: {e!r}", flush=True)
+            finally:
+                path.write_text(original)
+    finally:
+        # Also after an interruption or an error: the restored tree's build replaces a planted one.
+        ok, _ = build()
     print(f"\n{caught}/{total} planted bugs caught; restored tree {'builds' if ok else 'DOES NOT BUILD'}"
           + (f"; missed: {','.join(missed)}" if missed else ""))
     return 0 if caught == total and ok else 1

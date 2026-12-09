@@ -180,8 +180,9 @@ def main():
         for label, kind, check, rel, old, new in BREAKS:
             if args.only and label.split()[0] not in args.only.split(","):
                 continue
-            original = mutate(tree, rel, old, new)
+            original = (tree / rel).read_text()
             try:
+                mutate(tree, rel, old, new)   # inside the try: the finally puts the file back whatever happens next
                 binary = build(tree, scratch)
                 r = test(kind, binary, tree, work)
                 failed = [l for l in r.stdout.splitlines() if l.startswith("✖")]

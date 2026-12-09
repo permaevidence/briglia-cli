@@ -160,8 +160,9 @@ def main():
             if args.only and label.split()[0] not in args.only.split(","):
                 continue
             target = ROOT if kind == "lv" else tree
-            original = mutate(target, rel, old, new)
+            original = (target / rel).read_text()
             try:
+                mutate(target, rel, old, new)   # inside the try: the finally puts the file back whatever happens next
                 if kind != "lv":
                     binary = build(tree, scratch)
                 r = test(kind, binary, work)
