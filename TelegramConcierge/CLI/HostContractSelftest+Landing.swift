@@ -553,9 +553,16 @@ enum HostContractLanding {
                 return reply?["landing"] as? String == "not_known" && reply?["landing_reason"] is String
             }
             let line = command("/status")?.joined(separator: "\n") ?? ""
+            let reason = reply?["landing_reason"] as? String ?? ""
+            #if os(macOS)
+            let reasonOK = reason == String(cString: strerror(EACCES))
+            #else
+            // Linux Foundation reports the failed folder creation in its own words, with no POSIX code underneath.
+            let reasonOK = !reason.isEmpty
+            #endif
             log.check("LD15 a folder that can't be entered: not_known with the reason, and /status says so",
-                      failed && reply?["landing_reason"] as? String == String(cString: strerror(EACCES))
-                      && line.contains("can't be used (\(String(cString: strerror(EACCES))))"), "\(String(describing: reply?["landing"])) \(line.suffix(300))")
+                      failed && reasonOK && line.contains("can't be used (\(reason))"),
+                      "\(String(describing: reply?["landing"])) reason \(reason) | " + (line.components(separatedBy: "\n").first { $0.contains("can't be used") } ?? String(line.suffix(300))))
             let noScratch = line.contains("No scratch folder of Briglia's is usable")
             unlink(dataScratch)
             var repaired = ""
