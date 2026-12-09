@@ -496,6 +496,14 @@ def main():
         page.wait_for_selector("#openai-or-add")
         page.wait_for_timeout(1600)
         check("Cancel drops a typed key and its pending check: nothing is saved", not f.keys["openai"])
+        # A pasted key is checked 60 ms after the paste: Cancel at once drops that check too.
+        page.click("#openai-add")
+        page.wait_for_selector("#f-openai")
+        page.evaluate("""t => { const i = document.getElementById('f-openai'); i.value = t;
+            i.dispatchEvent(new Event('input')); i.dispatchEvent(new Event('paste'));
+            [...document.querySelectorAll('button')].find(b => b.textContent === 'Cancel').click(); }""", GOOD["openai"])
+        page.wait_for_timeout(400)
+        check("Cancel right after a paste sends nothing", not f.keys["openai"] and not [c for c in f.calls if c.get("action") == "key" and c.get("kind") == "openai"], f.calls)
         page.click("text=Skip for now")
         page.wait_for_selector("text=AgentMail gives Briglia its own email address")
         shot(page, "12-email")
@@ -1095,8 +1103,10 @@ def main():
         first, second, bad = "srp-FIRST-0123456789", "srp-SECOND-9876543210", "srp-BAD-0123456789"
         # Codex's exact case: edit during the check, old reply arrives last.
         rf, ctx, page, errors, release, wait_held = race_session()
+        check("race: a key being typed can be cancelled", page.is_visible("button:has-text('Cancel')"))
         page.fill("#f-serper", first); page.press("#f-serper", "Enter")
         wait_held(1)
+        check("race: no Cancel while a key is being checked (it could no longer stop the save)", not page.is_visible("button:has-text('Cancel')"))
         page.fill("#f-serper", second)
         check("race: a value edited during a check is sent too", wait_held(2) and sent(rf) == [first, second], sent(rf))
         release(second); page.wait_for_timeout(200)
@@ -1139,6 +1149,107 @@ def main():
         check("race: another field auto-submits while a check runs", wait_held(2) and sent(rf, "openai") == [GOOD["openai"]], rf.calls)
         release(second); release(GOOD["openai"]); page.wait_for_timeout(300)
         check("race: no page errors", not errors, errors)
+        ctx.close()
+        # 0.2.76 #19 (Codex round 1, finding 1): a form left open by "Add a lane" never receives the
+        # OpenRouter key added from Voice & images; the key goes to OpenRouter.
+        rf, ctx, page, errors, release, wait_held = race_session()
+        page.goto(base)
+        page.click("#add-lane")
+        page.click(".lanecard[data-lane=opencode]")
+        page.wait_for_selector("text=Your OpenCode key")
+        page.click("#steps button:has-text('Voice & images')")
+        page.click("#openai-or-add")
+        page.wait_for_selector("#f-ai")
+        page.wait_for_timeout(200)
+        or_form = page.is_visible("text=Your OpenRouter key") and not page.is_visible("text=Your OpenCode key")
+        page.fill("#f-ai", GOOD["openrouter"]); page.press("#f-ai", "Enter")
+        page.wait_for_timeout(600)
+        keyed = [c for c in rf.calls if c.get("action") == "provider_key"]
+        check("media: the OpenRouter key added from Voice & images goes to OpenRouter, never to the OpenCode form left open",
+              or_form and keyed and {c.get("profile") for c in keyed} == {"openrouter"} and rf.providers["openrouter"]["configured"] and rf.active() == "chatgpt", rf.calls)
+        lanes = [c for c in rf.calls if c.get("action") == "lane"]
+        check("media: the lane is opened as a media entry", lanes and lanes[-1] == {"action": "lane", "lane": "openrouter", "purpose": "media"}, lanes)
+        check("media: no page errors", not errors, errors)
+        ctx.close()
+        # (Codex round 2, finding 2) Cancel on a provider key replacement keeps the saved key.
+        rf, ctx, page, errors, release, wait_held = race_session()
+        rf.providers["openrouter"].update({"configured": True, "key": "sk-or…0001", "model": "deepseek/deepseek-v4.1-flash-1017",
+                                           "model_label": "DeepSeek V4.1 Flash 1017"})
+        rf.use("openrouter")
+        page.goto(base)
+        page.click("[data-edit=openrouter]")
+        page.click("button:has-text('Paste a new key')")
+        page.wait_for_selector("#f-ai")
+        page.fill("#f-ai", GOOD["openrouter"])           # typed: its automatic check is 1.2 s away
+        page.click("button:has-text('Cancel')")
+        page.wait_for_timeout(1600)
+        check("cancel: a provider key typed and cancelled before its check is never sent; the saved key stays",
+              not [c for c in rf.calls if c.get("action") == "provider_key"] and rf.providers["openrouter"]["key"] == "sk-or…0001", rf.calls)
+        check("cancel: no page errors", not errors, errors)
+        ctx.close()
+        # The same on the OpenCode Go lane and the Telegram token: Cancel before the check sends nothing.
+        rf, ctx, page, errors, release, wait_held = race_session()
+        rf.keys["openai"] = "sk-…0002"
+        rf.providers["opencode"].update({"configured": True, "key": "sk-oc…0003", "model": "glm-5.3-flash", "model_label": "GLM 5.3 Flash"})
+        page.goto(base)
+        page.click("[data-edit=opencode]")
+        page.click("button:has-text('Paste a new key')")
+        page.wait_for_selector("#f-ai")
+        page.fill("#f-ai", GOOD["opencode"])
+        page.click("button:has-text('Cancel')")
+        page.wait_for_timeout(1600)
+        check("cancel: an OpenCode Go key typed and cancelled is never sent; the saved key stays",
+              not [c for c in rf.calls if c.get("action") == "provider_key"] and rf.providers["opencode"]["key"] == "sk-oc…0003", rf.calls)
+        ctx.close()
+        rf, ctx, page, errors, release, wait_held = race_session()
+        page.goto(base)
+        page.click("#steps button:has-text('Telegram')")
+        page.wait_for_selector("text=Connect a different bot")
+        page.click("text=Connect a different bot")
+        page.wait_for_selector("#f-telegram")
+        page.fill("#f-telegram", GOOD["telegram"])
+        page.click("button:has-text('Cancel')")
+        page.wait_for_timeout(1600)
+        check("cancel: a bot token typed and cancelled is never sent", not [c for c in rf.calls if c.get("action") == "telegram_token"], rf.calls)
+        check("cancel: no page errors (OpenCode Go, Telegram)", not errors, errors)
+        ctx.close()
+
+        # (Codex round 2, finding 1) With nothing in use the step is v0.2.75's, word for word, whether OpenRouter
+        # is the fallback or the planned lane, or ChatGPT is planned.
+        V75_OR = "Covered by your OpenRouter key: Briglia reads web pages (with GPT-6 Luna), understands voice messages and creates images (with Google’s Gemini) with it — no other key needed."
+        V75_OPENAI = "Optional. An OpenAI API key lets Briglia understand your voice messages and create images. Without it, everything else works."
+        for planned, want in ((None, V75_OR), ("openrouter", V75_OR), ("chatgpt", V75_OPENAI)):
+            ff = Fake()
+            ff.name = "Sofia"
+            ff.planned = planned
+            ctx, page, errors = session(ff)
+            page.wait_for_selector("#steps")
+            page.click("#steps button:has-text('Voice & images')")
+            page.wait_for_selector("#f-openai")
+            lead = page.inner_text("p.lead")
+            check("fresh (%s): the Voice & images step is v0.2.75's" % (planned or "fallback OpenRouter"),
+                  ff.lane() == (planned or "openrouter") and ff.active() is None and lead == want
+                  and page.is_visible("text=platform.openai.com/api-keys") and not page.is_visible("#openai-or-add")
+                  and not page.is_visible("text=Working through OpenRouter") and not page.is_visible("button:has-text('Cancel')"), lead)
+            check("fresh (%s): no page errors" % (planned or "fallback OpenRouter"), not errors, errors)
+            ctx.close()
+
+        # (Codex round 2, not for re-review) OpenRouter in use with an OpenAI key saved: the lead names only what
+        # OpenRouter still serves (reading web pages); voice and images follow the OpenAI key.
+        ff = Fake()
+        ff.name = "Sofia"
+        ff.keys["openai"] = "sk-…0004"
+        ff.providers["openrouter"].update({"configured": True, "key": "sk-or…0005", "model": "deepseek/deepseek-v4.1-flash-1017",
+                                           "model_label": "DeepSeek V4.1 Flash 1017"})
+        ff.use("openrouter")
+        ctx, page, errors = session(ff)
+        page.wait_for_selector("#steps")
+        page.click("#steps button:has-text('Voice & images')")
+        page.wait_for_selector("text=Key saved")
+        lead = page.inner_text("p.lead")
+        check("routes: with an OpenAI key saved, the OpenRouter lead names only reading web pages",
+              lead == "Covered by your OpenRouter key: with it Briglia reads web pages (with GPT-6 Luna) — no other key needed.", lead)
+        check("routes: no page errors", not errors, errors)
         ctx.close()
         browser.close()
     server.shutdown()

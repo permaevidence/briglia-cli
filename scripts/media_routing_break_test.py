@@ -12,7 +12,12 @@ Every binary this script runs is a hard link under a private process name
 beside the built one (never `briglia`): on macOS the preferences domain
 follows the executable name.
 
-Usage: python3 scripts/media_routing_break_test.py [--keep-build DIR] [--only M1,M2] [--verbose] [--dry-anchors]
+The menu page's breaks (M20 on) need no build: each is judged by
+scripts/menu_browser_test.py on the scratch copy, run with a Python that
+has Playwright (--browser-python, or BRIGLIA_PLAYWRIGHT_PYTHON). It drives
+a scripted fake server; no Briglia binary runs.
+
+Usage: python3 scripts/media_routing_break_test.py [--keep-build DIR] [--only M1,M2] [--browser-python PY] [--verbose] [--dry-anchors]
 """
 import argparse
 import os
@@ -27,11 +32,16 @@ LINUX_JOBS = ["-j", "2"] if sys.platform.startswith("linux") else []
 S = "TelegramConcierge/Services/"
 CLI = "TelegramConcierge/CLI/"
 MENUDIR = "TelegramConcierge/CLI/Menu/"
+MENUJS = "TelegramConcierge/Resources/QuickSetup/menu.js"
+PAGE_TEST = "scripts/menu_browser_test.py"
 LINK_NAME = "briglia-media-break"
 
 MEDIA = ["__media-routing-selftest"]
 MENU = ["__menu-selftest"]
 CONTROLS = [MEDIA, MENU]
+BROWSER = ["menu-page"]     # judged by the browser test, not a selftest
+CANCEL_OLD = "onclick: function () { cancelEdit(st); } }, [T('Cancel', 'Annulla')]));"
+CANCEL_NEW = "onclick: function () { st.editing = false; render(); } }, [T('Cancel', 'Annulla')]));"
 
 # (id label, failing check prefix, [(file, old, new), ...], selftest args)
 BREAKS = [
@@ -92,6 +102,33 @@ BREAKS = [
     ("M19 the wizard claims OpenRouter images when Gemini keeps them", "wizard: the ChatGPT texts name each route", [(CLI + "SetupWizard.swift",
         '        case .gemini?: image = "image generation: Gemini, with your Google key"',
         '        case .gemini?: image = "image generation: GPT Image 2.5 via OpenRouter"')], MEDIA),
+    # The menu page (Codex rounds 1 and 2).
+    ("M20 a fresh setup's Voice & images step shows the new OpenRouter text again", "fresh (fallback OpenRouter): the Voice & images step is v0.2.75's", [(MENUJS,
+        "steps: null, placeholder: 'sk-…' } : (viaOR() || (S.ai && S.ai.active === 'openrouter')) ? { title:",
+        "steps: null, placeholder: 'sk-…' } : (viaOR() || orMain()) ? { title:")], BROWSER),
+    ("M21 a fresh OpenRouter lane loses v0.2.75's OpenRouter text", "fresh (fallback OpenRouter): the Voice & images step is v0.2.75's", [(MENUJS,
+        " : orLane() ? { title: T('Voice messages & images', 'Messaggi vocali e immagini'),\n      lead: T('Covered by your OpenRouter key: Briglia reads",
+        " : false ? { title: T('Voice messages & images', 'Messaggi vocali e immagini'),\n      lead: T('Covered by your OpenRouter key: Briglia reads")], BROWSER),
+    ("M22 the OpenRouter editor's Cancel only closes the form", "cancel: a provider key typed and cancelled before its check is never sent", [(MENUJS,
+        CANCEL_OLD + "\n    out.push(switchRow());", CANCEL_NEW + "\n    out.push(switchRow());")], BROWSER),
+    ("M23 the OpenCode Go editor's Cancel only closes the form", "cancel: an OpenCode Go key typed and cancelled is never sent", [(MENUJS,
+        CANCEL_OLD + "\n    out.push(openAIInline('opencode'));", CANCEL_NEW + "\n    out.push(openAIInline('opencode'));")], BROWSER),
+    ("M24 the Telegram token's Cancel only closes the form", "cancel: a bot token typed and cancelled is never sent", [(MENUJS,
+        CANCEL_OLD + "\n    out.push(navButtons('telegram'));", CANCEL_NEW + "\n    out.push(navButtons('telegram'));")], BROWSER),
+    ("M25 the lead names voice from the lane instead of the route", "routes: with an OpenAI key saved, the OpenRouter lead names only reading web pages", [(MENUJS,
+        "    if (viaOR()) { en.push('understands voice messages');",
+        "    if (viaOR() || orMain()) { en.push('understands voice messages');")], BROWSER),
+    ("M26 Add an OpenRouter key keeps another lane's editor open", "media: the OpenRouter key added from Voice & images goes to OpenRouter", [(MENUJS,
+        "          edit = { lane: 'openrouter', id: null };\n", "")], BROWSER),
+    ("M27 the media action no longer says it opens the lane for media", "media: the lane is opened as a media entry", [(MENUJS,
+        "act('lane', { lane: 'openrouter', purpose: 'media' })", "act('lane', { lane: 'openrouter' })")], BROWSER),
+    ("M28 the OpenAI form's Cancel only closes the form", "Cancel drops a typed key and its pending check: nothing is saved", [(MENUJS,
+        CANCEL_OLD + "\n    out.push(navButtons(id));", CANCEL_NEW + "\n    out.push(navButtons(id));")], BROWSER),
+    ("M29 a paste's delayed check ignores Cancel", "Cancel right after a paste sends nothing", [(MENUJS,
+        "      setTimeout(function () { if ((st.gen || 0) !== gen) return; st.value = input.value; submit(); }, 60);",
+        "      setTimeout(function () { st.value = input.value; submit(); }, 60);")], BROWSER),
+    ("M30 Cancel shows while a key is being checked", "race: no Cancel while a key is being checked", [(MENUJS,
+        "    if (st.editing && !st.checking && (masked || k.keyless ||", "    if (st.editing && (masked || k.keyless ||")], BROWSER),
 ]
 
 
@@ -148,6 +185,11 @@ def selftest(binary, workdir, args):
         purge_prefs()
 
 
+def page_test(tree, python):
+    """The menu page's browser test on the scratch copy (a fake server; no Briglia binary)."""
+    return run([python, str(tree / PAGE_TEST)], tree, timeout=1800)
+
+
 def check_anchors():
     bad = 0
     for label, _, edits, _ in BREAKS:
@@ -170,29 +212,45 @@ def main():
     ap.add_argument("--only")
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--dry-anchors", action="store_true")
+    ap.add_argument("--browser-python", default=os.environ.get("BRIGLIA_PLAYWRIGHT_PYTHON"),
+                    help="a Python with Playwright, for the menu page's breaks (M20 on)")
     args = ap.parse_args()
     if args.dry_anchors:
         return check_anchors()
+    selected = [b for b in BREAKS if not args.only or b[0].split()[0] in args.only.split(",")]
+    swift = [b for b in selected if b[3] != BROWSER]
+    page = [b for b in selected if b[3] == BROWSER]
+    if page and not args.browser_python:
+        print("✖ the menu page's breaks (M20 on) need --browser-python or BRIGLIA_PLAYWRIGHT_PYTHON: a Python with Playwright")
+        return 2
     work = Path(tempfile.mkdtemp(prefix="briglia-mediabreak-"))
     tree = work / "tree"
     tree.mkdir()
     for name in ("Package.swift", "Package.resolved"):
         shutil.copy2(ROOT / name, tree / name)
     shutil.copytree(ROOT / "TelegramConcierge", tree / "TelegramConcierge")
+    (tree / "scripts").mkdir()
+    shutil.copy2(ROOT / PAGE_TEST, tree / PAGE_TEST)
     scratch = Path(args.keep_build) if args.keep_build else work / "build"
     failures = executed = 0
     try:
-        binary = build(tree, scratch)
-        for control in CONTROLS:
-            r = selftest(binary, work, control)
+        if swift:
+            binary = build(tree, scratch)
+            for control in CONTROLS:
+                r = selftest(binary, work, control)
+                ok = r.returncode == 0
+                print(("✔" if ok else "✖") + f" positive control: the unmodified copy passes {' '.join(control[:1] + control[3:])}", flush=True)
+                if not ok:
+                    print((r.stdout + r.stderr)[-3000:])
+                    return 1
+        if page:
+            r = page_test(tree, args.browser_python)
             ok = r.returncode == 0
-            print(("✔" if ok else "✖") + f" positive control: the unmodified copy passes {' '.join(control[:1] + control[3:])}", flush=True)
+            print(("✔" if ok else "✖") + f" positive control: the unmodified copy passes {PAGE_TEST}", flush=True)
             if not ok:
                 print((r.stdout + r.stderr)[-3000:])
                 return 1
-        for label, prefix, edits, suite in BREAKS:
-            if args.only and label.split()[0] not in args.only.split(","):
-                continue
+        for label, prefix, edits, suite in selected:
             originals = {}
             try:
                 for rel, old, new in edits:
@@ -202,8 +260,11 @@ def main():
                         raise RuntimeError(f"break anchor moved: {label}: {rel}: {old[:80]!r} (found {current.count(old)})")
                     originals.setdefault(rel, current)
                     path.write_text(current.replace(old, new))
-                binary = build(tree, scratch)
-                r = selftest(binary, work, suite)
+                if suite == BROWSER:
+                    r = page_test(tree, args.browser_python)
+                else:
+                    binary = build(tree, scratch)
+                    r = selftest(binary, work, suite)
                 failed = [l for l in r.stdout.splitlines() if l.startswith("✖")]
                 caught = r.returncode != 0 and any(l.startswith(f"✖ {prefix}") for l in failed)
                 print(("✔" if caught else "✖") + f" {label}: '{prefix}' fails"
