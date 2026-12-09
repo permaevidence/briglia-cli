@@ -265,6 +265,10 @@ final class MenuWorkflow {
     /// lane that isn't configured yet. Cleared once a provider is saved or
     /// switched to.
     private(set) var plannedLane: MenuLane?
+    /// The planned lane was opened from the Voice & images step (an
+    /// OpenRouter key for voice and images): saving it never switches the
+    /// AI Briglia thinks with, even when nothing runs yet (0.2.76, follow-up 19).
+    private(set) var plannedForMedia = false
     /// A local server's model list (the page's "Find models").
     /// A server's model listing. `apiKey` is the key it was listed with
     /// (typed on the page or the saved one); it stays here, never on the page.
@@ -465,7 +469,7 @@ final class MenuWorkflow {
     /// Whether saving a lane (added or edited) also makes it the one in use:
     /// it already is, or nothing runs yet and it's allowed to.
     func activatesOnSave(_ lane: MenuLane, isActive: Bool) -> Bool {
-        isActive || (nothingActive && activationBlocked(lane) == nil)
+        isActive || (nothingActive && activationBlocked(lane) == nil && !(plannedForMedia && plannedLane == lane))
     }
 
     /// The reply after saving a lane that didn't become the one in use.
@@ -527,6 +531,24 @@ final class MenuWorkflow {
     /// as the page sees it; 0.2.76, follow-up 19).
     var mediaViaOpenRouter: Bool {
         snapshot.openAIMasked == nil && snapshot.orStore[KeychainHelper.openRouterApiKeyKey] == "set"
+    }
+
+    /// "openrouter" / "openai" / "gemini", or null when nothing serves it.
+    static func routeWord(_ image: MediaRouting.ImageBackend?) -> Any {
+        switch image {
+        case .openRouter?: return "openrouter"
+        case .openAI?: return "openai"
+        case .gemini?: return "gemini"
+        case nil: return NSNull()
+        }
+    }
+
+    static func routeWord(_ ocr: MediaRouting.OCRRoute?) -> Any {
+        switch ocr {
+        case .openRouter?: return "openrouter"
+        case .openAI?: return "openai"
+        case nil: return NSNull()
+        }
     }
 
     /// The OpenAI row counts as done: the key is saved, or (only where the
@@ -856,6 +878,8 @@ final class MenuWorkflow {
         var out: [String: Any] = [
             "lane": lane.rawValue, "active": activeLane?.rawValue ?? NSNull(), "planned": plannedLane?.rawValue ?? NSNull(),
             "ready": isDone(.ai), "openai_required": openAIRequired, "media_via": mediaVia ?? NSNull(), "providers": providers,
+            // The routes images and OCR take now (MediaRouting), for the Voice & images wording.
+            "image_via": Self.routeWord(snapshot.imageVia), "ocr_via": Self.routeWord(snapshot.ocrVia),
             "servers": servers, "active_server": running ?? NSNull(), "max_servers": ProviderServers.maxServers,
             "servers_damaged": snapshot.serversDamaged,
             // Round 4: the "Briglia is using" selector disables the lanes that
@@ -1193,6 +1217,7 @@ final class MenuWorkflow {
             if raw.isEmpty { plannedLane = nil; return (true, nil) }
             guard let chosen = MenuLane(rawValue: raw) else { return (false, L("Unknown choice.", "Scelta sconosciuta.")) }
             plannedLane = chosen == activeLane ? nil : chosen
+            plannedForMedia = str(body, "purpose") == "media" && chosen == .openrouter && plannedLane == .openrouter
             return (true, nil)
 
         case "provider_key":

@@ -86,6 +86,8 @@ struct MenuSnapshot: Equatable {
     /// none has its key: the replies say "images" only when they do go
     /// through OpenRouter.
     var imageVia: MediaRouting.ImageBackend?
+    /// The OCR route now (MediaRouting.ocrRoute), nil when it has no key.
+    var ocrVia: MediaRouting.OCRRoute?
     var emailProvider = "none"
     var agentMailMasked: String?
     var agentMailInbox = ""
@@ -410,6 +412,7 @@ struct MenuEnvironment {
             : (KeylessSearchSwitch.environmentForcesOff ? "environment" : nil)
         s.openAIMasked = masked(KeychainHelper.openAITranscriptionApiKeyKey)
         s.imageVia = MediaRouting.servedImageBackend(stored: store)
+        s.ocrVia = MediaRouting.ocrRoute(stored: store)
         s.emailProvider = EmailCalendarProvider.current.rawValue
         s.agentMailMasked = masked(KeychainHelper.agentMailApiKeyKey)
         s.agentMailInbox = EmailCalendarProvider.agentMailInboxAddress

@@ -72,6 +72,8 @@ extension MenuSelftestContext {
         r = await act(wf, ["action": "key_remove", "kind": "openai"])
         check("or-media (0.2.76): removing it on ChatGPT falls back to the OpenRouter key, voice and images",
               ok(r) && msg(r) == "Key removed. Voice messages and images now go through OpenRouter." && ai(wf)["media_via"] as? String == "openrouter")
+        check("or-media (0.2.76): the page is told the image and OCR routes (OpenRouter here)",
+              ai(wf)["image_via"] as? String == "openrouter" && ai(wf)["ocr_via"] as? String == "openrouter")
         // Images staying on Gemini (a Google key): the replies name voice only.
         w.imageViaOverride = .gemini
         r = await act(wf, ["action": "key", "kind": "openai", "key": w.good["openai"]!])
@@ -79,6 +81,21 @@ extension MenuSelftestContext {
         check("or-media (0.2.76): with images on Gemini the removal reply names voice only",
               ok(r) && msg(r) == "Key removed. Voice messages now go through OpenRouter.", msg(r))
         w.imageViaOverride = nil
+
+
+        // Opened from Voice & images with nothing in use yet: saving the key
+        // never makes OpenRouter the AI Briglia thinks with.
+        let w3 = world()
+        let wf3 = await make(w3)
+        r = await act(wf3, ["action": "lane", "lane": "openrouter", "purpose": "media"])
+        check("or-media (0.2.76): a lane opened from Voice & images is marked so",
+              ok(r) && wf3.plannedForMedia && ai(wf3)["planned"] as? String == "openrouter" && ai(wf3)["active"] is NSNull)
+        r = await act(wf3, ["action": "provider_key", "profile": "openrouter", "key": w3.good["openrouter"]!])
+        check("or-media (0.2.76): saving it with nothing in use does not switch the AI Briglia thinks with",
+              ok(r) && ai(wf3)["active"] is NSNull && w3.snap.activeProfile == nil
+              && msg(r).hasPrefix("Saved. Voice messages and images now go through it."), msg(r))
+        r = await act(wf3, ["action": "lane", "lane": "openrouter"])
+        check("or-media (0.2.76): opening the lane any other way is an ordinary lane setup again", ok(r) && !wf3.plannedForMedia)
 
         // OpenCode Go in use without the OpenAI key: an OpenRouter key never
         // completes the required row (v0.2.75's requirement stands).

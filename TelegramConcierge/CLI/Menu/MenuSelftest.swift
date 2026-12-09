@@ -404,6 +404,8 @@ final class MenuSelftestContext {
             var snap = world.snap
             snap.imageVia = world.imageViaOverride ?? (snap.openAIMasked != nil ? .openAI
                 : (snap.orStore[KeychainHelper.openRouterApiKeyKey] == "set" ? .openRouter : nil))
+            snap.ocrVia = snap.openAIMasked != nil ? .openAI
+                : (snap.orStore[KeychainHelper.openRouterApiKeyKey] == "set" ? .openRouter : nil)
             return snap
         }
         env.toolchainStatus = { world.toolchain() }

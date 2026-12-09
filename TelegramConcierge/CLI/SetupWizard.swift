@@ -611,12 +611,35 @@ struct SetupWizard {
     enum OpenAIStepMode: Equatable { case required, optionalOpenRouterLane, optionalChatGPT(openRouterKey: Bool) }
 
     nonisolated static func openAIStepMode(stored: [String: String]) -> OpenAIStepMode {
-        guard (stored[KeychainHelper.openAITranscriptionApiKeyKey] ?? "").isEmpty else { return .required }
+        guard (stored[KeychainHelper.openAITranscriptionApiKeyKey] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .required }
         if WebSearchBackend.followsOpenRouter(stored: stored) { return .optionalOpenRouterLane }
         if WebSearchBackend.followsSubscription(stored: stored) {
             return .optionalChatGPT(openRouterKey: MediaRouting.servesMedia(stored: stored))
         }
         return .required
+    }
+
+    /// What serves voice, images and OCR on these settings, one line each
+    /// (MediaRouting: the transcription route, the image backend that has
+    /// its key, the OCR route), for the ChatGPT texts of step 2.
+    nonisolated static func mediaRouteLines(stored: [String: String]) -> String {
+        let voice = MediaRouting.transcription(stored: stored).viaOpenRouter
+            ? "voice message transcription: gpt-transcribe via OpenRouter"
+            : (MediaRouting.transcription(stored: stored).key.isEmpty ? "voice message transcription: off" : "voice message transcription: OpenAI")
+        let image: String
+        switch MediaRouting.servedImageBackend(stored: stored) {
+        case .openRouter?: image = "image generation: GPT Image 2.5 via OpenRouter"
+        case .gemini?: image = "image generation: Gemini, with your Google key"
+        case .openAI?: image = "image generation: OpenAI"
+        case nil: image = "image generation: off"
+        }
+        let ocr: String
+        switch MediaRouting.ocrRoute(stored: stored) {
+        case .openRouter?: ocr = "OCR of scanned documents: GPT-6 Luna via OpenRouter"
+        case .openAI?: ocr = "OCR of scanned documents: OpenAI"
+        case nil: ocr = "OCR of scanned documents: off"
+        }
+        return [voice, image, ocr].map { "  • " + $0 }.joined(separator: "\n")
     }
 
     /// The OCR route in the summary (MediaRouting.ocrRoute).
@@ -646,17 +669,16 @@ struct SetupWizard {
                 return
             }
         case .optionalChatGPT(let openRouterKey):
+            let routes = Self.mediaRouteLines(stored: KeychainHelper.loadSnapshot())
             if openRouterKey {
                 print("""
-                With ChatGPT as your main provider, web pages are read with your subscription,
-                and your saved OpenRouter key covers:
-                  • voice message transcription (gpt-transcribe via OpenRouter)
-                  • image generation (GPT Image 2.5 via OpenRouter)
-                  • OCR of scanned documents (GPT-6 Luna via OpenRouter)
+                With ChatGPT as your main provider, web pages are read with your subscription.
+                Without an OpenAI key:
+                \(routes)
                 An OpenAI API key is optional: if you add one, Briglia uses OpenAI for these instead.
                 """)
                 guard WizardIO.askYesNo("Add an OpenAI API key anyway?", default: false) else {
-                    print("  ✔ Voice, images and OCR will go through OpenRouter")
+                    print("  ✔ No OpenAI key: voice, images and OCR as above")
                     return
                 }
             } else {
@@ -664,10 +686,11 @@ struct SetupWizard {
                 With ChatGPT as your main provider, web pages are read with your subscription.
                 Voice message transcription, image generation and OCR are optional. They need
                 an OpenRouter key (add OpenRouter in step 1 without switching to it, or later in
-                briglia menu) or an OpenAI API key.
+                briglia menu) or an OpenAI API key. Without an OpenAI key:
+                \(routes)
                 """)
                 guard WizardIO.askYesNo("Add an OpenAI API key now?", default: false) else {
-                    print("  ✔ No OpenAI key: voice, images and OCR stay off until an OpenRouter or OpenAI key is added")
+                    print("  ✔ No OpenAI key: voice, images and OCR as above")
                     return
                 }
             }

@@ -172,15 +172,24 @@ struct MediaRoutingSelftest: AsyncParsableCommand {
             ]
             for (keys, stored, voice, image, ocr, via, serves) in rows {
                 let snapshot = RouteSnapshot.of(stored: stored, subscription: .absent, switches: SettingsToolSwitches(subagents: true, webSubagent: true))
+                // r:ocr is the stored choice, then whether a keyless "openai" choice follows the OpenRouter key.
+                let ocrField = (stored[KeychainHelper.visionPreprocessorBackendKey] ?? "") + "|"
+                    + String(MediaRouting.openAIKey(stored: stored).isEmpty && serves)
+                // setup-api's media section, read back through the store.
+                try set(stored)
+                let media = await SetupAPICore.status()["media"] as? [String: Any] ?? [:]
                 let ok = MediaRouting.transcription(stored: stored) == voice && MediaRouting.imageBackend(stored: stored) == image
                     && MediaRouting.ocrRoute(stored: stored) == ocr && MediaRouting.voiceAndImagesVia(stored: stored) == via
                     && MediaRouting.servesMedia(stored: stored) == serves
                     && snapshot.fields["r:transcription"] == (voice.viaOpenRouter ? "openrouter" : (voice.key.isEmpty ? "openai-unconfigured" : "openai"))
                     && snapshot.fields["r:image"] == String(describing: image)
+                    && snapshot.fields["r:ocr"] == ocrField
+                    && media["openai_key_optional"] as? Bool == serves && media["via"] as? String == via
+                    && media["image_backend"] as? String == image.rawValue
                 if !ok { failures.append("\(name) / \(keys)") }
             }
         }
-        c.check("matrix: on every lane (ChatGPT both routes, OpenCode Go, a server, LM Studio, the OpenAI Platform, OpenRouter) the keys alone decide voice, images, OCR, the status word and the route snapshot",
+        c.check("matrix: on every lane (ChatGPT both routes, OpenCode Go, a server, LM Studio, the OpenAI Platform, OpenRouter) the keys alone decide voice, images, OCR, the status word, the route snapshot and setup-api's media section",
                 failures.isEmpty, failures.joined(separator: "; "))
 
         // Capability slots filled one at a time (with an OpenRouter key saved).
@@ -504,6 +513,21 @@ struct MediaRoutingSelftest: AsyncParsableCommand {
                 && SetupWizard.openAIStepMode(stored: merged(server, orKey, [WebSearchBackend.secretsSelectionKey: "openrouter"])) == .required
                 && SetupWizard.openAIStepMode(stored: opencode) == .required
                 && SetupWizard.openAIStepMode(stored: merged(chatgpt, openAIKeys)) == .required)
+        let googleVoiceOpenAI = merged(chatgpt, [KeychainHelper.openAITranscriptionApiKeyKey: openAIKey,
+                                                 KeychainHelper.geminiApiKeyKey: geminiKey, KeychainHelper.imageGenerationProviderKey: "gemini"])
+        c.check("doctor: OpenAI voice with images on Gemini is a split line, not \"via OpenAI\"",
+                Doctor.voiceAndImagesLine(stored: googleVoiceOpenAI) == "voice: via OpenAI; images: via Gemini (Google key)",
+                Doctor.voiceAndImagesLine(stored: googleVoiceOpenAI))
+        let blankVoice = merged(chatgpt, [KeychainHelper.openAITranscriptionApiKeyKey: "   "])
+        c.check("doctor and wizard: a whitespace-only voice slot is no OpenAI key",
+                Doctor.openAIKeyLine(stored: blankVoice, pageReading: WebSearchBackend.selection(stored: blankVoice).backend) == .optional
+                && SetupWizard.openAIStepMode(stored: blankVoice) == .optionalChatGPT(openRouterKey: false))
+        let geminiAndOR = merged(chatgpt, orKey, [KeychainHelper.geminiApiKeyKey: geminiKey, KeychainHelper.imageGenerationProviderKey: "gemini"])
+        let onlyGoogle = merged(chatgpt, [KeychainHelper.geminiApiKeyKey: geminiKey, KeychainHelper.imageGenerationProviderKey: "gemini"])
+        c.check("wizard: the ChatGPT texts name each route (Gemini keeps images with a Google key; nothing is off that is served)",
+                SetupWizard.mediaRouteLines(stored: geminiAndOR) == "  • voice message transcription: gpt-transcribe via OpenRouter\n  • image generation: Gemini, with your Google key\n  • OCR of scanned documents: GPT-6 Luna via OpenRouter"
+                && SetupWizard.mediaRouteLines(stored: onlyGoogle) == "  • voice message transcription: off\n  • image generation: Gemini, with your Google key\n  • OCR of scanned documents: off"
+                && SetupWizard.mediaRouteLines(stored: merged(chatgpt, orKey)).contains("image generation: GPT Image 2.5 via OpenRouter"))
         c.check("wizard: the summary names the OCR route",
                 SetupWizard.ocrSummary(stored: merged(chatgpt, orKey)) == "OCR via OpenRouter" && SetupWizard.ocrSummary(stored: merged(chatgpt, openAIKeys)) == "OCR via OpenAI"
                 && SetupWizard.ocrSummary(stored: chatgpt) == "OCR: no key")

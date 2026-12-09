@@ -148,6 +148,7 @@ class Fake:
                             "model_label": [m["label"] for m in MODELS if m["id"] == self.chatgpt["model"]][0], "effort": self.chatgpt["effort"],
                             "efforts": ["low", "medium", "high", "xhigh"]}
         ai = {"lane": self.lane(), "active": self.active(), "planned": self.planned, "ready": self.active() is not None, "openai_required": req, "media_via": self.media_via(),
+              "image_via": self.media_via(), "ocr_via": self.media_via(),
               "providers": provs, "opencode_models": OC_MODELS, "openrouter_default": "deepseek/deepseek-v4.1-flash-1017",
               "openrouter_default_label": "DeepSeek V4.1 Flash 1017", "openrouter_default_host": "Together", "openrouter_pin": [], "recommended_lane": "openrouter",
               "servers": [dict(x, model_label=x["model"], active=(x["id"] == self.active_server),
@@ -490,8 +491,11 @@ def main():
         page.wait_for_selector("#f-openai")
         check("choosing the OpenAI key shows its steps and field, and can be cancelled",
               page.is_visible("text=platform.openai.com/api-keys") and page.is_visible("button:has-text('Cancel')"))
+        page.fill("#f-openai", GOOD["openai"])          # typed: its automatic check is 1.2 s away
         page.click("button:has-text('Cancel')")
         page.wait_for_selector("#openai-or-add")
+        page.wait_for_timeout(1600)
+        check("Cancel drops a typed key and its pending check: nothing is saved", not f.keys["openai"])
         page.click("text=Skip for now")
         page.wait_for_selector("text=AgentMail gives Briglia its own email address")
         shot(page, "12-email")
@@ -1129,6 +1133,8 @@ def main():
         page.fill("#f-serper", second); page.press("#f-serper", "Enter")
         wait_held(1)
         page.click("#steps button:has-text('Voice & images')")
+        page.click("#openai-add")
+        page.wait_for_selector("#f-openai")
         page.fill("#f-openai", GOOD["openai"])
         check("race: another field auto-submits while a check runs", wait_held(2) and sent(rf, "openai") == [GOOD["openai"]], rf.calls)
         release(second); release(GOOD["openai"]); page.wait_for_timeout(300)

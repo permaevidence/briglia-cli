@@ -80,6 +80,18 @@ BREAKS = [
     ("M15 the removal reply claims images go through OpenRouter when Gemini keeps them", "or-media (0.2.76): with images on Gemini the removal reply names voice only", [(MENUDIR + "MenuWorkflow.swift",
         "            if mediaViaOpenRouter, snapshot.imageVia != .openRouter {",
         "            if false, mediaViaOpenRouter, snapshot.imageVia != .openRouter {")], MENU),
+    ("M16 a lane opened from Voice & images is activated when nothing runs yet", "or-media (0.2.76): saving it with nothing in use does not switch", [(MENUDIR + "MenuWorkflow.swift",
+        "        isActive || (nothingActive && activationBlocked(lane) == nil && !(plannedForMedia && plannedLane == lane))",
+        "        isActive || (nothingActive && activationBlocked(lane) == nil)")], MENU),
+    ("M17 doctor groups OpenAI voice and Gemini images under \"via OpenAI\"", "doctor: OpenAI voice with images on Gemini is a split line", [(CLI + "DoctorCommand.swift",
+        '        if voice == "openai", image == .openAI, imageServed {',
+        '        if voice == "openai", image != .openRouter, imageServed {')], MEDIA),
+    ("M18 a whitespace-only voice slot reads as an OpenAI key in doctor", "doctor and wizard: a whitespace-only voice slot is no OpenAI key", [(CLI + "DoctorCommand.swift",
+        '        if !(stored[KeychainHelper.openAITranscriptionApiKeyKey] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return .present }',
+        '        if !(stored[KeychainHelper.openAITranscriptionApiKeyKey] ?? "").isEmpty { return .present }')], MEDIA),
+    ("M19 the wizard claims OpenRouter images when Gemini keeps them", "wizard: the ChatGPT texts name each route", [(CLI + "SetupWizard.swift",
+        '        case .gemini?: image = "image generation: Gemini, with your Google key"',
+        '        case .gemini?: image = "image generation: GPT Image 2.5 via OpenRouter"')], MEDIA),
 ]
 
 

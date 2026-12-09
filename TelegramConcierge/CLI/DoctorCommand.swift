@@ -72,7 +72,7 @@ struct Doctor: AsyncParsableCommand {
     enum OpenAIKeyLine: Equatable { case present, needed, optional }
 
     static func openAIKeyLine(stored: [String: String], pageReading: WebSearchBackend) -> OpenAIKeyLine {
-        if !(stored[KeychainHelper.openAITranscriptionApiKeyKey] ?? "").isEmpty { return .present }
+        if !(stored[KeychainHelper.openAITranscriptionApiKeyKey] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return .present }
         if pageReading == .openai { return MediaRouting.openAIKey(stored: stored).isEmpty ? .needed : .present }
         return .optional
     }
@@ -85,7 +85,7 @@ struct Doctor: AsyncParsableCommand {
         let imageServed = MediaRouting.servedImageBackend(stored: stored) != nil
         let orDetail = "\(OpenAITranscriptionService.Endpoint.openRouter.textModel); images GPT Image 2.5 \(OpenRouterImageService.fastModel), precise \(OpenRouterImageService.preciseModel)"
         if voice == "openrouter", image == .openRouter { return "voice & images: via OpenRouter (\(orDetail))" }
-        if voice == "openai", image != .openRouter, imageServed { return "voice & images: via OpenAI (image backend: \(image.rawValue))" }
+        if voice == "openai", image == .openAI, imageServed { return "voice & images: via OpenAI (image backend: \(image.rawValue))" }
         if voice == nil, !imageServed { return "voice & images: not configured (add an OpenRouter or OpenAI key in briglia menu)" }
         let voiceText: String
         switch voice {
