@@ -85,6 +85,8 @@ BREAKS = [
         "                if f.cause != .cancelled { try check() }", "                try check()")], MACAPPS_STALL, "darwin"),
     ("F18 JSON on a platform without packs gets the one sentence too", "TS2", [(CLI + "ToolchainCommand.swift",
         "            pack == nil && !json && platform == nil", "            pack == nil && platform == nil")], PACKS2, None),
+    ("F19 the runtime lock sleeps a whole poll past its deadline again", "own interruption: a contended lock is waited for only as long as asked", [(S + "PrivateRuntime.swift",
+        "            usleep(useconds_t(min(20_000, max(1, left * 1_000_000))))", "            usleep(20_000)")], RUNTIME, None),
     ("F13 the relay list compares addresses as written again", "TF6b", [(CLI + "PhoneCommand.swift",
         "            let entry = health.first { ($0[\"address\"] as? String).map(RelayEndpoint.canonicalText) == key }",
         "            let entry = health.first { ($0[\"address\"] as? String) == address && !key.isEmpty }")], PHONE, None),
