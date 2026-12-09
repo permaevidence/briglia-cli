@@ -1200,6 +1200,7 @@ def main():
         page.wait_for_timeout(1600)
         check("cancel: an OpenCode Go key typed and cancelled is never sent; the saved key stays",
               not [c for c in rf.calls if c.get("action") == "provider_key"] and rf.providers["opencode"]["key"] == "sk-oc…0003", rf.calls)
+        check("cancel: no page errors (OpenCode Go)", not errors, errors)
         ctx.close()
         rf, ctx, page, errors, release, wait_held = race_session()
         page.goto(base)
@@ -1211,7 +1212,7 @@ def main():
         page.click("button:has-text('Cancel')")
         page.wait_for_timeout(1600)
         check("cancel: a bot token typed and cancelled is never sent", not [c for c in rf.calls if c.get("action") == "telegram_token"], rf.calls)
-        check("cancel: no page errors (OpenCode Go, Telegram)", not errors, errors)
+        check("cancel: no page errors (Telegram)", not errors, errors)
         ctx.close()
 
         # (Codex round 2, finding 1) With nothing in use the step is v0.2.75's, word for word, whether OpenRouter
