@@ -1084,8 +1084,14 @@ def _section_host_contract():
     # and the independent start of the supervisor for other assistants. Each
     # group runs in a child of its own with temporary roots; the lab groups
     # start a real daemon from this binary. Offline, loopback only.
-    result = run_selftest([os.path.abspath(ADA), "__host-contract-selftest"], capture_output=True,
-                          text=True, timeout=1800)
+    if PLATFORM == "linux":
+        # As root (GitHub's Swift container) the landing checks' permission
+        # refusals are bypassed: run the suite as an ordinary login user, as
+        # the toolchain suites are (_guarded).
+        result = _guarded([os.path.abspath(ADA), "__host-contract-selftest"], 1800)
+    else:
+        result = run_selftest([os.path.abspath(ADA), "__host-contract-selftest"], capture_output=True,
+                              text=True, timeout=1800)
     bad_lines = [line for line in result.stdout.splitlines() if line.startswith("✖")]
     check("host-contract-selftest", result.returncode == 0 and not bad_lines
           and "RESULT: host contract selftest passed (10 groups)" in result.stdout,   # landing is the tenth
