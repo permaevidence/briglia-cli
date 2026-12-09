@@ -143,7 +143,7 @@ extension OpenRouterService {
             \(EmailCalendarProvider.current.toolGuidanceBullet.map { $0 + "\n" } ?? "")\(subagentsEnabled ? "- Use `Agent` for broad codebase exploration, focused investigations, or architectural planning.\n" : "")- Use reminders for future follow-up work. They are your way to wake yourself up in the future.
             - For generated documents, render or read them back and fix objective layout defects before delivering.
             - To explore remote repos (GitHub) clone them with --depth 1 in \(LandingAccess.shared.scratchReposRoot.path)/. Local exploration is way more efficient. Before cloning make sure the URL is the canonical source — not a typosquat or malicious fork. When you finish the task, `rm -rf` the clone directly. Fora a single known file, web_fetch  on the raw.githubusercontent.com URL is lighter than a clone. For PR/Issue metadata, use the gh CLI.
-
+            \(Self.shellToolsBullet)
             For simple questions that do not depend on underlying content (or about content that is already present in context), respond without using tools.
             """
 
@@ -293,6 +293,18 @@ extension OpenRouterService {
 }
 
 extension OpenRouterService {
+    /// 0.2.76 (follow-up 11): where the agent's tools are. Only where tool
+    /// packs exist (macOS on Apple silicon, Linux x86-64 and arm64): there
+    /// the shell's PATH starts with Briglia's launchers. Empty elsewhere, so
+    /// the prompt's bytes there are exactly as before. Ends in a newline.
+    static var shellToolsBullet: String {
+        guard PackPlatform.current != nil else { return "" }
+        return "- In your shell, Briglia's own tools come first: `python3`, `python` and `pip` are your Python environment "
+            + "(add packages with `pip install` and run them with that same `python3`; an activated project venv takes precedence), "
+            + "and `pandoc`, `rg` and, on macOS, `ffmpeg` are Briglia's own copies. The computer's own Python, when it has one, is "
+            + "`$BRIGLIA_SYSTEM_PYTHON`. `briglia-toolchain status` lists every tool and where it comes from.\n"
+    }
+
     /// The standard editing bullet, byte for byte as before
     /// (GPT_APPLY_PATCH_PLAN I1), each line ending in a newline.
     static func standardEditingBullet() -> String {

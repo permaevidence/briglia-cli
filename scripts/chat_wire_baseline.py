@@ -258,11 +258,12 @@ def main():
             from agents_md_migration import migrate_wire_fixtures as migrate_agents_md
             from image_explicit_send_migration import migrate_wire_fixtures as migrate_image_explicit_send
             from drop_gws_whatsapp_migration import migrate_wire_fixtures as migrate_drop_gws_whatsapp
-            expected = migrate_drop_gws_whatsapp(migrate_image_explicit_send(migrate_agents_md(migrate_harness_identity(migrate_web_subagent_r2(migrate_chronology(migrate_reasoning_history_removal(migrate_wire_fixtures(fixtures))))))))
+            from toolchain_hint_migration import migrate_wire_fixtures as migrate_toolchain_hint
+            expected = migrate_toolchain_hint(migrate_drop_gws_whatsapp(migrate_image_explicit_send(migrate_agents_md(migrate_harness_identity(migrate_web_subagent_r2(migrate_chronology(migrate_reasoning_history_removal(migrate_wire_fixtures(fixtures)))))))))
             compare({name: item for name, item in expected.items() if name not in refused}, actual)
             if refused:
                 print(f"Reviewed exception: {', '.join(sorted(refused))} refused by the readiness backstop before any request (OpenRouter selected, no key stored); compared on the other {len(actual)}", flush=True)
-            print(f"Matched {len(actual)} pinned-release bodies with the reviewed read_file description addition, reasoning_history removal, chronology reply-time notes, the Web subagent R2 default-on/reply-policy change, runtime identity, the AGENTS.md bullet, the explicit image-send sentence and the gws/WhatsApp removal (r12), targets and full header maps", flush=True)
+            print(f"Matched {len(actual)} pinned-release bodies with the reviewed read_file description addition, reasoning_history removal, chronology reply-time notes, the Web subagent R2 default-on/reply-policy change, runtime identity, the AGENTS.md bullet, the explicit image-send sentence, the gws/WhatsApp removal (r12) and the shell-tools bullet (r13), targets and full header maps", flush=True)
         finally:
             for tree in reversed(trees):
                 command(["git", "worktree", "remove", "--force", str(tree)])

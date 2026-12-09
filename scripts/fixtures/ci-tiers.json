@@ -508,6 +508,11 @@
    "run": "python3 scripts/drop_gws_whatsapp_migration_test.py"
   },
   {
+   "id": "toolchain_hint_migration_test",
+   "entry": "linux:Shell-tools bullet (wire-migration negative tests)",
+   "run": "python3 scripts/toolchain_hint_migration_test.py"
+  },
+  {
    "id": "active_compaction_contract_test",
    "entry": "linux:Active-turn compaction owners and negative controls",
    "run": "python3 scripts/active_compaction_contract_test.py"
@@ -542,6 +547,7 @@
     "linux:Security Phase 2 (signed security metadata, release tooling, update-available notice)",
     "linux:Security Phase 3 (known-vulnerability check of your own tools, signed advisory list, local matching, send-once messages)",
     "linux:gws / WhatsApp removal (retirement migration selftest, wire-migration negative tests)",
+    "linux:Shell-tools bullet (wire-migration negative tests)",
     "linux:Install Python 3.11 with venv (Security Phase 1 Python environment checks)",
     "linux:Security Phase 1 (private AgentMail / Node / Python runtimes, pin-freshness release gate)",
     "linux:Toolchain release configuration (every development seam inert in a release build)"
@@ -2931,6 +2937,20 @@
    ],
    "new": true,
    "n_reason": "a"
+  },
+  "linux:Shell-tools bullet (wire-migration negative tests)": {
+   "jobs": {
+    "linux-checks": {
+     "transform": "identity"
+    }
+   },
+   "tiers": [
+    "R"
+   ],
+   "fast": true,
+   "fast_runs": [
+    "python3 scripts/toolchain_hint_migration_test.py"
+   ]
   }
  }
 }

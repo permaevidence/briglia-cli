@@ -249,6 +249,15 @@
         "name": "Toolchain release configuration (every development seam inert in a release build)",
         "run": "python3 scripts/release_config_test.py"
       }
+    },
+    {
+      "op": "add",
+      "platform": "linux",
+      "reason": "0.2.76 follow-up 11 (owner OK 2026-12-07, coordinator task 2026-12-09): the r13 wire / lifecycle toolchain-hint migration's negative tests (one exact insertion of the shell-tools bullet after the remote-repos bullet, fail-closed inventories of 35 wire fixtures and 21 lifecycle captures, checked against the frozen captures and the Swift source). Host-independent, so Linux only. No network; no binary.",
+      "step": {
+        "name": "Shell-tools bullet (wire-migration negative tests)",
+        "run": "python3 scripts/toolchain_hint_migration_test.py"
+      }
     }
   ],
   "comment": "Frozen inventory of the pre-split CI workflow. Re-derived from source.commit by scripts/ci_inventory_test.py on every run. Later CI changes go in `amendments` ({op: add|remove|replace|job-setup, platform, step, reason}).",

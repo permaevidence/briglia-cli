@@ -87,6 +87,8 @@ jobs:
         run: python3 scripts/security_phase3_test.py .build/debug/briglia
       - name: gws / WhatsApp removal (wire-migration negative tests)
         run: python3 scripts/drop_gws_whatsapp_migration_test.py
+      - name: Shell-tools bullet (wire-migration negative tests)
+        run: python3 scripts/toolchain_hint_migration_test.py
       - name: Install Python 3.11 with venv (Security Phase 1 Python environment checks)
         run: apt-get install -y python3.11 python3.11-venv
       - name: Security Phase 1 (private AgentMail / Node / Python runtimes, pin-freshness release gate)
