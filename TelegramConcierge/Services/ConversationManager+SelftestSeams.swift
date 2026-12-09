@@ -250,5 +250,14 @@ extension ConversationManager {
     func _baScheduleRecovery() {
         scheduleArchiveRecovery(defaultContext: .empty)
     }
+    /// Follow-up 3: a startup archive recovery that ends after `seconds`
+    /// (nothing to recover).
+    func _baHoldRecovery(seconds: Double) {
+        archiveRecoveryTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            await MainActor.run { self?.archiveRecoveryTask = nil }
+        }
+    }
+    func _baEndHeldRecovery() { archiveRecoveryTask?.cancel(); archiveRecoveryTask = nil }
     func _baAwaitRecovery() async { await archiveRecoveryTask?.value }
 }

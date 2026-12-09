@@ -3,6 +3,48 @@ import Foundation
 /// Plan §13 test 14 (lifecycle commands, exits, /stop) and the pure units.
 extension BackgroundArchiveHarness {
 
+    /// 0.2.76 (follow-up 3): `/restart` and `/upgrade` sent while the startup
+    /// archive recovery is ending wait for it instead of refusing; one that
+    /// outlasts the bounded wait is refused as before. A durability stall
+    /// stops both right after the wait (no restart, no network); the witness
+    /// is that the recovery had ended when the reply came.
+    func startupRecoveryCommandSection() async {
+        let m = await freshManager(channel: SVRecordingChannel(kind: .telegram))
+        m._svSetStalledConfirm(1)
+        m._baHoldRecovery(seconds: 0.4)
+        let restart = await m._baCommand("/restart")
+        let restartWaited = !m._baRecoveryRunning
+        m._baHoldRecovery(seconds: 0.4)
+        let upgrade = await m._baCommand("/upgrade")
+        let upgradeWaited = !m._baRecoveryRunning
+        check("BK1a /restart and /upgrade sent while the startup recovery ends wait for it before answering (here the stall refusal)",
+              restartWaited && upgradeWaited && restart.contains("can't persist state") && upgrade.contains("can't persist state")
+                && !restart.contains("archiving is in flight") && !upgrade.contains("archiving is in flight"),
+              "\(restartWaited) \(upgradeWaited) | \(restart) | \(upgrade)")
+        m._svSetStalledConfirm(nil)
+        // The user-visible result: not refused. Only where the update check is a
+        // test double (debug builds); a release build would ask the network.
+        if adaCLIVersion.hasSuffix("-dev") {
+            UpgradeService.checkOverrideForTesting = { .upToDate("0.0.0-test") }
+            m._baHoldRecovery(seconds: 0.4)
+            let checked = await m._baCommand("/upgrade")
+            UpgradeService.checkOverrideForTesting = nil
+            check("BK1c /upgrade sent while the startup recovery ends goes on to the update check instead of being refused",
+                  checked.contains("Already up to date (0.0.0-test)") && !checked.contains("archiving is in flight"), checked)
+        }
+        let saved = ConversationManager.startupArchiveWait
+        ConversationManager.startupArchiveWait = 1
+        m._baHoldRecovery(seconds: 30)
+        let t0 = Date()
+        let held = await m._baCommand("/upgrade")
+        let waited = Date().timeIntervalSince(t0)
+        let stillRunning = m._baRecoveryRunning
+        m._baEndHeldRecovery()
+        ConversationManager.startupArchiveWait = saved
+        check("BK1b a startup recovery that outlasts the wait is still refused, after the bounded wait",
+              held.contains("Memory archiving is in flight — send /upgrade again") && stillRunning && waited >= 0.9 && waited < 5, "\(held) \(waited) s")
+    }
+
     func commandSection() async {
         // While the job runs: every replacing or exiting command refuses.
         let channel = SVRecordingChannel(kind: .telegram)

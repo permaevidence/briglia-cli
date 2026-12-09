@@ -148,6 +148,7 @@ final class RuntimeHarness {
     func runAll() async {
         await section("agentmail: install, update, rollback") { try await agentMailBasics() }
         await section("agentmail: exec validation and probe mode") { try await agentMailExec() }
+        await section("agentmail: Briglia's own interruptions are not throttled") { try await ownInterruptions() }
         await section("agentmail: hold and repair") { try await agentMailRepair() }
         await section("agentmail: crash recovery (ordinary)") { try await agentMailCrashes() }
         await section("agentmail: crash recovery (repair)") { try await agentMailRepairCrashes() }
@@ -161,6 +162,74 @@ final class RuntimeHarness {
         await section("python: Homebrew install (macOS)") { try await pythonHomebrewGuards() }
         #endif
         await section("path contract") { pathContract() }
+    }
+
+    // MARK: Briglia's own interruptions (0.2.76, follow-up 14)
+
+    /// An attempt Briglia itself interrupted (an exec by `/restart` or
+    /// `/upgrade`, or a deliberate stop) is recorded as stopped, and the
+    /// automatic one-hour throttle does not count it; a crash still does.
+    func ownInterruptions() async throws {
+        let pin = amSpec().pin
+        func attempt(_ id: String, pid: Int32, start: UInt64?, result: String?, ago: TimeInterval) -> RuntimeAttempt {
+            RuntimeAttempt(attemptId: id, kind: "auto", pin: pin, pid: pid, processStart: start, bootId: RuntimeProcessIdentity.bootId(),
+                           startedAt: Date().addingTimeInterval(-ago), generation: 0, result: result, finishedAt: nil, buildDirectory: nil)
+        }
+        func seed(_ attempts: [RuntimeAttempt]) throws {
+            _ = try RuntimeSelectionStore.update { f in
+                var st = f[.agentmail]
+                st.attempts = attempts.map { var a = $0; a.generation = f.generation; return a }
+                f[.agentmail] = st
+            }
+        }
+        let me = getpid(), myStart = RuntimeProcessIdentity.startTime(pid: getpid())
+
+        // An attempt this very process left in flight in an earlier image (an exec).
+        resetRuntime()
+        useAgentMail(try agentMailFixture("1.3.0"), version: "1.3.0")
+        try seed([attempt("earlier-image", pid: me, start: myStart, result: nil, ago: 120)])
+        let afterExec = await PrivateRuntimeEngine.converge(amSpec(), trigger: .auto)
+        let execRecord = sel()[.agentmail].attempts.first { $0.attemptId == "earlier-image" }
+        check("own interruption: an attempt an earlier image of this process left in flight is recorded \"stopped: Briglia restarted\", and the automatic retry runs at once",
+              { if case .converged = afterExec { return true }; return false }() && execRecord?.result == PrivateRuntimeEngine.stoppedRestart,
+              "\(afterExec) \(execRecord?.result ?? "-")")
+
+        // A deliberate stop records this image's attempt in flight; nothing else changes.
+        resetRuntime()
+        useAgentMail(try agentMailFixture("1.3.0"), version: "1.3.0")
+        let live = PrivateRuntimeEngine.newAttempt(amSpec(), kind: "auto", generation: 0)
+        let gone = Process(); gone.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+        try gone.run(); gone.waitUntilExit()
+        try seed([live, attempt("finished", pid: me, start: myStart, result: "failed: probe x", ago: 30),
+                  attempt("other-process", pid: gone.processIdentifier, start: nil, result: nil, ago: 30)])
+        PrivateRuntimeEngine.stopOwnAttempts()
+        let after = sel()[.agentmail].attempts
+        check("own interruption: a deliberate stop records this image's attempt in flight as \"stopped: Briglia stopped\" and changes no other attempt",
+              after.first { $0.attemptId == live.attemptId }?.result == PrivateRuntimeEngine.stoppedExit
+                && after.first { $0.attemptId == "finished" }?.result == "failed: probe x"
+                && after.first { $0.attemptId == "other-process" }?.result == nil,
+              after.map { "\($0.attemptId):\($0.result ?? "nil")" }.joined(separator: " "))
+        let stopped = await PrivateRuntimeEngine.converge(amSpec(), trigger: .auto)
+        check("own interruption: after Briglia's own stop the automatic attempt is not throttled",
+              { if case .converged = stopped { return true }; return false }(), "\(stopped)")
+
+        // Nothing in flight: nothing is written (no runtime state appears).
+        resetRuntime()
+        PrivateRuntimeEngine.stopOwnAttempts()
+        check("own interruption: with no attempt of ours in flight a stop writes nothing",
+              RuntimeFS.kind(RuntimePaths.selectionFile.path) == .absent && RuntimeFS.kind(RuntimePaths.runtimeRoot.path) == .absent)
+
+        // A crash (owner gone, not stopped by Briglia) still counts.
+        resetRuntime()
+        useAgentMail(try agentMailFixture("1.3.0"), version: "1.3.0")
+        let crashed = Process(); crashed.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+        try crashed.run(); crashed.waitUntilExit()
+        try seed([attempt("crashed", pid: crashed.processIdentifier, start: nil, result: nil, ago: 120)])
+        let afterCrash = await PrivateRuntimeEngine.converge(amSpec(), trigger: .auto)
+        check("own interruption: an attempt whose process is gone is still \"failed: interrupted\" and throttles the automatic retry",
+              { if case .throttled = afterCrash { return true }; return false }()
+                && sel()[.agentmail].attempts.first { $0.attemptId == "crashed" }?.result == "failed: interrupted", "\(afterCrash)")
+        resetRuntime()
     }
 
     // MARK: Containment (review R1)

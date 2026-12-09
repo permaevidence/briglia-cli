@@ -94,6 +94,18 @@ extension PacksHarness {
                       && !r.lines.contains { $0.contains("installing here") }, "\(r)")
             }
         }
+        #if os(Linux)
+        // 0.2.76 (follow-up 18): the user's `briglia toolchain status` without
+        // arguments is the pack view on Linux too (macOS: MO28 in the macapps
+        // selftest, which stages its apps); `--packs` stays an alias.
+        runShort("toolchain status without arguments") {
+            let bare = try runTool(selfPath, ["toolchain", "status"], timeout: 90)
+            let alias = try runTool(selfPath, ["toolchain", "status", "--packs"], timeout: 90)
+            check("TS1", "toolchain: `briglia toolchain status` without arguments prints the pack view, the same as `--packs`; the Ubuntu Touch listing is gone",
+                  bare.status == 0 && alias.status == 0 && bare.out == alias.out && !bare.out.isEmpty
+                    && !bare.out.contains("Media toolchain:") && !bare.out.contains("briglia-toolchain "), "\(bare.out) | \(alias.out) | \(bare.err)")
+        }
+        #endif
     }
 
     func runM1cRetained() {

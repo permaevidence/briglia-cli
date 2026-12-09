@@ -31,7 +31,15 @@ enum OfficeStatus {
             if forStatus && last == nil { return nil }
             return "Office conversion: LibreOffice \(app.version) (\(place), \(mine ? "installed by Briglia" : "yours"))" + (last.map { "; \($0)" } ?? "")
         }
-        return forStatus && last == nil ? nil : "Office conversion: LibreOffice not installed (Briglia installs the official app the first time a document needs it)"
+        if forStatus && last == nil { return nil }
+        // 0.2.76 (follow-up 7): after a failed install, not the first-use promise
+        // (the LibreOffice line says why it failed).
+        if let b = MacAppOutcome.blocking(.libreoffice, source: MacAppSource.compiled(.libreoffice)) {
+            return b.kind == .refused
+                ? "Office conversion: LibreOffice not installed (its install was refused; `briglia toolchain retry libreoffice`)"
+                : "Office conversion: LibreOffice not installed (its last install failed; Briglia tries again after \(b.retryAfter.map { MacAppOutcome.localTime($0) } ?? "later"))"
+        }
+        return "Office conversion: LibreOffice not installed (Briglia installs the official app the first time a document needs it)"
         #else
         guard let platform = table.platform, let pin = table.pin(OfficePack.id), pin.platform(platform)?.provider == .private else { return nil }
         let state: String

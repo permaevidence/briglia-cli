@@ -679,10 +679,8 @@ enum PhoneDoctor {
                 let bare = address.components(separatedBy: " (").first ?? address
                 // (Codex S11 round 1 note) A list address and the relay set's
                 // health name the same relay in their canonical form.
-                func canonical(_ text: String) -> String {
-                    (try? RelayEndpoint(address: text).text) ?? (try? RelayEndpoint(loopback: text).text) ?? text
-                }
-                guard let entry = health.first(where: { ($0["address"] as? String).map(canonical) == canonical(bare) }) else {
+                let key = RelayEndpoint.canonicalText(bare)
+                guard let entry = health.first(where: { ($0["address"] as? String).map(RelayEndpoint.canonicalText) == key }) else {
                     parts.append("\(address): not dialled now")
                     continue
                 }

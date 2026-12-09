@@ -200,6 +200,35 @@ extension MacAppsHarness {
                           line.contains("no data arrived") && line.contains("Check the internet connection.") && line.contains("Briglia tries again after")
                             && !line.contains(": timeout ") && answer.detail?.contains("no data arrived") == true && json.contains("Check the internet connection.")
                             && (answer.next.first ?? "").hasPrefix("run the same command again after"), "\(line) | \(json)")
+                    // 0.2.76 (follow-up 6): the answer's detail is the /status line's own words.
+                    let refusedLine = MacAppOutcome.statusLine(.libreoffice, .init(report: rep, kind: .refused, retryAfter: nil))
+                    let refusedAnswer = OfficeEngine.requestInstall(reason: "convert", installing: nil,
+                                                                    post: { _ in .failed(rep, retryAfter: nil, error: nil) })
+                    check("MO60", "office: __office-convert's detail is the /status line in the same words (reason, instruction, retry time), cooling down or refused",
+                          answer.detail == String(line.dropFirst(2)) && refusedAnswer.detail == String(refusedLine.dropFirst(2))
+                            && answer.detail?.hasSuffix("Briglia tries again after \(MacAppOutcome.localTime(retry)).") == true,
+                          "\(answer.detail ?? "-") | \(line) | \(refusedAnswer.detail ?? "-") | \(refusedLine)")
+                    // 0.2.76 (follow-up 7): during a cooldown or after a refusal the Office
+                    // line names that state instead of the first-use install promise.
+                    let src = MacAppSource.compiled(.libreoffice)
+                    let recURL = MacAppOutcome.recordURL(.libreoffice, digest: src.digest)
+                    let saved = FileManager.default.contents(atPath: recURL.path)
+                    let until = Date().addingTimeInterval(600)
+                    try PrivateStorage.ensureDirectory(recURL.deletingLastPathComponent())
+                    try PackFS.writeJSON(MacAppOutcomeRecord(sourceDigest: src.digest, report: rep, at: Date(), kind: .cooldown, failures: 1,
+                                                             retryAfter: until, noticeSent: true), recURL)
+                    let cooling = OfficeStatus.line(forStatus: false) ?? ""
+                    try PackFS.writeJSON(MacAppOutcomeRecord(sourceDigest: src.digest, report: rep, at: Date(), kind: .refused, failures: 2,
+                                                             retryAfter: nil, noticeSent: true), recURL)
+                    let refused = OfficeStatus.line(forStatus: false) ?? ""
+                    try? FileManager.default.removeItem(at: recURL)
+                    let plain = OfficeStatus.line(forStatus: false) ?? ""
+                    if let saved { try saved.write(to: recURL) }
+                    check("MO61", "doctor: during a LibreOffice cooldown or after a refusal the Office line says so, never the first-use promise; without one it is unchanged",
+                          cooling == "Office conversion: LibreOffice not installed (its last install failed; Briglia tries again after \(MacAppOutcome.localTime(until)))"
+                            && refused == "Office conversion: LibreOffice not installed (its install was refused; `briglia toolchain retry libreoffice`)"
+                            && plain == "Office conversion: LibreOffice not installed (Briglia installs the official app the first time a document needs it)",
+                          "\(cooling) | \(refused) | \(plain)")
                 } else {
                     check("MO53", "stall: /status and __office-convert give the reason and the instruction, not the bare cause", false, "no report")
                 }
@@ -241,6 +270,27 @@ extension MacAppsHarness {
                       r59?.outcome == .cancelled && s.hits("/chrome-late2.dmg") == 1
                         && FileManager.default.contents(atPath: record.path) == recordBefore,
                       "\(r59.map(describe) ?? "no result") hits \(s.hits("/chrome-late2.dmg"))")
+                // 0.2.76 (follow-up 13): with the once-a-second watcher off, the
+                // installer's own check still reads the request.
+                let src62 = fixtureSource(.chrome, server: s, dmg: Data(), paths: ["/chrome-late3.dmg"])
+                s.set("/chrome-late3.dmg", .init(failFirst: 100, delayMicros: 300_000))
+                try writeInstallSeam([src62])
+                let record62 = MacAppOutcome.recordURL(.chrome, digest: src62.digest)
+                let before62 = FileManager.default.contents(atPath: record62.path)
+                let done62 = MacAppsResults()
+                Thread.detachNewThread {
+                    done62.add(self.installApp(.chrome, env: stallEnv.merging(["BRIGLIA_PACK_TEST_BACKOFF_MS": "2000",
+                                                                               "BRIGLIA_PACK_TEST_NO_CANCEL_WATCHER": "1"]) { $1 }))
+                }
+                _ = waitFor(30) { s.hits("/chrome-late3.dmg") >= 1 }
+                Thread.sleep(forTimeInterval: 0.6)   // inside the 2 s backoff after the first failure
+                _ = try? PackCancel.request(MacAppInstallRef.ref(.chrome))
+                _ = waitFor(60) { done62.all.count == 1 }
+                let r62 = done62.all.first
+                check("MO62", "cancel: with the once-a-second watcher off, a cancel during Chrome's backoff still ends as cancelled at the next step (the installer reads the request itself); no second request, no cool-down",
+                      r62?.outcome == .cancelled && s.hits("/chrome-late3.dmg") == 1
+                        && FileManager.default.contents(atPath: record62.path) == before62,
+                      "\(r62.map(describe) ?? "no result") hits \(s.hits("/chrome-late3.dmg"))")
             }
         }
     }

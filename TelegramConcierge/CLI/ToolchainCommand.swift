@@ -17,7 +17,7 @@ struct ToolchainCommand: AsyncParsableCommand {
     /// a pack argument the older userdata toolchain commands run as before.
     static func runPacks(_ args: [String]) throws {
         guard PackPlatform.current != nil else {
-            print("Tool packs are not available on this platform; `briglia toolchain status|install|upgrade|remove` without a pack works as before.")
+            print("Tool packs are not available on this platform; `briglia toolchain install|upgrade|remove` without a pack works as before.")
             throw ExitCode(PackRun.exitFailure)
         }
         let code = PackToolchainCLI.run(args, table: PackPinTable.compiled, emit: { print(userSpelling($0)) })
@@ -101,8 +101,8 @@ struct ToolchainCommand: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
             commandName: "status", abstract: "Show which tools are available and from where.")
 
-        @Argument(help: "A tool pack ID (tool packs: `briglia toolchain status --packs`).") var pack: String?
-        @Flag(name: .long, help: "Show Briglia's tool packs.") var packs = false
+        @Argument(help: "A tool pack ID (every pack: `briglia toolchain status`).") var pack: String?
+        @Flag(name: .long, help: "Show Briglia's tool packs (the same as without it).") var packs = false
         @Flag(name: .long, help: "Tool packs as JSON.") var json = false
 
         func run() throws {
@@ -122,35 +122,18 @@ struct ToolchainCommand: AsyncParsableCommand {
                 }
             }
             #endif
-            if pack != nil || packs || json {
-                try ToolchainCommand.runPacks(["status"] + (pack.map { [$0] } ?? []) + (json ? ["--json"] : []))
-                return
-            }
-            try AssistantProfile.requireDefault(AssistantProfile.toolchainMessage)
-            let rows = UserdataToolchain.status()
-            print("Media toolchain:")
-            var lastPackage = ""
-            for row in rows {
-                if row.package != lastPackage {
-                    print("  [\(row.package)\(row.optional ? " — optional" : "")]")
-                    lastPackage = row.package
+            // 0.2.76 (follow-up 18): without arguments the pack view, as on
+            // macOS; `--packs` stays as an alias. The Ubuntu Touch userdata
+            // listing is retired with Ubuntu Touch. The bare command keeps its
+            // default-assistant check.
+            if pack == nil && !packs && !json {
+                try AssistantProfile.requireDefault(AssistantProfile.toolchainMessage)
+                guard PackPlatform.current != nil else {
+                    print("Tool packs are not available on this platform.")
+                    throw ExitCode(PackRun.exitFailure)
                 }
-                let mark = row.present ? "✔" : "✖"
-                print("    \(mark) \(row.name)  (\(row.source))")
             }
-            let missing = rows.filter { !$0.present && !$0.optional }
-            let missingOptional = rows.filter { !$0.present && $0.optional }
-            if missing.isEmpty {
-                print("Everything present.")
-            } else {
-                print("Missing: \(missing.map { $0.name }.joined(separator: ", "))")
-                print("Install without touching the rootfs:  briglia toolchain install")
-            }
-            if !missingOptional.isEmpty {
-                print("Optional, not installed: "
-                      + Set(missingOptional.map { $0.package }).sorted().joined(separator: ", ")
-                      + "  (briglia toolchain install --pandoc / --libreoffice)")
-            }
+            try ToolchainCommand.runPacks(["status"] + (pack.map { [$0] } ?? []) + (json ? ["--json"] : []))
         }
     }
 

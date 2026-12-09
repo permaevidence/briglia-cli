@@ -279,6 +279,18 @@ final class OfficeEngine {
         }
     }
 
+    /// 0.2.76 (follow-up 6): the plain-language line `/status` and doctor
+    /// print for a failed LibreOffice install (`MacAppOutcome.statusLine`,
+    /// without its sign): the reason, then what to do and, while it cools
+    /// down, when Briglia tries again.
+    static func installFailedLine(_ rep: PackFailureReport, retryAfter: String?) -> String {
+        let why = rep.details["reason"] ?? rep.cause.rawValue
+        guard let retryAfter else {
+            return "LibreOffice could not be installed: \(why) — \(rep.userAction ?? "run `briglia toolchain retry libreoffice`")"
+        }
+        return "LibreOffice could not be installed: \(why) — " + (rep.userAction.map { "\($0) " } ?? "") + "Briglia tries again after \(localTime(retryAfter))."
+    }
+
     /// The local time of an ISO-8601 instant, for `next`.
     static func localTime(_ iso: String) -> String {
         guard let d = ISO8601DateFormatter().date(from: iso) else { return iso }
@@ -321,7 +333,7 @@ final class OfficeEngine {
                 next = ["briglia toolchain retry libreoffice"]
             }
             var f = OfficeFailure(error: "engine_unavailable", cause: rep.cause.rawValue,
-                                  detail: "LibreOffice could not be installed: \(rep.details["reason"] ?? rep.cause.rawValue)",
+                                  detail: installFailedLine(rep, retryAfter: retryAfter),
                                   userAction: rep.userAction, next: next, report: rep)
             f.retryAfter = retryAfter
             return f

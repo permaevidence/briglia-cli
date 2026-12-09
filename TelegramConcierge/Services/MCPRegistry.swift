@@ -906,6 +906,11 @@ actor MCPRegistry {
             try? FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             env["PLAYWRIGHT_MCP_USER_DATA_DIR"] = profile.path
         }
+        // 0.2.76 (follow-up 5): the managed Browse server and the Chrome it
+        // starts create their files owner-only from the start (the spawn
+        // trampoline applies the mask and drops the variable), instead of
+        // waiting for the next startup sweep to tighten them.
+        if server { env["BRIGLIA_CHILD_UMASK"] = "077" }
         return env
     }
 

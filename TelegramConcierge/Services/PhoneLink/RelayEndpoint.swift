@@ -62,6 +62,14 @@ struct RelayEndpoint: Sendable, Equatable {
         dialPort = address.port
     }
 
+    /// A relay address as a list writes it, in the canonical form the relay
+    /// set's health names relays in (`wss://host:443/`); text that is no
+    /// relay address comes back as it is. One rule for doctor and
+    /// `briglia phone relays list` (0.2.76, follow-up 23).
+    static func canonicalText(_ text: String) -> String {
+        (try? RelayEndpoint(address: text).text) ?? (try? RelayEndpoint(loopback: text).text) ?? text
+    }
+
     /// The fake relay's seam: `ws://127.0.0.1:port` or `ws://localhost:port`.
     init(loopback text: String) throws {
         guard let address = RelayAddress(text) else { throw Refusal.notAnAddress }

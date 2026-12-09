@@ -82,6 +82,47 @@ enum PrivateRuntimeEngine {
     static let throttle: TimeInterval = 3600
     static let retiredKept = 16
 
+    // MARK: Briglia's own interruptions (0.2.76, follow-up 14)
+
+    /// Results of attempts Briglia itself interrupted: the automatic
+    /// throttle does not count them, so the next start retries at once.
+    static let stoppedRestart = "stopped: Briglia restarted"
+    static let stoppedExit = "stopped: Briglia stopped"
+
+    /// The attempts this process image started. An attempt in flight with
+    /// this pid that is not here was started by an earlier image of this
+    /// same process, which Briglia replaced (`/restart`, `/upgrade`).
+    private static let hereLock = NSLock()
+    nonisolated(unsafe) private static var startedInThisImage: Set<String> = []
+
+    static func noteStartedHere(_ id: String) { hereLock.lock(); startedInThisImage.insert(id); hereLock.unlock() }
+    static func startedHere() -> Set<String> { hereLock.lock(); defer { hereLock.unlock() }; return startedInThisImage }
+
+    /// A deliberate stop (Ctrl-C, an accepted quit, the end of a chat):
+    /// this image's attempts still in flight are recorded as stopped. Writes
+    /// only when there is such an attempt; waits at most a second for the
+    /// selection lock (a commit in progress), else leaves the record as is.
+    static func stopOwnAttempts(lockTimeout: TimeInterval = 1) {
+        let mine = startedHere()
+        guard !mine.isEmpty, let peek = RuntimeSelectionStore.peek(),
+              RuntimeComponent.allCases.contains(where: { c in peek[c].attempts.contains { $0.result == nil && mine.contains($0.attemptId) } }),
+              let lock = try? RuntimeLock.acquire(RuntimePaths.selectionLock, timeout: lockTimeout) else { return }
+        defer { lock.release() }
+        _ = try? RuntimeSelectionStore.update(holding: true) { sel in
+            for c in RuntimeComponent.allCases {
+                var st = sel[c]
+                for i in st.attempts.indices where st.attempts[i].result == nil && mine.contains(st.attempts[i].attemptId) {
+                    st.attempts[i].result = stoppedExit
+                    st.attempts[i].finishedAt = Date()
+                }
+                sel[c] = st
+            }
+        }
+    }
+
+    /// Briglia's own interruption, which the automatic throttle does not count.
+    static func stoppedByBriglia(_ a: RuntimeAttempt) -> Bool { a.result?.hasPrefix("stopped:") == true }
+
     // MARK: Validation
 
     /// nil when `record` (at `v/<directory>`) is intact.
@@ -276,9 +317,16 @@ enum PrivateRuntimeEngine {
     // MARK: Attempts
 
     static func settleDeadAttempts(_ st: inout RuntimeComponentState) {
-        for i in st.attempts.indices where st.attempts[i].result == nil && RuntimeProcessIdentity.ownerGone(st.attempts[i]) {
-            st.attempts[i].result = "failed: interrupted"
-            st.attempts[i].finishedAt = Date()
+        let here = startedHere()
+        for i in st.attempts.indices where st.attempts[i].result == nil {
+            if RuntimeProcessIdentity.ownerGone(st.attempts[i]) {
+                st.attempts[i].result = "failed: interrupted"
+                st.attempts[i].finishedAt = Date()
+            } else if st.attempts[i].pid == getpid(), !here.contains(st.attempts[i].attemptId) {
+                // Started by an earlier image of this process (follow-up 14).
+                st.attempts[i].result = stoppedRestart
+                st.attempts[i].finishedAt = Date()
+            }
         }
     }
 
@@ -291,6 +339,7 @@ enum PrivateRuntimeEngine {
 
     static func newAttempt(_ spec: RuntimeSpec, kind: String, generation: Int, buildDirectory: String? = nil) -> RuntimeAttempt {
         let id = RuntimeFS.randomHex(16)
+        noteStartedHere(id)
         return RuntimeAttempt(attemptId: id, kind: kind, pin: spec.pin, pid: getpid(),
                               processStart: RuntimeProcessIdentity.startTime(pid: getpid()),
                               bootId: RuntimeProcessIdentity.bootId(), startedAt: Date(), generation: generation,
@@ -368,7 +417,7 @@ enum PrivateRuntimeEngine {
             if early == nil, let live = liveForeignAttempt(st) {
                 early = .busy("another Briglia process is installing it (attempt \(live.attemptId.prefix(8)))")
             }
-            if early == nil, trigger == .auto, let last = st.latestAutoAttempt, last.result != "converged",
+            if early == nil, trigger == .auto, let last = st.latestAutoAttempt, last.result != "converged", !stoppedByBriglia(last),
                Date().timeIntervalSince(last.startedAt) < throttle {
                 early = .throttled("last automatic attempt \(Int(Date().timeIntervalSince(last.startedAt) / 60)) min ago (\(last.result ?? "in flight")); retried after an hour")
             }

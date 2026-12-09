@@ -440,7 +440,16 @@ final class MacAppSupervisorRun {
     }
 
     func check() throws {
-        if cancelled { throw PackRecipeFailure(step: .download, cause: .cancelled, details: [:]) }
+        if cancelled || cancelRequested() { throw PackRecipeFailure(step: .download, cause: .cancelled, details: [:]) }
+    }
+
+    /// 0.2.76 (follow-up 13): a cancel request written since the watcher's
+    /// last look (it polls once a second) counts at once; the flag then
+    /// stops every other wait too.
+    func cancelRequested() -> Bool {
+        guard let aid = attemptId, let ref, !PackCancel.requests(ref, attemptId: aid).isEmpty else { return false }
+        PackSupervisor.flags.requested = true
+        return true
     }
 
     /// Chrome: the moving URL within its size range, then the image's own
@@ -457,7 +466,9 @@ final class MacAppSupervisorRun {
             case .refused(let actual, let urls):
                 throw MacAppRefusalRaised(details: ["sha256_expected": sha, "sha256_actual": actual.joined(separator: ","), "url": urls.joined(separator: " ")],
                                           what: "did not match its fingerprint")
-            case .failed(let f): throw downloadFailure(f)
+            case .failed(let f):
+                try check()   // a cancel that came during the fetch is a cancel, not this failure
+                throw downloadFailure(f)
             }
         }
         guard let requirement = source.imageRequirement else {
@@ -506,6 +517,7 @@ final class MacAppSupervisorRun {
             }
         }
         try? FileManager.default.removeItem(at: dmg)
+        try check()   // a cancel that came during the last attempt or its backoff is a cancel, not that failure
         throw downloadFailure(last ?? .init(cause: .upstream_gone, transient: false, details: ["network_error": "no usable address"]))
     }
 

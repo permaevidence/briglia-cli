@@ -51,7 +51,7 @@ enum AgentMailRepair {
             if let live = PrivateRuntimeEngine.liveForeignAttempt(st) {
                 return .busy("another Briglia process is installing or repairing AgentMail (attempt \(live.attemptId.prefix(8)))")
             }
-            if automatic, let last = st.latestAutoAttempt, last.result != "converged",
+            if automatic, let last = st.latestAutoAttempt, last.result != "converged", !PrivateRuntimeEngine.stoppedByBriglia(last),
                Date().timeIntervalSince(last.startedAt) < PrivateRuntimeEngine.throttle {
                 return .throttled("last automatic attempt under an hour ago")
             }

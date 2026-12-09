@@ -452,6 +452,12 @@ extension MacAppsHarness {
                     && env["PLAYWRIGHT_MCP_USER_DATA_DIR"] == root.appendingPathComponent("browser-profile").path
                     && npm["PLAYWRIGHT_MCP_USER_DATA_DIR"] == nil && npm["TMPDIR"] == "/given/"
                     && RuntimeFS.kind(root.appendingPathComponent("browser-profile").path) == .directory, "\(env) \(npm)")
+            // 0.2.76 (follow-up 5): the Browse server runs under umask 077 (its
+            // Chrome profile is owner-only from creation); npm's own run sets it
+            // separately; a user's own server never gets it.
+            let user = MCPRegistry.baseEnvironment()
+            check("MO63", "env: the managed Browse server is started with BRIGLIA_CHILD_UMASK=077; the npm environment and a user's own server are not",
+                  env["BRIGLIA_CHILD_UMASK"] == "077" && npm["BRIGLIA_CHILD_UMASK"] == nil && user["BRIGLIA_CHILD_UMASK"] == nil, "\(env["BRIGLIA_CHILD_UMASK"] ?? "-") \(npm["BRIGLIA_CHILD_UMASK"] ?? "-")")
             // F11 round 1: an older Briglia's unmodified `npx @playwright/mcp@latest`
             // entry (spawned while the migration is pending or failed) gets the
             // compile cache off; a user's own server keeps its environment. A fake

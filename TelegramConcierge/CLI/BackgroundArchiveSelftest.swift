@@ -215,7 +215,7 @@ final class BackgroundArchiveHarness {
         if section("restart") { await restartSection() }
         if section("receipts") { await receiptSection() }
         if section("alerts") { await alertSection() }
-        if section("commands") { await commandSection() }
+        if section("commands") { await commandSection(); await startupRecoveryCommandSection() }
         if section("modes") { await modeSection() }
         if section("quiet") { await quietNoticeSection() }
     }

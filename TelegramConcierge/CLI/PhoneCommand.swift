@@ -173,15 +173,23 @@ struct PhoneCommand: AsyncParsableCommand {
         if relays["known"] as? Bool == false { print("The relay list cannot be read right now. Try again in a moment.") }
         let list = relays["list"] as? [String] ?? []
         print(relays["custom"] as? Bool == true ? "Your relays:" : "Relays (the default set):")
-        let health = relays["health"] as? [[String: Any]] ?? []
-        for address in list {
-            let entry = health.first { ($0["address"] as? String) == address }
-            let up = entry.map { $0["up"] as? Bool == true ? "connected" : "not connected" } ?? "not dialled now"
-            print("  \(address)  (\(up))")
-        }
+        for line in relayLines(list: list, health: relays["health"] as? [[String: Any]] ?? []) { print(line) }
         for kept in relays["kept"] as? [String] ?? [] { print("  \(kept): kept for phones that were told it") }
         if relays["pending"] as? Bool == true { print("The paired phones are being told the new list; the old relays stay until each phone has it.") }
         if reply["ok"] as? Bool != true { throw ExitCode(1) }
+    }
+
+    /// One line per listed relay with its health (0.2.76, follow-up 23).
+    /// The list keeps the address as it was written, the relay set's health
+    /// names it in canonical form: they are compared in that form, as
+    /// doctor does.
+    static func relayLines(list: [String], health: [[String: Any]]) -> [String] {
+        list.map { address in
+            let key = RelayEndpoint.canonicalText(address)
+            let entry = health.first { ($0["address"] as? String).map(RelayEndpoint.canonicalText) == key }
+            let up = entry.map { $0["up"] as? Bool == true ? "connected" : "not connected" } ?? "not dialled now"
+            return "  \(address)  (\(up))"
+        }
     }
 
     /// `briglia phone blobs …` (stage S10): the file hosts the assistant

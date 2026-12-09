@@ -74,6 +74,21 @@ extension PhoneManagerLab {
         log.check("TF6 `briglia phone relays list` (the owner socket's `phone` request) answers the list, whether it is the user's own, and each relay's health",
                   listed["ok"] as? Bool == true && (relays["list"] as? [String]) == addresses && relays["custom"] as? Bool == false && relays["health"] != nil,
                   "\(listed)")
+        // 0.2.76 (follow-up 23): the command matches each listed relay with
+        // its health in canonical form, as doctor does.
+        let fixture = PhoneCommand.relayLines(list: ["wss://relay.example.org", "wss://Relay.Example.net:443", "wss://relay.example.com"],
+                                              health: [["address": "wss://relay.example.org:443/", "up": true],
+                                                       ["address": "wss://relay.example.net:443/", "up": false]])
+        let list = relays["list"] as? [String] ?? [], health = relays["health"] as? [[String: Any]] ?? []
+        let lines = PhoneCommand.relayLines(list: list, health: health)
+        let liveAgrees = lines.count == list.count && zip(list, lines).allSatisfy { address, line in
+            let known = health.contains { ($0["address"] as? String).map(RelayEndpoint.canonicalText) == RelayEndpoint.canonicalText(address) }
+            return known == !line.hasSuffix("(not dialled now)")
+        }
+        log.check("TF6b `briglia phone relays list` shows each listed relay's health whatever its spelling (connected, not connected), and \"not dialled now\" only for a relay the set does not dial",
+                  fixture == ["  wss://relay.example.org  (connected)", "  wss://Relay.Example.net:443  (not connected)", "  wss://relay.example.com  (not dialled now)"]
+                    && liveAgrees,
+                  "\(fixture) | \(lines) | \(health)")
         let refused = manager.phoneRemote(["action": "relays", "verb": "add", "address": "wss://relay.example.org"])
         log.check("TF7 an address this build does not dial is refused in plain words, nothing changed",
                   refused["ok"] as? Bool == false && refused["code"] as? String == "address" && manager.phoneLink?.relayList == addresses, "\(refused)")
