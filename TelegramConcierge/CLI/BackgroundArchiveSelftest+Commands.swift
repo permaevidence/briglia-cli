@@ -38,7 +38,8 @@ extension BackgroundArchiveHarness {
         var phoneLines: [[String]?] = []
         for command in ["/restart", "/upgrade"] {
             let validity = PhoneRequestValidity()
-            m._baHoldRecovery(seconds: 0.4)
+            // Held for 2 s, revoked after 0.1 s: a slow runner has 1.9 s of margin (the wait allows 5 s).
+            m._baHoldRecovery(seconds: 2)
             Task { try? await Task.sleep(nanoseconds: 100_000_000); validity.revoke() }
             await m.handleTerminalCommand(command, followUps: nil, validity: validity, deliver: { phoneLines.append($0) })
         }

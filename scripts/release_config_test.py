@@ -85,6 +85,9 @@ def main():
             good = p.returncode == want and (want == 0 or "development build required" in out)
             ok &= good
             print(f"{'✔' if good else '✖'} {label} (exit {p.returncode})" + ("" if good else f"\n{out[-1500:]}"))
+            if not good:
+                for _line in [l.strip() for l in str(out).splitlines() if l.lstrip().startswith("✖")][:10]:
+                    print("    failing: " + _line[:300])
         if sys.platform == "darwin":
             subprocess.run(["defaults", "delete", PRIVATE_NAME], capture_output=True)
     finally:

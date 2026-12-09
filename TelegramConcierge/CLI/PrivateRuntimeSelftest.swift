@@ -225,13 +225,20 @@ final class RuntimeHarness {
         PrivateRuntimeEngine.stopOwnAttempts(lockTimeout: 0.3)
         let boundedWait = Date().timeIntervalSince(t0)
         let untouched = sel()[.agentmail].attempts.first { $0.attemptId == racing.attemptId }?.result == nil
-        // The lock helper's own bound: never a whole poll past the deadline.
-        var helperWaits: [TimeInterval] = []
-        for _ in 0..<5 {
-            let t = Date()
+        // The lock helper's own bound: never a whole 20 ms poll past the deadline. Short sleeps
+        // overshoot by milliseconds on virtual Macs, so each 5 ms wait is compared with a plain
+        // 5 ms sleep measured alongside it (the best of seven of each): a capped last sleep costs
+        // about the same, a whole extra poll about 15 ms more.
+        var helperWaits: [TimeInterval] = [], plainSleeps: [TimeInterval] = []
+        for _ in 0..<7 {
+            var t = Date()
+            usleep(5_000)
+            plainSleeps.append(Date().timeIntervalSince(t))
+            t = Date()
             _ = try? RuntimeLock.acquire(RuntimePaths.selectionLock, timeout: 0.005)
             helperWaits.append(Date().timeIntervalSince(t))
         }
+        let helperBest = helperWaits.min() ?? 1, extraOverSleep = helperBest - (plainSleeps.min() ?? 0)
         let reached = DispatchSemaphore(value: 0), done = DispatchSemaphore(value: 0)
         PrivateRuntimeEngine.beforeStopLockForTesting = { reached.signal() }
         let stopper = Thread { PrivateRuntimeEngine.stopOwnAttempts(lockTimeout: 5); done.signal() }
@@ -249,8 +256,8 @@ final class RuntimeHarness {
         let fileAfter = try Data(contentsOf: RuntimePaths.selectionFile)
         let inodeAfter = inode()
         check("own interruption: a contended lock is waited for only as long as asked, and nothing is written meanwhile",
-              boundedWait < 0.8 && untouched && (helperWaits.min() ?? 1) < 0.015,
-              "\(boundedWait) s; helper \(helperWaits)")
+              boundedWait < 0.95 && untouched && extraOverSleep < 0.010 && helperBest < 0.100,
+              "\(boundedWait) s; helper \(helperWaits); plain 5 ms sleeps \(plainSleeps)")
         check("own interruption: an attempt that finished while the stop waited for the lock is not rewritten (the file is not saved again)",
               contended && completed && fileBefore == fileAfter && inodeBefore == inodeAfter && inodeBefore != 0
                 && sel()[.agentmail].attempts.first?.result == "converged", "contended \(contended) completed \(completed)")

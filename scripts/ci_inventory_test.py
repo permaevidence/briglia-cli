@@ -2028,6 +2028,8 @@ def main(argv):
         if p.returncode != 0:
             unit.append(script)
             print(p.stdout[-3000:] + p.stderr[-2000:])
+            for _line in [l.strip() for l in str(p.stdout).splitlines() if l.lstrip().startswith("✖")][:10]:
+                print("    failing: " + _line[:300])
     print("deliberate breaks:")
     nb, missed = run_breaks(texts, fixture, tiers, smap, smoke_text, cache)
     print(f"deliberate breaks caught: {nb - len(missed)}/{nb}")

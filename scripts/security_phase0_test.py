@@ -31,6 +31,8 @@ FAILED = []
 def check(label, ok, detail=""):
     print(f"{'✔' if ok else '✖'} {label}" + ("" if ok or not detail else f" — {str(detail)[-600:]}"))
     if not ok:
+        for _line in [l.strip() for l in str(detail).splitlines() if l.lstrip().startswith("✖")][:10]:
+            print("    failing: " + _line[:300])
         FAILED.append(label)
 
 

@@ -40,6 +40,8 @@ def check(label, ok, detail=""):
     else:
         failed += 1
         print(f"✖ {label}" + (f" — {str(detail)[-800:]}" if detail else ""))
+        for _line in [l.strip() for l in str(detail).splitlines() if l.lstrip().startswith("✖")][:10]:
+            print("    failing: " + _line[:300])
 
 
 def isolated_env(tmp):
@@ -125,11 +127,11 @@ def main(argv):
     with tempfile.TemporaryDirectory() as tmp:
         r = subprocess.run([binary, "__private-runtime-selftest"], capture_output=True, text=True, env=isolated_env(tmp), timeout=1800)
         tail = r.stdout.strip().splitlines()[-1:] if r.stdout.strip() else []
-        check(f"private-runtime selftest ({tail[0] if tail else 'no output'})", r.returncode == 0, r.stdout[-3000:] + r.stderr[-1000:])
+        check(f"private-runtime selftest ({tail[0] if tail else 'no output'})", r.returncode == 0, r.stdout + r.stderr[-1000:])
 
     r = subprocess.run([sys.executable, str(ROOT / "scripts" / "pin_gate_test.py")], capture_output=True, text=True, timeout=3600)
     check("pin gate: cases + deliberate breaks (" + " / ".join(l for l in r.stdout.splitlines() if "passed" in l or "caught" in l)[-160:] + ")",
-          r.returncode == 0, r.stdout[-3000:])
+          r.returncode == 0, r.stdout)
 
     r = subprocess.run([sys.executable, str(ROOT / "scripts" / "python_lock.py"), "--check"], capture_output=True, text=True, timeout=120)
     check("python lock bound to requirements.in and the generator settings", r.returncode == 0, r.stdout + r.stderr)

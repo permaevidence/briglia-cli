@@ -57,6 +57,8 @@ def check(label, ok, detail=""):
     else:
         failed += 1
         print(f"✖ {label}" + (f" — {str(detail)[-600:]}" if detail else ""))
+        for _line in [l.strip() for l in str(detail).splitlines() if l.lstrip().startswith("✖")][:10]:
+            print("    failing: " + _line[:300])
 
 
 def scratch_env(tmp):
