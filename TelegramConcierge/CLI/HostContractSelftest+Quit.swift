@@ -154,17 +154,19 @@ enum HostContractUnits {
                   && hostedFinish.contains("finish('quit')") && hostedFinish.contains("backToDashboard")
                   && !hostedFinish.contains("finish('start')") && !hostedFinish.contains("Terminal") && !hostedFinish.contains("briglia menu"),
                   hostedFinish)
+        // Each text is matched as the whole branch it stands in (`? T(` under
+        // the app, `: T(` without it): ". Details: send /status to Briglia."
+        // alone is also part of the longer security line, so a bare substring
+        // would still be found with the short line put back.
         let appOnly = [
-            ". Details: send /status to Briglia.", ". Dettagli: invia /status a Briglia.",
-            "🛡️ Security: the local checks found nothing to fix. Details: send /status to Briglia.",
-            "🛡️ Sicurezza: i controlli locali non hanno trovato nulla da sistemare. Dettagli: invia /status a Briglia.",
-            "The OpenAI API was set up outside this page and can’t be changed here. To use something else, add another AI lane and switch to it.",
-            "L’API di OpenAI è stata configurata fuori da questa pagina e non si può modificare da qui. Per usare altro, aggiungi un altro fornitore AI e passa a quello.",
+            "? T('. Details: send /status to Briglia.', '. Dettagli: invia /status a Briglia.')",
+            "? T('🛡️ Security: the local checks found nothing to fix. Details: send /status to Briglia.', '🛡️ Sicurezza: i controlli locali non hanno trovato nulla da sistemare. Dettagli: invia /status a Briglia.')",
+            "? T('The OpenAI API was set up outside this page and can’t be changed here. To use something else, add another AI lane and switch to it.', 'L’API di OpenAI è stata configurata fuori da questa pagina e non si può modificare da qui. Per usare altro, aggiungi un altro fornitore AI e passa a quello.')",
         ]
         let kept = [
-            "T('. Details: type briglia doctor in a terminal.', '. Dettagli: scrivi briglia doctor in un terminale.')",
-            "T('🛡️ Security: the local checks found nothing to fix. Details: type briglia doctor in a terminal.', '🛡️ Sicurezza: i controlli locali non hanno trovato nulla da sistemare. Dettagli: scrivi briglia doctor in un terminale.')",
-            "T('The OpenAI API was set up with briglia setup in the terminal: change it there.', 'L’API di OpenAI è stata configurata con briglia setup nel terminale: modificala da lì.')",
+            ": T('. Details: type briglia doctor in a terminal.', '. Dettagli: scrivi briglia doctor in un terminale.')",
+            ": T('🛡️ Security: the local checks found nothing to fix. Details: type briglia doctor in a terminal.', '🛡️ Sicurezza: i controlli locali non hanno trovato nulla da sistemare. Dettagli: scrivi briglia doctor in un terminale.')",
+            ": T('The OpenAI API was set up with briglia setup in the terminal: change it there.', 'L’API di OpenAI è stata configurata con briglia setup nel terminale: modificala da lì.')",
         ]
         log.check("HU25 under the app the security line and the OpenAI lane's Edit name Briglia and the page, in English and Italian; the texts without the app are still in the script, unchanged",
                   appOnly.allSatisfy { script.contains($0) } && kept.allSatisfy { script.contains($0) },

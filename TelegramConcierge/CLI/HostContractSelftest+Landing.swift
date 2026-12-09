@@ -81,6 +81,34 @@ enum HostContractLanding {
             }
             unlink(linkAt)
         }
+        // A link to a private tree (folders of this user at 0700, as a folder
+        // of checkouts may well be): it passes every other test, and is still
+        // a link, so it is never the fallback either.
+        let priv = base + "/private-work"
+        try? FileManager.default.createDirectory(atPath: priv + "/repos", withIntermediateDirectories: true)
+        chmod(priv, 0o700)
+        chmod(priv + "/repos", 0o700)
+        var privInfo = stat(), privReposInfo = stat()
+        let privateTree = lstat(priv, &privInfo) == 0 && lstat(priv + "/repos", &privReposInfo) == 0
+            && privInfo.st_mode & S_IFMT == S_IFDIR && privReposInfo.st_mode & S_IFMT == S_IFDIR
+            && privInfo.st_mode & 0o777 == 0o700 && privReposInfo.st_mode & 0o777 == 0o700
+            && privInfo.st_uid == getuid() && privReposInfo.st_uid == getuid()
+        if !privateTree { log.check("SETUP-LU12 a private folder (0700) to link to", false, priv) }
+        var privateLinkCases: [String] = []
+        for (label, linkAt, target) in [("scratch", scratchDir, priv), ("repos", scratchDir + "/repos", priv + "/repos")] {
+            try? FileManager.default.removeItem(atPath: scratchDir)
+            if label == "repos" {
+                try? FileManager.default.createDirectory(atPath: scratchDir, withIntermediateDirectories: true)
+                chmod(scratchDir, 0o700)
+            }
+            symlink(target, linkAt)
+            access.setForTesting(.waiting, fallbackReady: true)
+            if LandingAccess.preparedFallback() != nil || LandingAccess.isPrivateFallback() || access.measurableScratchRoot != nil
+                || access.scratchReposRoot != landing {
+                privateLinkCases.append(label)
+            }
+            unlink(linkAt)
+        }
         try? FileManager.default.removeItem(atPath: scratchDir)
         try? FileManager.default.createDirectory(atPath: scratchDir, withIntermediateDirectories: true)
         chmod(scratchDir, 0o755)
@@ -98,8 +126,9 @@ enum HostContractLanding {
         chflags(scratchDir, 0)
         stuck = stuck && LandingAccess.preparedFallback() == fallback && LandingAccess.isPrivateFallback()
         #endif
-        log.check("LU12 a leftover link at scratch or scratch/repos (to real work) is not the fallback: nothing named or walked there, nothing made in it; a real folder is made or tightened to 0700, and one that cannot be tightened is not private",
-                  linkCases.isEmpty && remade == fallback && modes && stuck, "\(linkCases) \(String(describing: remade)) modes \(modes) stuck \(stuck)")
+        log.check("LU12 a leftover link at scratch or scratch/repos (to real work, also to a private 0700 folder) is not the fallback: nothing named or walked there, nothing made in it; a real folder is made or tightened to 0700, and one that cannot be tightened is not private",
+                  linkCases.isEmpty && privateLinkCases.isEmpty && remade == fallback && modes && stuck,
+                  "\(linkCases) private \(privateLinkCases) \(String(describing: remade)) modes \(modes) stuck \(stuck)")
 
         // `scratch` is left out of the sweep under the data root only.
         let cfg = base + "/sweep-config", dat = base + "/sweep-data"
