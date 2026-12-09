@@ -269,6 +269,41 @@ enum HostContractLanding {
                   failure.isEmpty && seen.facts == ["beside", "inside", "folder-0700", "folder-clean", "file-0600", "file-clean"]
                   && mode(destination.path) == 0o600 && aclEntries(destination.path) == 0 && left.isEmpty,
                   "\(failure) \(seen.facts) left \(left)")
+
+        // A destination as deep as the release could still write: its
+        // temporary file beside the destination was 14 bytes longer than the
+        // destination's own path. No path of the export may be longer.
+        let maxPath = Int(PATH_MAX)
+        let name = "briglia-mind-lite-deep.mind"
+        let target = maxPath - 24
+        var deep = base + "/deep"
+        while target - (deep.utf8.count + 1 + name.utf8.count) > 200 { deep += "/" + String(repeating: "d", count: 199) }
+        let rest = target - (deep.utf8.count + 1 + name.utf8.count) - 1
+        if rest > 0 { deep += "/" + String(repeating: "e", count: rest) }
+        try? FileManager.default.createDirectory(atPath: deep, withIntermediateDirectories: true)
+        let deepDestination = URL(fileURLWithPath: deep + "/" + name)
+        var deepFailure = ""
+        do { try await MindExportService.shared.exportMind(to: deepDestination, scope: .lite) } catch { deepFailure = "\(error)" }
+        log.check("LU15 a destination whose path is \(target) bytes (PATH_MAX \(maxPath)) is still written: no path of the export is longer than the release's temporary file",
+                  deepDestination.path.utf8.count == target && deepFailure.isEmpty && mode(deepDestination.path) == 0o600
+                  && ((try? FileManager.default.contentsOfDirectory(atPath: deep)) ?? []) == [name],
+                  "\(deepDestination.path.utf8.count) \(deepFailure)")
+
+        // A private-folder name already taken: never used, its contents kept.
+        let taken = shared + "/.briglia-taken"
+        try? FileManager.default.createDirectory(atPath: taken, withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: taken + "/keep", contents: Data("someone else's".utf8))
+        final class Names: @unchecked Sendable { var list = [".briglia-taken", ".briglia-fresh01"] }
+        let names = Names()
+        MindExportService.stagingNameForTesting = { names.list.isEmpty ? ".briglia-\(UUID().uuidString.prefix(8))" : names.list.removeFirst() }
+        defer { MindExportService.stagingNameForTesting = nil }
+        let collided = URL(fileURLWithPath: shared + "/collided.mind")
+        var collideFailure = ""
+        do { try await MindExportService.shared.exportMind(to: collided, scope: .lite) } catch { collideFailure = "\(error)" }
+        log.check("LU16 a private-folder name that is already taken is passed over, and what is in it is left alone",
+                  collideFailure.isEmpty && FileManager.default.fileExists(atPath: taken + "/keep")
+                  && !FileManager.default.fileExists(atPath: shared + "/.briglia-fresh01") && mode(collided.path) == 0o600,
+                  "\(collideFailure) keep \(FileManager.default.fileExists(atPath: taken + "/keep"))")
     }
 
     final class Box: @unchecked Sendable {

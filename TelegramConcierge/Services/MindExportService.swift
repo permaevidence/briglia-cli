@@ -66,6 +66,8 @@ actor MindExportService {
     /// Selftests only: called with the private staging folder and the new
     /// backup file, before any byte is written.
     nonisolated(unsafe) static var afterStagingForTesting: ((URL, URL) -> Void)?
+    /// Selftests only: the names the private folder is tried under, in turn.
+    nonisolated(unsafe) static var stagingNameForTesting: (() -> String)?
 
     func exportMind(to destination: URL, scope: ExportScope = .full) async throws {
         ProtectedFolders.testHold(destination.deletingLastPathComponent().path)
@@ -497,22 +499,36 @@ actor MindExportService {
         // and checked BEFORE the file exists, so no other account can ever
         // open the file. The file is 0600 from its creation and keeps it
         // through the rename. Copied in 1 MiB chunks.
-        let staging = destination.deletingLastPathComponent()
-            .appendingPathComponent(".\(destination.lastPathComponent).staging-\(UUID().uuidString.prefix(8))", isDirectory: true)
-        try PrivateStorage.ensureDirectory(staging)
+        // The folder is made exclusively (a name already taken is never
+        // used, its contents never touched) under a short name, and the file
+        // inside it has a one-letter name: no path here is longer than the
+        // release's temporary file beside the destination was.
+        let parent = destination.deletingLastPathComponent()
+        var made: URL?
+        for _ in 0..<16 {
+            let candidate = parent.appendingPathComponent(Self.stagingNameForTesting?() ?? ".briglia-\(UUID().uuidString.prefix(8).lowercased())",
+                                                         isDirectory: true)
+            if mkdir(candidate.path, 0o700) == 0 { made = candidate; break }
+            if errno != EEXIST {
+                throw MindExportError.zipFailed("could not prepare the backup's folder: \(String(cString: strerror(errno)))")
+            }
+        }
+        guard let staging = made else {
+            throw MindExportError.zipFailed("could not prepare the backup's folder: every name tried was taken")
+        }
         defer { try? fm.removeItem(at: staging) }
         let folder = open(staging.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard folder >= 0 else {
             throw MindExportError.zipFailed("could not prepare the backup's folder: \(String(cString: strerror(errno)))")
         }
         var folderInfo = stat()
-        let folderPrivate = fstat(folder, &folderInfo) == 0 && folderInfo.st_uid == getuid() && folderInfo.st_mode & 0o077 == 0
-            && PrivateStorage.clearExtendedACL(fd: folder)
+        let folderPrivate = fchmod(folder, 0o700) == 0 && fstat(folder, &folderInfo) == 0 && folderInfo.st_uid == getuid()
+            && folderInfo.st_mode & 0o077 == 0 && PrivateStorage.clearExtendedACL(fd: folder)
         close(folder)
         guard folderPrivate else {
             throw MindExportError.notPrivate("its folder passes access rules on to new folders, and they could not be removed")
         }
-        let sibling = staging.appendingPathComponent(destination.lastPathComponent)
+        let sibling = staging.appendingPathComponent("b")
         let output = try PrivateStorage.openForAppend(sibling)
         // Nothing can have been passed on from the private folder; checked.
         guard PrivateStorage.clearExtendedACL(fd: output.fileDescriptor) else {
