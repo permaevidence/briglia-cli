@@ -19,15 +19,17 @@ from toolchain_hint_migration import (RULE, ANCHOR, BULLET, FOLLOW, MARKER, forw
 SOURCE = Path(__file__).resolve().parent.parent / 'TelegramConcierge'
 WIRE = set(RULE['wire_fixtures'])
 LIFE = set(RULE['lifecycle_captures'])
+# The subagent captures share the prompt builder, not the bullet (main lane only).
+SUBAGENT = {'subagent-forced-retry-0', 'subagent-forced-retry-1', 'subagent-forced-retry-2', 'subagent-midrun-0', 'subagent-midrun-2'}
 
 
 def swift_bullet():
     """The bullet as the Swift source builds it: the string literals of
     `shellToolsBullet`'s return expression, concatenated, `\\n` unescaped."""
     text = (SOURCE / 'Services/OpenRouterService+Preparation.swift').read_text()
-    start = text.index('static var shellToolsBullet: String {')
+    start = text.index('static func shellToolsBullet(lane: AffinityLane?) -> String {')
     body = text[start:text.index('\n    }\n', start)]
-    expression = body[body.index('return '):]
+    expression = body[body.rindex('return '):]       # the last return: the bullet (the guard's is empty)
     pieces = re.findall(r'"((?:[^"\\]|\\.)*)"', expression)
     return ''.join(pieces).replace('\\n', '\n')
 
@@ -38,20 +40,32 @@ class ToolchainHintMigrationTests(unittest.TestCase):
         return gws(image(agents_md(identity(web(chronology(reasoning(read_file(original)))), os_name))))
 
     def test_rule_is_one_exact_insertion(self):
-        self.assertEqual((len(WIRE), len(LIFE)), (35, 21))
+        self.assertEqual((len(WIRE), len(LIFE)), (35, 16))
+        self.assertFalse(LIFE & SUBAGENT)
         self.assertEqual(WIRE, {f'{m}-{i}' for m in ('glm-5.3', 'kimi-k3', 'kimi-k2.7-code', 'qwen3.8-max', 'custom-model',
                                                     'local-model', 'anthropic_claude-sonnet-4') for i in range(6, 11)})
         self.assertTrue(RULE['anchor'].endswith('\n') and RULE['bullet'].endswith('\n') and RULE['follow'].startswith('\n'))
         self.assertTrue(RULE['bullet'].startswith('- ') and RULE['bullet'].count('\n') == 1)
         self.assertIn('briglia-toolchain status', RULE['bullet'])
+        self.assertIn('python3 -m pip install', RULE['bullet'])
         self.assertNotIn('"', RULE['bullet'])
+        self.assertEqual(RULE['bullet'].count("Briglia's own tools come first"), 1)
 
     def test_rule_matches_the_source(self):
         self.assertEqual(swift_bullet(), RULE['bullet'])
         text = (SOURCE / 'Services/OpenRouterService+Preparation.swift').read_text()
         # The bullet's line sits right after the remote-repos bullet, before the blank line.
-        self.assertEqual(text.count('use the gh CLI.\n            \\(Self.shellToolsBullet)\n            For simple questions'), 1)
-        self.assertIn('guard PackPlatform.current != nil else { return "" }', text)
+        self.assertEqual(text.count('use the gh CLI.\n            \\(Self.shellToolsBullet(lane: lane))\n            For simple questions'), 1)
+        # The main agent's lane only, and only where tool packs exist.
+        self.assertIn('guard lane == .main, PackPlatform.current != nil else { return "" }', text)
+        self.assertIn('        editing: EditingConfig = .standard,\n        lane: AffinityLane? = nil\n    ) -> PreparedConversation {', text)
+        # Every request builder passes its own lane; the token estimates (the main agent's) pass .main.
+        service = (SOURCE / 'Services/OpenRouterService.swift').read_text()
+        self.assertEqual(service.count('persona: persona, editing: context.editing, lane: lane'), 2)
+        self.assertEqual(service.count('prepareConversation('), 2)
+        estimate = (SOURCE / 'Services/ActiveTurnCompaction.swift').read_text()
+        self.assertEqual(estimate.count('persona: persona, editing: editing, lane: .main)'), 1)
+        self.assertEqual(estimate.count('prepareConversation('), 1)
 
     def test_frozen_bodies_change_only_by_the_insertion(self):
         for filename, os_name in [('local-darwin-arm64-r2.json', 'Mac'),
@@ -90,6 +104,8 @@ class ToolchainHintMigrationTests(unittest.TestCase):
         with self.assertRaises(RuntimeError): forward(no_blank)                     # wrong context
         moved = once.replace(ANCHOR + BULLET, ANCHOR, 1).replace(b'"model":', b'"model":"' + BULLET + b'","x":', 1)
         with self.assertRaises(RuntimeError): reverse(moved)                        # bullet elsewhere
+        extra = once.replace(b'"model":', b'"model":"' + ANCHOR + b'","x":', 1)
+        with self.assertRaises(RuntimeError): reverse(extra)                        # a second, bare anchor
 
     def test_inventory_changes_fail(self):
         fixtures = self.fixtures()
@@ -119,9 +135,10 @@ class ToolchainHintMigrationTests(unittest.TestCase):
             data = json.loads((Path(__file__).parent / 'fixtures/chat-lifecycle' / name).read_text())['fixtures']
             reference = {c['fixture']: base64.b64decode(c['body']) for c in data['captures']}
             # The frozen evidence: the remote-repos bullet in 22 reference
-            # captures (the 21 + loop-exhausted-1, which the candidate no longer sends).
+            # captures (the 16 main-agent ones, the 5 subagent ones, and
+            # loop-exhausted-1, which the candidate no longer sends).
             names = {n for n, b in reference.items() if (ANCHOR + FOLLOW) in b}
-            self.assertEqual(names - {'loop-exhausted-1'}, LIFE, name)
+            self.assertEqual(names - {'loop-exhausted-1'}, LIFE | SUBAGENT, name)
             captures = []
             for n, b in sorted(reference.items()):
                 if n == 'loop-exhausted-1':
@@ -144,6 +161,11 @@ class ToolchainHintMigrationTests(unittest.TestCase):
             plain = next(c for c in stray['captures'] if c['fixture'] not in LIFE)
             plain['body'] = base64.b64encode(base64.b64decode(plain['body']) + MARKER).decode()
             with self.assertRaises(RuntimeError): reverse_candidate(stray)
+            # A subagent capture that carries the bullet is not reviewed: refused.
+            leaked = copy.deepcopy(actual)
+            sub = next(c for c in leaked['captures'] if c['fixture'] in SUBAGENT)
+            sub['body'] = base64.b64encode(forward(base64.b64decode(sub['body']))).decode()
+            with self.assertRaises(RuntimeError): reverse_candidate(leaked)
 
 
 if __name__ == '__main__':

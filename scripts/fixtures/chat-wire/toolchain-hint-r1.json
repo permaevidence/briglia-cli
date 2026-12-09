@@ -1,8 +1,8 @@
 {
- "_comment": "Wire r13 / lifecycle toolchain-hint step (0.2.76, follow-up 11, owner OK 2026-12-07): the main system prompt's tool-use guidance gains one bullet after the remote-repos bullet, on platforms with tool packs (every platform the frozen captures were made on). One exact insertion with a fail-closed inventory. Wire is forward on the reviewed captures (after r12); lifecycle names are CANDIDATE captures and the bullet is removed from them before the existing drop-gws-wa step.",
+ "_comment": "Wire r13 / lifecycle toolchain-hint step (0.2.76, follow-up 11, owner OK 2026-12-07): the MAIN agent's system prompt (the .main lane; subagents share the builder but not the bullet) gains one bullet in its tool-use guidance, after the remote-repos bullet, on platforms with tool packs (every platform the frozen captures were made on). One exact insertion with a fail-closed inventory. Wire is forward on the reviewed captures (after r12); lifecycle names are CANDIDATE captures and the bullet is removed from them before the existing drop-gws-wa step. The subagent captures keep the remote-repos bullet without it.",
  "anchor": "For PR/Issue metadata, use the gh CLI.\n",
  "follow": "\nFor simple questions that do not depend on underlying content",
- "bullet": "- In your shell, Briglia's own tools come first: `python3`, `python` and `pip` are your Python environment (add packages with `pip install` and run them with that same `python3`; an activated project venv takes precedence), and `pandoc`, `rg` and, on macOS, `ffmpeg` are Briglia's own copies. The computer's own Python, when it has one, is `$BRIGLIA_SYSTEM_PYTHON`. `briglia-toolchain status` lists every tool and where it comes from.\n",
+ "bullet": "- In your shell, Briglia's own tools come first: `pandoc`, `rg` and, on macOS, `ffmpeg` are Briglia's own copies. Once `briglia-toolchain status python` says ready, `python3`, `python` and `pip` are your own Python environment: install packages with `python3 -m pip install` and run them with that same `python3` (an activated project venv takes precedence); until then they are the computer's own. The computer's own Python, when it has one, is `$BRIGLIA_SYSTEM_PYTHON`. `briglia-toolchain status` lists every tool and where it comes from.\n",
  "wire_fixtures": [
   "anthropic_claude-sonnet-4-10",
   "anthropic_claude-sonnet-4-6",
@@ -56,11 +56,6 @@
   "midturn-carry-0",
   "midturn-carry-1",
   "midturn-no-tools-0",
-  "midturn-no-tools-1",
-  "subagent-forced-retry-0",
-  "subagent-forced-retry-1",
-  "subagent-forced-retry-2",
-  "subagent-midrun-0",
-  "subagent-midrun-2"
+  "midturn-no-tools-1"
  ]
 }

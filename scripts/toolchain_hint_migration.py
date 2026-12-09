@@ -1,19 +1,23 @@
 """Wire r13 / lifecycle toolchain-hint step: tell the agent where its tools are (0.2.76, follow-up 11).
 
 One exact insertion, with its own fail-closed inventory
-(fixtures/chat-wire/toolchain-hint-r1.json): the main system prompt's
-tool-use guidance gains one bullet, right after the remote-repos bullet,
-naming the shell's Python environment and launchers, the computer's own
-Python and `briglia-toolchain status`. The bullet is present only where tool
-packs exist (macOS on Apple silicon, Linux x86-64 and arm64), which covers
-every platform the frozen captures were made on.
+(fixtures/chat-wire/toolchain-hint-r1.json): the main agent's system prompt
+(the .main lane) gains one bullet in its tool-use guidance, right after the
+remote-repos bullet, naming Briglia's launchers, the Python environment once
+it is ready, the computer's own Python and `briglia-toolchain status`. The
+bullet is present only where tool packs exist (macOS on Apple silicon, Linux
+x86-64 and arm64), which covers every platform the frozen captures were made
+on. Subagents share the prompt builder but not the bullet: their captures
+keep the remote-repos bullet followed by the blank line.
 
 Never rewrites a frozen reference or normalizes prompt text. Wire inserts the
 bullet forward on the reviewed captures (after r12); lifecycle removes it from
 the CANDIDATE before the existing drop-gws-wa → r14 → r3 chain. Every listed
 capture must hold the anchor exactly once (with the blank line after it) and
-no bullet; every unlisted capture must hold neither the anchor's bullet nor
-the new bullet.
+no bullet (wire) or exactly the bullet (lifecycle candidate); an unlisted
+wire capture holds neither the anchor nor the bullet, and an unlisted
+lifecycle capture holds the anchor only as it was (followed by the blank
+line) and never the bullet.
 """
 import base64
 import copy
@@ -31,7 +35,7 @@ def escaped(text):
 ANCHOR = escaped(RULE['anchor'])          # the end of the remote-repos bullet, with its newline
 BULLET = escaped(RULE['bullet'])          # the new bullet line, with its newline
 FOLLOW = escaped(RULE['follow'])          # what follows the anchor today: the blank line
-MARKER = escaped('briglia-toolchain status')
+MARKER = escaped("Briglia's own tools come first")   # once in the bullet, nowhere else
 
 
 def forward(body):
@@ -41,7 +45,7 @@ def forward(body):
 
 
 def reverse(body):
-    if body.count(ANCHOR + BULLET + FOLLOW) != 1 or body.count(MARKER) != 1:
+    if body.count(ANCHOR + BULLET + FOLLOW) != 1 or body.count(ANCHOR) != 1 or body.count(MARKER) != 1:
         raise RuntimeError('Expected the toolchain bullet exactly once, right after the remote-repos bullet')
     return body.replace(ANCHOR + BULLET + FOLLOW, ANCHOR + FOLLOW, 1)
 
@@ -71,7 +75,8 @@ def reverse_candidate(actual):
         body = base64.b64decode(capture['body'], validate=True)
         if capture['fixture'] in names:
             body = reverse(body)
-        elif ANCHOR in body or MARKER in body:
-            raise RuntimeError(f"{capture['fixture']}: tool-use guidance on an unreviewed lifecycle capture")
+        elif MARKER in body or body.count(ANCHOR) != body.count(ANCHOR + FOLLOW):
+            # A subagent capture keeps the remote-repos bullet as it was.
+            raise RuntimeError(f"{capture['fixture']}: the toolchain bullet on an unreviewed lifecycle capture")
         capture['body'] = base64.b64encode(body).decode()
     return result

@@ -223,7 +223,7 @@ extension OpenRouterService {
             calendarContext: calendar, emailContext: email, chunkSummaries: summaries,
             totalChunkCount: totalChunks, turnStartDate: date, finalResponseInstruction: nil,
             tailSystemMessage: nil, tailUserMessage: nil, deferredMCPSummaries: deferred,
-            persona: persona, editing: editing)
+            persona: persona, editing: editing, lane: .main)   // the main agent's estimates (every caller)
         Self.estimateSystemPromptObserverForTesting?(prepared.systemPrompt)
         // Sorted keys: tool definitions are rebuilt every round and their
         // dictionaries iterate in a per-instance order, so unsorted bytes

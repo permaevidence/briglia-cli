@@ -1477,7 +1477,7 @@ actor OpenRouterService {
             finalResponseInstruction: finalResponseInstruction,
             tailSystemMessage: tailSystemMessage, tailUserMessage: tailUserMessage,
             deferredMCPSummaries: deferredMCPSummaries, promptStyle: promptStyle,
-            persona: persona, editing: context.editing
+            persona: persona, editing: context.editing, lane: lane
         )
         conversation.imageLog = imageLog
         conversation.patientRetry = patientRetry
@@ -1509,7 +1509,7 @@ actor OpenRouterService {
                 finalResponseInstruction: finalResponseInstruction,
                 tailSystemMessage: tailSystemMessage, tailUserMessage: tailUserMessage,
                 deferredMCPSummaries: deferredMCPSummaries, promptStyle: promptStyle,
-                persona: persona, editing: context.editing
+                persona: persona, editing: context.editing, lane: lane
             )
             rebuilt.imageLog = imageLog
             do {

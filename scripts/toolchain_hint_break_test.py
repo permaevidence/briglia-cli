@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Deliberate breaks for the r13 toolchain-hint step (0.2.76, follow-up 11).
 
-Copies scripts/ and the one Swift file the test reads into a scratch
+Copies scripts/ and the three Swift files the test reads into a scratch
 directory, applies one mutation at a time, and requires the NAMED test of
 scripts/toolchain_hint_migration_test.py to fail there. No build, no binary;
 the repository is never modified.
@@ -17,6 +17,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 PREP = "TelegramConcierge/Services/OpenRouterService+Preparation.swift"
+SWIFT = [PREP, "TelegramConcierge/Services/OpenRouterService.swift", "TelegramConcierge/Services/ActiveTurnCompaction.swift"]
 MIG = "scripts/toolchain_hint_migration.py"
 RULE = "scripts/fixtures/chat-wire/toolchain-hint-r1.json"
 
@@ -25,23 +26,31 @@ BREAKS = [
     ("T1 the Swift bullet's wording drifts from the reviewed rule", "test_rule_matches_the_source",
      [(PREP, "lists every tool and where it comes from.\\n", "lists every tool.\\n")]),
     ("T2 the bullet moves below the blank line", "test_rule_matches_the_source",
-     [(PREP, "use the gh CLI.\n            \\(Self.shellToolsBullet)\n            For simple questions",
-       "use the gh CLI.\n\n            \\(Self.shellToolsBullet)For simple questions")]),
+     [(PREP, "use the gh CLI.\n            \\(Self.shellToolsBullet(lane: lane))\n            For simple questions",
+       "use the gh CLI.\n\n            \\(Self.shellToolsBullet(lane: lane))For simple questions")]),
     ("T3 the bullet is sent on every platform", "test_rule_matches_the_source",
-     [(PREP, '        guard PackPlatform.current != nil else { return "" }\n', "")]),
+     [(PREP, '        guard lane == .main, PackPlatform.current != nil else { return "" }\n', '        guard lane == .main else { return "" }\n')]),
+    ("T9 the bullet is sent to subagents too", "test_rule_matches_the_source",
+     [(PREP, '        guard lane == .main, PackPlatform.current != nil else { return "" }\n', '        guard PackPlatform.current != nil else { return "" }\n')]),
+    ("T10 the token estimate builds a prompt without the bullet", "test_rule_matches_the_source",
+     [("TelegramConcierge/Services/ActiveTurnCompaction.swift", "persona: persona, editing: editing, lane: .main)", "persona: persona, editing: editing)")]),
     ("T4 an unlisted wire capture may carry the bullet", "test_inventory_changes_fail",
      [(MIG, "        elif ANCHOR in body or MARKER in body:\n            raise RuntimeError(f'{name}: tool-use guidance on an unreviewed wire capture')\n", "")]),
     ("T5 the insertion lands anywhere the anchor is", "test_the_insertion_alone_and_in_context",
      [(MIG, "    if body.count(ANCHOR + FOLLOW) != 1 or body.count(ANCHOR) != 1 or MARKER in body:",
        "    if body.count(ANCHOR) < 1:")]),
     ("T6 the reverse removes a bullet found anywhere", "test_the_insertion_alone_and_in_context",
-     [(MIG, "    if body.count(ANCHOR + BULLET + FOLLOW) != 1 or body.count(MARKER) != 1:",
+     [(MIG, "    if body.count(ANCHOR + BULLET + FOLLOW) != 1 or body.count(ANCHOR) != 1 or body.count(MARKER) != 1:",
        "    if body.count(BULLET) != 1:"),
       (MIG, "    return body.replace(ANCHOR + BULLET + FOLLOW, ANCHOR + FOLLOW, 1)", "    return body.replace(BULLET, b'', 1)")]),
     ("T7 a lifecycle capture outside the inventory may carry the bullet", "test_lifecycle_reverse_over_the_frozen_captures",
-     [(MIG, "        elif ANCHOR in body or MARKER in body:\n            raise RuntimeError(f\"{capture['fixture']}: tool-use guidance on an unreviewed lifecycle capture\")\n", "")]),
+     [(MIG, "        elif MARKER in body or body.count(ANCHOR) != body.count(ANCHOR + FOLLOW):", "        elif False:")]),
+    ("T11 the reverse accepts a second, bare anchor", "test_the_insertion_alone_and_in_context",
+     [(MIG, " or body.count(ANCHOR) != 1 or body.count(MARKER) != 1:", " or body.count(MARKER) != 1:")]),
     ("T8 the wire inventory loses a fixture", "test_rule_is_one_exact_insertion",
      [(RULE, '  "anthropic_claude-sonnet-4-10",\n', "")]),
+    ("T12 a subagent capture is listed again", "test_rule_is_one_exact_insertion",
+     [(RULE, '  "midturn-no-tools-1"\n', '  "midturn-no-tools-1",\n  "subagent-midrun-0"\n')]),
 ]
 
 
@@ -83,7 +92,8 @@ def main():
         tree = work / "tree"
         shutil.copytree(ROOT / "scripts", tree / "scripts")
         (tree / PREP).parent.mkdir(parents=True)
-        shutil.copy2(ROOT / PREP, tree / PREP)
+        for rel in SWIFT:          # the Swift files the migration test reads
+            shutil.copy2(ROOT / rel, tree / rel)
         control = run_test(tree)
         ok = control.returncode == 0
         print(("✔" if ok else "✖") + " positive control: the unmodified copy passes the migration test", flush=True)
