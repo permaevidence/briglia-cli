@@ -1525,7 +1525,9 @@ enum HostContractRoles {
         ]
         if let data = try? JSONSerialization.data(withJSONObject: facts) { try? data.write(to: URL(fileURLWithPath: report)) }
         HostContext.prepareForReexec()
-        var cargs: [UnsafeMutablePointer<CChar>?] = [target, "daemon"].map { strdup($0) }
+        // Typed first: Swift 6.1 infers a bare literal from strdup's pointer parameter and rejects the Strings.
+        let words: [String] = [target, "daemon"]
+        var cargs: [UnsafeMutablePointer<CChar>?] = words.map { strdup($0) }
         cargs.append(nil)
         execv(target, cargs)
         Foundation.exit(127)
