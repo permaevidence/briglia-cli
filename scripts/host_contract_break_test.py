@@ -569,8 +569,8 @@ BREAKS = [
      "            walkLock.lock(); lateWalk = measurement; walkLock.unlock()\n",
      "            _ = measurement\n", group("landing"), False),
     ("HB166 a link where the fallback goes counts as Briglia's private folder", "LU12", LANDING,
-     "            guard lstat(path.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_uid == getuid() else { return false }\n",
-     "            guard stat(path.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_uid == getuid() else { return false }\n",
+     "            guard lstat(path.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_uid == getuid(),\n",
+     "            guard stat(path.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_uid == getuid(),\n",
      group("landing"), False),
     ("HB167 the backup is written with the default mode (readable by other accounts in the home folder)", "LD7", MINDEXPORT,
      "        let output = try PrivateStorage.openForAppend(sibling)\n",
@@ -579,6 +579,14 @@ BREAKS = [
     ("HB168 `scratch` is left out of the sweep under the configuration root too", "LU13", PRIVATESTORAGE,
      "        excludedRootChildren.contains(name) || (isData && excludedDataRootChildren.contains(name))\n",
      "        excludedRootChildren.contains(name) || excludedDataRootChildren.contains(name)\n", group("landing"), False),
+    ("HB169 the backup keeps the access entries its folder passes on (macOS ACL)", "LD7", MINDEXPORT,
+     "        guard PrivateStorage.clearExtendedACL(fd: output.fileDescriptor) else {\n",
+     "        guard true else {\n", group("landing"), True),
+    ("HB170 a fallback folder with group or other bits counts as private", "LU12", LANDING,
+     "                  info.st_mode & 0o077 == 0 else { return false }\n",
+     "                  true else { return false }\n", group("landing"), True),
+    ("HB171 a fallback that could not be established is never tried again while the landing state stays", "LD20", LANDING,
+     "            if !ready { retryPreparation() }\n", "", group("landing"), False),
 ]
 
 

@@ -88,8 +88,18 @@ enum HostContractLanding {
         var scratchInfo = stat(), reposInfo = stat()
         let modes = lstat(scratchDir, &scratchInfo) == 0 && lstat(fallback.path, &reposInfo) == 0
             && scratchInfo.st_mode & 0o777 == 0o700 && reposInfo.st_mode & 0o777 == 0o700
-        log.check("LU12 a leftover link at scratch or scratch/repos (to real work) is not the fallback: nothing named or walked there, nothing made in it; a real folder is made or tightened to 0700",
-                  linkCases.isEmpty && remade == fallback && modes, "\(linkCases) \(String(describing: remade)) modes \(modes)")
+        var stuck = true
+        #if os(macOS)
+        // A wide component whose mode cannot be changed (an immutable folder):
+        // never reported private.
+        chmod(scratchDir, 0o755)
+        chflags(scratchDir, UInt32(UF_IMMUTABLE))
+        stuck = LandingAccess.preparedFallback() == nil && !LandingAccess.isPrivateFallback()
+        chflags(scratchDir, 0)
+        stuck = stuck && LandingAccess.preparedFallback() == fallback && LandingAccess.isPrivateFallback()
+        #endif
+        log.check("LU12 a leftover link at scratch or scratch/repos (to real work) is not the fallback: nothing named or walked there, nothing made in it; a real folder is made or tightened to 0700, and one that cannot be tightened is not private",
+                  linkCases.isEmpty && remade == fallback && modes && stuck, "\(linkCases) \(String(describing: remade)) modes \(modes) stuck \(stuck)")
 
         // `scratch` is left out of the sweep under the data root only.
         let cfg = base + "/sweep-config", dat = base + "/sweep-data"
@@ -236,6 +246,14 @@ enum HostContractLanding {
 
     static func landing() -> String? { HostContractDaemon.status(3)?["landing"] as? String }
 
+    /// The extended access entries left on a file (macOS ACL); -1 unreadable.
+    static func aclEntries(_ path: String) -> Int {
+        let fd = open(path, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else { return -1 }
+        defer { close(fd) }
+        return PrivateStorage.extendedACLEntries(fd: fd)
+    }
+
     /// The permission bits of a file (lstat), or 0.
     static func mode(_ path: String) -> mode_t {
         var info = stat()
@@ -285,6 +303,13 @@ enum HostContractLanding {
         ]
         let fallback = LandingAccess.fallbackScratchReposRoot.path
 
+        #if os(macOS)
+        // Both destinations pass a read entry for everyone on to new files.
+        for dir in [home, home + "/Desktop"] {
+            _ = HostContractLab.run(["/bin/chmod", "+a", "group:everyone allow read,file_inherit", dir], environment: [:], timeout: 20)
+        }
+        #endif
+
         // A plain start, as a LaunchAgent makes it: no host, no terminal.
         let startedAt = Date()
         let plain = HostContractDaemon.start(environment, hosted: nil)
@@ -321,10 +346,10 @@ enum HostContractLanding {
                   && HostContractDaemon.status(5)?["pid"] as? Int == Int(plain.pid), "\(String(describing: imported))")
         let exported = export()
         let homeBackups = (try? FileManager.default.contentsOfDirectory(atPath: home))?.filter { $0.hasSuffix(".mind") } ?? []
-        log.check("LD7 /exportmind with the Desktop held: the backup goes to the home folder, owner-only (0600), and the reply says why",
+        log.check("LD7 /exportmind with the Desktop held: the backup goes to the home folder, owner-only (0600, and no access entry the folder passes on), and the reply says why",
                   exported?.contains("Memory backup saved") == true && exported?.contains("\(home)/briglia-mind-lite-") == true
                   && exported?.contains("macOS is still asking whether Briglia may use your Desktop") == true && homeBackups.count == 1
-                  && homeBackups.allSatisfy { mode(home + "/" + $0) == 0o600 },
+                  && homeBackups.allSatisfy { mode(home + "/" + $0) == 0o600 && aclEntries(home + "/" + $0) == 0 },
                   "\(String(describing: exported)) \(homeBackups) \(homeBackups.map { String(mode(home + "/" + $0), radix: 8) })")
 
         // The user answers.
@@ -343,9 +368,9 @@ enum HostContractLanding {
                   && !reimport.contains("macOS is asking"), reimport)
         let desktopExport = export() ?? ""
         let desktopBackups = (try? FileManager.default.contentsOfDirectory(atPath: home + "/Desktop"))?.filter { $0.hasSuffix(".mind") } ?? []
-        log.check("LD10 and /exportmind writes to the Desktop again, owner-only (0600), with no note",
+        log.check("LD10 and /exportmind writes to the Desktop again, owner-only (0600, no inherited access entry), with no note",
                   desktopExport.contains("\(home)/Desktop/briglia-mind-lite-") && !desktopExport.contains("macOS") && desktopBackups.count == 1
-                  && desktopBackups.allSatisfy { mode(home + "/Desktop/" + $0) == 0o600 }, desktopExport)
+                  && desktopBackups.allSatisfy { mode(home + "/Desktop/" + $0) == 0o600 && aclEntries(home + "/Desktop/" + $0) == 0 }, desktopExport)
         kill(plain.pid, SIGTERM)
         let plainCode = plain.wait(40)
         log.check("LD11 SIGTERM ends it gracefully (exit 0)", plainCode == 0 && plain.text.contains("Shutting down"), "\(String(describing: plainCode))")
@@ -390,6 +415,13 @@ enum HostContractLanding {
         let closed = base + "/landing-closed"
         try? FileManager.default.createDirectory(atPath: closed, withIntermediateDirectories: true)
         chmod(closed, 0)
+        // And the fallback cannot be established at first: a leftover link.
+        let decoy = base + "/decoy"
+        try? FileManager.default.createDirectory(atPath: decoy, withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: decoy + "/keep", contents: Data("work".utf8))
+        let dataScratch = StoragePaths.dataRoot.appendingPathComponent("scratch").path
+        try? FileManager.default.removeItem(atPath: dataScratch)
+        symlink(decoy, dataScratch)
         environment[LandingZone.testRootKey] = closed
         environment["BRIGLIA_TEST_PROTECTED_ROOTS"] = home + "/Desktop:" + home + "/Downloads"
         let denied = HostContractDaemon.start(environment, hosted: nil)
@@ -404,6 +436,16 @@ enum HostContractLanding {
             log.check("LD15 a folder that can't be entered: not_known with the reason, and /status says so",
                       failed && reply?["landing_reason"] as? String == String(cString: strerror(EACCES))
                       && line.contains("can't be used (\(String(cString: strerror(EACCES))))"), "\(String(describing: reply?["landing"])) \(line.suffix(300))")
+            let noScratch = line.contains("No scratch folder of Briglia's is usable")
+            unlink(dataScratch)
+            var repaired = ""
+            let tookIt = HostContractLab.waitUntil(10) {
+                repaired = command("/status")?.joined(separator: "\n") ?? ""
+                return repaired.contains("Scratch work goes to \(fallback)")
+            }
+            log.check("LD20 a fallback that could not be established (a leftover link) is taken once repaired, while the landing state stays; the linked folder is left alone",
+                      noScratch && tookIt && landing() == "not_known" && !FileManager.default.fileExists(atPath: decoy + "/repos")
+                      && FileManager.default.fileExists(atPath: decoy + "/keep"), "\(line.suffix(300)) / \(repaired.suffix(300))")
             chmod(closed, 0o700)
             log.check("LD16 made usable, it is picked up by the next check without a restart", HostContractLab.waitUntil(10) { landing() == "available" },
                       "\(String(describing: landing()))")

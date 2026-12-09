@@ -492,6 +492,13 @@ actor MindExportService {
         // through the rename, wherever it goes (the home folder may be
         // readable by other accounts). Copied in 1 MiB chunks.
         let output = try PrivateStorage.openForAppend(sibling)
+        // Mode bits are not all: on macOS a folder can pass access entries
+        // on to new files (an ACL). None may stay; if they cannot be taken
+        // off, nothing is written.
+        guard PrivateStorage.clearExtendedACL(fd: output.fileDescriptor) else {
+            try? output.close()
+            throw MindExportError.notPrivate("its folder passes access rules on to new files, and they could not be removed")
+        }
         let input = try FileHandle(forReadingFrom: tempZip)
         do {
             while let chunk = try input.read(upToCount: 1_048_576), !chunk.isEmpty {
@@ -601,6 +608,7 @@ enum MindExportError: LocalizedError {
     case toolMissing(String)
     case unsafeArchive(String)
     case permissionsNotApplied(String)
+    case notPrivate(String)
 
     var errorDescription: String? {
         switch self {
@@ -614,6 +622,8 @@ enum MindExportError: LocalizedError {
             return "The backup contains an entry that must not be restored (\(what)). No data was changed."
         case .permissionsNotApplied(let what):
             return "The backup was restored but some entries could not be made owner-only: \(what)"
+        case .notPrivate(let why):
+            return "The backup could not be made readable by you alone (\(why)), so it was not saved."
         case .toolMissing(let name):
             return "`\(name)` is not installed on this machine — install it (Linux: `sudo apt install zip unzip`) and retry. No data was changed."
         }

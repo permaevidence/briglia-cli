@@ -55,14 +55,15 @@ final class LandingAccess: @unchecked Sendable {
     }
 
     /// `scratch` and `scratch/repos` under the data root are each a real
-    /// directory of this user: no link (`lstat`), the right owner. Nothing
-    /// is made or changed.
+    /// directory of this user: no link (`lstat`), the right owner, no group
+    /// or other bits. Nothing is made or changed.
     static func isPrivateFallback() -> Bool {
         var path = StoragePaths.dataRoot
         for name in ["scratch", "repos"] {
             path = path.appendingPathComponent(name, isDirectory: true)
             var info = stat()
-            guard lstat(path.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_uid == getuid() else { return false }
+            guard lstat(path.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_uid == getuid(),
+                  info.st_mode & 0o077 == 0 else { return false }
         }
         return true
     }
@@ -80,7 +81,7 @@ final class LandingAccess: @unchecked Sendable {
                 guard errno == ENOENT, (try? PrivateStorage.ensureDirectory(path)) != nil, lstat(path.path, &info) == 0 else { return nil }
             }
             guard info.st_mode & S_IFMT == S_IFDIR, info.st_uid == getuid() else { return nil }
-            if info.st_mode & 0o077 != 0 { _ = chmod(path.path, info.st_mode & 0o7700) }
+            if info.st_mode & 0o077 != 0, chmod(path.path, info.st_mode & 0o7700) != 0 { return nil }
         }
         return isPrivateFallback() ? path : nil
     }
@@ -94,6 +95,9 @@ final class LandingAccess: @unchecked Sendable {
     private var fallbackReady = false
     /// The reports of changes, in order.
     private let reports = DispatchQueue(label: "briglia.landing-reports")
+    /// A retry of the fallback's preparation is scheduled (read and written
+    /// on `reports` only).
+    private var preparationRetryPending = false
 
     var current: State {
         lock.lock(); defer { lock.unlock() }
@@ -235,6 +239,7 @@ final class LandingAccess: @unchecked Sendable {
             }
             let ready = Self.preparedFallback() != nil
             lock.lock(); fallbackReady = ready; lock.unlock()
+            if !ready { retryPreparation() }
             let scratch = ready ? "Scratch work goes to \(Self.display(Self.fallbackScratchReposRoot.path))"
                                 : "\(Self.display(Self.fallbackScratchReposRoot.path)) is not a private folder of Briglia's either, so scratch work has no folder of its own"
             switch now {
@@ -247,6 +252,22 @@ final class LandingAccess: @unchecked Sendable {
             case .failed(let reason):
                 print("[LandingZone] \(folder) can't be used (\(reason)). \(scratch); Briglia checks again every \(Int(Self.retryInterval)) s.")
             }
+        }
+    }
+
+    /// A fallback that could not be established is tried again every
+    /// `retryInterval` seconds while a state needs it, whether or not the
+    /// landing state changes meanwhile (a folder repaired by hand is taken).
+    private func retryPreparation() {
+        guard !preparationRetryPending else { return }
+        preparationRetryPending = true
+        reports.asyncAfter(deadline: .now() + Self.retryInterval) { [self] in
+            preparationRetryPending = false
+            let now = snapshot
+            guard now.state != .available, now.state != .checking, !now.fallbackReady else { return }
+            guard Self.preparedFallback() != nil else { return retryPreparation() }
+            lock.lock(); fallbackReady = true; lock.unlock()
+            print("[LandingZone] Scratch work goes to \(Self.display(Self.fallbackScratchReposRoot.path)) now.")
         }
     }
 

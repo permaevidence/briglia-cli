@@ -443,6 +443,43 @@ enum PrivateStorage {
         }
     }
 
+    /// Takes every extended access entry (macOS ACL) off an open file, such
+    /// as the entries a folder passes on to new files, which the mode bits do
+    /// not limit; true when none is left. A file system without ACLs has
+    /// none to take off. On Linux the mode a file is created with also caps
+    /// what a folder's default entries grant (the mask): nothing to do.
+    static func clearExtendedACL(fd: Int32) -> Bool {
+        #if os(macOS)
+        guard let empty = acl_init(0) else { return false }
+        defer { acl_free(UnsafeMutableRawPointer(empty)) }
+        if acl_set_fd_np(fd, empty, ACL_TYPE_EXTENDED) != 0 {
+            return errno == ENOTSUP || errno == EOPNOTSUPP
+        }
+        return extendedACLEntries(fd: fd) == 0
+        #else
+        return true
+        #endif
+    }
+
+    /// The number of extended access entries (macOS ACL) on an open file:
+    /// 0 when none, -1 when they cannot be read. Always 0 on Linux.
+    static func extendedACLEntries(fd: Int32) -> Int {
+        #if os(macOS)
+        guard let acl = acl_get_fd_np(fd, ACL_TYPE_EXTENDED) else { return errno == ENOENT ? 0 : -1 }
+        defer { acl_free(UnsafeMutableRawPointer(acl)) }
+        var count = 0
+        var entry: acl_entry_t?
+        var which = ACL_FIRST_ENTRY.rawValue
+        while acl_get_entry(acl, which, &entry) == 0 {
+            count += 1
+            which = ACL_NEXT_ENTRY.rawValue
+        }
+        return count
+        #else
+        return 0
+        #endif
+    }
+
     /// Opens (creating if needed, `0600`) a file for appending — for logs and
     /// other handle-based writers. An existing wider file is tightened; a
     /// symlink at the path is refused (`O_NOFOLLOW`).
