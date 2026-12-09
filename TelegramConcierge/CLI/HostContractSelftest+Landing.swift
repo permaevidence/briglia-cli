@@ -272,10 +272,12 @@ enum HostContractLanding {
 
         // A destination as deep as the release could still write: its
         // temporary file beside the destination was 14 bytes longer than the
-        // destination's own path. No path of the export may be longer.
+        // destination's own path (here PATH_MAX - 2, which fits). No path of
+        // the export may be longer; repeating the backup's name inside the
+        // private folder would reach PATH_MAX + 2.
         let maxPath = Int(PATH_MAX)
         let name = "briglia-mind-lite-deep.mind"
-        let target = maxPath - 24
+        let target = maxPath - 16
         var deep = base + "/deep"
         while target - (deep.utf8.count + 1 + name.utf8.count) > 200 { deep += "/" + String(repeating: "d", count: 199) }
         let rest = target - (deep.utf8.count + 1 + name.utf8.count) - 1
