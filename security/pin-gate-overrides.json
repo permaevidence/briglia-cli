@@ -24,6 +24,22 @@
       "approvedBy": "Matteo",
       "approvedOn": "2026-12-09",
       "expires": "2026-12-23"
+    },
+    {
+      "component": "toolpack:chrome-headless-shell",
+      "blocker": "cft-stable:160.0.8195.19",
+      "reason": "Owner-approved (Telegram 9435, 2026-12-09): 0.2.77 keeps Chrome 158, which v0.2.75 users already run. Chrome for Testing Stable moved to 160.0.8195.19 while 0.2.76 was being signed; 160 needs the recorded network-off isolation test on macOS + Linux x86/ARM before it can ship; follow-up release with 160 once Linux servers are available. PDF engine runs with JS and network off.",
+      "approvedBy": "Matteo",
+      "approvedOn": "2026-12-09",
+      "expires": "2026-12-23"
+    },
+    {
+      "component": "toolpack:chromium",
+      "blocker": "cft-stable:160.0.8195.19",
+      "reason": "Owner-approved (Telegram 9435, 2026-12-09): 0.2.77 keeps Chrome 158, which v0.2.75 users already run. Chrome for Testing Stable moved to 160.0.8195.19 while 0.2.76 was being signed; 160 needs the recorded network-off isolation test on macOS + Linux x86/ARM before it can ship; follow-up release with 160 once Linux servers are available. PDF engine runs with JS and network off.",
+      "approvedBy": "Matteo",
+      "approvedOn": "2026-12-09",
+      "expires": "2026-12-23"
     }
   ]
 }
