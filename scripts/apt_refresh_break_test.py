@@ -196,4 +196,6 @@ def main():
 if __name__ == "__main__":
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import test_tool_shims
+    import break_signals
+    break_signals.install()   # a signal restores planted files and ends the build (follow-up 8)
     sys.exit(test_tool_shims.guarded(main))

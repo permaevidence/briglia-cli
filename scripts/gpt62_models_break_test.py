@@ -65,10 +65,10 @@ BREAKS = [
                     ?? " Reasoning effort \\"\\(effort)\\" isn't available on \\(stored); cleared (endpoint default)."
             }
         }
-        try? KeychainHelper.saveBatch(changes)''',
+        // Phone polish §1.4, enforcement point 3''',
         '''            }
         }
-        try? KeychainHelper.saveBatch(changes)''')], PROVIDER),
+        // Phone polish §1.4, enforcement point 3''')], PROVIDER),
     ("B11 catalog order: Astra before Sol", "chatgpt list: exactly the owner's nine", [(S + "ResponsesAdapter.swift",
         '        ("gpt-6.2-sol", "GPT-6.2 Sol"),\n        ("gpt-6.2-astra", "GPT-6.2 Astra"),', '        ("gpt-6.2-astra", "GPT-6.2 Astra"),\n        ("gpt-6.2-sol", "GPT-6.2 Sol"),')], TELEGRAM),
     ("B12 GPT-6.2 Astra missing from the catalog", "model menu (ChatGPT): exactly GPT-6.2 Sol, GPT-6.2 Astra", [(S + "ResponsesAdapter.swift",
@@ -252,6 +252,7 @@ def main():
     for name in ("Package.swift", "Package.resolved"):
         shutil.copy2(ROOT / name, tree / name)
     shutil.copytree(ROOT / "TelegramConcierge", tree / "TelegramConcierge")
+    shutil.copytree(ROOT / "BrigliaLink", tree / "BrigliaLink")   # Package.swift's second target
     scratch = Path(args.keep_build) if args.keep_build else work / "build"
     failures = executed = 0
     try:
@@ -295,4 +296,7 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import break_signals
+    break_signals.install()   # a signal restores planted files and ends the build (follow-up 8)
     sys.exit(main())

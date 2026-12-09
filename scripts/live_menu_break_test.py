@@ -156,8 +156,8 @@ BREAKS = [
      "            capture.projectAuth(store: directory.path, projected)", "            _ = projected"),
     ("L34 direct command writes ignore the failed invalidation", "selftest",
      "R2-2: the next direct command write is refused", S + "ConversationManager+SettingsWriter.swift",
-     "            // A failed invalidation blocks direct command writes too (R2-2).\n            do { try SettingsSupersede.flushUnflushedInvalidations() } catch {",
-     "            do { if Bool(\"false\") == true { try SettingsSupersede.flushUnflushedInvalidations() } } catch {"),
+     "        // A failed invalidation blocks direct command writes too (R2-2).\n        do { try SettingsSupersede.flushUnflushedInvalidations() } catch {",
+     "        do { if Bool(\"false\") == true { try SettingsSupersede.flushUnflushedInvalidations() } } catch {"),
     ("L35 the invalidation is kept in memory only", "selftest",
      "R2-2: the invalidated change is recorded outside the pending file", W,
      "        _ = try PrivateStorage.writeAtomically(data, to: tombstoneURL, mode: 0o600)", "        _ = data"),
@@ -296,4 +296,6 @@ def main():
 if __name__ == "__main__":
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import test_tool_shims
+    import break_signals
+    break_signals.install()   # a signal restores planted files and ends the build (follow-up 8)
     sys.exit(test_tool_shims.guarded(main))
