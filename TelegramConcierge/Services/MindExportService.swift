@@ -63,6 +63,10 @@ actor MindExportService {
     }
 
     /// Export user data to a ZIP file at the specified destination.
+    /// Selftests only: called with the private staging folder and the new
+    /// backup file, before any byte is written.
+    nonisolated(unsafe) static var afterStagingForTesting: ((URL, URL) -> Void)?
+
     func exportMind(to destination: URL, scope: ExportScope = .full) async throws {
         ProtectedFolders.testHold(destination.deletingLastPathComponent().path)
         let fm = FileManager.default
@@ -478,27 +482,44 @@ actor MindExportService {
             throw MindExportError.zipFailed(errorMessage)
         }
         
-        // Atomic hand-off (Codex, 2026-08-27): copy the finished zip to a
-        // hidden SIBLING of the destination (same directory → same volume),
-        // then rename(2) it into place — atomic replacement on both Darwin
-        // and Linux, whether or not the destination already exists. The
-        // previous backup survives until a complete replacement is in
-        // place, and no partial file can ever sit at the destination path.
-        let sibling = destination.deletingLastPathComponent()
-            .appendingPathComponent(".\(destination.lastPathComponent).tmp-\(UUID().uuidString.prefix(8))")
-        defer { try? fm.removeItem(at: sibling) }
-        // The backup holds the conversation and the memory: the sibling is
-        // owner-only (0600) from its creation, before any byte, and keeps it
-        // through the rename, wherever it goes (the home folder may be
-        // readable by other accounts). Copied in 1 MiB chunks.
+        // Atomic hand-off (Codex, 2026-08-27): copy the finished zip into a
+        // hidden folder beside the destination (same volume), then rename(2)
+        // it into place — atomic replacement on both Darwin and Linux,
+        // whether or not the destination already exists. The previous backup
+        // survives until a complete replacement is in place, and no partial
+        // file can ever sit at the destination path.
+        //
+        // The backup holds the conversation and the memory, and the folder it
+        // goes to may be shared (a home folder other accounts can read, an
+        // access entry it passes on to new files). So the file is made in a
+        // private folder of its own beside the destination (same volume):
+        // that folder is 0700 and its inherited access entries are taken off
+        // and checked BEFORE the file exists, so no other account can ever
+        // open the file. The file is 0600 from its creation and keeps it
+        // through the rename. Copied in 1 MiB chunks.
+        let staging = destination.deletingLastPathComponent()
+            .appendingPathComponent(".\(destination.lastPathComponent).staging-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try PrivateStorage.ensureDirectory(staging)
+        defer { try? fm.removeItem(at: staging) }
+        let folder = open(staging.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard folder >= 0 else {
+            throw MindExportError.zipFailed("could not prepare the backup's folder: \(String(cString: strerror(errno)))")
+        }
+        var folderInfo = stat()
+        let folderPrivate = fstat(folder, &folderInfo) == 0 && folderInfo.st_uid == getuid() && folderInfo.st_mode & 0o077 == 0
+            && PrivateStorage.clearExtendedACL(fd: folder)
+        close(folder)
+        guard folderPrivate else {
+            throw MindExportError.notPrivate("its folder passes access rules on to new folders, and they could not be removed")
+        }
+        let sibling = staging.appendingPathComponent(destination.lastPathComponent)
         let output = try PrivateStorage.openForAppend(sibling)
-        // Mode bits are not all: on macOS a folder can pass access entries
-        // on to new files (an ACL). None may stay; if they cannot be taken
-        // off, nothing is written.
+        // Nothing can have been passed on from the private folder; checked.
         guard PrivateStorage.clearExtendedACL(fd: output.fileDescriptor) else {
             try? output.close()
-            throw MindExportError.notPrivate("its folder passes access rules on to new files, and they could not be removed")
+            throw MindExportError.notPrivate("access rules on the new file could not be removed")
         }
+        if let hook = Self.afterStagingForTesting { hook(staging, sibling) }
         let input = try FileHandle(forReadingFrom: tempZip)
         do {
             while let chunk = try input.read(upToCount: 1_048_576), !chunk.isEmpty {

@@ -116,6 +116,7 @@ enum HostContractLanding {
                   && PrivateStorage.classify(cfg + "/scratch/wide", configRoot: cfgURL, dataRoot: datURL) != .outside
                   && PrivateStorage.classify(dat + "/scratch/wide", configRoot: cfgURL, dataRoot: datURL) == .outside, named)
         access.setForTesting(.waiting)
+        await stagedExport(log, base: base)
 
         let cocoa = NSError(domain: NSCocoaErrorDomain, code: 513,
                             userInfo: [NSUnderlyingErrorKey: NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM))])
@@ -230,6 +231,46 @@ enum HostContractLanding {
         return await body()
     }
 
+    /// LU14: an export into a folder that passes access entries on (macOS)
+    /// makes the file in a private folder of its own, before any byte.
+    static func stagedExport(_ log: HostCheckLog, base: String) async {
+        let shared = base + "/shared-export"
+        try? FileManager.default.createDirectory(atPath: shared, withIntermediateDirectories: true)
+        var inherits = true
+        #if os(macOS)
+        let set = HostContractLab.run(["/bin/chmod", "+a", "group:everyone allow read,search,file_inherit,directory_inherit", shared],
+                                      environment: [:], timeout: 20)
+        let control = shared + "/control"
+        FileManager.default.createFile(atPath: control, contents: Data("c".utf8))
+        inherits = set.status == 0 && aclEntries(control) >= 1
+        unlink(control)
+        #endif
+        guard inherits else { return log.check("SETUP-LU14 the lab folder passes an access entry on to new files", false) }
+        final class Seen: @unchecked Sendable { var facts: [String] = [] }
+        let seen = Seen()
+        MindExportService.afterStagingForTesting = { staging, file in
+            var info = stat()
+            let folderMode = lstat(staging.path, &info) == 0 ? info.st_mode & 0o777 : 0
+            seen.facts = [
+                staging.deletingLastPathComponent().standardizedFileURL.path == URL(fileURLWithPath: shared).standardizedFileURL.path ? "beside" : "elsewhere",
+                file.deletingLastPathComponent().standardizedFileURL.path == staging.standardizedFileURL.path ? "inside" : "outside",
+                folderMode == 0o700 ? "folder-0700" : "folder-\(String(folderMode, radix: 8))",
+                aclEntries(staging.path) == 0 ? "folder-clean" : "folder-acl",
+                mode(file.path) == 0o600 ? "file-0600" : "file-\(String(mode(file.path), radix: 8))",
+                aclEntries(file.path) == 0 ? "file-clean" : "file-acl",
+            ]
+        }
+        defer { MindExportService.afterStagingForTesting = nil }
+        let destination = URL(fileURLWithPath: shared + "/staged.mind")
+        var failure = ""
+        do { try await MindExportService.shared.exportMind(to: destination, scope: .lite) } catch { failure = "\(error)" }
+        let left = ((try? FileManager.default.contentsOfDirectory(atPath: shared)) ?? []).filter { $0 != "staged.mind" }
+        log.check("LU14 the backup file is made in a private folder of its own beside the destination (0700, no access entry), owner-only before any byte; renamed into place, the folder removed",
+                  failure.isEmpty && seen.facts == ["beside", "inside", "folder-0700", "folder-clean", "file-0600", "file-clean"]
+                  && mode(destination.path) == 0o600 && aclEntries(destination.path) == 0 && left.isEmpty,
+                  "\(failure) \(seen.facts) left \(left)")
+    }
+
     final class Box: @unchecked Sendable {
         static let shared = Box()
         private let lock = NSLock()
@@ -304,9 +345,19 @@ enum HostContractLanding {
         let fallback = LandingAccess.fallbackScratchReposRoot.path
 
         #if os(macOS)
-        // Both destinations pass a read entry for everyone on to new files.
+        // Both destinations pass a read entry for everyone on to new files
+        // and folders; a control file shows that they do.
         for dir in [home, home + "/Desktop"] {
-            _ = HostContractLab.run(["/bin/chmod", "+a", "group:everyone allow read,file_inherit", dir], environment: [:], timeout: 20)
+            let set = HostContractLab.run(["/bin/chmod", "+a", "group:everyone allow read,file_inherit,directory_inherit", dir],
+                                          environment: [:], timeout: 20)
+            let control = dir + "/control-\(UUID().uuidString.prefix(6))"
+            FileManager.default.createFile(atPath: control, contents: Data("c".utf8))
+            let inherited = aclEntries(control)
+            unlink(control)
+            guard set.status == 0, inherited >= 1 else {
+                return log.check("SETUP-LD7 the lab folder \(dir) passes an access entry on to new files", false,
+                                 "chmod +a \(set.status) \(set.output.prefix(200)); control file entries \(inherited)")
+            }
         }
         #endif
 
@@ -349,7 +400,8 @@ enum HostContractLanding {
         log.check("LD7 /exportmind with the Desktop held: the backup goes to the home folder, owner-only (0600, and no access entry the folder passes on), and the reply says why",
                   exported?.contains("Memory backup saved") == true && exported?.contains("\(home)/briglia-mind-lite-") == true
                   && exported?.contains("macOS is still asking whether Briglia may use your Desktop") == true && homeBackups.count == 1
-                  && homeBackups.allSatisfy { mode(home + "/" + $0) == 0o600 && aclEntries(home + "/" + $0) == 0 },
+                  && homeBackups.allSatisfy { mode(home + "/" + $0) == 0o600 && aclEntries(home + "/" + $0) == 0 }
+                  && !((try? FileManager.default.contentsOfDirectory(atPath: home)) ?? []).contains { $0.contains(".staging-") },
                   "\(String(describing: exported)) \(homeBackups) \(homeBackups.map { String(mode(home + "/" + $0), radix: 8) })")
 
         // The user answers.
@@ -370,7 +422,9 @@ enum HostContractLanding {
         let desktopBackups = (try? FileManager.default.contentsOfDirectory(atPath: home + "/Desktop"))?.filter { $0.hasSuffix(".mind") } ?? []
         log.check("LD10 and /exportmind writes to the Desktop again, owner-only (0600, no inherited access entry), with no note",
                   desktopExport.contains("\(home)/Desktop/briglia-mind-lite-") && !desktopExport.contains("macOS") && desktopBackups.count == 1
-                  && desktopBackups.allSatisfy { mode(home + "/Desktop/" + $0) == 0o600 && aclEntries(home + "/Desktop/" + $0) == 0 }, desktopExport)
+                  && desktopBackups.allSatisfy { mode(home + "/Desktop/" + $0) == 0o600 && aclEntries(home + "/Desktop/" + $0) == 0 }
+                  && !((try? FileManager.default.contentsOfDirectory(atPath: home + "/Desktop")) ?? []).contains { $0.contains(".staging-") },
+                  desktopExport)
         kill(plain.pid, SIGTERM)
         let plainCode = plain.wait(40)
         log.check("LD11 SIGTERM ends it gracefully (exit 0)", plainCode == 0 && plain.text.contains("Shutting down"), "\(String(describing: plainCode))")
