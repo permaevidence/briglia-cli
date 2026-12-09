@@ -229,6 +229,7 @@ def main():
     for name in ("Package.swift", "Package.resolved"):
         shutil.copy2(ROOT / name, tree / name)
     shutil.copytree(ROOT / "TelegramConcierge", tree / "TelegramConcierge")
+    shutil.copytree(ROOT / "BrigliaLink", tree / "BrigliaLink")   # Package.swift's second target
     (tree / "scripts").mkdir()
     shutil.copy2(ROOT / PAGE_TEST, tree / PAGE_TEST)
     scratch = Path(args.keep_build) if args.keep_build else work / "build"
