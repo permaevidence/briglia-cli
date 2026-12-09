@@ -46,10 +46,18 @@ enum PrivateStorage {
     static let groupOtherBits: mode_t = 0o077
 
     /// Children of the roots the sweep and the scope classification skip.
-    /// `scratch` holds the assistant's git clones while the landing folder
-    /// (~/Documents/Briglia) is not available (`LandingAccess`): created
-    /// 0700, and its clones would only cost every start's sweep.
-    static let excludedRootChildren: Set<String> = ["projects", "toolchain", "runtime", "scratch"]
+    static let excludedRootChildren: Set<String> = ["projects", "toolchain", "runtime"]
+
+    /// Children of the DATA root only, skipped the same way: `scratch` holds
+    /// the assistant's git clones while the landing folder
+    /// (~/Documents/Briglia) is not available (`LandingAccess`), created 0700;
+    /// its clones would only cost every start's sweep. A `scratch` under the
+    /// configuration root is swept as before.
+    static let excludedDataRootChildren: Set<String> = ["scratch"]
+
+    static func isExcludedChild(_ name: String, ofDataRoot isData: Bool) -> Bool {
+        excludedRootChildren.contains(name) || (isData && excludedDataRootChildren.contains(name))
+    }
 
     /// Directories directly under the DATA root whose contents are harness
     /// state (written only through this helper). Everything else inside the
@@ -90,7 +98,7 @@ enum PrivateStorage {
             guard let relative = relativePath(of: target, under: rootPath) else { continue }
             let components = relative.split(separator: "/").map(String.init)
             if components.isEmpty { return .harnessState }
-            if excludedRootChildren.contains(components[0]) { return .outside }
+            if isExcludedChild(components[0], ofDataRoot: isData) { return .outside }
             if components.count == 1 { return .harnessState }
             if isData {
                 if harnessStateDirectories.contains(components[0]) { return .harnessState }
@@ -477,7 +485,7 @@ enum PrivateStorage {
                       apply: Bool = true,
                       budget: Int = 250_000) -> SweepReport {
         var report = SweepReport()
-        for root in [configRoot, dataRoot] {
+        for (root, isData) in [(configRoot, false), (dataRoot, true)] {
             var rootPath = root.standardizedFileURL.path
             var (kind, mode) = lstatKind(rootPath)
             if kind == .symlink {
@@ -505,7 +513,7 @@ enum PrivateStorage {
             if mode & groupOtherBits != 0 {
                 record(rootPath, mode: mode, apply: apply, into: &report)
             }
-            walk(rootPath, depth: 0, apply: apply, budget: budget, into: &report)
+            walk(rootPath, depth: 0, apply: apply, budget: budget, isData: isData, into: &report)
         }
         return report
     }
@@ -526,7 +534,7 @@ enum PrivateStorage {
         }
     }
 
-    private static func walk(_ dir: String, depth: Int, apply: Bool, budget: Int, into report: inout SweepReport) {
+    private static func walk(_ dir: String, depth: Int, apply: Bool, budget: Int, isData: Bool = false, into report: inout SweepReport) {
         guard depth < 64, !report.truncated else { return }
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir) else {
             report.errors.append("\(dir): unreadable")
@@ -534,7 +542,7 @@ enum PrivateStorage {
         }
         for name in names.sorted() {
             if report.scanned >= budget { report.truncated = true; return }
-            if depth == 0, excludedRootChildren.contains(name) { continue }
+            if depth == 0, isExcludedChild(name, ofDataRoot: isData) { continue }
             let path = dir + "/" + name
             let (kind, mode) = lstatKind(path)
             report.scanned += 1

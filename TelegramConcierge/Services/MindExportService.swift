@@ -487,7 +487,24 @@ actor MindExportService {
         let sibling = destination.deletingLastPathComponent()
             .appendingPathComponent(".\(destination.lastPathComponent).tmp-\(UUID().uuidString.prefix(8))")
         defer { try? fm.removeItem(at: sibling) }
-        try fm.copyItem(at: tempZip, to: sibling)
+        // The backup holds the conversation and the memory: the sibling is
+        // owner-only (0600) from its creation, before any byte, and keeps it
+        // through the rename, wherever it goes (the home folder may be
+        // readable by other accounts). Copied in 1 MiB chunks.
+        let output = try PrivateStorage.openForAppend(sibling)
+        let input = try FileHandle(forReadingFrom: tempZip)
+        do {
+            while let chunk = try input.read(upToCount: 1_048_576), !chunk.isEmpty {
+                try output.write(contentsOf: chunk)
+            }
+            try output.synchronize()
+            try output.close()
+            try input.close()
+        } catch {
+            try? output.close()
+            try? input.close()
+            throw error
+        }
         let renamed = sibling.path.withCString { source in
             destination.path.withCString { dest in rename(source, dest) }
         }

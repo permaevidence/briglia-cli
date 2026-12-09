@@ -40,6 +40,8 @@ enum HostContractLanding {
                   LandingZone.root.path == base + "/landing/default" && fallback.path == StoragePaths.dataRoot.path + "/scratch/repos",
                   "\(LandingZone.root.path) \(fallback.path)")
 
+        // The private fallback, made (in this group's own data root).
+        let prepared = LandingAccess.preparedFallback()
         let states: [(LandingAccess.State, String, URL, URL?)] = [
             (.checking, "not_known", landing, nil), (.available, "available", landing, landing),
             (.waiting, "waiting", fallback, fallback), (.notAllowed, "not_allowed", fallback, fallback),
@@ -50,11 +52,60 @@ enum HostContractLanding {
             access.setForTesting(state)
             mapping = mapping && access.hostValue == value && access.scratchReposRoot == scratch && access.measurableScratchRoot == walk
         }
-        log.check("LU2 each state's host_status value, scratch folder named to the agent, and folder the disk check may walk", mapping)
+        log.check("LU2 each state's host_status value, scratch folder named to the agent, and folder the disk check may walk",
+                  prepared == fallback && mapping)
         access.setForTesting(.failed("Permission denied"))
         let reason = access.failureReason
+        let failedReply = access.hostReply
         access.setForTesting(.waiting)
-        log.check("LU3 landing_reason only for another failure", reason == "Permission denied" && access.failureReason == nil)
+        log.check("LU3 landing_reason only for another failure, read with the value in one reading",
+                  reason == "Permission denied" && failedReply == ("not_known", "Permission denied") && access.failureReason == nil
+                  && access.hostReply == ("waiting", nil))
+
+        // A leftover link where the fallback goes (to a folder of real work):
+        // never made into the fallback, never named, never walked.
+        let work = base + "/work"
+        try? FileManager.default.createDirectory(atPath: work + "/checkout", withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: work + "/checkout/keep", contents: Data("work".utf8))
+        let scratchDir = StoragePaths.dataRoot.appendingPathComponent("scratch").path
+        var linkCases: [String] = []
+        for (label, linkAt) in [("scratch", scratchDir), ("repos", scratchDir + "/repos")] {
+            try? FileManager.default.removeItem(atPath: scratchDir)
+            if label == "repos" { try? FileManager.default.createDirectory(atPath: scratchDir, withIntermediateDirectories: true) }
+            symlink(work, linkAt)
+            access.setForTesting(.waiting, fallbackReady: true)
+            if LandingAccess.preparedFallback() != nil || LandingAccess.isPrivateFallback() || access.measurableScratchRoot != nil
+                || access.scratchReposRoot != landing || !FileManager.default.fileExists(atPath: work + "/checkout/keep")
+                || FileManager.default.fileExists(atPath: work + "/repos") {
+                linkCases.append(label)
+            }
+            unlink(linkAt)
+        }
+        try? FileManager.default.removeItem(atPath: scratchDir)
+        try? FileManager.default.createDirectory(atPath: scratchDir, withIntermediateDirectories: true)
+        chmod(scratchDir, 0o755)
+        let remade = LandingAccess.preparedFallback()
+        var scratchInfo = stat(), reposInfo = stat()
+        let modes = lstat(scratchDir, &scratchInfo) == 0 && lstat(fallback.path, &reposInfo) == 0
+            && scratchInfo.st_mode & 0o777 == 0o700 && reposInfo.st_mode & 0o777 == 0o700
+        log.check("LU12 a leftover link at scratch or scratch/repos (to real work) is not the fallback: nothing named or walked there, nothing made in it; a real folder is made or tightened to 0700",
+                  linkCases.isEmpty && remade == fallback && modes, "\(linkCases) \(String(describing: remade)) modes \(modes)")
+
+        // `scratch` is left out of the sweep under the data root only.
+        let cfg = base + "/sweep-config", dat = base + "/sweep-data"
+        for dir in [cfg + "/scratch", dat + "/scratch", dat + "/kept"] { try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true) }
+        for file in [cfg + "/scratch/wide", dat + "/scratch/wide", dat + "/kept/wide"] {
+            FileManager.default.createFile(atPath: file, contents: Data("x".utf8))
+            chmod(file, 0o644)
+        }
+        let cfgURL = URL(fileURLWithPath: cfg), datURL = URL(fileURLWithPath: dat)
+        let swept = PrivateStorage.sweep(configRoot: cfgURL, dataRoot: datURL, apply: false)
+        let named = swept.samples.joined(separator: " ")
+        log.check("LU13 under the configuration root `scratch` is swept and classified as before; under the data root it is skipped",
+                  named.contains(cfg + "/scratch/wide") && !named.contains(dat + "/scratch/wide") && named.contains(dat + "/kept/wide")
+                  && PrivateStorage.classify(cfg + "/scratch/wide", configRoot: cfgURL, dataRoot: datURL) != .outside
+                  && PrivateStorage.classify(dat + "/scratch/wide", configRoot: cfgURL, dataRoot: datURL) == .outside, named)
+        access.setForTesting(.waiting)
 
         let cocoa = NSError(domain: NSCocoaErrorDomain, code: 513,
                             userInfo: [NSUnderlyingErrorKey: NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM))])
@@ -185,6 +236,12 @@ enum HostContractLanding {
 
     static func landing() -> String? { HostContractDaemon.status(3)?["landing"] as? String }
 
+    /// The permission bits of a file (lstat), or 0.
+    static func mode(_ path: String) -> mode_t {
+        var info = stat()
+        return lstat(path, &info) == 0 ? info.st_mode & 0o7777 : 0
+    }
+
     /// `/exportmind lite`, again while maintenance is in flight right after a start.
     static func export() -> String? {
         var reply: String?
@@ -254,8 +311,8 @@ enum HostContractLanding {
                   status.contains("macOS is still asking whether Briglia may use it") && status.contains(fallback) && fallbackMode == 0o700,
                   "\(String(format: "%o", fallbackMode)) \(status.suffix(600))")
         let doctor = HostContractLab.run([HostContractLab.selfPath, "doctor"], environment: HostContractLab.childEnvironment(environment), timeout: 150)
-        log.check("LD5 doctor reports it from the running owner's answer (and never touches the folder: it finished while the folder is held)",
-                  doctor.status != -2 && doctor.output.contains("macOS is still asking whether Briglia may use it"),
+        log.check("LD5 doctor reports it from the running owner's answer as a problem (✖, exit 1), and never touches the folder: it finished while the folder is held",
+                  doctor.status == 1 && doctor.output.contains("✖ \(LandingAccess.display(landingSeam + "/default")): macOS is still asking whether Briglia may use it"),
                   "\(doctor.status) \(doctor.output.suffix(700))")
         let importStarted = Date()
         let imported = command("/importmind \(backup)", timeout: 15)?.joined(separator: "\n")
@@ -264,10 +321,11 @@ enum HostContractLanding {
                   && HostContractDaemon.status(5)?["pid"] as? Int == Int(plain.pid), "\(String(describing: imported))")
         let exported = export()
         let homeBackups = (try? FileManager.default.contentsOfDirectory(atPath: home))?.filter { $0.hasSuffix(".mind") } ?? []
-        log.check("LD7 /exportmind with the Desktop held: the backup goes to the home folder, and the reply says why",
+        log.check("LD7 /exportmind with the Desktop held: the backup goes to the home folder, owner-only (0600), and the reply says why",
                   exported?.contains("Memory backup saved") == true && exported?.contains("\(home)/briglia-mind-lite-") == true
-                  && exported?.contains("macOS is still asking whether Briglia may use your Desktop") == true && homeBackups.count == 1,
-                  "\(String(describing: exported)) \(homeBackups)")
+                  && exported?.contains("macOS is still asking whether Briglia may use your Desktop") == true && homeBackups.count == 1
+                  && homeBackups.allSatisfy { mode(home + "/" + $0) == 0o600 },
+                  "\(String(describing: exported)) \(homeBackups) \(homeBackups.map { String(mode(home + "/" + $0), radix: 8) })")
 
         // The user answers.
         let keeper = open(fifo, O_RDWR)
@@ -281,10 +339,13 @@ enum HostContractLanding {
                   pickedUp && made && !afterStatus.contains("📁"), "\(String(describing: landing())) made \(made)")
         let reimport = command("/importmind \(backup)", timeout: 30)?.joined(separator: "\n") ?? ""
         log.check("LD9 then /importmind reads the file (this one is no backup: refused for its contents, not for macOS)",
-                  !reimport.isEmpty && !reimport.contains("macOS is asking"), reimport)
+                  (reimport.contains("Failed to extract archive") || reimport.contains("is not an Briglia memory backup"))
+                  && !reimport.contains("macOS is asking"), reimport)
         let desktopExport = export() ?? ""
-        log.check("LD10 and /exportmind writes to the Desktop again, with no note",
-                  desktopExport.contains("\(home)/Desktop/briglia-mind-lite-") && !desktopExport.contains("macOS"), desktopExport)
+        let desktopBackups = (try? FileManager.default.contentsOfDirectory(atPath: home + "/Desktop"))?.filter { $0.hasSuffix(".mind") } ?? []
+        log.check("LD10 and /exportmind writes to the Desktop again, owner-only (0600), with no note",
+                  desktopExport.contains("\(home)/Desktop/briglia-mind-lite-") && !desktopExport.contains("macOS") && desktopBackups.count == 1
+                  && desktopBackups.allSatisfy { mode(home + "/Desktop/" + $0) == 0o600 }, desktopExport)
         kill(plain.pid, SIGTERM)
         let plainCode = plain.wait(40)
         log.check("LD11 SIGTERM ends it gracefully (exit 0)", plainCode == 0 && plain.text.contains("Shutting down"), "\(String(describing: plainCode))")

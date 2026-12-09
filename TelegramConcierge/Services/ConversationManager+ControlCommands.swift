@@ -663,12 +663,17 @@ extension ConversationManager {
         let home = ProtectedFolders.homeFolder()
         guard chosen.standardizedFileURL.path != home.standardizedFileURL.path else { return (chosen, nil) }
         switch await ProtectedFolders.checkFolder(chosen.path) {
-        case .opens, .failed:
+        case .opens:
             return (chosen, nil)
         case .waiting:
             return (home, "macOS is still asking whether Briglia may use your Desktop, so the backup is in your home folder instead.")
         case .refused:
             return (home, "macOS has not allowed Briglia to use your Desktop, so the backup is in your home folder instead.")
+        case .failed(let code):
+            // The check could not reach the Desktop at all (it went away, no
+            // descriptor was free): the write would then be the first touch,
+            // with no bound. The home folder instead.
+            return (home, "Briglia could not open your Desktop (\(String(cString: strerror(code)))), so the backup is in your home folder instead.")
         }
     }
 
@@ -732,6 +737,10 @@ extension ConversationManager {
             try? await sendText("⏳ Memory maintenance is in flight — try again in a minute.")
             return
         }
+        // Where the backup goes, settled before the restore gate closes: the
+        // Desktop check may wait up to its bound on macOS's privacy prompt,
+        // and no turn should be refused meanwhile.
+        let (destinationDirectory, destinationNote) = await Self.mindExportDestinationChecked()
         guard beginMindRestore() else {
             try? await sendText("⏳ Briglia became busy — try again in a moment.")
             return
@@ -745,7 +754,6 @@ extension ConversationManager {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd-HHmmss"
         let baseName = scope == .lite ? "briglia-mind-lite" : "briglia-mind"
-        let (destinationDirectory, destinationNote) = await Self.mindExportDestinationChecked()
         let destination = destinationDirectory
             .appendingPathComponent("\(baseName)-\(formatter.string(from: Date())).\(MindExportService.fileExtension)")
         do {

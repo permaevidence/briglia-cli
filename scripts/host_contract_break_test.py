@@ -73,6 +73,8 @@ AMBIENT = "TelegramConcierge/Services/ConversationManager+Ambient.swift"
 PREP = "TelegramConcierge/Services/OpenRouterService+Preparation.swift"
 MODELCMD = "TelegramConcierge/Services/ConversationManager+ModelCommands.swift"
 DOCTOR = "TelegramConcierge/CLI/DoctorCommand.swift"
+MINDEXPORT = "TelegramConcierge/Services/MindExportService.swift"
+PRIVATESTORAGE = "TelegramConcierge/Utilities/PrivateStorage.swift"
 LOGS = Path.home() / ".cache" / "briglia-break-logs" / "host_contract"
 
 
@@ -554,18 +556,29 @@ BREAKS = [
     ("HB160 /status says nothing while the folder is not available", "LD4", MODELCMD,
      '        for line in LandingAccess.shared.statusLines() { contextLine += "\\n" + line }\n', "", group("landing"), False),
     ("HB161 host_status leaves the landing folder out", "LD1", STATUS,
-     '        out["landing"] = LandingAccess.shared.hostValue\n', "", group("landing"), False),
+     '        out["landing"] = landing.value\n', "", group("landing"), False),
     ("HB162 doctor does not ask the running owner", "LD5", DOCTOR,
      '        if let reply = try? OwnerSocket.request(["type": "host_status"], timeout: 5),\n',
      '        if let reply = Optional([String: Any]()),\n', group("landing"), False),
     ("HB163 the private scratch folder is not made", "LD4", LANDING,
-     "            try PrivateStorage.ensureDirectory(Self.fallbackScratchReposRoot)\n",
-     "            try PrivateStorage.ensureDirectory(URL(fileURLWithPath: NSTemporaryDirectory()))\n", group("landing"), False),
+     "                guard errno == ENOENT, (try? PrivateStorage.ensureDirectory(path)) != nil, lstat(path.path, &info) == 0 else { return nil }\n",
+     "                guard errno == ENOENT, false, lstat(path.path, &info) == 0 else { return nil }\n", group("landing"), False),
     ("HB164 a second disk check waits on a walk that is held", "LU9", SCRATCH,
      "        guard !walking else { walkLock.unlock(); return nil }\n", "", group("landing"), False),
     ("HB165 a walk that came back late is thrown away", "LU10", SCRATCH,
      "            walkLock.lock(); lateWalk = measurement; walkLock.unlock()\n",
      "            _ = measurement\n", group("landing"), False),
+    ("HB166 a link where the fallback goes counts as Briglia's private folder", "LU12", LANDING,
+     "            guard lstat(path.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_uid == getuid() else { return false }\n",
+     "            guard stat(path.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_uid == getuid() else { return false }\n",
+     group("landing"), False),
+    ("HB167 the backup is written with the default mode (readable by other accounts in the home folder)", "LD7", MINDEXPORT,
+     "        let output = try PrivateStorage.openForAppend(sibling)\n",
+     "        FileManager.default.createFile(atPath: sibling.path, contents: nil)\n"
+     "        let output = try FileHandle(forWritingTo: sibling)\n", group("landing"), False),
+    ("HB168 `scratch` is left out of the sweep under the configuration root too", "LU13", PRIVATESTORAGE,
+     "        excludedRootChildren.contains(name) || (isData && excludedDataRootChildren.contains(name))\n",
+     "        excludedRootChildren.contains(name) || excludedDataRootChildren.contains(name)\n", group("landing"), False),
 ]
 
 
