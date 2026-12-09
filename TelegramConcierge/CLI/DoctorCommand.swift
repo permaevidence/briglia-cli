@@ -62,6 +62,47 @@ struct Doctor: AsyncParsableCommand {
         }
     }
 
+    /// What doctor says about the OpenAI key (0.2.76, follow-up 19). A
+    /// problem only where the key is needed: web pages are read with OpenAI
+    /// on the stored settings (OpenCode Go, a server, the OpenAI API lane
+    /// without another /websearch choice) and none of the slots page reading
+    /// accepts holds a key. Elsewhere it is optional, and the line says only
+    /// that; the voice and images line names what serves each. A voice-slot
+    /// key reads as present, as before.
+    enum OpenAIKeyLine: Equatable { case present, needed, optional }
+
+    static func openAIKeyLine(stored: [String: String], pageReading: WebSearchBackend) -> OpenAIKeyLine {
+        if !(stored[KeychainHelper.openAITranscriptionApiKeyKey] ?? "").isEmpty { return .present }
+        if pageReading == .openai { return MediaRouting.openAIKey(stored: stored).isEmpty ? .needed : .present }
+        return .optional
+    }
+
+    /// The voice and images line(s): each from its own route (a Google key
+    /// with Gemini keeps images on Gemini while voice may go elsewhere).
+    static func voiceAndImagesLine(stored: [String: String]) -> String {
+        let voice = MediaRouting.voiceAndImagesVia(stored: stored)
+        let image = MediaRouting.imageBackend(stored: stored)
+        let imageServed = MediaRouting.servedImageBackend(stored: stored) != nil
+        let orDetail = "\(OpenAITranscriptionService.Endpoint.openRouter.textModel); images GPT Image 2.5 \(OpenRouterImageService.fastModel), precise \(OpenRouterImageService.preciseModel)"
+        if voice == "openrouter", image == .openRouter { return "voice & images: via OpenRouter (\(orDetail))" }
+        if voice == "openai", image != .openRouter, imageServed { return "voice & images: via OpenAI (image backend: \(image.rawValue))" }
+        if voice == nil, !imageServed { return "voice & images: not configured (add an OpenRouter or OpenAI key in briglia menu)" }
+        let voiceText: String
+        switch voice {
+        case "openrouter": voiceText = "via OpenRouter (\(OpenAITranscriptionService.Endpoint.openRouter.textModel))"
+        case "openai": voiceText = "via OpenAI"
+        default: voiceText = "not configured"
+        }
+        let imageText: String
+        switch (image, imageServed) {
+        case (.openRouter, _): imageText = "via OpenRouter (GPT Image 2.5)"
+        case (.openAI, true): imageText = "via OpenAI"
+        case (.gemini, true): imageText = "via Gemini (Google key)"
+        case (.openAI, false), (.gemini, false): imageText = "not configured (\(image.rawValue) is selected and has no key)"
+        }
+        return "voice: \(voiceText); images: \(imageText)"
+    }
+
     func run() async throws {
         if readOnly {
             for line in Self.readOnlyReport() { print(line) }
@@ -181,20 +222,15 @@ struct Doctor: AsyncParsableCommand {
         }
         let openAIKey = KeychainHelper.load(key: KeychainHelper.openAITranscriptionApiKeyKey) ?? ""
         let mediaSnapshot = KeychainHelper.loadSnapshot()
-        let mediaFollowsOpenRouter = MediaRouting.followsOpenRouter(stored: mediaSnapshot)
-        if openAIKey.isEmpty && mediaFollowsOpenRouter {
-            note("OpenAI key: not set (optional with OpenRouter: voice, images and OCR go through the OpenRouter key)")
-        } else {
-            check("OpenAI key present", ok: !openAIKey.isEmpty, hint: "run `briglia setup`, section 2")
+        switch Self.openAIKeyLine(stored: mediaSnapshot, pageReading: WebSearchBackend.selection(stored: mediaSnapshot).backend) {
+        case .present:
+            check("OpenAI key present", ok: true)
+        case .needed:
+            check("OpenAI key present", ok: false, hint: "run `briglia setup`, section 2")
+        case .optional:
+            note("OpenAI key: not set (optional: web pages are not read with it on this provider)")
         }
-        switch MediaRouting.voiceAndImagesVia(stored: mediaSnapshot) {
-        case "openrouter":
-            note("voice & images: via OpenRouter (\(OpenAITranscriptionService.Endpoint.openRouter.textModel); images GPT Image 2.5 \(OpenRouterImageService.fastModel), precise \(OpenRouterImageService.preciseModel))")
-        case "openai":
-            note("voice & images: via OpenAI (image backend: \(MediaRouting.imageBackend(stored: mediaSnapshot).rawValue))")
-        default:
-            note("voice & images: not configured (add an OpenAI key, or use OpenRouter as the main provider)")
-        }
+        note(Self.voiceAndImagesLine(stored: mediaSnapshot))
         // Web search and page reading (KEYLESS_WEB plan A.8): both keys are
         // optional; without them Briglia uses the free keyless services.
         let webSnapshot = KeychainHelper.loadSnapshot()
@@ -232,8 +268,8 @@ struct Doctor: AsyncParsableCommand {
         note("web subagent: \(AvailableTools.webSubagentEnabled ? "on" : "off"); Web preset available: \(searchService == .none ? "no (no search service)" : (AvailableTools.webSubagentActive ? "yes" : "no (switch off)"))")
         var ocrBackend = KeychainHelper.load(key: KeychainHelper.visionPreprocessorBackendKey)
             ?? (openAIKey.isEmpty ? "openrouter (no OpenAI key)" : "openai")
-        if ocrBackend == "openai", MediaRouting.ocrFollowsOpenRouter(stored: mediaSnapshot, openAIKey: OpenRouterService.resolvedOpenAIKey()) {
-            ocrBackend = "openrouter (no OpenAI key; follows the OpenRouter provider)"
+        if ocrBackend == "openai", MediaRouting.ocrFollowsOpenRouter(stored: mediaSnapshot, openAIKey: MediaRouting.openAIKey(stored: mediaSnapshot)) {
+            ocrBackend = "openrouter (no OpenAI key; uses the OpenRouter key)"
         }
         note("OCR backend: \(ocrBackend)")
         note("data: \(StoragePaths.dataRoot.path)")

@@ -47,4 +47,50 @@ extension MenuSelftestContext {
         check("or-media: lane rule — only OpenCode Go and local/other need OpenAI",
               MenuLane.allCases.filter(\.needsOpenAI) == [.opencode, .local])
     }
+
+    /// 0.2.76, follow-up 19: any saved OpenRouter key serves voice and images
+    /// whatever lane runs, so a ChatGPT user needs no OpenAI key; on OpenCode
+    /// Go and servers the OpenAI key still reads web pages, so completion
+    /// keeps requiring it.
+    func openRouterKeyOnEveryLane() async {
+        let w = world()
+        w.snap.chatgpt = .signedIn(active: true, model: "gpt-6-sol", effort: "high", generation: "g0")
+        w.snap.activeProfile = "chatgpt"
+        let wf = await make(w)
+        check("or-media (0.2.76): on ChatGPT with no key, voice & images are optional and not claimed",
+              ai(wf)["active"] as? String == "chatgpt" && ai(wf)["media_via"] is NSNull && step(wf, "openai")["required"] as? Bool == false
+              && !done(wf, "openai") && step(wf, "openai")["summary"] as? String == "Not set")
+        var r = await act(wf, ["action": "lane", "lane": "openrouter"])
+        r = await act(wf, ["action": "provider_key", "profile": "openrouter", "key": w.good["openrouter"]!])
+        check("or-media (0.2.76): adding OpenRouter on ChatGPT keeps ChatGPT in use and says voice and images now go through it",
+              ok(r) && ai(wf)["active"] as? String == "chatgpt" && msg(r).hasPrefix("Saved. Voice messages and images now go through it."), msg(r))
+        check("or-media (0.2.76): voice & images then show as done via OpenRouter on ChatGPT",
+              ai(wf)["media_via"] as? String == "openrouter" && done(wf, "openai") && step(wf, "openai")["summary"] as? String == "Via OpenRouter"
+              && step(wf, "openai")["required"] as? Bool == false && !wf.missingRequired.contains(.openai))
+        r = await act(wf, ["action": "key", "kind": "openai", "key": w.good["openai"]!])
+        check("or-media (0.2.76): an OpenAI key added on ChatGPT wins for voice & images", ok(r) && ai(wf)["media_via"] as? String == "openai")
+        r = await act(wf, ["action": "key_remove", "kind": "openai"])
+        check("or-media (0.2.76): removing it on ChatGPT falls back to the OpenRouter key, voice and images",
+              ok(r) && msg(r) == "Key removed. Voice messages and images now go through OpenRouter." && ai(wf)["media_via"] as? String == "openrouter")
+        // Images staying on Gemini (a Google key): the replies name voice only.
+        w.imageViaOverride = .gemini
+        r = await act(wf, ["action": "key", "kind": "openai", "key": w.good["openai"]!])
+        r = await act(wf, ["action": "key_remove", "kind": "openai"])
+        check("or-media (0.2.76): with images on Gemini the removal reply names voice only",
+              ok(r) && msg(r) == "Key removed. Voice messages now go through OpenRouter.", msg(r))
+        w.imageViaOverride = nil
+
+        // OpenCode Go in use without the OpenAI key: an OpenRouter key never
+        // completes the required row (v0.2.75's requirement stands).
+        let w2 = world()
+        w2.snap.activeProfile = "opencode"
+        w2.snap.providers["opencode"] = MenuSnapshot.Provider(configured: true, model: OpenCodeGo.defaultModel, effort: "high")
+        w2.snap.providers["openrouter"] = MenuSnapshot.Provider(configured: true, model: MenuWorkflow.openRouterDefaultModel, effort: "high")
+        let wf2 = await make(w2)
+        check("or-media (0.2.76): on OpenCode Go an OpenRouter key does not complete the required OpenAI row",
+              ai(wf2)["active"] as? String == "opencode" && ai(wf2)["openai_required"] as? Bool == true
+              && ai(wf2)["media_via"] as? String == "openrouter" && !done(wf2, "openai")
+              && wf2.missingRequired.contains(.openai) && step(wf2, "openai")["summary"] as? String == "Not set"
+              && step(wf2, "openai")["title"] as? String == "OpenAI key")
+    }
 }

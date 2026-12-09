@@ -116,7 +116,8 @@ class Fake:
     def media_via(self):
         if self.keys["openai"]:
             return "openai"
-        return "openrouter" if self.active() == "openrouter" else None
+        # Any saved OpenRouter key serves voice and images, whatever lane runs (0.2.76, follow-up 19).
+        return "openrouter" if self.providers["openrouter"]["configured"] else None
 
     def use(self, k, server=None):
         self.chatgpt["active"] = k == "chatgpt"
@@ -128,7 +129,7 @@ class Fake:
     def done(self, sid):
         return {"name": bool(self.name), "ai": self.active() is not None,
                 "telegram": self.telegram["configured"], "serper": bool(self.keys["serper"]) or self.web["free_search"], "jina": True,
-                "openai": bool(self.keys["openai"]) or self.media_via() == "openrouter", "email": self.email["on"],
+                "openai": bool(self.keys["openai"]) or (not self.openai_required() and self.media_via() == "openrouter"), "email": self.email["on"],
                 "computer": self.computer["fda"] and self.computer["keep_awake_ok"], "tools": self.tools["complete"]}[sid]
 
     def status(self):
@@ -481,8 +482,16 @@ def main():
         check("pasting a key checks it right away", bool(f.keys["jina"]))
         page.click("text=Continue →")
         page.wait_for_selector("text=Voice messages & images")
-        check("the OpenAI step says what the key is for", page.is_visible("text=understand your voice messages and create images"))
+        check("the voice & images step says what a key is for", page.is_visible("text=understands your voice messages, creates images"))
+        check("the voice & images step offers an OpenRouter key first and an OpenAI key on request",
+              page.is_visible("#openai-or-add") and page.is_visible("#openai-add") and not page.is_visible("#f-openai"))
         shot(page, "11-openai")
+        page.click("#openai-add")
+        page.wait_for_selector("#f-openai")
+        check("choosing the OpenAI key shows its steps and field, and can be cancelled",
+              page.is_visible("text=platform.openai.com/api-keys") and page.is_visible("button:has-text('Cancel')"))
+        page.click("button:has-text('Cancel')")
+        page.wait_for_selector("#openai-or-add")
         page.click("text=Skip for now")
         page.wait_for_selector("text=AgentMail gives Briglia its own email address")
         shot(page, "12-email")

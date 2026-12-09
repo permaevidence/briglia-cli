@@ -4,11 +4,12 @@ import Foundation
 import FoundationNetworking
 #endif
 
-/// `briglia __media-routing-selftest` — the OpenRouter lane without an
-/// OpenAI key (owner decision 2026-09-25): voice transcription, image
-/// generation and OCR route to OpenRouter only when no OpenAI key is
-/// configured and the main provider is OpenRouter with a key; with an OpenAI
-/// key everything (requests and tool schemas) is exactly as before.
+/// `briglia __media-routing-selftest` — voice transcription, image
+/// generation and OCR through OpenRouter without an OpenAI key (owner
+/// decisions 2026-09-25 and 2026-12-08): they route to OpenRouter when no
+/// OpenAI key is configured for them and an OpenRouter key is saved,
+/// whatever the main provider; with an OpenAI key everything (requests and
+/// tool schemas) is exactly as before.
 /// Every request goes to an injected recording transport: no live key, no
 /// network. Storage is isolated under a temp XDG root.
 struct MediaRoutingSelftest: AsyncParsableCommand {
@@ -57,10 +58,12 @@ struct MediaRoutingSelftest: AsyncParsableCommand {
 
         let c = ResponsesSelftest.Checks()
         try await Self.routing(c)
+        try await Self.matrix(c)
         try await Self.schemas(c)
         try await Self.transcription(c, root: root)
         try await Self.images(c)
         try await Self.ocr(c)
+        try await Self.wording(c)
         print("Media routing selftest: \(c.total - c.failures)/\(c.total)")
         if c.failures > 0 { throw ValidationError("Media routing checks failed") }
     }
@@ -77,7 +80,8 @@ struct MediaRoutingSelftest: AsyncParsableCommand {
                     KeychainHelper.openAITranscriptionApiKeyKey, KeychainHelper.openAIImageApiKeyKey,
                     KeychainHelper.webSearchOpenAIApiKeyKey, KeychainHelper.imageGenerationProviderKey,
                     KeychainHelper.geminiApiKeyKey, KeychainHelper.visionPreprocessorBackendKey,
-                    KeychainHelper.voiceTranscriptionProviderKey]
+                    KeychainHelper.voiceTranscriptionProviderKey, ProviderProfiles.activeProfileKey,
+                    KeychainHelper.openAICompatibleApiKeyKey, ChatGPTRoute.routeKey, WebSearchBackend.secretsSelectionKey]
         var batch: [String: String?] = [:]
         for key in keys { batch[key] = values[key].map { Optional($0) } ?? String?.none }
         try KeychainHelper.saveBatch(batch)
@@ -115,23 +119,104 @@ struct MediaRoutingSelftest: AsyncParsableCommand {
                 MediaRouting.imageBackend(stored: orLane.merging([KeychainHelper.geminiApiKeyKey: geminiKey]) { a, _ in a }) == .gemini)
         var otherProvider = orLane
         otherProvider[KeychainHelper.llmProviderKey] = LLMProvider.openAICompatible.rawValue
-        c.check("rule: another main provider with a leftover OpenRouter key → current behavior (no key)",
-                MediaRouting.transcription(stored: otherProvider) == .openAI(key: "")
-                && MediaRouting.imageBackend(stored: otherProvider) == .gemini)
+        c.check("rule: another main provider with an OpenRouter key → voice and images via OpenRouter (0.2.76)",
+                MediaRouting.transcription(stored: otherProvider) == .openRouter(key: openRouterKey)
+                && MediaRouting.imageBackend(stored: otherProvider) == .openRouter)
         c.check("rule: OpenRouter selected but no OpenRouter key → current behavior",
                 MediaRouting.transcription(stored: [KeychainHelper.llmProviderKey: LLMProvider.openRouter.rawValue]) == .openAI(key: "")
                 && MediaRouting.imageBackend(stored: [KeychainHelper.llmProviderKey: LLMProvider.openRouter.rawValue, KeychainHelper.imageGenerationProviderKey: "openai"]) == .openAI)
         c.check("rule: whitespace-only keys count as absent",
                 MediaRouting.transcription(stored: orLane.merging([KeychainHelper.openAITranscriptionApiKeyKey: "  "]) { a, _ in a }).viaOpenRouter)
+        var noKeys = otherProvider
+        noKeys.removeValue(forKey: KeychainHelper.openRouterApiKeyKey)
         c.check("rule: status wording — openai / openrouter / nothing",
                 MediaRouting.voiceAndImagesVia(stored: both) == "openai" && MediaRouting.voiceAndImagesVia(stored: orLane) == "openrouter"
-                && MediaRouting.voiceAndImagesVia(stored: otherProvider) == nil)
-        // Decided at call time: the stored-settings accessor follows a switch.
-        try set(orLane)
-        let first = MediaRouting.transcription.viaOpenRouter
+                && MediaRouting.voiceAndImagesVia(stored: otherProvider) == "openrouter" && MediaRouting.voiceAndImagesVia(stored: noKeys) == nil)
+        // Decided at call time: the stored-settings accessor follows a change
+        // of the keys (a provider switch alone no longer changes the route).
         try set(otherProvider)
-        c.check("rule: decided at call time (a /provider switch is followed immediately)",
+        let first = MediaRouting.transcription.viaOpenRouter && MediaRouting.imageBackend == .openRouter
+        try set(noKeys)
+        c.check("rule: decided at call time (removing the OpenRouter key is followed immediately)",
                 first && !MediaRouting.transcription.viaOpenRouter && MediaRouting.imageBackend == .gemini)
+    }
+
+    // MARK: 1b. Every lane × key state (0.2.76, follow-up 19)
+
+    /// The main provider as each lane stores it. The rule must not read it.
+    static let lanes: [(String, [String: String])] = [
+        ("ChatGPT (legacy login)", [ProviderProfiles.activeProfileKey: "chatgpt", KeychainHelper.llmProviderKey: LLMProvider.openAICompatible.rawValue,
+                                    KeychainHelper.openAICompatibleApiKeyKey: "synthetic-subscription-token"]),
+        ("ChatGPT (Sign in with ChatGPT)", [ProviderProfiles.activeProfileKey: "chatgpt", KeychainHelper.llmProviderKey: LLMProvider.openAICompatible.rawValue,
+                                            ChatGPTRoute.routeKey: "siwc"]),
+        ("OpenCode Go", [ProviderProfiles.activeProfileKey: "opencode", KeychainHelper.llmProviderKey: LLMProvider.openAICompatible.rawValue]),
+        ("a server", [ProviderProfiles.activeProfileKey: "custom", KeychainHelper.llmProviderKey: LLMProvider.openAICompatible.rawValue]),
+        ("LM Studio", [ProviderProfiles.activeProfileKey: "local", KeychainHelper.llmProviderKey: LLMProvider.lmStudio.rawValue]),
+        ("the OpenAI Platform", [ProviderProfiles.activeProfileKey: "openai", KeychainHelper.llmProviderKey: LLMProvider.openAICompatible.rawValue]),
+        ("OpenRouter", [ProviderProfiles.activeProfileKey: "openrouter", KeychainHelper.llmProviderKey: LLMProvider.openRouter.rawValue]),
+    ]
+
+    static func matrix(_ c: ResponsesSelftest.Checks) async throws {
+        let orKey = [KeychainHelper.openRouterApiKeyKey: openRouterKey]
+        let google = [KeychainHelper.geminiApiKeyKey: geminiKey, KeychainHelper.imageGenerationProviderKey: "gemini"]
+        func merged(_ parts: [String: String]...) -> [String: String] { parts.reduce([:]) { $0.merging($1) { _, new in new } } }
+        var failures: [String] = []
+        for (name, lane) in lanes {
+            // (keys, voice, image, OCR route, status, OpenRouter serves media)
+            let rows: [(String, [String: String], MediaRouting.TranscriptionRoute, MediaRouting.ImageBackend, MediaRouting.OCRRoute?, String?, Bool)] = [
+                ("no key", lane, .openAI(key: ""), .gemini, nil, nil, false),
+                ("OpenRouter only", merged(lane, orKey), .openRouter(key: openRouterKey), .openRouter, .openRouter, "openrouter", true),
+                ("OpenAI only", merged(lane, openAIKeys), .openAI(key: openAIKey), .openAI, .openAI, "openai", false),
+                ("OpenAI and OpenRouter", merged(lane, openAIKeys, orKey), .openAI(key: openAIKey), .openAI, .openAI, "openai", true),
+                ("Google with Gemini and OpenRouter", merged(lane, google, orKey), .openRouter(key: openRouterKey), .gemini, .openRouter, "openrouter", true),
+            ]
+            for (keys, stored, voice, image, ocr, via, serves) in rows {
+                let snapshot = RouteSnapshot.of(stored: stored, subscription: .absent, switches: SettingsToolSwitches(subagents: true, webSubagent: true))
+                let ok = MediaRouting.transcription(stored: stored) == voice && MediaRouting.imageBackend(stored: stored) == image
+                    && MediaRouting.ocrRoute(stored: stored) == ocr && MediaRouting.voiceAndImagesVia(stored: stored) == via
+                    && MediaRouting.servesMedia(stored: stored) == serves
+                    && snapshot.fields["r:transcription"] == (voice.viaOpenRouter ? "openrouter" : (voice.key.isEmpty ? "openai-unconfigured" : "openai"))
+                    && snapshot.fields["r:image"] == String(describing: image)
+                if !ok { failures.append("\(name) / \(keys)") }
+            }
+        }
+        c.check("matrix: on every lane (ChatGPT both routes, OpenCode Go, a server, LM Studio, the OpenAI Platform, OpenRouter) the keys alone decide voice, images, OCR, the status word and the route snapshot",
+                failures.isEmpty, failures.joined(separator: "; "))
+
+        // Capability slots filled one at a time (with an OpenRouter key saved).
+        let chatgpt = lanes[0].1
+        let voiceOnly = merged(chatgpt, orKey, [KeychainHelper.openAITranscriptionApiKeyKey: openAIKey])
+        c.check("slots: a voice-only OpenAI key keeps voice and OCR on OpenAI; images go through OpenRouter",
+                MediaRouting.transcription(stored: voiceOnly) == .openAI(key: openAIKey) && MediaRouting.imageBackend(stored: voiceOnly) == .openRouter
+                && MediaRouting.ocrRoute(stored: voiceOnly) == .openAI)
+        let imageOnly = merged(chatgpt, orKey, [KeychainHelper.openAIImageApiKeyKey: openAIKey, KeychainHelper.imageGenerationProviderKey: "openai",
+                                                KeychainHelper.visionPreprocessorBackendKey: "openai"])
+        c.check("slots: an image-only OpenAI key keeps images and OCR on OpenAI; voice goes through OpenRouter",
+                MediaRouting.transcription(stored: imageOnly) == .openRouter(key: openRouterKey) && MediaRouting.imageBackend(stored: imageOnly) == .openAI
+                && MediaRouting.ocrRoute(stored: imageOnly) == .openAI && MediaRouting.openAIKey(stored: imageOnly) == openAIKey)
+        let imageOnlySnapshot = RouteSnapshot.of(stored: imageOnly, subscription: .absent, switches: SettingsToolSwitches(subagents: true, webSubagent: true))
+        c.check("slots: the route snapshot reads the image-only key for OCR like the request path (no OpenRouter follow)",
+                imageOnlySnapshot.fields["r:ocr"] == "openai|false")
+        let webOnly = merged(chatgpt, orKey, [KeychainHelper.webSearchOpenAIApiKeyKey: openAIKey])
+        c.check("slots: a web-only OpenAI key serves OCR; voice and images go through OpenRouter",
+                MediaRouting.ocrRoute(stored: webOnly) == .openAI && MediaRouting.transcription(stored: webOnly).viaOpenRouter
+                && MediaRouting.imageBackend(stored: webOnly) == .openRouter)
+        let blankWeb = merged(chatgpt, orKey, [KeychainHelper.webSearchOpenAIApiKeyKey: "  ", KeychainHelper.openAITranscriptionApiKeyKey: openAIKey,
+                                               KeychainHelper.visionPreprocessorBackendKey: "openai"])
+        let blankWebSnapshot = RouteSnapshot.of(stored: blankWeb, subscription: .absent, switches: SettingsToolSwitches(subagents: true, webSubagent: true))
+        c.check("slots: a blank web slot over a filled voice slot reads the voice key (request path and route snapshot alike)",
+                MediaRouting.openAIKey(stored: blankWeb) == openAIKey && MediaRouting.ocrRoute(stored: blankWeb) == .openAI
+                && blankWebSnapshot.fields["r:ocr"] == "openai|false")
+
+        // setup-api's media section, on the ChatGPT lane.
+        try set(merged(chatgpt, orKey))
+        let withKey = await SetupAPICore.status()["media"] as? [String: Any] ?? [:]
+        try set(chatgpt)
+        let without = await SetupAPICore.status()["media"] as? [String: Any] ?? [:]
+        c.check("setup-api: on ChatGPT an OpenRouter key makes the OpenAI key optional, via openrouter, image backend openrouter",
+                withKey["openai_key_optional"] as? Bool == true && withKey["via"] as? String == "openrouter" && withKey["image_backend"] as? String == "openRouter"
+                && without["openai_key_optional"] as? Bool == false && without["via"] == nil && without["image_backend"] as? String == "gemini",
+                "\(withKey) \(without)")
     }
 
     // MARK: 2. Tool schemas
@@ -161,10 +246,26 @@ struct MediaRoutingSelftest: AsyncParsableCommand {
         c.check("schema: with no keys and no OpenRouter lane the Gemini schema is unchanged",
                 AvailableTools.generateImage.function.description.contains("using Gemini")
                 && plainTranscribe == openAITranscribe)
-        var leftover = orLane; leftover[KeychainHelper.llmProviderKey] = LLMProvider.openAICompatible.rawValue
-        try set(leftover)
-        c.check("schema: a leftover OpenRouter key on another provider changes nothing",
-                try encode(AvailableTools.generateImage) == gemini && encode(AvailableTools.transcribeMedia) == openAITranscribe)
+        try set(orLane)
+        let orImage = try encode(AvailableTools.generateImage)
+        let orTranscribe = try encode(AvailableTools.transcribeMedia)
+        var failures: [String] = []
+        for (name, lane) in lanes {
+            try set(lane.merging([KeychainHelper.openRouterApiKeyKey: openRouterKey]) { _, new in new })
+            if try encode(AvailableTools.generateImage) != orImage || encode(AvailableTools.transcribeMedia) != orTranscribe { failures.append(name) }
+        }
+        c.check("schema: an OpenRouter key on any lane gives the OpenRouter lane's schemas, byte for byte (0.2.76)",
+                failures.isEmpty && orImage != gemini && orTranscribe != openAITranscribe, failures.joined(separator: ", "))
+        failures = []
+        for (name, lane) in lanes {
+            try set(lane.merging(openAIKeys) { _, new in new })
+            let image = try encode(AvailableTools.generateImage), transcribe = try encode(AvailableTools.transcribeMedia)
+            try set(lane.merging(openAIKeys) { _, new in new }.merging([KeychainHelper.openRouterApiKeyKey: openRouterKey]) { _, new in new })
+            if try encode(AvailableTools.generateImage) != image || encode(AvailableTools.transcribeMedia) != transcribe
+                || image != openAIImage || transcribe != openAITranscribe { failures.append(name) }
+        }
+        c.check("schema: with an OpenAI key, on every lane, an OpenRouter key changes no byte of either tool",
+                failures.isEmpty, failures.joined(separator: ", "))
 
         try set(orLane)
         let tool = AvailableTools.generateImage.function
@@ -278,7 +379,13 @@ struct MediaRoutingSelftest: AsyncParsableCommand {
         try set([:])
         let before = recorder.requests.count
         out = try await runTool()
-        c.check("voice: neither key → today's error, no request", recorder.requests.count == before && out.contains("No OpenAI API key"))
+        c.check("voice: neither key → no request, and the error names both keys", recorder.requests.count == before
+                && out.contains("No key for voice transcription: add an OpenRouter or OpenAI key in briglia menu (Voice & images)."))
+        try set(lanes[0].1.merging([KeychainHelper.openRouterApiKeyKey: openRouterKey]) { _, new in new })
+        out = try await runTool()
+        c.check("voice: on ChatGPT with an OpenRouter key, transcribe_media goes to OpenRouter with that key",
+                recorder.requests.last?.url?.host == "openrouter.ai" && recorder.requests.last?.value(forHTTPHeaderField: "Authorization") == "Bearer \(openRouterKey)"
+                && out.contains("openrouter/openai/gpt-transcribe"))
     }
 
     // MARK: 4. Images
@@ -309,6 +416,28 @@ struct MediaRoutingSelftest: AsyncParsableCommand {
         try set(openAIKeys.merging(orLane) { a, _ in a })
         c.check("image tool: with an OpenAI key the executor takes the OpenAI path (backend decision shared with the schema)",
                 MediaRouting.imageBackend == .openAI)
+        // The ChatGPT lane with only an OpenRouter key renders the same way.
+        try set(lanes[0].1.merging([KeychainHelper.openRouterApiKeyKey: openRouterKey]) { _, new in new })
+        let before = recorder.requests.count
+        let chatgptResult = try await executor.execute(ToolCall(id: "img2", type: "function", function: FunctionCall(name: "generate_image",
+            arguments: #"{"prompt":"A blue kite","engine":"fast"}"#)))
+        c.check("image tool: ChatGPT lane + OpenRouter key → one OpenRouter Image API request with that key, spend recorded",
+                recorder.requests.count == before + 1 && recorder.requests.last?.url?.absoluteString == "https://openrouter.ai/api/v1/images"
+                && recorder.requests.last?.value(forHTTPHeaderField: "Authorization") == "Bearer \(openRouterKey)" && chatgptResult.spendUSD == 0.0042)
+        // No key at all: one error naming both keys, no request.
+        try set(lanes[0].1)
+        let noKey = try await executor.execute(ToolCall(id: "img3", type: "function", function: FunctionCall(name: "generate_image",
+            arguments: #"{"prompt":"A blue kite"}"#)))
+        c.check("image tool: no key → no request, and the error names both keys",
+                recorder.requests.count == before + 1 && noKey.content.contains("No key for image generation: add an OpenRouter or OpenAI key in briglia menu (Voice & images)."))
+        // An OpenAI image key with Gemini selected keeps Gemini: only a Google key helps, and the error says so.
+        try set(lanes[0].1.merging([KeychainHelper.openAIImageApiKeyKey: openAIKey, KeychainHelper.imageGenerationProviderKey: "gemini",
+                                    KeychainHelper.openRouterApiKeyKey: openRouterKey]) { _, new in new })
+        let geminiNoKey = try await executor.execute(ToolCall(id: "img4", type: "function", function: FunctionCall(name: "generate_image",
+            arguments: #"{"prompt":"A blue kite"}"#)))
+        c.check("image tool: an OpenAI image key with Gemini selected and no Google key keeps the Gemini error (an OpenRouter key would not help)",
+                MediaRouting.imageBackend == .gemini && recorder.requests.count == before + 1
+                && geminiNoKey.content.contains("Gemini API key is not configured. Please add your Google API key in Settings."))
     }
 
     // MARK: 5. OCR
@@ -325,8 +454,66 @@ struct MediaRoutingSelftest: AsyncParsableCommand {
         c.check("ocr: with an OpenAI key OCR stays on OpenAI", backend?.url == "https://api.openai.com/v1/chat/completions" && backend?.bearer == openAIKey)
         var leftover = orLane.merging(openAIRemoved) { a, _ in a }
         leftover[KeychainHelper.llmProviderKey] = LLMProvider.openAICompatible.rawValue
+        leftover[ProviderProfiles.activeProfileKey] = "chatgpt"
         try set(leftover)
         backend = await service.resolvedVisionBackend()
-        c.check("ocr: off the OpenRouter lane a keyless 'openai' choice stays unavailable (current behavior)", backend == nil)
+        c.check("ocr: on another lane a keyless 'openai' choice follows the saved OpenRouter key (0.2.76)",
+                backend?.url == "https://openrouter.ai/api/v1/chat/completions" && backend?.bearer == openRouterKey && backend?.provider?.zdr == true)
+        leftover.removeValue(forKey: KeychainHelper.openRouterApiKeyKey)
+        try set(leftover)
+        backend = await service.resolvedVisionBackend()
+        c.check("ocr: with neither key there is no OCR backend", backend == nil)
+        try set(lanes[0].1.merging([KeychainHelper.openAIImageApiKeyKey: openAIKey, KeychainHelper.openRouterApiKeyKey: openRouterKey]) { _, new in new })
+        backend = await service.resolvedVisionBackend()
+        c.check("ocr: an image-only OpenAI key serves OCR (first non-blank of the web, voice and image slots)",
+                backend?.url == "https://api.openai.com/v1/chat/completions" && backend?.bearer == openAIKey)
+    }
+
+    // MARK: 6. Wording: doctor, the wizard (0.2.76, follow-up 19)
+
+    static func wording(_ c: ResponsesSelftest.Checks) async throws {
+        let orKey = [KeychainHelper.openRouterApiKeyKey: openRouterKey]
+        func merged(_ parts: [String: String]...) -> [String: String] { parts.reduce([:]) { $0.merging($1) { _, new in new } } }
+        let chatgpt = lanes[0].1, siwc = lanes[1].1, opencode = lanes[2].1, server = lanes[3].1
+        let openrouter = merged(lanes[6].1, orKey)
+        func line(_ stored: [String: String]) -> Doctor.OpenAIKeyLine {
+            Doctor.openAIKeyLine(stored: stored, pageReading: WebSearchBackend.selection(stored: stored).backend)
+        }
+        c.check("doctor: the OpenAI key is optional on ChatGPT (both routes) and OpenRouter, with or without an OpenRouter key",
+                line(chatgpt) == .optional && line(merged(chatgpt, orKey)) == .optional && line(siwc) == .optional && line(openrouter) == .optional)
+        let explicitOpenAI = [WebSearchBackend.secretsSelectionKey: "openai"]
+        c.check("doctor: needed where pages are read with OpenAI and no slot holds a key; present with a voice key or a page-reading key",
+                line(merged(opencode, explicitOpenAI)) == .needed && line(merged(server, explicitOpenAI, orKey)) == .needed
+                && line(merged(opencode, explicitOpenAI, [KeychainHelper.openAITranscriptionApiKeyKey: openAIKey])) == .present
+                && line(merged(server, explicitOpenAI, [KeychainHelper.webSearchOpenAIApiKeyKey: openAIKey])) == .present)
+        let voiceOR = "voice & images: via OpenRouter (openai/gpt-transcribe; images GPT Image 2.5 \(OpenRouterImageService.fastModel), precise \(OpenRouterImageService.preciseModel))"
+        let geminiOR = merged(chatgpt, orKey, [KeychainHelper.geminiApiKeyKey: geminiKey, KeychainHelper.imageGenerationProviderKey: "gemini"])
+        c.check("doctor: the voice and images line names each route (both OpenRouter; nothing; voice OpenRouter with images on Gemini)",
+                Doctor.voiceAndImagesLine(stored: merged(chatgpt, orKey)) == voiceOR
+                && Doctor.voiceAndImagesLine(stored: chatgpt) == "voice & images: not configured (add an OpenRouter or OpenAI key in briglia menu)"
+                && Doctor.voiceAndImagesLine(stored: geminiOR) == "voice: via OpenRouter (openai/gpt-transcribe); images: via Gemini (Google key)"
+                && Doctor.voiceAndImagesLine(stored: merged(chatgpt, openAIKeys)) == "voice & images: via OpenAI (image backend: openAI)",
+                Doctor.voiceAndImagesLine(stored: geminiOR))
+        c.check("wizard: step 2 is optional on ChatGPT (both routes, saying whether an OpenRouter key covers voice and images) and on OpenRouter",
+                SetupWizard.openAIStepMode(stored: chatgpt) == .optionalChatGPT(openRouterKey: false)
+                && SetupWizard.openAIStepMode(stored: merged(chatgpt, orKey)) == .optionalChatGPT(openRouterKey: true)
+                && SetupWizard.openAIStepMode(stored: siwc) == .optionalChatGPT(openRouterKey: false)
+                && SetupWizard.openAIStepMode(stored: merged(lanes[6].1, orKey, [KeychainHelper.llmProviderKey: LLMProvider.openRouter.rawValue])) == .optionalOpenRouterLane)
+        c.check("wizard: step 2 stays mandatory on a server or OpenCode Go, also with an inferred or explicit OpenRouter web choice, and once an OpenAI key is saved",
+                SetupWizard.openAIStepMode(stored: merged(server, orKey)) == .required
+                && SetupWizard.openAIStepMode(stored: merged(server, orKey, [WebSearchBackend.secretsSelectionKey: "openrouter"])) == .required
+                && SetupWizard.openAIStepMode(stored: opencode) == .required
+                && SetupWizard.openAIStepMode(stored: merged(chatgpt, openAIKeys)) == .required)
+        c.check("wizard: the summary names the OCR route",
+                SetupWizard.ocrSummary(stored: merged(chatgpt, orKey)) == "OCR via OpenRouter" && SetupWizard.ocrSummary(stored: merged(chatgpt, openAIKeys)) == "OCR via OpenAI"
+                && SetupWizard.ocrSummary(stored: chatgpt) == "OCR: no key")
+    }
+}
+
+extension ResponsesSelftest.Checks {
+    /// A check whose failure also prints what was seen.
+    func check(_ name: String, _ value: Bool, _ detail: String) {
+        check(name, value)
+        if !value, !detail.isEmpty { print("    → \(detail)") }
     }
 }

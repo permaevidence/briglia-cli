@@ -136,8 +136,8 @@ BREAKS = [
      "        self.message = message\n        self.requireSavedCarrier = false", NEW, "item"),
     # --- voice
     ("B31 voice core: sends the notice itself (Telegram would send it twice)", "IV1b", CORE,
-     "                statusMessage = \"OpenAI API key missing\"\n",
-     "                statusMessage = \"OpenAI API key missing\"\n                try? await sendText(\"⚠️ sent by the core\")\n", NEW, "voice"),
+     "                statusMessage = \"No voice transcription key\"\n                return .failed(",
+     "                statusMessage = \"No voice transcription key\"\n                try? await sendText(\"⚠️ sent by the core\")\n                return .failed(", NEW, "voice"),
     ("B32 voice, Telegram: the failure notice is not sent", "V2", TG,
      "                case .failed(let notice):\n                    try? await sendText(notice)\n",
      "                case .failed(let notice):\n                    _ = notice\n", "__telegram-audio-selftest", "voice"),

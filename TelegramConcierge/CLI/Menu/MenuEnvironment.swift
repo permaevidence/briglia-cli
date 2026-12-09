@@ -82,6 +82,10 @@ struct MenuSnapshot: Equatable {
     var freeSearchOn = true
     var freeSearchLocked: String?
     var openAIMasked: String?
+    /// The image backend that serves a request now (MediaRouting), nil when
+    /// none has its key: the replies say "images" only when they do go
+    /// through OpenRouter.
+    var imageVia: MediaRouting.ImageBackend?
     var emailProvider = "none"
     var agentMailMasked: String?
     var agentMailInbox = ""
@@ -405,6 +409,7 @@ struct MenuEnvironment {
         s.freeSearchLocked = KeylessSearchSwitch.effectiveHardDisabled ? "withdrawn"
             : (KeylessSearchSwitch.environmentForcesOff ? "environment" : nil)
         s.openAIMasked = masked(KeychainHelper.openAITranscriptionApiKeyKey)
+        s.imageVia = MediaRouting.servedImageBackend(stored: store)
         s.emailProvider = EmailCalendarProvider.current.rawValue
         s.agentMailMasked = masked(KeychainHelper.agentMailApiKeyKey)
         s.agentMailInbox = EmailCalendarProvider.agentMailInboxAddress

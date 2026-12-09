@@ -883,10 +883,12 @@
     return h('div', { class: 'saved' }, [svg(CHECK, { stroke: 'currentColor', width: '3' }), h('span', {}, [text, sub ? h('span', { class: 'sub', text: ' \u00b7 ' + sub }) : null])]);
   }
 
-  // Voice and images run through OpenRouter (OpenRouter lane in use, no OpenAI key).
+  // Voice and images run through OpenRouter (an OpenRouter key saved, no OpenAI key, any lane).
   function viaOR() { return !!(S.ai && S.ai.media_via === 'openrouter'); }
   // The lane being set up or in use is OpenRouter (no OpenAI key needed there).
   function orLane() { return !!(S.ai && S.ai.lane === 'openrouter'); }
+  // OpenRouter is the AI Briglia thinks with (or will be, in a fresh setup): its key then also reads web pages.
+  function orMain() { return !!(S.ai && (S.ai.active === 'openrouter' || (!S.ai.active && S.ai.lane === 'openrouter'))); }
   function KEYS() { return {
     serper: { title: T('Web search', 'Ricerca web'), lead: T('Briglia can search the web for free with Parallel — no account needed. Searches go to Parallel and may be used to train their models. For more private, better search, add a Serper.dev key.', 'Briglia può cercare sul web gratis con Parallel, senza account. Le ricerche vanno a Parallel e possono essere usate per addestrare i suoi modelli. Per una ricerca più privata e migliore, aggiungi una chiave Serper.dev.'),
       keyless: true, addLabel: T('Add a Serper.dev key (optional)', 'Aggiungi una chiave Serper.dev (facoltativa)'),
@@ -901,11 +903,13 @@
     openai: S.ai && S.ai.openai_required ? { title: T('OpenAI key', 'Chiave OpenAI'),
       lead: T('Needed with ' + stepInfo('ai').title + ': Briglia reads web pages with OpenAI (much faster than other models); the research itself runs on your main model. The same key also lets Briglia understand voice messages and create images.', 'Serve con ' + stepInfo('ai').title + ': Briglia legge le pagine web con OpenAI (molto più veloce degli altri modelli); la ricerca vera e propria usa il tuo modello principale. La stessa chiave permette anche di capire i messaggi vocali e creare immagini.'),
       extra: T('OpenAI bills API use per request, so you add a few dollars of credit. Reading the pages of a search costs cents per question.', 'OpenAI fa pagare l’uso delle API a richiesta, quindi aggiungi qualche dollaro di credito. Leggere le pagine di una ricerca costa pochi centesimi.'),
-      steps: null, placeholder: 'sk-…' } : (viaOR() || orLane()) ? { title: T('Voice messages & images', 'Messaggi vocali e immagini'),
-      lead: T('Covered by your OpenRouter key: Briglia reads web pages (with GPT-6 Luna), understands voice messages and creates images (with Google’s Gemini) with it — no other key needed.', 'Coperto dalla tua chiave OpenRouter: Briglia legge le pagine web (con GPT-6 Luna), capisce i messaggi vocali e crea immagini (con Gemini di Google) con quella, senza altre chiavi.'),
-      extra: T('Optional: if you add an OpenAI API key, Briglia uses OpenAI for these instead (GPT Image for pictures). OpenAI bills API use per request.', 'Facoltativo: se aggiungi una chiave API di OpenAI, Briglia userà OpenAI per queste funzioni (GPT Image per le immagini). OpenAI fa pagare l’uso delle API a richiesta.'),
-      steps: null, placeholder: 'sk-…' } : { title: T('Voice messages & images', 'Messaggi vocali e immagini'), lead: T('Optional. An OpenAI API key lets Briglia understand your voice messages and create images. Without it, everything else works.', 'Facoltativo. Una chiave API di OpenAI permette a Briglia di capire i tuoi messaggi vocali e di creare immagini. Senza, tutto il resto funziona.'),
-      extra: T('This is separate from ChatGPT: OpenAI bills API use per request, so you add a few dollars of credit.', 'È separata da ChatGPT: OpenAI fa pagare l’uso delle API a richiesta, quindi aggiungi qualche dollaro di credito.'),
+      steps: null, placeholder: 'sk-…' } : (viaOR() || orMain()) ? { title: T('Voice messages & images', 'Messaggi vocali e immagini'),
+      lead: orMain()
+        ? T('Covered by your OpenRouter key: Briglia reads web pages (with GPT-6 Luna), understands voice messages, creates images (with GPT Image 2.5) and reads text in pictures with it — no other key needed.', 'Coperto dalla tua chiave OpenRouter: con quella Briglia legge le pagine web (con GPT-6 Luna), capisce i messaggi vocali, crea immagini (con GPT Image 2.5) e legge il testo nelle immagini, senza altre chiavi.')
+        : T('Covered by your OpenRouter key: Briglia understands voice messages, creates images (with GPT Image 2.5) and reads text in pictures with it — no OpenAI key needed. The AI Briglia thinks with doesn’t change.', 'Coperto dalla tua chiave OpenRouter: con quella Briglia capisce i messaggi vocali, crea immagini (con GPT Image 2.5) e legge il testo nelle immagini, senza chiave OpenAI. L’AI con cui Briglia ragiona non cambia.'),
+      extra: T('Optional: if you add an OpenAI API key, Briglia uses OpenAI for these instead. OpenAI bills API use per request.', 'Facoltativo: se aggiungi una chiave API di OpenAI, Briglia userà OpenAI per queste funzioni. OpenAI fa pagare l’uso delle API a richiesta.'),
+      steps: null, placeholder: 'sk-…' } : { title: T('Voice messages & images', 'Messaggi vocali e immagini'), lead: T('Optional. With an OpenRouter key, Briglia understands your voice messages, creates images and reads text in pictures, without changing the AI it thinks with. An OpenAI API key works too. Without either, everything else works.', 'Facoltativo. Con una chiave OpenRouter, Briglia capisce i tuoi messaggi vocali, crea immagini e legge il testo nelle immagini, senza cambiare l’AI con cui ragiona. Va bene anche una chiave API di OpenAI. Senza nessuna delle due, tutto il resto funziona.'),
+      extra: T('OpenRouter and OpenAI bill this use per request, so you add a few dollars of credit.', 'OpenRouter e OpenAI fanno pagare questo uso a richiesta, quindi aggiungi qualche dollaro di credito.'), orOffer: true,
       steps: [[T('Open ', 'Apri '), link('https://platform.openai.com/api-keys', 'platform.openai.com/api-keys'), T(' and sign in.', ' e accedi.')], [T('Click ', 'Clicca '), h('b', { text: 'Create new secret key' }), T(' and copy it.', ' e copiala.')], [T('Add a little credit under ', 'Aggiungi un po’ di credito in '), h('b', { text: 'Settings → Billing' }), '.'], [T('Paste the key below.', 'Incolla la chiave qui sotto.')]],
       placeholder: 'sk-…' },
     openaiSteps: [[T('Open ', 'Apri '), link('https://platform.openai.com/api-keys', 'platform.openai.com/api-keys'), T(' and sign in.', ' e accedi.')], [T('Click ', 'Clicca '), h('b', { text: 'Create new secret key' }), T(' and copy it.', ' e copiala.')], [T('Add a little credit under ', 'Aggiungi un po’ di credito in '), h('b', { text: 'Settings → Billing' }), '.'], [T('Paste the key below.', 'Incolla la chiave qui sotto.')]],
@@ -988,7 +992,19 @@
       out.push(navButtons(id));
       return out;
     }
-    if (id === 'openai' && !masked && viaOR() && !st.editing) {
+    // No key yet on a lane that doesn't need the OpenAI key: an OpenRouter key first (it is saved as a second lane, without switching), the OpenAI key on request.
+    if (id === 'openai' && !masked && k.orOffer && !st.editing) {
+      out.push(h('div', { class: 'actions' }, [
+        h('button', { class: 'btn primary', type: 'button', id: 'openai-or-add', disabled: inflight > 0, onclick: function () {
+          act('lane', { lane: 'openrouter' }).then(function (j) { if (j.ok) openStep('ai', false); });
+        } }, [T('Add an OpenRouter key (recommended)', 'Aggiungi una chiave OpenRouter (consigliata)')]),
+        h('button', { class: 'btn secondary', type: 'button', id: 'openai-add', onclick: function () { st.editing = true; st.value = ''; render(); } }, [T('Use an OpenAI key instead', 'Usa invece una chiave OpenAI')])]));
+      if (k.extra) out.push(h('p', { class: 'small', text: k.extra }));
+      out.push(navButtons(id));
+      return out;
+    }
+    // Only where the OpenAI key is optional: on OpenCode Go and servers it reads web pages, so the form stays.
+    if (id === 'openai' && !masked && viaOR() && !(S.ai && S.ai.openai_required) && !st.editing) {
       out.push(savedBox(T('Working through OpenRouter', 'Funziona tramite OpenRouter'), T('no OpenAI key needed', 'nessuna chiave OpenAI necessaria')));
       if (k.extra) out.push(h('p', { class: 'small', text: k.extra }));
       out.push(h('div', { class: 'actions' }, [h('button', { class: 'btn secondary', type: 'button', id: 'openai-add', onclick: function () { st.editing = true; st.value = ''; render(); } }, [T('Add an OpenAI key (optional)', 'Aggiungi una chiave OpenAI (facoltativa)')])]));
@@ -1001,7 +1017,7 @@
     out.push(field(id, { secret: true, placeholder: k.placeholder, label: T('Your key', 'La tua chiave'), checkingText: T('Checking your key…', 'Controllo la chiave…'), onSubmit: function (v, current) {
       return act('key', { kind: id === 'email' ? 'agentmail' : id, key: v }, id, current);
     } }));
-    if (st.editing && (masked || k.keyless || (id === 'openai' && viaOR()))) out.push(h('button', { class: 'btn ghost', type: 'button', onclick: function () { st.editing = false; render(); } }, [T('Cancel', 'Annulla')]));
+    if (st.editing && (masked || k.keyless || (id === 'openai' && !(S.ai && S.ai.openai_required) && (viaOR() || k.orOffer)))) out.push(h('button', { class: 'btn ghost', type: 'button', onclick: function () { st.editing = false; render(); } }, [T('Cancel', 'Annulla')]));
     out.push(navButtons(id));
     return out;
   }
@@ -1059,7 +1075,8 @@
         return laneCard(l, { selected: laneChoice === l.id, onclick: function () { laneChoice = l.id; laneTouched = true; render(); } });
       })),
       (laneChoice === 'opencode' || laneChoice === 'local') ? h('p', { class: 'small', text: T('With this choice you’ll also need an OpenAI API key: Briglia reads web pages with OpenAI.', 'Con questa scelta serve anche una chiave API di OpenAI: Briglia legge le pagine web con OpenAI.') })
-        : laneChoice === 'openrouter' ? h('p', { class: 'small', text: T('Your OpenRouter key also covers reading web pages, voice messages and images: no OpenAI key needed.', 'La chiave OpenRouter copre anche la lettura delle pagine web, i messaggi vocali e le immagini: non serve una chiave OpenAI.') }) : null,
+        : laneChoice === 'openrouter' ? h('p', { class: 'small', text: T('Your OpenRouter key also covers reading web pages, voice messages and images: no OpenAI key needed.', 'La chiave OpenRouter copre anche la lettura delle pagine web, i messaggi vocali e le immagini: non serve una chiave OpenAI.') })
+        : laneChoice === 'chatgpt' ? h('p', { class: 'small', text: T('Voice messages and images are optional: an OpenRouter or OpenAI key covers them.', 'Messaggi vocali e immagini sono facoltativi: li copre una chiave OpenRouter o OpenAI.') }) : null,
       h('div', { class: 'actions' }, [h('button', { class: 'btn primary', type: 'button', id: 'lane-continue', disabled: inflight > 0, onclick: function () {
         act('lane', { lane: laneChoice }).then(function (j) { if (j.ok) { lanePicked = true; render(); } });
       } }, [T('Continue', 'Continua')])]),

@@ -52,8 +52,8 @@ actor OpenAITranscriptionService {
     static var shared: OpenAITranscriptionService { overrideForTesting ?? defaultInstance }
 
     /// Where a transcription goes. `.openAI` is the historical path
-    /// (api.openai.com, byte-identical). `.openRouter` serves the OpenRouter
-    /// lane when no OpenAI key is configured (`MediaRouting.transcription`):
+    /// (api.openai.com, byte-identical). `.openRouter` serves a saved
+    /// OpenRouter key when no OpenAI key is configured (`MediaRouting.transcription`):
     /// the same multipart shape on openrouter.ai, verified live 2026-09-25
     /// with `openai/gpt-transcribe` and the `prompt` vocabulary hint.
     enum Endpoint: Equatable, Sendable {

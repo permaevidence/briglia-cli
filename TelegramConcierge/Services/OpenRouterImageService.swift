@@ -3,8 +3,8 @@ import Foundation
 import FoundationNetworking
 #endif
 
-/// Image generation and editing through OpenRouter's Image API, for the
-/// OpenRouter lane without an OpenAI key (`MediaRouting.imageBackend ==
+/// Image generation and editing through OpenRouter's Image API, for a saved
+/// OpenRouter key without an OpenAI key, on any lane (`MediaRouting.imageBackend ==
 /// .openRouter`): GPT Image 2.5 Flare (engine `fast`, default) and Sunburst
 /// (engine `precise`), the same engines as the direct OpenAI path.
 ///
@@ -519,7 +519,7 @@ actor OpenRouterImageService {
     }
 }
 
-// MARK: - Schemas shown only on the OpenRouter lane without an OpenAI key
+// MARK: - Schemas shown only with a saved OpenRouter key and no OpenAI key
 
 extension AvailableTools {
     static let openRouterGenerateImage = ToolDefinition(

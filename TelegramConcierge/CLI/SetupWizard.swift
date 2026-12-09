@@ -578,7 +578,8 @@ struct SetupWizard {
     private func printTextOnlyWarning() {
         print("""
           ⚠ Text-only model: images and scanned PDFs will need the OCR
-            preprocessor, which runs on your OpenAI key (next step).
+            preprocessor, which runs on your OpenAI key or, without one,
+            on your OpenRouter key.
         """)
     }
 
@@ -602,13 +603,36 @@ struct SetupWizard {
 
     // MARK: Step 2 — OpenAI
 
+    /// How step 2 asks for the OpenAI key (0.2.76, follow-up 19). It is
+    /// needed only where web pages are read with it; with the OpenRouter or
+    /// the ChatGPT subscription follow it is optional, and a saved OpenRouter
+    /// key serves voice, images and OCR (MediaRouting). An existing OpenAI
+    /// key keeps priority and is asked as before.
+    enum OpenAIStepMode: Equatable { case required, optionalOpenRouterLane, optionalChatGPT(openRouterKey: Bool) }
+
+    nonisolated static func openAIStepMode(stored: [String: String]) -> OpenAIStepMode {
+        guard (stored[KeychainHelper.openAITranscriptionApiKeyKey] ?? "").isEmpty else { return .required }
+        if WebSearchBackend.followsOpenRouter(stored: stored) { return .optionalOpenRouterLane }
+        if WebSearchBackend.followsSubscription(stored: stored) {
+            return .optionalChatGPT(openRouterKey: MediaRouting.servesMedia(stored: stored))
+        }
+        return .required
+    }
+
+    /// The OCR route in the summary (MediaRouting.ocrRoute).
+    nonisolated static func ocrSummary(stored: [String: String]) -> String {
+        switch MediaRouting.ocrRoute(stored: stored) {
+        case .openAI: return "OCR via OpenAI"
+        case .openRouter: return "OCR via OpenRouter"
+        case nil: return "OCR: no key"
+        }
+    }
+
     private func stepOpenAI() async {
-        // OpenRouter lane (owner, 2026-09-25): page reading, voice, images
-        // and OCR all follow the OpenRouter key, so the OpenAI key is
-        // optional there. An existing OpenAI key keeps priority (MediaRouting).
-        let stored = KeychainHelper.loadSnapshot()
-        if WebSearchBackend.followsOpenRouter(stored: stored),
-           (stored[KeychainHelper.openAITranscriptionApiKeyKey] ?? "").isEmpty {
+        switch Self.openAIStepMode(stored: KeychainHelper.loadSnapshot()) {
+        case .required:
+            break
+        case .optionalOpenRouterLane:
             print("""
             With OpenRouter as your main provider, your OpenRouter key also covers:
               • web page reading for research (GPT-6 Luna via OpenRouter)
@@ -620,6 +644,32 @@ struct SetupWizard {
             guard WizardIO.askYesNo("Add an OpenAI API key anyway?", default: false) else {
                 print("  ✔ Voice, images and OCR will go through OpenRouter")
                 return
+            }
+        case .optionalChatGPT(let openRouterKey):
+            if openRouterKey {
+                print("""
+                With ChatGPT as your main provider, web pages are read with your subscription,
+                and your saved OpenRouter key covers:
+                  • voice message transcription (gpt-transcribe via OpenRouter)
+                  • image generation (GPT Image 2.5 via OpenRouter)
+                  • OCR of scanned documents (GPT-6 Luna via OpenRouter)
+                An OpenAI API key is optional: if you add one, Briglia uses OpenAI for these instead.
+                """)
+                guard WizardIO.askYesNo("Add an OpenAI API key anyway?", default: false) else {
+                    print("  ✔ Voice, images and OCR will go through OpenRouter")
+                    return
+                }
+            } else {
+                print("""
+                With ChatGPT as your main provider, web pages are read with your subscription.
+                Voice message transcription, image generation and OCR are optional. They need
+                an OpenRouter key (add OpenRouter in step 1 without switching to it, or later in
+                briglia menu) or an OpenAI API key.
+                """)
+                guard WizardIO.askYesNo("Add an OpenAI API key now?", default: false) else {
+                    print("  ✔ No OpenAI key: voice, images and OCR stay off until an OpenRouter or OpenAI key is added")
+                    return
+                }
             }
         }
         print("""
@@ -1205,7 +1255,7 @@ struct SetupWizard {
 
         ── Current configuration ─────────────────────────────────
         \(providerLines)
-          Text-only mode  \(KeychainHelper.load(key: KeychainHelper.textOnlyModelEnabledKey) == "true" ? "on (OCR via OpenAI)" : "off (native vision)")
+          Text-only mode  \(KeychainHelper.load(key: KeychainHelper.textOnlyModelEnabledKey) == "true" ? "on (\(Self.ocrSummary(stored: KeychainHelper.loadSnapshot())))" : "off (native vision)")
           OpenAI key      \(mask(KeychainHelper.openAITranscriptionApiKeyKey))
           Serper key      \(mask(KeychainHelper.serperApiKeyKey))
           Jina key        \(mask(KeychainHelper.jinaApiKeyKey))

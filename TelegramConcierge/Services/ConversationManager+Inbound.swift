@@ -701,9 +701,9 @@ extension ConversationManager {
             let transcriptionRoute = MediaRouting.transcription
             let apiKey = transcriptionRoute.key
             guard !apiKey.isEmpty else {
-                self.error = "OpenAI API key not set. Run `briglia setup` (section 2) to add it."
-                statusMessage = "OpenAI API key missing"
-                return .failed(notice: "⚠️ I couldn't process your voice message: the OpenAI transcription key isn't configured (run `briglia setup`, step 2). Type the message as text, or fix the key.")
+                self.error = "No key for voice transcription. Add an OpenRouter or OpenAI key in briglia menu (Voice & images)."
+                statusMessage = "No voice transcription key"
+                return .failed(notice: "⚠️ I couldn't process your voice message: no key for voice transcription is set up (add an OpenRouter or OpenAI key in briglia menu, Voice & images). Type the message as text, or add a key.")
             }
             do {
                 transcription = try await OpenAITranscriptionService.shared.transcribeAudioFile(url: audioURL, apiKey: apiKey, prompt: TranscriptionVocabulary.chatHint(), endpoint: .init(transcriptionRoute))

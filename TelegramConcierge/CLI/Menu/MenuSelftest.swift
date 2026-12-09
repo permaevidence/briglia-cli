@@ -45,6 +45,7 @@ struct MenuSelftest: AsyncParsableCommand {
         await t.keysAndEmail()
         await t.providerLanes()
         await t.openRouterLaneWithoutOpenAI()
+        await t.openRouterKeyOnEveryLane()
         t.localServerParsing()
         await t.liveHub()
         await t.staleSettings()
@@ -129,6 +130,9 @@ final class MenuFakeWorld: @unchecked Sendable {
     var hostListings: [[String: Any]] = []
 
     init(toolMarker: URL) { self.toolMarker = toolMarker }
+
+    /// Pins the snapshot's image route (for example Gemini with a Google key).
+    var imageViaOverride: MediaRouting.ImageBackend?
 
     /// Mirror the snapshot's active provider into the OpenRouter rule store
     /// (the real store holds both in one dictionary).
@@ -393,7 +397,15 @@ final class MenuSelftestContext {
         env.isLinux = linux
         env.browserLikely = browserLikely
         env.language = "en"
-        env.snapshot = { world.syncOR(); return world.snap }
+        env.snapshot = {
+            world.syncOR()
+            // The image route as MediaRouting would read this world: an OpenAI
+            // key, else a saved OpenRouter key; a test may pin another.
+            var snap = world.snap
+            snap.imageVia = world.imageViaOverride ?? (snap.openAIMasked != nil ? .openAI
+                : (snap.orStore[KeychainHelper.openRouterApiKeyKey] == "set" ? .openRouter : nil))
+            return snap
+        }
         env.toolchainStatus = { world.toolchain() }
         env.probe = { req in
             if let gate = world.holds[(req["api_key"] as? String) ?? (req["token"] as? String) ?? ""] { await gate.wait() }

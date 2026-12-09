@@ -1628,7 +1628,7 @@ extension ConversationManager {
         // ready model), so switching to .local would silently break every
         // voice message until the user finds /transcribe_openai. Refuse.
         if provider == .local {
-            try? await sendText("❌ Local transcription is not available in Briglia CLI — voice messages use OpenAI cloud transcription. Nothing was changed.")
+            try? await sendText("❌ Local transcription is not available in Briglia CLI — voice messages use cloud transcription (OpenAI or OpenRouter). Nothing was changed.")
             if activeRunId == nil {
                 statusMessage = "Listening... (Last check: \(formattedTime()))"
             }
@@ -1663,7 +1663,7 @@ extension ConversationManager {
             if MediaRouting.transcription.viaOpenRouter {
                 advisoryNotes.append("ℹ️ No OpenAI key: voice messages are transcribed through your OpenRouter key (gpt-transcribe).")
             } else if openAITranscriptionAPIKey().isEmpty {
-                advisoryNotes.append("⚠️ OpenAI API key missing. Run `briglia setup` (section 2) to add it.")
+                advisoryNotes.append("⚠️ No OpenRouter or OpenAI key for voice transcription. Add one in briglia menu (Voice & images).")
             }
         } else {
             await WhisperKitService.shared.checkModelStatus()

@@ -1241,13 +1241,13 @@ actor ToolExecutor {
 
         switch provider {
         case .openAI:
-            // An OpenAI key → OpenAI exactly as before; none, on the
-            // OpenRouter lane → OpenRouter (MediaRouting.transcription).
+            // An OpenAI key → OpenAI exactly as before; none, with a saved
+            // OpenRouter key → OpenRouter (MediaRouting.transcription).
             let route = MediaRouting.transcription
             let endpoint = OpenAITranscriptionService.Endpoint(route)
             let apiKey = route.key
             guard !apiKey.isEmpty else {
-                return fail("No OpenAI API key is configured for transcription. Run `briglia setup` (section 2) to add it.")
+                return fail("No key for voice transcription: add an OpenRouter or OpenAI key in briglia menu (Voice & images).")
             }
             if let size = try? FileManager.default.attributesOfItem(atPath: workURL.path)[.size] as? Int,
                size > 25 * 1024 * 1024 {
@@ -3330,8 +3330,8 @@ extension ToolExecutor {
             KeychainHelper.load(key: KeychainHelper.imageGenerationProviderKey)
         )
         // Same decision as the schema (AvailableTools.generateImage): an
-        // OpenAI image key keeps today's path; the OpenRouter lane without
-        // one renders through OpenRouter's Image API (GPT Image 2.5).
+        // OpenAI image key keeps its path; without one, a saved OpenRouter
+        // key renders through OpenRouter's Image API (GPT Image 2.5).
         let backend = MediaRouting.imageBackend
         let requestedSize = args.size?.trimmingCharacters(in: .whitespacesAndNewlines)
         
@@ -3370,7 +3370,14 @@ extension ToolExecutor {
             case .gemini:
                 guard let geminiApiKey = KeychainHelper.load(key: KeychainHelper.geminiApiKeyKey),
                       !geminiApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                    return ToolResultMessage(toolCallId: call.id, content: "{\"error\": \"Gemini API key is not configured. Please add your Google API key in Settings.\"}")
+                    // A saved OpenAI image key with Gemini selected keeps Gemini
+                    // (MediaRouting rule 1), so only a Google key helps there;
+                    // otherwise nothing serves images and either key would.
+                    let openAIImageKeySaved = !(KeychainHelper.load(key: KeychainHelper.openAIImageApiKeyKey) ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    return ToolResultMessage(toolCallId: call.id, content: openAIImageKeySaved
+                        ? "{\"error\": \"Gemini API key is not configured. Please add your Google API key in Settings.\"}"
+                        : "{\"error\": \"No key for image generation: add an OpenRouter or OpenAI key in briglia menu (Voice & images).\"}")
                 }
 
                 let geminiImageSize = GeminiImageSize.parse(requestedSize)
@@ -3402,7 +3409,7 @@ extension ToolExecutor {
             case .openAI:
                 guard let openAIAPIKey = KeychainHelper.load(key: KeychainHelper.openAIImageApiKeyKey),
                       !openAIAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                    return ToolResultMessage(toolCallId: call.id, content: "{\"error\": \"OpenAI image API key is not configured. Please add your OpenAI API key in Settings.\"}")
+                    return ToolResultMessage(toolCallId: call.id, content: "{\"error\": \"No key for image generation: add an OpenRouter or OpenAI key in briglia menu (Voice & images).\"}")
                 }
 
                 let openAIImageSize = OpenAIImageSize.parse(requestedSize)

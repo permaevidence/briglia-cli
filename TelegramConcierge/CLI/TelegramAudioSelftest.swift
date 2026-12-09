@@ -298,7 +298,7 @@ extension MidturnHarness {
         let missingKey = await tgManager(api: api, transcription: transcription, openAIKey: nil)
         api.clear()
         await missingKey._testProcessUpdate(Self.tgUpdate(9002, voice))
-        let keyText = "⚠️ I couldn't process your voice message: the OpenAI transcription key isn't configured (run `briglia setup`, step 2). Type the message as text, or fix the key."
+        let keyText = "⚠️ I couldn't process your voice message: no key for voice transcription is set up (add an OpenRouter or OpenAI key in briglia menu, Voice & images). Type the message as text, or add a key."
         let sentMissing = api.sent
         trace("failure_missing_key", sentMissing)
         let failingDownload = await tgManager(api: api, transcription: transcription)

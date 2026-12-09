@@ -474,6 +474,15 @@ final class MenuWorkflow {
             return L("Saved. Add the OpenAI key below: Briglia starts using it as soon as the key is in.",
                      "Salvato. Aggiungi qui sotto la chiave OpenAI: Briglia inizia a usarlo appena la chiave è salvata.")
         }
+        // A saved OpenRouter key serves voice and images on every lane when
+        // no OpenAI key is saved (MediaRouting).
+        if lane == .openrouter, mediaViaOpenRouter {
+            return snapshot.imageVia == .openRouter
+                ? L("Saved. Voice messages and images now go through it. To think with it too, choose it in \u{201C}Briglia is using\u{201D} at the top.",
+                    "Salvato. Ora messaggi vocali e immagini passano da OpenRouter. Per ragionare anche con OpenRouter, sceglilo in \u{201C}Briglia sta usando\u{201D} in alto.")
+                : L("Saved. Voice messages now go through it. To think with it too, choose it in \u{201C}Briglia is using\u{201D} at the top.",
+                    "Salvato. Ora i messaggi vocali passano da OpenRouter. Per ragionare anche con OpenRouter, sceglilo in \u{201C}Briglia sta usando\u{201D} in alto.")
+        }
         return L("Saved. To use it, choose it in \u{201C}Briglia is using\u{201D} at the top.",
                  "Salvato. Per usarlo, sceglilo in \u{201C}Briglia sta usando\u{201D} in alto.")
     }
@@ -513,10 +522,18 @@ final class MenuWorkflow {
         return plannedLane?.needsOpenAI ?? false
     }
 
-    /// Voice, images and OCR run through OpenRouter: the OpenRouter lane is
-    /// in use and no OpenAI key is saved (MediaRouting's rule, as the page
-    /// sees it).
-    var mediaViaOpenRouter: Bool { snapshot.openAIMasked == nil && activeLane == .openrouter }
+    /// Voice, images and OCR run through OpenRouter: an OpenRouter key is
+    /// saved and no OpenAI key is, whatever lane runs (MediaRouting's rule,
+    /// as the page sees it; 0.2.76, follow-up 19).
+    var mediaViaOpenRouter: Bool {
+        snapshot.openAIMasked == nil && snapshot.orStore[KeychainHelper.openRouterApiKeyKey] == "set"
+    }
+
+    /// The OpenAI row counts as done: the key is saved, or (only where the
+    /// key is not required) an OpenRouter key serves voice and images. On
+    /// OpenCode Go and a server the key reads web pages, so an OpenRouter key
+    /// never completes the row there (v0.2.75's requirement stands).
+    var openAIRowDone: Bool { openAIKeySaved || (!openAIRequired && mediaViaOpenRouter) }
 
     /// "openai" / "openrouter" / nil: what serves voice and images now.
     var mediaVia: String? {
@@ -608,7 +625,7 @@ final class MenuWorkflow {
         case .telegram: return s.telegramConfigured
         case .serper: return s.serperMasked != nil || s.freeSearchOn
         case .jina: return true  // a key, or keyless Jina
-        case .openai: return s.openAIMasked != nil || mediaViaOpenRouter
+        case .openai: return openAIRowDone
         case .email: return s.emailProvider == "agentmail" && s.agentMailMasked != nil
         case .computer: return (env.isLinux || s.fdaGranted) && s.keepAwakeOK
         case .tools: return toolchain?.complete == true
@@ -660,7 +677,7 @@ final class MenuWorkflow {
         case .jina: return s.jinaMasked.map { L("Key", "Chiave") + " \($0)" } ?? L("Free (no key)", "Gratis (senza chiave)")
         case .openai:
             if let masked = s.openAIMasked { return L("Key", "Chiave") + " \(masked)" }
-            return mediaViaOpenRouter ? L("Via OpenRouter", "Tramite OpenRouter") : L("Not set", "Non impostata")
+            return !openAIRequired && mediaViaOpenRouter ? L("Via OpenRouter", "Tramite OpenRouter") : L("Not set", "Non impostata")
         case .email:
             if isDone(.email) { return s.agentMailInbox.isEmpty ? L("On", "Attiva") : s.agentMailInbox }
             return L("Off", "Disattivata")
@@ -1116,6 +1133,9 @@ final class MenuWorkflow {
             try checkpoint()
             await reload()
             guard result["ok"] as? Bool == true else { return (false, applyError(result)) }
+            if mediaViaOpenRouter, snapshot.imageVia != .openRouter {
+                return (true, L("Key removed. Voice messages now go through OpenRouter.", "Chiave rimossa. I messaggi vocali ora passano da OpenRouter."))
+            }
             return mediaViaOpenRouter
                 ? (true, L("Key removed. Voice messages and images now go through OpenRouter.", "Chiave rimossa. Messaggi vocali e immagini ora passano da OpenRouter."))
                 : (true, L("Key removed. Voice messages and image creation are off.", "Chiave rimossa. Messaggi vocali e creazione di immagini sono disattivati."))

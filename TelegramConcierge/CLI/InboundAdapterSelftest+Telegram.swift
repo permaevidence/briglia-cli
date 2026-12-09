@@ -177,7 +177,7 @@ extension MidturnHarness {
         let audio = FileManager.default.temporaryDirectory.appendingPathComponent("inbound-voice-\(UUID().uuidString).ogg")
         try Data((0..<2048).map { UInt8(truncatingIfNeeded: $0 &* 17) }).write(to: audio)
         defer { try? FileManager.default.removeItem(at: audio) }
-        let keyNotice = "⚠️ I couldn't process your voice message: the OpenAI transcription key isn't configured (run `briglia setup`, step 2). Type the message as text, or fix the key."
+        let keyNotice = "⚠️ I couldn't process your voice message: no key for voice transcription is set up (add an OpenRouter or OpenAI key in briglia menu, Voice & images). Type the message as text, or add a key."
         // IV1: no key.
         do {
             let tg = InboundTGLog(), transcription = TGFakeTranscription()
@@ -188,7 +188,7 @@ extension MidturnHarness {
                   result == .failed(notice: keyNotice), "\(result)")
             check("IV1b no transcription key: the core sent nothing and asked the provider nothing",
                   tg.adapterCalls.isEmpty && transcription.bodies.isEmpty
-                    && manager._testLastError == "OpenAI API key not set. Run `briglia setup` (section 2) to add it.",
+                    && manager._testLastError == "No key for voice transcription. Add an OpenRouter or OpenAI key in briglia menu (Voice & images).",
                   "calls \(tg.adapterCalls)")
             // The Telegram shell around it: the notice is sent, once, and nothing is dispatched.
             let api = TGFakeBotAPI()

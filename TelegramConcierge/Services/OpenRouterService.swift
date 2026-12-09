@@ -740,23 +740,13 @@ actor OpenRouterService {
     /// nil when neither an OpenAI nor an OpenRouter key is available.
     func resolvedVisionBackend() -> VisionBackend? {
         let snapshot = KeychainHelper.loadSnapshot()
-        let stored = snapshot[KeychainHelper.visionPreprocessorBackendKey]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-        let openAIKey = Self.resolvedOpenAIKey()
-        let openRouterKey = (snapshot[KeychainHelper.openRouterApiKeyKey] ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        var useOpenAI: Bool
-        switch stored {
-        case "openai": useOpenAI = true
-        case "openrouter": useOpenAI = false
-        default: useOpenAI = !openAIKey.isEmpty
-        }
-        // A stored "openai" choice whose key is gone falls to OpenRouter on
-        // the OpenRouter lane (MediaRouting); with the key present nothing
-        // changes, and off that lane the old "no backend" result stands.
-        if useOpenAI, MediaRouting.ocrFollowsOpenRouter(stored: snapshot, openAIKey: openAIKey) {
-            useOpenAI = false
-        }
+        let openAIKey = MediaRouting.openAIKey(stored: snapshot)
+        let openRouterKey = MediaRouting.openRouterKey(stored: snapshot)
+        // The stored choice, or the OpenAI key when it is saved; a stored
+        // "openai" choice whose key is gone falls to a saved OpenRouter key
+        // (MediaRouting.ocrRoute); with neither key there is no backend.
+        guard let route = MediaRouting.ocrRoute(stored: snapshot) else { return nil }
+        let useOpenAI = route == .openAI
         let effortRaw = KeychainHelper.load(key: KeychainHelper.visionPreprocessorReasoningEffortKey)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let effort = effortRaw.isEmpty ? "high" : effortRaw

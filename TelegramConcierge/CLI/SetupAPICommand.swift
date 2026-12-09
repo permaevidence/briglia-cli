@@ -370,10 +370,13 @@ enum SetupAPICore {
         ]
 
         // Voice/images/OCR routing (MediaRouting): "openai" with an OpenAI
-        // key, "openrouter" on the OpenRouter lane without one, else absent.
+        // key, "openrouter" with a saved OpenRouter key and no OpenAI key
+        // (any main provider), else absent. `openai_key_optional`: an
+        // OpenRouter key serves voice, images and OCR, so an OpenAI key is
+        // optional for them (web page reading is not described here).
         let mediaSnapshot = KeychainHelper.loadSnapshot()
         var media: [String: Any] = ["image_backend": MediaRouting.imageBackend(stored: mediaSnapshot).rawValue,
-                                    "openai_key_optional": MediaRouting.followsOpenRouter(stored: mediaSnapshot)]
+                                    "openai_key_optional": MediaRouting.servesMedia(stored: mediaSnapshot)]
         if let via = MediaRouting.voiceAndImagesVia(stored: mediaSnapshot) { media["via"] = via }
         payload["media"] = media
 

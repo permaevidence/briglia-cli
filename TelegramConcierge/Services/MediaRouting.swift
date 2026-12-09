@@ -2,18 +2,22 @@ import Foundation
 
 /// Which backend serves voice transcription, image generation and OCR.
 ///
-/// Owner decision 2026-09-25: on the OpenRouter lane Briglia needs only the
-/// OpenRouter key. The rule, decided at call time from ONE settings snapshot
-/// so a /provider switch is followed immediately:
+/// Owner decisions 2026-09-25 (the OpenRouter lane needs only the OpenRouter
+/// key) and 2026-12-08 (any saved OpenRouter key serves these on every lane,
+/// so a ChatGPT user with an OpenRouter key needs no OpenAI key). The rule,
+/// decided at call time from ONE settings snapshot:
 ///
-/// 1. An OpenAI API key is configured → exactly today's behavior (OpenAI,
-///    byte-identical requests, GPT Image 2.5 schema, OpenAI OCR).
-/// 2. Otherwise, the main provider is OpenRouter with a key → OpenRouter
-///    (`openai/gpt-transcribe`, Gemini image models, `openai/gpt-6-luna` OCR).
-/// 3. Otherwise → today's behavior (and today's "no key" errors).
+/// 1. An OpenAI API key is configured for the capability → exactly the
+///    OpenAI behavior (byte-identical requests, GPT Image 2.5 schema, OpenAI
+///    OCR). A Google key with the Gemini image provider stays on Gemini.
+/// 2. Otherwise, an OpenRouter key is saved → OpenRouter, whatever the main
+///    provider (`openai/gpt-transcribe`, GPT Image 2.5 through OpenRouter's
+///    Image API, `openai/gpt-6-luna` OCR).
+/// 3. Otherwise → the keyless behavior (and its "no key" errors).
 ///
-/// The ChatGPT subscription lane is untouched: its main provider is not
-/// OpenRouter, so rule 2 never applies there.
+/// Web page reading is not decided here: it follows the main provider
+/// (`WebSearchBackend`), and the OpenCode Go and server lanes read pages
+/// with the OpenAI key.
 enum MediaRouting {
 
     enum TranscriptionRoute: Equatable {
@@ -38,7 +42,8 @@ enum MediaRouting {
     }
 
     /// Main provider = OpenRouter with a key (the same pure rule the web
-    /// page-reading follow uses).
+    /// page-reading follow uses). Only for wording about that lane, which
+    /// also reads web pages with the key; media routing uses `servesMedia`.
     static func followsOpenRouter(stored: [String: String]) -> Bool {
         WebSearchBackend.followsOpenRouter(stored: stored)
     }
@@ -47,12 +52,32 @@ enum MediaRouting {
         trimmed(stored[KeychainHelper.openRouterApiKeyKey])
     }
 
+    /// Rule 2: a saved OpenRouter key serves voice, images and OCR when no
+    /// OpenAI key does, whatever the main provider.
+    static func servesMedia(stored: [String: String]) -> Bool {
+        !openRouterKey(stored: stored).isEmpty
+    }
+
+    /// The single OpenAI key OCR and web page reading accept: the first
+    /// non-blank of the web, voice and image slots, in the order
+    /// `OpenRouterService.resolvedOpenAIKey()` reads them, from ONE snapshot
+    /// (so the request path and `RouteSnapshot` read it alike).
+    static func openAIKey(stored: [String: String]) -> String {
+        for key in [KeychainHelper.webSearchOpenAIApiKeyKey,
+                    KeychainHelper.openAITranscriptionApiKeyKey,
+                    KeychainHelper.openAIImageApiKeyKey] {
+            let value = trimmed(stored[key])
+            if !value.isEmpty { return value }
+        }
+        return ""
+    }
+
     // MARK: Transcription
 
     static func transcription(stored: [String: String]) -> TranscriptionRoute {
         let openAI = trimmed(stored[KeychainHelper.openAITranscriptionApiKeyKey])
         if !openAI.isEmpty { return .openAI(key: openAI) }
-        if followsOpenRouter(stored: stored) { return .openRouter(key: openRouterKey(stored: stored)) }
+        if servesMedia(stored: stored) { return .openRouter(key: openRouterKey(stored: stored)) }
         return .openAI(key: "")
     }
 
@@ -61,28 +86,60 @@ enum MediaRouting {
     // MARK: Images
 
     /// Rule 1 is read strictly: any configured OpenAI image key keeps the
-    /// stored provider exactly as today. A configured Gemini (Google) key
-    /// with the Gemini provider also stays as today. Only when neither
-    /// applies does the OpenRouter lane take over.
+    /// stored provider exactly as before. A configured Gemini (Google) key
+    /// with the Gemini provider also stays as before. Only when neither
+    /// applies does a saved OpenRouter key take over.
     static func imageBackend(stored: [String: String]) -> ImageBackend {
         let provider = ImageGenerationProvider.fromStoredValue(stored[KeychainHelper.imageGenerationProviderKey])
         let legacy: ImageBackend = provider == .openAI ? .openAI : .gemini
         if !trimmed(stored[KeychainHelper.openAIImageApiKeyKey]).isEmpty { return legacy }
         if provider == .gemini, !trimmed(stored[KeychainHelper.geminiApiKeyKey]).isEmpty { return .gemini }
-        if followsOpenRouter(stored: stored) { return .openRouter }
+        if servesMedia(stored: stored) { return .openRouter }
         return legacy
     }
 
     static var imageBackend: ImageBackend { imageBackend(stored: KeychainHelper.loadSnapshot()) }
 
+    /// The image backend that serves a request now, or nil when the selected
+    /// one has no key (rule 3, or Gemini selected without a Google key) —
+    /// for wording that must not claim images work.
+    static func servedImageBackend(stored: [String: String]) -> ImageBackend? {
+        switch imageBackend(stored: stored) {
+        case .openRouter: return .openRouter
+        case .openAI: return trimmed(stored[KeychainHelper.openAIImageApiKeyKey]).isEmpty ? nil : .openAI
+        case .gemini: return trimmed(stored[KeychainHelper.geminiApiKeyKey]).isEmpty ? nil : .gemini
+        }
+    }
+
     // MARK: OCR
 
     /// Whether the vision preprocessor must use OpenRouter even though the
     /// stored backend says "openai": that key was removed (or never set) and
-    /// the OpenRouter lane is active. Without this, a removed OpenAI key left
+    /// an OpenRouter key is saved. Without this, a removed OpenAI key left
     /// the stored "openai" choice pointing at nothing.
     static func ocrFollowsOpenRouter(stored: [String: String], openAIKey: String) -> Bool {
-        openAIKey.isEmpty && followsOpenRouter(stored: stored)
+        openAIKey.isEmpty && servesMedia(stored: stored)
+    }
+
+    enum OCRRoute: Equatable { case openAI, openRouter }
+
+    /// The route the vision preprocessor (OCR) takes on these settings, nil
+    /// when that route has no key: the stored choice ("openai"/"openrouter",
+    /// empty = OpenAI when its key is saved), a keyless "openai" choice
+    /// following a saved OpenRouter key. `resolvedVisionBackend` builds its
+    /// request from this decision.
+    static func ocrRoute(stored: [String: String]) -> OCRRoute? {
+        let choice = trimmed(stored[KeychainHelper.visionPreprocessorBackendKey]).lowercased()
+        let openAI = openAIKey(stored: stored)
+        var useOpenAI: Bool
+        switch choice {
+        case "openai": useOpenAI = true
+        case "openrouter": useOpenAI = false
+        default: useOpenAI = !openAI.isEmpty
+        }
+        if useOpenAI, ocrFollowsOpenRouter(stored: stored, openAIKey: openAI) { useOpenAI = false }
+        if useOpenAI { return openAI.isEmpty ? nil : .openAI }
+        return openRouterKey(stored: stored).isEmpty ? nil : .openRouter
     }
 
     // MARK: Status wording
