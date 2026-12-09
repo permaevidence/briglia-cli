@@ -225,9 +225,19 @@ final class RuntimeHarness {
         PrivateRuntimeEngine.stopOwnAttempts(lockTimeout: 0.3)
         let boundedWait = Date().timeIntervalSince(t0)
         let untouched = sel()[.agentmail].attempts.first { $0.attemptId == racing.attemptId }?.result == nil
-        let stopper = Thread { PrivateRuntimeEngine.stopOwnAttempts(lockTimeout: 5) }
+        // The lock helper's own bound: never a whole poll past the deadline.
+        var helperWaits: [TimeInterval] = []
+        for _ in 0..<5 {
+            let t = Date()
+            _ = try? RuntimeLock.acquire(RuntimePaths.selectionLock, timeout: 0.005)
+            helperWaits.append(Date().timeIntervalSince(t))
+        }
+        let reached = DispatchSemaphore(value: 0), done = DispatchSemaphore(value: 0)
+        PrivateRuntimeEngine.beforeStopLockForTesting = { reached.signal() }
+        let stopper = Thread { PrivateRuntimeEngine.stopOwnAttempts(lockTimeout: 5); done.signal() }
         stopper.start()                             // it sees the attempt in flight, then waits for the lock
-        Thread.sleep(forTimeInterval: 0.3)
+        let contended = reached.wait(timeout: .now() + 5) == .success
+        PrivateRuntimeEngine.beforeStopLockForTesting = nil
         var finished = sel()                        // meanwhile the install finishes (we hold the lock)
         finished.components["agentmail"]?.attempts[0].result = "converged"
         try RuntimeSelectionStore.save(finished)
@@ -235,13 +245,15 @@ final class RuntimeHarness {
         func inode() -> UInt64 { var st = stat(); return stat(RuntimePaths.selectionFile.path, &st) == 0 ? UInt64(st.st_ino) : 0 }
         let inodeBefore = inode()
         held.release()
-        Thread.sleep(forTimeInterval: 0.5)
+        let completed = done.wait(timeout: .now() + 10) == .success
         let fileAfter = try Data(contentsOf: RuntimePaths.selectionFile)
         let inodeAfter = inode()
         check("own interruption: a contended lock is waited for only as long as asked, and nothing is written meanwhile",
-              boundedWait < 1.5 && untouched, "\(boundedWait) s")
+              boundedWait < 0.8 && untouched && (helperWaits.min() ?? 1) < 0.015,
+              "\(boundedWait) s; helper \(helperWaits)")
         check("own interruption: an attempt that finished while the stop waited for the lock is not rewritten (the file is not saved again)",
-              fileBefore == fileAfter && inodeBefore == inodeAfter && inodeBefore != 0 && sel()[.agentmail].attempts.first?.result == "converged")
+              contended && completed && fileBefore == fileAfter && inodeBefore == inodeAfter && inodeBefore != 0
+                && sel()[.agentmail].attempts.first?.result == "converged", "contended \(contended) completed \(completed)")
         resetRuntime()
         let only = PrivateRuntimeEngine.newAttempt(amSpec(), kind: "auto", generation: 0)
         try seed([only])

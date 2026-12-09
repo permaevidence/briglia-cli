@@ -208,8 +208,11 @@ final class RuntimeLock {
         }
         let deadline = Date().addingTimeInterval(timeout)
         while flock(fd, LOCK_EX | LOCK_NB) != 0 {
-            if Date() >= deadline { close(fd); throw RuntimeError("timed out waiting for \(url.lastPathComponent)") }
-            usleep(20_000)
+            let left = deadline.timeIntervalSinceNow
+            if left <= 0 { close(fd); throw RuntimeError("timed out waiting for \(url.lastPathComponent)") }
+            // Never past the deadline by a whole poll (0.2.76, follow-up 14:
+            // an exit's wait is bounded by what is left of its quit).
+            usleep(useconds_t(min(20_000, max(1, left * 1_000_000))))
         }
         return RuntimeLock(fd: fd)
     }

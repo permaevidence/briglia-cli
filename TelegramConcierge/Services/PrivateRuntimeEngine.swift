@@ -108,8 +108,9 @@ enum PrivateRuntimeEngine {
     static func stopOwnAttempts(lockTimeout: TimeInterval = 1) {
         let mine = startedHere()
         guard !mine.isEmpty, let peek = RuntimeSelectionStore.peek(),
-              RuntimeComponent.allCases.contains(where: { c in peek[c].attempts.contains { $0.result == nil && mine.contains($0.attemptId) } }),
-              let lock = try? RuntimeLock.acquire(RuntimePaths.selectionLock, timeout: max(0, lockTimeout)) else { return }
+              RuntimeComponent.allCases.contains(where: { c in peek[c].attempts.contains { $0.result == nil && mine.contains($0.attemptId) } }) else { return }
+        beforeStopLockForTesting?()
+        guard let lock = try? RuntimeLock.acquire(RuntimePaths.selectionLock, timeout: max(0, lockTimeout)) else { return }
         defer { lock.release() }
         guard var sel = try? RuntimeFS.readJSON(RuntimeSelectionFile.self, RuntimePaths.selectionFile) else { return }
         var changed = false
@@ -125,6 +126,10 @@ enum PrivateRuntimeEngine {
         }
         if changed { try? RuntimeSelectionStore.save(sel) }
     }
+
+    /// Selftests only: runs when a stop has decided to wait for the
+    /// selection lock, right before it does.
+    nonisolated(unsafe) static var beforeStopLockForTesting: (() -> Void)?
 
     /// Briglia's own interruption, which the automatic throttle does not count.
     static func stoppedByBriglia(_ a: RuntimeAttempt) -> Bool { a.result?.hasPrefix("stopped:") == true }
