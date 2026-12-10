@@ -224,9 +224,11 @@ extension SIWCStore {
         /// known (no registration, a broken binding). A development issuer is
         /// sent only those tokens (`SIWCSignIn.revokeAll`).
         var issuer: String? = nil
-        /// The bound record's own tokens (current, staged, checkpoint), issued
-        /// under that registration. Never the cleanup list: it can hold tokens
-        /// carried over from an earlier sign-in of another origin.
+        /// The bound record's own tokens (current, staged, checkpoint) that
+        /// are recorded as issued by the current sign-in issuer
+        /// (`SIWCTokens.issuer`, stored with each token, so written in the
+        /// same replacement as the token itself). Never the cleanup list: it
+        /// can hold tokens carried over from an earlier sign-in.
         var issuerTokens: [String] = []
     }
 
@@ -250,11 +252,9 @@ extension SIWCStore {
             let key = try integrityKey(create: false)
             let registration = registrations?.registration(clientId)
             let wasBound = Self.bindingProblem(record, registration: registration, key: key) == nil
-            var own: [String] = []
-            if let t = record.tokens?.refresh { own.append(t) }
-            if let t = record.staged?.tokens.refresh { own.append(t) }
-            if let t = record.pendingRotation?.tokens.refresh { own.append(t) }
-            let revoke = (record.cleanup ?? []) + own
+            let held = [record.tokens, record.staged?.tokens, record.pendingRotation?.tokens].compactMap { $0 }
+            let revoke = (record.cleanup ?? []) + held.map(\.refresh)
+            let issued = held.filter { $0.issuer == SIWCEndpoint.issuer }.map(\.refresh)
             record.tokens = nil; record.identity = nil; record.staged = nil
             record.requiresLogin = nil; record.pendingRotation = nil; record.refreshOp = nil; record.refreshRecovery = nil
             record.cleanup = nil
@@ -266,7 +266,7 @@ extension SIWCStore {
             if let effect { file.lastAttempt = effect.attempt }
             try writeTokens(file)
             return Tombstone(clientId: clientId, generation: record.generation, revoke: revoke,
-                             issuer: wasBound ? registration?.issuer : nil, issuerTokens: wasBound ? own : [])
+                             issuer: wasBound ? registration?.issuer : nil, issuerTokens: wasBound ? issued : [])
         }
     }
 
@@ -288,11 +288,9 @@ extension SIWCStore {
                 var record = file.records[index]
                 let registration = registrations?.registration(record.clientId)
                 let wasBound = Self.bindingProblem(record, registration: registration, key: key) == nil
-                var own: [String] = []
-                if let t = record.tokens?.refresh { own.append(t) }
-                if let t = record.staged?.tokens.refresh { own.append(t) }
-                if let t = record.pendingRotation?.tokens.refresh { own.append(t) }
-                let revoke = (record.cleanup ?? []) + own
+                let held = [record.tokens, record.staged?.tokens, record.pendingRotation?.tokens].compactMap { $0 }
+                let revoke = (record.cleanup ?? []) + held.map(\.refresh)
+                let issued = held.filter { $0.issuer == SIWCEndpoint.issuer }.map(\.refresh)
                 record.tokens = nil; record.identity = nil; record.staged = nil; record.requiresLogin = nil
                 record.pendingRotation = nil; record.refreshOp = nil; record.refreshRecovery = nil; record.cleanup = nil
                 record.generation = UUID().uuidString
@@ -301,7 +299,7 @@ extension SIWCStore {
                 if wasBound, let key { try Self.bind(&record, key: key) } else { record.binding = nil; record.bindingVersion = nil }
                 file.records[index] = record
                 out.append(Tombstone(clientId: record.clientId, generation: record.generation, revoke: revoke,
-                                     issuer: wasBound ? registration?.issuer : nil, issuerTokens: wasBound ? own : []))
+                                     issuer: wasBound ? registration?.issuer : nil, issuerTokens: wasBound ? issued : []))
             }
             file.pendingLogin = nil; file.pendingLoginBy = nil; file.pendingExpiresAt = nil
             if let effect { file.lastAttempt = effect.attempt }

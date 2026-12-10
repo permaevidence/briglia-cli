@@ -124,6 +124,12 @@ extension SIWCStore {
             // Never before earliest_refresh_at; the one documented exception is
             // an access token the server just rejected (401).
             if !rejected && (!due || !earliestOK) { return old }
+            // A development sign-in issuer (the Mac app's lab) refreshes only
+            // tokens it issued (recorded with them): any other token is never
+            // sent to it. Release builds never have one.
+            if SIWCDevIssuer.state() != .unset, old.issuer != SIWCEndpoint.issuer {
+                throw SIWCError(.signInRequired, SIWCError.signInMessage)
+            }
             let fingerprint = SubscriptionRefreshFingerprint.of(old.refresh)
             if let recovery = record.refreshRecovery, recovery.generation == generation, recovery.tokenFingerprint == fingerprint {
                 throw SIWCError(.signInRequired, Self.refreshExhaustedMessage)

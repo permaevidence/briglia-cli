@@ -22,6 +22,10 @@ struct SIWCTokens: Codable, Equatable {
     var scopes: [String]
     var expiresAt: Int
     var earliestRefreshAt: Int?
+    /// Development builds only: the development sign-in issuer that issued
+    /// these tokens (`SIWCDevIssuer`, the Mac app's lab), stored with them.
+    /// Always nil otherwise, and then not written at all.
+    var issuer: String? = nil
 
     var planUsage: Bool { scopes.contains(SIWCEndpoint.planScope) }
 
@@ -29,7 +33,7 @@ struct SIWCTokens: Codable, Equatable {
         func token(_ t: String) -> Bool { !t.isEmpty && t.utf8.count < 32768 && t.utf8.allSatisfy { $0 > 32 && $0 < 127 } }
         return token(access) && token(refresh) && (idToken.map(token) ?? true)
             && tokenType.utf8.count < 64 && scopes.count <= 32 && scopes.allSatisfy { $0.utf8.count < 128 && token($0) }
-            && expiresAt > 0 && (earliestRefreshAt.map { $0 > 0 } ?? true)
+            && expiresAt > 0 && (earliestRefreshAt.map { $0 > 0 } ?? true) && (issuer.map { $0.utf8.count < 256 } ?? true)
     }
 }
 

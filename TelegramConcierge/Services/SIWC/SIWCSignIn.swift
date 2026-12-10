@@ -145,7 +145,7 @@ struct SIWCSignIn {
             return (nil, idToken)   // identity only: the access token is never kept or sent
         }
         let tokens = SIWCTokens(access: access, refresh: refresh, idToken: idToken, tokenType: "Bearer", scopes: scopes,
-                                expiresAt: now + Int(number.doubleValue), earliestRefreshAt: earliest)
+                                expiresAt: now + Int(number.doubleValue), earliestRefreshAt: earliest, issuer: SIWCDevIssuer.base)
         guard tokens.valid else { throw SIWCError(.local, "ChatGPT sign-in returned an invalid credential. Nothing was saved.") }
         return (tokens, idToken)
     }
@@ -248,9 +248,10 @@ struct SIWCSignIn {
     func revokeAll(_ tombstone: SIWCStore.Tombstone, attempts: Int = 3) async -> Bool {
         guard !tombstone.revoke.isEmpty else { return true }
         // A development issuer (the Mac app's lab) is sent only tokens known
-        // to be its own: the current tokens of a record bound to a
-        // registration made under it. Anything else (a record whose issuer is
-        // not known, a token carried over from an earlier sign-in) is sent
+        // to be its own: tokens it issued (recorded with them), held by a
+        // record bound to a registration made under it. Anything else (a
+        // record whose issuer is not known, a token carried over from an
+        // earlier sign-in, an interrupted replacement's old token) is sent
         // nowhere and not confirmed; it is deleted locally all the same.
         // Release builds never have a development issuer.
         var send = Set(tombstone.revoke)

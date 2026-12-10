@@ -95,8 +95,11 @@ extension SIWCSelftest {
         c.check("DI10 a token of unknown issuer (its registration gone) is never sent to the development issuer: deleted locally, not confirmed",
                 !unknownStones.isEmpty && !unknownConfirmed && !leaked && server.requests.count == before && unknownGone,
                 "stones \(unknownStones.count) confirmed \(unknownConfirmed) leaked \(leaked) requests \(server.requests.count - before) gone \(unknownGone)")
-        // Its own token (a registration made under it) is revoked there.
-        let (own, _, _) = try await activeStore(root.appendingPathComponent("di11"), tokens: tokens("D11"))
+        // Its own token (issued by it, a registration made under it) is
+        // revoked there. (The token parser records the issuer; these
+        // fixtures set it as the parser would.)
+        func issuedHere(_ tag: String) -> SIWCTokens { var t = tokens(tag); t.issuer = base; return t }
+        let (own, _, _) = try await activeStore(root.appendingPathComponent("di11"), tokens: issuedHere("D11"))
         let ownStones = try await own.retireAll()
         var ownConfirmed = true
         for t in ownStones { ownConfirmed = await SIWCSignIn(store: own).revokeAll(t, attempts: 1) && ownConfirmed }
@@ -112,7 +115,7 @@ extension SIWCSelftest {
         let (carried, carriedPaths, _) = try await activeStore(root.appendingPathComponent("di12"), tokens: tokens("D12P"))
         try FileManager.default.removeItem(at: carried.registrationsFile)
         setenv(key, base, 1)
-        try await Self.signIn(carried, carriedPaths, clientId: "oaiappClientA", new: true, tokens: tokens("D12D"))
+        try await Self.signIn(carried, carriedPaths, clientId: "oaiappClientA", new: true, tokens: issuedHere("D12D"))
         let carriedCleanup = (try carried.readTokens())?.record("oaiappClientA")?.cleanup ?? []
         let mark = server.requests.count
         let carriedStones = try await carried.retireAll()
@@ -125,5 +128,64 @@ extension SIWCSelftest {
                 && sent.contains { $0.target.hasPrefix("/revoke") && $0.body.contains("synthetic-refresh-D12D") }
                 && !sent.contains { $0.body.contains("synthetic-refresh-D12P") || $0.target.contains("synthetic-refresh-D12P") },
                 "cleanup \(carriedCleanup.count) confirmed \(carriedConfirmed) gone \(carriedGone) sent \(sent.map(\.target))")
+
+        // An interrupted replacement: the development registration written,
+        // then the token write failing. The old production record and the new
+        // registration sit side by side (bound to each other: same client, same
+        // subject); the old token carries no record of the development issuer,
+        // so it is never sent there.
+        unsetenv(key)
+        let (half, halfPaths, _) = try await activeStore(root.appendingPathComponent("di12b"), tokens: tokens("D12F"))
+        try FileManager.default.removeItem(at: half.registrationsFile)
+        setenv(key, base, 1)
+        // The sign-in's first token write (its pending login) succeeds; the
+        // second (the replacement itself) fails.
+        final class Writes: @unchecked Sendable { var n = 0 }
+        let writes = Writes()
+        var failing = half
+        failing.beforeTokenWrite = {
+            writes.n += 1
+            if writes.n >= 2 { throw SIWCError(.local, "selftest: the token write fails") }
+        }
+        let interrupted = (try? await Self.signIn(failing, halfPaths, clientId: "oaiappClientA", new: true, tokens: issuedHere("D12G"))) == nil
+        let halfIssuer = (try half.readRegistrations())?.registration("oaiappClientA")?.issuer
+        let halfRecord = (try half.readTokens())?.record("oaiappClientA")
+        let halfOld = halfRecord?.tokens?.refresh
+        // Nor is the old token refreshed there: a refresh (forced, as after a
+        // 401) is refused before anything is sent.
+        final class Sent: @unchecked Sendable { var tokens: [String] = [] }
+        let refreshed = Sent()
+        var refreshRefused = false
+        do {
+            _ = try await half.credential(clientId: "oaiappClientA", generation: halfRecord?.generation ?? "",
+                                          rejectedAccess: halfRecord?.tokens?.access, refresh: { token in
+                refreshed.tokens.append(token)
+                throw SIWCError(.transient, "selftest: never sent")
+            })
+        } catch let error as SIWCError { refreshRefused = error.kind == .signInRequired } catch {}
+        c.check("DI14 a refresh of a token the development issuer did not issue is refused before anything is sent",
+                refreshRefused && refreshed.tokens.isEmpty, "refused \(refreshRefused) sent \(refreshed.tokens)")
+        let mark2 = server.requests.count
+        let halfStones = try await half.retireAll()
+        var halfConfirmed = true
+        for t in halfStones { halfConfirmed = await SIWCSignIn(store: half).revokeAll(t, attempts: 1) && halfConfirmed }
+        let halfGone = (try half.readTokens())?.records.allSatisfy { $0.tokens == nil && $0.cleanup == nil } ?? false
+        c.check("DI12b an interrupted replacement (the development registration written, the token write failed): the old token is never sent there; no request, not confirmed, gone locally",
+                interrupted && halfIssuer == base && halfOld == "synthetic-refresh-D12F" && !halfStones.isEmpty
+                && !halfConfirmed && halfGone && server.requests.count == mark2,
+                "interrupted \(interrupted) issuer \(String(describing: halfIssuer)) old \(String(describing: halfOld)) confirmed \(halfConfirmed) gone \(halfGone) requests \(server.requests.count - mark2)")
+
+        // The token parser records the development issuer with the tokens it
+        // reads, and nothing otherwise: a token file written without one has
+        // no `issuer` key at all (byte-identical to before).
+        let reply = Data(#"{"access_token":"synthetic-access-P","token_type":"Bearer","expires_in":3600,"refresh_token":"synthetic-refresh-P","scope":"openid"}"#.utf8)
+        let withIssuer = try SIWCSignIn.parseTokens(reply, now: 1_000, previousScopes: nil).0
+        unsetenv(key)
+        let without = try SIWCSignIn.parseTokens(reply, now: 1_000, previousScopes: nil).0
+        let encodedWithout = String(decoding: try JSONEncoder().encode(without), as: UTF8.self)
+        setenv(key, base, 1)
+        c.check("DI13 a parsed token reply records the development issuer; without one, no issuer is recorded or written",
+                withIssuer?.issuer == base && without != nil && without?.issuer == nil && !encodedWithout.contains("issuer"),
+                "\(String(describing: withIssuer?.issuer)) \(String(describing: without?.issuer)) \(encodedWithout)")
     }
 }
