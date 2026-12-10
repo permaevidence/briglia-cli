@@ -511,6 +511,10 @@ struct ReleaseSigningSelftest: ParsableCommand {
         try Self.runPlacementLockChecks(work: work, check: check)
 
         // ------------------------------------------------------------------
+        print("— placement under the lock: two upgrades, a late decision, the coordinator's swap —")
+        Self.runUpgradePlacementChecks(work: work, check: check)
+
+        // ------------------------------------------------------------------
         print("— bounded HTTP (local server) —")
         try Self.runBoundedHTTPChecks(work: work, check: check)
 
@@ -642,7 +646,7 @@ struct ReleaseSigningSelftest: ParsableCommand {
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
         let lockPath = dir.appendingPathComponent(InstallPlacementLock.fileName).path
         #if os(macOS)
-        let utility = ["/usr/bin/lockf", "-k", "-s", "-t"]
+        let utility = ["/usr/bin/lockf", "-k", "-s", "-w", "-t"]
         let holdCommand = ["/bin/sleep", "3"]
         #else
         guard fm.isExecutableFile(atPath: "/usr/bin/flock") else {
@@ -700,6 +704,187 @@ struct ReleaseSigningSelftest: ParsableCommand {
         do { _ = try InstallPlacementLock.acquire(in: dir, timeout: 0) } catch { linkRefused = true }
         check("a link in the lock file's place is refused, its target never created",
               linkRefused && !fm.fileExists(atPath: target.path), "")
+    }
+
+    // MARK: - placement under the lock (upgrades)
+
+    /// A flag several threads read.
+    final class Flag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var raised = false
+        var value: Bool { lock.lock(); defer { lock.unlock() }; return raised }
+        func set(_ v: Bool) { lock.lock(); raised = v; lock.unlock() }
+    }
+
+    /// Scratch installations (shell scripts as binaries: `bundle-check` is
+    /// their exit status), the real `UpgradeService.installVerified` and
+    /// `UpgradeJournal.swap`, and the swap's selftest hooks to order threads.
+    static func runUpgradePlacementChecks(work: URL, check: (String, Bool, String) -> Void) {
+        let fm = FileManager.default
+        func write(_ url: URL, _ text: String, executable: Bool = false) {
+            try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? Data(text.utf8).write(to: url)
+            if executable { try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path) }
+        }
+        func install(_ name: String) -> (dir: URL, exe: URL, bundle: URL) {
+            let dir = work.appendingPathComponent(name, isDirectory: true)
+            let exe = dir.appendingPathComponent("briglia-ps"), bundle = dir.appendingPathComponent(BundleCheck.bundleName)
+            write(exe, "#!/bin/sh\n# old\nexit 0\n", executable: true)
+            write(bundle.appendingPathComponent("marker"), "old")
+            return (dir, exe, bundle)
+        }
+        func release(_ name: String, passes: Bool) -> (binary: URL, bundle: URL) {
+            let dir = work.appendingPathComponent("rel-\(name)", isDirectory: true)
+            let bin = dir.appendingPathComponent("briglia-\(name)"), bundle = dir.appendingPathComponent(BundleCheck.bundleName)
+            write(bin, "#!/bin/sh\n# \(name)\nexit \(passes ? 0 : 1)\n", executable: true)
+            write(bundle.appendingPathComponent("marker"), name)
+            return (bin, bundle)
+        }
+        func state(_ i: (dir: URL, exe: URL, bundle: URL)) -> String {
+            let text = (try? String(contentsOf: i.exe, encoding: .utf8)) ?? ""
+            let bin = text.split(separator: "\n").dropFirst().first.map { String($0.dropFirst(2)) } ?? "none"
+            let mark = (try? String(contentsOf: i.bundle.appendingPathComponent("marker"), encoding: .utf8)) ?? "none"
+            let leftovers = ((try? fm.contentsOfDirectory(atPath: i.dir.path)) ?? []).filter { $0.hasPrefix(".briglia-upgrade-") }
+            return "\(bin)/\(mark)/\(leftovers.count)"
+        }
+        defer { UpgradeService.swapHookForTesting = nil; UpgradeService.placementLockWaitForTesting = nil }
+
+        // 1. Two upgrades at once: A holds the lock, moves the pair aside and
+        //    fails its check (rollback); B stages meanwhile and waits. B never
+        //    touches A's backups, so A restores the old pair, then B installs.
+        do {
+            let i = install("two-upgrades")
+            let a = release("A", passes: false), b = release("B", passes: true)
+            let aAside = DispatchSemaphore(value: 0), bStaged = DispatchSemaphore(value: 0)
+            UpgradeService.swapHookForTesting = { event, binary in
+                if binary == a.binary, event == "aside" { aAside.signal(); _ = bStaged.wait(timeout: .now() + 20) }
+                if binary == b.binary, event == "staged" { bStaged.signal() }
+            }
+            final class Box: @unchecked Sendable { var error = ""; var ok = false }
+            let aBox = Box(), bBox = Box()
+            let group = DispatchGroup()
+            group.enter()
+            DispatchQueue.global().async {
+                do { try UpgradeService.installVerified(newBinary: a.binary, newBundle: a.bundle, executable: i.exe, installedBundle: i.bundle,
+                                                        allowSudo: false, proceed: {}, progress: { _ in }); aBox.ok = true }
+                catch { aBox.error = error.localizedDescription }
+                group.leave()
+            }
+            let started = aAside.wait(timeout: .now() + 20) == .success
+            group.enter()
+            DispatchQueue.global().async {
+                do { try UpgradeService.installVerified(newBinary: b.binary, newBundle: b.bundle, executable: i.exe, installedBundle: i.bundle,
+                                                        allowSudo: false, proceed: {}, progress: { _ in }); bBox.ok = true }
+                catch { bBox.error = error.localizedDescription }
+                group.leave()
+            }
+            let ended = group.wait(timeout: .now() + 90) == .success
+            UpgradeService.swapHookForTesting = nil
+            check("two upgrades at once: the one that fails restores the old pair (its backups untouched by the other), then the other installs; nothing left over",
+                  started && ended && !aBox.ok && aBox.error.contains("previous version restored") && bBox.ok && state(i) == "B/B/0",
+                  "A: \(aBox.ok) \(aBox.error) B: \(bBox.ok) \(bBox.error) state \(state(i))")
+        }
+
+        // 2. The caller's decision is asked again once the lock is held: an
+        //    authority that ends during the wait installs nothing.
+        do {
+            let i = install("late-decision")
+            let c = release("C", passes: true)
+            guard let held = try? InstallPlacementLock.acquire(in: i.dir, timeout: 1) else {
+                check("late decision: setup (the lock)", false, ""); return
+            }
+            let allowed = Flag(); allowed.set(true)
+            let staged = DispatchSemaphore(value: 0)
+            UpgradeService.swapHookForTesting = { event, binary in if binary == c.binary, event == "staged" { staged.signal() } }
+            final class Box: @unchecked Sendable { var error = ""; var ok = false }
+            let box = Box()
+            let done = DispatchSemaphore(value: 0)
+            DispatchQueue.global().async {
+                do { try UpgradeService.installVerified(newBinary: c.binary, newBundle: c.bundle, executable: i.exe, installedBundle: i.bundle,
+                                                        allowSudo: false, proceed: {
+                                                            if !allowed.value { throw UpgradeService.UpgradeError(message: "revoked during the wait") }
+                                                        }, progress: { _ in }); box.ok = true }
+                catch { box.error = error.localizedDescription }
+                done.signal()
+            }
+            let waiting = staged.wait(timeout: .now() + 20) == .success
+            usleep(300_000)
+            allowed.set(false)
+            held.release()
+            let ended = done.wait(timeout: .now() + 70) == .success
+            UpgradeService.swapHookForTesting = nil
+            check("an authority that ends while the upgrade waits for the lock: asked again once it is held; nothing installed",
+                  waiting && ended && !box.ok && box.error.contains("revoked") && state(i) == "old/old/0",
+                  "ok \(box.ok) \(box.error) state \(state(i))")
+        }
+
+        // 3. The coordinator's swap: nothing is journaled before the lock.
+        let barrierPaths = UpgradeBarrier.Paths(root: work.appendingPathComponent("barrier", isDirectory: true))
+        try? fm.createDirectory(at: barrierPaths.root, withIntermediateDirectories: true)
+        func stagedNames(_ dir: URL) -> [String] {
+            ((try? fm.contentsOfDirectory(atPath: dir.path)) ?? []).filter { $0.hasPrefix(".briglia-upgrade-") }
+        }
+        // 3a. The lock stays busy past the wait while another installer
+        //     replaces the pair: nothing moved, no journal, the other pair kept.
+        do {
+            let i = install("journal-busy")
+            let d = release("D", passes: true)
+            guard let held = try? InstallPlacementLock.acquire(in: i.dir, timeout: 1) else {
+                check("journal swap, busy: setup (the lock)", false, ""); return
+            }
+            UpgradeService.placementLockWaitForTesting = 1
+            UpgradeService.swapHookForTesting = { event, binary in
+                if binary == d.binary, event == "staged" { write(i.exe, "#!/bin/sh\n# other\nexit 0\n", executable: true) }
+            }
+            var outcome = "returned"
+            do {
+                _ = try UpgradeJournal.swap(StagedUpgrade(version: "9.9.9", sequence: 999, binary: d.binary, bundle: d.bundle, tempDirectory: nil),
+                                            barrierId: "selftest-busy-0001", executable: i.exe, paths: barrierPaths)
+            } catch let notMoved as UpgradeJournal.NothingMoved { outcome = "nothing moved: \(notMoved.description)" }
+            catch { outcome = "other: \(error)" }
+            held.release()
+            UpgradeService.swapHookForTesting = nil
+            UpgradeService.placementLockWaitForTesting = nil
+            check("journal swap: the lock busy past the wait → nothing moved (no journal, no staged copies), the other installer's pair kept",
+                  outcome.hasPrefix("nothing moved") && !fm.fileExists(atPath: barrierPaths.journal.path)
+                    && stagedNames(i.dir).isEmpty && state(i) == "other/old/0", "\(outcome) \(state(i))")
+        }
+        // 3b. The check under the lock sees what another installer placed
+        //     during the wait, and its refusal moves nothing.
+        do {
+            let i = install("journal-recheck")
+            let e = release("E", passes: true)
+            guard let held = try? InstallPlacementLock.acquire(in: i.dir, timeout: 1) else {
+                check("journal swap, recheck: setup (the lock)", false, ""); return
+            }
+            let staged = DispatchSemaphore(value: 0)
+            UpgradeService.swapHookForTesting = { event, binary in if binary == e.binary, event == "staged" { staged.signal() } }
+            final class Box: @unchecked Sendable { var outcome = "returned"; var journalAtCheck = true; var sawNewer = false }
+            let box = Box()
+            let done = DispatchSemaphore(value: 0)
+            DispatchQueue.global().async {
+                do {
+                    _ = try UpgradeJournal.swap(StagedUpgrade(version: "9.9.9", sequence: 999, binary: e.binary, bundle: e.bundle, tempDirectory: nil),
+                                                barrierId: "selftest-recheck-01", executable: i.exe, paths: barrierPaths, underLock: {
+                        box.journalAtCheck = fm.fileExists(atPath: barrierPaths.journal.path)
+                        box.sawNewer = (try? String(contentsOf: i.exe, encoding: .utf8))?.contains("# newer") == true
+                        return box.sawNewer ? "a newer pair is installed now" : nil
+                    })
+                } catch let notMoved as UpgradeJournal.NothingMoved { box.outcome = "nothing moved: \(notMoved.description)" }
+                catch { box.outcome = "other: \(error)" }
+                done.signal()
+            }
+            let waiting = staged.wait(timeout: .now() + 20) == .success
+            usleep(300_000)
+            write(i.exe, "#!/bin/sh\n# newer\nexit 0\n", executable: true)
+            held.release()
+            let ended = done.wait(timeout: .now() + 70) == .success
+            UpgradeService.swapHookForTesting = nil
+            check("journal swap: the check runs once the lock is held, before any journal, and sees the pair placed during the wait; its refusal moves nothing",
+                  waiting && ended && box.sawNewer && !box.journalAtCheck && box.outcome.hasPrefix("nothing moved")
+                    && !fm.fileExists(atPath: barrierPaths.journal.path) && stagedNames(i.dir).isEmpty && state(i) == "newer/old/0",
+                  "\(box.outcome) sawNewer \(box.sawNewer) journalAtCheck \(box.journalAtCheck) \(state(i))")
+        }
     }
 
     // MARK: - bounded HTTP against a local python server

@@ -81,22 +81,48 @@ enum UpgradeJournal {
         return p.terminationStatus == 0
     }
 
+    /// The update stopped before anything moved: the placement lock stayed
+    /// busy, the check under it refused, or the installed pair could not be
+    /// read. No journal was written and the staged copies are gone, so the
+    /// caller cancels plainly (no recovery is needed).
+    struct NothingMoved: Error, CustomStringConvertible { let description: String }
+
     /// prepared → moving → placed → verified. The caller then writes
     /// `installed.json`, commits the journal and the barrier (§6.3 step 8).
+    /// `underLock` runs once the shared placement lock is held, before the
+    /// installed pair is read and the journal written: a refusal (its text)
+    /// ends the update with nothing moved, whatever another installer placed
+    /// during the wait.
     static func swap(_ staged: StagedUpgrade, barrierId: String, executable: URL,
-                     paths: UpgradeBarrier.Paths = .live) throws -> UpgradeBarrier.Journal {
+                     paths: UpgradeBarrier.Paths = .live,
+                     underLock: () -> String? = { nil }) throws -> UpgradeBarrier.Journal {
         let fm = FileManager.default
         let installDir = executable.deletingLastPathComponent()
         let bundle = installDir.appendingPathComponent(BundleCheck.bundleName)
-        guard let old = UpgradeBarrier.identity(binary: executable, bundle: bundle),
-              let new = UpgradeBarrier.identity(binary: staged.binary, bundle: staged.bundle) else {
-            throw Failure("cannot read the installed or the downloaded build; nothing was changed")
+        guard let new = UpgradeBarrier.identity(binary: staged.binary, bundle: staged.bundle) else {
+            throw Failure("cannot read the downloaded build; nothing was changed")
         }
         let n = names(barrierId: barrierId, installDir: installDir)
         for leftover in [n.stagedBinary, n.stagedBundle] { try? fm.removeItem(at: leftover) }
-        // Stage in the install directory (same-volume renames below).
+        // Stage in the install directory under this barrier's own names
+        // (same-volume renames below).
         try fm.copyItem(at: staged.binary, to: n.stagedBinary)
         try fm.copyItem(at: staged.bundle, to: n.stagedBundle)
+        func nothingMoved(_ why: String) -> NothingMoved {
+            for p in [n.stagedBinary, n.stagedBundle] { try? fm.removeItem(at: p) }
+            return NothingMoved(description: why)
+        }
+        UpgradeService.swapHook("staged", staged.binary)
+        // The shared placement lock, after the upgrade lock the caller holds,
+        // and before the installed pair is read or anything is journaled.
+        let placement: InstallPlacementLock?
+        do { placement = try UpgradeService.placementLock(in: installDir) } catch { throw nothingMoved(error.localizedDescription) }
+        defer { placement?.release() }
+        UpgradeService.swapHook("locked", staged.binary)
+        if let refusal = underLock() { throw nothingMoved(refusal) }
+        guard let old = UpgradeBarrier.identity(binary: executable, bundle: bundle) else {
+            throw nothingMoved("cannot read the installed build; nothing was changed")
+        }
         var j = UpgradeBarrier.Journal(barrierId: barrierId, phase: .prepared, nextStep: nil, old: old, new: new,
                                        newVersion: staged.version, newSequence: staged.sequence,
                                        executable: executable.path, bundle: bundle.path,
@@ -105,12 +131,6 @@ enum UpgradeJournal {
                                        bundleExisted: fm.fileExists(atPath: bundle.path))
         try UpgradeBarrier.writeJournal(j, paths)
         killPoint("prepared")
-        // The shared placement lock, after the upgrade lock the caller
-        // holds: around the renames and their verification only. Busy past
-        // the wait: nothing has moved yet (recovery cancels this update).
-        let placement: InstallPlacementLock?
-        do { placement = try UpgradeService.placementLock(in: installDir) } catch { throw Failure(error.localizedDescription) }
-        defer { placement?.release() }
         func step(_ name: String, _ body: () throws -> Void) throws {
             j.phase = .moving; j.nextStep = name
             try UpgradeBarrier.writeJournal(j, paths)

@@ -716,7 +716,9 @@ fi
 # >>> placement
 # The shared placement lock: .briglia-install.lock in the install folder,
 # with flock(2) semantics, the lock Briglia's own upgrade and the Mac app
-# take around their placement. Held only around the three steps below.
+# take around their placement. Held only around the three steps below. The
+# lock file is opened for writing (`lockf -w`), as Briglia opens it: some
+# filesystems lock only a writable descriptor exclusively.
 # A folder only root can write (sudo) is placed unlocked, as is a folder
 # where the lock utility cannot lock (no util-linux flock, a filesystem
 # without locks): no writer can lock there.
@@ -725,23 +727,23 @@ LOCK_WAIT="${BRIGLIA_INSTALL_LOCK_WAIT:-60}"
 case "$LOCK_WAIT" in ''|*[!0-9]*) LOCK_WAIT=60 ;; esac
 PLACE_RC=0
 if [ -n "$SUDO" ]; then
-    $SUDO install -m 755 "$TMP/briglia" "$DEST_DIR/briglia"
-    $SUDO rm -rf "${DEST_DIR:?}/$BUNDLE_NAME"
-    $SUDO cp -R "$TMP/$BUNDLE_NAME" "$DEST_DIR/$BUNDLE_NAME"
+    { $SUDO install -m 755 "$TMP/briglia" "$DEST_DIR/briglia" &&
+      $SUDO rm -rf "${DEST_DIR:?}/$BUNDLE_NAME" &&
+      $SUDO cp -R "$TMP/$BUNDLE_NAME" "$DEST_DIR/$BUNDLE_NAME"; } || PLACE_RC=$?
 else
     # Does the lock utility lock in this folder? Free (0) or held (75):
     # yes. Anything else (no utility, an option it lacks, a filesystem
     # without locks): place unlocked.
     LOCK_PROBE=1
     if [ "$OS" = "Darwin" ]; then
-        /usr/bin/lockf -k -s -t 0 "$DEST_DIR/.briglia-install.lock" /usr/bin/true 2>/dev/null && LOCK_PROBE=0 || LOCK_PROBE=$?
+        /usr/bin/lockf -k -s -w -t 0 "$DEST_DIR/.briglia-install.lock" /usr/bin/true 2>/dev/null && LOCK_PROBE=0 || LOCK_PROBE=$?
     elif command -v flock >/dev/null 2>&1; then
         flock -E 75 -w 0 "$DEST_DIR/.briglia-install.lock" true 2>/dev/null && LOCK_PROBE=0 || LOCK_PROBE=$?
     fi
     if [ "$LOCK_PROBE" != 0 ] && [ "$LOCK_PROBE" != 75 ]; then
         /bin/sh -c "$PLACE" sh "$TMP" "$DEST_DIR" "$BUNDLE_NAME" || PLACE_RC=$?
     elif [ "$OS" = "Darwin" ]; then
-        /usr/bin/lockf -k -s -t "$LOCK_WAIT" "$DEST_DIR/.briglia-install.lock" \
+        /usr/bin/lockf -k -s -w -t "$LOCK_WAIT" "$DEST_DIR/.briglia-install.lock" \
             /bin/sh -c "$PLACE" sh "$TMP" "$DEST_DIR" "$BUNDLE_NAME" || PLACE_RC=$?
     else
         flock -E 75 -w "$LOCK_WAIT" "$DEST_DIR/.briglia-install.lock" \

@@ -436,9 +436,12 @@ struct ReleaseTrustStore {
         var errorDescription: String? { message }
     }
 
+    /// A store refused because the existing file cannot be read.
     struct UnreadableError: LocalizedError {
-        let message: String
-        var errorDescription: String? { message }
+        let path: String
+        /// Why the file could not be read.
+        let reason: String
+        var errorDescription: String? { "cannot read \(path) (\(reason)); it was left as it is" }
     }
 
     /// Runs `body` holding the cross-process lock (shared for readers,
@@ -480,23 +483,22 @@ struct ReleaseTrustStore {
         var info = stat()
         guard fstat(fd, &info) == 0 else { return .unreadable(String(cString: strerror(errno))) }
         guard (info.st_mode & S_IFMT) == S_IFREG else { return .unreadable("not a regular file") }
-        switch readAll(fd) {
-        case .failure(let why): return .unreadable(why.message)
-        case .success(let data):
-            guard let state = parse(data) else { return .corrupt }
-            return .state(state)
-        }
+        let read = readAll(fd)
+        guard let data = read.data else { return .unreadable(read.failure ?? "read failed") }
+        guard let state = parse(data) else { return .corrupt }
+        return .state(state)
     }
 
-    private static func readAll(_ fd: Int32) -> Result<Data, UnreadableError> {
+    /// The whole file, or why reading it failed.
+    private static func readAll(_ fd: Int32) -> (data: Data?, failure: String?) {
         var data = Data()
         var buffer = [UInt8](repeating: 0, count: 64 * 1024)
         while true {
             let n = buffer.withUnsafeMutableBytes { raw in systemRead(fd, raw.baseAddress, raw.count) }
             if n > 0 { data.append(contentsOf: buffer[0..<n]); continue }
-            if n == 0 { return .success(data) }
+            if n == 0 { return (data, nil) }
             if errno == EINTR { continue }
-            return .failure(UnreadableError(message: String(cString: strerror(errno))))
+            return (nil, String(cString: strerror(errno)))
         }
     }
 
@@ -548,7 +550,7 @@ struct ReleaseTrustStore {
             case .state(let existing): state = existing
             case .absent, .corrupt: state = State(schema: Self.schemaVersion, domains: [:])
             case .unreadable(let why):
-                throw UnreadableError(message: "cannot read \(fileURL.path) (\(why)); it was left as it is")
+                throw UnreadableError(path: fileURL.path, reason: why)
             }
             let merged = max(state.domains[domain] ?? 0, sequence)
             state.domains[domain] = merged

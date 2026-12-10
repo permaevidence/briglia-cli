@@ -116,7 +116,18 @@ enum UpgradeService {
 
     /// How long a placement waits for the shared install lock
     /// (`InstallPlacementLock`), which other writers hold for seconds.
-    static let placementLockWait: TimeInterval = 60
+    static var placementLockWait: TimeInterval {
+        (adaCLIVersion.hasSuffix("-dev") ? placementLockWaitForTesting : nil) ?? 60
+    }
+    /// Selftests (development builds only): a shorter wait.
+    nonisolated(unsafe) static var placementLockWaitForTesting: TimeInterval?
+    /// Selftests (development builds only): told "staged" (this swap's copies
+    /// are in the install folder), "locked" (the placement lock is held) and
+    /// "aside" (the installed pair moved aside), with the new binary's path.
+    nonisolated(unsafe) static var swapHookForTesting: ((String, URL) -> Void)?
+    static func swapHook(_ event: String, _ binary: URL) {
+        if adaCLIVersion.hasSuffix("-dev") { swapHookForTesting?(event, binary) }
+    }
 
     static func unreadableTrustMessage(_ why: String) -> String {
         "this computer's release-trust record (\(ReleaseTrustStore.fileURL.path)) cannot be read (\(why)) — no new release is accepted until it can be read"
@@ -193,6 +204,10 @@ enum UpgradeService {
             if manifest.sequence > (trust.sequence ?? 0) {
                 do {
                     try ReleaseTrustStore.store(manifest.sequence, domain: policy.trustDomain)
+                } catch let unreadable as ReleaseTrustStore.UnreadableError {
+                    // The record became unreadable since it was read: not
+                    // known, so this release is not accepted either.
+                    return .failed(unreadableTrustMessage(unreadable.reason))
                 } catch {
                     warn("⚠ could not persist the anti-rollback sequence (\(error.localizedDescription)) — the embedded floor still applies")
                 }
@@ -385,7 +400,7 @@ enum UpgradeService {
         progress("Installing to \(dir.path)…")
         if FileManager.default.isWritableFile(atPath: dir.path) {
             try atomicSwap(newBinary: newBinary, newBundle: newBundle,
-                           executable: executable, installedBundle: installedBundle)
+                           executable: executable, installedBundle: installedBundle, proceed: proceed)
         } else if allowSudo {
             progress("(\(dir.path) is not writable — sudo may ask for your password)")
             try sudoSwap(newBinary: newBinary, newBundle: newBundle,
@@ -409,29 +424,34 @@ enum UpgradeService {
     /// fails. Delete-then-copy was the old approach — a failure mid-way left
     /// no working install at all.
     private static func atomicSwap(
-        newBinary: URL, newBundle: URL, executable: URL, installedBundle: URL
+        newBinary: URL, newBundle: URL, executable: URL, installedBundle: URL, proceed: () throws -> Void
     ) throws {
         let fm = FileManager.default
         let dir = executable.deletingLastPathComponent()
         // Stage inside the install dir so every move below is a same-volume
-        // rename, not a cross-device copy.
-        let stagedBinary = dir.appendingPathComponent(".briglia-upgrade-staged-bin")
-        let stagedBundle = dir.appendingPathComponent(".briglia-upgrade-staged-bundle")
-        let oldBinary = dir.appendingPathComponent(".briglia-upgrade-old-bin")
-        let oldBundle = dir.appendingPathComponent(".briglia-upgrade-old-bundle")
-        for leftover in [stagedBinary, stagedBundle, oldBinary, oldBundle] {
-            try? fm.removeItem(at: leftover)
-        }
+        // rename, not a cross-device copy. Every name is this invocation's
+        // own: another upgrade at the same time never touches these files,
+        // and this one touches no one else's.
+        let token = UUID().uuidString.prefix(8).lowercased()
+        let stagedBinary = dir.appendingPathComponent(".briglia-upgrade-staged-bin-\(token)")
+        let stagedBundle = dir.appendingPathComponent(".briglia-upgrade-staged-bundle-\(token)")
+        let oldBinary = dir.appendingPathComponent(".briglia-upgrade-old-bin-\(token)")
+        let oldBundle = dir.appendingPathComponent(".briglia-upgrade-old-bundle-\(token)")
         try fm.copyItem(at: newBinary, to: stagedBinary)
         try fm.copyItem(at: newBundle, to: stagedBundle)
         defer {
             try? fm.removeItem(at: stagedBinary)
             try? fm.removeItem(at: stagedBundle)
         }
+        swapHook("staged", newBinary)
         // The shared placement lock (the Mac app's install and the installer
         // script take it too), held around the renames below only.
         let placement = try placementLock(in: dir)
         defer { placement?.release() }
+        swapHook("locked", newBinary)
+        // The caller's last decision again, now that the lock is held: the
+        // wait for it can outlast the authority that asked (a phone's request).
+        try proceed()
 
         // Track every mutation individually: rollback must first REMOVE any
         // newly placed component (an exists-check can't tell "old still
@@ -449,6 +469,7 @@ enum UpgradeService {
                 try fm.moveItem(at: installedBundle, to: oldBundle)
                 movedBundleAside = true
             }
+            swapHook("aside", newBinary)
             try fm.moveItem(at: stagedBinary, to: executable)
             newBinaryPlaced = true
             try injectedFault("bundle-move")

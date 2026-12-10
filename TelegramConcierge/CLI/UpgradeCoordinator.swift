@@ -272,20 +272,29 @@ enum UpgradeCoordinator {
                 return cancel("\(error)")
             }
         }
-        // An unreadable floor is not known: nothing is installed against it.
-        let floor = settings.trustFloor()
-        if let why = floor.unreadableReason { return cancel(UpgradeService.unreadableTrustMessage(why)) }
-        if let refusal = trustRefusal(candidate: staged.sequence, floor: floor.sequence,
-                                      installed: settings.installedSequence(settings.executable)) {
-            return cancel(refusal)
+        // The trust floor (an unreadable one is not known: nothing is
+        // installed against it), what is installed, and a requested cancel
+        // (S3-6; a phone's authority ending counts): checked now, and again
+        // once the shared placement lock is held, since another installer may
+        // place a pair, or a cancel arrive, while the swap waits for it.
+        let publicationRefusal: () -> String? = {
+            let floor = settings.trustFloor()
+            if let why = floor.unreadableReason { return UpgradeService.unreadableTrustMessage(why) }
+            if let refusal = trustRefusal(candidate: staged.sequence, floor: floor.sequence,
+                                          installed: settings.installedSequence(settings.executable)) {
+                return refusal
+            }
+            if settings.cancelRequested() { return "cancelled by the user before anything was installed" }
+            return nil
         }
-
-        // The last point where a requested cancel is honoured (S3-6).
-        if settings.cancelRequested() { return cancel("cancelled by the user before anything was installed") }
+        if let refusal = publicationRefusal() { return cancel(refusal) }
         // 7–8. Journal, swap, verify, commit.
         do {
-            let journal = try UpgradeJournal.swap(staged, barrierId: barrier.id, executable: settings.executable, paths: paths)
+            let journal = try UpgradeJournal.swap(staged, barrierId: barrier.id, executable: settings.executable, paths: paths,
+                                                  underLock: publicationRefusal)
             try UpgradeJournal.commit(journal, barrier: &barrier, paths: paths)
+        } catch let notMoved as UpgradeJournal.NothingMoved {
+            return cancel(notMoved.description)
         } catch {
             // The same table recovery uses (rollback or stuck).
             let current = UpgradeBarrier.current(paths) ?? barrier

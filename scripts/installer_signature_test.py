@@ -362,9 +362,11 @@ def cmd_nondarwin_identity():
                  '$SUDO rm -rf "${DEST_DIR:?}/$BUNDLE_NAME"\n'
                  '$SUDO cp -R "$TMP/$BUNDLE_NAME" "$DEST_DIR/$BUNDLE_NAME"\n')
     normalized = new[:block.start()] + old_place + new[block.end():] if block else new
-    check("everything after the download is unchanged, apart from the marked placement block",
+    root_steps = [line.strip() for line in old_place.splitlines()]
+    positions = [block.group(0).find(step) for step in root_steps] if block else [-1]
+    check("everything after the download is unchanged, apart from the marked placement block (its root branch runs the old three steps, in order)",
           block is not None and normalized.endswith(tail_old)
-          and "    " + old_place.replace("\n", "\n    ").rstrip(" ") in block.group(0))
+          and all(p >= 0 for p in positions) and positions == sorted(positions))
     signed_only = re.search(r'\nelse\n    if \[ "\$\{BRIGLIA_SIGNED_ONLY:-\}" = "1" \]; then\n.*?\n        exit 1\n    fi\n', new, re.S)
     check("the signed-only stop is the first thing the TLS-only branch does", signed_only is not None)
 

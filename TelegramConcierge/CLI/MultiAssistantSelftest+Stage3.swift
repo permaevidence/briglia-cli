@@ -685,6 +685,50 @@ extension ProfileHarness {
         let early = wait { await UpgradeCoordinator.run(staged: staged, settings: s2, holding: lock) }
         if case .cancelled(let why) = early { check("S3-6: a cancel already raised wins over 'everyone ready' (nothing installed)", why.contains("cancelled by the user")) }
         else { check("S3-6: a cancel already raised wins over 'everyone ready'", false, "\(early)") }
+        // A cancel (a phone's authority ending counts) raised while the swap
+        // waits for the shared placement lock is honoured once it is held:
+        // nothing installed, nothing left in the install folder.
+        do {
+            let fm = FileManager.default
+            let inst = base.appendingPathComponent("install", isDirectory: true)
+            let exe = inst.appendingPathComponent("briglia-s3"), bundle = inst.appendingPathComponent(BundleCheck.bundleName)
+            let rel = base.appendingPathComponent("rel", isDirectory: true)
+            let relBin = rel.appendingPathComponent("briglia-new"), relBundle = rel.appendingPathComponent(BundleCheck.bundleName)
+            func write(_ url: URL, _ text: String, executable: Bool = false) {
+                try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try? Data(text.utf8).write(to: url)
+                if executable { try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path) }
+            }
+            write(exe, "#!/bin/sh\n# old\nexit 0\n", executable: true)
+            write(bundle.appendingPathComponent("marker"), "old")
+            write(relBin, "#!/bin/sh\n# new\nexit 0\n", executable: true)
+            write(relBundle.appendingPathComponent("marker"), "new")
+            try? fm.removeItem(at: settings.paths.barrier)
+            let lateFlag = UpgradeCancelFlag()
+            var s3 = settings
+            s3.executable = exe
+            s3.cancelRequested = { lateFlag.value }
+            s3.installedSequence = { _ in 100 }
+            s3.trustFloor = { .absent }
+            if let held = try? InstallPlacementLock.acquire(in: inst, timeout: 1) {
+                defer { held.release() }
+                UpgradeService.swapHookForTesting = { event, binary in
+                    if binary == relBin, event == "staged" {
+                        DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) { lateFlag.set(); held.release() }
+                    }
+                }
+                defer { UpgradeService.swapHookForTesting = nil }
+                let late = wait { await UpgradeCoordinator.run(staged: StagedUpgrade(version: "9.9.9", sequence: 999, binary: relBin, bundle: relBundle, tempDirectory: nil),
+                                                               settings: s3, holding: lock) }
+                let installed = (try? String(contentsOf: exe, encoding: .utf8))?.contains("# old") == true
+                let leftovers = ((try? fm.contentsOfDirectory(atPath: inst.path)) ?? []).filter { $0.hasPrefix(".briglia-upgrade-") }
+                if case .cancelled(let why) = late {
+                    check("a cancel raised while the swap waits for the placement lock is honoured under the lock (nothing installed, nothing left)",
+                          why.contains("cancelled by the user") && installed && leftovers.isEmpty && !fm.fileExists(atPath: settings.paths.journal.path),
+                          "\(why) installed-old \(installed) leftovers \(leftovers)")
+                } else { check("a cancel raised while the swap waits for the placement lock is honoured under the lock", false, "\(late)") }
+            } else { check("placement-lock cancel: setup (the lock)", false) }
+        }
         MemberEntry.isCoordinator = false
     }
 

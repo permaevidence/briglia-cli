@@ -206,6 +206,37 @@ extension ProfileHarness {
               floorRun.status != 0 && floorRun.out.contains("cannot be read") && installedMarker(fx) == "staged-124", floorRun.out)
         try? FileManager.default.removeItem(at: unreadableTrust)
 
+        // While the swap waits for the shared placement lock, another
+        // installer places a newer pair (its sequence 130): the check under
+        // the lock refuses, and nothing is replaced.
+        do {
+            let fm = FileManager.default
+            let seqFile = fx.bundle.appendingPathComponent(ReleaseSequence.testFileName)
+            let before = (try? String(contentsOf: seqFile, encoding: .utf8)) ?? "124"
+            func stagedPresent() -> Bool {
+                ((try? fm.contentsOfDirectory(atPath: fx.install.path)) ?? []).contains { $0.hasPrefix(".briglia-upgrade-staged-") }
+            }
+            if let held = try? InstallPlacementLock.acquire(in: fx.install, timeout: 1),
+               let child = startFrom(fx, ["upgrade", "--yes"], extra: ["BRIGLIA_TEST_UPGRADE_WAIT_SECONDS": "30"]) {
+                var stagedSeen = false
+                let deadline = Date().addingTimeInterval(90)
+                while Date() < deadline, child.running, !stagedSeen {
+                    stagedSeen = stagedPresent()
+                    if !stagedSeen { usleep(100_000) }
+                }
+                usleep(300_000)
+                try? "130".write(to: seqFile, atomically: true, encoding: .utf8)
+                held.release()
+                let status = child.waitExit(90)
+                check("barrier: a newer pair placed while the swap waits for the placement lock is refused under the lock; nothing replaced",
+                      stagedSeen && status != nil && status != 0 && child.output.contains("not newer")
+                        && installedMarker(fx) == "staged-124" && !stagedPresent(), child.output)
+            } else {
+                check("barrier: the placement-lock recheck (setup)", false)
+            }
+            try? before.write(to: seqFile, atomically: true, encoding: .utf8)
+        }
+
         // Coordinator killed after the swap: an assistant's monitor becomes
         // the recovery owner and rolls back (journal placed, barrier open).
         let killed = runFrom(fx, ["upgrade", "--yes"], extra: ["BRIGLIA_UPGRADE_KILL": "placed"])
