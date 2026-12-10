@@ -756,9 +756,13 @@ struct ReleaseSigningSelftest: ParsableCommand {
             let i = install("two-upgrades")
             let a = release("A", passes: false), b = release("B", passes: true)
             let aAside = DispatchSemaphore(value: 0), bStaged = DispatchSemaphore(value: 0)
+            final class Seen: @unchecked Sendable { var atBLocked = "" }
+            let seen = Seen()
             UpgradeService.swapHookForTesting = { event, binary in
                 if binary == a.binary, event == "aside" { aAside.signal(); _ = bStaged.wait(timeout: .now() + 20) }
                 if binary == b.binary, event == "staged" { bStaged.signal() }
+                // When B holds the lock, A's rollback has put the old pair back.
+                if binary == b.binary, event == "locked" { seen.atBLocked = state(i) }
             }
             final class Box: @unchecked Sendable { var error = ""; var ok = false }
             let aBox = Box(), bBox = Box()
@@ -780,9 +784,10 @@ struct ReleaseSigningSelftest: ParsableCommand {
             }
             let ended = group.wait(timeout: .now() + 90) == .success
             UpgradeService.swapHookForTesting = nil
-            check("two upgrades at once: the one that fails restores the old pair (its backups untouched by the other), then the other installs; nothing left over",
-                  started && ended && !aBox.ok && aBox.error.contains("previous version restored") && bBox.ok && state(i) == "B/B/0",
-                  "A: \(aBox.ok) \(aBox.error) B: \(bBox.ok) \(bBox.error) state \(state(i))")
+            check("two upgrades at once: the one that fails restores the old pair (its backups untouched by the other; seen when the other takes the lock), then the other installs; nothing left over",
+                  started && ended && !aBox.ok && aBox.error.contains("previous version restored") && seen.atBLocked.hasPrefix("old/old/")
+                    && bBox.ok && state(i) == "B/B/0",
+                  "A: \(aBox.ok) \(aBox.error) at B locked \(seen.atBLocked) B: \(bBox.ok) \(bBox.error) state \(state(i))")
         }
 
         // 2. The caller's decision is asked again once the lock is held: an
@@ -884,6 +889,26 @@ struct ReleaseSigningSelftest: ParsableCommand {
                   waiting && ended && box.sawNewer && !box.journalAtCheck && box.outcome.hasPrefix("nothing moved")
                     && !fm.fileExists(atPath: barrierPaths.journal.path) && stagedNames(i.dir).isEmpty && state(i) == "newer/old/0",
                   "\(box.outcome) sawNewer \(box.sawNewer) journalAtCheck \(box.journalAtCheck) \(state(i))")
+        }
+        // 3c. An installed bundle that is there but cannot be read: nothing
+        //     moved (never journaled as an absent bundle).
+        if getuid() != 0 {
+            let i = install("journal-unreadable-bundle")
+            let g = release("G", passes: true)
+            let inner = i.bundle.appendingPathComponent("marker")
+            _ = chmod(inner.path, 0o000)
+            var outcome = "returned"
+            do {
+                _ = try UpgradeJournal.swap(StagedUpgrade(version: "9.9.9", sequence: 999, binary: g.binary, bundle: g.bundle, tempDirectory: nil),
+                                            barrierId: "selftest-unread-01", executable: i.exe, paths: barrierPaths)
+            } catch let notMoved as UpgradeJournal.NothingMoved { outcome = "nothing moved: \(notMoved.description)" }
+            catch { outcome = "other: \(error)" }
+            _ = chmod(inner.path, 0o644)
+            check("journal swap: an installed bundle that cannot be read → nothing moved (no journal, no staged copies)",
+                  outcome.hasPrefix("nothing moved") && !fm.fileExists(atPath: barrierPaths.journal.path) && stagedNames(i.dir).isEmpty,
+                  outcome)
+        } else {
+            print("  · running as root: the unreadable-bundle case is not checkable here")
         }
     }
 

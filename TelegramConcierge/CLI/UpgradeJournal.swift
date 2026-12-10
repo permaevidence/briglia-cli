@@ -120,7 +120,10 @@ enum UpgradeJournal {
         defer { placement?.release() }
         UpgradeService.swapHook("locked", staged.binary)
         if let refusal = underLock() { throw nothingMoved(refusal) }
-        guard let old = UpgradeBarrier.identity(binary: executable, bundle: bundle) else {
+        // A bundle that is there but cannot be hashed is unreadable too (its
+        // identity would otherwise read "absent").
+        guard let old = UpgradeBarrier.identity(binary: executable, bundle: bundle),
+              old.bundleHash != "absent" || !fm.fileExists(atPath: bundle.path) else {
             throw nothingMoved("cannot read the installed build; nothing was changed")
         }
         var j = UpgradeBarrier.Journal(barrierId: barrierId, phase: .prepared, nextStep: nil, old: old, new: new,
