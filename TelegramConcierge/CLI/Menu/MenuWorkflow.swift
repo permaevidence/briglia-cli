@@ -2462,6 +2462,8 @@ final class MenuWorkflow {
                     : L("The server refused this API key (HTTP \(code)). Check it and try again.", "Il server ha rifiutato questa chiave API (HTTP \(code)). Controllala e riprova.")
             case .http(let code): message = L("The server answered with an error (HTTP \(code)). Check the address — it usually ends in /v1.", "Il server ha risposto con un errore (HTTP \(code)). Controlla l\u{2019}indirizzo: di solito finisce con /v1.")
             case .noModels: message = L("The server is running but has no model loaded. Load one, then try again.", "Il server è acceso ma non ha nessun modello caricato. Caricane uno, poi riprova.")
+            case .insecureAddress: message = L("This address is not https and not on your network, so the key was not sent.", "Questo indirizzo non è https e non è nella tua rete, quindi la chiave non è stata inviata.")
+            case .insecureRedirect: message = L("The server redirected to another address, so the key was not sent there. Use the address it redirects to.", "Il server ha rimandato a un altro indirizzo, quindi la chiave non è stata inviata lì. Usa l\u{2019}indirizzo a cui rimanda.")
             }
             localListing = LocalListing(base: base, state: "error", message: message, serverId: owner)
             return (false, message)

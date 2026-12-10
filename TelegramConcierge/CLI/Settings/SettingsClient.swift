@@ -274,8 +274,16 @@ enum SettingsClient {
 
     // MARK: setup-api reply shape
 
-    /// The commit result in setup-api's reply shape.
+    /// The commit result in setup-api's reply shape. A `duplicate` result
+    /// (a caller's request id seen before with the same content) says so.
     static func reply(_ result: SettingsCommitResult, prepared: [String: Any]) -> [String: Any] {
+        guard !result.duplicate else {
+            var plain = result
+            plain.duplicate = false
+            var r = reply(plain, prepared: prepared)
+            r["duplicate"] = true
+            return r
+        }
         switch result.state {
         case .applied:
             var r = result.reply ?? prepared

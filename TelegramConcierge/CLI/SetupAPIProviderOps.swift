@@ -1,0 +1,226 @@
+import Foundation
+
+/// Provider operations a managing program needs (Mac app plan H11, F10):
+/// the outcome of a change by the caller's own request id, the waiting
+/// changes, the cancel of a waiting change by its ticket, the OpenRouter
+/// setup default and the host the configured model runs on, and the list of
+/// these capabilities.
+extension SetupAPICore {
+    /// What this CLI offers a managing program beyond `host_api` (reported
+    /// by `status` and `discover`).
+    static let capabilities = [
+        "request_id", "settings_result", "settings_cancel", "settings_pending",
+        "key_address_rule", "server_models", "openrouter_setup_default",
+    ]
+
+    private static func okPayload() -> [String: Any] { ["schema": schemaVersion, "ok": true] }
+
+    private static func isoDate(_ date: Date) -> String {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f.string(from: date)
+    }
+
+    // MARK: request_id before preparation
+
+    /// The answer for an id the record already knows (nil: unknown, go
+    /// ahead). A read-only hint before anything is prepared; the owner
+    /// checks again under its commit token. An unreadable record is not
+    /// an answer here: the owner refuses then.
+    static func knownCallerRequest(_ id: String, digest: String) -> [String: Any]? {
+        guard let doc = try? SettingsPendingStore.read() else { return nil }
+        let known = SettingsCallerRequests.lookup(id, in: doc)
+        guard known.state != "unknown" || known.digest != nil else { return nil }
+        if known.digest != digest {
+            var r = errorResponse(code: SettingsCallerRequests.conflictCode, message: SettingsCallerRequests.conflictMessage)
+            r["applied"] = [String]()
+            r["request_id"] = id
+            return r
+        }
+        var reply = SettingsClient.reply(SettingsCallerRequests.duplicateResult(known), prepared: okPayload())
+        reply["state"] = known.state
+        reply["request_id"] = id
+        return reply
+    }
+
+    // MARK: setup-api result
+
+    /// `setup-api result {"request_id"}`: what the durable record says about
+    /// a change, read-only. `unknown`: no record (aged out after
+    /// `SettingsCallerRequests.maxRecords` newer caller ids or
+    /// `SettingsPendingStore.maxResults` newer results, still in flight
+    /// without a record, or never received).
+    static func result(_ request: [String: Any]) -> [String: Any] {
+        guard let id = request["request_id"] as? String, SettingsCallerRequests.isValidID(id) else {
+            return errorResponse(code: "invalid_value",
+                                 message: "request_id must be 8–64 characters of A–Z, a–z, 0–9, '.', '_' or '-'")
+        }
+        let doc: SettingsPendingStore.Document
+        do { doc = try SettingsPendingStore.read() } catch {
+            return errorResponse(code: "settings_unreadable", message: "\(error)")
+        }
+        let found = SettingsCallerRequests.lookup(id, in: doc)
+        var payload = okPayload()
+        payload["request_id"] = id
+        payload["state"] = found.state
+        if let ticket = found.ticket { payload["ticket"] = ticket }
+        if let what = found.what { payload["what"] = what }
+        if let category = found.category { payload["category"] = category }
+        if let since = found.since { payload["since"] = isoDate(since) }
+        if let message = found.message { payload["message"] = message }
+        if let code = found.code { payload["code"] = code }
+        if found.applying { payload["applying"] = true }
+        return payload
+    }
+
+    // MARK: setup-api cancel
+
+    /// `setup-api cancel {"ticket"}`: cancels a waiting change. The running
+    /// owner does it; with none running, this process does it under a short
+    /// instance lease (the settings owner for that moment).
+    @MainActor
+    static func cancel(_ request: [String: Any]) async -> [String: Any] {
+        guard let ticket = request["ticket"] as? String, !ticket.isEmpty, ticket.count <= 100 else {
+            return errorResponse(code: "invalid_value", message: "cancel needs the waiting change's 'ticket'")
+        }
+        switch await SettingsClient.cancel(ticket: ticket) {
+        case .cancelled:
+            var payload = okPayload()
+            payload["state"] = "cancelled"
+            payload["ticket"] = ticket
+            return payload
+        case .notFound:
+            return errorResponse(code: "not_found", message: "No waiting change has this ticket (it was applied, replaced or cancelled already).")
+        case .alreadyApplying:
+            return errorResponse(code: "already_applying", message: "This change is being applied now and can no longer be cancelled.")
+        case .refused(let why):
+            return errorResponse(code: "refused", message: why)
+        case .uncertain(let why):
+            return errorResponse(code: "uncertain", message: why)
+        }
+    }
+
+    // MARK: status additions
+
+    /// The waiting changes (`status.settings_pending`): a list, or
+    /// "not_known" when the store cannot be read.
+    static func settingsPendingStatus() -> Any {
+        guard let doc = try? SettingsPendingStore.read() else { return "not_known" }
+        var out: [[String: Any]] = []
+        for category in doc.slots.keys.sorted() {
+            guard let slot = doc.slots[category] else { continue }
+            if let staged = slot.staged {
+                out.append(["ticket": staged.ticket, "request_id": staged.change.id, "what": staged.change.label,
+                            "category": category, "since": isoDate(staged.stagedAt), "state": "waiting"])
+            }
+            if let active = slot.active {
+                out.append(["ticket": active.ticket, "request_id": active.change.id, "what": active.change.label,
+                            "category": category, "since": isoDate(active.claimedAt), "state": "applying"])
+            }
+        }
+        return out
+    }
+
+    /// The model and host a first OpenRouter key gets (plan F10): what
+    /// `apply` pins when exactly this model is saved.
+    static func openRouterSetupDefault() -> [String: Any] {
+        let model = ProviderProfiles.openRouterSetupDefaultModel
+        let preset = OpenRouterPresets.preset(forModel: model)
+        return ["model": model,
+                "host": preset?.autoHost ?? OpenRouterProviderPin.setupDefaultHost,
+                "host_name": preset?.autoHostName ?? OpenRouterProviderPin.setupDefaultHostName]
+    }
+
+    /// The host the configured OpenRouter model runs on, from one store
+    /// snapshot: pinned hosts, automatic (OpenRouter chooses), or not known
+    /// (the saved per-model hosts cannot be read).
+    static func openRouterHostStatus(_ store: [String: String]) -> [String: Any]? {
+        guard let model = OpenRouterPinMap.effectiveORModel(store) else { return nil }
+        if OpenRouterPinMap.legacySlugs(store).isEmpty, !OpenRouterPinMap.state(store).isReadable {
+            return ["choice": "not_known"]
+        }
+        guard let pins = OpenRouterPinMap.effectivePin(store, model: model), !pins.isEmpty else {
+            return ["choice": "automatic"]
+        }
+        return ["choice": "pinned", "pins": pins, "names": pins.map { OpenRouterPresets.hostName($0) }]
+    }
+}
+
+/// The cancel of a waiting change (Mac app plan H11, item 1).
+enum SettingsCancelOutcome: Equatable {
+    case cancelled
+    case notFound
+    case alreadyApplying
+    /// Nothing was done (no owner could be reached, or the store failed).
+    case refused(String)
+    /// The request reached the owner; its answer was lost.
+    case uncertain(String)
+}
+
+extension SettingsClient {
+    /// Cancels a waiting change by ticket: the running owner does it, or —
+    /// when none runs — this process under a short instance lease, as a
+    /// local commit would (replacement lock shared, then the lease).
+    @MainActor
+    static func cancel(ticket: String) async -> SettingsCancelOutcome {
+        await OfflineCommitQueue.acquire()
+        var queueHeld = true
+        defer { if queueHeld { OfflineCommitQueue.release() } }
+        if InstanceLease.isHeldInThisProcess { return cancelLocally(ticket) }
+        let replacement: ProfileFileLock?
+        switch MemoryReplacementLock.shared(waitSeconds: MemoryReplacementLock.standaloneWaitSeconds) {
+        case .admitted(let lock): replacement = lock
+        case .busy: return .refused(MemoryReplacementLock.busyMessage)
+        case .failed(let why): return .refused(why)
+        }
+        switch await InstanceLease.acquire(label: "settings-cancel", waitSeconds: leaseWaitSecondsForTesting ?? 2) {
+        case .success(let lease):
+            defer { lease.release(); replacement?.release() }
+            return cancelLocally(ticket)
+        case .failure:
+            replacement?.release()
+            queueHeld = false
+            OfflineCommitQueue.release()
+            return await forwardCancel(ticket)
+        }
+    }
+
+    static func cancelLocally(_ ticket: String) -> SettingsCancelOutcome {
+        do {
+            switch try SettingsWriter.cancelStaged(ticket: ticket) {
+            case "cancelled": return .cancelled
+            case "already applying": return .alreadyApplying
+            default: return .notFound
+            }
+        } catch {
+            return .refused("The waiting settings changes can't be read (\(error)).")
+        }
+    }
+
+    /// The running owner's `settings_cancel`, retried while a daemon starts
+    /// (its lease precedes its socket).
+    static func forwardCancel(_ ticket: String) async -> SettingsCancelOutcome {
+        let deadline = ProcessInfo.processInfo.systemUptime + (socketRetrySecondsForTesting ?? 20)
+        while true {
+            do {
+                let reply = try await Task.detached {
+                    try OwnerSocket.request(["type": "settings_cancel", "ticket": ticket], timeout: 10)
+                }.value
+                let message = reply["message"] as? String ?? ""
+                if reply["state"] as? String == "applied", message == "cancelled" { return .cancelled }
+                if message == "already applying" { return .alreadyApplying }
+                if message == "not found" { return .notFound }
+                return .refused(message.isEmpty ? "not cancelled" : message)
+            } catch OwnerSocket.Failure.unavailable {
+                if ProcessInfo.processInfo.systemUptime >= deadline {
+                    return .refused("Briglia is starting or stopping; nothing was cancelled — try again in a moment.")
+                }
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            } catch OwnerSocket.Failure.nack(let why) {
+                return .refused(why)
+            } catch {
+                return .uncertain("The connection to Briglia was lost after the cancel was sent; read the waiting changes again.")
+            }
+        }
+    }
+}

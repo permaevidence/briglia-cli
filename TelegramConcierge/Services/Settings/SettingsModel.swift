@@ -183,6 +183,12 @@ struct PreparedChange: Codable {
     var reply: String?
     /// The client accepts `pending` for a route change while busy.
     var acceptPending = false
+    /// Set when `id` is the caller's own request id (setup-api
+    /// `request_id`, Mac app plan H11): the SHA-256 of the request without
+    /// that id. The owner records the id with it, so a retry is answered,
+    /// never applied twice, and a reused id for another change is refused
+    /// (`SettingsCallerRequests`). nil for every other change.
+    var requestDigest: String?
 
     var touchedKeys: Set<String> { Set(writes.keys).union(deletes) }
     var hasAuthEffect: Bool { subscription != nil || siwc != nil }
@@ -263,6 +269,9 @@ struct SettingsCommitResult {
     /// auth lock, barrier): nothing was evaluated or written, so a claimed
     /// pending change goes back to staged (plan B.5, Codex R1-6).
     var preDecision = false
+    /// The recorded outcome of an earlier request with the same caller id
+    /// and the same content (`SettingsCallerRequests`): nothing new was done.
+    var duplicate = false
 
     static func refused(_ message: String) -> SettingsCommitResult { .init(state: .refused, message: message) }
 
@@ -272,6 +281,7 @@ struct SettingsCommitResult {
         if let ticket { out["ticket"] = ticket }
         if let code { out["code"] = code }
         if let reply { out["reply"] = reply }
+        if duplicate { out["duplicate"] = true }
         return out
     }
 
@@ -284,5 +294,6 @@ struct SettingsCommitResult {
         self.init(state: state, message: json["message"] as? String, ticket: json["ticket"] as? String,
                   reply: json["reply"] as? [String: Any])
         code = json["code"] as? String
+        duplicate = json["duplicate"] as? Bool == true
     }
 }

@@ -18,6 +18,7 @@ enum HostDiscover {
             "sequence": adaCLIReleaseSequence,
             "data_root": StoragePaths.dataRoot.path,
             "config_root": StoragePaths.configRoot.path,
+            "capabilities": SetupAPICore.capabilities,
         ]
         let phones: HostStored<[String]>
         // One provider decision for the whole reply.

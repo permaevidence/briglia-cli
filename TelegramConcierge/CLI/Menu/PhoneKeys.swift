@@ -79,6 +79,9 @@ enum PhoneKeyReason {
         case .unreachable: return "unreachable"
         case .http(let status): return code(status: status)
         case .noModels: return "model_unavailable"
+        // The phone knows `insecure_address` (its own address check); a
+        // refused redirect is the same promise: the key was not sent.
+        case .insecureAddress, .insecureRedirect: return "insecure_address"
         }
     }
 

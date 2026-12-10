@@ -53,7 +53,13 @@ final class NoticeHTTPTransport: NSObject, URLSessionDataDelegate, RoutedDataTas
     /// then deliver a duplicate. Unlike `send`, this one honours task
     /// cancellation (/stop) by cancelling the data task.
     static func sendCancellable(_ request: URLRequest) async throws -> (Data, URLResponse) {
-        let transport = NoticeHTTPTransport(bodyLimit: ordinaryMaxBodyBytes, failOnOverflow: true)
+        try await sendCancellable(request, bodyLimit: ordinaryMaxBodyBytes)
+    }
+
+    /// `sendCancellable` with another answer limit (a keyed model list can
+    /// be larger than a Telegram answer; KeyedHTTP).
+    static func sendCancellable(_ request: URLRequest, bodyLimit: Int) async throws -> (Data, URLResponse) {
+        let transport = NoticeHTTPTransport(bodyLimit: bodyLimit, failOnOverflow: true)
         return try await withTaskCancellationHandler {
             try await transport.run(request)
         } onCancel: {

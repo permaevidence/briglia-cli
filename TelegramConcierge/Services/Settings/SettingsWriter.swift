@@ -116,7 +116,13 @@ final class SettingsWriter {
         // very task: run under it (the gate is not reentrant; its owner
         // releases it and kicks the idle apply).
         if let held = reusableHeldToken() {
+            // A caller's own request id (H11): admitted under the token, so
+            // two retries of one id never both commit. An answer from the
+            // admission is not remembered: it must not shadow the id's own
+            // outcome in `settings_result`.
+            if let answer = SettingsCallerRequests.admit(change) { return answer }
             let r = await commitHolding(held, change, policy: policy, stillValid: stillValid)
+            SettingsCallerRequests.record(change, r)
             remember(change.id, r)
             return r
         }
@@ -125,7 +131,10 @@ final class SettingsWriter {
             remember(change.id, r); return r
         }
         defer { gate.release(token); afterRelease() }
+        if let answer = SettingsCallerRequests.admit(change) { return answer }
+        await SettingsCallerRequests.afterAdmitForTesting?()
         let r = await commitHolding(token, change, policy: policy, stillValid: stillValid)
+        SettingsCallerRequests.record(change, r)
         remember(change.id, r)
         return r
     }

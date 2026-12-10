@@ -117,6 +117,30 @@ struct SetupAPI: AsyncParsableCommand {
                 // runs. A route change while Briglia is busy answers
                 // `agent_busy`, or `state: "pending"` with `accept_pending`.
                 var request = object
+                // The caller's own request id (Mac app plan H11): validated
+                // here, checked against the record before anything is
+                // prepared, then carried by the change to the one settings
+                // owner, which admits it under its commit token.
+                var callerID: String?
+                var callerDigest: String?
+                if let raw = request.removeValue(forKey: "request_id") {
+                    guard let id = raw as? String, SettingsCallerRequests.isValidID(id) else {
+                        respond(SetupAPICore.errorResponse(code: "invalid_value",
+                            message: "request_id must be 8–64 characters of A–Z, a–z, 0–9, '.', '_' or '-'"))
+                    }
+                    guard let digest = SettingsCallerRequests.digest(of: object) else {
+                        respond(SetupAPICore.transportError("the request object could not be serialized"), exitCode: 64)
+                    }
+                    if let known = SetupAPICore.knownCallerRequest(id, digest: digest) { respond(known) }
+                    callerID = id
+                    callerDigest = digest
+                }
+                func tagged(_ reply: [String: Any]) -> [String: Any] {
+                    guard let callerID else { return reply }
+                    var out = reply
+                    out["request_id"] = callerID
+                    return out
+                }
                 let acceptPending = request.removeValue(forKey: "accept_pending") as? Bool == true
                 let replacementLock: ProfileFileLock?
                 switch MemoryReplacementLock.shared(waitSeconds: MemoryReplacementLock.standaloneWaitSeconds) {
@@ -133,13 +157,30 @@ struct SetupAPI: AsyncParsableCommand {
                             : await SubscriptionSetup().perform(request, ownsLease: true)
                 }
                 replacementLock?.release()
-                guard let change, !change.isNoop else { respond(prepared) }
-                respond(SettingsClient.reply(await SettingsClient.commit(change), prepared: prepared))
+                guard var change, !change.isNoop else { respond(tagged(prepared)) }
+                if let callerID {
+                    change.id = callerID
+                    change.requestDigest = callerDigest
+                }
+                respond(tagged(SettingsClient.reply(await SettingsClient.commit(change), prepared: prepared)))
             }
             switch verb {
             case "probe": respond(await SetupAPICore.probe(object))
             default: respond(await SetupAPICore.service(object))
             }
+        // Provider operations for a host (Mac app plan H11): the outcome
+        // of a change by the caller's request id, read-only; and the cancel
+        // of a waiting change by its ticket.
+        case "result", "cancel":
+            let data = FileHandle.standardInput.readDataToEndOfFile()
+            guard !data.isEmpty,
+                  let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+                respond(SetupAPICore.transportError(
+                    "stdin must carry exactly one JSON request object"), exitCode: 64)
+            }
+            if verb == "result" { respond(SetupAPICore.result(object)) }
+            if let refusal = SetupAPICore.migrationRefusal() { respond(refusal) }
+            respond(await SetupAPICore.cancel(object))
         // Tool packs (toolchain plan §4.4): the Mac app's contract. `ensure`
         // streams progress as JSON lines on stderr; stdout carries the one
         // response object.
@@ -264,6 +305,11 @@ enum SetupAPICore {
         ProviderProfiles.ensureMigrated()
         var payload = base(ok: true)
         payload["version"] = adaCLIVersion
+        // Provider operations for a managing program (Mac app plan H11, F10).
+        payload["capabilities"] = capabilities
+        payload["result_retention"] = SettingsCallerRequests.maxRecords
+        payload["settings_pending"] = settingsPendingStatus()
+        payload["openrouter_setup_default"] = openRouterSetupDefault()
         payload["subscription_setup"] = ["supported": true, "auth": "device_code", "quota": "unknown",
                                          "siwc_auth": ["browser_callback", "paste_back"]]
         for (key, value) in SIWCSetupAPI.statusFields() { payload[key] = value }
@@ -297,6 +343,7 @@ enum SetupAPICore {
             if let effort = ProviderProfiles.configuredEffort(profile) { entry["effort"] = effort }
             if let masked = ProviderProfiles.maskedKey(profile) { entry["masked_key"] = masked }
             if let textOnly = ProviderProfiles.textOnly(profile) { entry["text_only"] = textOnly }
+            if profile == .openrouter, let host = openRouterHostStatus(KeychainHelper.loadSnapshot()) { entry["host"] = host }
             if ProviderProfiles.wireProtocol(profile) == .responses {
                 entry["protocol"] = "responses"
                 entry["capabilities"] = ["auth": profile == .chatgpt ? "oauth" : "apiKey", "streaming": true,
@@ -451,6 +498,72 @@ enum SetupAPICore {
 
     // MARK: probe
 
+    /// The address and key of a keyed probe (H11 item 4): the address
+    /// normalized as `server.save` does; the key typed in the request, or
+    /// the saved key of `server_id` only when the address equals that
+    /// server's saved address (`server.save`'s own comparison); then the key
+    /// rule, before anything is sent.
+    static func keyedTarget(_ request: [String: Any], defaultBase: String?) throws -> (base: String, key: String?) {
+        guard let raw = nonEmptyString(request["base_url"]) ?? defaultBase else {
+            throw APIError(code: "missing_field", message: "this probe needs 'base_url'")
+        }
+        guard let base = ProviderServers.normalizeBase(raw) else {
+            throw APIError(code: "invalid_value", message: "That address doesn’t look right. It looks like http://localhost:1234/v1.")
+        }
+        var key = nonEmptyString(request["api_key"])
+        if key == nil, let serverID = nonEmptyString(request["server_id"]) {
+            guard let servers = ProviderServers.list(KeychainHelper.loadSnapshot()) else {
+                throw APIError(code: "settings_unreadable", message: "The saved servers can't be read.")
+            }
+            guard let server = servers.first(where: { $0.id == serverID }) else {
+                throw APIError(code: "not_found", message: "No saved server has this id.")
+            }
+            if server.apiKey != nil, server.baseURL != base {
+                throw APIError(code: "stored_key_other_address",
+                               message: "The saved key belongs to another address, so it was not sent. Type the key for this address.")
+            }
+            key = server.apiKey
+        }
+        if key != nil, !ProviderServers.keySafe(base) {
+            throw APIError(code: "insecure_address", message: KeyedHTTP.addressRefusalMessage)
+        }
+        return (base, key)
+    }
+
+    /// A keyed probe's failure, typed when the key rule refused it.
+    static func keyedVerdict(_ failure: String?) -> [String: Any] {
+        if let failure, failure.hasPrefix(KeyedHTTP.redirectRefusalPrefix) {
+            return errorResponse(code: "insecure_redirect", message: KeyedHTTP.redirectRefusalMessage)
+        }
+        if let failure, failure.hasPrefix(KeyedHTTP.addressRefusalPrefix) {
+            return errorResponse(code: "insecure_address", message: KeyedHTTP.addressRefusalMessage)
+        }
+        var payload = base(ok: failure == nil)
+        if let failure { payload["reason"] = failure }
+        return payload
+    }
+
+    static func modelsReply(_ result: Result<[String], MenuLocalModelsError>) -> [String: Any] {
+        switch result {
+        case .success(let models):
+            var payload = base(ok: true)
+            payload["models"] = models
+            return payload
+        case .failure(let why):
+            switch why {
+            case .badAddress: return errorResponse(code: "invalid_value", message: "That address doesn’t look right.")
+            case .unreachable: return errorResponse(code: "unreachable", message: "Nothing answered at this address.")
+            case .http(let status):
+                var r = errorResponse(code: "http_error", message: "The server answered with HTTP \(status).")
+                r["status"] = status
+                return r
+            case .noModels: return errorResponse(code: "no_models", message: "The server answered and lists no model.")
+            case .insecureAddress: return errorResponse(code: "insecure_address", message: KeyedHTTP.addressRefusalMessage)
+            case .insecureRedirect: return errorResponse(code: "insecure_redirect", message: KeyedHTTP.redirectRefusalMessage)
+            }
+        }
+    }
+
     static func probe(_ request: [String: Any]) async -> [String: Any] {
         guard let kind = nonEmptyString(request["kind"]) else {
             return errorResponse(code: "missing_field", message: "probe needs a 'kind'")
@@ -479,13 +592,20 @@ enum SetupAPICore {
                 return verdict(await Probes.chatCompletion(
                     baseURL: "https://openrouter.ai/api/v1", apiKey: key, model: model))
             case "custom":
-                let base = try require("base_url")
+                let target = try keyedTarget(request, defaultBase: nil)
                 let model = try require("model")
-                let key = try require("api_key")
-                return verdict(await Probes.chatCompletion(baseURL: base, apiKey: key, model: model))
+                guard let key = target.key else { throw APIError(code: "missing_field", message: "probe kind 'custom' needs 'api_key' (or a 'server_id' whose saved key is for this address)") }
+                return keyedVerdict(await Probes.chatCompletion(baseURL: target.base, apiKey: key, model: model))
             case "responses":
-                let base = nonEmptyString(request["base_url"]) ?? "https://api.openai.com/v1"
-                return verdict(await Probes.responses(baseURL: base, apiKey: try require("api_key"), model: try require("model")))
+                let target = try keyedTarget(request, defaultBase: "https://api.openai.com/v1")
+                let model = try require("model")
+                guard let key = target.key else { throw APIError(code: "missing_field", message: "probe kind 'responses' needs 'api_key' (or a 'server_id' whose saved key is for this address)") }
+                return keyedVerdict(await Probes.responses(baseURL: target.base, apiKey: key, model: model))
+            case "models":
+                // A server's model list (H11 item 4), with its key when it
+                // needs one: the key rule first, names only.
+                let target = try keyedTarget(request, defaultBase: nil)
+                return modelsReply(await MenuEnvironment.listLocalModels(baseURL: target.base, apiKey: target.key))
             case "local":
                 let base = try require("base_url")
                 let model = try require("model")
@@ -1026,6 +1146,12 @@ enum SetupAPICore {
         case .chatgpt: throw APIError(code: "native_login_required", message: "Use subscription login")
         case .opencode, .openrouter, .openai:
             baseURL = nil  // fixed endpoints
+        }
+        // The key rule (KeyedHTTP, as `server.save` has it): a custom
+        // endpoint that will receive a key must be https or on the user's
+        // own network, or nothing is saved.
+        if profile == .custom, let base = baseURL, let key = apiKey, !key.isEmpty, !ProviderServers.keySafe(base) {
+            throw APIError(code: "insecure_address", message: KeyedHTTP.addressRefusalMessage)
         }
 
         // Vision state: explicit wins; the OpenCode catalog fills it for

@@ -19,7 +19,9 @@ enum SettingsPendingStore {
     static let fileName = "settings-pending.json"
     static var url: URL { StoragePaths.configRoot.appendingPathComponent(fileName) }
     static var lockURL: URL { StoragePaths.configRoot.appendingPathComponent("settings-pending.lock") }
-    static let maxResults = 20
+    /// Results kept (any origin). 20 until 0.2.78; raised so a caller's
+    /// request id stays findable longer (Mac app plan H11).
+    static let maxResults = 64
 
     struct Staged: Codable {
         var ticket: String
@@ -100,13 +102,32 @@ enum SettingsPendingStore {
         var at: Date
     }
 
+    /// A change that carried the caller's own request id
+    /// (`SettingsCallerRequests`): its digest, and its outcome once known.
+    struct CallerRecord: Codable, Equatable {
+        var id: String
+        var digest: String
+        /// "in_flight", then applied | pending | busy | refused | partial | uncertain.
+        var state: String
+        var code: String?
+        var message: String?
+        var ticket: String?
+        var at: Date
+    }
+
     struct Document: Codable {
         var version = 1
         var slots: [String: Slot] = [:]
         var attempts: [String: Attempt] = [:]
         var lastResults: [Result] = []
+        /// The last `SettingsCallerRequests.maxRecords` caller ids (0.2.78;
+        /// absent in older files, and dropped if an older version rewrites
+        /// the file).
+        var callerRequests: [CallerRecord]?
 
-        var isEmpty: Bool { slots.values.allSatisfy(\.isEmpty) && attempts.isEmpty && lastResults.isEmpty }
+        var isEmpty: Bool {
+            slots.values.allSatisfy(\.isEmpty) && attempts.isEmpty && lastResults.isEmpty && (callerRequests ?? []).isEmpty
+        }
 
         mutating func appendResult(_ r: Result) {
             lastResults.append(r)

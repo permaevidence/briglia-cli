@@ -226,6 +226,9 @@ enum Probes {
             // No output cap (owner rule 2026-09-29): a reasoning model can
             // spend a 10-token cap before answering and fail the probe.
         ])
+        // A request with a key goes out under the key rule: never to an
+        // address it refuses, and never on through a redirect it refuses.
+        if let apiKey, !apiKey.isEmpty { return await expectHTTP200Keyed(request, service: "endpoint") }
         return await expectHTTP200(request, service: "endpoint")
     }
 
@@ -278,17 +281,35 @@ enum Probes {
     private static func expectHTTP200(_ request: URLRequest, service: String) async -> String? {
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse else { return "no HTTP response" }
-            guard http.statusCode == 200 else {
-                let body = String(data: data, encoding: .utf8)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .prefix(140)
-                let detail = (body?.isEmpty == false) ? " — \(body!)" : ""
-                return "\(service) returned HTTP \(http.statusCode)\(detail)"
-            }
-            return nil
+            return httpFailure(data: data, response: response, service: service)
         } catch {
             return "\(service) unreachable: \(error.localizedDescription)"
         }
+    }
+
+    /// The same check for a request that carries a key, sent through
+    /// `KeyedHTTP`: a refused address or redirect is answered with the
+    /// rule's own words, and nothing went there.
+    private static func expectHTTP200Keyed(_ request: URLRequest, service: String) async -> String? {
+        do {
+            let (data, response) = try await KeyedHTTP.send(request)
+            return httpFailure(data: data, response: response, service: service)
+        } catch let refusal as KeyedHTTP.Refusal {
+            return refusal.description
+        } catch {
+            return "\(service) unreachable: \(error.localizedDescription)"
+        }
+    }
+
+    private static func httpFailure(data: Data, response: URLResponse, service: String) -> String? {
+        guard let http = response as? HTTPURLResponse else { return "no HTTP response" }
+        guard http.statusCode == 200 else {
+            let body = String(data: data, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .prefix(140)
+            let detail = (body?.isEmpty == false) ? " — \(body!)" : ""
+            return "\(service) returned HTTP \(http.statusCode)\(detail)"
+        }
+        return nil
     }
 }

@@ -3,6 +3,10 @@ import Foundation
 extension Probes {
     static func responses(baseURL: String, apiKey: String, model: String,
                           lane: AffinityLane = .probe(UUID())) async -> String? {
+        // The key rule (KeyedHTTP): checked before anything is sent; the
+        // Responses transport itself never follows a redirect.
+        guard let url = URL(string: baseURL), url.host != nil else { return "invalid base URL" }
+        guard KeyedHTTP.allows(url) else { return KeyedHTTP.Refusal.insecureAddress.description }
         do {
             let context = ProviderExecutionContext.responsesAPI(baseURL: baseURL, key: apiKey, model: model, lane: lane,
                 effort: ResponsesAdapter.probeEffort(model: model))

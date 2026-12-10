@@ -132,6 +132,11 @@ enum MenuLocalModelsError: Error, Equatable {
     case unreachable
     case http(Int)
     case noModels
+    /// The key rule (KeyedHTTP): the address is not https and not on the
+    /// user's network, so the key was not sent.
+    case insecureAddress
+    /// The server redirected where the key rule does not let the key go.
+    case insecureRedirect
 }
 
 /// Outcome of looking for the user's first message to a fresh bot.
@@ -448,27 +453,32 @@ struct MenuEnvironment {
 
     /// Asks a server which models it serves, with its API key when it needs
     /// one. Short timeout: the page offers the answer as a list to pick from.
-    /// A model list asked WITH a key goes through this session: no URL
-    /// cache, so neither the request nor a reply that repeats the key is
+    /// A model list asked WITH a key goes through `KeyedHTTP`: the key rule
+    /// before the request and every redirect, on a transport that keeps no
+    /// URL cache, so neither the request nor a reply that repeats the key is
     /// kept by the process's shared cache (S9a round 1, Codex note; CN14).
-    /// Created once and never deallocated (see SharedURLSession: a
-    /// deallocated session can crash corelibs Foundation on Linux).
-    static let uncachedKeyedSession: URLSession = {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.urlCache = nil
-        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        return URLSession(configuration: configuration)
-    }()
-
     static func listLocalModels(baseURL: String, apiKey: String?) async -> Result<[String], MenuLocalModelsError> {
         guard let base = MenuEnvironment.localBase(baseURL), let url = URL(string: base + "/models") else { return .failure(.badAddress) }
         var request = URLRequest(url: url)
         request.timeoutInterval = 8
-        if let apiKey { request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization") }
+        guard let apiKey else {
+            do {
+                let (data, response) = try await URLSession.shared.data(for: request)
+                return interpretModels(data: data, status: (response as? HTTPURLResponse)?.statusCode ?? 0)
+            } catch {
+                return .failure(.unreachable)
+            }
+        }
+        // With a key: the key rule before the request and every redirect,
+        // on a transport that keeps no cache (KeyedHTTP; CN14).
+        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         do {
-            let (data, response) = try await (apiKey == nil ? URLSession.shared : uncachedKeyedSession).data(for: request)
-            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            return interpretModels(data: data, status: status)
+            let (data, response) = try await KeyedHTTP.send(request)
+            return interpretModels(data: data, status: (response as? HTTPURLResponse)?.statusCode ?? 0)
+        } catch KeyedHTTP.Refusal.insecureAddress {
+            return .failure(.insecureAddress)
+        } catch KeyedHTTP.Refusal.insecureRedirect {
+            return .failure(.insecureRedirect)
         } catch {
             return .failure(.unreachable)
         }

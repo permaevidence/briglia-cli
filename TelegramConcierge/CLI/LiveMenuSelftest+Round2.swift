@@ -191,9 +191,10 @@ extension LiveMenuHarness {
         _ = await writer.commit(first)
         owner.busy = false
         _ = await writer.applyStaged(category: "ai")
-        // Push the first result out of the 20-entry persisted history.
+        // Push the first result out of the persisted history (its size
+        // is SettingsPendingStore.maxResults: 20 until 0.2.77, 64 since).
         owner.busy = true
-        for i in 0..<21 {
+        for i in 0...SettingsPendingStore.maxResults {
             guard let c = await prepare(label: "AI model", { try KeychainHelper.save(key: KeychainHelper.openRouterModelKey, value: "m/\(i)") }) else { continue }
             let r = await writer.commit(c)
             if let ticket = r.ticket { _ = try? SettingsWriter.cancelStaged(ticket: ticket) }
