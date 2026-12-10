@@ -195,6 +195,13 @@ final class BrowserSettingsWorkflow {
                     guard let url = URL(string: base), ["https", "http"].contains(url.scheme), url.host != nil,
                           url.user == nil, url.password == nil, url.fragment == nil, url.query == nil else { throw Invalid(text: "Enter an HTTP(S) endpoint without credentials or a query.") }
                     provider["base_url"] = base
+                    // The key rule: a saved key goes only to the address it
+                    // was saved for. A blank key field with another address
+                    // reuses nothing; the key must be typed for it.
+                    if profile == .custom, ((values["api_key"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                       ProviderServers.normalizeBase(base) != ProviderProfiles.configuredEndpoint(.custom).flatMap(ProviderServers.normalizeBase) {
+                        throw Invalid(text: "Enter the API key for this address: the saved key is only sent to the address it was saved for.")
+                    }
                 }
                 if profile == .custom {
                     provider["protocol"] = wire

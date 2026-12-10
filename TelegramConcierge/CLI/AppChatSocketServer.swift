@@ -637,7 +637,10 @@ final class AppChatSocketServer {
                 ack(["url": url])
             } catch { nack("Could not open the menu: \(error.localizedDescription)") }
 
-        case "settings_commit":
+        case "settings_commit", "settings_commit_caller":
+            // (`settings_commit_caller`: a change with the caller's own
+            // request id, which this owner admits under its commit token;
+            // owners before 0.2.78 do not know the type and refuse it.)
             // A prepared change from a process that is not the owner
             // (KEYLESS_WEB_AND_LIVE_MENU plan B.6): committed by the one
             // settings writer; never blocks this client's request loop.
@@ -688,7 +691,12 @@ final class AppChatSocketServer {
 
         case "settings_cancel":
             guard let ticket = object["ticket"] as? String else { nack("missing ticket"); return }
-            let outcome = (try? SettingsWriter.cancelStaged(ticket: ticket)) ?? "not found"
+            // A store that cannot be read or written is a refusal with its
+            // reason, never "not found" (the change may still be waiting).
+            let outcome: String
+            do { outcome = try SettingsWriter.cancelStaged(ticket: ticket) } catch {
+                outcome = "The waiting change could not be cancelled: \(error)"
+            }
             var event: [String: Any] = ["type": "settings_result", "state": outcome == "cancelled" ? "applied" : "refused", "message": outcome]
             if let ref { event["ref"] = ref }
             client.send(event)

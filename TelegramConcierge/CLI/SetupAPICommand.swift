@@ -128,6 +128,16 @@ struct SetupAPI: AsyncParsableCommand {
                         respond(SetupAPICore.errorResponse(code: "invalid_value",
                             message: "request_id must be 8–64 characters of A–Z, a–z, 0–9, '.', '_' or '-'"))
                     }
+                    // Only requests whose preparation changes nothing
+                    // durable before the owner admits the id: a sign-in
+                    // flow, an install or a pairing would otherwise run
+                    // again on a retry.
+                    guard verb == "apply",
+                          Set(request.keys).subtracting(["accept_pending"]).isSubset(of: SetupAPICore.callerIDSections) else {
+                        respond(SetupAPICore.errorResponse(code: "invalid_value",
+                            message: "request_id is available only on apply requests with the sections "
+                                + SetupAPICore.callerIDSections.sorted().joined(separator: ", ")))
+                    }
                     guard let digest = SettingsCallerRequests.digest(of: object) else {
                         respond(SetupAPICore.transportError("the request object could not be serialized"), exitCode: 64)
                     }
@@ -146,9 +156,9 @@ struct SetupAPI: AsyncParsableCommand {
                 switch MemoryReplacementLock.shared(waitSeconds: MemoryReplacementLock.standaloneWaitSeconds) {
                 case .admitted(let lock): replacementLock = lock
                 case .busy:
-                    respond(SetupAPICore.errorResponse(code: "memory_operation_in_progress", message: MemoryReplacementLock.busyMessage))
+                    respond(tagged(SetupAPICore.errorResponse(code: "memory_operation_in_progress", message: MemoryReplacementLock.busyMessage)))
                 case .failed(let why):
-                    respond(SetupAPICore.errorResponse(code: "memory_operation_lock", message: why))
+                    respond(tagged(SetupAPICore.errorResponse(code: "memory_operation_lock", message: why)))
                 }
                 let isApply = verb == "apply"
                 let (change, prepared) = await SettingsCapture.prepare(origin: "setup-api",
@@ -157,12 +167,24 @@ struct SetupAPI: AsyncParsableCommand {
                             : await SubscriptionSetup().perform(request, ownsLease: true)
                 }
                 replacementLock?.release()
-                guard var change, !change.isNoop else { respond(tagged(prepared)) }
+                // A change that does nothing still reaches the owner when it
+                // carries a caller id, so the id is recorded and a late
+                // retry can never apply it after all.
+                guard var change, !change.isNoop || callerID != nil else { respond(tagged(prepared)) }
                 if let callerID {
                     change.id = callerID
                     change.requestDigest = callerDigest
                 }
-                respond(tagged(SettingsClient.reply(await SettingsClient.commit(change), prepared: prepared)))
+                let result = await SettingsClient.commit(change)
+                if let callerID {
+                    if result.code == SettingsCallerRequests.conflictCode { respond(SetupAPICore.callerConflictReply(callerID)) }
+                    // A duplicate the owner detected, or an outcome read
+                    // back after a lost reply: rendered from the record.
+                    if result.duplicate || result.fromRecord, let known = SetupAPICore.recordedCallerOutcome(callerID) {
+                        respond(SetupAPICore.callerOutcomeReply(known, id: callerID, duplicate: result.duplicate))
+                    }
+                }
+                respond(tagged(SettingsClient.reply(result, prepared: prepared)))
             }
             switch verb {
             case "probe": respond(await SetupAPICore.probe(object))
@@ -308,6 +330,7 @@ enum SetupAPICore {
         // Provider operations for a managing program (Mac app plan H11, F10).
         payload["capabilities"] = capabilities
         payload["result_retention"] = SettingsCallerRequests.maxRecords
+        payload["request_id_window"] = SettingsCallerRequests.replayWindow
         payload["settings_pending"] = settingsPendingStatus()
         payload["openrouter_setup_default"] = openRouterSetupDefault()
         payload["subscription_setup"] = ["supported": true, "auth": "device_code", "quota": "unknown",
@@ -530,24 +553,34 @@ enum SetupAPICore {
         return (base, key)
     }
 
-    /// A keyed probe's failure, typed when the key rule refused it.
-    static func keyedVerdict(_ failure: String?) -> [String: Any] {
+    /// A keyed probe's failure, typed when the key rule refused it, and
+    /// never carrying the key back (a server can echo it in an error body).
+    /// A Responses probe is never followed through a redirect (its transport
+    /// refuses every one, as before): a redirect answer is
+    /// `insecure_redirect`, the key sent nowhere else.
+    static func keyedVerdict(_ failure: String?, key: String?, responses: Bool = false) -> [String: Any] {
         if let failure, failure.hasPrefix(KeyedHTTP.redirectRefusalPrefix) {
             return errorResponse(code: "insecure_redirect", message: KeyedHTTP.redirectRefusalMessage)
         }
         if let failure, failure.hasPrefix(KeyedHTTP.addressRefusalPrefix) {
             return errorResponse(code: "insecure_address", message: KeyedHTTP.addressRefusalMessage)
         }
+        if responses, let failure, let status = PhoneKeyReason.httpStatus(failure), (300..<400).contains(status) {
+            return errorResponse(code: "insecure_redirect",
+                message: "The server answered with a redirect. A Responses server is not followed through redirects, so the key was sent nowhere else; use the address it redirects to.")
+        }
         var payload = base(ok: failure == nil)
-        if let failure { payload["reason"] = failure }
+        if let failure { payload["reason"] = key.map { Probes.redacting($0, in: failure) } ?? failure }
         return payload
     }
 
-    static func modelsReply(_ result: Result<[String], MenuLocalModelsError>) -> [String: Any] {
+    /// A server's model list, without any name that carries the key the
+    /// request was sent with (a server can echo it; the phone's rule).
+    static func modelsReply(_ result: Result<[String], MenuLocalModelsError>, key: String?) -> [String: Any] {
         switch result {
         case .success(let models):
             var payload = base(ok: true)
-            payload["models"] = models
+            payload["models"] = models.filter { !PhoneKeys.carries($0, key) }
             return payload
         case .failure(let why):
             switch why {
@@ -595,19 +628,22 @@ enum SetupAPICore {
                 let target = try keyedTarget(request, defaultBase: nil)
                 let model = try require("model")
                 guard let key = target.key else { throw APIError(code: "missing_field", message: "probe kind 'custom' needs 'api_key' (or a 'server_id' whose saved key is for this address)") }
-                return keyedVerdict(await Probes.chatCompletion(baseURL: target.base, apiKey: key, model: model))
+                return keyedVerdict(await Probes.chatCompletion(baseURL: target.base, apiKey: key, model: model), key: key)
             case "responses":
                 let target = try keyedTarget(request, defaultBase: "https://api.openai.com/v1")
                 let model = try require("model")
                 guard let key = target.key else { throw APIError(code: "missing_field", message: "probe kind 'responses' needs 'api_key' (or a 'server_id' whose saved key is for this address)") }
-                return keyedVerdict(await Probes.responses(baseURL: target.base, apiKey: key, model: model))
+                return keyedVerdict(await Probes.responses(baseURL: target.base, apiKey: key, model: model), key: key, responses: true)
             case "models":
                 // A server's model list (H11 item 4), with its key when it
                 // needs one: the key rule first, names only.
                 let target = try keyedTarget(request, defaultBase: nil)
-                return modelsReply(await MenuEnvironment.listLocalModels(baseURL: target.base, apiKey: target.key))
+                return modelsReply(await MenuEnvironment.listLocalModels(baseURL: target.base, apiKey: target.key), key: target.key)
             case "local":
-                let base = try require("base_url")
+                // Normalized as `server.save` does (no key is sent).
+                guard let base = ProviderServers.normalizeBase(try require("base_url")) else {
+                    throw APIError(code: "invalid_value", message: "That address doesn’t look right. It looks like http://localhost:1234/v1.")
+                }
                 let model = try require("model")
                 return verdict(await Probes.chatCompletion(baseURL: base, apiKey: nil, model: model))
             case "openai":

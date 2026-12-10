@@ -34,6 +34,13 @@ enum HostContractProviderOps {
         await waitingChanges(log)
         await admission(log)
         retention(log)
+        scopeAndNoop(log)
+        await noopRecorded(log)
+        await ownerProtocol(log)
+        settlementAndSlots(log)
+        await offlineCancelRecovery(log)
+        concurrentRetries(log)
+        setupDefaultEndToEnd(log)
     }
 
     // MARK: PO1 capabilities and the setup default
@@ -55,9 +62,13 @@ enum HostContractProviderOps {
         log.check("PO1d the setup default is the model a new OpenRouter setup gets and a preset that pins Together",
                   setupDefault?["model"] as? String == ProviderProfiles.openRouterSetupDefaultModel
                     && OpenRouterPresets.preset(forModel: ProviderProfiles.openRouterSetupDefaultModel)?.autoHost == "together")
-        log.check("PO1e `status` states how many results it keeps (64) and lists no waiting change on a fresh install",
-                  status?["result_retention"] as? Int == 64 && (status?["settings_pending"] as? [Any])?.isEmpty == true,
+        log.check("PO1e `status` states how many results it keeps (64), how long an id is remembered (1024) and lists no waiting change on a fresh install",
+                  status?["result_retention"] as? Int == 64 && status?["request_id_window"] as? Int == 1024
+                    && (status?["settings_pending"] as? [Any])?.isEmpty == true,
                   "\(String(describing: status?["result_retention"])) \(String(describing: status?["settings_pending"]))")
+        log.check("PO1f the setup default says what the provider section must carry for the pin: preset_host_pin true",
+                  (setupDefault?["apply_fields"] as? [String: Any])?["preset_host_pin"] as? Bool == true,
+                  "\(String(describing: setupDefault))")
     }
 
     // MARK: PO2 the host the configured OpenRouter model runs on
@@ -250,21 +261,201 @@ enum HostContractProviderOps {
                             "cancelled": "cancelled"][stored] ?? "refused"
             log.check("PO6d stored \(stored) reads as \(expected)", SettingsCallerRequests.apiState(stored) == expected)
         }
-        // The record keeps the last 64 ids (admitted through the store).
+        // The record keeps outcomes for the last 64 ids and replay protection
+        // (id, digest, state) for the last 1024 (pure, over a synthetic list).
+        let synthetic = (0..<1030).map { i in
+            SettingsPendingStore.CallerRecord(id: String(format: "po6-keep-%04d", i), digest: "d\(i)", state: "applied",
+                                              code: "c", message: "m\(i)", ticket: "t\(i)", at: Date())
+        }
+        let kept = SettingsCallerRequests.compacted(synthetic)
+        log.check("PO6e 1030 caller ids: the last 1024 are kept, the oldest 6 forgotten; full outcomes only for the last 64",
+                  kept.count == 1024 && kept.first?.id == "po6-keep-0006" && kept.last?.id == "po6-keep-1029"
+                    && kept.dropLast(64).allSatisfy { $0.message == nil && $0.code == nil && $0.ticket == nil && $0.state == "applied" }
+                    && kept.suffix(64).allSatisfy { $0.message != nil }, "\(kept.count)")
+        // Admitted through the store: an id whose full outcome aged out is
+        // still known, so the same request is answered and never applied.
         let url = SettingsPendingStore.url
         let saved = try? Data(contentsOf: url)
         for i in 0..<70 {
             var change = PreparedChange(origin: "setup-api", label: "Your name", epoch: 0)
-            change.id = String(format: "po6-keep-%04d", i)
+            change.id = String(format: "po6-real-%04d", i)
             change.requestDigest = "d\(i)"
             _ = SettingsCallerRequests.admit(change)
-            SettingsCallerRequests.record(change, SettingsCommitResult(state: .applied))
+            SettingsCallerRequests.record(change, SettingsCommitResult(state: .applied, message: "done"))
         }
-        let kept = (try? SettingsPendingStore.read())?.callerRequests ?? []
-        log.check("PO6e 70 caller ids: the last 64 are kept, the oldest aged out (unknown)",
-                  kept.count == 64 && kept.first?.id == "po6-keep-0006" && kept.last?.id == "po6-keep-0069"
-                    && SettingsCallerRequests.lookup("po6-keep-0000", in: (try? SettingsPendingStore.read()) ?? .init()).state == "unknown",
-                  "\(kept.count) first \(String(describing: kept.first?.id))")
+        var replay = PreparedChange(origin: "setup-api", label: "Your name", epoch: 0)
+        replay.id = "po6-real-0000"
+        replay.requestDigest = "d0"
+        let again = SettingsCallerRequests.admit(replay)
+        replay.requestDigest = "other"
+        let other = SettingsCallerRequests.admit(replay)
+        let stored = (try? SettingsPendingStore.read())?.callerRequests ?? []
+        log.check("PO6f an id beyond the 64 full outcomes: the same request is a duplicate (never applied again), another content a conflict",
+                  again?.duplicate == true && again?.state == .applied && other?.code == SettingsCallerRequests.conflictCode
+                    && stored.first(where: { $0.id == "po6-real-0000" })?.message == nil
+                    && stored.filter { $0.id.hasPrefix("po6-real-") }.count == 70,
+                  "\(String(describing: again?.json)) \(String(describing: other?.json))")
         if let saved { try? saved.write(to: url) } else { try? FileManager.default.removeItem(at: url) }
+    }
+
+    // MARK: PO7 where an id is accepted; a change that does nothing is recorded
+
+    private static func scopeAndNoop(_ log: HostCheckLog) {
+        for (label, request) in [("toolchain", ["request_id": "po7-scope-01", "toolchain": ["upgrade": true]] as [String: Any]),
+                                 ("email_calendar", ["request_id": "po7-scope-02", "email_calendar": ["provider": "none"]]),
+                                 ("assistant", ["request_id": "po7-scope-03", "assistant": ["name": "Other"]]),
+                                 ("telegram", ["request_id": "po7-scope-04", "telegram": ["token": "x"]])] {
+            let r = setupAPI("apply", request)
+            log.check("PO7a `request_id` with the \(label) section is refused (invalid_value) before anything runs",
+                      code(r) == "invalid_value", "\(String(describing: r))")
+        }
+        let sub = setupAPI("subscription", ["request_id": "po7-scope-05", "action": "status"])
+        log.check("PO7b `request_id` on `subscription` is refused (invalid_value)", code(sub) == "invalid_value", "\(String(describing: sub))")
+    }
+
+    /// A change that does nothing, committed with a caller id: the owner
+    /// still admits and records it (setup-api sends such a change to the
+    /// owner instead of answering it locally).
+    @MainActor
+    private static func noopRecorded(_ log: HostCheckLog) async {
+        var change = PreparedChange(origin: "setup-api", label: "Nothing", epoch: (try? ReplacementEpoch.read()) ?? 0)
+        change.id = "po7-noop-0001"
+        change.requestDigest = "d-noop"
+        change.reply = PreparedChange.jsonText(["schema": 2, "ok": true, "applied": [String]()])
+        let first = await OfflineOwner.writer.commit(change)
+        let record = (try? SettingsPendingStore.read())?.callerRequests?.first { $0.id == "po7-noop-0001" }
+        log.check("PO7c a caller change that does nothing is admitted and recorded (applied) by the owner",
+                  change.isNoop && first.state == .applied && !first.duplicate && record?.state == "applied", "\(first.json) \(String(describing: record))")
+        let again = await OfflineOwner.writer.commit(change)
+        log.check("PO7d the same request again: a duplicate, so a late retry can never apply it after all",
+                  again.duplicate && again.state == .applied, "\(again.json)")
+    }
+
+    // MARK: PO8 an older owner refuses an id-carrying change; lost replies
+
+    @MainActor
+    private static func ownerProtocol(_ log: HostCheckLog) async {
+        guard var change = await prepared("Old Owner", id: "po8-old-0001", digest: "d-old") else { log.check("PO8 setup", false); return }
+        var types: [String] = []
+        OwnerSocket.transportForTesting = { object in
+            types.append(object["type"] as? String ?? "")
+            throw OwnerSocket.Failure.nack("unknown request type \(object["type"] as? String ?? "")")
+        }
+        let old = await SettingsClient.forward(change)
+        log.check("PO8a an owner older than 0.2.78 refuses a caller change before changing anything: owner_protocol_unsupported, nothing saved",
+                  old.code == "owner_protocol_unsupported" && types == ["settings_commit_caller"] && userName != "Old Owner", "\(old.json) \(types)")
+        types = []
+        var plain = change
+        plain.requestDigest = nil
+        _ = await SettingsClient.forward(plain)
+        log.check("PO8b a change without a caller id still goes as `settings_commit`", types == ["settings_commit"], "\(types)")
+        // A lost reply: the outcome comes from the durable record, digest-aware.
+        OwnerSocket.transportForTesting = { _ in throw OwnerSocket.Failure.lost }
+        change.id = "po8-lost-0001"
+        let unknown = await SettingsClient.forward(change)
+        log.check("PO8c a lost reply with nothing recorded: uncertain", unknown.state == .uncertain, "\(unknown.json)")
+        _ = SettingsCallerRequests.admit(change)
+        SettingsCallerRequests.record(change, SettingsCommitResult(state: .applied))
+        let found = await SettingsClient.forward(change)
+        log.check("PO8d a lost reply whose change is recorded with the same digest: that outcome (applied), from the record",
+                  found.state == .applied && found.fromRecord && !found.duplicate, "\(found.json)")
+        var conflicting = change
+        conflicting.requestDigest = "d-someone-else"
+        let mismatch = await SettingsClient.forward(conflicting)
+        log.check("PO8e a lost reply where the record holds another digest for the id: the conflict, never the other request's success",
+                  mismatch.code == SettingsCallerRequests.conflictCode, "\(mismatch.json)")
+        OwnerSocket.transportForTesting = nil
+    }
+
+    // MARK: PO9 a waiting change's digest and settlement survive history limits
+
+    private static func settlementAndSlots(_ log: HostCheckLog) {
+        var doc = SettingsPendingStore.Document()
+        var change = PreparedChange(origin: "setup-api", label: "AI model", epoch: 0)
+        change.id = "po9-slot-0001"
+        change.requestDigest = "d-slot"
+        doc.slots["ai"] = .init(staged: .init(ticket: "t-po9", change: change, stagedAt: Date()), active: nil)
+        let fromSlot = SettingsCallerRequests.lookup("po9-slot-0001", in: doc)
+        log.check("PO9a a waiting change whose caller record is gone: its digest is read from the change itself",
+                  fromSlot.state == "pending" && fromSlot.digest == "d-slot", "\(fromSlot)")
+        doc.callerRequests = [.init(id: "po9-settle-01", digest: "d", state: "pending", ticket: "t9", at: Date())]
+        doc.appendResult(.init(ticket: "t9", clientRequestId: "po9-settle-01", category: "ai", label: "AI model",
+                               state: "cancelled", message: nil, at: Date()))
+        for i in 0..<SettingsPendingStore.maxResults {
+            doc.appendResult(.init(ticket: nil, clientRequestId: "other-\(i)", category: "ai", label: "x", state: "applied", message: nil, at: Date()))
+        }
+        log.check("PO9b a caller's change settles in its own record: still `cancelled` after the result history has moved on",
+                  SettingsCallerRequests.lookup("po9-settle-01", in: doc).state == "cancelled")
+    }
+
+    // MARK: PO10 an offline cancel puts back a claim a dead owner left
+
+    @MainActor
+    private static func offlineCancelRecovery(_ log: HostCheckLog) async {
+        guard let change = await prepared("Claimed Name", id: "po10-claim-01", digest: "d-claim") else { log.check("PO10 setup", false); return }
+        do {
+            try SettingsPendingStore.update { doc in
+                doc.slots[change.category] = .init(staged: nil, active: .init(ticket: "t-po10", attempt: "dead-attempt", change: change,
+                                                                               state: "claimed", claimedAt: Date()))
+            }
+        } catch { log.check("PO10 setup: a claimed slot", false, "\(error)"); return }
+        let r = setupAPI("cancel", ["ticket": "t-po10"])
+        log.check("PO10 a claim left by an owner that is gone is recovered first, then cancelled (never `already_applying`)",
+                  r?["ok"] as? Bool == true && r?["state"] as? String == "cancelled", "\(String(describing: r))")
+    }
+
+    // MARK: PO11 two deliveries of one request at the same moment
+
+    private static func concurrentRetries(_ log: HostCheckLog) {
+        let request: [String: Any] = ["request_id": "po11-twin-0001", "identity": ["user_name": "Twin Name"]]
+        var replies: [[String: Any]?] = [nil, nil]
+        let lock = NSLock()
+        let group = DispatchGroup()
+        for i in 0..<2 {
+            group.enter()
+            DispatchQueue.global().async {
+                let reply = setupAPI("apply", request)
+                lock.lock(); replies[i] = reply; lock.unlock()
+                group.leave()
+            }
+        }
+        group.wait()
+        let fresh = replies.filter { $0?["duplicate"] == nil }
+        let dupes = replies.filter { $0?["duplicate"] as? Bool == true }
+        log.check("PO11 the same request delivered twice at once: one saves it, the other is answered as a duplicate with the recorded state",
+                  fresh.count == 1 && dupes.count == 1 && dupes.first??["state"] as? String == "applied"
+                    && dupes.first??["request_id"] as? String == "po11-twin-0001" && userName == "Twin Name",
+                  "\(replies)")
+    }
+
+    // MARK: PO12 F10 end to end: the default, the app's request, the pin read back
+
+    private static func setupDefaultEndToEnd(_ log: HostCheckLog) {
+        guard let server = try? FakeProviderServer() else { log.check("PO12 setup: a loopback server", false); return }
+        defer { server.stop() }
+        server.handler = { request in
+            request.target.contains("/endpoints")
+                ? (200, #"{"data":{"endpoints":[{"provider_name":"Together","tag":"together"},{"provider_name":"Other","tag":"other"}]}}"#)
+                : (404, "{}")
+        }
+        let status = setupAPI("status")
+        guard let setupDefault = status?["openrouter_setup_default"] as? [String: Any],
+              let model = setupDefault["model"] as? String else { log.check("PO12 setup: the default", false); return }
+        var provider: [String: Any] = ["profile": "openrouter", "api_key": "sk-or-synthetic-po12-0123456789", "model": model, "activate": true]
+        for (k, v) in (setupDefault["apply_fields"] as? [String: Any]) ?? [:] { provider[k] = v }
+        let input = (try? JSONSerialization.data(withJSONObject: ["request_id": "po12-first-key", "provider": provider], options: [.sortedKeys]))
+            .map { String(decoding: $0, as: UTF8.self) }
+        var environment = HostContractLab.childEnvironment()
+        environment["BRIGLIA_OPENROUTER_API_BASE"] = server.base + "/api/v1"
+        let run = HostContractLab.run([HostContractLab.selfPath, "setup-api", "apply"], environment: environment, input: input, timeout: 120)
+        let reply = HostContractLab.lastJSONLine(run.output)
+        let pin = reply?["openrouter_host_pin"] as? [String: Any]
+        let host = ((setupAPI("status")?["providers"] as? [String: Any])?["profiles"] as? [String: Any])?["openrouter"] as? [String: Any]
+        let readBack = host?["host"] as? [String: Any]
+        log.check("PO12 the app's first-key request (the default's model plus its apply_fields): Together pinned, and `status` reads it back",
+                  reply?["ok"] as? Bool == true && pin?["result"] as? String == "pinned_default"
+                    && readBack?["choice"] as? String == "pinned" && readBack?["pins"] as? [String] == ["together"]
+                    && readBack?["names"] as? [String] == ["Together"] && host?["model"] as? String == model,
+                  "\(String(describing: reply)) \(String(describing: readBack))")
     }
 }

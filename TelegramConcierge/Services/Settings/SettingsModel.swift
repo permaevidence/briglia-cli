@@ -272,6 +272,8 @@ struct SettingsCommitResult {
     /// The recorded outcome of an earlier request with the same caller id
     /// and the same content (`SettingsCallerRequests`): nothing new was done.
     var duplicate = false
+    /// Read from the caller record after a lost reply (not sent on the wire).
+    var fromRecord = false
 
     static func refused(_ message: String) -> SettingsCommitResult { .init(state: .refused, message: message) }
 

@@ -240,11 +240,16 @@ enum SettingsClient {
             return .refused("settings change could not be encoded")
         }
         let deadline = ProcessInfo.processInfo.systemUptime + (socketRetrySecondsForTesting ?? 20)
+        // A change carrying the caller's own request id goes as its own
+        // request type: an owner too old to admit the id refuses it before
+        // anything is changed (`owner_protocol_unsupported`), instead of
+        // committing it without the id's protection.
+        let requestType = change.requestDigest == nil ? "settings_commit" : "settings_commit_caller"
         while true {
             do { try stillValid?() } catch { return .refused("this action was superseded; nothing was saved") }
             do {
                 let reply = try await Task.detached {
-                    try OwnerSocket.request(["type": "settings_commit", "change": object], timeout: 300)
+                    try OwnerSocket.request(["type": requestType, "change": object], timeout: 300)
                 }.value
                 return SettingsCommitResult(json: reply) ?? SettingsCommitResult(state: .error, message: "malformed owner answer")
             } catch OwnerSocket.Failure.unavailable {
@@ -260,7 +265,10 @@ enum SettingsClient {
                 }
                 return .refused(why)
             } catch {
-                // Lost after sending: never resubmit; one lookup by id.
+                // Lost after sending: never resubmit. A caller's change is
+                // looked up in its durable record, digest-aware; any other
+                // change by one lookup by id.
+                if change.requestDigest != nil { return SettingsCallerRequests.outcomeAfterLostReply(change) }
                 if let looked = try? await Task.detached(operation: {
                     try OwnerSocket.request(["type": "settings_result", "request_id": change.id], timeout: 10)
                 }).value, let result = SettingsCommitResult(json: looked) {

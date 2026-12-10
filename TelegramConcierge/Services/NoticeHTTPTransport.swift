@@ -56,10 +56,11 @@ final class NoticeHTTPTransport: NSObject, URLSessionDataDelegate, RoutedDataTas
         try await sendCancellable(request, bodyLimit: ordinaryMaxBodyBytes)
     }
 
-    /// `sendCancellable` with another answer limit (a keyed model list can
-    /// be larger than a Telegram answer; KeyedHTTP).
-    static func sendCancellable(_ request: URLRequest, bodyLimit: Int) async throws -> (Data, URLResponse) {
-        let transport = NoticeHTTPTransport(bodyLimit: bodyLimit, failOnOverflow: true)
+    /// `sendCancellable` with another answer limit (KeyedHTTP). With
+    /// `failOnOverflow` false, an answer past the limit is cut there and the
+    /// status kept (a probe needs only the status and an excerpt).
+    static func sendCancellable(_ request: URLRequest, bodyLimit: Int, failOnOverflow: Bool = true) async throws -> (Data, URLResponse) {
+        let transport = NoticeHTTPTransport(bodyLimit: bodyLimit, failOnOverflow: failOnOverflow)
         return try await withTaskCancellationHandler {
             try await transport.run(request)
         } onCancel: {

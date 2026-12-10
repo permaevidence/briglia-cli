@@ -292,13 +292,27 @@ enum Probes {
     /// rule's own words, and nothing went there.
     private static func expectHTTP200Keyed(_ request: URLRequest, service: String) async -> String? {
         do {
-            let (data, response) = try await KeyedHTTP.send(request)
-            return httpFailure(data: data, response: response, service: service)
+            // A probe reads only the status and an excerpt: a long answer is
+            // cut, never a failure (as before the key rule).
+            let (data, response) = try await KeyedHTTP.send(request, failOnOverflow: false)
+            return redactingKey(of: request, in: httpFailure(data: data, response: response, service: service))
         } catch let refusal as KeyedHTTP.Refusal {
             return refusal.description
         } catch {
             return "\(service) unreachable: \(error.localizedDescription)"
         }
+    }
+
+    /// A failure excerpt never carries the request's own key back (a server
+    /// can echo it in an error body).
+    static func redactingKey(of request: URLRequest, in text: String?) -> String? {
+        guard let text, let header = request.value(forHTTPHeaderField: "Authorization"), header.hasPrefix("Bearer ") else { return text }
+        return redacting(String(header.dropFirst("Bearer ".count)), in: text)
+    }
+
+    static func redacting(_ key: String, in text: String) -> String {
+        guard !key.isEmpty else { return text }
+        return text.replacingOccurrences(of: key, with: "[key]")
     }
 
     private static func httpFailure(data: Data, response: URLResponse, service: String) -> String? {

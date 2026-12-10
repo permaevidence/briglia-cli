@@ -134,6 +134,16 @@ enum SettingsPendingStore {
             if lastResults.count > SettingsPendingStore.maxResults {
                 lastResults.removeFirst(lastResults.count - SettingsPendingStore.maxResults)
             }
+            // A caller's change settles in its own record too (in the same
+            // write), so its outcome never depends on the shorter result
+            // history (SettingsCallerRequests).
+            if let id = r.clientRequestId, var records = callerRequests,
+               let index = records.lastIndex(where: { $0.id == id }) {
+                records[index].state = r.state
+                records[index].message = r.message
+                if r.ticket != nil { records[index].ticket = r.ticket }
+                callerRequests = records
+            }
         }
 
         var stagedCategories: [String] { slots.filter { $0.value.staged != nil }.map(\.key).sorted() }

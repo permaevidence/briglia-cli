@@ -326,18 +326,39 @@ enum ProviderServers {
 
     /// Whether an API key may be sent to this address: always over https,
     /// and over plain http only to this computer or a private network, so a
-    /// key never crosses the internet unencrypted.
+    /// key never crosses the internet unencrypted. Plain http allows only
+    /// `localhost`, `*.local`, `::1` and unambiguous IPv4 literals (four
+    /// decimal octets 0–255, no leading zeros, which some resolvers read as
+    /// octal) in 127/8, 10/8, 172.16/12 and 192.168/16. Any other scheme is
+    /// refused.
     static func keySafe(_ base: String) -> Bool {
-        guard let url = URL(string: base), let host = url.host?.lowercased() else { return false }
-        if url.scheme?.lowercased() == "https" { return true }
-        if host == "localhost" || host.hasSuffix(".local") || host == "::1" || host == "[::1]" { return true }
-        let parts = host.split(separator: ".").compactMap { Int($0) }
-        guard parts.count == 4, host.split(separator: ".").count == 4 else { return false }
-        switch (parts[0], parts[1]) {
+        guard let url = URL(string: base), let rawHost = url.host?.lowercased(), !rawHost.isEmpty else { return false }
+        switch url.scheme?.lowercased() {
+        case "https": return true
+        case "http": break
+        default: return false
+        }
+        let host = rawHost.hasPrefix("[") && rawHost.hasSuffix("]") ? String(rawHost.dropFirst().dropLast()) : rawHost
+        if host == "localhost" || host.hasSuffix(".local") || host == "::1" { return true }
+        guard let octets = strictIPv4(host) else { return false }
+        switch (octets[0], octets[1]) {
         case (127, _), (10, _), (192, 168): return true
         case (172, 16...31): return true
         default: return false
         }
+    }
+
+    /// Four unambiguous decimal octets, or nil.
+    static func strictIPv4(_ host: String) -> [Int]? {
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return nil }
+        var octets: [Int] = []
+        for part in parts {
+            guard (1...3).contains(part.count), part.allSatisfy({ ("0"..."9").contains($0) }),
+                  part.count == 1 || part.first != "0", let value = Int(part), value <= 255 else { return nil }
+            octets.append(value)
+        }
+        return octets
     }
 
     /// nil when `raw` is a good name for a server not called `excluding`.

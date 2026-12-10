@@ -8,6 +8,10 @@ import Foundation
 extension SetupAPICore {
     /// What this CLI offers a managing program beyond `host_api` (reported
     /// by `status` and `discover`).
+    /// The `apply` sections a request with `request_id` may carry: their
+    /// preparation changes nothing durable before the owner admits the id.
+    static let callerIDSections: Set<String> = ["provider", "openrouter_pin", "server", "openai", "serper", "jina", "identity"]
+
     static let capabilities = [
         "request_id", "settings_result", "settings_cancel", "settings_pending",
         "key_address_rule", "server_models", "openrouter_setup_default",
@@ -31,16 +35,46 @@ extension SetupAPICore {
         guard let doc = try? SettingsPendingStore.read() else { return nil }
         let known = SettingsCallerRequests.lookup(id, in: doc)
         guard known.state != "unknown" || known.digest != nil else { return nil }
-        if known.digest != digest {
-            var r = errorResponse(code: SettingsCallerRequests.conflictCode, message: SettingsCallerRequests.conflictMessage)
+        if known.digest != digest { return callerConflictReply(id) }
+        return callerOutcomeReply(known, id: id, duplicate: true)
+    }
+
+    static func callerConflictReply(_ id: String) -> [String: Any] {
+        var r = errorResponse(code: SettingsCallerRequests.conflictCode, message: SettingsCallerRequests.conflictMessage)
+        r["applied"] = [String]()
+        r["request_id"] = id
+        return r
+    }
+
+    /// The one rendering of a caller's change from its record (a duplicate,
+    /// a race the owner detected, a lost reply): `state` always, the waiting
+    /// change's ticket, what and since, and for a change not saved its
+    /// `error`. `ok` is true for applied and pending.
+    static func callerOutcomeReply(_ known: SettingsCallerRequests.Lookup, id: String, duplicate: Bool) -> [String: Any] {
+        let ok = known.state == "applied" || known.state == "pending"
+        var r: [String: Any] = ["schema": schemaVersion, "ok": ok, "request_id": id, "state": known.state]
+        if duplicate { r["duplicate"] = true }
+        if let ticket = known.ticket { r["ticket"] = ticket }
+        if let what = known.what { r["what"] = what }
+        if let category = known.category { r["category"] = category }
+        if let since = known.since { r["since"] = isoDate(since) }
+        if known.applying { r["applying"] = true }
+        if ok {
+            if let message = known.message { r["message"] = message }
+        } else {
+            let code = known.code ?? (known.state == "cancelled" ? "cancelled" : known.state == "uncertain" || known.state == "unknown" ? "uncertain" : "refused")
+            r["error"] = ["code": code, "message": known.message ?? "This change was not saved."]
             r["applied"] = [String]()
-            r["request_id"] = id
-            return r
         }
-        var reply = SettingsClient.reply(SettingsCallerRequests.duplicateResult(known), prepared: okPayload())
-        reply["state"] = known.state
-        reply["request_id"] = id
-        return reply
+        return r
+    }
+
+    /// The caller's change as its durable record now has it (after an
+    /// owner-detected duplicate or a lost reply), or nil.
+    static func recordedCallerOutcome(_ id: String) -> SettingsCallerRequests.Lookup? {
+        guard let doc = try? SettingsPendingStore.read() else { return nil }
+        let known = SettingsCallerRequests.lookup(id, in: doc)
+        return known.digest == nil ? nil : known
     }
 
     // MARK: setup-api result
@@ -128,7 +162,10 @@ extension SetupAPICore {
         let preset = OpenRouterPresets.preset(forModel: model)
         return ["model": model,
                 "host": preset?.autoHost ?? OpenRouterProviderPin.setupDefaultHost,
-                "host_name": preset?.autoHostName ?? OpenRouterProviderPin.setupDefaultHostName]
+                "host_name": preset?.autoHostName ?? OpenRouterProviderPin.setupDefaultHostName,
+                // What the provider section must carry for the host to be
+                // pinned (as quick setup and the menu send it).
+                "apply_fields": ["preset_host_pin": true]]
     }
 
     /// The host the configured OpenRouter model runs on, from one store
@@ -186,6 +223,12 @@ extension SettingsClient {
     }
 
     static func cancelLocally(_ ticket: String) -> SettingsCancelOutcome {
+        // A claim left by an owner that is gone is put back first (as a
+        // local commit does), so it is never "already applying" when
+        // nothing applies it.
+        do { try SettingsRecovery.run() } catch {
+            return .refused("The waiting settings changes can't be read (\(error)).")
+        }
         do {
             switch try SettingsWriter.cancelStaged(ticket: ticket) {
             case "cancelled": return .cancelled

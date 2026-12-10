@@ -18,12 +18,19 @@ enum HostContractKeyRule {
     static let key = "sk-kr-synthetic-" + "0123456789abcdef"
 
     static func run(_ log: HostCheckLog) async {
+        log.check("KR0 hop recording is off unless a test turns it on (no address kept in production)",
+                  KeyedHTTP.recordsHopsForTesting == false)
+        KeyedHTTP.recordsHopsForTesting = true
         rule(log)
         await refusedBeforeSending(log)
         await reachableButRefused(log)
         await listingsAndRedirects(log)
         await seamRedirects(log)
         await storedKey(log)
+        await echoedKeys(log)
+        await longAnswersAndResponses(log)
+        await browserSettings(log)
+        phoneCodes(log)
     }
 
     // MARK: KR1 the rule itself (exactly server.save's)
@@ -34,7 +41,11 @@ enum HostContractKeyRule {
                        "http://192.168.1.20:11434/v1", "http://mybox.local:1234/v1", "http://[::1]:1234/v1"]
         let refused = ["http://api.example.com/v1", "http://8.8.8.8/v1", "http://172.32.0.1/v1", "http://172.15.0.1/v1",
                        "http://192.169.1.1/v1", "http://[::ffff:127.0.0.1]:1234/v1", "http://[fe80::1]/v1", "http://[fd00::1]/v1",
-                       "http://127.1:1234/v1", "http://localhost.evil.com/v1"]
+                       "http://127.1:1234/v1", "http://localhost.evil.com/v1",
+                       // Ambiguous or out-of-range IPv4 (some resolvers read a leading zero as octal).
+                       "http://010.0.0.1/v1", "http://192.168.001.20/v1", "http://10.0.0.256/v1", "http://1.2.3/v1", "http://10.0.0.1.5/v1",
+                       // Only http and https.
+                       "ftp://127.0.0.1/v1", "ws://localhost:1234/v1", "file://localhost/v1"]
         for raw in allowed {
             log.check("KR1 allowed: \(raw)", URL(string: raw).map(KeyedHTTP.allows) == true && ProviderServers.keySafe(raw))
         }
@@ -251,5 +262,99 @@ enum HostContractKeyRule {
         log.check("KR6f `apply provider.custom` with a key for a refused address: insecure_address, nothing saved",
                   HostContractProviderOps.code(legacy) == "insecure_address"
                     && HostContractPairing.stored(ProviderProfiles.customBaseURLKey) == savedBase, "\(String(describing: legacy))")
+    }
+
+    // MARK: KR7 a key echoed by the server never comes back out
+
+    private static func echoedKeys(_ log: HostCheckLog) async {
+        guard let server = try? FakeProviderServer() else { log.check("KR7 setup: a loopback server", false); return }
+        defer { server.stop() }
+        let echo = key
+        server.handler = { request in
+            if request.target.hasSuffix("/models") { return (200, #"{"data":[{"id":"\#(echo)"},{"id":"prefix-\#(echo)"},{"id":"kr-clean"}]}"#) }
+            return (401, #"{"error":{"message":"bad key \#(echo) refused"}}"#)
+        }
+        let saved = HostContractProviderOps.setupAPI("apply", ["server": ["action": "save", "name": "KR echo", "base_url": server.base + "/v1",
+                                                                         "api_key": key, "model": "kr-clean"]])
+        let servers = (HostContractProviderOps.setupAPI("status")?["providers"] as? [String: Any])?["servers"] as? [[String: Any]] ?? []
+        guard saved?["ok"] as? Bool == true, let id = servers.first(where: { $0["name"] as? String == "KR echo" })?["id"] as? String else {
+            log.check("KR7 setup: a saved server with a key", false); return
+        }
+        let listed = HostContractProviderOps.setupAPI("probe", ["kind": "models", "base_url": server.base + "/v1", "server_id": id])
+        log.check("KR7a `models` with the saved key: names that carry the key are dropped from the reply (stdout)",
+                  listed?["models"] as? [String] == ["kr-clean"], "\(String(describing: listed))")
+        let chat = HostContractProviderOps.setupAPI("probe", ["kind": "custom", "base_url": server.base + "/v1", "model": "m", "server_id": id])
+        let reason = chat?["reason"] as? String ?? ""
+        log.check("KR7b a chat probe whose error body echoes the saved key: the reason says [key], never the key",
+                  chat?["ok"] as? Bool == false && !reason.contains(key) && reason.contains("[key]"), "\(String(describing: chat))")
+        let typed = HostContractProviderOps.setupAPI("probe", ["kind": "custom", "base_url": server.base + "/v1", "model": "m", "api_key": key])
+        log.check("KR7c the same with a typed key: never echoed either",
+                  !((typed?["reason"] as? String) ?? key).contains(key), "\(String(describing: typed))")
+    }
+
+    // MARK: KR8 long answers, Responses redirects, local addresses
+
+    private static func longAnswersAndResponses(_ log: HostCheckLog) async {
+        guard let server = try? FakeProviderServer() else { log.check("KR8 setup: a loopback server", false); return }
+        defer { server.stop() }
+        let long = "{\"choices\":[{\"message\":{\"content\":\"" + String(repeating: "x", count: KeyedHTTP.maxBodyBytes + 1024) + "\"}}]}"
+        server.handler = { request in
+            if request.target.hasSuffix("/chat/completions") { return (200, long) }
+            if request.target.hasSuffix("/responses") { return (302, "") }
+            return (404, "{}")
+        }
+        server.extraHeaders = { request in request.target.hasSuffix("/responses") ? "Location: https://example.test/v1/responses\r\n" : nil }
+        let big = await SetupAPICore.probe(["kind": "custom", "base_url": server.base + "/v1", "model": "m", "api_key": key])
+        log.check("KR8a a keyed chat probe answered 200 with more than the listing limit is still a success (cut, not failed)",
+                  big["ok"] as? Bool == true, "\(big)")
+        let responses = await SetupAPICore.probe(["kind": "responses", "base_url": server.base + "/v1", "model": "m", "api_key": key])
+        log.check("KR8b a Responses probe answered with a redirect: insecure_redirect (never followed, the key sent nowhere else)",
+                  (responses["error"] as? [String: Any])?["code"] as? String == "insecure_redirect"
+                    && !server.requests.contains { $0.target.contains("example.test") }, "\(responses)")
+        let local = await SetupAPICore.probe(["kind": "local", "base_url": server.base + "/v1?x=1", "model": "m"])
+        log.check("KR8c the `local` probe normalizes its address as `server.save` does: a query is invalid_value",
+                  (local["error"] as? [String: Any])?["code"] as? String == "invalid_value", "\(local)")
+    }
+
+    // MARK: KR9 browser settings: a saved key goes only to its saved address
+
+    @MainActor
+    private static func browserSettings(_ log: HostCheckLog) async {
+        do {
+            try KeychainHelper.saveBatch([ProviderProfiles.customBaseURLKey: "https://saved.example.test/v1",
+                                          ProviderProfiles.customApiKeyKey: key,
+                                          ProviderProfiles.customModelKey: "m"])
+        } catch { log.check("KR9 setup: a saved custom endpoint", false, "\(error)"); return }
+        guard let auth = try? PageAuthorizer(runner: SetupJobRunner(secrets: [:])) else { log.check("KR9 setup: page authorizer", false); return }
+        let g = await auth.generation
+        var env = BrowserSettingsWorkflow.Environment()
+        var probes: [[String: Any]] = []
+        env.probe = { probes.append($0); return ["ok": true] }
+        let settings = BrowserSettingsWorkflow(auth: auth, env: env)
+        func body(_ base: String, key typed: String?) -> [String: Any] {
+            var v: [String: Any] = ["profile": "custom", "model": "m", "effort": "high", "text_only": false, "activate": false,
+                                    "base_url": base, "protocol": "chatCompletions", "native_tool_media": true]
+            if let typed { v["api_key"] = typed }
+            return ["section": "provider", "values": v]
+        }
+        let moved = await settings.handle("verify", body: body("https://other.example.test/v1", key: nil), generation: g)
+        log.check("KR9a another address with the key field blank: refused, and nothing was probed with the saved key",
+                  moved.0 == 400 && probes.isEmpty, "\(moved)")
+        let same = await settings.handle("verify", body: body("https://saved.example.test/v1/", key: nil), generation: g)
+        log.check("KR9b the saved address (trailing slash aside) with the key field blank: probed with the saved key",
+                  same.0 == 200 && probes.last?["api_key"] as? String == key, "\(same) \(probes.count)")
+        let typed = await settings.handle("verify", body: body("https://other.example.test/v1", key: "sk-kr-typed-0123456789"), generation: g)
+        log.check("KR9c another address with a typed key: probed with the typed key only",
+                  typed.0 == 200 && probes.last?["api_key"] as? String == "sk-kr-typed-0123456789", "\(typed)")
+    }
+
+    // MARK: KR10 the phone's code for a refusal
+
+    private static func phoneCodes(_ log: HostCheckLog) {
+        log.check("KR10 the phone maps the key rule's refusals to `insecure_address` (typed or as probe text)",
+                  PhoneKeyReason.code(fromProbe: ["ok": false, "error": ["code": "insecure_redirect", "message": "x"]]) == "insecure_address"
+                    && PhoneKeyReason.code(fromProbe: ["ok": false, "error": ["code": "insecure_address", "message": "x"]]) == "insecure_address"
+                    && PhoneKeyReason.code(fromText: KeyedHTTP.Refusal.insecureRedirect.description) == "insecure_address"
+                    && PhoneKeyReason.code(fromText: KeyedHTTP.Refusal.insecureAddress.description) == "insecure_address")
     }
 }

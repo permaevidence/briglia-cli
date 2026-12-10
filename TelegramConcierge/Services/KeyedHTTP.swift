@@ -61,22 +61,28 @@ enum KeyedHTTP {
 
     /// Selftest seam: answers one hop in place of the network.
     nonisolated(unsafe) static var hopForTesting: ((URLRequest) async throws -> (Data, URLResponse))?
-    /// Selftest seam: every hop actually handed to the transport, in order.
+    /// Selftest seam: when on, every hop handed to the transport is noted in
+    /// `sentForTesting` (off in production: no address is kept).
+    nonisolated(unsafe) static var recordsHopsForTesting = false
     nonisolated(unsafe) static var sentForTesting: [URL] = []
     private static let sentLock = NSLock()
 
     /// Sends `request` (which carries a key) under the rule. Throws
     /// `Refusal` when the first address or a redirect is refused; any other
-    /// error is the transport's.
-    static func send(_ request: URLRequest) async throws -> (Data, URLResponse) {
+    /// error is the transport's. `failOnOverflow`: an answer longer than
+    /// `maxBodyBytes` is an error (a model list) or is cut there with its
+    /// status kept (a probe, which reads only the status and an excerpt).
+    static func send(_ request: URLRequest, failOnOverflow: Bool = true) async throws -> (Data, URLResponse) {
         guard let first = request.url, allows(first) else { throw Refusal.insecureAddress }
         var current = request
         var hops = 0
         while true {
-            if let url = current.url {
+            if recordsHopsForTesting, let url = current.url {
                 sentLock.lock(); sentForTesting.append(url); sentLock.unlock()
             }
-            let (data, response) = try await (hopForTesting ?? { try await NoticeHTTPTransport.sendCancellable($0, bodyLimit: maxBodyBytes) })(current)
+            let (data, response) = try await (hopForTesting ?? {
+                try await NoticeHTTPTransport.sendCancellable($0, bodyLimit: maxBodyBytes, failOnOverflow: failOnOverflow)
+            })(current)
             guard let http = response as? HTTPURLResponse, [301, 302, 303, 307, 308].contains(http.statusCode) else {
                 return (data, response)
             }

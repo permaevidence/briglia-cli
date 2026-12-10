@@ -19,7 +19,14 @@ import Crypto
 /// Changes without a caller id are not recorded here: their behaviour is
 /// exactly what it was.
 enum SettingsCallerRequests {
+    /// Outcomes are kept in full for the last `maxRecords` caller ids
+    /// (`setup-api result`); older ids keep only their digest and state, up
+    /// to `replayWindow`, so a late retry is still answered and never
+    /// applied again. Past that window an id is forgotten: a caller uses a
+    /// fresh id for every action and reuses one only to retry it after a
+    /// lost reply.
     static let maxRecords = 64
+    static let replayWindow = 1024
     static let conflictCode = "request_id_conflict"
     static let conflictMessage = "This request id was already used for a different change; nothing was saved. Use a new id for a new change."
 
@@ -67,13 +74,16 @@ enum SettingsCallerRequests {
     static func lookup(_ id: String, in doc: SettingsPendingStore.Document) -> Lookup {
         let record = doc.callerRequests?.last { $0.id == id }
         for (category, slot) in doc.slots {
+            // A waiting change carries its own digest, whatever happened to
+            // its caller record.
             if let staged = slot.staged, staged.change.id == id {
                 return Lookup(state: "pending", ticket: staged.ticket, what: staged.change.label, category: category,
-                              since: staged.stagedAt, digest: record?.digest)
+                              since: staged.stagedAt, digest: staged.change.requestDigest ?? record?.digest)
             }
             if let active = slot.active, active.change.id == id {
                 return Lookup(state: "pending", ticket: active.ticket, what: active.change.label, category: category,
-                              since: active.claimedAt, message: "applying now", digest: record?.digest, applying: true)
+                              since: active.claimedAt, message: "applying now",
+                              digest: active.change.requestDigest ?? record?.digest, applying: true)
             }
         }
         if let result = doc.lastResults.last(where: { $0.clientRequestId == id }) {
@@ -149,8 +159,7 @@ enum SettingsCallerRequests {
                 }
                 var records = doc.callerRequests ?? []
                 records.append(.init(id: change.id, digest: digest, state: "in_flight", at: Date()))
-                if records.count > maxRecords { records.removeFirst(records.count - maxRecords) }
-                doc.callerRequests = records
+                doc.callerRequests = compacted(records)
                 return nil
             }
         } catch {
@@ -183,6 +192,39 @@ enum SettingsCallerRequests {
             records[index].code = result.state == .busy ? "agent_busy" : result.code
             doc.callerRequests = records
         }
+    }
+
+    /// The last `replayWindow` records, the older ones (beyond the last
+    /// `maxRecords`) reduced to id, digest and state.
+    static func compacted(_ input: [SettingsPendingStore.CallerRecord]) -> [SettingsPendingStore.CallerRecord] {
+        var records = input
+        if records.count > replayWindow { records.removeFirst(records.count - replayWindow) }
+        for index in records.indices.dropLast(maxRecords) {
+            records[index].message = nil
+            records[index].code = nil
+            records[index].ticket = nil
+        }
+        return records
+    }
+
+    /// The outcome of a caller's change whose forwarded reply was lost:
+    /// read from the durable record, digest-aware (another request's
+    /// outcome is never this one's). Uncertain when nothing says.
+    static func outcomeAfterLostReply(_ change: PreparedChange) -> SettingsCommitResult {
+        guard let digest = change.requestDigest, let doc = try? SettingsPendingStore.read() else {
+            return SettingsCommitResult(state: .uncertain,
+                message: "The connection to Briglia was lost after the change was sent; the result is unknown. Check the setting before saving it again.")
+        }
+        let known = lookup(change.id, in: doc)
+        if let recorded = known.digest, recorded != digest { return conflict() }
+        guard known.digest != nil, known.state != "unknown" else {
+            return SettingsCommitResult(state: .uncertain,
+                message: "The connection to Briglia was lost after the change was sent, and no outcome is recorded for it yet. Ask again with setup-api result.")
+        }
+        var result = duplicateResult(known)
+        result.duplicate = false
+        result.fromRecord = true
+        return result
     }
 
     private static func conflict() -> SettingsCommitResult {

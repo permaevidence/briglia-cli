@@ -51,11 +51,17 @@ enum PhoneKeyReason {
     /// error object) → its code. Only the HTTP status number and the words
     /// the probe itself adds ("unreachable", "timed out") are looked at.
     static func code(fromProbe payload: [String: Any]) -> String {
+        // The key rule's typed refusals (setup-api probes).
+        if let typed = (payload["error"] as? [String: Any])?["code"] as? String,
+           typed == "insecure_address" || typed == "insecure_redirect" { return "insecure_address" }
         let reason = (payload["reason"] as? String) ?? ((payload["error"] as? [String: Any])?["message"] as? String) ?? ""
         return code(fromText: reason)
     }
 
     static func code(fromText reason: String) -> String {
+        // The key rule refused the address or a redirect: the key was not
+        // sent (the phone knows this as `insecure_address`).
+        if reason.hasPrefix(KeyedHTTP.addressRefusalPrefix) || reason.hasPrefix(KeyedHTTP.redirectRefusalPrefix) { return "insecure_address" }
         if let status = httpStatus(reason) { return code(status: status) }
         let lower = reason.lowercased()
         if lower.contains("timed out") || lower.contains("timeout") { return "timed_out" }
