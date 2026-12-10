@@ -75,6 +75,15 @@ MODELCMD = "TelegramConcierge/Services/ConversationManager+ModelCommands.swift"
 DOCTOR = "TelegramConcierge/CLI/DoctorCommand.swift"
 MINDEXPORT = "TelegramConcierge/Services/MindExportService.swift"
 PRIVATESTORAGE = "TelegramConcierge/Utilities/PrivateStorage.swift"
+SERVERS = "TelegramConcierge/Services/ProviderServers.swift"
+KEYED = "TelegramConcierge/Services/KeyedHTTP.swift"
+WIZARDIO = "TelegramConcierge/CLI/WizardIO.swift"
+RESPAUX = "TelegramConcierge/Services/ResponsesAuxiliary.swift"
+BROWSER = "TelegramConcierge/CLI/QuickSetup/BrowserSettingsWorkflow.swift"
+CALLER = "TelegramConcierge/Services/Settings/SettingsCallerRequests.swift"
+PENDING = "TelegramConcierge/Services/Settings/SettingsPendingStore.swift"
+CLIENT = "TelegramConcierge/CLI/Settings/SettingsClient.swift"
+PROVOPS = "TelegramConcierge/CLI/SetupAPIProviderOps.swift"
 LOGS = Path.home() / ".cache" / "briglia-break-logs" / "host_contract"
 
 
@@ -598,6 +607,87 @@ BREAKS = [
      "                  true else { return false }\n", group("landing"), True),
     ("HB171 a fallback that could not be established is never tried again while the landing state stays", "LD20", LANDING,
      "            if !ready { retryPreparation() }\n", "", group("landing"), False),
+    # 0.2.78, B1 provider operations: the key rule.
+    ("HB175 any http address may receive a key", "KR1", SERVERS,
+     '        case "http": break\n', '        case "http": return true\n', group("key-rule"), False),
+    ("HB176 an IPv4 octet with a leading zero passes", "KR1", SERVERS,
+     '                  part.count == 1 || part.first != "0", let value = Int(part), value <= 255 else { return nil }\n',
+     '                  let value = Int(part), value <= 255 else { return nil }\n', group("key-rule"), False),
+    ("HB177 a redirect to another host is followed with the key", "KR4c", KEYED,
+     "              !fromHost.isEmpty, fromHost == toHost else { return false }\n",
+     "              !fromHost.isEmpty else { return false }\n", group("key-rule"), False),
+    ("HB178 a redirect from https down to http is followed", "KR5a", KEYED,
+     '        guard fromScheme == toScheme || (fromScheme == "http" && toScheme == "https") else { return false }\n',
+     "        _ = (fromScheme, toScheme)\n", group("key-rule"), False),
+    ("HB179 a 303 after a POST is sent on as a POST", "KR5e", KEYED,
+     '            if http.statusCode == 303 || ((http.statusCode == 301 || http.statusCode == 302) && method == "POST") {\n',
+     "            if false, method.isEmpty {\n", group("key-rule"), False),
+    ("HB180 a model listing keeps a name that contains a short key", "KR7e", SETUPAPI,
+     "            payload[\"models\"] = models.filter { PhoneKeys.scrubbed($0, key) != nil }\n",
+     "            payload[\"models\"] = models.filter { !PhoneKeys.carries($0, key) }\n", group("key-rule"), False),
+    ("HB181 a failure excerpt is cut before the key is redacted", "KR7d", WIZARDIO,
+     "            let body = String(data: data, encoding: .utf8)\n                .map { redacting(secret, in: $0) }?\n"
+     "                .trimmingCharacters(in: .whitespacesAndNewlines)\n                .prefix(140)\n"
+     '            let detail = (body?.isEmpty == false) ? " — \\(body!)" : ""\n',
+     "            let body = String(data: data, encoding: .utf8)?\n"
+     "                .trimmingCharacters(in: .whitespacesAndNewlines)\n                .prefix(140)\n"
+     '            let detail = (body?.isEmpty == false) ? " — \\(redacting(secret, in: String(body!)))" : ""\n',
+     group("key-rule"), False),
+    ("HB182 the OpenAI probe repeats its key", "KR7f", WIZARDIO,
+     '        return await expectHTTP200(request, service: "OpenAI", secret: apiKey)\n',
+     '        return await expectHTTP200(request, service: "OpenAI")\n', group("key-rule"), False),
+    ("HB183 a keyed error answer cut at the limit keeps its excerpt", "KR7g", WIZARDIO,
+     "                               cut: data.count >= KeyedHTTP.maxBodyBytes)\n",
+     "                               cut: false)\n", group("key-rule"), False),
+    ("HB184 the Telegram chat check repeats the token", "KR7h", SETUPAPI,
+     "        out.failure = out.failure.map { Probes.redacting(token, in: $0) }\n", "", group("key-rule"), False),
+    ("HB185 a Responses probe shows the partial answer", "KR8e", RESPAUX,
+     "                let reasonOnly = ResponsesFailure.incomplete(.init(reason: incomplete.reason))\n",
+     "                let reasonOnly = ResponsesFailure.incomplete(incomplete)\n", group("key-rule"), False),
+    ("HB186 a Responses redirect is reported as a plain failure", "KR8b", SETUPAPI,
+     "        case .redirect?:\n            return errorResponse(code: \"insecure_redirect\",\n",
+     "        case .redirect?:\n            if !key.isEmpty { return keyedVerdict(\"Responses HTTP 302\", key: key) }\n"
+     "            return errorResponse(code: \"insecure_redirect\",\n", group("key-rule"), False),
+    ("HB187 browser Verify compares the address with a second read of the store", "KR9d", BROWSER,
+     "                       ProviderServers.normalizeBase(base) != savedCustom?.base.flatMap(ProviderServers.normalizeBase) {\n",
+     "                       ProviderServers.normalizeBase(base) != ProviderProfiles.configuredEndpoint(.custom).flatMap(ProviderServers.normalizeBase) {\n",
+     group("key-rule"), False),
+    ("HB188 a saved key is sent to an address other than its own", "KR6c", SETUPAPI,
+     "            if server.apiKey != nil, server.baseURL != base {\n",
+     "            if server.apiKey == nil, server.baseURL != base {\n", group("key-rule"), False),
+    # 0.2.78, B1 provider operations: request ids, waiting changes, status.
+    ("HB189 a sign-in action is dispatched before its request id is checked", "PO7e", SETUPAPI,
+     "                var request = object\n                // The caller's own request id (Mac app plan H11): validated\n",
+     "                if verb == \"subscription\", let action = object[\"action\"] as? String, SIWCSetupAPI.actions.contains(action) {\n"
+     "                    respond(await SIWCSetupAPI.perform(object))\n                }\n"
+     "                var request = object\n                // The caller's own request id (Mac app plan H11): validated\n",
+     group("provider-ops"), False),
+    ("HB190 the same id with another content is answered as a duplicate", "PO3f", CALLER,
+     "                    if recorded != digest { return conflict() }\n", "", group("provider-ops"), False),
+    ("HB191 a caller's change goes to the owner as a plain settings_commit", "PO8a", CLIENT,
+     '        let requestType = change.requestDigest == nil ? "settings_commit" : "settings_commit_caller"\n',
+     '        let requestType = change.requestDigest == nil ? "settings_commit" : "settings_commit"\n', group("provider-ops"), False),
+    ("HB192 a lost reply takes another request's recorded outcome", "PO8e", CALLER,
+     "        if let recorded = known.digest, recorded != digest { return conflict() }\n", "", group("provider-ops"), False),
+    ("HB193 an outcome that cannot be read back is answered from this retry's own fields", "PO8f", PROVOPS,
+     "            return callerOutcomeReply(unread, id: id, duplicate: duplicate)\n",
+     '            return ["schema": schemaVersion, "ok": true, "request_id": id, "applied": ["identity"]]\n', group("provider-ops"), False),
+    ("HB194 ids beyond the 64 full outcomes are forgotten", "PO6e", CALLER,
+     "        if records.count > replayWindow { records.removeFirst(records.count - replayWindow) }\n",
+     "        if records.count > maxRecords { records.removeFirst(records.count - maxRecords) }\n", group("provider-ops"), False),
+    ("HB195 a caller's change is not settled in its own record", "PO9b", PENDING,
+     "                records[index].state = r.state\n", "                _ = r.state\n", group("provider-ops"), False),
+    ("HB196 a waiting change's digest is read only from the caller record", "PO9a", CALLER,
+     "                              since: staged.stagedAt, digest: staged.change.requestDigest ?? record?.digest)\n",
+     "                              since: staged.stagedAt, digest: record?.digest)\n", group("provider-ops"), False),
+    ("HB197 an offline cancel leaves a gone owner's claim in place", "PO10", PROVOPS,
+     "        do { try SettingsRecovery.run() } catch {\n            return .refused(\"The waiting settings changes can't be read (\\(error)).\")\n        }\n",
+     "", group("provider-ops"), False),
+    ("HB198 the setup default does not say what the provider section must carry", "PO1f", PROVOPS,
+     '                "apply_fields": ["preset_host_pin": true]]\n', '                "apply_fields": [String: Any]()]\n', group("provider-ops"), False),
+    ("HB199 the capabilities leave request ids out", "PO1a", PROVOPS,
+     '        "request_id", "settings_result", "settings_cancel", "settings_pending",\n',
+     '        "settings_result", "settings_cancel", "settings_pending",\n', group("provider-ops"), False),
 ]
 
 
