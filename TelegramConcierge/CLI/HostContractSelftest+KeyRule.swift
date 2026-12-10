@@ -195,10 +195,12 @@ enum HostContractKeyRule {
                 return .failure(refusal)
             } catch { return .success(-1) }
         }
-        let downgrade = await run("https://api.example.test/v1/models") { url in
-            url.scheme == "https" ? (302, "http://api.example.test/v1/models") : (200, nil)
+        // On a host the key rule allows over plain http (the user's own
+        // network), so only the scheme rule can refuse it.
+        let downgrade = await run("https://192.168.77.10/v1/models") { url in
+            url.scheme == "https" ? (302, "http://192.168.77.10/v1/models") : (200, nil)
         }
-        log.check("KR5a https → http on the same host: refused, only the first hop sent",
+        log.check("KR5a https → http on the same host (one the rule allows over http): refused, only the first hop sent",
                   downgrade == .failure(.insecureRedirect) && hops.count == 1, "\(downgrade) \(hops)")
         let upgrade = await run("http://127.0.0.1:1/v1/models") { url in
             url.scheme == "http" ? (308, "https://127.0.0.1:2/v1/models") : (200, nil)

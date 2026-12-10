@@ -662,7 +662,7 @@ BREAKS = [
      "                    respond(await SIWCSetupAPI.perform(object))\n                }\n"
      "                var request = object\n                // The caller's own request id (Mac app plan H11): validated\n",
      group("provider-ops"), False),
-    ("HB190 the same id with another content is answered as a duplicate", "PO3f", CALLER,
+    ("HB190 the owner answers the same id with another content as a duplicate", "PO5b", CALLER,
      "                    if recorded != digest { return conflict() }\n", "", group("provider-ops"), False),
     ("HB191 a caller's change goes to the owner as a plain settings_commit", "PO8a", CLIENT,
      '        let requestType = change.requestDigest == nil ? "settings_commit" : "settings_commit_caller"\n',
