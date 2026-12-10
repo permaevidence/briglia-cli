@@ -9,11 +9,20 @@ import Crypto
 enum ProviderWireProtocol: String, Codable { case chatCompletions, responses }
 
 enum ResponsesFailure: Error, LocalizedError {
-    case malformed(String), unsupported(String), incomplete(String), failed(String)
+    case malformed(String), unsupported(String), incomplete(Incomplete), failed(String)
     case overflow, disconnected, http(Int, TimeInterval?)
-    /// Where an `incomplete` reason's partial answer (cut at 2,000
-    /// characters) begins.
-    static let partialAnswerMarker = " — partial, uncompleted answer: "
+
+    /// An incomplete round: the provider's reason and, apart from it, the
+    /// start of the partial answer (escaped, cut at 2,000 characters; empty
+    /// when there was none). Its text is the reason, then the partial answer.
+    struct Incomplete: Equatable, CustomStringConvertible {
+        var reason: String
+        var partial = ""
+        var description: String {
+            partial.isEmpty ? reason : reason + " — partial, uncompleted answer: " + partial
+        }
+    }
+
     var errorDescription: String? {
         switch self {
         case .malformed(let reason): return "Invalid Responses payload: \(reason)"
@@ -149,8 +158,8 @@ enum ResponsesRoundDecoder {
                 .filter { (part: [String: JSONValue]) -> Bool in part["type"]?.responsesString == "output_text" }
                 .compactMap { (part: [String: JSONValue]) -> String? in part["text"]?.responsesString }
             let partial: String = textParts.joined()
-            let suffix = partial.isEmpty ? "" : ResponsesFailure.partialAnswerMarker + MarkerNeutralizer.escape(String(partial.prefix(2000)))
-            throw ResponsesFailure.incomplete(reason + suffix)
+            throw ResponsesFailure.incomplete(.init(reason: reason,
+                partial: partial.isEmpty ? "" : MarkerNeutralizer.escape(String(partial.prefix(2000)))))
         }
         if status == "failed" {
             throw ResponsesFailure.failed(object["error"]?.responsesObject?["code"]?.responsesString ?? "provider failure")

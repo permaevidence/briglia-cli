@@ -68,7 +68,8 @@ enum CompactionSummaryPolicy {
     /// text, while decoding; Chat Completions reports a choice without text
     /// through `ChatReplyWithoutText`.
     static func rejection(for error: Error) -> Rejection? {
-        if case ResponsesFailure.incomplete(let detail) = error {
+        if case ResponsesFailure.incomplete(let incomplete) = error {
+            let detail = incomplete.description
             let reason = detail.components(separatedBy: " — ").first ?? detail
             return .truncated("incomplete: " + String(reason.prefix(80)))
         }

@@ -372,10 +372,14 @@ enum HostContractKeyRule {
         let incomplete = incompleteAnswer("HTTP 302 Found, see \(key)")
         // The key straddles the decoder's 2,000-character cut of a partial answer.
         let incompleteCut = incompleteAnswer(String(repeating: "x", count: 1990) + key)
+        // The same, the partial answer starting with a combining mark (it
+        // joins the space before it in the error text).
+        let incompleteMark = incompleteAnswer("\u{0301}" + String(repeating: "x", count: 1989) + key)
         server.handler = { request in
             if request.target.hasSuffix("/chat/completions") { return (200, long) }
             if request.target.hasSuffix("/responses") {
                 if request.body.contains("kr-incomplete-cut") { return (200, incompleteCut) }
+                if request.body.contains("kr-incomplete-mark") { return (200, incompleteMark) }
                 return request.body.contains("kr-incomplete") ? (200, incomplete) : (302, "")
             }
             return (404, "{}")
@@ -400,6 +404,11 @@ enum HostContractKeyRule {
         log.check("KR8e a partial answer cut inside an echoed key: no part of the key shows",
                   straddle["ok"] as? Bool == false && straddleReason.contains("max_output_tokens")
                     && !straddleReason.contains(String(key.prefix(8))), "\(straddle)")
+        let marked = await SetupAPICore.probe(["kind": "responses", "base_url": server.base + "/v1", "model": "kr-incomplete-mark", "api_key": key])
+        let markedReason = marked["reason"] as? String ?? ""
+        log.check("KR8f the same with a partial answer that starts with a combining mark: the reason only, no part of the key",
+                  marked["ok"] as? Bool == false && markedReason.contains("max_output_tokens")
+                    && !markedReason.contains(String(key.prefix(8))) && !markedReason.contains("xxxx"), "\(marked)")
         let local = await SetupAPICore.probe(["kind": "local", "base_url": server.base + "/v1?x=1", "model": "m"])
         log.check("KR8c the `local` probe normalizes its address as `server.save` does: a query is invalid_value",
                   (local["error"] as? [String: Any])?["code"] as? String == "invalid_value", "\(local)")

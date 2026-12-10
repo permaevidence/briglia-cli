@@ -34,11 +34,10 @@ extension Probes {
             // A partial answer is cut at 2,000 characters before it gets
             // here, so a key it echoes could survive the cut in part, where
             // no redaction recognizes it: a probe never shows the partial
-            // answer, only the reason.
-            if case ResponsesFailure.incomplete(let detail) = underlying,
-               let start = detail.range(of: ResponsesFailure.partialAnswerMarker) {
-                let reason = ResponsesFailure.incomplete(String(detail[..<start.lowerBound]))
-                return .failed(redacting(apiKey, in: reason.localizedDescription))
+            // answer, only the reason (carried apart from it).
+            if case ResponsesFailure.incomplete(let incomplete) = underlying {
+                let reasonOnly = ResponsesFailure.incomplete(.init(reason: incomplete.reason))
+                return .failed(redacting(apiKey, in: reasonOnly.localizedDescription))
             }
             // A failure's text can carry what the server sent (an error
             // code): never the key it was sent.
