@@ -27,6 +27,16 @@ sources unmodified, records the file it is about to touch in
 the file back with `git checkout`), verifies with `git` at the end that
 nothing is modified, and rebuilds the unmodified tree before it returns.
 
+The 0.2.78 release-verification breaks (HB200 on) are witnessed by other
+selftests too (`__release-signing-selftest`, `__multi-assistant-selftest
+--only upgrade|stage3`, `__update-notice-selftest --only service`), by the
+installer's own test (`scripts/installer_signature_test.py`) and by one
+smoke section (`scripts/smoke_section.py`): a witness command starting
+`py:` is a shell line run in the tree, with `{binary}` replaced by the
+freshly built binary's private-name link. Output lines are read without
+their leading spaces (those suites indent their marks). A break may change
+several places at once: its file is then a list of (file, old, new).
+
 Usage: python3 scripts/host_contract_break_test.py [--in-place | --keep-build DIR] [--only HB1,HB2] [--check-anchors] [--verbose]
 """
 import argparse
@@ -84,6 +94,18 @@ CALLER = "TelegramConcierge/Services/Settings/SettingsCallerRequests.swift"
 PENDING = "TelegramConcierge/Services/Settings/SettingsPendingStore.swift"
 CLIENT = "TelegramConcierge/CLI/Settings/SettingsClient.swift"
 PROVOPS = "TelegramConcierge/CLI/SetupAPIProviderOps.swift"
+RVERIFY = "TelegramConcierge/CLI/ReleaseVerify.swift"
+RSIGN = "TelegramConcierge/CLI/ReleaseSigning.swift"
+JOURNAL = "TelegramConcierge/CLI/UpgradeJournal.swift"
+COORD = "TelegramConcierge/CLI/UpgradeCoordinator.swift"
+NOTICE = "TelegramConcierge/Services/UpdateNoticeService.swift"
+INSTALLER = "scripts/get-briglia.sh"
+SIGNING = "__release-signing-selftest"
+MA_UPGRADE = "__multi-assistant-selftest --only upgrade"
+MA_STAGE3 = "__multi-assistant-selftest --only stage3"
+NOTICES = "__update-notice-selftest --only service"
+INSTALLER_E2E = "py:python3 scripts/installer_signature_test.py e2e"
+SMOKE_INTEGRATED = "py:python3 scripts/smoke_section.py {binary} integrated"
 LOGS = Path.home() / ".cache" / "briglia-break-logs" / "host_contract"
 
 
@@ -688,11 +710,91 @@ BREAKS = [
     ("HB199 the capabilities leave request ids out", "PO1a", PROVOPS,
      '        "request_id", "settings_result", "settings_cancel", "settings_pending",\n',
      '        "settings_result", "settings_cancel", "settings_pending",\n', group("provider-ops"), False),
+    # 0.2.78 B1 stage 2: the shared verifier, the trust floor's three-way
+    # read, the shared placement lock, and the installer's signed-only switch.
+    ("HB200 authentication returns a payload whose signature failed", "authenticateEnvelope alone refuses a bad", RVERIFY,
+     "        guard ed25519Verify(publicKey: key.publicKey, signature: signature, message: message) else {\n"
+     "            throw ReleaseVerifyError.badSignature\n        }\n",
+     "        _ = ed25519Verify(publicKey: key.publicKey, signature: signature, message: message)\n", SIGNING, False),
+    ("HB201 a trust record that cannot be opened reads as absent", "a file without read permission: unreadable", RVERIFY,
+     "            return code == ENOENT ? .absent : .unreadable(String(cString: strerror(code)))\n",
+     "            _ = code; return .absent\n", SIGNING, False),
+    ("HB202 a trust record that is not a regular file is read as data", "a FIFO in the file's place (never waited on): unreadable", RVERIFY,
+     '        guard (info.st_mode & S_IFMT) == S_IFREG else { return .unreadable("not a regular file") }\n', "", SIGNING, False),
+    ("HB203 a store replaces a trust record it cannot read", "a FIFO in the file's place (never waited on): unreadable", RVERIFY,
+     "            case .unreadable(let why):\n                throw UnreadableError(path: fileURL.path, reason: why)\n",
+     "            case .unreadable:\n                state = State(schema: Self.schemaVersion, domains: [:])\n", SIGNING, False),
+    ("HB204 the placement lock follows a link", "a link in the lock file's place is refused,", RVERIFY,
+     "        let fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)\n",
+     "        let fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)\n", SIGNING, False),
+    ("HB205 the placement lock gives up at once", "two upgrades at once: the one that fails", RVERIFY,
+     "            if Date() >= deadline {\n", "            if Date() >= deadline || true {\n", SIGNING, False),
+    ("HB206 an upgrade's staged and backup names are shared again", "two upgrades at once: the one that fails", UPGRADE,
+     "        let token = UUID().uuidString.prefix(8).lowercased()\n", '        let token = "fixed"\n', SIGNING, False),
+    ("HB207 the caller is not asked again once the lock is held", "an authority that ends while the upgrade waits for the lock:", UPGRADE,
+     "        // wait for it can outlast the authority that asked (a phone's request).\n        try proceed()\n",
+     "        // wait for it can outlast the authority that asked (a phone's request).\n", SIGNING, False),
+    ("HB208 the journal swap skips the check under the lock", "journal swap: the check runs once the lock is held,", JOURNAL,
+     "        if let refusal = underLock() { throw nothingMoved(refusal) }\n", "", SIGNING, False),
+    ("HB209 the journal swap goes ahead when the lock stays busy", "journal swap: the lock busy past the wait", JOURNAL,
+     "        do { placement = try UpgradeService.placementLock(in: installDir) } catch { throw nothingMoved(error.localizedDescription) }\n",
+     "        placement = (try? UpgradeService.placementLock(in: installDir)) ?? nil\n", SIGNING, False),
+    ("HB210 an installed bundle that cannot be read is journaled as absent", "journal swap: an installed bundle that cannot be read", JOURNAL,
+     '              old.bundleHash != "absent" || !fm.fileExists(atPath: bundle.path) else {\n', "              true else {\n", SIGNING, False),
+    ("HB211 the coordinator reads an unreadable trust floor as no floor", "barrier: an unreadable trust floor", COORD,
+     "            if let why = floor.unreadableReason { return UpgradeService.unreadableTrustMessage(why) }\n", "", MA_UPGRADE, False),
+    ("HB212 the coordinator does not check again under the lock", "barrier: a newer pair placed while the swap waits", COORD,
+     "                                                  underLock: publicationRefusal)\n",
+     "                                                  underLock: { nil })\n", MA_UPGRADE, False),
+    ("HB213 a cancel raised during the lock wait is not honoured under the lock",
+     "a cancel raised while the swap waits for the placement lock is honoured", COORD,
+     "                                                  underLock: publicationRefusal)\n",
+     '                                                  underLock: { let r = publicationRefusal(); return r?.hasPrefix("cancelled") == true ? nil : r })\n',
+     MA_STAGE3, False),
+    ("HB214 the update notice applies a manifest over an unreadable trust floor", "R4b", NOTICE,
+     "        if let why = trust.unreadableReason {\n"
+     '            let problem = String("the release-trust record cannot be read (\\(why)); this check was not applied".prefix(200))\n'
+     "            _ = try? UpdateNoticeStore.transaction(deps.paths, now: deps.now()) { setting, s in\n"
+     "                guard setting.enabled, setting.generation == generation else { return (false, ()) }\n"
+     "                s.lastCheckProblem = problem\n                return (true, ())\n            }\n            return\n        }\n",
+     "", NOTICES, False),
+    ("HB215 /upgrade accepts a release over an unreadable trust record (both refusals gone)",
+     "[integrated] upgrade: an unreadable release-trust record", [
+         (UPGRADE, "        if let why = trust.unreadable {\n            return .failed(unreadableTrustMessage(why))\n        }\n", ""),
+         (UPGRADE, "                } catch let unreadable as ReleaseTrustStore.UnreadableError {\n"
+                   "                    // The record became unreadable since it was read: not\n"
+                   "                    // known, so this release is not accepted either.\n"
+                   "                    return .failed(unreadableTrustMessage(unreadable.reason))\n", ""),
+     ], None, None, SMOKE_INTEGRATED, False),
+    ("HB216 the release fetches are not routed through the CLI's session", "the CLI routes release fetches through its own", RSIGN,
+     "extension BoundedHTTP: BoundedHTTPRouting {\n", "extension BoundedHTTP {\n", SIGNING, False),
+    ("HB217 BRIGLIA_SIGNED_ONLY=1 falls through to the TLS-only install", "signed-only without a working verifier:", INSTALLER,
+     '    if [ "${BRIGLIA_SIGNED_ONLY:-}" = "1" ]; then\n', '    if [ "${BRIGLIA_SIGNED_ONLY:-}" = "on" ]; then\n',
+     INSTALLER_E2E, True),
+    ("HB218 the installer places on macOS without the shared lock", "placement while another writer holds the shared lock:", INSTALLER,
+     '    elif [ "$OS" = "Darwin" ]; then\n        /usr/bin/lockf -k -s -w -t "$LOCK_WAIT" "$DEST_DIR/.briglia-install.lock" \\\n'
+     '            /bin/sh -c "$PLACE" sh "$TMP" "$DEST_DIR" "$BUNDLE_NAME" || PLACE_RC=$?\n',
+     '    elif [ "$OS" = "Darwin" ]; then\n        /bin/sh -c "$PLACE" sh "$TMP" "$DEST_DIR" "$BUNDLE_NAME" || PLACE_RC=$?\n',
+     INSTALLER_E2E, True),
+    ("HB219 the installer's probe takes a held lock for a filesystem without locks", "placement while another writer holds the shared lock:",
+     INSTALLER, '    if [ "$LOCK_PROBE" != 0 ] && [ "$LOCK_PROBE" != 75 ]; then\n', '    if [ "$LOCK_PROBE" != 0 ]; then\n',
+     INSTALLER_E2E, True),
 ]
 
 
 def run(cmd, cwd, timeout=None, env=None):
     return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env)
+
+
+def edits_of(entry):
+    """[(file, old, new), ...]: one edit, or the list a break gives in place of its file."""
+    _, _, rel, old, new, _, _ = entry
+    return list(rel) if isinstance(rel, list) else [(rel, old, new)]
+
+
+def unindented(output):
+    """The output with every line's leading spaces removed (indented suites)."""
+    return "\n".join(line.lstrip(" ") for line in output.splitlines())
 
 
 IN_PLACE = False
@@ -728,16 +830,23 @@ RESTORE_RECORD = ROOT / ".build" / "host-contract-break.restore"
 def sources_modified():
     r = subprocess.run(["git", "status", "--porcelain", "--", "TelegramConcierge", "BrigliaLink", "Package.swift", "Package.resolved"],
                        cwd=ROOT, capture_output=True, text=True)
-    return r.stdout.strip() if r.returncode == 0 else "git status failed"
+    # Breaks may change scripts too (the installer): tracked files there must
+    # be unmodified (Python's caches beside them do not count).
+    s = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no", "--", "scripts"],
+                       cwd=ROOT, capture_output=True, text=True)
+    if r.returncode != 0 or s.returncode != 0:
+        return "git status failed"
+    return (r.stdout + s.stdout).strip()
 
 
 def restore_leftover():
     """A file an earlier in-place run was killed on: put back from git."""
     if RESTORE_RECORD.exists():
-        rel = RESTORE_RECORD.read_text(encoding="utf-8").strip()
-        if rel:
-            subprocess.run(["git", "checkout", "--", rel], cwd=ROOT, capture_output=True)
-            print(f"· put back {rel} (left by an interrupted run)", flush=True)
+        for rel in RESTORE_RECORD.read_text(encoding="utf-8").split("\n"):
+            rel = rel.strip()
+            if rel:
+                subprocess.run(["git", "checkout", "--", rel], cwd=ROOT, capture_output=True)
+                print(f"· put back {rel} (left by an interrupted run)", flush=True)
         RESTORE_RECORD.unlink()
 
 
@@ -781,6 +890,11 @@ def selftest(binary, workdir, command, only=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("BRIGLIA_") and k != "HOSTS_ONLY"}
     env["XDG_CONFIG_HOME"] = str(Path(workdir) / "outer-config")
     env["XDG_DATA_HOME"] = str(Path(workdir) / "outer-data")
+    if command.startswith("py:"):
+        # A script witness, run in the tree (the repository in place, else
+        # the copy, which carries scripts/), given the private-name binary.
+        tree = ROOT if IN_PLACE else Path(workdir) / "tree"
+        return run(["/bin/sh", "-c", command[3:].replace("{binary}", str(binary))], tree, timeout=1800, env=env)
     return run([str(binary)] + command.split(), workdir, timeout=1800, env=env)
 
 
@@ -834,11 +948,13 @@ def main():
     assert len(labels) == len(set(labels)), "duplicate break labels"
     if args.check_anchors:
         bad = 0
-        for label, _, rel, old, new, _, _ in BREAKS:
-            n = (ROOT / rel).read_text(encoding="utf-8").count(old)
-            if n != 1 or old == new:
-                bad += 1
-                print(f"✖ {label}: anchor found {n} time(s)" + (" (no-op)" if old == new else ""))
+        for entry in BREAKS:
+            for rel, old, new in edits_of(entry):
+                n = (ROOT / rel).read_text(encoding="utf-8").count(old)
+                if n != 1 or old == new:
+                    bad += 1
+                    print(f"✖ {entry[0]}: anchor in {rel} found {n} time(s)" + (" (no-op)" if old == new else ""))
+                    break
         print(f"{len(BREAKS) - bad}/{len(BREAKS)} anchors unique")
         return 1 if bad else 0
     wanted = [b for b in BREAKS if MAC or not b[6]]
@@ -868,6 +984,7 @@ def main():
             shutil.copy2(ROOT / name, tree / name)
         copy_tree(ROOT / "TelegramConcierge", tree / "TelegramConcierge")
         copy_tree(ROOT / "BrigliaLink", tree / "BrigliaLink")
+        copy_tree(ROOT / "scripts", tree / "scripts")
         scratch = Path(args.keep_build) if args.keep_build else work / "build"
     failures = executed = 0
     kinds = {}
@@ -881,12 +998,16 @@ def main():
             if not ok:
                 print((r.stdout + r.stderr)[-3000:])
                 return 1
-        for label, check, rel, old, new, command, only in wanted:
+        for entry in wanted:
+            label, check, _, _, _, command, only = entry
+            edits = edits_of(entry)
+            rels = sorted({rel for rel, _, _ in edits})
             if IN_PLACE:
-                RESTORE_RECORD.write_text(rel, encoding="utf-8")
-            original = (tree / rel).read_text(encoding="utf-8")
+                RESTORE_RECORD.write_text("\n".join(rels), encoding="utf-8")
+            originals = {rel: (tree / rel).read_text(encoding="utf-8") for rel in rels}
             try:
-                mutate(tree, rel, old, new)   # inside the try: the finally puts the file back whatever happens next
+                for rel, old, new in edits:   # inside the try: the finally puts the files back whatever happens next
+                    mutate(tree, rel, old, new)
                 binary = private_binary(build(tree, scratch), work)
                 try:
                     r = selftest(binary, work, command, only)
@@ -896,7 +1017,7 @@ def main():
                     print(f"✖ {label}: the selftest hung (timeout)", flush=True)
                     continue
                 out = r.stdout + r.stderr
-                verdict = break_matcher.judge(out, r.returncode, check, preconditions)
+                verdict = break_matcher.judge(unindented(out), r.returncode, check, preconditions)
                 executed += 1
                 kinds[verdict] = kinds.get(verdict, 0) + 1
                 if verdict in ("assertion", "precondition"):
@@ -914,7 +1035,8 @@ def main():
                 executed += 1
                 print(f"✖ {label}: {str(e)[:1500]}", flush=True)
             finally:
-                (tree / rel).write_text(original, encoding="utf-8")
+                for rel, text in originals.items():
+                    (tree / rel).write_text(text, encoding="utf-8")
                 if IN_PLACE and RESTORE_RECORD.exists():
                     RESTORE_RECORD.unlink()
         break_matcher.report(executed, failures, kinds)
