@@ -11,6 +11,9 @@ enum ProviderWireProtocol: String, Codable { case chatCompletions, responses }
 enum ResponsesFailure: Error, LocalizedError {
     case malformed(String), unsupported(String), incomplete(String), failed(String)
     case overflow, disconnected, http(Int, TimeInterval?)
+    /// Where an `incomplete` reason's partial answer (cut at 2,000
+    /// characters) begins.
+    static let partialAnswerMarker = " — partial, uncompleted answer: "
     var errorDescription: String? {
         switch self {
         case .malformed(let reason): return "Invalid Responses payload: \(reason)"
@@ -146,7 +149,7 @@ enum ResponsesRoundDecoder {
                 .filter { (part: [String: JSONValue]) -> Bool in part["type"]?.responsesString == "output_text" }
                 .compactMap { (part: [String: JSONValue]) -> String? in part["text"]?.responsesString }
             let partial: String = textParts.joined()
-            let suffix = partial.isEmpty ? "" : " — partial, uncompleted answer: " + MarkerNeutralizer.escape(String(partial.prefix(2000)))
+            let suffix = partial.isEmpty ? "" : ResponsesFailure.partialAnswerMarker + MarkerNeutralizer.escape(String(partial.prefix(2000)))
             throw ResponsesFailure.incomplete(reason + suffix)
         }
         if status == "failed" {

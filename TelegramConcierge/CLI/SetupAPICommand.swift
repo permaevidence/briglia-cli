@@ -717,7 +717,15 @@ enum SetupAPICore {
     /// Selftest seam: replaces the network calls.
     nonisolated(unsafe) static var telegramChatProbeOverride: ((String, String) async -> TelegramChatProbe)?
 
+    /// A failure never repeats the token (Telegram's or the transport's
+    /// text can carry it back).
     static func telegramChatProbe(token: String, chatId: String) async -> TelegramChatProbe {
+        var out = await telegramChatProbeUnredacted(token: token, chatId: chatId)
+        out.failure = out.failure.map { Probes.redacting(token, in: $0) }
+        return out
+    }
+
+    private static func telegramChatProbeUnredacted(token: String, chatId: String) async -> TelegramChatProbe {
         if let telegramChatProbeOverride { return await telegramChatProbeOverride(token, chatId) }
         var out = TelegramChatProbe()
         switch TelegramPairing.parseChatId(chatId) {

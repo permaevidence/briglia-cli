@@ -27,11 +27,21 @@ extension Probes {
                 messages: [("user", "Reply OK.")])
             return nil
         } catch {
-            if case ResponsesFailure.http(let status, _) = ProviderImageRejection.unwrap(error), (300..<400).contains(status) {
+            let underlying = ProviderImageRejection.unwrap(error)
+            if case ResponsesFailure.http(let status, _) = underlying, (300..<400).contains(status) {
                 return .redirect(status)
             }
+            // A partial answer is cut at 2,000 characters before it gets
+            // here, so a key it echoes could survive the cut in part, where
+            // no redaction recognizes it: a probe never shows the partial
+            // answer, only the reason.
+            if case ResponsesFailure.incomplete(let detail) = underlying,
+               let start = detail.range(of: ResponsesFailure.partialAnswerMarker) {
+                let reason = ResponsesFailure.incomplete(String(detail[..<start.lowerBound]))
+                return .failed(redacting(apiKey, in: reason.localizedDescription))
+            }
             // A failure's text can carry what the server sent (an error
-            // code, a partial answer): never the key it was sent.
+            // code): never the key it was sent.
             return .failed(redacting(apiKey, in: error.localizedDescription))
         }
     }

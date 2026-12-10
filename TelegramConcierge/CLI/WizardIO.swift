@@ -298,7 +298,10 @@ enum Probes {
             // cut, never a failure (as before the key rule).
             let key = bearerKey(of: request)
             let (data, response) = try await KeyedHTTP.send(request, failOnOverflow: false)
-            return httpFailure(data: data, response: response, service: service, secret: key)
+            // An answer cut at the limit can end inside an echoed key, which
+            // no redaction recognizes in part: its excerpt is not shown.
+            return httpFailure(data: data, response: response, service: service, secret: key,
+                               cut: data.count >= KeyedHTTP.maxBodyBytes)
         } catch let refusal as KeyedHTTP.Refusal {
             return refusal.description
         } catch {
@@ -319,9 +322,11 @@ enum Probes {
 
     /// The whole body is redacted BEFORE its excerpt is cut, so a key that
     /// crosses the cut never shows in part.
-    private static func httpFailure(data: Data, response: URLResponse, service: String, secret: String?) -> String? {
+    private static func httpFailure(data: Data, response: URLResponse, service: String, secret: String?,
+                                    cut: Bool = false) -> String? {
         guard let http = response as? HTTPURLResponse else { return "no HTTP response" }
         guard http.statusCode == 200 else {
+            if cut { return "\(service) returned HTTP \(http.statusCode) — (an answer too long to show)" }
             let body = String(data: data, encoding: .utf8)
                 .map { redacting(secret, in: $0) }?
                 .trimmingCharacters(in: .whitespacesAndNewlines)

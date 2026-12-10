@@ -274,6 +274,8 @@ enum HostContractKeyRule {
             if request.target.hasSuffix("/models") { return (200, #"{"data":[{"id":"\#(echo)"},{"id":"prefix-\#(echo)"},{"id":"kr-clean"}]}"#) }
             // The key straddles the excerpt's 140-character cut.
             if request.body.contains("kr-cut") { return (401, String(repeating: "x", count: 130) + echo + " tail") }
+            // The key straddles the transport's 16 MiB cut, after blanks.
+            if request.body.contains("kr-limit") { return (401, String(repeating: " ", count: KeyedHTTP.maxBodyBytes - 10) + echo) }
             return (401, #"{"error":{"message":"bad key \#(echo) refused"}}"#)
         }
         let saved = HostContractProviderOps.setupAPI("apply", ["server": ["action": "save", "name": "KR echo", "base_url": server.base + "/v1",
@@ -297,6 +299,11 @@ enum HostContractKeyRule {
         log.check("KR7d an echoed key across the excerpt's 140-character cut: no part of it shows ([key] instead)",
                   cut?["ok"] as? Bool == false && !cutReason.contains(String(key.prefix(8))) && cutReason.contains("[key]"),
                   "\(String(describing: cut))")
+        let limit = HostContractProviderOps.setupAPI("probe", ["kind": "custom", "base_url": server.base + "/v1", "model": "kr-limit", "server_id": id])
+        let limitReason = limit?["reason"] as? String ?? ""
+        log.check("KR7g an error answer cut at the transport limit inside an echoed key: its status, no excerpt (no part of the key)",
+                  limit?["ok"] as? Bool == false && limitReason.contains("HTTP 401") && !limitReason.contains(String(key.prefix(8))),
+                  String(String(describing: limit).prefix(400)))
         // A short saved key (server.save takes any length) inside a longer name.
         guard let shortServer = try? FakeProviderServer() else { log.check("KR7e setup: a second loopback server", false); return }
         defer { shortServer.stop() }
@@ -318,9 +325,17 @@ enum HostContractKeyRule {
         guard let echoServer = try? FakeProviderServer() else { log.check("KR7f setup: a third loopback server", false); return }
         defer { echoServer.stop() }
         let token = "123456789:" + "krSyntheticTelegramToken0123456789"
-        // Each request's own credential is echoed back.
+        let chatToken = "123456789:" + "krchatSyntheticTelegramToken01234"
+        // Each request's own credential is echoed back (Telegram's getMe
+        // succeeds for the chat check, whose getChat then echoes it).
         echoServer.handler = { request in
-            (401, #"{"error":"refused \#(request.target.contains("/telegram/") ? token : echo)"}"#)
+            if request.target.contains("/getMe"), request.target.contains("krchat") {
+                return (200, #"{"ok":true,"result":{"username":"kr_bot"}}"#)
+            }
+            if request.target.contains("/getChat") {
+                return (400, #"{"ok":false,"description":"Bad Request: \#(request.target.contains("/telegram/") ? chatToken : echo) refused"}"#)
+            }
+            return (401, #"{"error":"refused \#(request.target.contains("/telegram/") ? token : echo)"}"#)
         }
         let devBase = ["BRIGLIA_DEV_PROBE_BASE": echoServer.base]
         var leaked: [String] = []
@@ -335,6 +350,12 @@ enum HostContractKeyRule {
         }
         log.check("KR7f the OpenAI, Serper, Jina and Telegram probes: an echoed credential says [key], never itself",
                   leaked.isEmpty && echoServer.requests.count == 4, "\(leaked) \(echoServer.requests.count)")
+        let chatCheck = HostContractProviderOps.setupAPI("probe", ["kind": "telegram_chat", "token": chatToken, "chat_id": "123456789"],
+                                                         environment: devBase)
+        let chatReason = chatCheck?["reason"] as? String ?? ""
+        log.check("KR7h the Telegram chat check: getChat's echoed token says [key] (the reason code kept)",
+                  chatCheck?["ok"] as? Bool == false && chatCheck?["reason_code"] as? String == "getchat_failed"
+                    && !chatReason.contains(chatToken) && chatReason.contains("[key]"), "\(String(describing: chatCheck))")
     }
 
     // MARK: KR8 long answers, Responses redirects, local addresses
@@ -345,10 +366,18 @@ enum HostContractKeyRule {
         let long = "{\"choices\":[{\"message\":{\"content\":\"" + String(repeating: "x", count: KeyedHTTP.maxBodyBytes + 1024) + "\"}}]}"
         // A 200 Responses answer cut short, whose partial text mentions a
         // redirect status and echoes the key.
-        let incomplete = #"{"id":"resp_kr8","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","id":"msg_kr8","role":"assistant","status":"incomplete","content":[{"type":"output_text","text":"HTTP 302 Found, see \#(key)"}]}]}"#
+        func incompleteAnswer(_ text: String) -> String {
+            #"{"id":"resp_kr8","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","id":"msg_kr8","role":"assistant","status":"incomplete","content":[{"type":"output_text","text":"\#(text)"}]}]}"#
+        }
+        let incomplete = incompleteAnswer("HTTP 302 Found, see \(key)")
+        // The key straddles the decoder's 2,000-character cut of a partial answer.
+        let incompleteCut = incompleteAnswer(String(repeating: "x", count: 1990) + key)
         server.handler = { request in
             if request.target.hasSuffix("/chat/completions") { return (200, long) }
-            if request.target.hasSuffix("/responses") { return request.body.contains("kr-incomplete") ? (200, incomplete) : (302, "") }
+            if request.target.hasSuffix("/responses") {
+                if request.body.contains("kr-incomplete-cut") { return (200, incompleteCut) }
+                return request.body.contains("kr-incomplete") ? (200, incomplete) : (302, "")
+            }
             return (404, "{}")
         }
         server.extraHeaders = { request in
@@ -363,9 +392,14 @@ enum HostContractKeyRule {
                     && !server.requests.contains { $0.target.contains("example.test") }, "\(responses)")
         let cutShort = await SetupAPICore.probe(["kind": "responses", "base_url": server.base + "/v1", "model": "kr-incomplete", "api_key": key])
         let cutReason = cutShort["reason"] as? String ?? ""
-        log.check("KR8d a Responses 200 answer cut short whose text says \"HTTP 302\": a plain failure (not insecure_redirect), key redacted",
-                  cutShort["ok"] as? Bool == false && cutShort["error"] == nil && cutReason.contains("incomplete")
-                    && !cutReason.contains(key) && cutReason.contains("[key]"), "\(cutShort)")
+        log.check("KR8d a Responses 200 answer cut short whose text says \"HTTP 302\": a plain failure (not insecure_redirect), its reason without the partial answer",
+                  cutShort["ok"] as? Bool == false && cutShort["error"] == nil && cutReason.contains("max_output_tokens")
+                    && !cutReason.contains(key) && !cutReason.contains("302"), "\(cutShort)")
+        let straddle = await SetupAPICore.probe(["kind": "responses", "base_url": server.base + "/v1", "model": "kr-incomplete-cut", "api_key": key])
+        let straddleReason = straddle["reason"] as? String ?? ""
+        log.check("KR8e a partial answer cut inside an echoed key: no part of the key shows",
+                  straddle["ok"] as? Bool == false && straddleReason.contains("max_output_tokens")
+                    && !straddleReason.contains(String(key.prefix(8))), "\(straddle)")
         let local = await SetupAPICore.probe(["kind": "local", "base_url": server.base + "/v1?x=1", "model": "m"])
         log.check("KR8c the `local` probe normalizes its address as `server.save` does: a query is invalid_value",
                   (local["error"] as? [String: Any])?["code"] as? String == "invalid_value", "\(local)")
