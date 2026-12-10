@@ -196,6 +196,16 @@ extension ProfileHarness {
               cp.status != 0 && cp.out.contains("unfinished"), cp.out)
         try? FileManager.default.removeItem(at: salvage)
 
+        // An unreadable trust floor (a directory where the record should
+        // be) is not known: the update is refused under the barrier.
+        let unreadableTrust = root.appendingPathComponent("trust-unreadable", isDirectory: true)
+        try? FileManager.default.createDirectory(at: unreadableTrust, withIntermediateDirectories: true)
+        let floorRun = runFrom(fx, ["upgrade", "--yes"], extra: ["BRIGLIA_TEST_UPGRADE_WAIT_SECONDS": "30",
+                                                                "BRIGLIA_RELEASE_TRUST_FILE": unreadableTrust.path])
+        check("barrier: an unreadable trust floor (not known) refuses the update; nothing installed",
+              floorRun.status != 0 && floorRun.out.contains("cannot be read") && installedMarker(fx) == "staged-124", floorRun.out)
+        try? FileManager.default.removeItem(at: unreadableTrust)
+
         // Coordinator killed after the swap: an assistant's monitor becomes
         // the recovery owner and rolls back (journal placed, barrier open).
         let killed = runFrom(fx, ["upgrade", "--yes"], extra: ["BRIGLIA_UPGRADE_KILL": "placed"])

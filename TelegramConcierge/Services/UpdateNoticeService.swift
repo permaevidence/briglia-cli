@@ -22,8 +22,9 @@ final class UpdateNoticeService {
         var policy: ReleasePolicy
         var platform: String?
         var fetch: () async throws -> ReleaseSigning.Manifest
-        /// Persisted anti-rollback sequence for this policy (read-only).
-        var trustFloor: () -> Int?
+        /// Persisted anti-rollback sequence for this policy (read-only,
+        /// three-way: an unreadable floor is not known).
+        var trustFloor: () -> ReleaseTrustStore.Floor
         var jitter: () -> TimeInterval
         var newClassId: () -> String
         var language: () -> String
@@ -179,7 +180,18 @@ final class UpdateNoticeService {
     func apply(_ manifest: ReleaseSigning.Manifest, generation: UInt64) {
         let env = self.env
         let trust = deps.trustFloor()
-        let floor = max(deps.installed, trust ?? 0)
+        // Not known: this manifest is not applied (no observation), and the
+        // check reports why.
+        if let why = trust.unreadableReason {
+            let problem = String("the release-trust record cannot be read (\(why)); this check was not applied".prefix(200))
+            _ = try? UpdateNoticeStore.transaction(deps.paths, now: deps.now()) { setting, s in
+                guard setting.enabled, setting.generation == generation else { return (false, ()) }
+                s.lastCheckProblem = problem
+                return (true, ())
+            }
+            return
+        }
+        let floor = max(deps.installed, trust.sequence ?? 0)
         let parsed = ReleaseSecurity.parse(payload: manifest.payload, sequence: manifest.sequence)
         let observation = UpdateNotice.Observation(
             domain: domain, sequence: manifest.sequence, version: manifest.version,

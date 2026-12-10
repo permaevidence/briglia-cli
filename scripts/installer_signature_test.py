@@ -21,8 +21,15 @@ verify path) and a JXA wrapper. This test runs the EXACT embedded bytes:
       check takes the disclosed TLS-only path.
   python3 scripts/installer_signature_test.py nondarwin-identity
       the non-Darwin branch of the installer is the pre-M6c text (Linux
-      behaviour unchanged).
+      behaviour unchanged), apart from the listed 0.2.78 additions (the
+      signed-only switch, the shared placement lock).
+  python3 scripts/installer_signature_test.py placement
+      (macOS or Linux) the installer's placement block alone: it waits for
+      the shared placement lock another process holds, gives up after
+      BRIGLIA_INSTALL_LOCK_WAIT without placing anything, places with a free
+      lock file, and leaves the lock file.
 """
+import fcntl
 import base64
 import hashlib
 import http.server
@@ -238,7 +245,8 @@ def cmd_e2e():
                                "expires": expires, "platforms": {"macos-arm64": {
                                    "url": f"{base}/download/v{version}/briglia-macos-arm64.tar.gz", "sha256": sha, "size": tgz.stat().st_size}}}).encode()
 
-        def attempt(label, mode="good", env_bytes=None, payload=None, unreadable=False, force_selfcheck_fail=False, python_shim=False):
+        def attempt(label, mode="good", env_bytes=None, payload=None, unreadable=False, force_selfcheck_fail=False, python_shim=False,
+                    extra_env=None, hold_lock=False):
             signed = sign_env(node, payload if payload is not None else manifest(), mode)
             script = INSTALLER.read_text()
             script = re.sub(r'BRIGLIA_RELEASE_PUBKEY_HEX="[0-9a-f]*" # STAMP-INSTALLER-KEY',
@@ -266,7 +274,17 @@ def cmd_e2e():
                 path = f"{shim}:{path}"
             env = {"PATH": path, "HOME": str(home), "SHELL": "/bin/zsh",
                    "BRIGLIA_RELEASE_BASE": base, "BRIGLIA_INSTALL_DIR": str(dest), "SSH_CONNECTION": "x"}
-            p = subprocess.run(["/bin/bash", str(sp)], env=env, capture_output=True, text=True, timeout=120)
+            env.update(extra_env or {})
+            held = None
+            if hold_lock:
+                dest.mkdir(parents=True, exist_ok=True)
+                held = open(dest / ".briglia-install.lock", "a")
+                fcntl.flock(held, fcntl.LOCK_EX)
+            try:
+                p = subprocess.run(["/bin/bash", str(sp)], env=env, capture_output=True, text=True, timeout=120)
+            finally:
+                if held:
+                    held.close()
             envp.chmod(0o644)
             return p, list(Quiet.log), dest
 
@@ -299,6 +317,28 @@ def cmd_e2e():
         check("failed capability check (JXA and python3 both unavailable): the disclosed TLS-only line, then the checksum path",
               p.returncode == 0 and "This Mac's built-in tools could not verify the release signature here" in p.stdout
               and "/latest/download/manifest.sig.json" not in log, p.stdout + p.stderr + str(log))
+        # BRIGLIA_SIGNED_ONLY=1: no TLS-only fallback.
+        p, log, dest = attempt("signed-only-no-verifier", force_selfcheck_fail=True, python_shim=True,
+                               extra_env={"BRIGLIA_SIGNED_ONLY": "1"})
+        check("signed-only without a working verifier: stops before any download or placement",
+              p.returncode != 0 and "BRIGLIA_SIGNED_ONLY=1" in p.stdout and not (dest / "briglia").exists()
+              and not [x for x in log if "briglia-macos-arm64.tar.gz" in x], p.stdout + p.stderr + str(log))
+        p, log, dest = attempt("signed-only-good", extra_env={"BRIGLIA_SIGNED_ONLY": "1"})
+        check("signed-only with a working verifier: installs through the signed path",
+              p.returncode == 0 and "✔ signed release metadata verified" in p.stdout and (dest / "briglia").exists(),
+              p.stdout + p.stderr)
+        p, log, dest = attempt("signed-only-badsig", mode="badsig", extra_env={"BRIGLIA_SIGNED_ONLY": "1"})
+        check("signed-only with a bad signature: aborts, installs nothing",
+              p.returncode != 0 and not (dest / "briglia").exists(), p.stdout + p.stderr)
+        # The shared placement lock.
+        p, log, dest = attempt("lock-held", hold_lock=True, extra_env={"BRIGLIA_INSTALL_LOCK_WAIT": "2"})
+        check("placement while another writer holds the shared lock: waits, then gives up, nothing placed",
+              p.returncode != 0 and "Another install is placing Briglia" in p.stdout and not (dest / "briglia").exists(),
+              p.stdout + p.stderr)
+        p, log, dest = attempt("lock-free")
+        lock_left = (dest / ".briglia-install.lock").exists()
+        check("a normal install takes the lock, places, and leaves the free lock file", p.returncode == 0 and lock_left
+              and (dest / "briglia").exists(), p.stdout + p.stderr)
         srv.shutdown()
 
 
@@ -315,7 +355,64 @@ def cmd_nondarwin_identity():
     check("the Linux TLS-only message is unchanged",
           'echo "⚠ This system lacks python3 or an Ed25519-capable openssl, so the release"' in new)
     tail_old = old[old.index('tar -xzf "$TMP/$TARBALL" -C "$TMP"'):]
-    check("everything after the download is unchanged", new.endswith(tail_old))
+    # The listed 0.2.78 change after the download: the placement under the
+    # shared lock, between markers; its root (sudo) branch is the old text.
+    block = re.search(r"# >>> placement\n.*?# <<< placement\n", new, re.S)
+    old_place = ('$SUDO install -m 755 "$TMP/briglia" "$DEST_DIR/briglia"\n'
+                 '$SUDO rm -rf "${DEST_DIR:?}/$BUNDLE_NAME"\n'
+                 '$SUDO cp -R "$TMP/$BUNDLE_NAME" "$DEST_DIR/$BUNDLE_NAME"\n')
+    normalized = new[:block.start()] + old_place + new[block.end():] if block else new
+    check("everything after the download is unchanged, apart from the marked placement block",
+          block is not None and normalized.endswith(tail_old)
+          and "    " + old_place.replace("\n", "\n    ").rstrip(" ") in block.group(0))
+    signed_only = re.search(r'\nelse\n    if \[ "\$\{BRIGLIA_SIGNED_ONLY:-\}" = "1" \]; then\n.*?\n        exit 1\n    fi\n', new, re.S)
+    check("the signed-only stop is the first thing the TLS-only branch does", signed_only is not None)
+
+
+def cmd_placement():
+    """The placement block alone, as the installer runs it (bash, set -euo
+    pipefail), against a temp install folder."""
+    text = INSTALLER.read_text()
+    block = re.search(r"# >>> placement\n.*?# <<< placement\n", text, re.S).group(0)
+    osname = subprocess.run(["uname", "-s"], capture_output=True, text=True).stdout.strip()
+    if osname != "Darwin" and not shutil.which("flock"):
+        print("  · no flock here: the unlocked fallback is the placement")
+    with tempfile.TemporaryDirectory() as d:
+        D = Path(d)
+        src, dest = D / "tmp", D / "bin"
+        bundle = "briglia-cli_briglia.bundle" if osname == "Darwin" else "briglia-cli_briglia.resources"
+        (src / bundle).mkdir(parents=True)
+        (src / bundle / "res.txt").write_text("r")
+        (src / "briglia").write_text("#!/bin/sh\nexit 0\n")
+        dest.mkdir()
+        script = (f'set -euo pipefail\nOS="{osname}"\nSUDO=""\nTMP="{src}"\nDEST_DIR="{dest}"\nBUNDLE_NAME="{bundle}"\n'
+                  + block + 'echo PLACED\n')
+        def run(wait, hold):
+            held = None
+            if hold:
+                held = open(dest / ".briglia-install.lock", "a")
+                fcntl.flock(held, fcntl.LOCK_EX)
+            try:
+                return subprocess.run(["/bin/bash", "-c", script], env={**os.environ, "BRIGLIA_INSTALL_LOCK_WAIT": str(wait)},
+                                      capture_output=True, text=True, timeout=60)
+            finally:
+                if held:
+                    held.close()
+        p = run(1, hold=True)
+        locked = osname == "Darwin" or bool(shutil.which("flock"))
+        if locked:
+            check("held by another process: gives up after the wait, nothing placed",
+                  p.returncode != 0 and "Another install is placing Briglia" in p.stdout and not (dest / "briglia").exists(),
+                  p.stdout + p.stderr)
+        p = run(1, hold=False)
+        check("free: places the binary and the bundle", p.returncode == 0 and "PLACED" in p.stdout
+              and (dest / "briglia").exists() and (dest / bundle / "res.txt").exists(), p.stdout + p.stderr)
+        if locked:
+            check("the free lock file stays, and nothing else is left beside the placed files",
+                  sorted(x.name for x in dest.iterdir()) == sorted([".briglia-install.lock", "briglia", bundle]))
+        p = run(1, hold=False)
+        check("again with the lock file already there: places (a free lock file is harmless)", p.returncode == 0 and "PLACED" in p.stdout,
+              p.stdout + p.stderr)
 
 
 def main():
@@ -333,6 +430,8 @@ def main():
         cmd_e2e()
     elif cmd == "nondarwin-identity":
         cmd_nondarwin_identity()
+    elif cmd == "placement":
+        cmd_placement()
     else:
         sys.exit(__doc__)
     print(f"{COUNT[0] - len(FAILS)}/{COUNT[0]} passed")

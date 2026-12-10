@@ -109,6 +109,8 @@ extension UpdateNoticeSelftest {
         var now = UpdateNoticeSelftest.t0
         var onFetch: (() -> Void)? = nil
         var trust: Int? = nil
+        /// Set: the trust file exists but cannot be read.
+        var trustUnreadable: String? = nil
     }
 
     static func verifiedManifest(_ seq: Int, security: Any? = nil) -> ReleaseSigning.Manifest {
@@ -132,7 +134,10 @@ extension UpdateNoticeSelftest {
                 if let e = net.fail { throw e }
                 return net.manifests.removeFirst()
             },
-            trustFloor: { net.trust }, jitter: { 0 }, newClassId: { UUID().uuidString }, language: { "en" },
+            trustFloor: { () -> ReleaseTrustStore.Floor in
+                if let why = net.trustUnreadable { return .unreadable(why) }
+                return net.trust.map { .value($0) } ?? .absent
+            }, jitter: { 0 }, newClassId: { UUID().uuidString }, language: { "en" },
             isIdle: { net.idle },
             destination: { .init(channelKind: "telegram", chatId: "1", channelGeneration: 0) },
             channelGeneration: { _ in 0 },
@@ -232,6 +237,15 @@ extension UpdateNoticeSelftest {
         svc.apply(verifiedManifest(137), generation: 0)
         let after = UpdateNoticeStore.snapshot(p).1?.domain(svc.domain)
         t.check("R4 137 (at the floor) → newer observation, flags cleared", after?.observed?.sequence == 137 && after?.lowerSince == nil)
+        net.trustUnreadable = "Permission denied"
+        svc.apply(verifiedManifest(140), generation: 0)
+        let unread = UpdateNoticeStore.snapshot(p).1
+        t.check("R4b an unreadable trust floor (not known) → the manifest is not applied: no observation, the problem reported",
+                unread?.domain(svc.domain)?.observed?.sequence == 137
+                  && unread?.lastCheckProblem?.contains("cannot be read") == true, "\(String(describing: unread?.lastCheckProblem))")
+        net.trustUnreadable = nil
+        svc.apply(verifiedManifest(140), generation: 0)
+        t.check("R4b …readable again → applied", UpdateNoticeStore.snapshot(p).1?.domain(svc.domain)?.observed?.sequence == 140)
     }
 
     @MainActor

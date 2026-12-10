@@ -122,6 +122,32 @@ struct ReleaseSigningSelftest: ParsableCommand {
             check("manifest fields authenticated", false)
         }
 
+        // The shared verifier's two steps: authentication returns exactly
+        // the signed payload bytes; validation of those bytes is separate.
+        do {
+            let payload = try ReleaseSigning.authenticateEnvelope(goodEnvelope, policy: policy)
+            let validated = try ReleaseSigning.validateManifest(payload, policy: policy)
+            check("authenticateEnvelope returns the signed payload bytes; validating them gives the same manifest",
+                  payload == goodManifest && validated.sequence == 59 && validated.payload == payload)
+        } catch { check("authenticateEnvelope returns the signed payload bytes; validating them gives the same manifest", false, "\(error)") }
+        do {
+            _ = try ReleaseSigning.authenticateEnvelope(signer.envelope(manifest: goodManifest, tamperSignature: true), policy: policy)
+            check("authenticateEnvelope alone refuses a bad signature", false, "unexpectedly authenticated")
+        } catch let error as ReleaseVerifyError {
+            if case .badSignature = error { check("authenticateEnvelope alone refuses a bad signature", true) }
+            else { check("authenticateEnvelope alone refuses a bad signature", false, "\(error)") }
+        } catch { check("authenticateEnvelope alone refuses a bad signature", false, "\(error)") }
+        do {
+            let schema2 = Self.manifestJSON(schema: 2)
+            let payload = try ReleaseSigning.authenticateEnvelope(signer.envelope(manifest: schema2), policy: policy)
+            var refused = false
+            do { _ = try ReleaseSigning.validateManifest(payload, policy: policy) } catch { refused = true }
+            check("an authentic payload that is not a schema-1 manifest: authenticated, then refused by validation",
+                  payload == schema2 && refused)
+        } catch { check("an authentic payload that is not a schema-1 manifest: authenticated, then refused by validation", false, "\(error)") }
+        check("the CLI routes release fetches through its own session (BoundedHTTPRouting is declared)",
+              (BoundedHTTP.self as Any.Type) as? BoundedHTTPRouting.Type != nil)
+
         do {
             let empty = ReleasePolicy(keys: [], channel: "briglia-cli",
                                       artifactURLPrefix: policy.artifactURLPrefix)
@@ -442,6 +468,48 @@ struct ReleaseSigningSelftest: ParsableCommand {
             check("blocked store merged correctly", ReleaseTrustStore.load(domain: prod).sequence == 99)
         }
 
+        // Three-way read: a file that exists but cannot be read is NOT
+        // KNOWN (never absent), and a store refuses to replace it.
+        do {
+            let saved = try Data(contentsOf: trustFile)
+            func unreadableCase(_ label: String, _ make: () -> Bool) {
+                try? fm.removeItem(at: trustFile)
+                guard make() else { check("\(label): setup", false); return }
+                let read = ReleaseTrustStore.load(domain: prod)
+                let lockless = ReleaseTrustStore.floor(at: trustFile, for: prod)
+                var refusedAsUnreadable = false
+                do { _ = try ReleaseTrustStore.store(500, domain: prod) } catch { refusedAsUnreadable = error is ReleaseTrustStore.UnreadableError }
+                check("\(label): unreadable (not absent, not corrupt), with and without the lock; a store refuses and leaves it",
+                      read.sequence == nil && !read.corrupt && read.unreadable != nil && lockless.unreadableReason != nil
+                        && refusedAsUnreadable && fm.fileExists(atPath: trustFile.path)
+                        && ReleaseTrustStore.floor(at: trustFile, for: prod).unreadableReason != nil,
+                      "\(read) \(lockless) \(refusedAsUnreadable)")
+            }
+            unreadableCase("a directory in the file's place") {
+                (try? fm.createDirectory(at: trustFile, withIntermediateDirectories: false)) != nil
+            }
+            unreadableCase("a FIFO in the file's place (never waited on)") { mkfifo(trustFile.path, 0o600) == 0 }
+            if getuid() != 0 {
+                unreadableCase("a file without read permission") {
+                    fm.createFile(atPath: trustFile.path, contents: saved) && chmod(trustFile.path, 0o000) == 0
+                }
+                _ = chmod(trustFile.path, 0o600)
+            } else {
+                print("  · running as root: the permission case is not checkable here (the directory and FIFO cases are)")
+            }
+            try? fm.removeItem(at: trustFile)
+            try saved.write(to: trustFile)
+            check("readable again: the floor reads back", ReleaseTrustStore.load(domain: prod).sequence == 99
+                  && ReleaseTrustStore.floor(at: trustFile, for: prod) == .value(99))
+            check("the lockless read of an absent file is absent and creates nothing",
+                  ReleaseTrustStore.floor(at: work.appendingPathComponent("nowhere/release_trust.json"), for: prod) == .absent
+                  && !fm.fileExists(atPath: work.appendingPathComponent("nowhere").path))
+        }
+
+        // ------------------------------------------------------------------
+        print("— install placement lock (shared with the installer script) —")
+        try Self.runPlacementLockChecks(work: work, check: check)
+
         // ------------------------------------------------------------------
         print("— bounded HTTP (local server) —")
         try Self.runBoundedHTTPChecks(work: work, check: check)
@@ -561,6 +629,77 @@ struct ReleaseSigningSelftest: ParsableCommand {
         }
         json += "}"
         return Data(json.utf8)
+    }
+
+    // MARK: - the shared install placement lock
+
+    /// Swift and the installer script's lock utility (`lockf` on macOS,
+    /// util-linux `flock` on Linux, run as the script runs them) exclude
+    /// each other; a free lock file is harmless; a link is never followed.
+    static func runPlacementLockChecks(work: URL, check: (String, Bool, String) -> Void) throws {
+        let fm = FileManager.default
+        let dir = work.appendingPathComponent("bin-lock")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let lockPath = dir.appendingPathComponent(InstallPlacementLock.fileName).path
+        #if os(macOS)
+        let utility = ["/usr/bin/lockf", "-k", "-s", "-t"]
+        let holdCommand = ["/bin/sleep", "3"]
+        #else
+        guard fm.isExecutableFile(atPath: "/usr/bin/flock") else {
+            print("  · no util-linux flock here: the shell side is not checkable")
+            return
+        }
+        let utility = ["/usr/bin/flock", "-E", "75", "-w"]
+        let holdCommand = ["/bin/sleep", "3"]
+        #endif
+        func utilityRun(wait: Int, _ command: [String]) -> Process {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: utility[0])
+            p.arguments = Array(utility.dropFirst()) + ["\(wait)", lockPath] + command
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            return p
+        }
+        func shellTry(wait: Int) -> Int32 {
+            let p = utilityRun(wait: wait, ["/usr/bin/true"])
+            guard (try? p.run()) != nil else { return -1 }
+            p.waitUntilExit()
+            return p.terminationStatus
+        }
+        guard let held = try InstallPlacementLock.acquire(in: dir, timeout: 1) else {
+            check("Swift takes a free placement lock", false, ""); return
+        }
+        check("Swift takes a free placement lock", true, "")
+        check("while Swift holds it, the script's lock utility waits, then gives up (75) without running its command",
+              shellTry(wait: 1) == 75, "")
+        held.release()
+        check("released: the utility takes it at once", shellTry(wait: 0) == 0, "")
+        let holder = utilityRun(wait: 5, holdCommand)
+        try holder.run()
+        var holding = false
+        for _ in 0..<40 where !holding {
+            holding = shellTry(wait: 0) == 75
+            if !holding { usleep(50_000) }
+        }
+        let busy = try InstallPlacementLock.acquire(in: dir, timeout: 0.5)
+        check("while the utility holds it, Swift waits, then gives up (nil)", holding && busy == nil, "holding=\(holding)")
+        holder.waitUntilExit()
+        let after = try InstallPlacementLock.acquire(in: dir, timeout: 5)
+        check("after the utility's command ends, Swift takes it", after != nil, "")
+        after?.release()
+        let names = (try? fm.contentsOfDirectory(atPath: dir.path)) ?? []
+        check("a free lock file stays, and is the only thing left", names == [InstallPlacementLock.fileName], "\(names)")
+        let again = try InstallPlacementLock.acquire(in: dir, timeout: 0)
+        check("a free lock file left by an earlier writer is harmless (taken at once)", again != nil, "")
+        again?.release()
+        // Never through a link: the target is neither created nor locked.
+        try fm.removeItem(atPath: lockPath)
+        let target = work.appendingPathComponent("lock-link-target")
+        try fm.createSymbolicLink(atPath: lockPath, withDestinationPath: target.path)
+        var linkRefused = false
+        do { _ = try InstallPlacementLock.acquire(in: dir, timeout: 0) } catch { linkRefused = true }
+        check("a link in the lock file's place is refused, its target never created",
+              linkRefused && !fm.fileExists(atPath: target.path), "")
     }
 
     // MARK: - bounded HTTP against a local python server

@@ -114,6 +114,33 @@ enum UpgradeService {
 
     static var installDir: URL { executableURL.deletingLastPathComponent() }
 
+    /// How long a placement waits for the shared install lock
+    /// (`InstallPlacementLock`), which other writers hold for seconds.
+    static let placementLockWait: TimeInterval = 60
+
+    static func unreadableTrustMessage(_ why: String) -> String {
+        "this computer's release-trust record (\(ReleaseTrustStore.fileURL.path)) cannot be read (\(why)) — no new release is accepted until it can be read"
+    }
+
+    static func placementBusyMessage(_ dir: URL) -> String {
+        "another install is placing Briglia in \(dir.path) right now — nothing was changed; try again in a minute"
+    }
+
+    /// The shared placement lock for `dir` (released by the caller), or nil
+    /// where its filesystem has no flock: no writer can lock there, and the
+    /// placement goes ahead unlocked, as before. Throws when another writer
+    /// holds the lock past `timeout`, or the lock file cannot be opened.
+    static func placementLock(in dir: URL, timeout: TimeInterval = placementLockWait) throws -> InstallPlacementLock? {
+        do {
+            guard let lock = try InstallPlacementLock.acquire(in: dir, timeout: timeout) else {
+                throw UpgradeError(message: placementBusyMessage(dir))
+            }
+            return lock
+        } catch let failure as InstallPlacementLock.Failure where failure.lockingUnsupported {
+            return nil
+        }
+    }
+
     static func installDirWritable() -> Bool {
         FileManager.default.isWritableFile(atPath: installDir.path)
     }
@@ -144,6 +171,11 @@ enum UpgradeService {
         // artifact location): a staging or mock channel's sequence is never
         // production's floor, and vice versa.
         let trust = ReleaseTrustStore.load(domain: policy.trustDomain)
+        // Not known (the file exists but cannot be read): no new release
+        // metadata is accepted against it, and nothing is written over it.
+        if let why = trust.unreadable {
+            return .failed(unreadableTrustMessage(why))
+        }
         if trust.corrupt {
             warn("⚠ the local release-trust state file is corrupt or in an unrecognized format — rebuilt from this binary's embedded sequence floor (\(adaCLIReleaseSequence))")
         }
@@ -396,6 +428,10 @@ enum UpgradeService {
             try? fm.removeItem(at: stagedBinary)
             try? fm.removeItem(at: stagedBundle)
         }
+        // The shared placement lock (the Mac app's install and the installer
+        // script take it too), held around the renames below only.
+        let placement = try placementLock(in: dir)
+        defer { placement?.release() }
 
         // Track every mutation individually: rollback must first REMOVE any
         // newly placed component (an exists-check can't tell "old still

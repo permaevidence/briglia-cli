@@ -25,7 +25,7 @@ enum UpgradeCoordinator {
         var checkpointRoots: () -> [URL] = UpgradeCoordinator.registeredDataRoots
         /// The anti-rollback floor of the candidate's trust domain (re-read
         /// under the upgrade lock).
-        var trustFloor: () -> Int? = { ReleaseTrustStore.load(domain: ReleasePolicy.effective.trustDomain).sequence }
+        var trustFloor: () -> ReleaseTrustStore.Floor = { ReleaseTrustStore.cli.floor(for: ReleasePolicy.effective.trustDomain) }
         var installedSequence: (URL) -> Int? = { UpgradeBarrier.installedSequence(.live, executable: $0) }
         /// The names still waited for, after every poll (for `/status`).
         var onWaiting: ([String]) -> Void = { _ in }
@@ -272,7 +272,10 @@ enum UpgradeCoordinator {
                 return cancel("\(error)")
             }
         }
-        if let refusal = trustRefusal(candidate: staged.sequence, floor: settings.trustFloor(),
+        // An unreadable floor is not known: nothing is installed against it.
+        let floor = settings.trustFloor()
+        if let why = floor.unreadableReason { return cancel(UpgradeService.unreadableTrustMessage(why)) }
+        if let refusal = trustRefusal(candidate: staged.sequence, floor: floor.sequence,
                                       installed: settings.installedSequence(settings.executable)) {
             return cancel(refusal)
         }

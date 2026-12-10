@@ -22,6 +22,12 @@
 #                               Telegram never needs a sudo password);
 #                               /usr/local/bin when running as root.
 #   BRIGLIA_RELEASE_BASE=…          alternate releases base (staging/testing)
+#   BRIGLIA_SIGNED_ONLY=1           install only a release whose signature this
+#                               machine verifies: no TLS-only fallback; without
+#                               a working verifier nothing is downloaded or
+#                               placed.
+#   BRIGLIA_INSTALL_LOCK_WAIT=60    seconds to wait for the shared placement
+#                               lock (another install placing Briglia now).
 #
 # scripts/get-briglia.sh in the repo is the source of truth; the release
 # workflow publishes it as the `install.sh` asset of every release.
@@ -638,6 +644,16 @@ PYEOF
     [ "$EXPECTED" = "$ACTUAL" ] || {
         echo "✖ checksum mismatch against the SIGNED manifest — aborting."; exit 1; }
 else
+    if [ "${BRIGLIA_SIGNED_ONLY:-}" = "1" ]; then
+        echo "✖ BRIGLIA_SIGNED_ONLY=1: this system cannot verify the release signature,"
+        echo "  so nothing was downloaded or installed."
+        if [ "$OS" = "Darwin" ]; then
+            echo "  (This Mac's built-in verifier did not pass its own check.)"
+        else
+            echo "  Install python3 and an OpenSSL with Ed25519 (OpenSSL 3), then run the installer again."
+        fi
+        exit 1
+    fi
     if [ -n "$BRIGLIA_RELEASE_PUBKEY_HEX" ] && [ "$OS" = "Darwin" ]; then
         echo "⚠ This Mac's built-in tools could not verify the release signature here; installing over HTTPS/TLS only."
     elif [ -n "$BRIGLIA_RELEASE_PUBKEY_HEX" ]; then
@@ -697,9 +713,50 @@ else
         exit 1
     fi
 fi
-$SUDO install -m 755 "$TMP/briglia" "$DEST_DIR/briglia"
-$SUDO rm -rf "${DEST_DIR:?}/$BUNDLE_NAME"
-$SUDO cp -R "$TMP/$BUNDLE_NAME" "$DEST_DIR/$BUNDLE_NAME"
+# >>> placement
+# The shared placement lock: .briglia-install.lock in the install folder,
+# with flock(2) semantics, the lock Briglia's own upgrade and the Mac app
+# take around their placement. Held only around the three steps below.
+# A folder only root can write (sudo) is placed unlocked, as is a folder
+# where the lock utility cannot lock (no util-linux flock, a filesystem
+# without locks): no writer can lock there.
+PLACE='install -m 755 "$1/briglia" "$2/briglia" && rm -rf "${2:?}/$3" && cp -R "$1/$3" "$2/$3"'
+LOCK_WAIT="${BRIGLIA_INSTALL_LOCK_WAIT:-60}"
+case "$LOCK_WAIT" in ''|*[!0-9]*) LOCK_WAIT=60 ;; esac
+PLACE_RC=0
+if [ -n "$SUDO" ]; then
+    $SUDO install -m 755 "$TMP/briglia" "$DEST_DIR/briglia"
+    $SUDO rm -rf "${DEST_DIR:?}/$BUNDLE_NAME"
+    $SUDO cp -R "$TMP/$BUNDLE_NAME" "$DEST_DIR/$BUNDLE_NAME"
+else
+    # Does the lock utility lock in this folder? Free (0) or held (75):
+    # yes. Anything else (no utility, an option it lacks, a filesystem
+    # without locks): place unlocked.
+    LOCK_PROBE=1
+    if [ "$OS" = "Darwin" ]; then
+        /usr/bin/lockf -k -s -t 0 "$DEST_DIR/.briglia-install.lock" /usr/bin/true 2>/dev/null && LOCK_PROBE=0 || LOCK_PROBE=$?
+    elif command -v flock >/dev/null 2>&1; then
+        flock -E 75 -w 0 "$DEST_DIR/.briglia-install.lock" true 2>/dev/null && LOCK_PROBE=0 || LOCK_PROBE=$?
+    fi
+    if [ "$LOCK_PROBE" != 0 ] && [ "$LOCK_PROBE" != 75 ]; then
+        /bin/sh -c "$PLACE" sh "$TMP" "$DEST_DIR" "$BUNDLE_NAME" || PLACE_RC=$?
+    elif [ "$OS" = "Darwin" ]; then
+        /usr/bin/lockf -k -s -t "$LOCK_WAIT" "$DEST_DIR/.briglia-install.lock" \
+            /bin/sh -c "$PLACE" sh "$TMP" "$DEST_DIR" "$BUNDLE_NAME" || PLACE_RC=$?
+    else
+        flock -E 75 -w "$LOCK_WAIT" "$DEST_DIR/.briglia-install.lock" \
+            /bin/sh -c "$PLACE" sh "$TMP" "$DEST_DIR" "$BUNDLE_NAME" || PLACE_RC=$?
+    fi
+fi
+case "$PLACE_RC" in
+    0) ;;
+    75) echo "✖ Another install is placing Briglia in $DEST_DIR right now — nothing was installed."
+        echo "  Try again in a minute."
+        exit 1 ;;
+    *)  echo "✖ Installing into $DEST_DIR failed (exit $PLACE_RC)."
+        exit 1 ;;
+esac
+# <<< placement
 
 echo "Installed: $DEST_DIR/briglia"
 "$DEST_DIR/briglia" --version

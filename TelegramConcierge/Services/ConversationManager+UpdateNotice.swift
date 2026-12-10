@@ -26,7 +26,7 @@ extension ConversationManager {
             policy: policy,
             platform: UpgradeService.platformKey,
             fetch: { try await UpgradeService.fetchVerifiedManifest(policy: policy) },
-            trustFloor: { SecurityStatus.readTrust(path: ReleaseTrustStore.fileURL.path, domain: policy.trustDomain).floor },
+            trustFloor: { ReleaseTrustStore.floor(at: ReleaseTrustStore.fileURL, for: policy.trustDomain) },
             jitter: { Double.random(in: -UpdateNotice.checkJitter...UpdateNotice.checkJitter) },
             newClassId: { String(format: "%016llx", UInt64.random(in: 1...UInt64.max)) },
             language: { MenuEnvironment.defaultLanguage() },

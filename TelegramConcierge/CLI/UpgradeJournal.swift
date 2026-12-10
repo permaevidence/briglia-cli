@@ -105,6 +105,12 @@ enum UpgradeJournal {
                                        bundleExisted: fm.fileExists(atPath: bundle.path))
         try UpgradeBarrier.writeJournal(j, paths)
         killPoint("prepared")
+        // The shared placement lock, after the upgrade lock the caller
+        // holds: around the renames and their verification only. Busy past
+        // the wait: nothing has moved yet (recovery cancels this update).
+        let placement: InstallPlacementLock?
+        do { placement = try UpgradeService.placementLock(in: installDir) } catch { throw Failure(error.localizedDescription) }
+        defer { placement?.release() }
         func step(_ name: String, _ body: () throws -> Void) throws {
             j.phase = .moving; j.nextStep = name
             try UpgradeBarrier.writeJournal(j, paths)
@@ -154,6 +160,13 @@ enum UpgradeJournal {
         let fm = FileManager.default
         let exe = URL(fileURLWithPath: j.executable), bundle = URL(fileURLWithPath: j.bundle)
         let backupBin = URL(fileURLWithPath: j.backupBinary), backupBundle = URL(fileURLWithPath: j.backupBundle)
+        // Renames back into place hold the shared placement lock too.
+        var placement: InstallPlacementLock?
+        if fm.fileExists(atPath: backupBin.path) || (j.bundleExisted && fm.fileExists(atPath: backupBundle.path)) {
+            do { placement = try UpgradeService.placementLock(in: exe.deletingLastPathComponent(),
+                                                              timeout: 2 * UpgradeService.placementLockWait) } catch { return false }
+        }
+        defer { placement?.release() }
         if fm.fileExists(atPath: backupBin.path) {
             try? fm.removeItem(at: exe)
             guard (try? fm.moveItem(at: backupBin, to: exe)) != nil else { return false }

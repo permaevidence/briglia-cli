@@ -74,7 +74,7 @@ struct UpdateCheckOnceCommand: AsyncParsableCommand {
             paths: .live, now: { clock ?? Date() }, installed: installed ?? adaCLIReleaseSequence,
             installedVersion: adaCLIVersion, policy: policy, platform: UpgradeService.platformKey,
             fetch: { try await UpgradeService.fetchVerifiedManifest(policy: policy) },
-            trustFloor: { SecurityStatus.readTrust(path: ReleaseTrustStore.fileURL.path, domain: policy.trustDomain).floor },
+            trustFloor: { ReleaseTrustStore.floor(at: ReleaseTrustStore.fileURL, for: policy.trustDomain) },
             jitter: { 0 }, newClassId: { String(format: "%016llx", UInt64.random(in: 1...UInt64.max)) },
             language: { "en" }, isIdle: { true },
             destination: { UpdateNotice.Destination(channelKind: "telegram", chatId: "1", channelGeneration: 0) },

@@ -2251,6 +2251,20 @@ def _section_integrated():
                 }, f)
             os.chmod(os.path.join(config_dir, "secrets.json"), 0o600)
 
+            # An unreadable release-trust record (a directory in its place)
+            # is not known: the check accepts no new release, nothing is
+            # installed (0.2.78).
+            trust_dir = os.path.join(home, "trust-unreadable")
+            os.makedirs(trust_dir, exist_ok=True)
+            refused = subprocess.run([os.path.join(install_dir, SMOKE_EXE), "upgrade", "--yes"],
+                                     env={**env, "BRIGLIA_RELEASE_TRUST_FILE": trust_dir},
+                                     stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+            check("upgrade: an unreadable release-trust record refuses the new release (nothing installed)",
+                  refused.returncode != 0 and "cannot be read" in refused.stdout + refused.stderr
+                  and "Downloading" not in refused.stdout,
+                  (refused.stdout + refused.stderr)[-800:])
+            shutil.rmtree(trust_dir, ignore_errors=True)
+
             proc = subprocess.Popen(
                 [os.path.join(install_dir, SMOKE_EXE)],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
