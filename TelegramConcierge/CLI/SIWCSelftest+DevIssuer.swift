@@ -103,5 +103,27 @@ extension SIWCSelftest {
         c.check("DI11 the development issuer's own token is revoked there",
                 !ownStones.isEmpty && ownConfirmed && server.requests.contains { $0.target.hasPrefix("/revoke") && $0.body.contains("synthetic-refresh-D11") },
                 "stones \(ownStones.count) confirmed \(ownConfirmed)")
+        // A record carried through a new registration: a production record
+        // whose registration was lost, then a sign-in under the development
+        // issuer with the same client: the old token moves to the cleanup
+        // list. Only the new token is sent there; the carried one is sent
+        // nowhere, and both are gone locally.
+        unsetenv(key)
+        let (carried, carriedPaths, _) = try await activeStore(root.appendingPathComponent("di12"), tokens: tokens("D12P"))
+        try FileManager.default.removeItem(at: carried.registrationsFile)
+        setenv(key, base, 1)
+        try await Self.signIn(carried, carriedPaths, clientId: "oaiappClientA", new: true, tokens: tokens("D12D"))
+        let carriedCleanup = (try carried.readTokens())?.record("oaiappClientA")?.cleanup ?? []
+        let mark = server.requests.count
+        let carriedStones = try await carried.retireAll()
+        var carriedConfirmed = true
+        for t in carriedStones { carriedConfirmed = await SIWCSignIn(store: carried).revokeAll(t, attempts: 1) && carriedConfirmed }
+        let sent = Array(server.requests.dropFirst(mark))
+        let carriedGone = (try carried.readTokens())?.records.allSatisfy { $0.tokens == nil && $0.cleanup == nil } ?? false
+        c.check("DI12 a token carried over from an earlier sign-in of another origin is never sent to the development issuer; the new token is revoked there; both gone locally",
+                carriedCleanup.contains("synthetic-refresh-D12P") && !carriedConfirmed && carriedGone
+                && sent.contains { $0.target.hasPrefix("/revoke") && $0.body.contains("synthetic-refresh-D12D") }
+                && !sent.contains { $0.body.contains("synthetic-refresh-D12P") || $0.target.contains("synthetic-refresh-D12P") },
+                "cleanup \(carriedCleanup.count) confirmed \(carriedConfirmed) gone \(carriedGone) sent \(sent.map(\.target))")
     }
 }

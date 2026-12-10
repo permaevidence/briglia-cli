@@ -248,17 +248,27 @@ struct SIWCSignIn {
     func revokeAll(_ tombstone: SIWCStore.Tombstone, attempts: Int = 3) async -> Bool {
         guard !tombstone.revoke.isEmpty else { return true }
         // A development issuer (the Mac app's lab) is sent only tokens known
-        // to be its own; anything else is not sent anywhere (not confirmed),
-        // and is deleted locally all the same. Release builds never have one.
-        if SIWCDevIssuer.state() != .unset, tombstone.issuer != SIWCEndpoint.issuer { return false }
+        // to be its own: the current tokens of a record bound to a
+        // registration made under it. Anything else (a record whose issuer is
+        // not known, a token carried over from an earlier sign-in) is sent
+        // nowhere and not confirmed; it is deleted locally all the same.
+        // Release builds never have a development issuer.
+        var send = Set(tombstone.revoke)
+        var withheld = false
+        if SIWCDevIssuer.state() != .unset {
+            guard tombstone.issuer == SIWCEndpoint.issuer else { return false }
+            send = Set(tombstone.issuerTokens).intersection(send)
+            withheld = send.count < Set(tombstone.revoke).count
+            if send.isEmpty { return false }
+        }
         var discovery: SIWCAuthClient.Discovery?
         for attempt in 0..<attempts {
             if let d = try? await auth.discovery() { discovery = d; break }
             try? await Task.sleep(nanoseconds: UInt64(1 << attempt) * 500_000_000)
         }
         guard let discovery else { return false }
-        var allConfirmed = true
-        for token in Set(tombstone.revoke) {
+        var allConfirmed = !withheld
+        for token in send {
             var confirmed = false
             for attempt in 0..<attempts {
                 if (try? await auth.revoke(token, clientId: tombstone.clientId, discovery: discovery)) == true { confirmed = true; break }
