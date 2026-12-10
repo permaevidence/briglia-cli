@@ -16,10 +16,11 @@ import Darwin
 /// token. Every `setup-api` call is a child process of this binary under the
 /// group's private roots; nothing reaches a network.
 enum HostContractProviderOps {
-    static func setupAPI(_ verb: String, _ object: [String: Any]? = nil, rawInput: String? = nil) -> [String: Any]? {
+    static func setupAPI(_ verb: String, _ object: [String: Any]? = nil, rawInput: String? = nil,
+                         environment extra: [String: String] = [:]) -> [String: Any]? {
         let input = rawInput ?? object.flatMap { try? JSONSerialization.data(withJSONObject: $0, options: [.sortedKeys]) }
             .map { String(decoding: $0, as: UTF8.self) }
-        let r = HostContractLab.run([HostContractLab.selfPath, "setup-api", verb], environment: HostContractLab.childEnvironment(),
+        let r = HostContractLab.run([HostContractLab.selfPath, "setup-api", verb], environment: HostContractLab.childEnvironment(extra),
                                     input: input, timeout: 120)
         return HostContractLab.lastJSONLine(r.output)
     }
@@ -311,6 +312,12 @@ enum HostContractProviderOps {
         }
         let sub = setupAPI("subscription", ["request_id": "po7-scope-05", "action": "status"])
         log.check("PO7b `request_id` on `subscription` is refused (invalid_value)", code(sub) == "invalid_value", "\(String(describing: sub))")
+        // A Sign in with ChatGPT action is dispatched only after the id
+        // check: a delayed retry can never cancel a newer sign-in.
+        let siwc = setupAPI("subscription", ["request_id": "po7-scope-06", "action": "siwc_cancel"])
+        log.check("PO7e `request_id` on a sign-in action (siwc_cancel) is refused (invalid_value) before it is dispatched",
+                  code(siwc) == "invalid_value" && ((siwc?["error"] as? [String: Any])?["message"] as? String ?? "").contains("request_id"),
+                  "\(String(describing: siwc))")
     }
 
     /// A change that does nothing, committed with a caller id: the owner
@@ -365,6 +372,15 @@ enum HostContractProviderOps {
         log.check("PO8e a lost reply where the record holds another digest for the id: the conflict, never the other request's success",
                   mismatch.code == SettingsCallerRequests.conflictCode, "\(mismatch.json)")
         OwnerSocket.transportForTesting = nil
+        // The reply rendered from the record: read again with its digest,
+        // and an explicit `uncertain` when it cannot be read.
+        let recorded = SetupAPICore.recordedCallerReply("po8-lost-0001", digest: change.requestDigest, duplicate: false)
+        let other = SetupAPICore.recordedCallerReply("po8-lost-0001", digest: "d-someone-else", duplicate: true)
+        let unread = SetupAPICore.recordedCallerReply("po8-gone-0001", digest: "d-gone", duplicate: true)
+        log.check("PO8f a record read back: its state with the same digest, the conflict with another, `uncertain` (never this retry's own fields) when unreadable",
+                  recorded["state"] as? String == "applied" && code(other) == SettingsCallerRequests.conflictCode
+                    && unread["state"] as? String == "uncertain" && unread["ok"] as? Bool == false && code(unread) == "uncertain"
+                    && unread["duplicate"] as? Bool == true, "\(recorded) \(other) \(unread)")
     }
 
     // MARK: PO9 a waiting change's digest and settlement survive history limits

@@ -189,9 +189,16 @@ final class BrowserSettingsWorkflow {
                 guard !effort.isEmpty else { throw Invalid(text: "Choose a reasoning effort.") }
                 provider["generation"] = try text("generation")
             } else {
-                if profile != .local { provider["api_key"] = try text("api_key", fallback: Self.key(profile)) }
+                // A custom endpoint's saved key and saved address come from
+                // ONE snapshot: a profile replaced meanwhile can never pair
+                // the old key with the new address.
+                let savedCustom = profile == .custom ? Self.savedCustomPair() : nil
+                Self.afterSavedPairReadForTesting?()
+                if profile != .local {
+                    provider["api_key"] = try text("api_key", fallback: profile == .custom ? savedCustom?.key : Self.key(profile))
+                }
                 if profile == .custom || profile == .local {
-                    let base = try text("base_url", fallback: ProviderProfiles.configuredEndpoint(profile))
+                    let base = try text("base_url", fallback: profile == .custom ? savedCustom?.base : ProviderProfiles.configuredEndpoint(profile))
                     guard let url = URL(string: base), ["https", "http"].contains(url.scheme), url.host != nil,
                           url.user == nil, url.password == nil, url.fragment == nil, url.query == nil else { throw Invalid(text: "Enter an HTTP(S) endpoint without credentials or a query.") }
                     provider["base_url"] = base
@@ -199,7 +206,7 @@ final class BrowserSettingsWorkflow {
                     // was saved for. A blank key field with another address
                     // reuses nothing; the key must be typed for it.
                     if profile == .custom, ((values["api_key"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                       ProviderServers.normalizeBase(base) != ProviderProfiles.configuredEndpoint(.custom).flatMap(ProviderServers.normalizeBase) {
+                       ProviderServers.normalizeBase(base) != savedCustom?.base.flatMap(ProviderServers.normalizeBase) {
                         throw Invalid(text: "Enter the API key for this address: the saved key is only sent to the address it was saved for.")
                     }
                 }
@@ -213,6 +220,18 @@ final class BrowserSettingsWorkflow {
         guard ["openai", "serper", "jina"].contains(section), Set(values.keys) == ["api_key"] else { throw Invalid(text: "Unknown settings section or fields.") }
         return [section: ["api_key": try text("api_key")]]
     }
+    /// The custom endpoint's saved key and address, read together from one
+    /// snapshot (each trimmed, empty as nil, as the separate reads were).
+    static func savedCustomPair() -> (key: String?, base: String?) {
+        let stored = KeychainHelper.loadSnapshot()
+        func value(_ name: String) -> String? {
+            let trimmed = stored[name]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (trimmed?.isEmpty ?? true) ? nil : trimmed
+        }
+        return (value(ProviderProfiles.customApiKeyKey), value(ProviderProfiles.customBaseURLKey))
+    }
+    /// Selftest seam: runs right after the saved pair is read.
+    nonisolated(unsafe) static var afterSavedPairReadForTesting: (() -> Void)?
     static func key(_ profile: ProviderProfiles.Profile) -> String? {
         let name: String
         switch profile {

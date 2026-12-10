@@ -272,6 +272,8 @@ enum HostContractKeyRule {
         let echo = key
         server.handler = { request in
             if request.target.hasSuffix("/models") { return (200, #"{"data":[{"id":"\#(echo)"},{"id":"prefix-\#(echo)"},{"id":"kr-clean"}]}"#) }
+            // The key straddles the excerpt's 140-character cut.
+            if request.body.contains("kr-cut") { return (401, String(repeating: "x", count: 130) + echo + " tail") }
             return (401, #"{"error":{"message":"bad key \#(echo) refused"}}"#)
         }
         let saved = HostContractProviderOps.setupAPI("apply", ["server": ["action": "save", "name": "KR echo", "base_url": server.base + "/v1",
@@ -290,6 +292,49 @@ enum HostContractKeyRule {
         let typed = HostContractProviderOps.setupAPI("probe", ["kind": "custom", "base_url": server.base + "/v1", "model": "m", "api_key": key])
         log.check("KR7c the same with a typed key: never echoed either",
                   !((typed?["reason"] as? String) ?? key).contains(key), "\(String(describing: typed))")
+        let cut = HostContractProviderOps.setupAPI("probe", ["kind": "custom", "base_url": server.base + "/v1", "model": "kr-cut", "server_id": id])
+        let cutReason = cut?["reason"] as? String ?? ""
+        log.check("KR7d an echoed key across the excerpt's 140-character cut: no part of it shows ([key] instead)",
+                  cut?["ok"] as? Bool == false && !cutReason.contains(String(key.prefix(8))) && cutReason.contains("[key]"),
+                  "\(String(describing: cut))")
+        // A short saved key (server.save takes any length) inside a longer name.
+        guard let shortServer = try? FakeProviderServer() else { log.check("KR7e setup: a second loopback server", false); return }
+        defer { shortServer.stop() }
+        let short = "kr7sk6"
+        shortServer.handler = { request in
+            request.target.hasSuffix("/models") ? (200, #"{"data":[{"id":"x-\#(short)-y"},{"id":"kr-clean"}]}"#) : (404, "{}")
+        }
+        let savedShort = HostContractProviderOps.setupAPI("apply", ["server": ["action": "save", "name": "KR short", "base_url": shortServer.base + "/v1",
+                                                                              "api_key": short, "model": "kr-clean"]])
+        let listedServers = (HostContractProviderOps.setupAPI("status")?["providers"] as? [String: Any])?["servers"] as? [[String: Any]] ?? []
+        guard savedShort?["ok"] as? Bool == true, let shortID = listedServers.first(where: { $0["name"] as? String == "KR short" })?["id"] as? String else {
+            log.check("KR7e setup: a saved server with a short key", false, "\(String(describing: savedShort))"); return
+        }
+        let shortListed = HostContractProviderOps.setupAPI("probe", ["kind": "models", "base_url": shortServer.base + "/v1", "server_id": shortID])
+        log.check("KR7e `models` with a short saved key: a longer name that contains it is dropped too",
+                  shortListed?["models"] as? [String] == ["kr-clean"], "\(String(describing: shortListed))")
+        // The OpenAI, Serper, Jina and Telegram probes (their dev stand-in
+        // address): an error body that echoes the credential.
+        guard let echoServer = try? FakeProviderServer() else { log.check("KR7f setup: a third loopback server", false); return }
+        defer { echoServer.stop() }
+        let token = "123456789:" + "krSyntheticTelegramToken0123456789"
+        // Each request's own credential is echoed back.
+        echoServer.handler = { request in
+            (401, #"{"error":"refused \#(request.target.contains("/telegram/") ? token : echo)"}"#)
+        }
+        let devBase = ["BRIGLIA_DEV_PROBE_BASE": echoServer.base]
+        var leaked: [String] = []
+        let requests: [[String: Any]] = [["kind": "openai", "api_key": key], ["kind": "serper", "api_key": key],
+                                         ["kind": "jina", "api_key": key], ["kind": "telegram", "token": token]]
+        for request in requests {
+            let r = HostContractProviderOps.setupAPI("probe", request, environment: devBase)
+            let reason = r?["reason"] as? String ?? ""
+            if r?["ok"] as? Bool != false || reason.contains(key) || reason.contains(token) || !reason.contains("[key]") {
+                leaked.append("\(request["kind"] as? String ?? "?"): \(String(describing: r))")
+            }
+        }
+        log.check("KR7f the OpenAI, Serper, Jina and Telegram probes: an echoed credential says [key], never itself",
+                  leaked.isEmpty && echoServer.requests.count == 4, "\(leaked) \(echoServer.requests.count)")
     }
 
     // MARK: KR8 long answers, Responses redirects, local addresses
@@ -298,12 +343,17 @@ enum HostContractKeyRule {
         guard let server = try? FakeProviderServer() else { log.check("KR8 setup: a loopback server", false); return }
         defer { server.stop() }
         let long = "{\"choices\":[{\"message\":{\"content\":\"" + String(repeating: "x", count: KeyedHTTP.maxBodyBytes + 1024) + "\"}}]}"
+        // A 200 Responses answer cut short, whose partial text mentions a
+        // redirect status and echoes the key.
+        let incomplete = #"{"id":"resp_kr8","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","id":"msg_kr8","role":"assistant","status":"incomplete","content":[{"type":"output_text","text":"HTTP 302 Found, see \#(key)"}]}]}"#
         server.handler = { request in
             if request.target.hasSuffix("/chat/completions") { return (200, long) }
-            if request.target.hasSuffix("/responses") { return (302, "") }
+            if request.target.hasSuffix("/responses") { return request.body.contains("kr-incomplete") ? (200, incomplete) : (302, "") }
             return (404, "{}")
         }
-        server.extraHeaders = { request in request.target.hasSuffix("/responses") ? "Location: https://example.test/v1/responses\r\n" : nil }
+        server.extraHeaders = { request in
+            request.target.hasSuffix("/responses") && !request.body.contains("kr-incomplete") ? "Location: https://example.test/v1/responses\r\n" : nil
+        }
         let big = await SetupAPICore.probe(["kind": "custom", "base_url": server.base + "/v1", "model": "m", "api_key": key])
         log.check("KR8a a keyed chat probe answered 200 with more than the listing limit is still a success (cut, not failed)",
                   big["ok"] as? Bool == true, "\(big)")
@@ -311,6 +361,11 @@ enum HostContractKeyRule {
         log.check("KR8b a Responses probe answered with a redirect: insecure_redirect (never followed, the key sent nowhere else)",
                   (responses["error"] as? [String: Any])?["code"] as? String == "insecure_redirect"
                     && !server.requests.contains { $0.target.contains("example.test") }, "\(responses)")
+        let cutShort = await SetupAPICore.probe(["kind": "responses", "base_url": server.base + "/v1", "model": "kr-incomplete", "api_key": key])
+        let cutReason = cutShort["reason"] as? String ?? ""
+        log.check("KR8d a Responses 200 answer cut short whose text says \"HTTP 302\": a plain failure (not insecure_redirect), key redacted",
+                  cutShort["ok"] as? Bool == false && cutShort["error"] == nil && cutReason.contains("incomplete")
+                    && !cutReason.contains(key) && cutReason.contains("[key]"), "\(cutShort)")
         let local = await SetupAPICore.probe(["kind": "local", "base_url": server.base + "/v1?x=1", "model": "m"])
         log.check("KR8c the `local` probe normalizes its address as `server.save` does: a query is invalid_value",
                   (local["error"] as? [String: Any])?["code"] as? String == "invalid_value", "\(local)")
@@ -346,6 +401,18 @@ enum HostContractKeyRule {
         let typed = await settings.handle("verify", body: body("https://other.example.test/v1", key: "sk-kr-typed-0123456789"), generation: g)
         log.check("KR9c another address with a typed key: probed with the typed key only",
                   typed.0 == 200 && probes.last?["api_key"] as? String == "sk-kr-typed-0123456789", "\(typed)")
+        // The profile replaced (new address, new key) right after the page
+        // read the saved pair: the old key must not go to the new address.
+        let before = probes.count
+        BrowserSettingsWorkflow.afterSavedPairReadForTesting = {
+            BrowserSettingsWorkflow.afterSavedPairReadForTesting = nil
+            try? KeychainHelper.saveBatch([ProviderProfiles.customBaseURLKey: "https://replaced.example.test/v1",
+                                           ProviderProfiles.customApiKeyKey: "sk-kr-replaced-0123456789"])
+        }
+        let raced = await settings.handle("verify", body: body("https://replaced.example.test/v1", key: nil), generation: g)
+        BrowserSettingsWorkflow.afterSavedPairReadForTesting = nil
+        log.check("KR9d the profile replaced while the page reads it: the key and address come from one snapshot (refused, nothing probed)",
+                  raced.0 == 400 && probes.count == before, "\(raced) \(probes.count - before)")
     }
 
     // MARK: KR10 the phone's code for a refusal

@@ -103,22 +103,10 @@ struct SetupAPI: AsyncParsableCommand {
             // touch the roots.
             if verb == "apply" || verb == "subscription" {
                 if let refusal = SetupAPICore.migrationRefusal() { respond(refusal) }
-                // Sign in with ChatGPT actions (SIWC plan §3.10): forwarded
-                // to a running owner, or this process waits as the owner. No
-                // replacement lock or lease is held while the human waits.
-                if verb == "subscription", let action = object["action"] as? String, SIWCSetupAPI.actions.contains(action) {
-                    respond(await SIWCSetupAPI.perform(object))
-                }
-                // KEYLESS_WEB_AND_LIVE_MENU plan B.6: the request is prepared
-                // here (validation, probes; nothing written) under the shared
-                // replacement lock, which is released BEFORE the change is
-                // committed by the one settings writer — forwarded to the
-                // running Briglia, or under a short instance lease when none
-                // runs. A route change while Briglia is busy answers
-                // `agent_busy`, or `state: "pending"` with `accept_pending`.
                 var request = object
                 // The caller's own request id (Mac app plan H11): validated
-                // here, checked against the record before anything is
+                // and scoped BEFORE anything is dispatched (a sign-in action
+                // included), checked against the record before anything is
                 // prepared, then carried by the change to the one settings
                 // owner, which admits it under its commit token.
                 var callerID: String?
@@ -145,6 +133,20 @@ struct SetupAPI: AsyncParsableCommand {
                     callerID = id
                     callerDigest = digest
                 }
+                // Sign in with ChatGPT actions (SIWC plan §3.10): forwarded
+                // to a running owner, or this process waits as the owner. No
+                // replacement lock or lease is held while the human waits.
+                // (A request id was refused above: `subscription` takes none.)
+                if verb == "subscription", let action = object["action"] as? String, SIWCSetupAPI.actions.contains(action) {
+                    respond(await SIWCSetupAPI.perform(object))
+                }
+                // KEYLESS_WEB_AND_LIVE_MENU plan B.6: the request is prepared
+                // here (validation, probes; nothing written) under the shared
+                // replacement lock, which is released BEFORE the change is
+                // committed by the one settings writer — forwarded to the
+                // running Briglia, or under a short instance lease when none
+                // runs. A route change while Briglia is busy answers
+                // `agent_busy`, or `state: "pending"` with `accept_pending`.
                 func tagged(_ reply: [String: Any]) -> [String: Any] {
                     guard let callerID else { return reply }
                     var out = reply
@@ -179,9 +181,10 @@ struct SetupAPI: AsyncParsableCommand {
                 if let callerID {
                     if result.code == SettingsCallerRequests.conflictCode { respond(SetupAPICore.callerConflictReply(callerID)) }
                     // A duplicate the owner detected, or an outcome read
-                    // back after a lost reply: rendered from the record.
-                    if result.duplicate || result.fromRecord, let known = SetupAPICore.recordedCallerOutcome(callerID) {
-                        respond(SetupAPICore.callerOutcomeReply(known, id: callerID, duplicate: result.duplicate))
+                    // back after a lost reply: rendered from the record,
+                    // never from this retry's own preparation.
+                    if result.duplicate || result.fromRecord {
+                        respond(SetupAPICore.recordedCallerReply(callerID, digest: callerDigest, duplicate: result.duplicate))
                     }
                 }
                 respond(tagged(SettingsClient.reply(result, prepared: prepared)))
@@ -555,23 +558,31 @@ enum SetupAPICore {
 
     /// A keyed probe's failure, typed when the key rule refused it, and
     /// never carrying the key back (a server can echo it in an error body).
-    /// A Responses probe is never followed through a redirect (its transport
-    /// refuses every one, as before): a redirect answer is
-    /// `insecure_redirect`, the key sent nowhere else.
-    static func keyedVerdict(_ failure: String?, key: String?, responses: Bool = false) -> [String: Any] {
+    /// The refusals are recognized by the prefix the rule's own text starts
+    /// with; text a server chose never starts a failure.
+    static func keyedVerdict(_ failure: String?, key: String?) -> [String: Any] {
         if let failure, failure.hasPrefix(KeyedHTTP.redirectRefusalPrefix) {
             return errorResponse(code: "insecure_redirect", message: KeyedHTTP.redirectRefusalMessage)
         }
         if let failure, failure.hasPrefix(KeyedHTTP.addressRefusalPrefix) {
             return errorResponse(code: "insecure_address", message: KeyedHTTP.addressRefusalMessage)
         }
-        if responses, let failure, let status = PhoneKeyReason.httpStatus(failure), (300..<400).contains(status) {
+        var payload = base(ok: failure == nil)
+        if let failure { payload["reason"] = Probes.redacting(key, in: failure) }
+        return payload
+    }
+
+    /// A Responses probe's verdict. It is never followed through a redirect
+    /// (its transport refuses every one, as before): an answer whose STATUS
+    /// is 3xx is `insecure_redirect`, the key sent nowhere else.
+    static func responsesVerdict(_ failure: Probes.ResponsesProbeFailure?, key: String) -> [String: Any] {
+        switch failure {
+        case nil: return keyedVerdict(nil, key: key)
+        case .redirect?:
             return errorResponse(code: "insecure_redirect",
                 message: "The server answered with a redirect. A Responses server is not followed through redirects, so the key was sent nowhere else; use the address it redirects to.")
+        case .refused(let text)?, .failed(let text)?: return keyedVerdict(text, key: key)
         }
-        var payload = base(ok: failure == nil)
-        if let failure { payload["reason"] = key.map { Probes.redacting($0, in: failure) } ?? failure }
-        return payload
     }
 
     /// A server's model list, without any name that carries the key the
@@ -580,7 +591,9 @@ enum SetupAPICore {
         switch result {
         case .success(let models):
             var payload = base(ok: true)
-            payload["models"] = models.filter { !PhoneKeys.carries($0, key) }
+            // Any name that contains the key, however short the key (the
+            // phone's own listing rule, `PhoneKeys.scrubbed`).
+            payload["models"] = models.filter { PhoneKeys.scrubbed($0, key) != nil }
             return payload
         case .failure(let why):
             switch why {
@@ -633,7 +646,7 @@ enum SetupAPICore {
                 let target = try keyedTarget(request, defaultBase: "https://api.openai.com/v1")
                 let model = try require("model")
                 guard let key = target.key else { throw APIError(code: "missing_field", message: "probe kind 'responses' needs 'api_key' (or a 'server_id' whose saved key is for this address)") }
-                return keyedVerdict(await Probes.responses(baseURL: target.base, apiKey: key, model: model), key: key, responses: true)
+                return responsesVerdict(await Probes.responsesProbe(baseURL: target.base, apiKey: key, model: model), key: key)
             case "models":
                 // A server's model list (H11 item 4), with its key when it
                 // needs one: the key rule first, names only.

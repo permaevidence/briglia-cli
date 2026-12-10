@@ -77,6 +77,20 @@ extension SetupAPICore {
         return known.digest == nil ? nil : known
     }
 
+    /// The reply for a change the record answers (an owner-detected
+    /// duplicate, an outcome read back after a lost reply): the record read
+    /// again, digest checked; when it cannot be read now, an explicit
+    /// `uncertain`, never this retry's own preparation.
+    static func recordedCallerReply(_ id: String, digest: String?, duplicate: Bool) -> [String: Any] {
+        guard let known = recordedCallerOutcome(id) else {
+            let unread = SettingsCallerRequests.Lookup(state: "uncertain",
+                message: "This change is recorded, but its outcome could not be read just now. Ask again with setup-api result.")
+            return callerOutcomeReply(unread, id: id, duplicate: duplicate)
+        }
+        if let digest, known.digest != digest { return callerConflictReply(id) }
+        return callerOutcomeReply(known, id: id, duplicate: duplicate)
+    }
+
     // MARK: setup-api result
 
     /// `setup-api result {"request_id"}`: what the durable record says about

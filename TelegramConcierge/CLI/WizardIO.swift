@@ -236,7 +236,7 @@ enum Probes {
         var request = URLRequest(url: URL(string: DevProbeOverride.url("https://api.openai.com/v1/models", dev: "/openai/v1/models"))!)
         request.timeoutInterval = 30
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        return await expectHTTP200(request, service: "OpenAI")
+        return await expectHTTP200(request, service: "OpenAI", secret: apiKey)
     }
 
     static func serper(apiKey: String) async -> String? {
@@ -246,7 +246,7 @@ enum Probes {
         request.setValue(apiKey, forHTTPHeaderField: "X-API-KEY")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try? JSONSerialization.data(withJSONObject: ["q": "ping", "num": 1])
-        return await expectHTTP200(request, service: "Serper")
+        return await expectHTTP200(request, service: "Serper", secret: apiKey)
     }
 
     /// `briglia doctor --online` without a Serper key: one fixed query
@@ -266,7 +266,7 @@ enum Probes {
         var request = URLRequest(url: URL(string: DevProbeOverride.url("https://r.jina.ai/https://example.com/", dev: "/jina/https://example.com/"))!)
         request.timeoutInterval = 45
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        return await expectHTTP200(request, service: "Jina")
+        return await expectHTTP200(request, service: "Jina", secret: apiKey)
     }
 
     static func telegram(token: String) async -> String? {
@@ -275,15 +275,17 @@ enum Probes {
         }
         var request = URLRequest(url: url)
         request.timeoutInterval = 30
-        return await expectHTTP200(request, service: "Telegram")
+        return await expectHTTP200(request, service: "Telegram", secret: token)
     }
 
-    private static func expectHTTP200(_ request: URLRequest, service: String) async -> String? {
+    /// `secret`: the credential the request carries. A failure never
+    /// repeats it (a server can echo it in an error body).
+    private static func expectHTTP200(_ request: URLRequest, service: String, secret: String? = nil) async -> String? {
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
-            return httpFailure(data: data, response: response, service: service)
+            return httpFailure(data: data, response: response, service: service, secret: secret)
         } catch {
-            return "\(service) unreachable: \(error.localizedDescription)"
+            return redacting(secret, in: "\(service) unreachable: \(error.localizedDescription)")
         }
     }
 
@@ -294,31 +296,34 @@ enum Probes {
         do {
             // A probe reads only the status and an excerpt: a long answer is
             // cut, never a failure (as before the key rule).
+            let key = bearerKey(of: request)
             let (data, response) = try await KeyedHTTP.send(request, failOnOverflow: false)
-            return redactingKey(of: request, in: httpFailure(data: data, response: response, service: service))
+            return httpFailure(data: data, response: response, service: service, secret: key)
         } catch let refusal as KeyedHTTP.Refusal {
             return refusal.description
         } catch {
-            return "\(service) unreachable: \(error.localizedDescription)"
+            return redacting(bearerKey(of: request), in: "\(service) unreachable: \(error.localizedDescription)")
         }
     }
 
-    /// A failure excerpt never carries the request's own key back (a server
-    /// can echo it in an error body).
-    static func redactingKey(of request: URLRequest, in text: String?) -> String? {
-        guard let text, let header = request.value(forHTTPHeaderField: "Authorization"), header.hasPrefix("Bearer ") else { return text }
-        return redacting(String(header.dropFirst("Bearer ".count)), in: text)
+    private static func bearerKey(of request: URLRequest) -> String? {
+        guard let header = request.value(forHTTPHeaderField: "Authorization"), header.hasPrefix("Bearer ") else { return nil }
+        return String(header.dropFirst("Bearer ".count))
     }
 
-    static func redacting(_ key: String, in text: String) -> String {
-        guard !key.isEmpty else { return text }
+    /// Every copy of `key` in `text` replaced by "[key]".
+    static func redacting(_ key: String?, in text: String) -> String {
+        guard let key, !key.isEmpty else { return text }
         return text.replacingOccurrences(of: key, with: "[key]")
     }
 
-    private static func httpFailure(data: Data, response: URLResponse, service: String) -> String? {
+    /// The whole body is redacted BEFORE its excerpt is cut, so a key that
+    /// crosses the cut never shows in part.
+    private static func httpFailure(data: Data, response: URLResponse, service: String, secret: String?) -> String? {
         guard let http = response as? HTTPURLResponse else { return "no HTTP response" }
         guard http.statusCode == 200 else {
-            let body = String(data: data, encoding: .utf8)?
+            let body = String(data: data, encoding: .utf8)
+                .map { redacting(secret, in: $0) }?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .prefix(140)
             let detail = (body?.isEmpty == false) ? " — \(body!)" : ""

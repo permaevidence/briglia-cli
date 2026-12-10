@@ -1,19 +1,50 @@
 import Foundation
 
 extension Probes {
-    static func responses(baseURL: String, apiKey: String, model: String,
-                          lane: AffinityLane = .probe(UUID())) async -> String? {
+    /// Why a Responses probe failed, typed: a redirect is known from the
+    /// answer's status itself, never from text a server chose.
+    enum ResponsesProbeFailure: Equatable {
+        /// The key rule refused the address (nothing was sent), or the
+        /// address is not one; the text says which.
+        case refused(String)
+        /// The server answered with this 3xx status. The Responses transport
+        /// never follows a redirect, so the key went nowhere else.
+        case redirect(Int)
+        /// Any other failure; the key, if the server echoed it, says [key].
+        case failed(String)
+    }
+
+    static func responsesProbe(baseURL: String, apiKey: String, model: String,
+                               lane: AffinityLane = .probe(UUID())) async -> ResponsesProbeFailure? {
         // The key rule (KeyedHTTP): checked before anything is sent; the
         // Responses transport itself never follows a redirect.
-        guard let url = URL(string: baseURL), url.host != nil else { return "invalid base URL" }
-        guard KeyedHTTP.allows(url) else { return KeyedHTTP.Refusal.insecureAddress.description }
+        guard let url = URL(string: baseURL), url.host != nil else { return .refused("invalid base URL") }
+        guard KeyedHTTP.allows(url) else { return .refused(KeyedHTTP.Refusal.insecureAddress.description) }
         do {
             let context = ProviderExecutionContext.responsesAPI(baseURL: baseURL, key: apiKey, model: model, lane: lane,
                 effort: ResponsesAdapter.probeEffort(model: model))
             _ = try await ResponsesAuxiliary.text(context: context,
                 messages: [("user", "Reply OK.")])
             return nil
-        } catch { return error.localizedDescription }
+        } catch {
+            if case ResponsesFailure.http(let status, _) = ProviderImageRejection.unwrap(error), (300..<400).contains(status) {
+                return .redirect(status)
+            }
+            // A failure's text can carry what the server sent (an error
+            // code, a partial answer): never the key it was sent.
+            return .failed(redacting(apiKey, in: error.localizedDescription))
+        }
+    }
+
+    /// The same probe as text, for the wizard and the menu (a redirect reads
+    /// as before: "Responses HTTP 3xx").
+    static func responses(baseURL: String, apiKey: String, model: String,
+                          lane: AffinityLane = .probe(UUID())) async -> String? {
+        switch await responsesProbe(baseURL: baseURL, apiKey: apiKey, model: model, lane: lane) {
+        case nil: return nil
+        case .refused(let text)?, .failed(let text)?: return text
+        case .redirect(let status)?: return ResponsesFailure.http(status, nil).localizedDescription
+        }
     }
 }
 
