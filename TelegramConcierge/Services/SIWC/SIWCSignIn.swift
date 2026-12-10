@@ -48,6 +48,7 @@ struct SIWCSignIn {
     func start(port: Int, expectedClientId: String?, owner: String? = SubscriptionSharing.ownerTag,
                profile: String = AssistantProfile.selectedName, consent: Bool = false) async throws -> SIWCAttempt {
         guard SIWCEndpoint.disabledByEnvironment() == false else { throw SIWCError(.disabled, SIWCEndpoint.disabledMessage) }
+        if SIWCDevIssuer.state() == .invalid { throw SIWCError(.local, SIWCDevIssuer.refusal) }
         if let expectedClientId { guard SIWCStore.wellFormedClientId(expectedClientId) else { throw SIWCError(.local, "Invalid saved ChatGPT registration") } }
         let pending = try await store.beginPending(owner: owner)
         let id = UUID().uuidString

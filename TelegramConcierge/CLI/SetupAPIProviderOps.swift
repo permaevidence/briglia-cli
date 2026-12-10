@@ -14,7 +14,7 @@ extension SetupAPICore {
 
     static let capabilities = [
         "request_id", "settings_result", "settings_cancel", "settings_pending",
-        "key_address_rule", "server_models", "openrouter_setup_default",
+        "key_address_rule", "server_models", "openrouter_setup_default", "packs_setup",
     ]
 
     private static func okPayload() -> [String: Any] { ["schema": schemaVersion, "ok": true] }

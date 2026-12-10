@@ -17,6 +17,9 @@ struct SIWCAuthClient {
     nonisolated(unsafe) static var sendOverride: Send?
 
     var send: Send = { request, deadline in
+        // A development issuer variable that is not a loopback address stops
+        // every request (never a silent fall back to the real issuer).
+        if SIWCDevIssuer.state() == .invalid { throw SIWCError(.local, SIWCDevIssuer.refusal) }
         if adaCLIVersion.hasSuffix("-dev"), let override = SIWCAuthClient.sendOverride { return try await override(request, deadline) }
         // Development builds only: child processes of selftests run offline.
         if adaCLIVersion.hasSuffix("-dev"), ProcessInfo.processInfo.environment["BRIGLIA_TEST_SIWC_OFFLINE"] == "1" {
@@ -32,12 +35,22 @@ struct SIWCAuthClient {
     }
 
     /// Accept only `https://auth.openai.com/<path>` with no userinfo, port,
-    /// query or fragment (the reviewed allowlist for discovered URIs).
+    /// query or fragment (the reviewed allowlist for discovered URIs); with a
+    /// development issuer in effect, only that issuer's own scheme, host and
+    /// port instead.
     static func allowedAuthURL(_ text: String) -> Bool {
-        guard let url = URLComponents(string: text), url.scheme == "https", url.host == SIWCEndpoint.authHost,
-              url.user == nil, url.password == nil, url.port == nil, url.query == nil, url.fragment == nil,
+        guard let url = URLComponents(string: text),
+              url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
               url.percentEncodedPath.hasPrefix("/"), url.percentEncodedPath.count > 1,
               !url.percentEncodedPath.contains("..") else { return false }
+        switch SIWCDevIssuer.state() {
+        case .valid(_, let host, let port):
+            guard url.scheme == "http", url.host == host, url.port == port else { return false }
+        case .invalid:
+            return false
+        case .unset:
+            guard url.scheme == "https", url.host == SIWCEndpoint.authHost, url.port == nil else { return false }
+        }
         return URL(string: text) != nil
     }
 

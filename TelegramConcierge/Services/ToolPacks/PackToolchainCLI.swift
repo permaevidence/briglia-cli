@@ -167,13 +167,20 @@ enum PackToolchainCLI {
     // MARK: verbs
 
     static func install(_ pack: String, retry: Bool, table: PackPinTable, emit: @escaping (String) -> Void) -> Int32 {
+        install(pack, retry: retry, table: table, emit: emit, answers: nil)
+    }
+
+    /// `install`, also handing every answer (installing with its phase and
+    /// percent, then the final one) to `answers`: setup-api `packs.setup`.
+    static func install(_ pack: String, retry: Bool, table: PackPinTable, emit: @escaping (String) -> Void,
+                        answers: ((PackOwner.Answer) -> Void)?) -> Int32 {
         guard table.pin(pack) != nil else { emit("This Briglia has no pack called \(pack)."); return PackRun.exitFailure }
         var req: [String: Any] = ["type": "pack_request", "pack": pack, "pins": table.digest, "origin": "explicit"]
         if retry { req["retry_refusal"] = true }
         do {
             let reply = try OwnerSocket.request(req, timeout: 10)
             if let a = PackOwner.Answer.decode(reply), a.state != .releaseMismatch {
-                return follow(a, table: table, emit: emit, next: { observe(pack, table: table) })
+                return follow(a, table: table, emit: emit, next: { observe(pack, table: table) }, answers: answers)
             }
             emit("note: the running Briglia is another release; installing here, with this program's own pins.")
         } catch OwnerSocket.Failure.lost {
@@ -189,16 +196,17 @@ enum PackToolchainCLI {
         return follow(first, table: table, emit: emit, next: {
             _ = owner.waitForJob(pack, timeout: 2)
             return owner.status(pack)
-        })
+        }, answers: answers)
     }
 
     /// Prints progress until a final answer.
     static func follow(_ first: PackOwner.Answer, table: PackPinTable, emit: (String) -> Void,
-                       next: () -> PackOwner.Answer?) -> Int32 {
+                       next: () -> PackOwner.Answer?, answers: ((PackOwner.Answer) -> Void)? = nil) -> Int32 {
         var a = first
         var last = ""
         var misses = 0
         while a.state == .installing {
+            answers?(a)
             let line = describe(a, table: table)
             if line != last { emit(line); last = line }
             usleep(2_000_000)
@@ -210,6 +218,7 @@ enum PackToolchainCLI {
             misses = 0
             a = n
         }
+        answers?(a)
         emit(describe(a, table: table))
         return a.state == .ready ? 0 : PackRun.exitFailure
     }

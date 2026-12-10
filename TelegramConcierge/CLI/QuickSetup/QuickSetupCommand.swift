@@ -283,6 +283,8 @@ enum QuickSetupSession {
 
     static func openBrowser(_ url: String) {
         if ProcessInfo.processInfo.environment["BRIGLIA_QUICKSETUP_NO_BROWSER"] == "1" { return }
+        // The Mac app's lab (development sign-in issuer): no real browser.
+        if let refusal = SIWCDevIssuer.browserRefusal(for: url) { print(refusal); return }
         #if os(macOS)
         _ = ProcessRunner.runBlockingProcess(executable: "/usr/bin/open", args: [url], timeoutSeconds: 10)
         #else

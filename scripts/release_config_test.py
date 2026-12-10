@@ -74,9 +74,13 @@ def main():
                     XDG_DATA_HOME=os.path.join(home, "d"), TMPDIR=os.path.join(work, "tmp") + "/")
         os.makedirs(base["TMPDIR"])
         seams = dict(base, **{k: "1" for k in seam_keys()})
+        # The Mac app lab's development sign-in issuer (0.2.78): inert too.
+        seams["BRIGLIA_DEV_SIWC_ISSUER"] = "http://127.0.0.1:9"
         steps = [("packs selftest --release-config (every pack seam set)", [exe, "__packs-selftest", "--release-config"], seams, 0),
                  ("htmlpdf selftest --release-config", [exe, "__htmlpdf-selftest", "--release-config"], seams, 0),
-                 ("skills-requires selftest refuses a release build", [exe, "__skills-requires-selftest"], base, 1)]
+                 ("skills-requires selftest refuses a release build", [exe, "__skills-requires-selftest"], base, 1),
+                 ("the lab pack generator refuses a release build", [exe, "__pack-lab", "--dir", os.path.join(work, "lab"),
+                                                                      "--base", "http://127.0.0.1:9"], base, 1)]
         if sys.platform == "darwin":
             steps.insert(2, ("macapps selftest --release-config", [exe, "__macapps-selftest", "--release-config"], seams, 0))
         for label, cmd, env, want in steps:
@@ -88,6 +92,9 @@ def main():
             if not good:
                 for _line in [l.strip() for l in str(out).splitlines() if l.lstrip().startswith("✖")][:10]:
                     print("    failing: " + _line[:300])
+        lab_left = os.path.exists(os.path.join(work, "lab"))
+        ok &= not lab_left
+        print(f"{'✖' if lab_left else '✔'} the refused lab pack generator wrote nothing")
         if sys.platform == "darwin":
             subprocess.run(["defaults", "delete", PRIVATE_NAME], capture_output=True)
     finally:

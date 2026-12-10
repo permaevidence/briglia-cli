@@ -240,6 +240,13 @@ enum PythonPack {
     @discardableResult
     static func markSetupLayerWanted() -> Bool {
         guard applies() else { return false }
+        return writeSetupLayerMarker()
+    }
+
+    /// The marker itself, whatever the python pack's provider here (setup-api
+    /// `packs.setup` asks for every `setup` and `infra` pack).
+    @discardableResult
+    static func writeSetupLayerMarker() -> Bool {
         if RuntimeFS.kind(setupLayerMarker.path) == .regular { return true }
         let body = Data("{\"wanted\":true,\"since\":\"\(ISO8601DateFormatter().string(from: Date()))\"}\n".utf8)
         do { try PrivateStorage.writeAtomically(body, to: setupLayerMarker, mode: 0o600) } catch { return false }

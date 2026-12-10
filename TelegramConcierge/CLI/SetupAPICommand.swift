@@ -217,6 +217,15 @@ struct SetupAPI: AsyncParsableCommand {
                 respond(SetupAPICore.transportError("stdin must carry exactly one JSON request object"), exitCode: 64)
             }
             respond(PackSetupAPI.perform(verb, object))
+        // Mac app plan H8: the setup layer wanted, then its packs (no fields;
+        // empty stdin or `{}`).
+        case "packs.setup":
+            let data = FileHandle.standardInput.readDataToEndOfFile()
+            guard data.allSatisfy({ [0x20, 0x09, 0x0A, 0x0D].contains($0) })
+                    || ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?.isEmpty == true else {
+                respond(SetupAPICore.transportError("packs.setup takes no fields: send nothing or {}"), exitCode: 64)
+            }
+            respond(PackSetupAPI.setupLayer())
         default:
             respond(SetupAPICore.transportError(
                 "unknown verb '\(verb)' — expected status | probe | apply | service | migrate | packs.status | packs.ensure | packs.remove"), exitCode: 64)

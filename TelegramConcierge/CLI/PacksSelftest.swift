@@ -84,6 +84,13 @@ struct PacksSelftest: ParsableCommand {
         if PackPinTable.compiled.digest != PackPinsGenerated.tableDigest || PackPinTable.generated.problem != nil {
             bad.append(env["BRIGLIA_PACK_TEST_PINS"] != nil ? "an injected pin table was used" : "the compiled pin table is not the generated one")
         }
+        // The Mac app lab's development sign-in issuer: never honoured by a
+        // release version (release_config_test.py sets it for this run).
+        if SIWCDevIssuer.state(environment: [SIWCDevIssuer.variable: "http://127.0.0.1:9"], version: "9.9.9") != .unset
+            || (!PackSeams.isDev && (SIWCDevIssuer.state() != .unset || SIWCEndpoint.issuer != SIWCEndpoint.productionIssuer
+                                     || SIWCDevIssuer.browserRefusal(for: "http://127.0.0.1:9/x") != nil)) {
+            bad.append("\(SIWCDevIssuer.variable) is honoured")
+        }
         PackProcessTable.overrideTable = { nil }
         if PackProcessTable.all() == nil { bad.append("the process-table override is honoured") }
         PackProcessTable.overrideTable = nil

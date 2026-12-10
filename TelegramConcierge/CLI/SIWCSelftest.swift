@@ -115,6 +115,8 @@ struct SIWCSelftest: AsyncParsableCommand {
             ("cmd-token", Self.commandTokenTests),
             // 0.2.71: GPT apply_patch stage 3 (freeform inside the namespace, §5.6 on SIWC).
             ("gpt-patch", Self.gptPatchTests),
+            // 0.2.78: the Mac app lab's development sign-in issuer.
+            ("dev-issuer", Self.devIssuerTests),
         ]
         for (name, group) in groups where only == nil || only == name {
             print("— \(name)")

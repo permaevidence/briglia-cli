@@ -11,12 +11,15 @@ import Crypto
 /// until stage D. Endpoints and parameter names follow the documented
 /// preview contract and the 2026-10-15 live probes (§12).
 enum SIWCEndpoint {
-    static let issuer = "https://auth.openai.com"
+    /// The reviewed issuer, or a development build's local fake one
+    /// (`SIWCDevIssuer`, the Mac app's lab).
+    static var issuer: String { SIWCDevIssuer.base ?? productionIssuer }
+    static let productionIssuer = "https://auth.openai.com"
     static let authHost = "auth.openai.com"
-    static let authorizeURL = issuer + "/api/accounts/authorize"
+    static var authorizeURL: String { issuer + "/api/accounts/authorize" }
     static let tokenPath = "/api/accounts/oauth/token"
-    static let tokenURL = issuer + tokenPath
-    static let discoveryURL = issuer + "/.well-known/openid-configuration"
+    static var tokenURL: String { issuer + tokenPath }
+    static var discoveryURL: String { issuer + "/.well-known/openid-configuration" }
 
     static let apiHost = "api.openai.com"
     /// The runtime endpoint an SIWC selection stores (§3.8: never the legacy
