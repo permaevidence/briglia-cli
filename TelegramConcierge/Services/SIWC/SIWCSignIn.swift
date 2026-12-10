@@ -247,6 +247,10 @@ struct SIWCSignIn {
     /// (§3.6). Returns true only when every revocation was confirmed.
     func revokeAll(_ tombstone: SIWCStore.Tombstone, attempts: Int = 3) async -> Bool {
         guard !tombstone.revoke.isEmpty else { return true }
+        // A development issuer (the Mac app's lab) is sent only tokens known
+        // to be its own; anything else is not sent anywhere (not confirmed),
+        // and is deleted locally all the same. Release builds never have one.
+        if SIWCDevIssuer.state() != .unset, tombstone.issuer != SIWCEndpoint.issuer { return false }
         var discovery: SIWCAuthClient.Discovery?
         for attempt in 0..<attempts {
             if let d = try? await auth.discovery() { discovery = d; break }

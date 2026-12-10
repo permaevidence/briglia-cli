@@ -28,7 +28,8 @@ struct PackLabCommand: ParsableCommand {
             print("✖ __pack-lab: development build required")
             throw ExitCode(1)
         }
-        guard let c = URLComponents(string: base), c.scheme == "http", let host = c.host, c.port != nil,
+        guard let c = URLComponents(string: base), c.scheme == "http", let host = c.host, let port = c.port,
+              (1...65535).contains(port), c.user == nil, c.password == nil,
               ["127.0.0.1", "::1", "[::1]"].contains(host), c.query == nil, c.fragment == nil,
               c.percentEncodedPath.isEmpty || c.percentEncodedPath == "/" else {
             print("✖ --base must be http://127.0.0.1:<port> or http://[::1]:<port>")

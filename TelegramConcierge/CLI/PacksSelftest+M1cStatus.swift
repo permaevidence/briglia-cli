@@ -84,6 +84,39 @@ extension PacksHarness {
                 let bad = try runToolWithInput(selfPath, ["setup-api", "packs.setup"], input: #"{"pack":"ua"}"#)
                 check("TU88", "setup-api: packs.setup takes no fields", bad.status == 64, bad.out)
             }
+            // In this process (its own data root): the marker is on disk before
+            // the first pack is asked for, and a marker that cannot be written
+            // means nothing is asked for at all.
+            try withServer { server in
+                let ug = try commandPin("ug", server: server)
+                var uh = try commandPin("uh", server: server); uh.layer = "infra"
+                let t = PackPinTable(pins: [ug, uh], platform: PacksFixture.platform)
+                let own = PythonPack.setupLayerMarker
+                let kept = FileManager.default.contents(atPath: own.path)   // put back afterwards
+                defer {
+                    try? FileManager.default.removeItem(at: own)
+                    if let kept { try? PrivateStorage.writeAtomically(kept, to: own, mode: 0o600) }
+                }
+                try? FileManager.default.removeItem(at: own)
+                final class Seen: @unchecked Sendable { var asked: [String] = []; var markerAtFirst: Bool? }
+                let seen = Seen()
+                let reply = PackSetupAPI.setupLayer(table: t) { pack, _, _ in
+                    if seen.markerAtFirst == nil { seen.markerAtFirst = RuntimeFS.kind(own.path) == .regular }
+                    seen.asked.append(pack)
+                    return PackRun.exitFailure
+                }
+                check("TU86b", "setup-api: packs.setup writes the marker before it asks for the first pack, then asks for each in turn",
+                      seen.markerAtFirst == true && seen.asked == ["ug", "uh"] && reply["marked"] as? Bool == true,
+                      "\(String(describing: seen.markerAtFirst)) \(seen.asked) \(reply)")
+                try? FileManager.default.removeItem(at: own)
+                try FileManager.default.createDirectory(at: own, withIntermediateDirectories: true)
+                let refused = Seen()
+                let failed = PackSetupAPI.setupLayer(table: t) { pack, _, _ in refused.asked.append(pack); return 0 }
+                try? FileManager.default.removeItem(at: own)
+                check("TU86c", "setup-api: packs.setup with a marker it cannot write: `setup_marker_failed`, and no pack asked for",
+                      refused.asked.isEmpty && ((failed["error"] as? [String: Any])?["code"] as? String) == "setup_marker_failed",
+                      "\(refused.asked) \(failed)")
+            }
             try withServer { server in
                 var ud = try commandPin("ud", server: server)
                 for k in ud.platforms.keys { ud.platforms[k]?.artifacts[0].sha256 = String(repeating: "0", count: 64) }
@@ -132,12 +165,16 @@ extension PacksHarness {
                       gen.out + gen.err + run.out + run.err)
                 let elsewhere = group.appendingPathComponent("lab-elsewhere")
                 try? fm.removeItem(at: elsewhere)
-                let remote = try runToolWithInput(selfPath, ["__pack-lab", "--dir", elsewhere.path, "--base", "http://example.com:8123"], input: "")
+                var refusedBases: [String] = []
+                for bad in ["http://example.com:8123", "http://user:secret@127.0.0.1:8123", "http://127.0.0.1:0", "http://127.0.0.1"] {
+                    let r = try runToolWithInput(selfPath, ["__pack-lab", "--dir", elsewhere.path, "--base", bad], input: "")
+                    if r.status != 64 || fm.fileExists(atPath: elsewhere.path) || r.out.contains("secret") { refusedBases.append("\(bad) → \(r.status)") }
+                }
                 let again = try runToolWithInput(selfPath, ["__pack-lab", "--dir", lab.path, "--base", base], input: "")
-                check("TU92", "__pack-lab: a base that is not loopback http is refused (64), a folder that is not empty is refused (1); neither writes anything",
-                      remote.status == 64 && !fm.fileExists(atPath: elsewhere.path) && again.status == 1
+                check("TU92", "__pack-lab: a base that is not loopback http with a port (another host, user information, port 0, none) is refused (64), a folder that is not empty is refused (1); neither writes anything",
+                      refusedBases.isEmpty && again.status == 1
                       && (try? fm.contentsOfDirectory(atPath: lab.path).sorted()) == ["artifacts", "pins.json"],
-                      remote.out + again.out)
+                      "\(refusedBases) \(again.out)")
             }
         }
     }

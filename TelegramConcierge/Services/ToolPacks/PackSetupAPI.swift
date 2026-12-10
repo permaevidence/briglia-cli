@@ -88,9 +88,10 @@ enum PackSetupAPI {
             PackToolchainCLI.install(pack, retry: false, table: t, emit: { _ in }, answers: answers)
         }
         var finals: [String: PackOwner.Answer] = [:]
+        var lost: Set<String> = []
         for pack in setupLayerPacks(table) {
             var last = ""
-            _ = run(pack, table) { a in
+            let code = run(pack, table) { a in
                 finals[pack] = a
                 var p: [String: Any] = ["pack": pack, "state": a.state.rawValue]
                 if let phase = a.phase { p["phase"] = phase }
@@ -101,13 +102,16 @@ enum PackSetupAPI {
                 last = line
                 FileHandle.standardError.write(Data((line + "\n").utf8))
             }
+            // The running assistant took the request but its answer was lost:
+            // not known yet, so not reported as failed (`packs.status` tells).
+            if code == PackRun.exitInstalling, finals[pack] == nil { lost.insert(pack) }
         }
         let status = (PackStatusText.json(table: table, owner: nil)["packs"] as? [[String: Any]]) ?? []
         var entries: [[String: Any]] = []
         var allReady = true
         for pack in setupLayerPacks(table) {
             var e = status.first { ($0["id"] as? String) == pack } ?? ["id": pack]
-            let outcome = setupOutcome(e, final: finals[pack])
+            let outcome = setupOutcome(e, final: finals[pack], answerLost: lost.contains(pack))
             for (k, v) in outcome { e[k] = v }
             if outcome["outcome"] as? String != "ready" { allReady = false }
             entries.append(e)
@@ -119,10 +123,10 @@ enum PackSetupAPI {
     /// engine's last answer for why it failed. `code` is the engine's cause
     /// for `failed` and for `user_must_act` alike (a refused download is
     /// retried with `packs.ensure` and `retry_refusal`).
-    static func setupOutcome(_ entry: [String: Any], final: PackOwner.Answer?) -> [String: Any] {
+    static func setupOutcome(_ entry: [String: Any], final: PackOwner.Answer?, answerLost: Bool = false) -> [String: Any] {
         let state = entry["state"] as? String ?? "unknown"
         if state == "ready" { return ["outcome": "ready"] }
-        if state == "installing" || final?.state == .installing { return ["outcome": "installing"] }
+        if state == "installing" || final?.state == .installing || answerLost { return ["outcome": "installing"] }
         if let report = final?.report {
             if report.userMustAct, let text = report.userAction {
                 return ["outcome": "user_must_act", "text": text, "code": report.cause.rawValue]

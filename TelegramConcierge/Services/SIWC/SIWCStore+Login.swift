@@ -219,6 +219,11 @@ extension SIWCStore {
         /// Every refresh token the record held (current, staged, checkpoint,
         /// cleanup) — to revoke outside every lock.
         let revoke: [String]
+        /// The issuer these tokens are known to come from: the issuer of the
+        /// registration the record was bound to; nil when that is not known
+        /// (no registration, a broken binding). A development issuer is
+        /// sent only its own tokens (`SIWCSignIn.revokeAll`).
+        var issuer: String? = nil
     }
 
     /// Write the tombstone generation for `clientId` durably (§3.6 / §3.9
@@ -239,7 +244,8 @@ extension SIWCStore {
             }
             let registrations = try readRegistrations()
             let key = try integrityKey(create: false)
-            let wasBound = Self.bindingProblem(record, registration: registrations?.registration(clientId), key: key) == nil
+            let registration = registrations?.registration(clientId)
+            let wasBound = Self.bindingProblem(record, registration: registration, key: key) == nil
             var revoke = record.cleanup ?? []
             if let t = record.tokens?.refresh { revoke.append(t) }
             if let t = record.staged?.tokens.refresh { revoke.append(t) }
@@ -254,7 +260,8 @@ extension SIWCStore {
             file.update(clientId) { $0 = record }
             if let effect { file.lastAttempt = effect.attempt }
             try writeTokens(file)
-            return Tombstone(clientId: clientId, generation: record.generation, revoke: revoke)
+            return Tombstone(clientId: clientId, generation: record.generation, revoke: revoke,
+                             issuer: wasBound ? registration?.issuer : nil)
         }
     }
 
@@ -274,7 +281,8 @@ extension SIWCStore {
             var out: [Tombstone] = []
             for index in file.records.indices {
                 var record = file.records[index]
-                let wasBound = Self.bindingProblem(record, registration: registrations?.registration(record.clientId), key: key) == nil
+                let registration = registrations?.registration(record.clientId)
+                let wasBound = Self.bindingProblem(record, registration: registration, key: key) == nil
                 var revoke = record.cleanup ?? []
                 if let t = record.tokens?.refresh { revoke.append(t) }
                 if let t = record.staged?.tokens.refresh { revoke.append(t) }
@@ -286,7 +294,8 @@ extension SIWCStore {
                 record.savedAt = nowSeconds
                 if wasBound, let key { try Self.bind(&record, key: key) } else { record.binding = nil; record.bindingVersion = nil }
                 file.records[index] = record
-                out.append(Tombstone(clientId: record.clientId, generation: record.generation, revoke: revoke))
+                out.append(Tombstone(clientId: record.clientId, generation: record.generation, revoke: revoke,
+                                     issuer: wasBound ? registration?.issuer : nil))
             }
             file.pendingLogin = nil; file.pendingLoginBy = nil; file.pendingExpiresAt = nil
             if let effect { file.lastAttempt = effect.attempt }

@@ -52,6 +52,10 @@ extension SIWCSelftest {
                 "\(String(describing: discovery)) \(server.requests.count)")
 
         // A value that is not a loopback address stops sign-in and every request.
+        // (The in-process transport counts calls: nothing may reach it either.)
+        final class Calls: @unchecked Sendable { var n = 0 }
+        let calls = Calls()
+        SIWCAuthClient.sendOverride = { _, _ in calls.n += 1; throw SIWCError(.local, "selftest: network disabled") }
         setenv(key, "http://example.com:1", 1)
         var requestRefused = false
         do { _ = try await SIWCAuthClient().discovery() } catch { requestRefused = (error as? SIWCError)?.message == SIWCDevIssuer.refusal }
@@ -65,7 +69,39 @@ extension SIWCSelftest {
         let nothingPending: Bool
         do { nothingPending = try store.readTokens()?.pendingLogin == nil } catch { nothingPending = false }
         c.check("DI9 a value that is not a loopback address: sign-in and every request refuse (nothing sent, nothing started)",
-                requestRefused && startRefused && server.requests.count == 1 && nothingPending,
-                "request \(requestRefused) start \(startRefused) sent \(server.requests.count) pending \(!nothingPending)")
+                requestRefused && startRefused && server.requests.count == 1 && calls.n == 0 && nothingPending,
+                "request \(requestRefused) start \(startRefused) sent \(server.requests.count) transport \(calls.n) pending \(!nothingPending)")
+
+        // Revocation sends a development issuer only its own tokens. A store
+        // whose registrations file is gone (as after a partial restore) holds
+        // a token of unknown issuer: deleted locally, sent nowhere.
+        SIWCAuthClient.sendOverride = nil
+        server.handler = { r in
+            if r.target.hasSuffix("/.well-known/openid-configuration") {
+                return (200, #"{"issuer":"\#(base)","jwks_uri":"\#(base)/jwks","revocation_endpoint":"\#(base)/revoke"}"#)
+            }
+            return r.target.hasPrefix("/revoke") ? (200, "") : (404, "{}")
+        }
+        unsetenv(key)
+        let (unknown, _, _) = try await activeStore(root.appendingPathComponent("di10"), tokens: tokens("D10"))
+        try FileManager.default.removeItem(at: unknown.registrationsFile)
+        setenv(key, base, 1)
+        let before = server.requests.count
+        let unknownStones = try await unknown.retireAll()
+        var unknownConfirmed = true
+        for t in unknownStones { unknownConfirmed = await SIWCSignIn(store: unknown).revokeAll(t, attempts: 1) && unknownConfirmed }
+        let leaked = server.requests.dropFirst(before).contains { $0.body.contains("synthetic-refresh-D10") || $0.target.contains("synthetic-refresh-D10") }
+        let unknownGone = (try unknown.readTokens())?.records.allSatisfy { $0.tokens == nil } ?? false
+        c.check("DI10 a token of unknown issuer (its registration gone) is never sent to the development issuer: deleted locally, not confirmed",
+                !unknownStones.isEmpty && !unknownConfirmed && !leaked && server.requests.count == before && unknownGone,
+                "stones \(unknownStones.count) confirmed \(unknownConfirmed) leaked \(leaked) requests \(server.requests.count - before) gone \(unknownGone)")
+        // Its own token (a registration made under it) is revoked there.
+        let (own, _, _) = try await activeStore(root.appendingPathComponent("di11"), tokens: tokens("D11"))
+        let ownStones = try await own.retireAll()
+        var ownConfirmed = true
+        for t in ownStones { ownConfirmed = await SIWCSignIn(store: own).revokeAll(t, attempts: 1) && ownConfirmed }
+        c.check("DI11 the development issuer's own token is revoked there",
+                !ownStones.isEmpty && ownConfirmed && server.requests.contains { $0.target.hasPrefix("/revoke") && $0.body.contains("synthetic-refresh-D11") },
+                "stones \(ownStones.count) confirmed \(ownConfirmed)")
     }
 }
