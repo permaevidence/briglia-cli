@@ -2331,7 +2331,7 @@
     },
     {
       "id": "chrome-headless-shell",
-      "version": "158.0.8127.107",
+      "version": "159.0.8154.59",
       "names": {
         "en": "HTML to PDF printer (Chrome headless shell)",
         "it": "Stampa da HTML a PDF (Chrome headless shell)"
@@ -2355,7 +2355,7 @@
             {
               "name": "chrome-headless-shell-mac-arm64.zip",
               "urls": [
-                "https://storage.googleapis.com/chrome-for-testing-public/158.0.8127.107/mac-arm64/chrome-headless-shell-mac-arm64.zip"
+                "https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.59/mac-arm64/chrome-headless-shell-mac-arm64.zip"
               ],
               "kind": "zip",
               "extract": [
@@ -2364,8 +2364,8 @@
                   "to": "chs"
                 }
               ],
-              "sha256": "9ab7c86e4bee7ad5d0d6ae4eb7f23ebf82392cb404ed1e92664095bd152265e7",
-              "size": 105065585,
+              "sha256": "ecc6d4de24a3b0319fd1c6b7c284d05c6798ce4649c4b74a7d657fd6ad1b4c3b",
+              "size": 105776399,
               "upstreamCheck": "Google Cloud Storage x-goog-hash MD5 matches; SHA-256 TRUSTED ON FIRST FETCH (needs a second network's agreement)"
             }
           ],
@@ -2383,62 +2383,62 @@
             {
               "path": "chs/LICENSE.headless_shell",
               "type": "file",
-              "size": 2078780,
-              "sha256": "ee745baee4a63945abdf5374c50e9c4e55de5c2622a1577ee995ce727e058d12"
+              "size": 2081858,
+              "sha256": "59cde70a5aa243f853cb971782b72121b8656b5ed9705c230ce07253fb8038ce"
             },
             {
               "path": "chs/chrome-headless-shell",
               "type": "file",
-              "size": 178998816,
-              "sha256": "6eb299c93fa56dadeb201176422b8acd3c48e26e68a42e123cec2ba8bf320285"
+              "size": 179858592,
+              "sha256": "8f4ca23ae2ecdc1b4ca5880ce5dde0bdcd2320cc1176c00f2be2ee5006387f58"
             },
             {
               "path": "chs/headless_command_resources.pak",
               "type": "file",
               "size": 2662,
-              "sha256": "d7e155ff1133b2ffbe2b195b0ab7be54f6c4c6db041f523004825a3feaf6c2e9"
+              "sha256": "5b609ea72566e8951482daf3096cf509509c50eda92989477a7db8a107775146"
             },
             {
               "path": "chs/headless_lib_data.pak",
               "type": "file",
-              "size": 734052,
-              "sha256": "c6f11b9392f9349f1db9d554ae485b5de0ceb308b4f124f7e88132ebea3f4925"
+              "size": 692612,
+              "sha256": "d4c41270e6da199b58ee186a4277759aa3caf4a66d6ea353f249242002292dda"
             },
             {
               "path": "chs/headless_lib_strings.pak",
               "type": "file",
-              "size": 5050688,
-              "sha256": "5c2be88b1ff380331e8f16d3f494b7c17ca600f05c74367fdaddcd684103e43d"
+              "size": 4849035,
+              "sha256": "badb70e0452416ac499e32e1c5e0677eb7429fba62ea0c3a473773d68cf54f44"
             },
             {
               "path": "chs/icudtl.dat",
               "type": "file",
-              "size": 10824576,
-              "sha256": "e1ed8f674bb8449731b79cae956042da59f9ecbd37c8d3f86586a22b4836e5b2"
+              "size": 10686384,
+              "sha256": "eccdb4c815b98d90dba72c85f156ca3ced5a2625923655f50d8702217951d15c"
             },
             {
               "path": "chs/libEGL.dylib",
               "type": "file",
-              "size": 736,
-              "sha256": "dacadd6e9809ba7564cf15477eb14a0cfa076f81b403e8f0a88882494de0f796"
+              "size": 51296,
+              "sha256": "59744ec5acd9f09765b6b0a5da567f338da52ff0d2000a20e7c09544e5731fcd"
             },
             {
               "path": "chs/libGLESv2.dylib",
               "type": "file",
-              "size": 736,
-              "sha256": "a075ba412ffd9bc73a8eaad1a77d231217bd73d0fb2c63123f5a09b0df89d822"
+              "size": 51296,
+              "sha256": "fc8b5456c860f172f0767f9cdecda84ab15770c630561f6b553606541daeb7ca"
             },
             {
               "path": "chs/libvk_swiftshader.dylib",
               "type": "file",
-              "size": 16359600,
-              "sha256": "6dc4a792b175d6207897eed4795c7b00e3434594e3a7853350c1cda17ef1b4c0"
+              "size": 16755904,
+              "sha256": "763291bb9ffd2cf8623960e056e21de8b2cf0553be9610c0c77c7a72f86b8e11"
             },
             {
               "path": "chs/libvulkan.dylib",
               "type": "file",
-              "size": 499376,
-              "sha256": "70de68829d397a63cc554abbd9840a9dffd58905357601a780d0fef61b658d2b"
+              "size": 450816,
+              "sha256": "57c35b6f35bd9f4e5fff87b226ce796051dd495fbc73f83f368bb13e1d115e54"
             },
             {
               "path": "chs/resources",
@@ -2467,14 +2467,14 @@
             {
               "path": "chs/resources/accessibility/reading_mode_gdocs_helper_manifest.json",
               "type": "file",
-              "size": 2376,
-              "sha256": "e4f41306c6d7381b6e6a4a57b841c1c7c041a63b557feaf896aa4a530db9f4e4"
+              "size": 2375,
+              "sha256": "edbe50bb1e985b3a10a1230cd76076f33a2f90ddd7ef6223a153e05d7e9986cc"
             },
             {
               "path": "chs/v8_context_snapshot.arm64.bin",
               "type": "file",
-              "size": 709560,
-              "sha256": "e2c8e990a8905c35fae782dfa4aff0219aa43c0f496dd4f0cd86a8200b203bb4"
+              "size": 714024,
+              "sha256": "e2c0055d6a3c999fce6dda54d5154ec35123c356e778eaf3ca1e8ffca14aa5ac"
             },
             {
               "path": "chs/vk_swiftshader_icd.json",
@@ -2483,8 +2483,8 @@
               "sha256": "d717d915e31e7c27948b80b36ab34e2d897888114c5c7d0af835f93eb53e58f5"
             }
           ],
-          "installedBytes": 215264180,
-          "peakBytes": 321378341
+          "installedBytes": 216199076,
+          "peakBytes": 323024051
         },
         "linux-x64": {
           "provider": "private",
@@ -2494,7 +2494,7 @@
             {
               "name": "chrome-headless-shell-linux64.zip",
               "urls": [
-                "https://storage.googleapis.com/chrome-for-testing-public/158.0.8127.107/linux64/chrome-headless-shell-linux64.zip"
+                "https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.59/linux64/chrome-headless-shell-linux64.zip"
               ],
               "kind": "zip",
               "extract": [
@@ -2503,8 +2503,8 @@
                   "to": "chs"
                 }
               ],
-              "sha256": "a471489f6d63a8bf235009d2a74f4465e9adff3c79eb8620602775a284b999af",
-              "size": 132004236,
+              "sha256": "175781202ddace36fc99c5f7ea3d610bb43a6e0bebe318ac61fd4480b0d3f693",
+              "size": 131910365,
               "upstreamCheck": "Google Cloud Storage x-goog-hash MD5 matches; SHA-256 TRUSTED ON FIRST FETCH (needs a second network's agreement)"
             }
           ],
@@ -2522,14 +2522,14 @@
             {
               "path": "chs/LICENSE.headless_shell",
               "type": "file",
-              "size": 2342403,
-              "sha256": "dd98ccbd268687cc52554f51179fe9781ea87bd94cb2afad803b24d6cc087217"
+              "size": 2293456,
+              "sha256": "fe9fd59e07a27efa69c816d4726b68564df93cd4b666eb81ac75df9dd61e2f92"
             },
             {
               "path": "chs/chrome-headless-shell",
               "type": "file",
-              "size": 216558928,
-              "sha256": "b47c4d3973e01c41a2cd72b36e44c9140c364fa44739e6cc59faea3c3e769614"
+              "size": 216214864,
+              "sha256": "b133931445d6038cf0a929f82b9b8f10b67904366df54d294c09affcdd0bda61"
             },
             {
               "path": "chs/deb.deps",
@@ -2541,19 +2541,19 @@
               "path": "chs/headless_command_resources.pak",
               "type": "file",
               "size": 2662,
-              "sha256": "d7e155ff1133b2ffbe2b195b0ab7be54f6c4c6db041f523004825a3feaf6c2e9"
+              "sha256": "5b609ea72566e8951482daf3096cf509509c50eda92989477a7db8a107775146"
             },
             {
               "path": "chs/headless_lib_data.pak",
               "type": "file",
-              "size": 736647,
-              "sha256": "9babce8e3562120e6149c91f930526f56eecd05b69cbad93d55d0c565395d998"
+              "size": 695289,
+              "sha256": "5339175ad861c0d89148d1e64ed68017d7d22c9a27ca34563ccb8843edadd588"
             },
             {
               "path": "chs/headless_lib_strings.pak",
               "type": "file",
-              "size": 5047262,
-              "sha256": "ea06128d3b6920fd6c745692cc0e7dec6a787699f168d41d76ed637cfd5b17ea"
+              "size": 4845584,
+              "sha256": "21633da142732f27f51d15ada8d7bc1d0dbb74bb9f36209f67ccebc612fd48ab"
             },
             {
               "path": "chs/hyphen-data",
@@ -2874,32 +2874,32 @@
             {
               "path": "chs/icudtl.dat",
               "type": "file",
-              "size": 10824576,
-              "sha256": "e1ed8f674bb8449731b79cae956042da59f9ecbd37c8d3f86586a22b4836e5b2"
+              "size": 10686384,
+              "sha256": "eccdb4c815b98d90dba72c85f156ca3ced5a2625923655f50d8702217951d15c"
             },
             {
               "path": "chs/libEGL.so",
               "type": "file",
-              "size": 235048,
-              "sha256": "566893a04d6cd1e2d4167b4293f5aa235160ce0dfb993fb3ac38157b9c74aa94"
+              "size": 235960,
+              "sha256": "5143708b4a294dd9007f95f4e823d4fb7969244ef6314669e91a4d9a9583e28f"
             },
             {
               "path": "chs/libGLESv2.so",
               "type": "file",
-              "size": 235048,
-              "sha256": "4a4dc128d8908ea1847b8c1e2391be3e3ece3dccdcfe2bb67d274d1f867dba27"
+              "size": 235960,
+              "sha256": "209900588d0c4e5a9acfb72582a8754c807fc8c3e72315150ee7299c42abd231"
             },
             {
               "path": "chs/libvk_swiftshader.so",
               "type": "file",
-              "size": 4069768,
-              "sha256": "cb1280ecfa1fee8178534e5aca14106ff9304b7777d32cbb3bc3d9577975f8da"
+              "size": 4582632,
+              "sha256": "115f90e0c1d4e5749ecf8b7c5d6b1318be28110cac284c6721e2f3e66ee182cc"
             },
             {
               "path": "chs/libvulkan.so.1",
               "type": "file",
-              "size": 691728,
-              "sha256": "131d3348c6d3c672f587be783dc2338b32debbe2010486730e2c8d4096b288d0"
+              "size": 618776,
+              "sha256": "ae5993eaabb8639a28d76fd5dd7d03f533931b66a853e34f7ecb515348881a1e"
             },
             {
               "path": "chs/locales",
@@ -2908,8 +2908,8 @@
             {
               "path": "chs/locales/af.pak",
               "type": "file",
-              "size": 650580,
-              "sha256": "caf4269c2e62e4cf67c9c24a6275bf9e3a9a85da1d5c001af327b9b0d798ecf5"
+              "size": 639863,
+              "sha256": "9087448e60136001c8841808b7e65da6a2b68f563c8e296433b8ebf06a1f6d0a"
             },
             {
               "path": "chs/locales/af_FEMININE.pak",
@@ -2932,8 +2932,8 @@
             {
               "path": "chs/locales/am.pak",
               "type": "file",
-              "size": 1056371,
-              "sha256": "1dc77020f9092772984673b702cd4a2334b46dcab67f947a5266434a516b563e"
+              "size": 1038102,
+              "sha256": "6bb7a1d7b60bce3a9e294cb6b2c8be8fbbdcd9c61fd10f297a8198b0262da829"
             },
             {
               "path": "chs/locales/am_FEMININE.pak",
@@ -2956,8 +2956,8 @@
             {
               "path": "chs/locales/ar.pak",
               "type": "file",
-              "size": 1178293,
-              "sha256": "729a86e791fbb57f4a6104ed1d8ca7470dd6ea6acb97d6c035f1633237441460"
+              "size": 1164681,
+              "sha256": "e9ae82df7a34acc89a3f2d52ad59d28bc4c2cbeb66149ac8f95dbaf9dcfb8351"
             },
             {
               "path": "chs/locales/ar_FEMININE.pak",
@@ -2980,8 +2980,8 @@
             {
               "path": "chs/locales/bg.pak",
               "type": "file",
-              "size": 1209798,
-              "sha256": "a93a712cbba6556e20a3bd5eb6e2d5ff19cc6f5a2dcae43fe8b5ff66e3f018be"
+              "size": 1188698,
+              "sha256": "9d6c9a72a9c9129eb567702db6f66f40de9c6f93e3e201aef5fe98cd9d55fba5"
             },
             {
               "path": "chs/locales/bg_FEMININE.pak",
@@ -3004,8 +3004,8 @@
             {
               "path": "chs/locales/bn.pak",
               "type": "file",
-              "size": 1548112,
-              "sha256": "600afe212bd32b3ac4d90d0fc5b720706d2280993739c456c4753896f136f6a6"
+              "size": 1519957,
+              "sha256": "fb1effbda9923d8c16ee4fe25479eb1d1e73058aef152b6c61aa7d869ab07692"
             },
             {
               "path": "chs/locales/bn_FEMININE.pak",
@@ -3028,8 +3028,8 @@
             {
               "path": "chs/locales/ca.pak",
               "type": "file",
-              "size": 744839,
-              "sha256": "a0b81d99fd6d71486b9304c81efde578ca16fbd515c3268311618f56f3eb4ae2"
+              "size": 730466,
+              "sha256": "21f164e5129f3d2b2478eba0cc7e4855559c55c3f7db3510cf72f0a6cc27443d"
             },
             {
               "path": "chs/locales/ca_FEMININE.pak",
@@ -3052,8 +3052,8 @@
             {
               "path": "chs/locales/cs.pak",
               "type": "file",
-              "size": 770661,
-              "sha256": "e0d05d55eee20ca572f2719b3f466a0f4d750bd81ea04285dcc3abb6831c0a54"
+              "size": 756260,
+              "sha256": "d8f91e994db240a111739b58a7b7cc77c188f6a46db9020241905cc71a8a7d7d"
             },
             {
               "path": "chs/locales/cs_FEMININE.pak",
@@ -3076,8 +3076,8 @@
             {
               "path": "chs/locales/da.pak",
               "type": "file",
-              "size": 691575,
-              "sha256": "341f7b0780eccb4201365b50a25ad06ec891790940f82e73c7d812a0c3450eae"
+              "size": 678655,
+              "sha256": "9e63ebdb4ea32b92a2b4dfee5de243a245f67e8ba9bea42df2b1aa7c16cfb5e1"
             },
             {
               "path": "chs/locales/da_FEMININE.pak",
@@ -3100,8 +3100,8 @@
             {
               "path": "chs/locales/de.pak",
               "type": "file",
-              "size": 749037,
-              "sha256": "c1318c650cbc0db93747e91f9b7c47fe6da4f86322f467b8f8676b5179ee7152"
+              "size": 735905,
+              "sha256": "5d336b15e2c00bf21e3b0386cee206f369e2cb1386dcf564bd5a8a66fbc94da2"
             },
             {
               "path": "chs/locales/de_FEMININE.pak",
@@ -3124,8 +3124,8 @@
             {
               "path": "chs/locales/el.pak",
               "type": "file",
-              "size": 1328179,
-              "sha256": "39eb23e96d21cf6a2f526384a91446db3f272d349defba188dcfc524249472f5"
+              "size": 1303702,
+              "sha256": "4711cacac08bb3e002f68d7b70631e97f58420e7c5a8b4cdc7f5691b48ecf1de"
             },
             {
               "path": "chs/locales/el_FEMININE.pak",
@@ -3148,8 +3148,8 @@
             {
               "path": "chs/locales/en-GB.pak",
               "type": "file",
-              "size": 595970,
-              "sha256": "48601f5f631907012ee06284435989da2a80ff0b1e651145aeec7f2e7f855d30"
+              "size": 584975,
+              "sha256": "05cb103684375baaa8480dd9cd46ddeb120a793ae8610bd841d0eaf0cc7b6097"
             },
             {
               "path": "chs/locales/en-GB_FEMININE.pak",
@@ -3172,8 +3172,8 @@
             {
               "path": "chs/locales/en-US.pak",
               "type": "file",
-              "size": 603572,
-              "sha256": "2277e3feef42e62c978733a8a028edb8b51d4e9dddc919967ba63384997c68d8"
+              "size": 592412,
+              "sha256": "fe183d222870f67567d0211530484c7487449b2fc20e724ab6faa9fe99a4f174"
             },
             {
               "path": "chs/locales/en-US_FEMININE.pak",
@@ -3196,8 +3196,8 @@
             {
               "path": "chs/locales/es-419.pak",
               "type": "file",
-              "size": 730327,
-              "sha256": "146e33ef44665a9956ba3607e66c4e7fe97d5e513f18d3078d89886894e7ef90"
+              "size": 717255,
+              "sha256": "16e7bdb82de04f1560222fe856fc6e88a49a7683b3a0abc37a4a0812790fd2da"
             },
             {
               "path": "chs/locales/es-419_FEMININE.pak",
@@ -3220,8 +3220,8 @@
             {
               "path": "chs/locales/es.pak",
               "type": "file",
-              "size": 724816,
-              "sha256": "be9b8ada3bc1724acab5971528dac59c20888676f3284f3f1cae26c37a8df219"
+              "size": 711027,
+              "sha256": "cfe90f05aef581c73c2489f8e648483c4727e3e636616c5b149b4c20b1bfb886"
             },
             {
               "path": "chs/locales/es_FEMININE.pak",
@@ -3244,8 +3244,8 @@
             {
               "path": "chs/locales/et.pak",
               "type": "file",
-              "size": 664756,
-              "sha256": "901e1d0299ddb7e91db8a43e1150ae945582b2aa231802d41b5f342ec68fc241"
+              "size": 652673,
+              "sha256": "07b6c5adf117337e833b28066e9daf70fe749998c121f593deb83906449177a6"
             },
             {
               "path": "chs/locales/et_FEMININE.pak",
@@ -3268,8 +3268,8 @@
             {
               "path": "chs/locales/fa.pak",
               "type": "file",
-              "size": 1096246,
-              "sha256": "ead161a033b607c47b68928fcf702261ebc0188b7a131ccc74020dc1d422f353"
+              "size": 1077371,
+              "sha256": "2450504ff340be326896dcef0c8c01bf61301c18382bb8d16cfe57409c85b760"
             },
             {
               "path": "chs/locales/fa_FEMININE.pak",
@@ -3292,8 +3292,8 @@
             {
               "path": "chs/locales/fi.pak",
               "type": "file",
-              "size": 676066,
-              "sha256": "ea9df77074515811a0ae19e783d707783289df0c4938e536902f416e53b741b8"
+              "size": 663937,
+              "sha256": "4b6c17865406ee7d2fd45417882c9e55dbb0229b278c2c0563d42e5e61db0974"
             },
             {
               "path": "chs/locales/fi_FEMININE.pak",
@@ -3316,8 +3316,8 @@
             {
               "path": "chs/locales/fil.pak",
               "type": "file",
-              "size": 763351,
-              "sha256": "641e4db72fb9d375a04314b88d85f5ff5ea8b7548a9a54b7ff219a6185d37d91"
+              "size": 748528,
+              "sha256": "26dcfb314fd9ba15f192b1fa0a106750c0367b728ccd198f068b5531015a9540"
             },
             {
               "path": "chs/locales/fil_FEMININE.pak",
@@ -3340,8 +3340,8 @@
             {
               "path": "chs/locales/fr.pak",
               "type": "file",
-              "size": 794860,
-              "sha256": "1cce0e79f44c463d20a3bfe2b472be29fd24038fc226236b63f4e587837d30f7"
+              "size": 779838,
+              "sha256": "7514ffc80128aa3feafeb75a23eb0108c4725e71eb99a9e1d443e9cef7db3e36"
             },
             {
               "path": "chs/locales/fr_FEMININE.pak",
@@ -3364,8 +3364,8 @@
             {
               "path": "chs/locales/gu.pak",
               "type": "file",
-              "size": 1534421,
-              "sha256": "3e773b3d7014cb480fdf23b6ef83d6bce0ae958f7ec4d1c80eecb211b3db41bf"
+              "size": 1505684,
+              "sha256": "2d88a88e4e11beffbe5e4491039ee1ebf111bdf343785f98083df0094396ab83"
             },
             {
               "path": "chs/locales/gu_FEMININE.pak",
@@ -3388,8 +3388,8 @@
             {
               "path": "chs/locales/he.pak",
               "type": "file",
-              "size": 965084,
-              "sha256": "7e6aa0459c1e3b481253687520cf819f92bd8aba349ae40a080c02f628bea72e"
+              "size": 947071,
+              "sha256": "c768159560d9d3dc780cd37772af8d60d7212b14c1ebb73c13cee6b3133b4716"
             },
             {
               "path": "chs/locales/he_FEMININE.pak",
@@ -3412,8 +3412,8 @@
             {
               "path": "chs/locales/hi.pak",
               "type": "file",
-              "size": 1635837,
-              "sha256": "ac43360252661c3b61a7a2fd2f9677ef6e60b5679d1ad5279c51c08557232163"
+              "size": 1605154,
+              "sha256": "ec3da1f99107f85499b7e28cd9c682b4fa10cd43440cd0ef8c9e29231d0ea563"
             },
             {
               "path": "chs/locales/hi_FEMININE.pak",
@@ -3436,8 +3436,8 @@
             {
               "path": "chs/locales/hr.pak",
               "type": "file",
-              "size": 740917,
-              "sha256": "238f0e39f7eb8cba74445d2b447d20b5a532ca35e1b2b909b5058ac19dfdca50"
+              "size": 726967,
+              "sha256": "57ad4a5b34f092a910dcf3f29d454fed4e189eb89d3ba2660e399a8b646cd628"
             },
             {
               "path": "chs/locales/hr_FEMININE.pak",
@@ -3460,8 +3460,8 @@
             {
               "path": "chs/locales/hu.pak",
               "type": "file",
-              "size": 788579,
-              "sha256": "33cb34f8fa8070f81b7134f5697707fb26de1bfa44510e4f9191e684f163f804"
+              "size": 774145,
+              "sha256": "2e9e461157da8fffa74fb9ba6de2a9f58ec9011504483e33ae062c2f2827af46"
             },
             {
               "path": "chs/locales/hu_FEMININE.pak",
@@ -3484,8 +3484,8 @@
             {
               "path": "chs/locales/id.pak",
               "type": "file",
-              "size": 656012,
-              "sha256": "efdec53e040aa9f97cb6abf4120fa6940d54d07d2d2cc53ddb40b3fd2206e5cf"
+              "size": 643579,
+              "sha256": "0f113d0fe6eb33270f84bb59d6a2c3a6a21c4df21c1e70e684e904fb2ff35e3e"
             },
             {
               "path": "chs/locales/id_FEMININE.pak",
@@ -3508,8 +3508,8 @@
             {
               "path": "chs/locales/it.pak",
               "type": "file",
-              "size": 720696,
-              "sha256": "c0548a31193381720f2bd045b37177fa5e1dcbff11239d8aefd6bca6f31c333e"
+              "size": 706963,
+              "sha256": "20592c354637c9634fa16d30c72b608f758a2c68873862286a07109112607964"
             },
             {
               "path": "chs/locales/it_FEMININE.pak",
@@ -3532,8 +3532,8 @@
             {
               "path": "chs/locales/ja.pak",
               "type": "file",
-              "size": 873125,
-              "sha256": "5e6faaa4c10df8f6596bb5ea34b86b842798c6335b0e074677b900a275ebf867"
+              "size": 858138,
+              "sha256": "090faf9ec2e204787c98dc949a00b4679f11054705bd5613ced1b53dad230c54"
             },
             {
               "path": "chs/locales/ja_FEMININE.pak",
@@ -3556,8 +3556,8 @@
             {
               "path": "chs/locales/kn.pak",
               "type": "file",
-              "size": 1762619,
-              "sha256": "8ed2778fc0dd0151e04846428bd5c1115cdeb2dbdd0658801722b13282b50c26"
+              "size": 1730391,
+              "sha256": "a0a714cbdd449b2b5459a795589d8cd0bfe25732cd75bf1cd397092ed56ed3b6"
             },
             {
               "path": "chs/locales/kn_FEMININE.pak",
@@ -3580,8 +3580,8 @@
             {
               "path": "chs/locales/ko.pak",
               "type": "file",
-              "size": 745486,
-              "sha256": "c16ad217b12cfab372685d41ec1801b3860d78c0ab9fe828e58827d2f4c20fbf"
+              "size": 731815,
+              "sha256": "0731917c4de6c456ee40619a2d41e7f80f07d37e06ef33e5e41080c6baa9db47"
             },
             {
               "path": "chs/locales/ko_FEMININE.pak",
@@ -3604,8 +3604,8 @@
             {
               "path": "chs/locales/lt.pak",
               "type": "file",
-              "size": 807461,
-              "sha256": "d568072fdf7ec429eefd1bbe0a19f00b3322de92235229e8e2f6a800a72d586d"
+              "size": 792199,
+              "sha256": "e0d4e54117d1db3e308567496b9e33702faedfe906fde48e918c30b3779ba2cd"
             },
             {
               "path": "chs/locales/lt_FEMININE.pak",
@@ -3628,8 +3628,8 @@
             {
               "path": "chs/locales/lv.pak",
               "type": "file",
-              "size": 802084,
-              "sha256": "e0d4ed1906b059a00fb0907d75e82d61acb8bf15ae06723c074403e8d4ec8e95"
+              "size": 787068,
+              "sha256": "6d66f47b6d81e0ec64736aa15118639a7a35bb587f83b9ea13cc28e6a9fa70dd"
             },
             {
               "path": "chs/locales/lv_FEMININE.pak",
@@ -3652,8 +3652,8 @@
             {
               "path": "chs/locales/ml.pak",
               "type": "file",
-              "size": 1803844,
-              "sha256": "15792eae5777edc273ad394934266151354cc4712a5bc56b0100ab35d80d1334"
+              "size": 1770711,
+              "sha256": "11025397d494ed0f01404bc196062978456c44629fb4ad44bb0c40f9552d79eb"
             },
             {
               "path": "chs/locales/ml_FEMININE.pak",
@@ -3676,8 +3676,8 @@
             {
               "path": "chs/locales/mr.pak",
               "type": "file",
-              "size": 1499768,
-              "sha256": "266b9571ec1d4eaf1a1f608b653a93fbddb7d416e2b9c035ce7f5c3d8365df88"
+              "size": 1473596,
+              "sha256": "1eac34f1ce1f60fa80ad48096c786fef7b7a7150fea1626bae5155f08d7a0c9f"
             },
             {
               "path": "chs/locales/mr_FEMININE.pak",
@@ -3700,8 +3700,8 @@
             {
               "path": "chs/locales/ms.pak",
               "type": "file",
-              "size": 688475,
-              "sha256": "8dbfb019d77c467806352d7208df859d27e7f1c5f3732ccb99450175e419fef6"
+              "size": 674539,
+              "sha256": "a5edc496571c40ba4e4ab0250a52cff0a773d7b3a1d0a293bc12acd0de46265c"
             },
             {
               "path": "chs/locales/ms_FEMININE.pak",
@@ -3724,8 +3724,8 @@
             {
               "path": "chs/locales/nb.pak",
               "type": "file",
-              "size": 656159,
-              "sha256": "3c0b19c0f29dda16077e2f0850910555afe9b2feff26f34669c834e14c0ab9d2"
+              "size": 643932,
+              "sha256": "b2a407ec4d86adbcc0e89b237cdc007da28e856a3c99f2a8dd5142bc197af5ec"
             },
             {
               "path": "chs/locales/nb_FEMININE.pak",
@@ -3748,8 +3748,8 @@
             {
               "path": "chs/locales/nl.pak",
               "type": "file",
-              "size": 685155,
-              "sha256": "3463111ca4c8865fe65c3622f709e1d887424eff6b310c0bab601c4485960dc9"
+              "size": 672609,
+              "sha256": "cd1162696f2b00f64e54c164399ba057a7401ae19e258be22f7c68c3174104a9"
             },
             {
               "path": "chs/locales/nl_FEMININE.pak",
@@ -3772,8 +3772,8 @@
             {
               "path": "chs/locales/pl.pak",
               "type": "file",
-              "size": 771425,
-              "sha256": "fd15c4ff06cdf073759a966a2fa9f7f5c4532683d6884beb00338121719f0412"
+              "size": 757093,
+              "sha256": "5337056a477c0804d0b59e004ef305a212a7309041adb3c941d66e204081e95a"
             },
             {
               "path": "chs/locales/pl_FEMININE.pak",
@@ -3796,8 +3796,8 @@
             {
               "path": "chs/locales/pt-BR.pak",
               "type": "file",
-              "size": 719980,
-              "sha256": "831d4ec3a3cc4acd1fb421ad996a98fea50b24f79713e9f5b9d2c783de9f3fd4"
+              "size": 706311,
+              "sha256": "cbfd5ce3f1b085f86d3fbe31085552bd0ff2a2aa7eb63f1eae7997697dd0c4b0"
             },
             {
               "path": "chs/locales/pt-BR_FEMININE.pak",
@@ -3820,8 +3820,8 @@
             {
               "path": "chs/locales/pt-PT.pak",
               "type": "file",
-              "size": 722238,
-              "sha256": "541c1ba89227ea08c937d277d23b2ef5646764a575bf11d6b055cd202f1b9d52"
+              "size": 708507,
+              "sha256": "8d356030b504cb414d4af4947b9f1a63fd24cb55265be07d44c49b5335597d08"
             },
             {
               "path": "chs/locales/pt-PT_FEMININE.pak",
@@ -3844,8 +3844,8 @@
             {
               "path": "chs/locales/ro.pak",
               "type": "file",
-              "size": 748256,
-              "sha256": "cf17979b2bd741ff37aa999e9cecd095d13d2c1d87c17e764b304606f894457c"
+              "size": 734394,
+              "sha256": "2ef281b58204618f62b56606d2e80a5112a26954658aab8fa6de051be0ccd89c"
             },
             {
               "path": "chs/locales/ro_FEMININE.pak",
@@ -3868,8 +3868,8 @@
             {
               "path": "chs/locales/ru.pak",
               "type": "file",
-              "size": 1241866,
-              "sha256": "0fbe043c284b31e161fbfc8a86134424e732b2809789eaf4c9249180e85aef2b"
+              "size": 1219012,
+              "sha256": "dabf47853979cbc2638a6efb0dbb0286eef46a4d442efbfca08ef899ea3fb455"
             },
             {
               "path": "chs/locales/ru_FEMININE.pak",
@@ -3892,8 +3892,8 @@
             {
               "path": "chs/locales/sk.pak",
               "type": "file",
-              "size": 782643,
-              "sha256": "f627ce15d3d05a39b1f03694c177d3e85a6514846e4565b5834c9f1ff1fdaed4"
+              "size": 767564,
+              "sha256": "14c34062b10965ea7ac8d9f9efcd05abb6d85262c57ad3b14e2de2eb321784ca"
             },
             {
               "path": "chs/locales/sk_FEMININE.pak",
@@ -3916,8 +3916,8 @@
             {
               "path": "chs/locales/sl.pak",
               "type": "file",
-              "size": 747355,
-              "sha256": "74a86374d2628cb187fd886cb2893f25c449a17ad06bbd8da7b17bbd81bd5419"
+              "size": 733289,
+              "sha256": "223ad3f091671618bbe63f84cc3737de9b65de6333c52c0d74e87cad41251275"
             },
             {
               "path": "chs/locales/sl_FEMININE.pak",
@@ -3940,8 +3940,8 @@
             {
               "path": "chs/locales/sr.pak",
               "type": "file",
-              "size": 1147954,
-              "sha256": "a1dd3e96040d8939efa35d1081d713a2d47d187d19a076c78cb29892b5ba42f5"
+              "size": 1126017,
+              "sha256": "0d09d06acf901fbffcfd57aaa01e77663d8850ed68eb648d8ab35f0fb6d0ed99"
             },
             {
               "path": "chs/locales/sr_FEMININE.pak",
@@ -3964,8 +3964,8 @@
             {
               "path": "chs/locales/sv.pak",
               "type": "file",
-              "size": 667389,
-              "sha256": "df8258ece56965013f753c255671b798050c1516027b068189d822db547b2b90"
+              "size": 654317,
+              "sha256": "6ff82b370c67e963046044e671be333531002a42f0c2a9c779e37be9048f55d1"
             },
             {
               "path": "chs/locales/sv_FEMININE.pak",
@@ -3988,8 +3988,8 @@
             {
               "path": "chs/locales/sw.pak",
               "type": "file",
-              "size": 705789,
-              "sha256": "409f86913a7473543ff9480f7b0a57019922aa823a29e6d10e6999623db9b3f1"
+              "size": 692560,
+              "sha256": "fe513c506ea7a4640fc4101e5c7d02a4cd2c922f967409f741e0fa6ec06c5f88"
             },
             {
               "path": "chs/locales/sw_FEMININE.pak",
@@ -4012,8 +4012,8 @@
             {
               "path": "chs/locales/ta.pak",
               "type": "file",
-              "size": 1798207,
-              "sha256": "46f0c6b19097e8f8aa3d673687631d4c9c4719bf7f6f7560098aa05edde3f74a"
+              "size": 1764237,
+              "sha256": "79282c2295568490a4e8b35e2ffb30ef5a55e982944820c66e492a239b0bac85"
             },
             {
               "path": "chs/locales/ta_FEMININE.pak",
@@ -4036,8 +4036,8 @@
             {
               "path": "chs/locales/te.pak",
               "type": "file",
-              "size": 1665309,
-              "sha256": "781cb83cd86c4325bbffc005aee9110d36579ac99936cfcf610931e36159b38e"
+              "size": 1634246,
+              "sha256": "2e917b67f43bbc7e0018666c3658172423555d2ea47e1ba39f63c129ef8c12a4"
             },
             {
               "path": "chs/locales/te_FEMININE.pak",
@@ -4060,8 +4060,8 @@
             {
               "path": "chs/locales/th.pak",
               "type": "file",
-              "size": 1396518,
-              "sha256": "f201162b16d1cab1adf8c9f3ed8209454fd5fbfc990c0a0b130c615bca37d626"
+              "size": 1371061,
+              "sha256": "293ce32f2e9b65536a80b623704678a2af5c2c77f04f51fb6c743ec7d7866455"
             },
             {
               "path": "chs/locales/th_FEMININE.pak",
@@ -4084,8 +4084,8 @@
             {
               "path": "chs/locales/tr.pak",
               "type": "file",
-              "size": 719616,
-              "sha256": "ca3a1e14705ef3011fd53e4d615f5d30b6ea569ec811d7a5d8b92c39eb9af03e"
+              "size": 705420,
+              "sha256": "dbb99fe54d59f3861078991272ac5670ecdaf30d24c4549ed63cc43fef7032a2"
             },
             {
               "path": "chs/locales/tr_FEMININE.pak",
@@ -4108,8 +4108,8 @@
             {
               "path": "chs/locales/uk.pak",
               "type": "file",
-              "size": 1251116,
-              "sha256": "6aaf9a6223d420680e280c488154d47f9974cfde3c265351addd3a86eeaab3b3"
+              "size": 1227523,
+              "sha256": "0e097cbb53b877069584d1efa3fed1bd20777a7bacee96adc7a79a3047abff46"
             },
             {
               "path": "chs/locales/uk_FEMININE.pak",
@@ -4132,8 +4132,8 @@
             {
               "path": "chs/locales/ur.pak",
               "type": "file",
-              "size": 1070398,
-              "sha256": "47bdbfb43591ff0c61390cf57eafb60750afe6f835aa864d04201e28301c270b"
+              "size": 1050295,
+              "sha256": "564ba7b0b5ece6aa1729f6dcaf12968a9828e39ed3265e96a2c9e305ecca3501"
             },
             {
               "path": "chs/locales/ur_FEMININE.pak",
@@ -4156,8 +4156,8 @@
             {
               "path": "chs/locales/vi.pak",
               "type": "file",
-              "size": 855094,
-              "sha256": "dc31b98941cbc3302bdbc2657a704b956b8756b8104689c8ffb00aedef624d0a"
+              "size": 842371,
+              "sha256": "2ab74511069923dfc1541218dac1d0d79eb1419f181762361621a0d5650bbf36"
             },
             {
               "path": "chs/locales/vi_FEMININE.pak",
@@ -4180,8 +4180,8 @@
             {
               "path": "chs/locales/zh-CN.pak",
               "type": "file",
-              "size": 613166,
-              "sha256": "fe83c337cb3f1f197c0a78ba1afd0c5f86c008a0cf42f432d3d4bb4d9722a403"
+              "size": 604077,
+              "sha256": "40944c833bd8952ac136fd74dd5f7540476e0ed613c3b8454b788881cf6cf912"
             },
             {
               "path": "chs/locales/zh-CN_FEMININE.pak",
@@ -4204,8 +4204,8 @@
             {
               "path": "chs/locales/zh-TW.pak",
               "type": "file",
-              "size": 606480,
-              "sha256": "ba443916c71de174d7a6f7a18abb9d2c8f2f4e35d280d3b56778b6ae7a2a6f81"
+              "size": 595109,
+              "sha256": "183e69ad4592ee25e6a5d9bf1f045db77285570ec2589eb2189825304d7f5751"
             },
             {
               "path": "chs/locales/zh-TW_FEMININE.pak",
@@ -4234,8 +4234,8 @@
             {
               "path": "chs/v8_context_snapshot.bin",
               "type": "file",
-              "size": 709560,
-              "sha256": "5bdabaf06c9f17cb318ed361cfbfc8cdaf9d22460f4f8e7d71dbc3b37446e64d"
+              "size": 714024,
+              "sha256": "633ba56b2315469e0e377057ace91accffd84b893c6f1b7fd18b4e1c09a988d7"
             },
             {
               "path": "chs/vk_swiftshader_icd.json",
@@ -4244,8 +4244,8 @@
               "sha256": "c9eef28b6b984fec220ef0abfecc40b502d46946706e47bfe97707027cb818bd"
             }
           ],
-          "installedBytes": 295396797,
-          "peakBytes": 428449609
+          "installedBytes": 294117097,
+          "peakBytes": 427076038
         },
         "linux-arm64": {
           "provider": "private",
@@ -4255,7 +4255,7 @@
             {
               "name": "chrome-headless-shell-linux-arm64.zip",
               "urls": [
-                "https://storage.googleapis.com/chrome-for-testing-public/158.0.8127.107/linux-arm64/chrome-headless-shell-linux-arm64.zip"
+                "https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.59/linux-arm64/chrome-headless-shell-linux-arm64.zip"
               ],
               "kind": "zip",
               "extract": [
@@ -4264,8 +4264,8 @@
                   "to": "chs"
                 }
               ],
-              "sha256": "efa5fb5763113b9ef27ca815ec53550e20626c033681a59a7f00bbbde7a59bcd",
-              "size": 129988285,
+              "sha256": "d5ab64c278bdc6902aa45101a5b35901436e6f1334c4792a5272a1f1976f1359",
+              "size": 130026028,
               "upstreamCheck": "Google Cloud Storage x-goog-hash MD5 matches; SHA-256 TRUSTED ON FIRST FETCH (needs a second network's agreement)"
             }
           ],
@@ -4283,14 +4283,14 @@
             {
               "path": "chs/LICENSE.headless_shell",
               "type": "file",
-              "size": 2342403,
-              "sha256": "dd98ccbd268687cc52554f51179fe9781ea87bd94cb2afad803b24d6cc087217"
+              "size": 2293456,
+              "sha256": "fe9fd59e07a27efa69c816d4726b68564df93cd4b666eb81ac75df9dd61e2f92"
             },
             {
               "path": "chs/chrome-headless-shell",
               "type": "file",
-              "size": 204803472,
-              "sha256": "3b685ec037ef426c9ac14071cff608c9471a7323e6ba1baf0014989706088c08"
+              "size": 203885968,
+              "sha256": "268cc8364093c63960c9e0fb4abb9d7b88bb061ab04d5e1faf18f859ca07a662"
             },
             {
               "path": "chs/deb.deps",
@@ -4302,19 +4302,19 @@
               "path": "chs/headless_command_resources.pak",
               "type": "file",
               "size": 2662,
-              "sha256": "d7e155ff1133b2ffbe2b195b0ab7be54f6c4c6db041f523004825a3feaf6c2e9"
+              "sha256": "5b609ea72566e8951482daf3096cf509509c50eda92989477a7db8a107775146"
             },
             {
               "path": "chs/headless_lib_data.pak",
               "type": "file",
-              "size": 736647,
-              "sha256": "9babce8e3562120e6149c91f930526f56eecd05b69cbad93d55d0c565395d998"
+              "size": 695289,
+              "sha256": "5339175ad861c0d89148d1e64ed68017d7d22c9a27ca34563ccb8843edadd588"
             },
             {
               "path": "chs/headless_lib_strings.pak",
               "type": "file",
-              "size": 5047262,
-              "sha256": "ea06128d3b6920fd6c745692cc0e7dec6a787699f168d41d76ed637cfd5b17ea"
+              "size": 4845584,
+              "sha256": "21633da142732f27f51d15ada8d7bc1d0dbb74bb9f36209f67ccebc612fd48ab"
             },
             {
               "path": "chs/hyphen-data",
@@ -4635,32 +4635,32 @@
             {
               "path": "chs/icudtl.dat",
               "type": "file",
-              "size": 10824576,
-              "sha256": "e1ed8f674bb8449731b79cae956042da59f9ecbd37c8d3f86586a22b4836e5b2"
+              "size": 10686384,
+              "sha256": "eccdb4c815b98d90dba72c85f156ca3ced5a2625923655f50d8702217951d15c"
             },
             {
               "path": "chs/libEGL.so",
               "type": "file",
-              "size": 241000,
-              "sha256": "9c511c5bb4af150ca916b7b7247e43ba16c5fc55e2c470ac7911aced4d2a4bf9"
+              "size": 242384,
+              "sha256": "d677032f49bf1f7c5dd0ce6b9c5dda58a8fa57eb4fb988640ce477b44fe3d29e"
             },
             {
               "path": "chs/libGLESv2.so",
               "type": "file",
-              "size": 241008,
-              "sha256": "fcd26c2c6c143492c4d2939951fb0021fb981737bb3169d269488e5b837b5f5d"
+              "size": 242392,
+              "sha256": "8840f3833dbfa5d8f4b23622d0a5798ed992db724a5da5e71764d9587a686f42"
             },
             {
               "path": "chs/libvk_swiftshader.so",
               "type": "file",
-              "size": 17044304,
-              "sha256": "62b1eac2ce5b4b3ff892562044de41de5c0ccdea06e6fb7acafab82905781f19"
+              "size": 17591424,
+              "sha256": "c1001a6a7918386515a358c74aa2430728f6be1e2917cf49822b6d99023d7cf2"
             },
             {
               "path": "chs/libvulkan.so.1",
               "type": "file",
-              "size": 702496,
-              "sha256": "3b2b0e8886682be22878dba2f8d30596103cfb07fdc41c2f3a50421e5908bcb8"
+              "size": 635640,
+              "sha256": "3f82b8a9beb67f525de190981a3b61390f56124e20f3a54e8eebbb1fe7042be5"
             },
             {
               "path": "chs/locales",
@@ -4669,8 +4669,8 @@
             {
               "path": "chs/locales/af.pak",
               "type": "file",
-              "size": 650580,
-              "sha256": "caf4269c2e62e4cf67c9c24a6275bf9e3a9a85da1d5c001af327b9b0d798ecf5"
+              "size": 639863,
+              "sha256": "9087448e60136001c8841808b7e65da6a2b68f563c8e296433b8ebf06a1f6d0a"
             },
             {
               "path": "chs/locales/af_FEMININE.pak",
@@ -4693,8 +4693,8 @@
             {
               "path": "chs/locales/am.pak",
               "type": "file",
-              "size": 1056371,
-              "sha256": "1dc77020f9092772984673b702cd4a2334b46dcab67f947a5266434a516b563e"
+              "size": 1038102,
+              "sha256": "6bb7a1d7b60bce3a9e294cb6b2c8be8fbbdcd9c61fd10f297a8198b0262da829"
             },
             {
               "path": "chs/locales/am_FEMININE.pak",
@@ -4717,8 +4717,8 @@
             {
               "path": "chs/locales/ar.pak",
               "type": "file",
-              "size": 1178293,
-              "sha256": "729a86e791fbb57f4a6104ed1d8ca7470dd6ea6acb97d6c035f1633237441460"
+              "size": 1164681,
+              "sha256": "e9ae82df7a34acc89a3f2d52ad59d28bc4c2cbeb66149ac8f95dbaf9dcfb8351"
             },
             {
               "path": "chs/locales/ar_FEMININE.pak",
@@ -4741,8 +4741,8 @@
             {
               "path": "chs/locales/bg.pak",
               "type": "file",
-              "size": 1209798,
-              "sha256": "a93a712cbba6556e20a3bd5eb6e2d5ff19cc6f5a2dcae43fe8b5ff66e3f018be"
+              "size": 1188698,
+              "sha256": "9d6c9a72a9c9129eb567702db6f66f40de9c6f93e3e201aef5fe98cd9d55fba5"
             },
             {
               "path": "chs/locales/bg_FEMININE.pak",
@@ -4765,8 +4765,8 @@
             {
               "path": "chs/locales/bn.pak",
               "type": "file",
-              "size": 1548112,
-              "sha256": "600afe212bd32b3ac4d90d0fc5b720706d2280993739c456c4753896f136f6a6"
+              "size": 1519957,
+              "sha256": "fb1effbda9923d8c16ee4fe25479eb1d1e73058aef152b6c61aa7d869ab07692"
             },
             {
               "path": "chs/locales/bn_FEMININE.pak",
@@ -4789,8 +4789,8 @@
             {
               "path": "chs/locales/ca.pak",
               "type": "file",
-              "size": 744839,
-              "sha256": "a0b81d99fd6d71486b9304c81efde578ca16fbd515c3268311618f56f3eb4ae2"
+              "size": 730466,
+              "sha256": "21f164e5129f3d2b2478eba0cc7e4855559c55c3f7db3510cf72f0a6cc27443d"
             },
             {
               "path": "chs/locales/ca_FEMININE.pak",
@@ -4813,8 +4813,8 @@
             {
               "path": "chs/locales/cs.pak",
               "type": "file",
-              "size": 770661,
-              "sha256": "e0d05d55eee20ca572f2719b3f466a0f4d750bd81ea04285dcc3abb6831c0a54"
+              "size": 756260,
+              "sha256": "d8f91e994db240a111739b58a7b7cc77c188f6a46db9020241905cc71a8a7d7d"
             },
             {
               "path": "chs/locales/cs_FEMININE.pak",
@@ -4837,8 +4837,8 @@
             {
               "path": "chs/locales/da.pak",
               "type": "file",
-              "size": 691575,
-              "sha256": "341f7b0780eccb4201365b50a25ad06ec891790940f82e73c7d812a0c3450eae"
+              "size": 678655,
+              "sha256": "9e63ebdb4ea32b92a2b4dfee5de243a245f67e8ba9bea42df2b1aa7c16cfb5e1"
             },
             {
               "path": "chs/locales/da_FEMININE.pak",
@@ -4861,8 +4861,8 @@
             {
               "path": "chs/locales/de.pak",
               "type": "file",
-              "size": 749037,
-              "sha256": "c1318c650cbc0db93747e91f9b7c47fe6da4f86322f467b8f8676b5179ee7152"
+              "size": 735905,
+              "sha256": "5d336b15e2c00bf21e3b0386cee206f369e2cb1386dcf564bd5a8a66fbc94da2"
             },
             {
               "path": "chs/locales/de_FEMININE.pak",
@@ -4885,8 +4885,8 @@
             {
               "path": "chs/locales/el.pak",
               "type": "file",
-              "size": 1328179,
-              "sha256": "39eb23e96d21cf6a2f526384a91446db3f272d349defba188dcfc524249472f5"
+              "size": 1303702,
+              "sha256": "4711cacac08bb3e002f68d7b70631e97f58420e7c5a8b4cdc7f5691b48ecf1de"
             },
             {
               "path": "chs/locales/el_FEMININE.pak",
@@ -4909,8 +4909,8 @@
             {
               "path": "chs/locales/en-GB.pak",
               "type": "file",
-              "size": 595970,
-              "sha256": "48601f5f631907012ee06284435989da2a80ff0b1e651145aeec7f2e7f855d30"
+              "size": 584975,
+              "sha256": "05cb103684375baaa8480dd9cd46ddeb120a793ae8610bd841d0eaf0cc7b6097"
             },
             {
               "path": "chs/locales/en-GB_FEMININE.pak",
@@ -4933,8 +4933,8 @@
             {
               "path": "chs/locales/en-US.pak",
               "type": "file",
-              "size": 603572,
-              "sha256": "2277e3feef42e62c978733a8a028edb8b51d4e9dddc919967ba63384997c68d8"
+              "size": 592412,
+              "sha256": "fe183d222870f67567d0211530484c7487449b2fc20e724ab6faa9fe99a4f174"
             },
             {
               "path": "chs/locales/en-US_FEMININE.pak",
@@ -4957,8 +4957,8 @@
             {
               "path": "chs/locales/es-419.pak",
               "type": "file",
-              "size": 730327,
-              "sha256": "146e33ef44665a9956ba3607e66c4e7fe97d5e513f18d3078d89886894e7ef90"
+              "size": 717255,
+              "sha256": "16e7bdb82de04f1560222fe856fc6e88a49a7683b3a0abc37a4a0812790fd2da"
             },
             {
               "path": "chs/locales/es-419_FEMININE.pak",
@@ -4981,8 +4981,8 @@
             {
               "path": "chs/locales/es.pak",
               "type": "file",
-              "size": 724816,
-              "sha256": "be9b8ada3bc1724acab5971528dac59c20888676f3284f3f1cae26c37a8df219"
+              "size": 711027,
+              "sha256": "cfe90f05aef581c73c2489f8e648483c4727e3e636616c5b149b4c20b1bfb886"
             },
             {
               "path": "chs/locales/es_FEMININE.pak",
@@ -5005,8 +5005,8 @@
             {
               "path": "chs/locales/et.pak",
               "type": "file",
-              "size": 664756,
-              "sha256": "901e1d0299ddb7e91db8a43e1150ae945582b2aa231802d41b5f342ec68fc241"
+              "size": 652673,
+              "sha256": "07b6c5adf117337e833b28066e9daf70fe749998c121f593deb83906449177a6"
             },
             {
               "path": "chs/locales/et_FEMININE.pak",
@@ -5029,8 +5029,8 @@
             {
               "path": "chs/locales/fa.pak",
               "type": "file",
-              "size": 1096246,
-              "sha256": "ead161a033b607c47b68928fcf702261ebc0188b7a131ccc74020dc1d422f353"
+              "size": 1077371,
+              "sha256": "2450504ff340be326896dcef0c8c01bf61301c18382bb8d16cfe57409c85b760"
             },
             {
               "path": "chs/locales/fa_FEMININE.pak",
@@ -5053,8 +5053,8 @@
             {
               "path": "chs/locales/fi.pak",
               "type": "file",
-              "size": 676066,
-              "sha256": "ea9df77074515811a0ae19e783d707783289df0c4938e536902f416e53b741b8"
+              "size": 663937,
+              "sha256": "4b6c17865406ee7d2fd45417882c9e55dbb0229b278c2c0563d42e5e61db0974"
             },
             {
               "path": "chs/locales/fi_FEMININE.pak",
@@ -5077,8 +5077,8 @@
             {
               "path": "chs/locales/fil.pak",
               "type": "file",
-              "size": 763351,
-              "sha256": "641e4db72fb9d375a04314b88d85f5ff5ea8b7548a9a54b7ff219a6185d37d91"
+              "size": 748528,
+              "sha256": "26dcfb314fd9ba15f192b1fa0a106750c0367b728ccd198f068b5531015a9540"
             },
             {
               "path": "chs/locales/fil_FEMININE.pak",
@@ -5101,8 +5101,8 @@
             {
               "path": "chs/locales/fr.pak",
               "type": "file",
-              "size": 794860,
-              "sha256": "1cce0e79f44c463d20a3bfe2b472be29fd24038fc226236b63f4e587837d30f7"
+              "size": 779838,
+              "sha256": "7514ffc80128aa3feafeb75a23eb0108c4725e71eb99a9e1d443e9cef7db3e36"
             },
             {
               "path": "chs/locales/fr_FEMININE.pak",
@@ -5125,8 +5125,8 @@
             {
               "path": "chs/locales/gu.pak",
               "type": "file",
-              "size": 1534421,
-              "sha256": "3e773b3d7014cb480fdf23b6ef83d6bce0ae958f7ec4d1c80eecb211b3db41bf"
+              "size": 1505684,
+              "sha256": "2d88a88e4e11beffbe5e4491039ee1ebf111bdf343785f98083df0094396ab83"
             },
             {
               "path": "chs/locales/gu_FEMININE.pak",
@@ -5149,8 +5149,8 @@
             {
               "path": "chs/locales/he.pak",
               "type": "file",
-              "size": 965084,
-              "sha256": "7e6aa0459c1e3b481253687520cf819f92bd8aba349ae40a080c02f628bea72e"
+              "size": 947071,
+              "sha256": "c768159560d9d3dc780cd37772af8d60d7212b14c1ebb73c13cee6b3133b4716"
             },
             {
               "path": "chs/locales/he_FEMININE.pak",
@@ -5173,8 +5173,8 @@
             {
               "path": "chs/locales/hi.pak",
               "type": "file",
-              "size": 1635837,
-              "sha256": "ac43360252661c3b61a7a2fd2f9677ef6e60b5679d1ad5279c51c08557232163"
+              "size": 1605154,
+              "sha256": "ec3da1f99107f85499b7e28cd9c682b4fa10cd43440cd0ef8c9e29231d0ea563"
             },
             {
               "path": "chs/locales/hi_FEMININE.pak",
@@ -5197,8 +5197,8 @@
             {
               "path": "chs/locales/hr.pak",
               "type": "file",
-              "size": 740917,
-              "sha256": "238f0e39f7eb8cba74445d2b447d20b5a532ca35e1b2b909b5058ac19dfdca50"
+              "size": 726967,
+              "sha256": "57ad4a5b34f092a910dcf3f29d454fed4e189eb89d3ba2660e399a8b646cd628"
             },
             {
               "path": "chs/locales/hr_FEMININE.pak",
@@ -5221,8 +5221,8 @@
             {
               "path": "chs/locales/hu.pak",
               "type": "file",
-              "size": 788579,
-              "sha256": "33cb34f8fa8070f81b7134f5697707fb26de1bfa44510e4f9191e684f163f804"
+              "size": 774145,
+              "sha256": "2e9e461157da8fffa74fb9ba6de2a9f58ec9011504483e33ae062c2f2827af46"
             },
             {
               "path": "chs/locales/hu_FEMININE.pak",
@@ -5245,8 +5245,8 @@
             {
               "path": "chs/locales/id.pak",
               "type": "file",
-              "size": 656012,
-              "sha256": "efdec53e040aa9f97cb6abf4120fa6940d54d07d2d2cc53ddb40b3fd2206e5cf"
+              "size": 643579,
+              "sha256": "0f113d0fe6eb33270f84bb59d6a2c3a6a21c4df21c1e70e684e904fb2ff35e3e"
             },
             {
               "path": "chs/locales/id_FEMININE.pak",
@@ -5269,8 +5269,8 @@
             {
               "path": "chs/locales/it.pak",
               "type": "file",
-              "size": 720696,
-              "sha256": "c0548a31193381720f2bd045b37177fa5e1dcbff11239d8aefd6bca6f31c333e"
+              "size": 706963,
+              "sha256": "20592c354637c9634fa16d30c72b608f758a2c68873862286a07109112607964"
             },
             {
               "path": "chs/locales/it_FEMININE.pak",
@@ -5293,8 +5293,8 @@
             {
               "path": "chs/locales/ja.pak",
               "type": "file",
-              "size": 873125,
-              "sha256": "5e6faaa4c10df8f6596bb5ea34b86b842798c6335b0e074677b900a275ebf867"
+              "size": 858138,
+              "sha256": "090faf9ec2e204787c98dc949a00b4679f11054705bd5613ced1b53dad230c54"
             },
             {
               "path": "chs/locales/ja_FEMININE.pak",
@@ -5317,8 +5317,8 @@
             {
               "path": "chs/locales/kn.pak",
               "type": "file",
-              "size": 1762619,
-              "sha256": "8ed2778fc0dd0151e04846428bd5c1115cdeb2dbdd0658801722b13282b50c26"
+              "size": 1730391,
+              "sha256": "a0a714cbdd449b2b5459a795589d8cd0bfe25732cd75bf1cd397092ed56ed3b6"
             },
             {
               "path": "chs/locales/kn_FEMININE.pak",
@@ -5341,8 +5341,8 @@
             {
               "path": "chs/locales/ko.pak",
               "type": "file",
-              "size": 745486,
-              "sha256": "c16ad217b12cfab372685d41ec1801b3860d78c0ab9fe828e58827d2f4c20fbf"
+              "size": 731815,
+              "sha256": "0731917c4de6c456ee40619a2d41e7f80f07d37e06ef33e5e41080c6baa9db47"
             },
             {
               "path": "chs/locales/ko_FEMININE.pak",
@@ -5365,8 +5365,8 @@
             {
               "path": "chs/locales/lt.pak",
               "type": "file",
-              "size": 807461,
-              "sha256": "d568072fdf7ec429eefd1bbe0a19f00b3322de92235229e8e2f6a800a72d586d"
+              "size": 792199,
+              "sha256": "e0d4e54117d1db3e308567496b9e33702faedfe906fde48e918c30b3779ba2cd"
             },
             {
               "path": "chs/locales/lt_FEMININE.pak",
@@ -5389,8 +5389,8 @@
             {
               "path": "chs/locales/lv.pak",
               "type": "file",
-              "size": 802084,
-              "sha256": "e0d4ed1906b059a00fb0907d75e82d61acb8bf15ae06723c074403e8d4ec8e95"
+              "size": 787068,
+              "sha256": "6d66f47b6d81e0ec64736aa15118639a7a35bb587f83b9ea13cc28e6a9fa70dd"
             },
             {
               "path": "chs/locales/lv_FEMININE.pak",
@@ -5413,8 +5413,8 @@
             {
               "path": "chs/locales/ml.pak",
               "type": "file",
-              "size": 1803844,
-              "sha256": "15792eae5777edc273ad394934266151354cc4712a5bc56b0100ab35d80d1334"
+              "size": 1770711,
+              "sha256": "11025397d494ed0f01404bc196062978456c44629fb4ad44bb0c40f9552d79eb"
             },
             {
               "path": "chs/locales/ml_FEMININE.pak",
@@ -5437,8 +5437,8 @@
             {
               "path": "chs/locales/mr.pak",
               "type": "file",
-              "size": 1499768,
-              "sha256": "266b9571ec1d4eaf1a1f608b653a93fbddb7d416e2b9c035ce7f5c3d8365df88"
+              "size": 1473596,
+              "sha256": "1eac34f1ce1f60fa80ad48096c786fef7b7a7150fea1626bae5155f08d7a0c9f"
             },
             {
               "path": "chs/locales/mr_FEMININE.pak",
@@ -5461,8 +5461,8 @@
             {
               "path": "chs/locales/ms.pak",
               "type": "file",
-              "size": 688475,
-              "sha256": "8dbfb019d77c467806352d7208df859d27e7f1c5f3732ccb99450175e419fef6"
+              "size": 674539,
+              "sha256": "a5edc496571c40ba4e4ab0250a52cff0a773d7b3a1d0a293bc12acd0de46265c"
             },
             {
               "path": "chs/locales/ms_FEMININE.pak",
@@ -5485,8 +5485,8 @@
             {
               "path": "chs/locales/nb.pak",
               "type": "file",
-              "size": 656159,
-              "sha256": "3c0b19c0f29dda16077e2f0850910555afe9b2feff26f34669c834e14c0ab9d2"
+              "size": 643932,
+              "sha256": "b2a407ec4d86adbcc0e89b237cdc007da28e856a3c99f2a8dd5142bc197af5ec"
             },
             {
               "path": "chs/locales/nb_FEMININE.pak",
@@ -5509,8 +5509,8 @@
             {
               "path": "chs/locales/nl.pak",
               "type": "file",
-              "size": 685155,
-              "sha256": "3463111ca4c8865fe65c3622f709e1d887424eff6b310c0bab601c4485960dc9"
+              "size": 672609,
+              "sha256": "cd1162696f2b00f64e54c164399ba057a7401ae19e258be22f7c68c3174104a9"
             },
             {
               "path": "chs/locales/nl_FEMININE.pak",
@@ -5533,8 +5533,8 @@
             {
               "path": "chs/locales/pl.pak",
               "type": "file",
-              "size": 771425,
-              "sha256": "fd15c4ff06cdf073759a966a2fa9f7f5c4532683d6884beb00338121719f0412"
+              "size": 757093,
+              "sha256": "5337056a477c0804d0b59e004ef305a212a7309041adb3c941d66e204081e95a"
             },
             {
               "path": "chs/locales/pl_FEMININE.pak",
@@ -5557,8 +5557,8 @@
             {
               "path": "chs/locales/pt-BR.pak",
               "type": "file",
-              "size": 719980,
-              "sha256": "831d4ec3a3cc4acd1fb421ad996a98fea50b24f79713e9f5b9d2c783de9f3fd4"
+              "size": 706311,
+              "sha256": "cbfd5ce3f1b085f86d3fbe31085552bd0ff2a2aa7eb63f1eae7997697dd0c4b0"
             },
             {
               "path": "chs/locales/pt-BR_FEMININE.pak",
@@ -5581,8 +5581,8 @@
             {
               "path": "chs/locales/pt-PT.pak",
               "type": "file",
-              "size": 722238,
-              "sha256": "541c1ba89227ea08c937d277d23b2ef5646764a575bf11d6b055cd202f1b9d52"
+              "size": 708507,
+              "sha256": "8d356030b504cb414d4af4947b9f1a63fd24cb55265be07d44c49b5335597d08"
             },
             {
               "path": "chs/locales/pt-PT_FEMININE.pak",
@@ -5605,8 +5605,8 @@
             {
               "path": "chs/locales/ro.pak",
               "type": "file",
-              "size": 748256,
-              "sha256": "cf17979b2bd741ff37aa999e9cecd095d13d2c1d87c17e764b304606f894457c"
+              "size": 734394,
+              "sha256": "2ef281b58204618f62b56606d2e80a5112a26954658aab8fa6de051be0ccd89c"
             },
             {
               "path": "chs/locales/ro_FEMININE.pak",
@@ -5629,8 +5629,8 @@
             {
               "path": "chs/locales/ru.pak",
               "type": "file",
-              "size": 1241866,
-              "sha256": "0fbe043c284b31e161fbfc8a86134424e732b2809789eaf4c9249180e85aef2b"
+              "size": 1219012,
+              "sha256": "dabf47853979cbc2638a6efb0dbb0286eef46a4d442efbfca08ef899ea3fb455"
             },
             {
               "path": "chs/locales/ru_FEMININE.pak",
@@ -5653,8 +5653,8 @@
             {
               "path": "chs/locales/sk.pak",
               "type": "file",
-              "size": 782643,
-              "sha256": "f627ce15d3d05a39b1f03694c177d3e85a6514846e4565b5834c9f1ff1fdaed4"
+              "size": 767564,
+              "sha256": "14c34062b10965ea7ac8d9f9efcd05abb6d85262c57ad3b14e2de2eb321784ca"
             },
             {
               "path": "chs/locales/sk_FEMININE.pak",
@@ -5677,8 +5677,8 @@
             {
               "path": "chs/locales/sl.pak",
               "type": "file",
-              "size": 747355,
-              "sha256": "74a86374d2628cb187fd886cb2893f25c449a17ad06bbd8da7b17bbd81bd5419"
+              "size": 733289,
+              "sha256": "223ad3f091671618bbe63f84cc3737de9b65de6333c52c0d74e87cad41251275"
             },
             {
               "path": "chs/locales/sl_FEMININE.pak",
@@ -5701,8 +5701,8 @@
             {
               "path": "chs/locales/sr.pak",
               "type": "file",
-              "size": 1147954,
-              "sha256": "a1dd3e96040d8939efa35d1081d713a2d47d187d19a076c78cb29892b5ba42f5"
+              "size": 1126017,
+              "sha256": "0d09d06acf901fbffcfd57aaa01e77663d8850ed68eb648d8ab35f0fb6d0ed99"
             },
             {
               "path": "chs/locales/sr_FEMININE.pak",
@@ -5725,8 +5725,8 @@
             {
               "path": "chs/locales/sv.pak",
               "type": "file",
-              "size": 667389,
-              "sha256": "df8258ece56965013f753c255671b798050c1516027b068189d822db547b2b90"
+              "size": 654317,
+              "sha256": "6ff82b370c67e963046044e671be333531002a42f0c2a9c779e37be9048f55d1"
             },
             {
               "path": "chs/locales/sv_FEMININE.pak",
@@ -5749,8 +5749,8 @@
             {
               "path": "chs/locales/sw.pak",
               "type": "file",
-              "size": 705789,
-              "sha256": "409f86913a7473543ff9480f7b0a57019922aa823a29e6d10e6999623db9b3f1"
+              "size": 692560,
+              "sha256": "fe513c506ea7a4640fc4101e5c7d02a4cd2c922f967409f741e0fa6ec06c5f88"
             },
             {
               "path": "chs/locales/sw_FEMININE.pak",
@@ -5773,8 +5773,8 @@
             {
               "path": "chs/locales/ta.pak",
               "type": "file",
-              "size": 1798207,
-              "sha256": "46f0c6b19097e8f8aa3d673687631d4c9c4719bf7f6f7560098aa05edde3f74a"
+              "size": 1764237,
+              "sha256": "79282c2295568490a4e8b35e2ffb30ef5a55e982944820c66e492a239b0bac85"
             },
             {
               "path": "chs/locales/ta_FEMININE.pak",
@@ -5797,8 +5797,8 @@
             {
               "path": "chs/locales/te.pak",
               "type": "file",
-              "size": 1665309,
-              "sha256": "781cb83cd86c4325bbffc005aee9110d36579ac99936cfcf610931e36159b38e"
+              "size": 1634246,
+              "sha256": "2e917b67f43bbc7e0018666c3658172423555d2ea47e1ba39f63c129ef8c12a4"
             },
             {
               "path": "chs/locales/te_FEMININE.pak",
@@ -5821,8 +5821,8 @@
             {
               "path": "chs/locales/th.pak",
               "type": "file",
-              "size": 1396518,
-              "sha256": "f201162b16d1cab1adf8c9f3ed8209454fd5fbfc990c0a0b130c615bca37d626"
+              "size": 1371061,
+              "sha256": "293ce32f2e9b65536a80b623704678a2af5c2c77f04f51fb6c743ec7d7866455"
             },
             {
               "path": "chs/locales/th_FEMININE.pak",
@@ -5845,8 +5845,8 @@
             {
               "path": "chs/locales/tr.pak",
               "type": "file",
-              "size": 719616,
-              "sha256": "ca3a1e14705ef3011fd53e4d615f5d30b6ea569ec811d7a5d8b92c39eb9af03e"
+              "size": 705420,
+              "sha256": "dbb99fe54d59f3861078991272ac5670ecdaf30d24c4549ed63cc43fef7032a2"
             },
             {
               "path": "chs/locales/tr_FEMININE.pak",
@@ -5869,8 +5869,8 @@
             {
               "path": "chs/locales/uk.pak",
               "type": "file",
-              "size": 1251116,
-              "sha256": "6aaf9a6223d420680e280c488154d47f9974cfde3c265351addd3a86eeaab3b3"
+              "size": 1227523,
+              "sha256": "0e097cbb53b877069584d1efa3fed1bd20777a7bacee96adc7a79a3047abff46"
             },
             {
               "path": "chs/locales/uk_FEMININE.pak",
@@ -5893,8 +5893,8 @@
             {
               "path": "chs/locales/ur.pak",
               "type": "file",
-              "size": 1070398,
-              "sha256": "47bdbfb43591ff0c61390cf57eafb60750afe6f835aa864d04201e28301c270b"
+              "size": 1050295,
+              "sha256": "564ba7b0b5ece6aa1729f6dcaf12968a9828e39ed3265e96a2c9e305ecca3501"
             },
             {
               "path": "chs/locales/ur_FEMININE.pak",
@@ -5917,8 +5917,8 @@
             {
               "path": "chs/locales/vi.pak",
               "type": "file",
-              "size": 855094,
-              "sha256": "dc31b98941cbc3302bdbc2657a704b956b8756b8104689c8ffb00aedef624d0a"
+              "size": 842371,
+              "sha256": "2ab74511069923dfc1541218dac1d0d79eb1419f181762361621a0d5650bbf36"
             },
             {
               "path": "chs/locales/vi_FEMININE.pak",
@@ -5941,8 +5941,8 @@
             {
               "path": "chs/locales/zh-CN.pak",
               "type": "file",
-              "size": 613166,
-              "sha256": "fe83c337cb3f1f197c0a78ba1afd0c5f86c008a0cf42f432d3d4bb4d9722a403"
+              "size": 604077,
+              "sha256": "40944c833bd8952ac136fd74dd5f7540476e0ed613c3b8454b788881cf6cf912"
             },
             {
               "path": "chs/locales/zh-CN_FEMININE.pak",
@@ -5965,8 +5965,8 @@
             {
               "path": "chs/locales/zh-TW.pak",
               "type": "file",
-              "size": 606480,
-              "sha256": "ba443916c71de174d7a6f7a18abb9d2c8f2f4e35d280d3b56778b6ae7a2a6f81"
+              "size": 595109,
+              "sha256": "183e69ad4592ee25e6a5d9bf1f045db77285570ec2589eb2189825304d7f5751"
             },
             {
               "path": "chs/locales/zh-TW_FEMININE.pak",
@@ -5995,8 +5995,8 @@
             {
               "path": "chs/v8_context_snapshot.bin",
               "type": "file",
-              "size": 709560,
-              "sha256": "7a238e5021d300dddd7a1f8444416c65f994ed41a9018dbf039607c854cf2c43"
+              "size": 714024,
+              "sha256": "35be3114356035c1300ca3babe9227bdf15b9542cf53a57c69a3fcdf3c0565c1"
             },
             {
               "path": "chs/vk_swiftshader_icd.json",
@@ -6005,14 +6005,14 @@
               "sha256": "c9eef28b6b984fec220ef0abfecc40b502d46946706e47bfe97707027cb818bd"
             }
           ],
-          "installedBytes": 296637944,
-          "peakBytes": 427674805
+          "installedBytes": 294826100,
+          "peakBytes": 425900704
         }
       }
     },
     {
       "id": "chromium",
-      "version": "158.0.8127.107",
+      "version": "159.0.8154.59",
       "names": {
         "en": "Built-in web browser (Chrome for Testing)",
         "it": "Browser integrato (Chrome for Testing)"
@@ -6039,7 +6039,7 @@
             {
               "name": "chrome-linux64.zip",
               "urls": [
-                "https://storage.googleapis.com/chrome-for-testing-public/158.0.8127.107/linux64/chrome-linux64.zip"
+                "https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.59/linux64/chrome-linux64.zip"
               ],
               "kind": "zip",
               "extract": [
@@ -6048,8 +6048,8 @@
                   "to": "chrome"
                 }
               ],
-              "sha256": "6cd5523dce2a8fe69e1578f36602afcee2ddda3d89ca8030abe25d60929353f7",
-              "size": 208053173,
+              "sha256": "90a50ae501264dcba9ebacf3986475a8ca4fc42c455d06e431da85bea4cca423",
+              "size": 208943154,
               "upstreamCheck": "Google Cloud Storage x-goog-hash MD5 matches; SHA-256 TRUSTED ON FIRST FETCH (needs a second network's agreement)"
             }
           ],
@@ -6113,8 +6113,8 @@
             {
               "path": "chrome/chrome",
               "type": "file",
-              "size": 309214536,
-              "sha256": "eb4d6471bafd4eef111ec65b930be80dbd9543d10fd9bfcc7909914a61ab5058"
+              "size": 311356744,
+              "sha256": "e357836ae85a62af3f1c6fcbfaed34d3542b337119ed9d98f8ea060ae14c8636"
             },
             {
               "path": "chrome/chrome-wrapper",
@@ -6125,26 +6125,26 @@
             {
               "path": "chrome/chrome_100_percent.pak",
               "type": "file",
-              "size": 580677,
-              "sha256": "e6e262130cb532ecb2faab9e0000fd956b8add4efd88d3d9168a17414539252a"
+              "size": 580668,
+              "sha256": "ee8ffbd4a4e50e72487000c7638cb9531e205b3be5d5a96ac669f32824b547cb"
             },
             {
               "path": "chrome/chrome_200_percent.pak",
               "type": "file",
-              "size": 935401,
-              "sha256": "0187ed8a3f59a12796b51cdf9d5685786684a312df5c9f685097c1f00ac26378"
+              "size": 935392,
+              "sha256": "eb7ba155fbd879a6b84faed972c6d0b4421f0bb7889d9c219226e5ecdd9fed07"
             },
             {
               "path": "chrome/chrome_crashpad_handler",
               "type": "file",
-              "size": 2023360,
-              "sha256": "37a310c725f361a2447a9281a0ca8f62a1c77b7a4afd04ef63a9690188d8a3ce"
+              "size": 2039704,
+              "sha256": "feb1851968831bedfe0615d34d84c498697caf77c5a99b93bdfebfff33cf1487"
             },
             {
               "path": "chrome/chrome_sandbox",
               "type": "file",
-              "size": 15296,
-              "sha256": "c6733ac7189cd66d34b0dc5715d58b7ae30b01984a7cc814a7cd8f824f81ea7a"
+              "size": 32400,
+              "sha256": "7d623d855628ce7b83b23cd1e9274ae29ab8033fb02dfeaf5a55e60f101d88e1"
             },
             {
               "path": "chrome/deb.deps",
@@ -6477,32 +6477,32 @@
             {
               "path": "chrome/icudtl.dat",
               "type": "file",
-              "size": 10824576,
-              "sha256": "e1ed8f674bb8449731b79cae956042da59f9ecbd37c8d3f86586a22b4836e5b2"
+              "size": 10686384,
+              "sha256": "eccdb4c815b98d90dba72c85f156ca3ced5a2625923655f50d8702217951d15c"
             },
             {
               "path": "chrome/libEGL.so",
               "type": "file",
-              "size": 235048,
-              "sha256": "566893a04d6cd1e2d4167b4293f5aa235160ce0dfb993fb3ac38157b9c74aa94"
+              "size": 235960,
+              "sha256": "5143708b4a294dd9007f95f4e823d4fb7969244ef6314669e91a4d9a9583e28f"
             },
             {
               "path": "chrome/libGLESv2.so",
               "type": "file",
-              "size": 235048,
-              "sha256": "4a4dc128d8908ea1847b8c1e2391be3e3ece3dccdcfe2bb67d274d1f867dba27"
+              "size": 235960,
+              "sha256": "209900588d0c4e5a9acfb72582a8754c807fc8c3e72315150ee7299c42abd231"
             },
             {
               "path": "chrome/libvk_swiftshader.so",
               "type": "file",
-              "size": 4069768,
-              "sha256": "cb1280ecfa1fee8178534e5aca14106ff9304b7777d32cbb3bc3d9577975f8da"
+              "size": 4582632,
+              "sha256": "115f90e0c1d4e5749ecf8b7c5d6b1318be28110cac284c6721e2f3e66ee182cc"
             },
             {
               "path": "chrome/libvulkan.so.1",
               "type": "file",
-              "size": 691728,
-              "sha256": "131d3348c6d3c672f587be783dc2338b32debbe2010486730e2c8d4096b288d0"
+              "size": 618776,
+              "sha256": "ae5993eaabb8639a28d76fd5dd7d03f533931b66a853e34f7ecb515348881a1e"
             },
             {
               "path": "chrome/locales",
@@ -6511,8 +6511,8 @@
             {
               "path": "chrome/locales/af.pak",
               "type": "file",
-              "size": 650580,
-              "sha256": "caf4269c2e62e4cf67c9c24a6275bf9e3a9a85da1d5c001af327b9b0d798ecf5"
+              "size": 639863,
+              "sha256": "9087448e60136001c8841808b7e65da6a2b68f563c8e296433b8ebf06a1f6d0a"
             },
             {
               "path": "chrome/locales/af_FEMININE.pak",
@@ -6535,8 +6535,8 @@
             {
               "path": "chrome/locales/am.pak",
               "type": "file",
-              "size": 1056371,
-              "sha256": "1dc77020f9092772984673b702cd4a2334b46dcab67f947a5266434a516b563e"
+              "size": 1038102,
+              "sha256": "6bb7a1d7b60bce3a9e294cb6b2c8be8fbbdcd9c61fd10f297a8198b0262da829"
             },
             {
               "path": "chrome/locales/am_FEMININE.pak",
@@ -6559,8 +6559,8 @@
             {
               "path": "chrome/locales/ar.pak",
               "type": "file",
-              "size": 1178293,
-              "sha256": "729a86e791fbb57f4a6104ed1d8ca7470dd6ea6acb97d6c035f1633237441460"
+              "size": 1164681,
+              "sha256": "e9ae82df7a34acc89a3f2d52ad59d28bc4c2cbeb66149ac8f95dbaf9dcfb8351"
             },
             {
               "path": "chrome/locales/ar_FEMININE.pak",
@@ -6583,8 +6583,8 @@
             {
               "path": "chrome/locales/bg.pak",
               "type": "file",
-              "size": 1209798,
-              "sha256": "a93a712cbba6556e20a3bd5eb6e2d5ff19cc6f5a2dcae43fe8b5ff66e3f018be"
+              "size": 1188698,
+              "sha256": "9d6c9a72a9c9129eb567702db6f66f40de9c6f93e3e201aef5fe98cd9d55fba5"
             },
             {
               "path": "chrome/locales/bg_FEMININE.pak",
@@ -6607,8 +6607,8 @@
             {
               "path": "chrome/locales/bn.pak",
               "type": "file",
-              "size": 1548112,
-              "sha256": "600afe212bd32b3ac4d90d0fc5b720706d2280993739c456c4753896f136f6a6"
+              "size": 1519957,
+              "sha256": "fb1effbda9923d8c16ee4fe25479eb1d1e73058aef152b6c61aa7d869ab07692"
             },
             {
               "path": "chrome/locales/bn_FEMININE.pak",
@@ -6631,8 +6631,8 @@
             {
               "path": "chrome/locales/ca.pak",
               "type": "file",
-              "size": 744839,
-              "sha256": "a0b81d99fd6d71486b9304c81efde578ca16fbd515c3268311618f56f3eb4ae2"
+              "size": 730466,
+              "sha256": "21f164e5129f3d2b2478eba0cc7e4855559c55c3f7db3510cf72f0a6cc27443d"
             },
             {
               "path": "chrome/locales/ca_FEMININE.pak",
@@ -6655,8 +6655,8 @@
             {
               "path": "chrome/locales/cs.pak",
               "type": "file",
-              "size": 770661,
-              "sha256": "e0d05d55eee20ca572f2719b3f466a0f4d750bd81ea04285dcc3abb6831c0a54"
+              "size": 756260,
+              "sha256": "d8f91e994db240a111739b58a7b7cc77c188f6a46db9020241905cc71a8a7d7d"
             },
             {
               "path": "chrome/locales/cs_FEMININE.pak",
@@ -6679,8 +6679,8 @@
             {
               "path": "chrome/locales/da.pak",
               "type": "file",
-              "size": 691575,
-              "sha256": "341f7b0780eccb4201365b50a25ad06ec891790940f82e73c7d812a0c3450eae"
+              "size": 678655,
+              "sha256": "9e63ebdb4ea32b92a2b4dfee5de243a245f67e8ba9bea42df2b1aa7c16cfb5e1"
             },
             {
               "path": "chrome/locales/da_FEMININE.pak",
@@ -6703,8 +6703,8 @@
             {
               "path": "chrome/locales/de.pak",
               "type": "file",
-              "size": 749037,
-              "sha256": "c1318c650cbc0db93747e91f9b7c47fe6da4f86322f467b8f8676b5179ee7152"
+              "size": 735905,
+              "sha256": "5d336b15e2c00bf21e3b0386cee206f369e2cb1386dcf564bd5a8a66fbc94da2"
             },
             {
               "path": "chrome/locales/de_FEMININE.pak",
@@ -6727,8 +6727,8 @@
             {
               "path": "chrome/locales/el.pak",
               "type": "file",
-              "size": 1328179,
-              "sha256": "39eb23e96d21cf6a2f526384a91446db3f272d349defba188dcfc524249472f5"
+              "size": 1303702,
+              "sha256": "4711cacac08bb3e002f68d7b70631e97f58420e7c5a8b4cdc7f5691b48ecf1de"
             },
             {
               "path": "chrome/locales/el_FEMININE.pak",
@@ -6751,8 +6751,8 @@
             {
               "path": "chrome/locales/en-GB.pak",
               "type": "file",
-              "size": 595970,
-              "sha256": "48601f5f631907012ee06284435989da2a80ff0b1e651145aeec7f2e7f855d30"
+              "size": 584975,
+              "sha256": "05cb103684375baaa8480dd9cd46ddeb120a793ae8610bd841d0eaf0cc7b6097"
             },
             {
               "path": "chrome/locales/en-GB_FEMININE.pak",
@@ -6775,8 +6775,8 @@
             {
               "path": "chrome/locales/en-US.pak",
               "type": "file",
-              "size": 603572,
-              "sha256": "2277e3feef42e62c978733a8a028edb8b51d4e9dddc919967ba63384997c68d8"
+              "size": 592412,
+              "sha256": "fe183d222870f67567d0211530484c7487449b2fc20e724ab6faa9fe99a4f174"
             },
             {
               "path": "chrome/locales/en-US_FEMININE.pak",
@@ -6799,8 +6799,8 @@
             {
               "path": "chrome/locales/es-419.pak",
               "type": "file",
-              "size": 730327,
-              "sha256": "146e33ef44665a9956ba3607e66c4e7fe97d5e513f18d3078d89886894e7ef90"
+              "size": 717255,
+              "sha256": "16e7bdb82de04f1560222fe856fc6e88a49a7683b3a0abc37a4a0812790fd2da"
             },
             {
               "path": "chrome/locales/es-419_FEMININE.pak",
@@ -6823,8 +6823,8 @@
             {
               "path": "chrome/locales/es.pak",
               "type": "file",
-              "size": 724816,
-              "sha256": "be9b8ada3bc1724acab5971528dac59c20888676f3284f3f1cae26c37a8df219"
+              "size": 711027,
+              "sha256": "cfe90f05aef581c73c2489f8e648483c4727e3e636616c5b149b4c20b1bfb886"
             },
             {
               "path": "chrome/locales/es_FEMININE.pak",
@@ -6847,8 +6847,8 @@
             {
               "path": "chrome/locales/et.pak",
               "type": "file",
-              "size": 664756,
-              "sha256": "901e1d0299ddb7e91db8a43e1150ae945582b2aa231802d41b5f342ec68fc241"
+              "size": 652673,
+              "sha256": "07b6c5adf117337e833b28066e9daf70fe749998c121f593deb83906449177a6"
             },
             {
               "path": "chrome/locales/et_FEMININE.pak",
@@ -6871,8 +6871,8 @@
             {
               "path": "chrome/locales/fa.pak",
               "type": "file",
-              "size": 1096246,
-              "sha256": "ead161a033b607c47b68928fcf702261ebc0188b7a131ccc74020dc1d422f353"
+              "size": 1077371,
+              "sha256": "2450504ff340be326896dcef0c8c01bf61301c18382bb8d16cfe57409c85b760"
             },
             {
               "path": "chrome/locales/fa_FEMININE.pak",
@@ -6895,8 +6895,8 @@
             {
               "path": "chrome/locales/fi.pak",
               "type": "file",
-              "size": 676066,
-              "sha256": "ea9df77074515811a0ae19e783d707783289df0c4938e536902f416e53b741b8"
+              "size": 663937,
+              "sha256": "4b6c17865406ee7d2fd45417882c9e55dbb0229b278c2c0563d42e5e61db0974"
             },
             {
               "path": "chrome/locales/fi_FEMININE.pak",
@@ -6919,8 +6919,8 @@
             {
               "path": "chrome/locales/fil.pak",
               "type": "file",
-              "size": 763351,
-              "sha256": "641e4db72fb9d375a04314b88d85f5ff5ea8b7548a9a54b7ff219a6185d37d91"
+              "size": 748528,
+              "sha256": "26dcfb314fd9ba15f192b1fa0a106750c0367b728ccd198f068b5531015a9540"
             },
             {
               "path": "chrome/locales/fil_FEMININE.pak",
@@ -6943,8 +6943,8 @@
             {
               "path": "chrome/locales/fr.pak",
               "type": "file",
-              "size": 794860,
-              "sha256": "1cce0e79f44c463d20a3bfe2b472be29fd24038fc226236b63f4e587837d30f7"
+              "size": 779838,
+              "sha256": "7514ffc80128aa3feafeb75a23eb0108c4725e71eb99a9e1d443e9cef7db3e36"
             },
             {
               "path": "chrome/locales/fr_FEMININE.pak",
@@ -6967,8 +6967,8 @@
             {
               "path": "chrome/locales/gu.pak",
               "type": "file",
-              "size": 1534421,
-              "sha256": "3e773b3d7014cb480fdf23b6ef83d6bce0ae958f7ec4d1c80eecb211b3db41bf"
+              "size": 1505684,
+              "sha256": "2d88a88e4e11beffbe5e4491039ee1ebf111bdf343785f98083df0094396ab83"
             },
             {
               "path": "chrome/locales/gu_FEMININE.pak",
@@ -6991,8 +6991,8 @@
             {
               "path": "chrome/locales/he.pak",
               "type": "file",
-              "size": 965084,
-              "sha256": "7e6aa0459c1e3b481253687520cf819f92bd8aba349ae40a080c02f628bea72e"
+              "size": 947071,
+              "sha256": "c768159560d9d3dc780cd37772af8d60d7212b14c1ebb73c13cee6b3133b4716"
             },
             {
               "path": "chrome/locales/he_FEMININE.pak",
@@ -7015,8 +7015,8 @@
             {
               "path": "chrome/locales/hi.pak",
               "type": "file",
-              "size": 1635837,
-              "sha256": "ac43360252661c3b61a7a2fd2f9677ef6e60b5679d1ad5279c51c08557232163"
+              "size": 1605154,
+              "sha256": "ec3da1f99107f85499b7e28cd9c682b4fa10cd43440cd0ef8c9e29231d0ea563"
             },
             {
               "path": "chrome/locales/hi_FEMININE.pak",
@@ -7039,8 +7039,8 @@
             {
               "path": "chrome/locales/hr.pak",
               "type": "file",
-              "size": 740917,
-              "sha256": "238f0e39f7eb8cba74445d2b447d20b5a532ca35e1b2b909b5058ac19dfdca50"
+              "size": 726967,
+              "sha256": "57ad4a5b34f092a910dcf3f29d454fed4e189eb89d3ba2660e399a8b646cd628"
             },
             {
               "path": "chrome/locales/hr_FEMININE.pak",
@@ -7063,8 +7063,8 @@
             {
               "path": "chrome/locales/hu.pak",
               "type": "file",
-              "size": 788579,
-              "sha256": "33cb34f8fa8070f81b7134f5697707fb26de1bfa44510e4f9191e684f163f804"
+              "size": 774145,
+              "sha256": "2e9e461157da8fffa74fb9ba6de2a9f58ec9011504483e33ae062c2f2827af46"
             },
             {
               "path": "chrome/locales/hu_FEMININE.pak",
@@ -7087,8 +7087,8 @@
             {
               "path": "chrome/locales/id.pak",
               "type": "file",
-              "size": 656012,
-              "sha256": "efdec53e040aa9f97cb6abf4120fa6940d54d07d2d2cc53ddb40b3fd2206e5cf"
+              "size": 643579,
+              "sha256": "0f113d0fe6eb33270f84bb59d6a2c3a6a21c4df21c1e70e684e904fb2ff35e3e"
             },
             {
               "path": "chrome/locales/id_FEMININE.pak",
@@ -7111,8 +7111,8 @@
             {
               "path": "chrome/locales/it.pak",
               "type": "file",
-              "size": 720696,
-              "sha256": "c0548a31193381720f2bd045b37177fa5e1dcbff11239d8aefd6bca6f31c333e"
+              "size": 706963,
+              "sha256": "20592c354637c9634fa16d30c72b608f758a2c68873862286a07109112607964"
             },
             {
               "path": "chrome/locales/it_FEMININE.pak",
@@ -7135,8 +7135,8 @@
             {
               "path": "chrome/locales/ja.pak",
               "type": "file",
-              "size": 873125,
-              "sha256": "5e6faaa4c10df8f6596bb5ea34b86b842798c6335b0e074677b900a275ebf867"
+              "size": 858138,
+              "sha256": "090faf9ec2e204787c98dc949a00b4679f11054705bd5613ced1b53dad230c54"
             },
             {
               "path": "chrome/locales/ja_FEMININE.pak",
@@ -7159,8 +7159,8 @@
             {
               "path": "chrome/locales/kn.pak",
               "type": "file",
-              "size": 1762619,
-              "sha256": "8ed2778fc0dd0151e04846428bd5c1115cdeb2dbdd0658801722b13282b50c26"
+              "size": 1730391,
+              "sha256": "a0a714cbdd449b2b5459a795589d8cd0bfe25732cd75bf1cd397092ed56ed3b6"
             },
             {
               "path": "chrome/locales/kn_FEMININE.pak",
@@ -7183,8 +7183,8 @@
             {
               "path": "chrome/locales/ko.pak",
               "type": "file",
-              "size": 745486,
-              "sha256": "c16ad217b12cfab372685d41ec1801b3860d78c0ab9fe828e58827d2f4c20fbf"
+              "size": 731815,
+              "sha256": "0731917c4de6c456ee40619a2d41e7f80f07d37e06ef33e5e41080c6baa9db47"
             },
             {
               "path": "chrome/locales/ko_FEMININE.pak",
@@ -7207,8 +7207,8 @@
             {
               "path": "chrome/locales/lt.pak",
               "type": "file",
-              "size": 807461,
-              "sha256": "d568072fdf7ec429eefd1bbe0a19f00b3322de92235229e8e2f6a800a72d586d"
+              "size": 792199,
+              "sha256": "e0d4e54117d1db3e308567496b9e33702faedfe906fde48e918c30b3779ba2cd"
             },
             {
               "path": "chrome/locales/lt_FEMININE.pak",
@@ -7231,8 +7231,8 @@
             {
               "path": "chrome/locales/lv.pak",
               "type": "file",
-              "size": 802084,
-              "sha256": "e0d4ed1906b059a00fb0907d75e82d61acb8bf15ae06723c074403e8d4ec8e95"
+              "size": 787068,
+              "sha256": "6d66f47b6d81e0ec64736aa15118639a7a35bb587f83b9ea13cc28e6a9fa70dd"
             },
             {
               "path": "chrome/locales/lv_FEMININE.pak",
@@ -7255,8 +7255,8 @@
             {
               "path": "chrome/locales/ml.pak",
               "type": "file",
-              "size": 1803844,
-              "sha256": "15792eae5777edc273ad394934266151354cc4712a5bc56b0100ab35d80d1334"
+              "size": 1770711,
+              "sha256": "11025397d494ed0f01404bc196062978456c44629fb4ad44bb0c40f9552d79eb"
             },
             {
               "path": "chrome/locales/ml_FEMININE.pak",
@@ -7279,8 +7279,8 @@
             {
               "path": "chrome/locales/mr.pak",
               "type": "file",
-              "size": 1499768,
-              "sha256": "266b9571ec1d4eaf1a1f608b653a93fbddb7d416e2b9c035ce7f5c3d8365df88"
+              "size": 1473596,
+              "sha256": "1eac34f1ce1f60fa80ad48096c786fef7b7a7150fea1626bae5155f08d7a0c9f"
             },
             {
               "path": "chrome/locales/mr_FEMININE.pak",
@@ -7303,8 +7303,8 @@
             {
               "path": "chrome/locales/ms.pak",
               "type": "file",
-              "size": 688475,
-              "sha256": "8dbfb019d77c467806352d7208df859d27e7f1c5f3732ccb99450175e419fef6"
+              "size": 674539,
+              "sha256": "a5edc496571c40ba4e4ab0250a52cff0a773d7b3a1d0a293bc12acd0de46265c"
             },
             {
               "path": "chrome/locales/ms_FEMININE.pak",
@@ -7327,8 +7327,8 @@
             {
               "path": "chrome/locales/nb.pak",
               "type": "file",
-              "size": 656159,
-              "sha256": "3c0b19c0f29dda16077e2f0850910555afe9b2feff26f34669c834e14c0ab9d2"
+              "size": 643932,
+              "sha256": "b2a407ec4d86adbcc0e89b237cdc007da28e856a3c99f2a8dd5142bc197af5ec"
             },
             {
               "path": "chrome/locales/nb_FEMININE.pak",
@@ -7351,8 +7351,8 @@
             {
               "path": "chrome/locales/nl.pak",
               "type": "file",
-              "size": 685155,
-              "sha256": "3463111ca4c8865fe65c3622f709e1d887424eff6b310c0bab601c4485960dc9"
+              "size": 672609,
+              "sha256": "cd1162696f2b00f64e54c164399ba057a7401ae19e258be22f7c68c3174104a9"
             },
             {
               "path": "chrome/locales/nl_FEMININE.pak",
@@ -7375,8 +7375,8 @@
             {
               "path": "chrome/locales/pl.pak",
               "type": "file",
-              "size": 771425,
-              "sha256": "fd15c4ff06cdf073759a966a2fa9f7f5c4532683d6884beb00338121719f0412"
+              "size": 757093,
+              "sha256": "5337056a477c0804d0b59e004ef305a212a7309041adb3c941d66e204081e95a"
             },
             {
               "path": "chrome/locales/pl_FEMININE.pak",
@@ -7399,8 +7399,8 @@
             {
               "path": "chrome/locales/pt-BR.pak",
               "type": "file",
-              "size": 719980,
-              "sha256": "831d4ec3a3cc4acd1fb421ad996a98fea50b24f79713e9f5b9d2c783de9f3fd4"
+              "size": 706311,
+              "sha256": "cbfd5ce3f1b085f86d3fbe31085552bd0ff2a2aa7eb63f1eae7997697dd0c4b0"
             },
             {
               "path": "chrome/locales/pt-BR_FEMININE.pak",
@@ -7423,8 +7423,8 @@
             {
               "path": "chrome/locales/pt-PT.pak",
               "type": "file",
-              "size": 722238,
-              "sha256": "541c1ba89227ea08c937d277d23b2ef5646764a575bf11d6b055cd202f1b9d52"
+              "size": 708507,
+              "sha256": "8d356030b504cb414d4af4947b9f1a63fd24cb55265be07d44c49b5335597d08"
             },
             {
               "path": "chrome/locales/pt-PT_FEMININE.pak",
@@ -7447,8 +7447,8 @@
             {
               "path": "chrome/locales/ro.pak",
               "type": "file",
-              "size": 748256,
-              "sha256": "cf17979b2bd741ff37aa999e9cecd095d13d2c1d87c17e764b304606f894457c"
+              "size": 734394,
+              "sha256": "2ef281b58204618f62b56606d2e80a5112a26954658aab8fa6de051be0ccd89c"
             },
             {
               "path": "chrome/locales/ro_FEMININE.pak",
@@ -7471,8 +7471,8 @@
             {
               "path": "chrome/locales/ru.pak",
               "type": "file",
-              "size": 1241866,
-              "sha256": "0fbe043c284b31e161fbfc8a86134424e732b2809789eaf4c9249180e85aef2b"
+              "size": 1219012,
+              "sha256": "dabf47853979cbc2638a6efb0dbb0286eef46a4d442efbfca08ef899ea3fb455"
             },
             {
               "path": "chrome/locales/ru_FEMININE.pak",
@@ -7495,8 +7495,8 @@
             {
               "path": "chrome/locales/sk.pak",
               "type": "file",
-              "size": 782643,
-              "sha256": "f627ce15d3d05a39b1f03694c177d3e85a6514846e4565b5834c9f1ff1fdaed4"
+              "size": 767564,
+              "sha256": "14c34062b10965ea7ac8d9f9efcd05abb6d85262c57ad3b14e2de2eb321784ca"
             },
             {
               "path": "chrome/locales/sk_FEMININE.pak",
@@ -7519,8 +7519,8 @@
             {
               "path": "chrome/locales/sl.pak",
               "type": "file",
-              "size": 747355,
-              "sha256": "74a86374d2628cb187fd886cb2893f25c449a17ad06bbd8da7b17bbd81bd5419"
+              "size": 733289,
+              "sha256": "223ad3f091671618bbe63f84cc3737de9b65de6333c52c0d74e87cad41251275"
             },
             {
               "path": "chrome/locales/sl_FEMININE.pak",
@@ -7543,8 +7543,8 @@
             {
               "path": "chrome/locales/sr.pak",
               "type": "file",
-              "size": 1147954,
-              "sha256": "a1dd3e96040d8939efa35d1081d713a2d47d187d19a076c78cb29892b5ba42f5"
+              "size": 1126017,
+              "sha256": "0d09d06acf901fbffcfd57aaa01e77663d8850ed68eb648d8ab35f0fb6d0ed99"
             },
             {
               "path": "chrome/locales/sr_FEMININE.pak",
@@ -7567,8 +7567,8 @@
             {
               "path": "chrome/locales/sv.pak",
               "type": "file",
-              "size": 667389,
-              "sha256": "df8258ece56965013f753c255671b798050c1516027b068189d822db547b2b90"
+              "size": 654317,
+              "sha256": "6ff82b370c67e963046044e671be333531002a42f0c2a9c779e37be9048f55d1"
             },
             {
               "path": "chrome/locales/sv_FEMININE.pak",
@@ -7591,8 +7591,8 @@
             {
               "path": "chrome/locales/sw.pak",
               "type": "file",
-              "size": 705789,
-              "sha256": "409f86913a7473543ff9480f7b0a57019922aa823a29e6d10e6999623db9b3f1"
+              "size": 692560,
+              "sha256": "fe513c506ea7a4640fc4101e5c7d02a4cd2c922f967409f741e0fa6ec06c5f88"
             },
             {
               "path": "chrome/locales/sw_FEMININE.pak",
@@ -7615,8 +7615,8 @@
             {
               "path": "chrome/locales/ta.pak",
               "type": "file",
-              "size": 1798207,
-              "sha256": "46f0c6b19097e8f8aa3d673687631d4c9c4719bf7f6f7560098aa05edde3f74a"
+              "size": 1764237,
+              "sha256": "79282c2295568490a4e8b35e2ffb30ef5a55e982944820c66e492a239b0bac85"
             },
             {
               "path": "chrome/locales/ta_FEMININE.pak",
@@ -7639,8 +7639,8 @@
             {
               "path": "chrome/locales/te.pak",
               "type": "file",
-              "size": 1665309,
-              "sha256": "781cb83cd86c4325bbffc005aee9110d36579ac99936cfcf610931e36159b38e"
+              "size": 1634246,
+              "sha256": "2e917b67f43bbc7e0018666c3658172423555d2ea47e1ba39f63c129ef8c12a4"
             },
             {
               "path": "chrome/locales/te_FEMININE.pak",
@@ -7663,8 +7663,8 @@
             {
               "path": "chrome/locales/th.pak",
               "type": "file",
-              "size": 1396518,
-              "sha256": "f201162b16d1cab1adf8c9f3ed8209454fd5fbfc990c0a0b130c615bca37d626"
+              "size": 1371061,
+              "sha256": "293ce32f2e9b65536a80b623704678a2af5c2c77f04f51fb6c743ec7d7866455"
             },
             {
               "path": "chrome/locales/th_FEMININE.pak",
@@ -7687,8 +7687,8 @@
             {
               "path": "chrome/locales/tr.pak",
               "type": "file",
-              "size": 719616,
-              "sha256": "ca3a1e14705ef3011fd53e4d615f5d30b6ea569ec811d7a5d8b92c39eb9af03e"
+              "size": 705420,
+              "sha256": "dbb99fe54d59f3861078991272ac5670ecdaf30d24c4549ed63cc43fef7032a2"
             },
             {
               "path": "chrome/locales/tr_FEMININE.pak",
@@ -7711,8 +7711,8 @@
             {
               "path": "chrome/locales/uk.pak",
               "type": "file",
-              "size": 1251116,
-              "sha256": "6aaf9a6223d420680e280c488154d47f9974cfde3c265351addd3a86eeaab3b3"
+              "size": 1227523,
+              "sha256": "0e097cbb53b877069584d1efa3fed1bd20777a7bacee96adc7a79a3047abff46"
             },
             {
               "path": "chrome/locales/uk_FEMININE.pak",
@@ -7735,8 +7735,8 @@
             {
               "path": "chrome/locales/ur.pak",
               "type": "file",
-              "size": 1070398,
-              "sha256": "47bdbfb43591ff0c61390cf57eafb60750afe6f835aa864d04201e28301c270b"
+              "size": 1050295,
+              "sha256": "564ba7b0b5ece6aa1729f6dcaf12968a9828e39ed3265e96a2c9e305ecca3501"
             },
             {
               "path": "chrome/locales/ur_FEMININE.pak",
@@ -7759,8 +7759,8 @@
             {
               "path": "chrome/locales/vi.pak",
               "type": "file",
-              "size": 855094,
-              "sha256": "dc31b98941cbc3302bdbc2657a704b956b8756b8104689c8ffb00aedef624d0a"
+              "size": 842371,
+              "sha256": "2ab74511069923dfc1541218dac1d0d79eb1419f181762361621a0d5650bbf36"
             },
             {
               "path": "chrome/locales/vi_FEMININE.pak",
@@ -7783,8 +7783,8 @@
             {
               "path": "chrome/locales/zh-CN.pak",
               "type": "file",
-              "size": 613166,
-              "sha256": "fe83c337cb3f1f197c0a78ba1afd0c5f86c008a0cf42f432d3d4bb4d9722a403"
+              "size": 604077,
+              "sha256": "40944c833bd8952ac136fd74dd5f7540476e0ed613c3b8454b788881cf6cf912"
             },
             {
               "path": "chrome/locales/zh-CN_FEMININE.pak",
@@ -7807,8 +7807,8 @@
             {
               "path": "chrome/locales/zh-TW.pak",
               "type": "file",
-              "size": 606480,
-              "sha256": "ba443916c71de174d7a6f7a18abb9d2c8f2f4e35d280d3b56778b6ae7a2a6f81"
+              "size": 595109,
+              "sha256": "183e69ad4592ee25e6a5d9bf1f045db77285570ec2589eb2189825304d7f5751"
             },
             {
               "path": "chrome/locales/zh-TW_FEMININE.pak",
@@ -7841,8 +7841,8 @@
             {
               "path": "chrome/resources.pak",
               "type": "file",
-              "size": 26367033,
-              "sha256": "2eae2dd5e8f25b1deb0025198641fcdb224327679c0bb89a0c4f407ece3efec1"
+              "size": 25537704,
+              "sha256": "4d81d5a20c3f137c3d0973158dbcf1ebc03d94cc0a84c918caad66720ab273f2"
             },
             {
               "path": "chrome/resources/accessibility",
@@ -7867,8 +7867,8 @@
             {
               "path": "chrome/resources/accessibility/reading_mode_gdocs_helper_manifest.json",
               "type": "file",
-              "size": 2376,
-              "sha256": "e4f41306c6d7381b6e6a4a57b841c1c7c041a63b557feaf896aa4a530db9f4e4"
+              "size": 2375,
+              "sha256": "edbe50bb1e985b3a10a1230cd76076f33a2f90ddd7ef6223a153e05d7e9986cc"
             },
             {
               "path": "chrome/resources/inspector_overlay",
@@ -7883,8 +7883,8 @@
             {
               "path": "chrome/resources/inspector_overlay/main.js",
               "type": "file",
-              "size": 79028,
-              "sha256": "d06e3d06086ed8f85293fe98df13b75a997a71ab59e7c28225b524cda6ce1a04"
+              "size": 78976,
+              "sha256": "8bed36115efa0d3a5b1d723a6d451b2642134b4e37e1c05e489efeff57d93404"
             },
             {
               "path": "chrome/rpm.deps",
@@ -7895,8 +7895,8 @@
             {
               "path": "chrome/v8_context_snapshot.bin",
               "type": "file",
-              "size": 709560,
-              "sha256": "5bdabaf06c9f17cb318ed361cfbfc8cdaf9d22460f4f8e7d71dbc3b37446e64d"
+              "size": 714024,
+              "sha256": "633ba56b2315469e0e377057ace91accffd84b893c6f1b7fd18b4e1c09a988d7"
             },
             {
               "path": "chrome/vk_swiftshader_icd.json",
@@ -7905,8 +7905,8 @@
               "sha256": "c9eef28b6b984fec220ef0abfecc40b502d46946706e47bfe97707027cb818bd"
             }
           ],
-          "installedBytes": 431911423,
-          "peakBytes": 641013172
+          "installedBytes": 432614026,
+          "peakBytes": 642605756
         },
         "linux-arm64": {
           "provider": "private",
@@ -7916,7 +7916,7 @@
             {
               "name": "chrome-linux-arm64.zip",
               "urls": [
-                "https://storage.googleapis.com/chrome-for-testing-public/158.0.8127.107/linux-arm64/chrome-linux-arm64.zip"
+                "https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.59/linux-arm64/chrome-linux-arm64.zip"
               ],
               "kind": "zip",
               "extract": [
@@ -7925,8 +7925,8 @@
                   "to": "chrome"
                 }
               ],
-              "sha256": "18368baabebfa6cef247752a0c2778f431ed03c3940f64befea8b8fe2cee6d10",
-              "size": 205800827,
+              "sha256": "fe56e982b4c76a71884a0ebc624ad8c0e47a8b64675bca90e588036adfac3fe9",
+              "size": 207208211,
               "upstreamCheck": "Google Cloud Storage x-goog-hash MD5 matches; SHA-256 TRUSTED ON FIRST FETCH (needs a second network's agreement)"
             }
           ],
@@ -7990,8 +7990,8 @@
             {
               "path": "chrome/chrome",
               "type": "file",
-              "size": 299109768,
-              "sha256": "d69d305a31422a7ca6ca156c92f6483863997e4ad6b9694ec830aba59a6ebd15"
+              "size": 301206920,
+              "sha256": "8b8c4cbd2d50116e59be96ad757a5d7f8d9841ed1bc3099235b93ad140ac1b57"
             },
             {
               "path": "chrome/chrome-wrapper",
@@ -8002,26 +8002,26 @@
             {
               "path": "chrome/chrome_100_percent.pak",
               "type": "file",
-              "size": 580677,
-              "sha256": "e6e262130cb532ecb2faab9e0000fd956b8add4efd88d3d9168a17414539252a"
+              "size": 580668,
+              "sha256": "ee8ffbd4a4e50e72487000c7638cb9531e205b3be5d5a96ac669f32824b547cb"
             },
             {
               "path": "chrome/chrome_200_percent.pak",
               "type": "file",
-              "size": 935401,
-              "sha256": "0187ed8a3f59a12796b51cdf9d5685786684a312df5c9f685097c1f00ac26378"
+              "size": 935392,
+              "sha256": "eb7ba155fbd879a6b84faed972c6d0b4421f0bb7889d9c219226e5ecdd9fed07"
             },
             {
               "path": "chrome/chrome_crashpad_handler",
               "type": "file",
-              "size": 1568640,
-              "sha256": "1fc630d5eb046e1fb669e7cb815b014a3dff856504198d2f21f362b173c09494"
+              "size": 1591832,
+              "sha256": "15a3d38ea0c126897836514a7f16c71ea21cbe7bf7cbac3c0c0b6f32787de403"
             },
             {
               "path": "chrome/chrome_sandbox",
               "type": "file",
-              "size": 16440,
-              "sha256": "6a745e22153cb9d6249ef1ef42b48b852f39d0d4ac3e1315f8d20337b794475d"
+              "size": 31968,
+              "sha256": "ae879b76cae0679e97cd02592b8f58bc2f08a2bbf4355c530004d93cbc60dc72"
             },
             {
               "path": "chrome/deb.deps",
@@ -8354,32 +8354,32 @@
             {
               "path": "chrome/icudtl.dat",
               "type": "file",
-              "size": 10824576,
-              "sha256": "e1ed8f674bb8449731b79cae956042da59f9ecbd37c8d3f86586a22b4836e5b2"
+              "size": 10686384,
+              "sha256": "eccdb4c815b98d90dba72c85f156ca3ced5a2625923655f50d8702217951d15c"
             },
             {
               "path": "chrome/libEGL.so",
               "type": "file",
-              "size": 241000,
-              "sha256": "9c511c5bb4af150ca916b7b7247e43ba16c5fc55e2c470ac7911aced4d2a4bf9"
+              "size": 242384,
+              "sha256": "d677032f49bf1f7c5dd0ce6b9c5dda58a8fa57eb4fb988640ce477b44fe3d29e"
             },
             {
               "path": "chrome/libGLESv2.so",
               "type": "file",
-              "size": 241008,
-              "sha256": "fcd26c2c6c143492c4d2939951fb0021fb981737bb3169d269488e5b837b5f5d"
+              "size": 242392,
+              "sha256": "8840f3833dbfa5d8f4b23622d0a5798ed992db724a5da5e71764d9587a686f42"
             },
             {
               "path": "chrome/libvk_swiftshader.so",
               "type": "file",
-              "size": 17044304,
-              "sha256": "62b1eac2ce5b4b3ff892562044de41de5c0ccdea06e6fb7acafab82905781f19"
+              "size": 17591424,
+              "sha256": "c1001a6a7918386515a358c74aa2430728f6be1e2917cf49822b6d99023d7cf2"
             },
             {
               "path": "chrome/libvulkan.so.1",
               "type": "file",
-              "size": 702496,
-              "sha256": "3b2b0e8886682be22878dba2f8d30596103cfb07fdc41c2f3a50421e5908bcb8"
+              "size": 635640,
+              "sha256": "3f82b8a9beb67f525de190981a3b61390f56124e20f3a54e8eebbb1fe7042be5"
             },
             {
               "path": "chrome/locales",
@@ -8388,8 +8388,8 @@
             {
               "path": "chrome/locales/af.pak",
               "type": "file",
-              "size": 650580,
-              "sha256": "caf4269c2e62e4cf67c9c24a6275bf9e3a9a85da1d5c001af327b9b0d798ecf5"
+              "size": 639863,
+              "sha256": "9087448e60136001c8841808b7e65da6a2b68f563c8e296433b8ebf06a1f6d0a"
             },
             {
               "path": "chrome/locales/af_FEMININE.pak",
@@ -8412,8 +8412,8 @@
             {
               "path": "chrome/locales/am.pak",
               "type": "file",
-              "size": 1056371,
-              "sha256": "1dc77020f9092772984673b702cd4a2334b46dcab67f947a5266434a516b563e"
+              "size": 1038102,
+              "sha256": "6bb7a1d7b60bce3a9e294cb6b2c8be8fbbdcd9c61fd10f297a8198b0262da829"
             },
             {
               "path": "chrome/locales/am_FEMININE.pak",
@@ -8436,8 +8436,8 @@
             {
               "path": "chrome/locales/ar.pak",
               "type": "file",
-              "size": 1178293,
-              "sha256": "729a86e791fbb57f4a6104ed1d8ca7470dd6ea6acb97d6c035f1633237441460"
+              "size": 1164681,
+              "sha256": "e9ae82df7a34acc89a3f2d52ad59d28bc4c2cbeb66149ac8f95dbaf9dcfb8351"
             },
             {
               "path": "chrome/locales/ar_FEMININE.pak",
@@ -8460,8 +8460,8 @@
             {
               "path": "chrome/locales/bg.pak",
               "type": "file",
-              "size": 1209798,
-              "sha256": "a93a712cbba6556e20a3bd5eb6e2d5ff19cc6f5a2dcae43fe8b5ff66e3f018be"
+              "size": 1188698,
+              "sha256": "9d6c9a72a9c9129eb567702db6f66f40de9c6f93e3e201aef5fe98cd9d55fba5"
             },
             {
               "path": "chrome/locales/bg_FEMININE.pak",
@@ -8484,8 +8484,8 @@
             {
               "path": "chrome/locales/bn.pak",
               "type": "file",
-              "size": 1548112,
-              "sha256": "600afe212bd32b3ac4d90d0fc5b720706d2280993739c456c4753896f136f6a6"
+              "size": 1519957,
+              "sha256": "fb1effbda9923d8c16ee4fe25479eb1d1e73058aef152b6c61aa7d869ab07692"
             },
             {
               "path": "chrome/locales/bn_FEMININE.pak",
@@ -8508,8 +8508,8 @@
             {
               "path": "chrome/locales/ca.pak",
               "type": "file",
-              "size": 744839,
-              "sha256": "a0b81d99fd6d71486b9304c81efde578ca16fbd515c3268311618f56f3eb4ae2"
+              "size": 730466,
+              "sha256": "21f164e5129f3d2b2478eba0cc7e4855559c55c3f7db3510cf72f0a6cc27443d"
             },
             {
               "path": "chrome/locales/ca_FEMININE.pak",
@@ -8532,8 +8532,8 @@
             {
               "path": "chrome/locales/cs.pak",
               "type": "file",
-              "size": 770661,
-              "sha256": "e0d05d55eee20ca572f2719b3f466a0f4d750bd81ea04285dcc3abb6831c0a54"
+              "size": 756260,
+              "sha256": "d8f91e994db240a111739b58a7b7cc77c188f6a46db9020241905cc71a8a7d7d"
             },
             {
               "path": "chrome/locales/cs_FEMININE.pak",
@@ -8556,8 +8556,8 @@
             {
               "path": "chrome/locales/da.pak",
               "type": "file",
-              "size": 691575,
-              "sha256": "341f7b0780eccb4201365b50a25ad06ec891790940f82e73c7d812a0c3450eae"
+              "size": 678655,
+              "sha256": "9e63ebdb4ea32b92a2b4dfee5de243a245f67e8ba9bea42df2b1aa7c16cfb5e1"
             },
             {
               "path": "chrome/locales/da_FEMININE.pak",
@@ -8580,8 +8580,8 @@
             {
               "path": "chrome/locales/de.pak",
               "type": "file",
-              "size": 749037,
-              "sha256": "c1318c650cbc0db93747e91f9b7c47fe6da4f86322f467b8f8676b5179ee7152"
+              "size": 735905,
+              "sha256": "5d336b15e2c00bf21e3b0386cee206f369e2cb1386dcf564bd5a8a66fbc94da2"
             },
             {
               "path": "chrome/locales/de_FEMININE.pak",
@@ -8604,8 +8604,8 @@
             {
               "path": "chrome/locales/el.pak",
               "type": "file",
-              "size": 1328179,
-              "sha256": "39eb23e96d21cf6a2f526384a91446db3f272d349defba188dcfc524249472f5"
+              "size": 1303702,
+              "sha256": "4711cacac08bb3e002f68d7b70631e97f58420e7c5a8b4cdc7f5691b48ecf1de"
             },
             {
               "path": "chrome/locales/el_FEMININE.pak",
@@ -8628,8 +8628,8 @@
             {
               "path": "chrome/locales/en-GB.pak",
               "type": "file",
-              "size": 595970,
-              "sha256": "48601f5f631907012ee06284435989da2a80ff0b1e651145aeec7f2e7f855d30"
+              "size": 584975,
+              "sha256": "05cb103684375baaa8480dd9cd46ddeb120a793ae8610bd841d0eaf0cc7b6097"
             },
             {
               "path": "chrome/locales/en-GB_FEMININE.pak",
@@ -8652,8 +8652,8 @@
             {
               "path": "chrome/locales/en-US.pak",
               "type": "file",
-              "size": 603572,
-              "sha256": "2277e3feef42e62c978733a8a028edb8b51d4e9dddc919967ba63384997c68d8"
+              "size": 592412,
+              "sha256": "fe183d222870f67567d0211530484c7487449b2fc20e724ab6faa9fe99a4f174"
             },
             {
               "path": "chrome/locales/en-US_FEMININE.pak",
@@ -8676,8 +8676,8 @@
             {
               "path": "chrome/locales/es-419.pak",
               "type": "file",
-              "size": 730327,
-              "sha256": "146e33ef44665a9956ba3607e66c4e7fe97d5e513f18d3078d89886894e7ef90"
+              "size": 717255,
+              "sha256": "16e7bdb82de04f1560222fe856fc6e88a49a7683b3a0abc37a4a0812790fd2da"
             },
             {
               "path": "chrome/locales/es-419_FEMININE.pak",
@@ -8700,8 +8700,8 @@
             {
               "path": "chrome/locales/es.pak",
               "type": "file",
-              "size": 724816,
-              "sha256": "be9b8ada3bc1724acab5971528dac59c20888676f3284f3f1cae26c37a8df219"
+              "size": 711027,
+              "sha256": "cfe90f05aef581c73c2489f8e648483c4727e3e636616c5b149b4c20b1bfb886"
             },
             {
               "path": "chrome/locales/es_FEMININE.pak",
@@ -8724,8 +8724,8 @@
             {
               "path": "chrome/locales/et.pak",
               "type": "file",
-              "size": 664756,
-              "sha256": "901e1d0299ddb7e91db8a43e1150ae945582b2aa231802d41b5f342ec68fc241"
+              "size": 652673,
+              "sha256": "07b6c5adf117337e833b28066e9daf70fe749998c121f593deb83906449177a6"
             },
             {
               "path": "chrome/locales/et_FEMININE.pak",
@@ -8748,8 +8748,8 @@
             {
               "path": "chrome/locales/fa.pak",
               "type": "file",
-              "size": 1096246,
-              "sha256": "ead161a033b607c47b68928fcf702261ebc0188b7a131ccc74020dc1d422f353"
+              "size": 1077371,
+              "sha256": "2450504ff340be326896dcef0c8c01bf61301c18382bb8d16cfe57409c85b760"
             },
             {
               "path": "chrome/locales/fa_FEMININE.pak",
@@ -8772,8 +8772,8 @@
             {
               "path": "chrome/locales/fi.pak",
               "type": "file",
-              "size": 676066,
-              "sha256": "ea9df77074515811a0ae19e783d707783289df0c4938e536902f416e53b741b8"
+              "size": 663937,
+              "sha256": "4b6c17865406ee7d2fd45417882c9e55dbb0229b278c2c0563d42e5e61db0974"
             },
             {
               "path": "chrome/locales/fi_FEMININE.pak",
@@ -8796,8 +8796,8 @@
             {
               "path": "chrome/locales/fil.pak",
               "type": "file",
-              "size": 763351,
-              "sha256": "641e4db72fb9d375a04314b88d85f5ff5ea8b7548a9a54b7ff219a6185d37d91"
+              "size": 748528,
+              "sha256": "26dcfb314fd9ba15f192b1fa0a106750c0367b728ccd198f068b5531015a9540"
             },
             {
               "path": "chrome/locales/fil_FEMININE.pak",
@@ -8820,8 +8820,8 @@
             {
               "path": "chrome/locales/fr.pak",
               "type": "file",
-              "size": 794860,
-              "sha256": "1cce0e79f44c463d20a3bfe2b472be29fd24038fc226236b63f4e587837d30f7"
+              "size": 779838,
+              "sha256": "7514ffc80128aa3feafeb75a23eb0108c4725e71eb99a9e1d443e9cef7db3e36"
             },
             {
               "path": "chrome/locales/fr_FEMININE.pak",
@@ -8844,8 +8844,8 @@
             {
               "path": "chrome/locales/gu.pak",
               "type": "file",
-              "size": 1534421,
-              "sha256": "3e773b3d7014cb480fdf23b6ef83d6bce0ae958f7ec4d1c80eecb211b3db41bf"
+              "size": 1505684,
+              "sha256": "2d88a88e4e11beffbe5e4491039ee1ebf111bdf343785f98083df0094396ab83"
             },
             {
               "path": "chrome/locales/gu_FEMININE.pak",
@@ -8868,8 +8868,8 @@
             {
               "path": "chrome/locales/he.pak",
               "type": "file",
-              "size": 965084,
-              "sha256": "7e6aa0459c1e3b481253687520cf819f92bd8aba349ae40a080c02f628bea72e"
+              "size": 947071,
+              "sha256": "c768159560d9d3dc780cd37772af8d60d7212b14c1ebb73c13cee6b3133b4716"
             },
             {
               "path": "chrome/locales/he_FEMININE.pak",
@@ -8892,8 +8892,8 @@
             {
               "path": "chrome/locales/hi.pak",
               "type": "file",
-              "size": 1635837,
-              "sha256": "ac43360252661c3b61a7a2fd2f9677ef6e60b5679d1ad5279c51c08557232163"
+              "size": 1605154,
+              "sha256": "ec3da1f99107f85499b7e28cd9c682b4fa10cd43440cd0ef8c9e29231d0ea563"
             },
             {
               "path": "chrome/locales/hi_FEMININE.pak",
@@ -8916,8 +8916,8 @@
             {
               "path": "chrome/locales/hr.pak",
               "type": "file",
-              "size": 740917,
-              "sha256": "238f0e39f7eb8cba74445d2b447d20b5a532ca35e1b2b909b5058ac19dfdca50"
+              "size": 726967,
+              "sha256": "57ad4a5b34f092a910dcf3f29d454fed4e189eb89d3ba2660e399a8b646cd628"
             },
             {
               "path": "chrome/locales/hr_FEMININE.pak",
@@ -8940,8 +8940,8 @@
             {
               "path": "chrome/locales/hu.pak",
               "type": "file",
-              "size": 788579,
-              "sha256": "33cb34f8fa8070f81b7134f5697707fb26de1bfa44510e4f9191e684f163f804"
+              "size": 774145,
+              "sha256": "2e9e461157da8fffa74fb9ba6de2a9f58ec9011504483e33ae062c2f2827af46"
             },
             {
               "path": "chrome/locales/hu_FEMININE.pak",
@@ -8964,8 +8964,8 @@
             {
               "path": "chrome/locales/id.pak",
               "type": "file",
-              "size": 656012,
-              "sha256": "efdec53e040aa9f97cb6abf4120fa6940d54d07d2d2cc53ddb40b3fd2206e5cf"
+              "size": 643579,
+              "sha256": "0f113d0fe6eb33270f84bb59d6a2c3a6a21c4df21c1e70e684e904fb2ff35e3e"
             },
             {
               "path": "chrome/locales/id_FEMININE.pak",
@@ -8988,8 +8988,8 @@
             {
               "path": "chrome/locales/it.pak",
               "type": "file",
-              "size": 720696,
-              "sha256": "c0548a31193381720f2bd045b37177fa5e1dcbff11239d8aefd6bca6f31c333e"
+              "size": 706963,
+              "sha256": "20592c354637c9634fa16d30c72b608f758a2c68873862286a07109112607964"
             },
             {
               "path": "chrome/locales/it_FEMININE.pak",
@@ -9012,8 +9012,8 @@
             {
               "path": "chrome/locales/ja.pak",
               "type": "file",
-              "size": 873125,
-              "sha256": "5e6faaa4c10df8f6596bb5ea34b86b842798c6335b0e074677b900a275ebf867"
+              "size": 858138,
+              "sha256": "090faf9ec2e204787c98dc949a00b4679f11054705bd5613ced1b53dad230c54"
             },
             {
               "path": "chrome/locales/ja_FEMININE.pak",
@@ -9036,8 +9036,8 @@
             {
               "path": "chrome/locales/kn.pak",
               "type": "file",
-              "size": 1762619,
-              "sha256": "8ed2778fc0dd0151e04846428bd5c1115cdeb2dbdd0658801722b13282b50c26"
+              "size": 1730391,
+              "sha256": "a0a714cbdd449b2b5459a795589d8cd0bfe25732cd75bf1cd397092ed56ed3b6"
             },
             {
               "path": "chrome/locales/kn_FEMININE.pak",
@@ -9060,8 +9060,8 @@
             {
               "path": "chrome/locales/ko.pak",
               "type": "file",
-              "size": 745486,
-              "sha256": "c16ad217b12cfab372685d41ec1801b3860d78c0ab9fe828e58827d2f4c20fbf"
+              "size": 731815,
+              "sha256": "0731917c4de6c456ee40619a2d41e7f80f07d37e06ef33e5e41080c6baa9db47"
             },
             {
               "path": "chrome/locales/ko_FEMININE.pak",
@@ -9084,8 +9084,8 @@
             {
               "path": "chrome/locales/lt.pak",
               "type": "file",
-              "size": 807461,
-              "sha256": "d568072fdf7ec429eefd1bbe0a19f00b3322de92235229e8e2f6a800a72d586d"
+              "size": 792199,
+              "sha256": "e0d4e54117d1db3e308567496b9e33702faedfe906fde48e918c30b3779ba2cd"
             },
             {
               "path": "chrome/locales/lt_FEMININE.pak",
@@ -9108,8 +9108,8 @@
             {
               "path": "chrome/locales/lv.pak",
               "type": "file",
-              "size": 802084,
-              "sha256": "e0d4ed1906b059a00fb0907d75e82d61acb8bf15ae06723c074403e8d4ec8e95"
+              "size": 787068,
+              "sha256": "6d66f47b6d81e0ec64736aa15118639a7a35bb587f83b9ea13cc28e6a9fa70dd"
             },
             {
               "path": "chrome/locales/lv_FEMININE.pak",
@@ -9132,8 +9132,8 @@
             {
               "path": "chrome/locales/ml.pak",
               "type": "file",
-              "size": 1803844,
-              "sha256": "15792eae5777edc273ad394934266151354cc4712a5bc56b0100ab35d80d1334"
+              "size": 1770711,
+              "sha256": "11025397d494ed0f01404bc196062978456c44629fb4ad44bb0c40f9552d79eb"
             },
             {
               "path": "chrome/locales/ml_FEMININE.pak",
@@ -9156,8 +9156,8 @@
             {
               "path": "chrome/locales/mr.pak",
               "type": "file",
-              "size": 1499768,
-              "sha256": "266b9571ec1d4eaf1a1f608b653a93fbddb7d416e2b9c035ce7f5c3d8365df88"
+              "size": 1473596,
+              "sha256": "1eac34f1ce1f60fa80ad48096c786fef7b7a7150fea1626bae5155f08d7a0c9f"
             },
             {
               "path": "chrome/locales/mr_FEMININE.pak",
@@ -9180,8 +9180,8 @@
             {
               "path": "chrome/locales/ms.pak",
               "type": "file",
-              "size": 688475,
-              "sha256": "8dbfb019d77c467806352d7208df859d27e7f1c5f3732ccb99450175e419fef6"
+              "size": 674539,
+              "sha256": "a5edc496571c40ba4e4ab0250a52cff0a773d7b3a1d0a293bc12acd0de46265c"
             },
             {
               "path": "chrome/locales/ms_FEMININE.pak",
@@ -9204,8 +9204,8 @@
             {
               "path": "chrome/locales/nb.pak",
               "type": "file",
-              "size": 656159,
-              "sha256": "3c0b19c0f29dda16077e2f0850910555afe9b2feff26f34669c834e14c0ab9d2"
+              "size": 643932,
+              "sha256": "b2a407ec4d86adbcc0e89b237cdc007da28e856a3c99f2a8dd5142bc197af5ec"
             },
             {
               "path": "chrome/locales/nb_FEMININE.pak",
@@ -9228,8 +9228,8 @@
             {
               "path": "chrome/locales/nl.pak",
               "type": "file",
-              "size": 685155,
-              "sha256": "3463111ca4c8865fe65c3622f709e1d887424eff6b310c0bab601c4485960dc9"
+              "size": 672609,
+              "sha256": "cd1162696f2b00f64e54c164399ba057a7401ae19e258be22f7c68c3174104a9"
             },
             {
               "path": "chrome/locales/nl_FEMININE.pak",
@@ -9252,8 +9252,8 @@
             {
               "path": "chrome/locales/pl.pak",
               "type": "file",
-              "size": 771425,
-              "sha256": "fd15c4ff06cdf073759a966a2fa9f7f5c4532683d6884beb00338121719f0412"
+              "size": 757093,
+              "sha256": "5337056a477c0804d0b59e004ef305a212a7309041adb3c941d66e204081e95a"
             },
             {
               "path": "chrome/locales/pl_FEMININE.pak",
@@ -9276,8 +9276,8 @@
             {
               "path": "chrome/locales/pt-BR.pak",
               "type": "file",
-              "size": 719980,
-              "sha256": "831d4ec3a3cc4acd1fb421ad996a98fea50b24f79713e9f5b9d2c783de9f3fd4"
+              "size": 706311,
+              "sha256": "cbfd5ce3f1b085f86d3fbe31085552bd0ff2a2aa7eb63f1eae7997697dd0c4b0"
             },
             {
               "path": "chrome/locales/pt-BR_FEMININE.pak",
@@ -9300,8 +9300,8 @@
             {
               "path": "chrome/locales/pt-PT.pak",
               "type": "file",
-              "size": 722238,
-              "sha256": "541c1ba89227ea08c937d277d23b2ef5646764a575bf11d6b055cd202f1b9d52"
+              "size": 708507,
+              "sha256": "8d356030b504cb414d4af4947b9f1a63fd24cb55265be07d44c49b5335597d08"
             },
             {
               "path": "chrome/locales/pt-PT_FEMININE.pak",
@@ -9324,8 +9324,8 @@
             {
               "path": "chrome/locales/ro.pak",
               "type": "file",
-              "size": 748256,
-              "sha256": "cf17979b2bd741ff37aa999e9cecd095d13d2c1d87c17e764b304606f894457c"
+              "size": 734394,
+              "sha256": "2ef281b58204618f62b56606d2e80a5112a26954658aab8fa6de051be0ccd89c"
             },
             {
               "path": "chrome/locales/ro_FEMININE.pak",
@@ -9348,8 +9348,8 @@
             {
               "path": "chrome/locales/ru.pak",
               "type": "file",
-              "size": 1241866,
-              "sha256": "0fbe043c284b31e161fbfc8a86134424e732b2809789eaf4c9249180e85aef2b"
+              "size": 1219012,
+              "sha256": "dabf47853979cbc2638a6efb0dbb0286eef46a4d442efbfca08ef899ea3fb455"
             },
             {
               "path": "chrome/locales/ru_FEMININE.pak",
@@ -9372,8 +9372,8 @@
             {
               "path": "chrome/locales/sk.pak",
               "type": "file",
-              "size": 782643,
-              "sha256": "f627ce15d3d05a39b1f03694c177d3e85a6514846e4565b5834c9f1ff1fdaed4"
+              "size": 767564,
+              "sha256": "14c34062b10965ea7ac8d9f9efcd05abb6d85262c57ad3b14e2de2eb321784ca"
             },
             {
               "path": "chrome/locales/sk_FEMININE.pak",
@@ -9396,8 +9396,8 @@
             {
               "path": "chrome/locales/sl.pak",
               "type": "file",
-              "size": 747355,
-              "sha256": "74a86374d2628cb187fd886cb2893f25c449a17ad06bbd8da7b17bbd81bd5419"
+              "size": 733289,
+              "sha256": "223ad3f091671618bbe63f84cc3737de9b65de6333c52c0d74e87cad41251275"
             },
             {
               "path": "chrome/locales/sl_FEMININE.pak",
@@ -9420,8 +9420,8 @@
             {
               "path": "chrome/locales/sr.pak",
               "type": "file",
-              "size": 1147954,
-              "sha256": "a1dd3e96040d8939efa35d1081d713a2d47d187d19a076c78cb29892b5ba42f5"
+              "size": 1126017,
+              "sha256": "0d09d06acf901fbffcfd57aaa01e77663d8850ed68eb648d8ab35f0fb6d0ed99"
             },
             {
               "path": "chrome/locales/sr_FEMININE.pak",
@@ -9444,8 +9444,8 @@
             {
               "path": "chrome/locales/sv.pak",
               "type": "file",
-              "size": 667389,
-              "sha256": "df8258ece56965013f753c255671b798050c1516027b068189d822db547b2b90"
+              "size": 654317,
+              "sha256": "6ff82b370c67e963046044e671be333531002a42f0c2a9c779e37be9048f55d1"
             },
             {
               "path": "chrome/locales/sv_FEMININE.pak",
@@ -9468,8 +9468,8 @@
             {
               "path": "chrome/locales/sw.pak",
               "type": "file",
-              "size": 705789,
-              "sha256": "409f86913a7473543ff9480f7b0a57019922aa823a29e6d10e6999623db9b3f1"
+              "size": 692560,
+              "sha256": "fe513c506ea7a4640fc4101e5c7d02a4cd2c922f967409f741e0fa6ec06c5f88"
             },
             {
               "path": "chrome/locales/sw_FEMININE.pak",
@@ -9492,8 +9492,8 @@
             {
               "path": "chrome/locales/ta.pak",
               "type": "file",
-              "size": 1798207,
-              "sha256": "46f0c6b19097e8f8aa3d673687631d4c9c4719bf7f6f7560098aa05edde3f74a"
+              "size": 1764237,
+              "sha256": "79282c2295568490a4e8b35e2ffb30ef5a55e982944820c66e492a239b0bac85"
             },
             {
               "path": "chrome/locales/ta_FEMININE.pak",
@@ -9516,8 +9516,8 @@
             {
               "path": "chrome/locales/te.pak",
               "type": "file",
-              "size": 1665309,
-              "sha256": "781cb83cd86c4325bbffc005aee9110d36579ac99936cfcf610931e36159b38e"
+              "size": 1634246,
+              "sha256": "2e917b67f43bbc7e0018666c3658172423555d2ea47e1ba39f63c129ef8c12a4"
             },
             {
               "path": "chrome/locales/te_FEMININE.pak",
@@ -9540,8 +9540,8 @@
             {
               "path": "chrome/locales/th.pak",
               "type": "file",
-              "size": 1396518,
-              "sha256": "f201162b16d1cab1adf8c9f3ed8209454fd5fbfc990c0a0b130c615bca37d626"
+              "size": 1371061,
+              "sha256": "293ce32f2e9b65536a80b623704678a2af5c2c77f04f51fb6c743ec7d7866455"
             },
             {
               "path": "chrome/locales/th_FEMININE.pak",
@@ -9564,8 +9564,8 @@
             {
               "path": "chrome/locales/tr.pak",
               "type": "file",
-              "size": 719616,
-              "sha256": "ca3a1e14705ef3011fd53e4d615f5d30b6ea569ec811d7a5d8b92c39eb9af03e"
+              "size": 705420,
+              "sha256": "dbb99fe54d59f3861078991272ac5670ecdaf30d24c4549ed63cc43fef7032a2"
             },
             {
               "path": "chrome/locales/tr_FEMININE.pak",
@@ -9588,8 +9588,8 @@
             {
               "path": "chrome/locales/uk.pak",
               "type": "file",
-              "size": 1251116,
-              "sha256": "6aaf9a6223d420680e280c488154d47f9974cfde3c265351addd3a86eeaab3b3"
+              "size": 1227523,
+              "sha256": "0e097cbb53b877069584d1efa3fed1bd20777a7bacee96adc7a79a3047abff46"
             },
             {
               "path": "chrome/locales/uk_FEMININE.pak",
@@ -9612,8 +9612,8 @@
             {
               "path": "chrome/locales/ur.pak",
               "type": "file",
-              "size": 1070398,
-              "sha256": "47bdbfb43591ff0c61390cf57eafb60750afe6f835aa864d04201e28301c270b"
+              "size": 1050295,
+              "sha256": "564ba7b0b5ece6aa1729f6dcaf12968a9828e39ed3265e96a2c9e305ecca3501"
             },
             {
               "path": "chrome/locales/ur_FEMININE.pak",
@@ -9636,8 +9636,8 @@
             {
               "path": "chrome/locales/vi.pak",
               "type": "file",
-              "size": 855094,
-              "sha256": "dc31b98941cbc3302bdbc2657a704b956b8756b8104689c8ffb00aedef624d0a"
+              "size": 842371,
+              "sha256": "2ab74511069923dfc1541218dac1d0d79eb1419f181762361621a0d5650bbf36"
             },
             {
               "path": "chrome/locales/vi_FEMININE.pak",
@@ -9660,8 +9660,8 @@
             {
               "path": "chrome/locales/zh-CN.pak",
               "type": "file",
-              "size": 613166,
-              "sha256": "fe83c337cb3f1f197c0a78ba1afd0c5f86c008a0cf42f432d3d4bb4d9722a403"
+              "size": 604077,
+              "sha256": "40944c833bd8952ac136fd74dd5f7540476e0ed613c3b8454b788881cf6cf912"
             },
             {
               "path": "chrome/locales/zh-CN_FEMININE.pak",
@@ -9684,8 +9684,8 @@
             {
               "path": "chrome/locales/zh-TW.pak",
               "type": "file",
-              "size": 606480,
-              "sha256": "ba443916c71de174d7a6f7a18abb9d2c8f2f4e35d280d3b56778b6ae7a2a6f81"
+              "size": 595109,
+              "sha256": "183e69ad4592ee25e6a5d9bf1f045db77285570ec2589eb2189825304d7f5751"
             },
             {
               "path": "chrome/locales/zh-TW_FEMININE.pak",
@@ -9718,8 +9718,8 @@
             {
               "path": "chrome/resources.pak",
               "type": "file",
-              "size": 22735157,
-              "sha256": "a4af78e0b89f1fb0e243e46e8c1f3da956cf43c12b768b81f81d9cbffc040270"
+              "size": 21876924,
+              "sha256": "1c256c94b58ccdcf8fbff7becc6803b6ba2c6f4d4b126543dc2a8ec36b6f602e"
             },
             {
               "path": "chrome/resources/accessibility",
@@ -9744,8 +9744,8 @@
             {
               "path": "chrome/resources/accessibility/reading_mode_gdocs_helper_manifest.json",
               "type": "file",
-              "size": 2376,
-              "sha256": "e4f41306c6d7381b6e6a4a57b841c1c7c041a63b557feaf896aa4a530db9f4e4"
+              "size": 2375,
+              "sha256": "edbe50bb1e985b3a10a1230cd76076f33a2f90ddd7ef6223a153e05d7e9986cc"
             },
             {
               "path": "chrome/resources/inspector_overlay",
@@ -9760,8 +9760,8 @@
             {
               "path": "chrome/resources/inspector_overlay/main.js",
               "type": "file",
-              "size": 79028,
-              "sha256": "d06e3d06086ed8f85293fe98df13b75a997a71ab59e7c28225b524cda6ce1a04"
+              "size": 78976,
+              "sha256": "8bed36115efa0d3a5b1d723a6d451b2642134b4e37e1c05e489efeff57d93404"
             },
             {
               "path": "chrome/rpm.deps",
@@ -9772,8 +9772,8 @@
             {
               "path": "chrome/v8_context_snapshot.bin",
               "type": "file",
-              "size": 709560,
-              "sha256": "7a238e5021d300dddd7a1f8444416c65f994ed41a9018dbf039607c854cf2c43"
+              "size": 714024,
+              "sha256": "35be3114356035c1300ca3babe9227bdf15b9542cf53a57c69a3fcdf3c0565c1"
             },
             {
               "path": "chrome/vk_swiftshader_icd.json",
@@ -9782,8 +9782,8 @@
               "sha256": "c9eef28b6b984fec220ef0abfecc40b502d46946706e47bfe97707027cb818bd"
             }
           ],
-          "installedBytes": 428794438,
-          "peakBytes": 635643841
+          "installedBytes": 429469649,
+          "peakBytes": 637726436
         }
       }
     },

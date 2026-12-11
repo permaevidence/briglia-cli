@@ -573,7 +573,7 @@
    "pin_kind": "exact",
    "scope": "runtime-managed",
    "source": "packs/packs.json",
-   "version": "158.0.8127.107",
+   "version": "159.0.8154.59",
    "watch": "chrome-for-testing"
   },
   {
@@ -589,7 +589,7 @@
    "pin_kind": "exact",
    "scope": "runtime-managed",
    "source": "packs/packs.json",
-   "version": "158.0.8127.107",
+   "version": "159.0.8154.59",
    "watch": "chrome-for-testing"
   },
   {
