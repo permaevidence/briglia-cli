@@ -149,6 +149,19 @@ jobs:
     container: swift@sha256:159943c473b8d7c57fb18d1f0e9cd7f3b011f05511a39ee1f53ed92bc6cd13d9
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - name: Add host swap (compiler memory headroom)
+        # The release build compiles Briglia's main module in a single
+        # compiler process, and v0.2.78's Linux x64 build was killed for lack
+        # of memory (signal 9). This is the reviewed helper ci.yml's Linux
+        # jobs run: an 8 GiB swap file on this job's runner VM, made through
+        # the Docker socket the runner mounts into the job container. It runs
+        # before the build and hands the helper none of this job's credentials
+        # (its read-only tokens); the signing key exists only in the
+        # release-sign job. Best effort: if it fails, the build runs as it did
+        # before.
+        continue-on-error: true
+        timeout-minutes: 10
+        run: python3 scripts/ci_host_swap.py
       - name: Stamp version
         env:
           VERSION: ${{ needs.authorize.outputs.version }}
@@ -177,6 +190,19 @@ jobs:
     container: swift@sha256:159943c473b8d7c57fb18d1f0e9cd7f3b011f05511a39ee1f53ed92bc6cd13d9
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - name: Add host swap (compiler memory headroom)
+        # The release build compiles Briglia's main module in a single
+        # compiler process, and v0.2.78's Linux x64 build was killed for lack
+        # of memory (signal 9). This is the reviewed helper ci.yml's Linux
+        # jobs run: an 8 GiB swap file on this job's runner VM, made through
+        # the Docker socket the runner mounts into the job container. It runs
+        # before the build and hands the helper none of this job's credentials
+        # (its read-only tokens); the signing key exists only in the
+        # release-sign job. Best effort: if it fails, the build runs as it did
+        # before.
+        continue-on-error: true
+        timeout-minutes: 10
+        run: python3 scripts/ci_host_swap.py
       - name: Stamp version
         env:
           VERSION: ${{ needs.authorize.outputs.version }}
