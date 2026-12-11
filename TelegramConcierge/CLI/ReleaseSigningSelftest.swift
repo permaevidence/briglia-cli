@@ -656,19 +656,11 @@ struct ReleaseSigningSelftest: ParsableCommand {
         let utility = ["/usr/bin/flock", "-E", "75", "-w"]
         let holdCommand = ["/bin/sleep", "3"]
         #endif
-        func utilityRun(wait: Int, _ command: [String]) -> Process {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: utility[0])
-            p.arguments = Array(utility.dropFirst()) + ["\(wait)", lockPath] + command
-            p.standardOutput = FileHandle.nullDevice
-            p.standardError = FileHandle.nullDevice
-            return p
+        func utilityRun(wait: Int, _ command: [String]) -> CleanChild? {
+            CleanChild(utility + ["\(wait)", lockPath] + command)
         }
         func shellTry(wait: Int) -> Int32 {
-            let p = utilityRun(wait: wait, ["/usr/bin/true"])
-            guard (try? p.run()) != nil else { return -1 }
-            p.waitUntilExit()
-            return p.terminationStatus
+            utilityRun(wait: wait, ["/usr/bin/true"])?.wait() ?? -1
         }
         guard let held = try InstallPlacementLock.acquire(in: dir, timeout: 1) else {
             check("Swift takes a free placement lock", false, ""); return
@@ -678,8 +670,9 @@ struct ReleaseSigningSelftest: ParsableCommand {
               shellTry(wait: 1) == 75, "")
         held.release()
         check("released: the utility takes it at once", shellTry(wait: 0) == 0, "")
-        let holder = utilityRun(wait: 5, holdCommand)
-        try holder.run()
+        guard let holder = utilityRun(wait: 5, holdCommand) else {
+            check("the utility holds the lock: setup (the utility started)", false, ""); return
+        }
         var holding = false
         for _ in 0..<40 where !holding {
             holding = shellTry(wait: 0) == 75
@@ -687,7 +680,7 @@ struct ReleaseSigningSelftest: ParsableCommand {
         }
         let busy = try InstallPlacementLock.acquire(in: dir, timeout: 0.5)
         check("while the utility holds it, Swift waits, then gives up (nil)", holding && busy == nil, "holding=\(holding)")
-        holder.waitUntilExit()
+        _ = holder.wait()
         let after = try InstallPlacementLock.acquire(in: dir, timeout: 5)
         check("after the utility's command ends, Swift takes it", after != nil, "")
         after?.release()
@@ -704,6 +697,49 @@ struct ReleaseSigningSelftest: ParsableCommand {
         do { _ = try InstallPlacementLock.acquire(in: dir, timeout: 0) } catch { linkRefused = true }
         check("a link in the lock file's place is refused, its target never created",
               linkRefused && !fm.fileExists(atPath: target.path), "")
+    }
+
+    /// A test child started the way a shell starts it: every signal at its
+    /// default and none blocked, output to /dev/null. Foundation's Process on
+    /// Linux hands the child the spawning thread's signal mask, and Dispatch
+    /// threads block SIGALRM, the signal `flock -w` (and `lockf -t`) time out
+    /// with: started that way, the utility would wait forever.
+    final class CleanChild {
+        let pid: pid_t
+        init?(_ argv: [String]) {
+            guard let exe = argv.first else { return nil }
+            var cargs: [UnsafeMutablePointer<CChar>?] = argv.map { strdup($0) } + [nil]
+            var cenv: [UnsafeMutablePointer<CChar>?] = ProcessInfo.processInfo.environment.map { strdup("\($0.key)=\($0.value)") } + [nil]
+            defer { for p in cargs + cenv { free(p) } }
+            #if os(Linux)
+            var attr = posix_spawnattr_t()
+            var actions = posix_spawn_file_actions_t()
+            #else
+            var attr: posix_spawnattr_t? = nil
+            var actions: posix_spawn_file_actions_t? = nil
+            #endif
+            posix_spawnattr_init(&attr)
+            posix_spawn_file_actions_init(&actions)
+            defer { posix_spawnattr_destroy(&attr); posix_spawn_file_actions_destroy(&actions) }
+            var defaults = sigset_t()
+            sigfillset(&defaults)
+            posix_spawnattr_setsigdefault(&attr, &defaults)
+            var empty = sigset_t()
+            sigemptyset(&empty)
+            posix_spawnattr_setsigmask(&attr, &empty)
+            posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSIGDEF) | Int16(POSIX_SPAWN_SETSIGMASK))
+            posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0)
+            posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0)
+            var pid: pid_t = 0
+            guard posix_spawn(&pid, exe, &actions, &attr, cargs, cenv) == 0 else { return nil }
+            self.pid = pid
+        }
+        /// Its exit status, or -1 when it did not exit normally.
+        func wait() -> Int32 {
+            var status: Int32 = 0
+            while waitpid(pid, &status, 0) == -1 && errno == EINTR {}
+            return (status & 0x7f) == 0 ? (status >> 8) & 0xff : -1
+        }
     }
 
     // MARK: - placement under the lock (upgrades)
