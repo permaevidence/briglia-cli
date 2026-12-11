@@ -686,8 +686,15 @@ def scenarios(script):
 
     # 9. the real inventory loads and runs against an empty feed
     reset()
-    real_pin = next(c["version"] for c in json.load(open(REAL_INVENTORY))["components"] if c["id"] == "runtime:node")
+    real_components = json.load(open(REAL_INVENTORY))["components"]
+    real_pin = next(c["version"] for c in real_components if c["id"] == "runtime:node")
     W.node.insert(0, {"version": f"v{real_pin}", "lts": "Krypton", "security": True})
+    # Chrome for Testing's Stable is the real Chrome pin here: the frozen feed (2026-12-06) names the
+    # build of that day, and a pin bump must not read as a stale pin (that path has its own scenarios).
+    real_chs = next(c["version"] for c in real_components if c["id"] == "toolpack:chrome-headless-shell")
+    cft = json.loads(TOOLFEEDS["cft"])
+    cft["channels"]["Stable"]["version"] = real_chs
+    W.toolfeeds["cft"] = json.dumps(cft).encode()
     rc, out = run_watch(script, inventory=REAL_INVENTORY)
     check("real inventory: runs clean against an empty feed (gaps, Node and heartbeat issues only; the pinned Node current)",
           rc == 0 and len(W.issues) == 3 and issues("gaps") and issues("node") and issues("heartbeat") and not issues("pin")
