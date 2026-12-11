@@ -106,6 +106,16 @@ MA_STAGE3 = "__multi-assistant-selftest --only stage3"
 NOTICES = "__update-notice-selftest --only service"
 INSTALLER_E2E = "py:python3 scripts/installer_signature_test.py e2e"
 SMOKE_INTEGRATED = "py:python3 scripts/smoke_section.py {binary} integrated"
+PACKSETUP = "TelegramConcierge/Services/ToolPacks/PackSetupAPI.swift"
+PACKLAB = "TelegramConcierge/CLI/PackLabCommand.swift"
+DEVISSUER = "TelegramConcierge/Services/SIWC/SIWCDevIssuer.swift"
+SIWCAUTH = "TelegramConcierge/Services/SIWC/SIWCAuthClient.swift"
+SIWCSIGNIN = "TelegramConcierge/Services/SIWC/SIWCSignIn.swift"
+SIWCENDPOINT = "TelegramConcierge/Services/SIWC/SIWCEndpoint.swift"
+SIWCLOGIN = "TelegramConcierge/Services/SIWC/SIWCStore+Login.swift"
+SIWCREFRESH = "TelegramConcierge/Services/SIWC/SIWCStore+Refresh.swift"
+PACKS_SETUP = "__packs-selftest --only packs.setup"
+DEV_ISSUER = "__siwc-selftest --only dev-issuer"
 LOGS = Path.home() / ".cache" / "briglia-break-logs" / "host_contract"
 
 
@@ -779,6 +789,60 @@ BREAKS = [
     ("HB219 the installer's probe takes a held lock for a filesystem without locks", "placement while another writer holds the shared lock:",
      INSTALLER, '    if [ "$LOCK_PROBE" != 0 ] && [ "$LOCK_PROBE" != 75 ]; then\n', '    if [ "$LOCK_PROBE" != 0 ]; then\n',
      INSTALLER_E2E, True),
+    # 0.2.78 B1 items 5 and 9: setup-api packs.setup, the development sign-in
+    # issuer (the Mac app's lab), and the lab pack source.
+    ("HB220 packs.setup asks for packs without recording the setup layer", "TU86b", PACKSETUP,
+     "        guard (try? PrivateStorage.ensureDirectory(RuntimePaths.dataRoot)) != nil, PythonPack.writeSetupLayerMarker() else {\n",
+     "        guard true else {\n", PACKS_SETUP, False),
+    ("HB221 packs.setup leaves a missing data folder missing", "TU86", PACKSETUP,
+     "        guard (try? PrivateStorage.ensureDirectory(RuntimePaths.dataRoot)) != nil, PythonPack.writeSetupLayerMarker() else {\n",
+     "        guard PythonPack.writeSetupLayerMarker() else {\n", PACKS_SETUP, False),
+    ("HB222 packs.setup also asks for on-demand packs", "TU86", PACKSETUP,
+     '($0.layer == "setup" || $0.layer == "infra")', '($0.layer != "-")', PACKS_SETUP, False),
+    ("HB223 a user-must-act outcome loses its cause", "TU89", PACKSETUP,
+     '                return ["outcome": "user_must_act", "text": text, "code": report.cause.rawValue]\n',
+     '                return ["outcome": "user_must_act", "text": text]\n', PACKS_SETUP, False),
+    ("HB224 packs.setup writes no progress", "TU86", PACKSETUP,
+     '                FileHandle.standardError.write(Data((line + "\\n").utf8))\n', "                _ = line\n", PACKS_SETUP, False),
+    ("HB225 packs.setup takes fields", "TU88", SETUPAPI,
+     "            guard data.allSatisfy({ [0x20, 0x09, 0x0A, 0x0D].contains($0) })\n",
+     "            guard true || data.allSatisfy({ [0x20, 0x09, 0x0A, 0x0D].contains($0) })\n", PACKS_SETUP, False),
+    ("HB226 the capabilities leave packs.setup out", "PO1a", PROVOPS,
+     '"openrouter_setup_default", "packs_setup",', '"openrouter_setup_default",', group("provider-ops"), False),
+    ("HB227 an invalid development issuer lets requests through", "DI9", SIWCAUTH,
+     "        if SIWCDevIssuer.state() == .invalid { throw SIWCError(.local, SIWCDevIssuer.refusal) }\n", "", DEV_ISSUER, False),
+    ("HB228 sign-in starts under an invalid development issuer", "DI9", SIWCSIGNIN,
+     "        if SIWCDevIssuer.state() == .invalid { throw SIWCError(.local, SIWCDevIssuer.refusal) }\n", "", DEV_ISSUER, False),
+    ("HB229 a release version honours the development issuer", "DI4", DEVISSUER,
+     '        guard version.hasSuffix("-dev"), let raw = environment[variable] else { return .unset }\n',
+     "        guard let raw = environment[variable] else { return .unset }\n", DEV_ISSUER, False),
+    ("HB230 a development issuer off loopback is accepted", "DI3", DEVISSUER,
+     '["127.0.0.1", "::1", "[::1]"].contains(host), (1...65535).contains(port),', "(1...65535).contains(port),", DEV_ISSUER, False),
+    ("HB231 the discovered endpoints may leave the development issuer", "DI6", SIWCAUTH,
+     '            guard url.scheme == "http", url.host == host, url.port == port else { return false }\n',
+     '            guard url.scheme == "http" else { return false }\n', DEV_ISSUER, False),
+    ("HB232 the sign-in endpoints stay on the production issuer", "DI5", SIWCENDPOINT,
+     "    static var issuer: String { SIWCDevIssuer.base ?? productionIssuer }\n", "    static var issuer: String { productionIssuer }\n",
+     DEV_ISSUER, False),
+    ("HB233 the refused browser line shows the sign-in address's query", "DI7", DEVISSUER,
+     "        c.query = nil\n", "", DEV_ISSUER, False),
+    ("HB234 tokens carried over from another origin are sent to the development issuer", "DI12", SIWCSIGNIN,
+     "            send = Set(tombstone.issuerTokens).intersection(send)\n", "", DEV_ISSUER, False),
+    ("HB235 retirement credits every held token to the development issuer", "DI12b", SIWCLOGIN,
+     "\n                let issued = held.filter { $0.issuer == SIWCEndpoint.issuer }.map(\\.refresh)\n",
+     "\n                let issued = held.map(\\.refresh)\n", DEV_ISSUER, False),
+    ("HB236 the token parser records no issuer", "DI13", SIWCSIGNIN,
+     "earliestRefreshAt: earliest, issuer: SIWCDevIssuer.base)", "earliestRefreshAt: earliest)", DEV_ISSUER, False),
+    ("HB237 another origin's token is refreshed at the development issuer", "DI14", SIWCREFRESH,
+     "            if SIWCDevIssuer.state() != .unset, old.issuer != SIWCEndpoint.issuer {\n"
+     "                throw SIWCError(.signInRequired, SIWCError.signInMessage)\n            }\n", "", DEV_ISSUER, False),
+    ("HB238 __pack-lab takes a base with user information", "TU92", PACKLAB,
+     "(1...65535).contains(port), c.user == nil, c.password == nil,", "(1...65535).contains(port),", PACKS_SETUP, False),
+    ("HB239 __pack-lab writes into a folder that is not empty", "TU92", PACKLAB,
+     '        if fm.fileExists(atPath: root.path), !((try? fm.contentsOfDirectory(atPath: root.path)) ?? ["?"]).isEmpty {\n',
+     "        if false {\n", PACKS_SETUP, False),
+    ("HB240 the lab's infra pack gets the wrong layer", "TU91", PACKLAB,
+     '("lab-infra", "infra", "Lab infra pack")', '("lab-infra", "onDemand", "Lab infra pack")', PACKS_SETUP, False),
 ]
 
 
