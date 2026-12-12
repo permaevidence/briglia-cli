@@ -748,7 +748,10 @@ extension SIWCSelftest {
         func waitRun(_ flow: SIWCFlow) -> Task<[String: Any], Never> {
             Task { @MainActor in await SIWCSetupAPI.perform(["action": "siwc_start", "wait": true, "mode": "paste"], forward: { _ in .noOwner }, flow: flow) }
         }
-        func terminate() { signal(SIGTERM, SIG_IGN); kill(getpid(), SIGTERM) }
+        // Wait mode set SIGTERM ignored and registered its source before the
+        // attempt starts. (Not restated here: on Linux that would replace
+        // the dispatch source's own handler, and the signal would be lost.)
+        func terminate() { kill(getpid(), SIGTERM) }
 
         // A signal before the event: zero events, one cancelled final.
         events = []
@@ -1085,23 +1088,31 @@ extension SIWCSelftest {
         let realExe = UpgradeService.executableURL
         let beside = realExe.deletingLastPathComponent().appendingPathComponent(BundleCheck.bundleName)
         let realBundle = fm.fileExists(atPath: beside.path) ? beside : Bundle.module.bundleURL
+        var why = ""
         func install(_ name: String, sequence: String) -> URL? {
             let dir = root.appendingPathComponent(name, isDirectory: true)
             let exe = dir.appendingPathComponent(realExe.lastPathComponent)
             let bundle = dir.appendingPathComponent(BundleCheck.bundleName)
-            guard (try? fm.createDirectory(at: dir, withIntermediateDirectories: true)) != nil,
-                  link(realExe.path, exe.path) == 0 || (try? fm.copyItem(at: realExe, to: exe)) != nil,
-                  (try? fm.copyItem(at: realBundle, to: bundle)) != nil,
-                  (try? sequence.write(to: bundle.appendingPathComponent(ReleaseSequence.testFileName), atomically: true, encoding: .utf8)) != nil
-            else { return nil }
+            guard (try? fm.createDirectory(at: dir, withIntermediateDirectories: true)) != nil else { why = "folder \(dir.path)"; return nil }
+            guard link(realExe.path, exe.path) == 0 || (try? fm.copyItem(at: realExe, to: exe)) != nil else { why = "binary from \(realExe.path)"; return nil }
+            do { try fm.copyItem(at: realBundle, to: bundle) } catch { why = "bundle from \(realBundle.path): \(error)"; return nil }
+            do { try sequence.write(to: bundle.appendingPathComponent(ReleaseSequence.testFileName), atomically: true, encoding: .utf8) } catch {
+                why = "sequence file: \(error)"; return nil
+            }
             return exe
         }
-        guard let older = install("older", sequence: "123"), let newer = install("newer", sequence: "124"),
-              let sha = UpgradeBarrier.sha256(file: newer), let hash = UpgradeBarrier.bundleHash(newer.deletingLastPathComponent().appendingPathComponent(BundleCheck.bundleName)),
-              (try? PrivateStorage.ensureDirectory(paths.root, mode: 0o700)) != nil,
-              (try? UpgradeBarrier.writeFile(UpgradeBarrier.Installed(version: "test-124", sequence: 124, executable: newer.resolvingSymlinksInPath().path,
-                                                                      binarySHA256: sha, bundleHash: hash), to: paths.installed)) != nil
-        else { return c.check("AI15b(c): fixture (two installs, the installed record)", false) }
+        guard let older = install("older", sequence: "123"), let newer = install("newer", sequence: "124") else {
+            return c.check("AI15b(c): fixture (two installs, the installed record)", false, why)
+        }
+        guard let sha = UpgradeBarrier.sha256(file: newer) else { return c.check("AI15b(c): fixture (two installs, the installed record)", false, "binary hash") }
+        guard let hash = UpgradeBarrier.bundleHash(newer.deletingLastPathComponent().appendingPathComponent(BundleCheck.bundleName)) else {
+            return c.check("AI15b(c): fixture (two installs, the installed record)", false, "bundle hash")
+        }
+        do {
+            try PrivateStorage.ensureDirectory(paths.root, mode: 0o700)
+            try UpgradeBarrier.writeFile(UpgradeBarrier.Installed(version: "test-124", sequence: 124, executable: newer.resolvingSymlinksInPath().path,
+                                                                  binarySHA256: sha, bundleHash: hash), to: paths.installed)
+        } catch { return c.check("AI15b(c): fixture (two installs, the installed record)", false, "installed record at \(paths.installed.path): \(error)") }
         let extra = [AssistantProfile.experimentalKey: "1", ReleaseSequence.testKey: "1", "BRIGLIA_TEST_NO_BROWSER_BOOTSTRAP": "1",
                      "BRIGLIA_TEST_WAIT_REGISTER_PAUSE_MS": "5000"]
         let started = Date()
