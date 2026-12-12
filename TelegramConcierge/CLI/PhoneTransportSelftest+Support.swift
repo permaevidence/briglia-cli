@@ -564,6 +564,14 @@ actor TransportAssistant {
         return true
     }
 
+    /// `unpair`, and whether this host has no relay set when that step
+    /// ends: both read in one turn of the actor, before a tick can
+    /// recover the link and make a set again.
+    func unpairReportingSet(_ device: LinkPublicKey) -> (removed: Bool, noSet: Bool) {
+        let removed = unpair(device)
+        return (removed, set == nil)
+    }
+
     @discardableResult
     func wipe() -> Bool {
         guard usable(), let effects = try? machine.wipe(now: clock.now(), entropy: &entropy) else {

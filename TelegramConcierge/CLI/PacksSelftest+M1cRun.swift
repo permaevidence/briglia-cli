@@ -62,9 +62,25 @@ extension PacksHarness {
         var times: [Double] = []
         for _ in 0..<15 { times.append(try runTool(lq).ms) }
         let median = times.sorted()[times.count / 2]
-        print("  · launcher start-up: median \(String(format: "%.1f", median)) ms over 15 runs (debug build, Process overhead included)")
-        check("TU34", "pack-run: a launcher run completes quickly (median under 150 ms in this debug selftest; the release figure is measured separately)",
-              median < 150, "\(median) ms")
+        // The same binary refusing an empty command line at once: its own
+        // start-up, measured alongside (a slow shared runner slows both).
+        // The bare run takes the same path as a launcher up to pack-run's
+        // argument check (the dispatch comes before any assistant start-up)
+        // and stops there, so the difference is the launcher's own cost:
+        // its shell script, pack-run's store, pin and lock work, and the
+        // tool's exec. That cost stays limited: under 100 ms, or under three
+        // bare start-ups on a machine slow enough that one bare start-up
+        // takes over 33 ms. When nothing is wrong the launcher's own cost
+        // is about one bare start-up, so a machine that is slow at every
+        // step alike stays inside the limit. A launcher that waited on a
+        // lock, retried, tried the network or started assistant services
+        // would go past it on a fast machine or a slow one.
+        var bare: [Double] = []
+        for _ in 0..<15 { bare.append(try runTool(selfPath, ["__pack-run"]).ms) }
+        let alone = bare.sorted()[bare.count / 2]
+        print("  · launcher start-up: median \(String(format: "%.1f", median)) ms over 15 runs (debug build, Process overhead included); the binary alone \(String(format: "%.1f", alone)) ms")
+        check("TU34", "pack-run: a launcher run completes quickly (median under 150 ms in this debug selftest; on a slower machine, under 1 s, with the launcher's own cost (the median less the binary's bare start-up measured alongside) under 100 ms or three bare start-ups, whichever is larger; the release figure is measured separately)",
+              median < 150 || (median < 1000 && median - alone < max(100, 3 * alone)), "\(median) ms, the binary alone \(alone) ms")
     }
 
     private func runNotReadyCases() throws {

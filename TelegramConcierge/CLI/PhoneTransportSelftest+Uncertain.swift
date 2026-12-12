@@ -748,8 +748,15 @@ extension PhoneTransportSelftest {
             let recoveries = await world.assistant.recoveryCount()
             world.stores.disk.fail(.pairings, fault)
             var removed = true
-            if let key = try? LinkPublicKey(hex: device) { removed = await world.assistant.unpair(key) }
-            let noSet = await world.assistant.relayStatus() == nil
+            var noSet = false
+            if let key = try? LinkPublicKey(hex: device) {
+                // Read in the removal's own turn of the host: its next tick
+                // may already recover the link (the failed save is behind
+                // the files then) and make a set again.
+                let ended = await world.assistant.unpairReportingSet(key)
+                removed = ended.removed
+                noSet = ended.noSet
+            }
             await world.relaysUp()
             let recovered = await transportEventually { await world.assistant.recoveryCount() == recoveries + 1 }
             if fault == .after {

@@ -600,12 +600,19 @@ extension PhoneManagerLab {
         if let lostEntry { _ = checked(["pairing": lostEntry.pairing]) }
 
         // RG16: unreadable settings are never the default-on switch nor
-        // "no Telegram"; refused even with a bot that would count.
+        // "no Telegram"; refused even with a bot that would count. Root
+        // reads a file whatever its mode (the Linux release jobs run as
+        // root), so there the store is made undecodable instead: the same
+        // "not known" reading. The saved bytes are put back after.
         try? KeychainHelper.saveBatch([KeychainHelper.telegramBotTokenKey: "424242:AAsyntheticGuardsTokenxxxxxxxxxx", KeychainHelper.telegramChatIdKey: "424242"])
         let secrets = HostStoredState.settingsFile.path
-        _ = chmod(secrets, 0)
+        let asRoot = geteuid() == 0
+        let savedSettings = asRoot ? try? Data(contentsOf: HostStoredState.settingsFile) : nil
+        if asRoot { try? Data("{not json".utf8).write(to: HostStoredState.settingsFile) } else { _ = chmod(secrets, 0) }
         let unreadable = checked(["pairing": two.pairing, "keep_a_way": true])
-        _ = chmod(secrets, 0o600)
+        if asRoot {
+            if let savedSettings { _ = try? PrivateStorage.writeAtomically(savedSettings, to: HostStoredState.settingsFile, mode: 0o600) }
+        } else { _ = chmod(secrets, 0o600) }
         log.check("RG16 unreadable settings → refused (last_way, could not confirm), marked; the phone stays",
                   unreadable["code"] as? String == "last_way" && unreadable["checked"] as? Bool == true && count() == 1, "\(unreadable)")
 
