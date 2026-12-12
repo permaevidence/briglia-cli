@@ -236,24 +236,28 @@ extension PhoneManagerLab {
         let dialled = (relaysBefore.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String])?.first ?? ""
         let extra = dialled.replacingOccurrences(of: ":\(URL(string: dialled)?.port ?? 0)", with: ":\((URL(string: dialled)?.port ?? 0) + 1)")
         var migrated = false
-        let sessionsBeforeMigration = (await phoneOne.simulator.snapshot().sessions, await phoneTwo.simulator.snapshot().sessions)
-        let recordBeforeMigration = try? Data(contentsOf: PhoneLinkConfirmations.url(dataRoot))
         if let link = manager.phoneLink, extra != dialled, case .success = link.changeRelays(.add(extra), defaults: []),
            case .success = link.changeRelays(.remove(extra), defaults: []) { migrated = true }
-        // Both announcements settled (the online phones acknowledged them),
-        // with no new session and no new evidence: what still refuses is
-        // the version the evidence was seen under, not an owed announcement.
-        let settledAfterMigration = await transportEventually(15, { owedNow() == [] })
-        let noNewSession = (await phoneOne.simulator.snapshot().sessions, await phoneTwo.simulator.snapshot().sessions) == sessionsBeforeMigration
-            && (try? Data(contentsOf: PhoneLinkConfirmations.url(dataRoot))) == recordBeforeMigration
+        // Right after the change (nothing runs in between): every recorded
+        // entry was seen under an older relay version than the current one,
+        // so the version comparison alone excludes it, even with the first
+        // list back. (The announcements are also still owed here; the
+        // comparison with none owed is RG9c's seeded case: the simulated
+        // phones open a new session as soon as they adopt a changed list.)
+        let versionNow = PhoneLinkConfirmations.relayState(directory: dataRoot)?.version ?? -1
+        let recordedVersions: [Int64] = {
+            guard case .value(let record) = PhoneLinkConfirmations.read(directory: dataRoot) else { return [] }
+            return record.entries.map(\.version)
+        }()
+        let versionMoved = !recordedVersions.isEmpty && recordedVersions.allSatisfy { $0 < versionNow }
         let afterMigration = checked(["pairing": one.pairing, "keep_a_way": true])["code"] as? String ?? "-"
         let staleAfterMigration = countsNow().isEmpty
         await phoneOne.simulator.stop(); await phoneTwo.simulator.stop()
         await phoneOne.simulator.start(); await phoneTwo.simulator.start()
         let reacquired = await transportEventually(15, { countsNow().isSuperset(of: [one.pairing, two.pairing]) })
-        log.check("RG18f a migration A → B → A, both announcements settled with no new session or evidence: the evidence from before does not count (last_way), even with the first list back; new sessions at the current version count again",
-                  migrated && settledAfterMigration && noNewSession && afterMigration == "last_way" && staleAfterMigration && reacquired && count() == 2,
-                  "migrated \(migrated) settled \(settledAfterMigration) no new session \(noNewSession) \(afterMigration) reacquired \(reacquired)")
+        log.check("RG18f a migration A → B → A: right after it, every recorded entry was seen under an older relay version, and the evidence from before does not count (last_way), even with the first list back; new sessions at the current version count again",
+                  migrated && versionMoved && afterMigration == "last_way" && staleAfterMigration && reacquired && count() == 2,
+                  "migrated \(migrated) version moved \(versionMoved) (\(recordedVersions) < \(versionNow)) \(afterMigration) reacquired \(reacquired)")
         // RG18f (relay state lost): after the migration, the relay state's
         // file gone (or unreadable): its identity with it, so no version can
         // pass for the recorded one; nothing counts until it is back.
@@ -296,8 +300,10 @@ extension PhoneManagerLab {
 
         // RG18i: a session accepted while the outbox cannot be read records
         // no evidence: the relay announcement still owed to that phone could
-        // not be ruled out. Once the announcement settles, with no other
-        // session, the phone still does not count; a later session counts.
+        // not be ruled out. Nor does any session while the outbox stays
+        // unreadable, so nothing of that time can count once the
+        // announcement settles. With the outbox read again, the phone's next
+        // session counts.
         if let link = manager.phoneLink, let relayI = link.relayList?.first, let portI = URL(string: relayI)?.port {
             let extraI = relayI.replacingOccurrences(of: ":\(portI)", with: ":\(portI + 2)")
             await phoneOne.simulator.stop()
@@ -305,14 +311,14 @@ extension PhoneManagerLab {
             if case .success = link.changeRelays(.add(extraI), defaults: []) { changedI = true }
             let oneHex = one.key.hex.lowercased()
             let owedToOne = (owedNow() ?? []).contains(oneHex)
+            let recordBeforeI = try? Data(contentsOf: PhoneLinkConfirmations.url(dataRoot))
             link.diskForTesting.setUnreadableForTesting(LinkFile.outbox.rawValue, true)
             let sessionsBeforeI = await phoneOne.simulator.snapshot().sessions
             await phoneOne.simulator.start()
             let acceptedDuringFailure = await freshSession(phoneOne, after: sessionsBeforeI)
-            link.diskForTesting.setUnreadableForTesting(LinkFile.outbox.rawValue, false)
-            let settledI = await transportEventually(15, { owedNow().map { !$0.contains(oneHex) } ?? false })
-            let noOtherSession = await phoneOne.simulator.snapshot().sessions == sessionsBeforeI + 1
+            let recordDuringI = try? Data(contentsOf: PhoneLinkConfirmations.url(dataRoot))
             let notCountedI = !countsNow().contains(one.pairing)
+            link.diskForTesting.setUnreadableForTesting(LinkFile.outbox.rawValue, false)
             let sessionsBeforeLater = await phoneOne.simulator.snapshot().sessions
             await phoneOne.simulator.stop(); await phoneOne.simulator.start()
             let laterSessionI = await freshSession(phoneOne, after: sessionsBeforeLater)
@@ -320,18 +326,16 @@ extension PhoneManagerLab {
             // The list as before (the version moves again): both phones'
             // next sessions count.
             _ = link.changeRelays(.remove(extraI), defaults: [])
-            _ = await transportEventually(15, { owedNow() == [] })
             let beforeBack = (await phoneOne.simulator.snapshot().sessions, await phoneTwo.simulator.snapshot().sessions)
             await phoneOne.simulator.stop(); await phoneTwo.simulator.stop()
             await phoneOne.simulator.start(); await phoneTwo.simulator.start()
             let backOneI = await freshSession(phoneOne, after: beforeBack.0)
             let backTwoI = await freshSession(phoneTwo, after: beforeBack.1)
-            let backI = backOneI && backTwoI
             let countsBackI = await transportEventually(15, { countsNow().isSuperset(of: [one.pairing, two.pairing]) })
-            log.check("RG18i a session accepted while the outbox cannot be read, with a relay announcement owed to that phone: no evidence; the announcement settled with no other session → it does not count; a later session counts",
-                      changedI && owedToOne && acceptedDuringFailure && settledI && noOtherSession && notCountedI && laterSessionI && countsLaterI
-                        && backI && countsBackI && count() == 2,
-                      "changed \(changedI) owed \(owedToOne) accepted \(acceptedDuringFailure) settled \(settledI) one session \(noOtherSession) not counted \(notCountedI) later \(laterSessionI)/\(countsLaterI) back \(backI)/\(countsBackI)")
+            log.check("RG18i a session accepted while the outbox cannot be read, a relay announcement owed to that phone: no evidence recorded (the record unchanged), the phone does not count; with the outbox read again, its next session counts",
+                      changedI && owedToOne && acceptedDuringFailure && recordDuringI == recordBeforeI && notCountedI && laterSessionI && countsLaterI
+                        && backOneI && backTwoI && countsBackI && count() == 2,
+                      "changed \(changedI) owed \(owedToOne) accepted \(acceptedDuringFailure) unchanged \(recordDuringI == recordBeforeI) not counted \(notCountedI) later \(laterSessionI)/\(countsLaterI) back \(backOneI)/\(backTwoI)/\(countsBackI)")
         } else { log.check("RG18i fixture", false) }
 
         // RG18e: confirmed for the saved key. Another valid key saved before
@@ -660,6 +664,7 @@ extension PhoneManagerLab {
         let pausedOnLoss = manager.phoneLink?.snapshot().pause == .failedSave
         let receiptsStillAbsent = !FileManager.default.fileExists(atPath: receiptsURLReal.path)
         let recordUnchanged = recordBeforeLoss != nil && (try? Data(contentsOf: PhoneLinkConfirmations.url(dataRoot))) == recordBeforeLoss
+        // (Paused, the link lists no phone: the removal is refused as not known.)
         let whileUnrecorded = others.first.map { checked(["pairing": $0.pairing, "keep_a_way": true])["code"] as? String ?? "-" } ?? "none"
         PrivateStorage.failRenameForTesting = nil
         let recovered = await transportEventually(15, { manager.phoneLink?.snapshot().pause == nil })
@@ -679,8 +684,8 @@ extension PhoneManagerLab {
         let refusalWords = afterSessionAnswer["message"] as? String ?? ""
         manager = await restart()
         let afterSecondRestart = others.first.map { checked(["pairing": $0.pairing, "keep_a_way": true])["code"] as? String ?? "-" } ?? "none"
-        log.check("RG18d through a real recovery: both phones counting first; the receipts document lost and the loss record not writable → the link paused, the receipts document still absent, the old record unchanged, refused; writable → recovered, the loss recorded, an empty receipts document written; after another completed session and another restart → last_way each time, the refusal not saying that opening the app confirms it; nothing removed, no erase asked",
-                  countedFirst && pausedOnLoss && receiptsStillAbsent && recordUnchanged && whileUnrecorded == "last_way" && recovered && receiptsBack && lossRecorded
+        log.check("RG18d through a real recovery: both phones counting first; the receipts document lost and the loss record not writable → the link paused, the receipts document still absent, the old record unchanged, a removal refused (files: not known while paused); writable → recovered, the loss recorded, an empty receipts document written; after another completed session and another restart → last_way each time, the refusal not saying that opening the app confirms it; nothing removed, no erase asked",
+                  countedFirst && pausedOnLoss && receiptsStillAbsent && recordUnchanged && whileUnrecorded == "files" && recovered && receiptsBack && lossRecorded
                     && sessionsAfterLoss && afterSession == "last_way" && refusalWords == ReachRule.phoneNotRecoverableMessage && afterSecondRestart == "last_way"
                     && (manager.pairedPhoneEntries()?.count ?? -1) == 2 && manager.phoneLink?.snapshot().erasuresOwed == 0,
                   "counted \(countedFirst) paused \(pausedOnLoss) absent \(receiptsStillAbsent) unchanged \(recordUnchanged) \(whileUnrecorded) recovered \(recovered) back \(receiptsBack) recorded \(lossRecorded) sessions \(sessionsAfterLoss) \(afterSession) \(afterSecondRestart) words \(refusalWords)")

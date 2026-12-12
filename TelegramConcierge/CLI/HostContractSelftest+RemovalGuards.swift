@@ -203,6 +203,16 @@ enum HostContractRemovalGuards {
         seedPhone()
         try? Data("{not json".utf8).write(to: relayStateFile)
         let relayStateUnreadable = remove(["keep_a_way": true])
+        // The relay version moved since the evidence (a change announced
+        // and settled, the list itself as it was) and no outbox, so no
+        // announcement is owed: the version comparison alone refuses.
+        seedPhone()
+        var movedState = PhoneRelayStateDocument()
+        movedState.id = seededRelayStateID
+        movedState.version = 2   // the evidence was seen under version 1
+        _ = PhoneSideFiles(directory: StoragePaths.dataRoot).save(movedState, PhoneSideFiles.relayStateFileName)
+        try? FileManager.default.removeItem(at: StoragePaths.dataRoot.appendingPathComponent(LinkFile.outbox.rawValue))
+        let relayVersionMoved = remove(["keep_a_way": true])
         // Lost continuity recorded by a recovery (no receipts found then):
         // the phone does not count, receipts present again or not.
         seedPhone()
@@ -212,8 +222,9 @@ enum HostContractRemovalGuards {
         }
         let lostContinuity = remove(["keep_a_way": true])
         seedPhone()
-        let answers = [otherKey, unconfirmed, unreadableRecord, movedRelays, linkedReceipts, noReceipts, owedMissing, relayStateLost, relayStateUnreadable, lostContinuity]
-        log.check("RG9c another valid key stored (the files made under the first), a phone missing from the confirmation record (as after a lost pairing answer), an undecodable record, the saved relay list changed since the evidence, a receipts file the production writer would refuse (a link), no receipts document, a number still owed missing from the outbox, the relay state lost or unreadable, a continuity loss recorded by a recovery → last_way; the bot stays",
+        let answers = [otherKey, unconfirmed, unreadableRecord, movedRelays, linkedReceipts, noReceipts, owedMissing, relayStateLost, relayStateUnreadable,
+                       relayVersionMoved, lostContinuity]
+        log.check("RG9c another valid key stored (the files made under the first), a phone missing from the confirmation record (as after a lost pairing answer), an undecodable record, the saved relay list changed since the evidence, a receipts file the production writer would refuse (a link), no receipts document, a number still owed missing from the outbox, the relay state lost or unreadable, the relay version moved since the evidence with no announcement owed, a continuity loss recorded by a recovery → last_way; the bot stays",
                   answers.allSatisfy { code($0) == "last_way" } && bot == token, "\(answers.map { code($0) ?? "-" })")
         // A data folder without write access: the check refuses it.
         let locked = URL(fileURLWithPath: HostContractRoles.labTemporary).appendingPathComponent("rg9c-locked", isDirectory: true)
