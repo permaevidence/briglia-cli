@@ -77,15 +77,17 @@ enum SIWCSetupAPI {
         }
         var body: [String: Any] = ["action": namedActions[action] ?? remoteAction[action] ?? "status"]
         if action == "siwc_start" { body["mode"] = request["mode"] as? String ?? "browser" }
-        if action == "siwc_paste" || action == "siwc_paste_attempt" {
-            guard let text = request["text"] as? String else { return SetupAPICore.errorResponse(code: "invalid_request", message: "\(action) needs \"text\".") }
-            body["text"] = text
-        }
+        // A named action's attempt first: its missing or invalid `pending`
+        // is `invalid_value` whatever else is missing.
         if named {
             guard let pending = request["pending"] as? String, validPending(pending) else {
                 return SetupAPICore.errorResponse(code: "invalid_value", message: invalidPendingMessage)
             }
             body["pending"] = pending
+        }
+        if action == "siwc_paste" || action == "siwc_paste_attempt" {
+            guard let text = request["text"] as? String else { return SetupAPICore.errorResponse(code: "invalid_request", message: "\(action) needs \"text\".") }
+            body["text"] = text
         }
         switch await forward(body) {
         case .reply(let reply):

@@ -602,6 +602,9 @@ enum HostContractDaemon {
         log.check("DA1 a hosted daemon answers host_status: kind host, its nonce, image 1, setup mode, the kernel's start time",
                   owner["kind"] as? String == "host" && owner["nonce"] as? String == "lab-nonce-1" && first["image"] as? Int == 1
                   && first["mode"] as? String == "setup" && HostContext.isInstanceID(instance) && first["start_time"] is Int, "\(first)")
+        log.check("DA1b the running owner's host_status lists its capabilities, the same list as setup-api status",
+                  first["capabilities"] as? [String] == SetupAPICore.capabilities && (first["capabilities"] as? [String])?.contains("unpair_checked") == true,
+                  "\(String(describing: first["capabilities"]))")
         log.check("DA2 a start under a host records no tool folders and leaves no exit record",
                   !FileManager.default.fileExists(atPath: HostFiles.lastPath.path) && exitRecord() == nil)
         keepAwake(log)

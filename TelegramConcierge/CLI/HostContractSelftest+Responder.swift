@@ -38,9 +38,21 @@ enum HostContractResponder {
         let unknown = HostContractLab.run([HostContractLab.selfPath, "setup-api", "nonesuch-verb"], environment: HostContractLab.childEnvironment([:]),
                                           input: nil, timeout: 60)
         let transport = HostContractLab.lastJSONLine(unknown.output)
-        let answers = [status, discover, probe, refused, transport]
+        // A line of the Telegram pairing session (development stand-in for
+        // Telegram; an operation it does not know).
+        let pairing = HostContractLab.Child([HostContractLab.selfPath, "setup-api", "telegram-pair"],
+                                            environment: HostContractLab.childEnvironment([TelegramPairSession.fakeKey: "1"]))
+        var pairingLine: [String: Any]?
+        if pairing.start() {
+            pairing.send("{\"op\":\"nonesuch\"}")
+            _ = HostContractLab.waitUntil(20) { pairing.text.contains("unknown_op") }
+            pairing.closeInput()
+            _ = pairing.wait(15)
+            pairingLine = HostContractLab.lastJSONLine(pairing.text)
+        }
+        let answers = [status, discover, probe, refused, transport, pairingLine]
         let values = Set(answers.compactMap { $0?["responder_cdhash"] as? String })
-        log.check("CH4 status, discover, probe, an apply refusal and a transport error each carry responder_cdhash (40 lowercase hex), one value",
+        log.check("CH4 status, discover, probe, an apply refusal, a transport error and a telegram-pair line each carry responder_cdhash (40 lowercase hex), one value",
                   answers.allSatisfy { isHash($0?["responder_cdhash"]) } && values.count == 1
                     && (status?["capabilities"] as? [String])?.contains("responder_cdhash") == true,
                   "\(answers.map { ($0?["responder_cdhash"] as? String) ?? "-" })")
@@ -163,9 +175,9 @@ enum HostContractResponder {
         let fresh = child.ask("fresh")
         let cachedAfter = child.ask("cached")
         child.end()
-        log.check("CH3 the file replaced by a differently signed copy while the child runs: a fresh reading is absent (never the replacement's); the value read before stays the original audit-token reading",
+        log.check("CH3 the file replaced by a differently signed copy while the child runs: a fresh reading is absent; the value read before stays the original audit-token reading",
                   swapped && replacement != nil && replacement != before && isHash(before) && cached == before
-                    && (fresh == "none" || fresh == before) && fresh != replacement && cachedAfter == before,
+                    && fresh == "none" && cachedAfter == before,
                   "before \(String(describing: before)) fresh \(String(describing: fresh)) replacement \(String(describing: replacement))")
         for path in [built, adhoc] { try? FileManager.default.removeItem(atPath: path) }
     }

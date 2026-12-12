@@ -175,6 +175,9 @@ final class MenuWorkflow {
         var pending = false
         /// This request's settings change was saved (`ok` from the save).
         var committed = false
+        /// (0.2.80) This request's paste's own final outcome, for its
+        /// response (`siwc_outcome`): never a field another request can take.
+        var pasteOutcome: SIWCFlow.Status?
     }
 
     /// Stage S8 (Codex round 1, R4): what one phone request carries into
@@ -257,8 +260,6 @@ final class MenuWorkflow {
     private(set) var login: Login?
     /// Sign in with ChatGPT sign-in of the process serving this page (SIWC plan §3.10).
     var siwcFlow: SIWCFlow = .shared
-    /// (0.2.80) The outcome of the last paste, until the response is built.
-    var siwcPasteOutcome: SIWCFlow.Status?
     private var loginTask: Task<Void, Never>?
     private var loginAttempt: UUID?
 
@@ -1016,9 +1017,9 @@ final class MenuWorkflow {
         }
         if result.0, pending.pending { result.1 = pendingNote }
         var out: [String: Any] = ["ok": result.0, "status": status(generation: g)]
-        // (0.2.80) A paste's own final outcome, for the page to show when
-        // what it renders does not (`takePasteOutcome`).
-        if let own = takePasteOutcome() { out["siwc_outcome"] = own }
+        // (0.2.80) This request's paste's own final outcome, for the page to
+        // show when what it renders does not (`pasteOutcomeJSON`).
+        if let own = pending.pasteOutcome { out["siwc_outcome"] = pasteOutcomeJSON(own) }
         if let message = result.1 { out["message"] = message }
         return out
     }

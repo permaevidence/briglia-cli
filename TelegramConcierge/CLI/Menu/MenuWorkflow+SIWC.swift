@@ -143,10 +143,10 @@ extension MenuWorkflow {
             // (0.2.80) Decided on the result of the attempt this paste acted
             // on, not on the flow's status after the reload's suspension.
             let result = await siwcFlow.pasteResult(str(body, "text"))
-            // (0.2.80) Kept for the response: `handle` decides, as it builds
-            // the page status it returns, whether that card shows this
-            // attempt's outcome (`settlePasteOutcome`).
-            if !["waiting", "finishing", "cancelling"].contains(result.status.state) { siwcPasteOutcome = result.status }
+            // (0.2.80) Kept with this request, for its own response
+            // (`siwc_outcome`); the page decides whether its card already
+            // shows that final.
+            if !["waiting", "finishing", "cancelling"].contains(result.status.state), let box = Self.requestPending { box.pasteOutcome = result.status }
             await reload()
             // A finished flow's outcome is shown once, by the card itself
             // (flow_message); only a refused paste or a success answers here.
@@ -196,14 +196,12 @@ extension MenuWorkflow {
         }
     }
 
-    /// (0.2.80) The last paste's own final outcome, for the response
+    /// (0.2.80) A paste's own final outcome, for its response
     /// (`siwc_outcome`): the page shows its message unless it already shows
     /// the response's own message or renders that same final in the official
     /// sign-in panel (marked `data-siwc-final`), which only the page knows.
-    /// A login that was saved is `ok`. nil when nothing was kept.
-    func takePasteOutcome() -> [String: Any]? {
-        guard let outcome = siwcPasteOutcome else { return nil }
-        siwcPasteOutcome = nil
+    /// A login that was saved is `ok`.
+    func pasteOutcomeJSON(_ outcome: SIWCFlow.Status) -> [String: Any] {
         var out: [String: Any] = ["state": outcome.state, "ok": ["signed_in", "pending", "saved"].contains(outcome.outcome ?? "")]
         if let pending = outcome.pending { out["pending"] = pending }
         if let value = outcome.outcome { out["outcome"] = value }

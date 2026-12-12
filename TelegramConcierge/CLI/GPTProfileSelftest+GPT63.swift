@@ -44,13 +44,17 @@ extension GPTProfileSelftest {
                                           generation: "g-fixture", epoch: 0, identityFingerprint: String(repeating: "a", count: 64))
             return c
         }
+        // Refused: before any request is made, with the error naming the
+        // effort and the model and giving the hint.
         func outcome(_ context: ProviderExecutionContext) -> (sent: String?, refused: Bool) {
             do {
                 let request = try ResponsesAdapter(context: context).request(input: input, tools: nil)
                 let object = request.httpBody.flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
                 return ((object?["reasoning"] as? [String: Any])?["effort"] as? String, false)
             } catch {
-                return (nil, "\(error)".contains("reasoning effort"))
+                let text = "\(error)"
+                let effort = context.reasoningEffort ?? context.reasoning?.effort ?? "?"
+                return (nil, text.contains("reasoning effort \(effort) for \(context.model)") && text.contains("use /effort off or a supported value"))
             }
         }
         let routes: [(String, (String, String) -> ProviderExecutionContext)] = [("OpenAI key", keyRoute), ("legacy ChatGPT", legacyRoute), ("Sign in with ChatGPT", siwcRoute)]
@@ -71,7 +75,7 @@ extension GPTProfileSelftest {
                 ResponsesAdapter.compatibleEffort("none", model: astra) == "low" && ResponsesAdapter.compatibleEffort("minimal", model: astra) == "low"
                     && ResponsesAdapter.compatibleEffort("none", model: terra) == "none" && ResponsesAdapter.compatibleEffort("minimal", model: terra) == "low"
                     && ResponsesAdapter.compatibleEffort("max", model: astra) == "max" && ResponsesAdapter.compatibleEffort("max", model: terra) == "max")
-        t.check("E Sign in with ChatGPT activation (the model's first supported level): Astra → low; Terra (minimal unsupported) → none",
+        t.check("E the activation rule (the model's first supported level, which activation applies: SIWCSelftest R5): Astra → low; Terra (minimal unsupported) → none",
                 ResponsesAdapter.allowedEfforts(model: astra).first == "low" && ResponsesAdapter.allowedEfforts(model: terra).first == "none"
                     && !ResponsesAdapter.allowedEfforts(model: terra).contains("minimal"))
         t.check("E OpenCode Go (per request): minimal → low for both; Astra none dropped (endpoint default); Terra none sent",
@@ -79,8 +83,10 @@ extension GPTProfileSelftest {
                     && OpenCodeGo.compatibleEffort("none", for: astra) == nil && OpenCodeGo.compatibleEffort("none", for: terra) == "none")
 
         // "Other model…" in the terminal wizard: a preset id, new or older,
-        // is that preset; anything else is a custom model.
-        t.check("E the wizard's Other: GPT-6.3 Astra and GPT-6 Luna typed are their presets (no vision question); a custom id is not",
+        // is that preset; anything else is a custom model. (`typedIsPreset`
+        // is what the wizard's Other sets its preset flag from; with it set
+        // the wizard asks no vision question.)
+        t.check("E the wizard's preset test for Other (typedIsPreset): GPT-6.3 Astra, GPT-6.1 Terra and GPT-6 Luna typed are presets; a custom id is not",
                 SetupWizard.typedIsPreset("openai/gpt-6.3-astra") && SetupWizard.typedIsPreset("openai/gpt-6.1-terra")
                     && SetupWizard.typedIsPreset("openai/gpt-6-luna") && !SetupWizard.typedIsPreset("moonshotai/kimi-k3"))
 

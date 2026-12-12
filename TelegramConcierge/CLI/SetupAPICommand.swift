@@ -68,7 +68,10 @@ struct SetupAPI: AsyncParsableCommand {
             let gate = SessionExitGate.shared
             guard gate.beginAnswer() else { while true { Thread.sleep(forTimeInterval: 60) } }
             if adaCLIVersion.hasSuffix("-dev"), let ms = Double(ProcessInfo.processInfo.environment["BRIGLIA_TEST_ANSWER_PAUSE_MS"] ?? ""), ms > 0 {
-                Thread.sleep(forTimeInterval: ms / 1000)   // dev-only seam: the barrier opening mid-answer
+                // Dev-only seam (the barrier opening mid-answer): a line on
+                // stderr says the writing interval has begun, then the pause.
+                FileHandle.standardError.write(Data("{\"event\":\"test_answer_writing\"}\n".utf8))
+                Thread.sleep(forTimeInterval: ms / 1000)
             }
             SetupAPICore.emit(payload, toFileDescriptor: realStdout)
             Foundation.exit(gate.answerWritten(normal: exitCode))

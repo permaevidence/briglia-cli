@@ -162,10 +162,15 @@ extension ConversationManager {
         value.count == 32 && value.allSatisfy { ("0"..."9").contains($0) || ("a"..."f").contains($0) }
     }
 
-    private func phoneEntry(_ device: LinkDevice) -> PhoneEntry {
+    /// The phone link's data folder (the profile's when there is no link).
+    var phoneLinkDirectory: URL { phoneLink?.dataDirectory ?? StoragePaths.dataRoot }
+
+    /// `epoch`: the reset epoch the pairing id is computed with (read now
+    /// when nil).
+    private func phoneEntry(_ device: LinkDevice, epoch: String? = nil) -> PhoneEntry {
         PhoneEntry(id: LinkEnvelope.shortID(of: device.key), key: device.key, name: Self.phoneDisplayName(device.name), pairedAt: device.pairedAt,
                    pairing: Self.pairingID(assistant: phoneLink?.assistantPublicKeyHex ?? "", phone: device.key, generation: device.pairingGeneration,
-                                           pairedAt: device.pairedAt, resetEpoch: PhoneLinkEpoch.read(directory: phoneLink?.dataDirectory ?? StoragePaths.dataRoot)))
+                                           pairedAt: device.pairedAt, resetEpoch: epoch ?? PhoneLinkEpoch.read(directory: phoneLinkDirectory)))
     }
 
     /// The phones paired now; nil when it is not known (no phone link, or
@@ -174,12 +179,15 @@ extension ConversationManager {
     /// pairing ids that collide in their short id or repeat a key).
     static var phoneEntriesForTesting: (() -> [PhoneEntry]?)?
 
-    func pairedPhoneEntries() -> [PhoneEntry]? {
+    /// Every pairing id is computed with one reading of the reset epoch:
+    /// `epoch`, or one read here.
+    func pairedPhoneEntries(epoch: String? = nil) -> [PhoneEntry]? {
         if let seam = Self.phoneEntriesForTesting { return seam() }
         guard let phoneLink else { return PhoneExperiment.isEnabled() ? [] : nil }
         // (No phone key: nothing was ever paired, or a reset removed it.)
         if phoneLink.snapshot().pause == .noKey { return [] }
-        return phoneLink.pairedPhones()?.map(phoneEntry)
+        let epoch = epoch ?? PhoneLinkEpoch.read(directory: phoneLinkDirectory)
+        return phoneLink.pairedPhones()?.map { phoneEntry($0, epoch: epoch) }
     }
 
     /// Which phone a word names: its short id, or its name when exactly
@@ -188,14 +196,17 @@ extension ConversationManager {
     /// word is a pairing id, matched exactly; none is `gone`. A short id or a
     /// name is never tried there, so a phone that went is never replaced by
     /// another one with the same short id.
-    func resolvePhone(_ word: String, byPairing: Bool = false) -> Result<PhoneEntry, PhoneSurfaceRefusal> {
+    /// `epoch`: the operation's one reading of the reset epoch (read here
+    /// when nil); every id compared is computed with it.
+    func resolvePhone(_ word: String, byPairing: Bool = false, epoch given: String? = nil) -> Result<PhoneEntry, PhoneSurfaceRefusal> {
+        let epoch = given ?? PhoneLinkEpoch.read(directory: phoneLinkDirectory)
         // (0.2.80) No removal by pairing id while the reset epoch cannot be
         // read: an id computed without it cannot tell two incarnations of a
         // pairing apart.
-        if byPairing, PhoneLinkEpoch.read(directory: phoneLink?.dataDirectory ?? StoragePaths.dataRoot) == PhoneLinkEpoch.unreadableMarker {
+        if byPairing, epoch == PhoneLinkEpoch.unreadableMarker {
             return .failure(words(for: .filesNotKnown))
         }
-        guard let phones = pairedPhoneEntries() else {
+        guard let phones = pairedPhoneEntries(epoch: epoch) else {
             return .failure(words(for: .filesNotKnown))
         }
         let wanted = word.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -360,12 +371,15 @@ extension ConversationManager {
     func removePhone(_ word: String, erase: Bool, tellTelegram: Bool = true, keepAWay: Bool = false, byPairing: Bool = false) -> PhoneAnswer {
         if let refusal = phoneOperationRefusal { return PhoneAnswer(ok: false, code: refusal.code, message: refusal.text) }
         guard let link = phoneLink else { return PhoneAnswer(ok: false, code: "gone", message: "No phone is paired.") }
+        // One reading of the reset epoch for the whole removal: the match
+        // and the remaining-way check use ids computed with it.
+        let epoch = PhoneLinkEpoch.read(directory: link.dataDirectory)
         let entry: PhoneEntry
-        switch resolvePhone(word, byPairing: byPairing) {
+        switch resolvePhone(word, byPairing: byPairing, epoch: epoch) {
         case .failure(let why): return PhoneAnswer(ok: false, code: why.code, message: why.text)
         case .success(let found): entry = found
         }
-        if keepAWay, let refusal = lastWayRefusal(removing: entry, link: link) {
+        if keepAWay, let refusal = lastWayRefusal(removing: entry, link: link, epoch: epoch) {
             return PhoneAnswer(ok: false, code: "last_way", message: refusal)
         }
         switch link.unpair(entry.key, erase: erase) {
@@ -399,8 +413,8 @@ extension ConversationManager {
     /// (decoded exactly), and, by C.0, a phone of the running list other
     /// than this one that a restart would recover from the saved files and
     /// that the writer confirmed for that key, matched by pairing id.
-    private func lastWayRefusal(removing entry: PhoneEntry, link: PhoneLinkService) -> String? {
-        guard let phones = pairedPhoneEntries() else { return ReachRule.phoneWayNotKnownMessage }
+    private func lastWayRefusal(removing entry: PhoneEntry, link: PhoneLinkService, epoch: String) -> String? {
+        guard epoch != PhoneLinkEpoch.unreadableMarker, let phones = pairedPhoneEntries(epoch: epoch) else { return ReachRule.phoneWayNotKnownMessage }
         guard case .value(let stored) = HostStoredState.settings() else { return ReachRule.phoneWayNotKnownMessage }
         if HostStoredState.telegramConfigured(stored) { return nil }
         let others = phones.filter { $0.key != entry.key }
@@ -413,13 +427,15 @@ extension ConversationManager {
         guard let savedHex = stored[KeychainHelper.phoneLinkKeyKey], let saved = try? LinkSecretKey(hex: savedHex),
               let running = link.assistantPublicKeyHex, saved.publicKey.hex == running else { return ReachRule.phoneWayNotKnownMessage }
         guard let relays = link.relayList,
-              let countable = PhoneLinkRecovery.countable(keyHex: savedHex, relays: relays, canonical: link.canonicalRelay, directory: link.dataDirectory) else {
+              let countable = PhoneLinkRecovery.countable(keyHex: savedHex, relays: relays, canonical: link.canonicalRelay,
+                                                          directory: link.dataDirectory, epoch: epoch) else {
             return ReachRule.phoneWayNotKnownMessage
         }
         let recovered = others.filter { countable.recovered.contains($0.pairing) }
         guard !recovered.isEmpty else { return ReachRule.phoneNotRecoverableMessage }
         guard recovered.contains(where: { countable.confirmed.contains($0.pairing) }) else {
-            return recovered.contains(where: { countable.gaps.contains($0.pairing) }) ? ReachRule.phoneNotRecoverableMessage : ReachRule.phoneNotConfirmedMessage
+            // "Opening the app confirms it" only where a session still can.
+            return recovered.contains(where: { countable.awaiting.contains($0.pairing) }) ? ReachRule.phoneNotConfirmedMessage : ReachRule.phoneNotRecoverableMessage
         }
         return nil
     }

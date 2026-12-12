@@ -47,11 +47,28 @@ extension SIWCSelftest {
         return condition()
     }
 
-    /// No marker in the store, no host reservation, no owned attempt.
+    /// No marker in the store, no host reservation, no owned attempt: each
+    /// read successfully (a file that cannot be read is never clean; an
+    /// absent one is).
     static func signInClean(_ store: SIWCStore = SIWCStore.resolved()) -> Bool {
-        (try? store.readTokens())?.pendingLogin == nil
-            && ((try? SIWCHost.readReservations(.live))?.reservations.isEmpty ?? true)
-            && SIWCActivity.shared.ownedAttemptIds().isEmpty
+        let tokens: SIWCTokenFile?
+        do { tokens = try store.readTokens() } catch { return false }
+        guard tokens?.pendingLogin == nil else { return false }
+        do {
+            guard try SIWCHost.readReservations(.live)?.reservations.isEmpty ?? true else { return false }
+        } catch { return false }
+        return SIWCActivity.shared.ownedAttemptIds().isEmpty
+    }
+
+    /// What `SIWCTerminal` prints while `body` runs.
+    @MainActor
+    static func printed<T>(_ body: () async -> T) async -> (T, [String]) {
+        final class Lines: @unchecked Sendable { var all: [String] = [] }
+        let lines = Lines()
+        SIWCTerminal.printForTesting = { lines.all.append($0) }
+        defer { SIWCTerminal.printForTesting = nil }
+        let value = await body()
+        return (value, lines.all)
     }
 
     static func errorCode(_ reply: [String: Any]) -> String? { (reply["error"] as? [String: Any])?["code"] as? String }
@@ -284,6 +301,45 @@ extension SIWCSelftest {
         _ = await SettingsWriter(host: owner).applyStaged(category: "ai")
         flowZero.resetForTests()
 
+        // AI14c: an exact cancellation whose own write fails before it
+        // replaced the file, while another writer changes the marker: it is
+        // classified by what it did (nothing), never by the marker it finds
+        // afterwards; the store's staged change survives, the other marker
+        // stays.
+        owner.busy = true
+        let zeroC = await flowZero.start(mode: .paste)
+        _ = await flowZero.paste(callbackURL(zeroC, code: "CODE-ZERO-C"))
+        owner.busy = false
+        let stagedBeforeC = (try? SettingsPendingStore.read())?.slots["ai"]?.staged != nil
+        let flowThree = flowFixture(owner, fake: fake, sub: "sub-three")
+        let three = await flowThree.start(mode: .paste)
+        let plainStore = SIWCStore.resolved()
+        let otherMarker = UUID().uuidString
+        var failingStore = plainStore
+        let injectedC = TestFlag()
+        failingStore.beforeTokenWrite = {
+            guard var file = try plainStore.readTokens() else { throw SIWCError(.local, "selftest: no token file") }
+            file.pendingLogin = otherMarker
+            file.pendingLoginBy = AssistantProfile.selectedName
+            file.pendingExpiresAt = Int(Date().timeIntervalSince1970) + 600
+            try plainStore.writeTokens(file)
+            injectedC.value = true
+            throw SIWCError(.local, "selftest: injected failure before the replacement")
+        }
+        let cancelC = await SettingsWriter(host: owner).commitSIWCCancel(store: failingStore, pending: three.pending)
+        let markerC = (try? plainStore.readTokens())?.pendingLogin
+        let stagedAfterC = (try? SettingsPendingStore.read())?.slots["ai"]?.staged != nil
+        c.check("AI14c: an exact cancellation whose write failed before replacing the file, another marker written meanwhile → not applied (error); the other marker stays; the store's staged change survives",
+                injectedC.value && stagedBeforeC && cancelC.state == .error && markerC == otherMarker && stagedAfterC,
+                "\(cancelC.state) marker \(String(describing: markerC)) staged \(stagedBeforeC)→\(stagedAfterC)")
+        if var file = try? plainStore.readTokens() {
+            file.pendingLogin = nil; file.pendingLoginBy = nil; file.pendingExpiresAt = nil
+            try? plainStore.writeTokens(file)
+        }
+        _ = await flowThree.cancel()
+        _ = await SettingsWriter(host: owner).applyStaged(category: "ai")
+        flowZero.resetForTests(); flowThree.resetForTests()
+
         // AI19: a memory operation while the watcher holds a callback.
         gate.hold("watch")
         let l4 = await live.start(mode: .browser)
@@ -305,24 +361,36 @@ extension SIWCSelftest {
         c.check("AI6: an older owner's answer → owner_protocol_unsupported; nothing was cancelled",
                 errorCode(old) == "owner_protocol_unsupported" && flow.isWaiting)
 
-        // AI7: the unnamed actions' request bodies, byte for byte.
+        // AI7: the unnamed actions' request bodies, byte for byte (each
+        // serialized with sorted keys, compared with the 0.2.79 body
+        // serialized the same way).
         forwarded = []
         _ = await api(["action": "siwc_status"])
         let pasteBody = callbackURL(w6, code: "CODE-AI7").replacingOccurrences(of: "state=", with: "state=X")
         _ = await api(["action": "siwc_paste", "text": pasteBody])
         _ = await api(["action": "siwc_cancel"])
-        func body(_ i: Int) -> String {
-            guard i < forwarded.count, let data = try? JSONSerialization.data(withJSONObject: forwarded[i], options: [.sortedKeys]) else { return "" }
+        _ = await api(["action": "siwc_start", "mode": "paste"])
+        _ = await api(["action": "siwc_failed"])
+        func serialized(_ object: [String: Any]) -> String {
+            guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else { return "" }
             return String(decoding: data, as: UTF8.self)
         }
-        let quoted = String(decoding: try JSONSerialization.data(withJSONObject: [pasteBody], options: [.withoutEscapingSlashes]), as: UTF8.self)
-        c.check("AI7: unnamed status, paste and cancel forward exactly their 0.2.79 bodies",
-                body(0) == #"{"action":"status"}"#
-                    && body(1).hasPrefix(#"{"action":"paste","text":"#) && forwarded[1].count == 2 && forwarded[1]["text"] as? String == pasteBody
-                    && body(2) == #"{"action":"cancel"}"# && !flow.isWaiting, "\(body(0)) \(body(2)) \(quoted.count)")
-        let ended = await api(["action": "siwc_paste", "text": callbackURL(w6, code: "CODE-AFTER")])
-        c.check("AI7b: an unnamed paste about an ended attempt: its final, without the waiting attempt's url or expiry",
-                ended["url"] == nil && ended["expires_at"] == nil && ended["pending"] as? String == w6.pending, "\(ended)")
+        func body(_ i: Int) -> String { i < forwarded.count ? serialized(forwarded[i]) : "" }
+        let expected = [serialized(["action": "status"]), serialized(["action": "paste", "text": pasteBody]), serialized(["action": "cancel"]),
+                        serialized(["action": "start", "mode": "paste"]), serialized(["action": "failed"])]
+        c.check("AI7: unnamed status, paste, cancel, start and failed forward exactly their 0.2.79 bodies",
+                forwarded.count == 5 && (0..<5).allSatisfy { body($0) == expected[$0] } && !flow.isWaiting,
+                "\((0..<forwarded.count).map(body))")
+        // AI7b: an unnamed paste that ends the attempt it was sent to: its
+        // final alone. (0.2.79 merged the status read before the paste into
+        // the answer, so a paste that ended a waiting attempt still showed
+        // that attempt's url and expiry.)
+        let w7 = await flow.start(mode: .paste)
+        let endedByPaste = await api(["action": "siwc_paste", "text": callbackURL(w7, code: "CODE-AI7B")])
+        c.check("AI7b: an unnamed paste that ends a waiting attempt: that attempt's final, without its url or expiry",
+                w7.state == "waiting" && w7.url != nil && w7.expiresAt != nil && endedByPaste["state"] as? String == "done"
+                    && endedByPaste["url"] == nil && endedByPaste["expires_at"] == nil && endedByPaste["pending"] as? String == w7.pending,
+                "\(endedByPaste)")
 
         // AI8: invalid pendings; pending on a plain action.
         forwarded = []
@@ -334,20 +402,42 @@ extension SIWCSelftest {
         let onPlain = await api(["action": "siwc_cancel", "pending": "x"])
         c.check("AI8b: a named action without pending, and pending on a plain action → invalid_value, nothing forwarded",
                 errorCode(missing) == "invalid_value" && errorCode(onPlain) == "invalid_value" && forwarded.isEmpty)
+        // AI8c: the owner marks every answer to a named action, a refused
+        // `pending` included (the mark is what tells a direct caller this
+        // owner knows them); setup-api checks a named action's attempt first.
+        var markedRefusals = 0
+        for action in ["cancel_attempt", "failed_attempt", "paste_attempt"] {
+            for bad: Any? in [nil, 42, "", "line\nbreak"] {
+                var request: [String: Any] = ["action": action, "text": "x"]
+                if let bad { request["pending"] = bad }
+                let r = await SIWCRemote.handle(request, flow: flow)
+                if r["refused"] as? String == "invalid_value" && r["attempt_checked"] as? Bool == true { markedRefusals += 1 }
+            }
+        }
+        let missingBoth = await api(["action": "siwc_paste_attempt"])
+        c.check("AI8c: the owner's refusal of a missing or invalid pending on each named action carries attempt_checked (12 of 12); setup-api's paste_attempt with neither pending nor text → invalid_value (the attempt first), nothing forwarded",
+                markedRefusals == 12 && errorCode(missingBoth) == "invalid_value" && forwarded.isEmpty, "\(markedRefusals) \(missingBoth)")
 
         // AI18: a start whose token or reservation write fails after the
         // rename leaves no marker and no reservation.
         let store = SIWCStore.resolved()
-        PrivateStorage.failPostRenameBarrierForTesting = { $0.hasSuffix(SIWCEndpoint.tokenFileName) }
+        final class Once: @unchecked Sendable { var fired = false }
+        let onceBegin = Once()
+        PrivateStorage.failPostRenameBarrierForTesting = { path in
+            guard path.hasSuffix(SIWCEndpoint.tokenFileName) else { return false }
+            onceBegin.fired = true
+            return true
+        }
         let begun = try? await store.beginPending(owner: nil)
         PrivateStorage.failPostRenameBarrierForTesting = nil
-        c.check("AI18: beginPending whose write is replaced but not durable throws and leaves no marker",
-                begun == nil && (try? store.readTokens())?.pendingLogin == nil)
+        var markerAfterBegin: String?? = .none
+        do { let pendingNow = try store.readTokens()?.pendingLogin; markerAfterBegin = .some(pendingNow) } catch {}
+        c.check("AI18: beginPending whose write is replaced but not durable (the injection ran) throws and leaves no marker (read successfully)",
+                onceBegin.fired && begun == nil && markerAfterBegin == .some(nil))
         // A reservation of another attempt that must survive.
         let unrelated = "ai18-unrelated-\(UUID().uuidString.prefix(6))"
         _ = try? SIWCHost.reserve(.live, attemptId: unrelated, profile: "ai18-other", storePath: store.directory.path,
                                   ownerLease: nil, now: Int(Date().timeIntervalSince1970))
-        final class Once: @unchecked Sendable { var fired = false }
         let once = Once()
         PrivateStorage.failPostRenameBarrierForTesting = { path in
             guard !once.fired, path.hasSuffix(SIWCEndpoint.reservationsFileName) else { return false }
@@ -373,8 +463,9 @@ extension SIWCSelftest {
         _ = await flow.paste(callbackURL(pub, code: "CODE-UNCONFIRMED"))
         PrivateStorage.failPostRenameBarrierForTesting = nil
         _ = await until { signInClean() }
-        c.check("AI18c: a publication whose token write fails after the rename ends with no marker and no reservation left",
-                onceToken.fired && flow.status.pending == pub.pending && !flow.isWaiting && signInClean(), "\(flow.status)")
+        c.check("AI18c: a publication whose token write fails after the rename ends saved with its durability unconfirmed (done, the disk notice), with no marker and no reservation left",
+                onceToken.fired && flow.status.pending == pub.pending && !flow.isWaiting && flow.status.state == "done"
+                    && (flow.status.message ?? "").contains("The disk did not confirm the save") && signInClean(), "\(flow.status)")
 
         // AI21: the owner refuses `pending` on its plain actions.
         let w21 = await flow.start(mode: .paste)
@@ -461,6 +552,23 @@ extension SIWCSelftest {
                         && outcome(late)["pending"] as? String == a4.pending && card != nil,
                     "\(String(describing: late?["siwc_outcome"]))")
         }
+        // AI16f: another page request completes while A's response is held
+        // (after A's paste finished, before A's response is built): A's
+        // response carries A's own outcome; the other response none.
+        _ = await flow.cancel()
+        let a5 = await flow.start(mode: .paste)
+        final class ReplyBox: @unchecked Sendable { var reply: [String: Any]? }
+        let other = ReplyBox()
+        MenuWorkflow.afterPerformForTesting = { action in
+            guard action == "siwc_paste", other.reply == nil else { return }
+            other.reply = await wf.handle(["action": "siwc_cancel"]) ?? [:]
+        }
+        let own = await wf.handle(["action": "siwc_paste", "text": callbackURL(a5).replacingOccurrences(of: "code=CODE-1", with: "error=access_denied")])
+        MenuWorkflow.afterPerformForTesting = nil
+        c.check("AI16f: another page request completed while A's response was held: A's response carries A's own outcome (its refusal); the other response carries none",
+                outcome(own)["pending"] as? String == a5.pending && outcome(own)["ok"] as? Bool == false
+                    && other.reply != nil && other.reply?["siwc_outcome"] == nil,
+                "own \(String(describing: own?["siwc_outcome"])) other \(String(describing: other.reply?["siwc_outcome"]))")
         _ = await flow.cancel()
         // With the card still showing A, the answer is as before (no message
         // for a refusal: the card says it).
@@ -521,6 +629,9 @@ extension SIWCSelftest {
         // before it (registered), so the attempt it returns is cancelled.
         gate.hold("start")
         var reportedInterrupt = false
+        final class PrintedLines: @unchecked Sendable { var all: [String] = [] }
+        let interruptLines = PrintedLines()
+        SIWCTerminal.printForTesting = { interruptLines.all.append($0) }
         let login = Task { await SIWCTerminal.runLogin(owner: SIWCTerminal.localOwner(tflow), mode: .paste, lines: { nil },
                                                        report: { reportedInterrupt = true; return Self.reportStatus($0) }) }
         _ = await until { gate.isWaiting("start") }
@@ -529,20 +640,25 @@ extension SIWCSelftest {
         try? await Task.sleep(nanoseconds: 150_000_000)
         gate.release("start")
         let loginCode = await login.value
+        SIWCTerminal.printForTesting = nil
         signal(SIGINT, SIG_DFL)
-        c.check("AI20d: a SIGINT while the start runs is latched: the returned attempt is cancelled and joined; the cancel won, so its own message (no report), exit 1; nothing left behind",
-                loginCode == 1 && !reportedInterrupt && !tflow.isWaiting && signInClean())
+        c.check("AI20d: a SIGINT while the start runs is latched: the returned attempt is cancelled and joined; the cancel won, so it prints its own message (the cancelled message, no report), exit 1; nothing left behind",
+                loginCode == 1 && !reportedInterrupt && interruptLines.all == [SIWCFlow.cancelledMessage] && !tflow.isWaiting && signInClean(),
+                "\(interruptLines.all)")
         // AI20f: a typed `cancel` and a typed `failed` that win print their
         // own message (no report) and exit 1.
         for word in ["cancel", "failed"] {
             let attempt = await tflow.start(mode: .paste)
             var typedLines = [word]
             var reportedTyped = false
-            let typedCode = await SIWCTerminal.waitLoop(owner: SIWCTerminal.localOwner(tflow), pending: attempt.pending,
-                                                        take: { typedLines.isEmpty ? nil : typedLines.removeFirst() }, interrupted: { false },
-                                                        report: { reportedTyped = true; return Self.reportStatus($0) }, pollNanos: 10_000_000)
+            let (typedCode, typedPrinted) = await Self.printed {
+                await SIWCTerminal.waitLoop(owner: SIWCTerminal.localOwner(tflow), pending: attempt.pending,
+                                            take: { typedLines.isEmpty ? nil : typedLines.removeFirst() }, interrupted: { false },
+                                            report: { reportedTyped = true; return Self.reportStatus($0) }, pollNanos: 10_000_000)
+            }
+            let ownMessage = word == "cancel" ? SIWCFlow.cancelledMessage : SIWCFlow.browserFailedHelp
             c.check("AI20f: a typed `\(word)` that wins prints its own message (no report) and exits 1; nothing left behind",
-                    typedCode == 1 && !reportedTyped && !tflow.isWaiting && signInClean())
+                    typedCode == 1 && !reportedTyped && typedPrinted == [ownMessage] && !tflow.isWaiting && signInClean(), "\(typedPrinted)")
         }
         // AI20e: a cancel that loses to a success already fixed exits 0.
         let won = await tflow.start(mode: .paste)
@@ -550,14 +666,20 @@ extension SIWCSelftest {
         let winning = Task { await tflow.paste(callbackURL(won, code: "CODE-WIN")) }
         _ = await until { gate.isWaiting("end") }
         var reportedWin: [String: Any]?
+        let winLines = PrintedLines()
+        SIWCTerminal.printForTesting = { winLines.all.append($0) }
+        // The production report (its own predicate and lines), not a stand-in.
         let lost = Task { await SIWCTerminal.waitLoop(owner: SIWCTerminal.localOwner(tflow), pending: won.pending, take: { nil }, interrupted: { true },
-                                                      report: { reportedWin = $0; return 0 }, pollNanos: 10_000_000) }
+                                                      report: { reportedWin = $0; return SIWCTerminal.report($0) }, pollNanos: 10_000_000) }
         try? await Task.sleep(nanoseconds: 100_000_000)
         gate.release("end")
         _ = await winning.value
         let lostCode = await lost.value
-        c.check("AI20e: a cancel that loses to an already settled success exits 0 and reports that success",
-                lostCode == 0 && reportedWin?["state"] as? String == "done" && reportedWin?["pending"] as? String == won.pending, "\(String(describing: reportedWin))")
+        SIWCTerminal.printForTesting = nil
+        c.check("AI20e: a cancel that loses to an already settled success exits 0 (the report's own predicate) and prints that success, not the cancel message",
+                lostCode == 0 && reportedWin?["state"] as? String == "done" && reportedWin?["pending"] as? String == won.pending
+                    && winLines.all.first == (reportedWin?["message"] as? String) && !winLines.all.contains(SIWCFlow.cancelledMessage),
+                "\(String(describing: reportedWin)) \(winLines.all)")
         // A paste while a browser callback is finishing does not end it.
         tflow.startListener = true
         let held = HeldExchange()
@@ -917,13 +1039,15 @@ extension SIWCSelftest {
                                     extra: coordinated.merging(["BRIGLIA_TEST_ANSWER_PAUSE_MS": "5000"]) { $1 }, closedStderr: false) {
             let event = child.stderrJSON(within: 30) { $0["event"] as? String == "siwc_authorize" }
             kill(child.pid, SIGTERM)
-            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            // The answer's writing interval has begun (the child says so
+            // before its pause): the barrier opens inside it.
+            let writing = child.stderrJSON(within: 20) { $0["event"] as? String == "test_answer_writing" }
             openBarrier("ai22f")
             let done = child.finish()
             closeBarrier()
             let list = answers(done.output)
-            c.check("AI22f: a barrier opening while the answer is written → the complete cancelled final (the event's pending); exit 75; clean",
-                    list.count == 1 && list.first?["state"] as? String == "cancelled" && list.first?["pending"] as? String == event?["pending"] as? String
+            c.check("AI22f: a barrier opening while the answer is written (the writing interval entered first) → the complete cancelled final (the event's pending); exit 75; clean",
+                    writing != nil && list.count == 1 && list.first?["state"] as? String == "cancelled" && list.first?["pending"] as? String == event?["pending"] as? String
                         && done.status == 75 && signInClean(), "\(done.status) \(done.output)")
         } else { c.check("AI22f: child", false) }
 

@@ -45,6 +45,13 @@ struct SIWCIdentity: Codable, Equatable {
     var valid: Bool { SIWCStore.wellFormedMAC(subKey) && (accountKey.map(SIWCStore.wellFormedMAC) ?? true) }
 }
 
+/// (0.2.80) Whether an operation's own replacement of the token file took
+/// effect (`SIWCStore.writeTokens`): an exact cancellation that fails is
+/// classified by it, never by a marker another writer may have changed.
+final class SIWCReplacementWitness: @unchecked Sendable {
+    var replaced = false
+}
+
 /// Settings-writer evidence of one durable effect (§3.9 "Recovery evidence").
 struct SIWCEffectMark: Codable, Equatable {
     var attempt: String
@@ -279,14 +286,24 @@ struct SIWCStore {
         return try encoder.encode(value)
     }
 
-    func writeTokens(_ file: SIWCTokenFile) throws {
+    /// `witness` (0.2.80): set once this write's replacement of the file
+    /// took effect, durable or not, so a caller can classify its own failure
+    /// by what it did rather than by a marker another writer may have
+    /// changed meanwhile.
+    func writeTokens(_ file: SIWCTokenFile, witness: SIWCReplacementWitness? = nil) throws {
         guard file.valid else { throw SIWCError(.local, "Invalid ChatGPT sign-in state; nothing was written.") }
         _ = try readTokens()   // never replace an unreadable/malformed target
         try beforeTokenWrite?()
         // Phased (stage C, Codex C-R2): a failure AFTER the rename is
         // `ReplacedButNotDurable`, so callers can tell "nothing changed"
         // from "changed, durability unknown".
-        _ = try PrivateStorage.writeAtomicallyPhased(try Self.encode(file), to: tokenFile)
+        do {
+            _ = try PrivateStorage.writeAtomicallyPhased(try Self.encode(file), to: tokenFile)
+        } catch let replaced as PrivateStorage.ReplacedButNotDurable {
+            witness?.replaced = true
+            throw replaced
+        }
+        witness?.replaced = true
         try afterTokenWrite?()
     }
 
@@ -508,13 +525,13 @@ struct SIWCStore {
 
     /// With `pending` (0.2.80): only that marker; another one (a later
     /// attempt superseded it) is left alone and answered `.none`.
-    func cancelOwnedPendingLocked(profile: String, pending: String? = nil) throws -> OwnedCancel {
+    func cancelOwnedPendingLocked(profile: String, pending: String? = nil, witness: SIWCReplacementWitness? = nil) throws -> OwnedCancel {
         do {
             guard var file = try readTokens(), let marker = file.pendingLogin else { return .none }
             if let pending, marker != pending { return .none }
             guard (file.pendingLoginBy ?? AssistantProfile.defaultName) == profile else { return .foreign }
             file.pendingLogin = nil; file.pendingLoginBy = nil; file.pendingExpiresAt = nil
-            try writeTokens(file)
+            try writeTokens(file, witness: witness)
             return .cancelled
         }
     }

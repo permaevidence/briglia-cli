@@ -39,8 +39,13 @@ enum PhoneLinkEpoch {
         value.count == 32 && value.allSatisfy { ("0"..."9").contains($0) || ("a"..."f").contains($0) }
     }
 
+    /// Selftests only: runs after every read (an epoch that changes between
+    /// two reads of one operation).
+    nonisolated(unsafe) static var afterReadForTesting: (() -> Void)?
+
     /// The epoch as stored: `0` when absent, the marker when unreadable.
     static func read(directory: URL = StoragePaths.dataRoot) -> String {
+        defer { afterReadForTesting?() }
         switch HostFiles.read(url(directory)) {
         case .absent: return none
         case .notKnown: return unreadableMarker
@@ -117,10 +122,12 @@ enum PhoneLinkConfirmations {
     }
 
     /// The relay state's identity and version; nil when it cannot be read,
-    /// is absent, or has no identity yet (then nothing recorded counts).
+    /// is absent, is not a document the service would use (its version
+    /// other than 1), or has no identity yet (then nothing recorded counts).
     static func relayState(directory: URL = StoragePaths.dataRoot) -> (id: String, version: Int64)? {
         guard let state = PhoneSideFiles(directory: directory).load(PhoneRelayStateDocument.self, PhoneSideFiles.relayStateFileName,
-                                                                     empty: PhoneRelayStateDocument()), let id = state.id else { return nil }
+                                                                     empty: PhoneRelayStateDocument()), state.v == 1,
+              let id = state.id, ConversationManager.validPairingID(id) else { return nil }
         return (id, state.version)
     }
 
@@ -170,6 +177,36 @@ enum PhoneLinkConfirmations {
     }
 }
 
+/// (0.2.80, C.0) The continuity losses the running phone link writer has
+/// found in this process, with their wipe generation, whether or not their
+/// record could be written: a guard decided in this process (the running
+/// owner's) excludes them as well as the recorded ones. One running link
+/// per data folder; a reset forgets them (the pairings go).
+enum PhoneLinkLosses {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var known: [String: [String: Int64]] = [:]
+
+    private static func key(_ directory: URL) -> String { directory.standardizedFileURL.path }
+
+    static func note(_ ids: [String], wipe: Int64, directory: URL) {
+        lock.lock(); defer { lock.unlock() }
+        var map = known[key(directory)] ?? [:]
+        for id in ids { map[id] = wipe }
+        known[key(directory)] = map
+    }
+
+    /// The pairing ids lost in wipe generation `wipe`.
+    static func lost(directory: URL, wipe: Int64) -> Set<String> {
+        lock.lock(); defer { lock.unlock() }
+        return Set((known[key(directory)] ?? [:]).filter { $0.value == wipe }.keys)
+    }
+
+    static func forget(directory: URL) {
+        lock.lock(); defer { lock.unlock() }
+        known[key(directory)] = nil
+    }
+}
+
 /// The link's own recovery over the saved files, read-only: loads come from
 /// disk and whatever recovery would save is kept in memory only. What a
 /// restart repairs with a successful save (normalization; settling a
@@ -212,17 +249,25 @@ enum PhoneLinkRecovery {
 
     /// The phones (key hex, lowercased) an outbox still owes a relay
     /// announcement: a `relays` entry numbered above the phone's settled
-    /// position. Such a phone may still move to another list.
-    static func owedRelayAnnouncements(outbox bytes: [UInt8]?, devices: [LinkDevice]) -> Set<String> {
-        guard let bytes, let document = (try? JSONSerialization.jsonObject(with: Data(bytes))) as? [String: Any] else { return [] }
+    /// position. Such a phone may still move to another list. No outbox
+    /// (nil): none. Nil when the document cannot be read through (not
+    /// JSON, an entry or a recipient without its fields, a control entry
+    /// whose message does not parse): then it is not known.
+    static func owedRelayAnnouncements(outbox bytes: [UInt8]?, devices: [LinkDevice]) -> Set<String>? {
+        guard let bytes else { return [] }
+        guard let document = (try? JSONSerialization.jsonObject(with: Data(bytes))) as? [String: Any],
+              let entries = document["entries"] as? [[String: Any]] else { return nil }
         var owed: Set<String> = []
-        for entry in document["entries"] as? [[String: Any]] ?? [] {
-            guard (entry["kind"] as? NSNumber)?.intValue == LinkEnvelope.controlKind, let content = entry["content"] as? String,
-                  (try? ControlMessage(content: content))?.type == .relays else { continue }
-            for to in entry["to"] as? [[String: Any]] ?? [] {
+        for entry in entries {
+            guard let kind = (entry["kind"] as? NSNumber)?.intValue else { return nil }
+            guard kind == LinkEnvelope.controlKind else { continue }
+            guard let content = entry["content"] as? String, let message = try? ControlMessage(content: content) else { return nil }
+            guard message.type == .relays else { continue }
+            guard let recipients = entry["to"] as? [[String: Any]] else { return nil }
+            for to in recipients {
                 guard let key = (to["key"] as? String)?.lowercased(), let pairing = (to["pairing"] as? NSNumber)?.int64Value,
-                      let seq = (to["seq"] as? NSNumber)?.int64Value,
-                      let device = devices.first(where: { $0.key.hex.lowercased() == key && $0.pairingGeneration == pairing }) else { continue }
+                      let seq = (to["seq"] as? NSNumber)?.int64Value else { return nil }
+                guard let device = devices.first(where: { $0.key.hex.lowercased() == key && $0.pairingGeneration == pairing }) else { continue }
                 if seq > max(device.acknowledged, device.floor, device.cutoff) { owed.insert(key) }
             }
         }
@@ -257,8 +302,8 @@ enum PhoneLinkRecovery {
                 covered.insert(device.key.hex.lowercased())
             }
         }
-        return Recovered(devices: link.devices, covered: covered, relaysOwed: owedRelayAnnouncements(outbox: outboxBytes, devices: link.devices),
-                         wipe: link.wipeGeneration)
+        guard let owed = owedRelayAnnouncements(outbox: outboxBytes, devices: link.devices) else { return nil }
+        return Recovered(devices: link.devices, covered: covered, relaysOwed: owed, wipe: link.wipeGeneration)
     }
 
     static func recoverableDevices(assistant: LinkPublicKey, directory: URL = StoragePaths.dataRoot) -> [LinkDevice]? {
@@ -288,27 +333,33 @@ enum PhoneLinkRecovery {
 
     /// What C.0 counts under the phone link key `keyHex` (decoded exactly,
     /// as the key store decodes it), with the saved relay list `relays`:
-    /// the pairing ids a restart would recover; those the writer saw
-    /// complete a session under that same saved list and relay version;
-    /// and, of these, the ones with a detectable gap in the saved state
-    /// (no receipts document, a number still owed missing from the outbox),
-    /// which do not count. Nil (not known, nothing counts): the key is
-    /// malformed, recovery would pause, a needed replacement is visibly
-    /// impossible, the reset epoch, the relay state or the record cannot be
-    /// read. A consistent-looking rollback of several files together cannot
-    /// be detected.
+    /// the pairing ids a restart would recover; of these, the ones with a
+    /// detectable gap in the saved state (no receipts document, a number
+    /// still owed missing from the outbox, a continuity loss recorded or
+    /// known to this process for the current wipe generation), which do not
+    /// count and which no session can confirm; and those without a gap that
+    /// the writer saw complete a session under that same saved list and
+    /// relay configuration, with no relay announcement owed now. The rest
+    /// (`awaiting`) can still be confirmed by a session. Nil (not known,
+    /// nothing counts): the key is malformed, recovery would pause, a
+    /// needed replacement is visibly impossible, the reset epoch, the relay
+    /// state or the record cannot be read. `epoch`: the value the caller's
+    /// own pairing ids were computed with (read here when nil). A
+    /// consistent-looking rollback of several files together cannot be
+    /// detected.
     struct Countable: Equatable {
         var recovered: Set<String>
         var confirmed: Set<String>
         var gaps: Set<String>
+        var awaiting: Set<String> { recovered.subtracting(confirmed).subtracting(gaps) }
     }
 
     static func countable(keyHex: String, relays: [String], canonical: (String) -> String = PhoneLinkConfirmations.productionCanonical,
-                          directory: URL = StoragePaths.dataRoot) -> Countable? {
+                          directory: URL = StoragePaths.dataRoot, epoch given: String? = nil) -> Countable? {
         guard let secret = try? LinkSecretKey(hex: keyHex) else { return nil }
         let assistant = secret.publicKey
         guard replaceable(directory: directory), let state = recover(assistant: assistant, directory: directory) else { return nil }
-        let epoch = PhoneLinkEpoch.read(directory: directory)
+        let epoch = given ?? PhoneLinkEpoch.read(directory: directory)
         guard epoch != PhoneLinkEpoch.unreadableMarker else { return nil }
         func id(_ device: LinkDevice) -> String {
             ConversationManager.pairingID(assistant: assistant.hex, phone: device.key, generation: device.pairingGeneration,
@@ -329,15 +380,17 @@ enum PhoneLinkRecovery {
             lost = Set(record.lost.filter { $0.wipe == state.wipe }.map(\.id))
         case .notKnown: return nil
         }
+        let knownLost = PhoneLinkLosses.lost(directory: directory, wipe: state.wipe)
         // The production recovery writes the receipts document before any
-        // session: none means a partial restore.
+        // session: none means a partial restore (every pairing's incoming
+        // numbering lost its continuity, whether or not it has evidence).
         var receiptsPresent = true
         if case .absent = HostFiles.read(directory.appendingPathComponent(LinkFile.receipts.rawValue)) { receiptsPresent = false }
         var confirmed: Set<String> = [], gaps: Set<String> = []
-        for device in state.devices where evidence.contains(id(device)) {
-            let key = device.key.hex.lowercased()
-            if !receiptsPresent || !state.covered.contains(key) || lost.contains(id(device)) { gaps.insert(id(device)) }
-            else if !state.relaysOwed.contains(key) { confirmed.insert(id(device)) }
+        for device in state.devices {
+            let key = device.key.hex.lowercased(), pairing = id(device)
+            if !receiptsPresent || !state.covered.contains(key) || lost.contains(pairing) || knownLost.contains(pairing) { gaps.insert(pairing) }
+            else if evidence.contains(pairing), !state.relaysOwed.contains(key) { confirmed.insert(pairing) }
         }
         return Countable(recovered: recovered, confirmed: confirmed, gaps: gaps)
     }

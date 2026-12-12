@@ -894,6 +894,7 @@
     }
     input.addEventListener('input', function () {
       st.value = input.value; st.lastOk = false;
+      if (opts.onInput) opts.onInput(st.value);
       schedule(1200);
     });
     input.addEventListener('paste', function () {
@@ -1458,19 +1459,30 @@
       }).concat([h('button', { class: 'choice' + (!isPreset || ms.other ? ' sel' : ''), type: 'button', disabled: inflight > 0, id: 'or-other',
         onclick: function () { ms.other = true; render(); } },
         [h('div', { class: 'n', text: T('Other model…', 'Altro modello…') }), h('div', { class: 's', text: T('Any OpenRouter model id. A model listed above is handled as listed, its suggested host included; others get no automatic host.', 'Qualsiasi ID di modello OpenRouter. Un modello dell’elenco qui sopra viene trattato come nell’elenco, host suggerito compreso; gli altri non ricevono un host in automatico.') })])])));
+      // (0.2.80) A listed model typed under "Other" is that model: it sees
+      // images, as the list's own choice, so the vision choice is hidden
+      // for it, as the id is typed, not only when the page is drawn.
+      function listedId(v) { return presets.some(function (pr) { return pr.id === String(v || '').trim(); }); }
       if (ms.other || !isPreset) {
-        out.push(field('or-model', { label: T('Model id', 'ID del modello'), placeholder: 'moonshotai/kimi-k3', auto: false, button: T('Use this model', 'Usa questo modello'), onSubmit: function (v, current) {
-          // (0.2.80) A listed model typed here is that model: it sees images, as the list's own choice.
-          var listed = presets.some(function (pr) { return pr.id === String(v).trim(); });
-          return act('provider_model', { profile: 'openrouter', model: v, text_only: listed ? false : !!ms.textOnly }, 'ai', current);
-        } }));
+        out.push(field('or-model', { label: T('Model id', 'ID del modello'), placeholder: 'moonshotai/kimi-k3', auto: false, button: T('Use this model', 'Usa questo modello'),
+          onInput: function (v) {
+            var more = $('or-vision');
+            if (!more) return;
+            if (listedId(v)) more.setAttribute('hidden', ''); else more.removeAttribute('hidden');
+          },
+          onSubmit: function (v, current) {
+            var listed = listedId(v);
+            return act('provider_model', { profile: 'openrouter', model: v, text_only: listed ? false : !!ms.textOnly }, 'ai', current).then(function (j) {
+              // A listed model now in use: the picker shows it selected, not the "Other" field.
+              if (listed && j && j.ok && !j.stale) ms.other = false;
+              return j;
+            });
+          } }));
         out.push(h('p', { class: 'small' }, [link('https://openrouter.ai/models', T('Browse models', 'Sfoglia i modelli'))]));
       }
       out.push(h('p', { class: 'small' }, [T('In use: ', 'In uso: '), h('b', { text: p.model })]));
       out.push(orHostToggle());
-      // (0.2.80) No vision choice for a listed model typed under "Other": it would be ignored.
-      var typedListed = presets.some(function (pr) { return pr.id === String(ms.value || '').trim(); });
-      if ((ms.other || !isPreset) && !typedListed) out.push(visionToggle('or-model'));
+      if (ms.other || !isPreset) out.push(visionToggle('or-model', 'or-vision', listedId(ms.value)));
       if (p.active) out.push(effortRow('openrouter'));
       out.push(newKeyButton(st));
       out.push(switchRow());
@@ -1511,12 +1523,12 @@
       h('p', { class: 'small', text: T('Servers on your computer usually need none. Paste a key here for an online provider that asks for one, then press Find models.', 'Di solito i server sul tuo computer non ne hanno bisogno. Incolla qui la chiave di un fornitore online che la richiede, poi premi Trova i modelli.') })]);
   }
 
-  function visionToggle(key) {
+  function visionToggle(key, id, hidden) {
     var st = local[key] = local[key] || {};
     var box = h('input', { type: 'checkbox', id: 'to-' + key });
     box.checked = !!st.textOnly;
     box.addEventListener('change', function () { st.textOnly = box.checked; });
-    return h('details', { class: 'more', open: st.textOnly ? true : null }, [h('summary', { text: T('More options', 'Altre opzioni') }),
+    return h('details', { class: 'more', id: id || null, hidden: hidden ? true : null, open: st.textOnly ? true : null }, [h('summary', { text: T('More options', 'Altre opzioni') }),
       h('label', { class: 'check', for: 'to-' + key }, [box, ' ' + T('This model can’t see images (text-only)', 'Questo modello non vede le immagini (solo testo)')])]);
   }
 

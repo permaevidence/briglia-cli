@@ -39,22 +39,24 @@ enum SIWCRemote {
         // from before 0.2.80 answers these with its unknown-action reply and
         // acts on nothing; this one marks every answer `attempt_checked`.
         case "cancel_attempt", "failed_attempt", "paste_attempt":
-            guard let pending = object["pending"] as? String, SIWCSetupAPI.validPending(pending) else {
-                reply = ["refused": "invalid_value", "message": SIWCSetupAPI.invalidPendingMessage]
-                break
-            }
-            let answer: SIWCFlow.AttemptAnswer
-            var pasteReply: String?
-            if action == "paste_attempt" {
-                (answer, pasteReply) = await flow.pasteAttempt(pending, object["text"] as? String ?? "")
+            // Every answer is marked, a refused `pending` included: the mark
+            // is what tells a caller this owner knows the named actions.
+            if let pending = object["pending"] as? String, SIWCSetupAPI.validPending(pending) {
+                let answer: SIWCFlow.AttemptAnswer
+                var pasteReply: String?
+                if action == "paste_attempt" {
+                    (answer, pasteReply) = await flow.pasteAttempt(pending, object["text"] as? String ?? "")
+                } else {
+                    answer = await flow.cancelAttempt(pending, browserFailed: action == "failed_attempt")
+                }
+                switch answer {
+                case .otherAttempt: reply = ["refused": "other_attempt", "message": SIWCSetupAPI.otherAttemptMessage]
+                case .answer(let status):
+                    reply = status.json
+                    if let pasteReply { reply["reply"] = pasteReply }
+                }
             } else {
-                answer = await flow.cancelAttempt(pending, browserFailed: action == "failed_attempt")
-            }
-            switch answer {
-            case .otherAttempt: reply = ["refused": "other_attempt", "message": SIWCSetupAPI.otherAttemptMessage]
-            case .answer(let status):
-                reply = status.json
-                if let pasteReply { reply["reply"] = pasteReply }
+                reply = ["refused": "invalid_value", "message": SIWCSetupAPI.invalidPendingMessage]
             }
             reply["attempt_checked"] = true
         case "logout":

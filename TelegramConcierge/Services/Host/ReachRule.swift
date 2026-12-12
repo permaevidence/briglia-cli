@@ -37,7 +37,8 @@ enum ReachRule {
               let countable = PhoneLinkRecovery.countable(keyHex: hex, relays: relays, directory: directory) else { return .notKnown }
         if countable.recovered.isEmpty { return .none }
         if !countable.confirmed.isEmpty { return .remains }
-        return countable.gaps.isEmpty ? .notConfirmed : .notRecoverable
+        // "Opening the app confirms it" only where a session still can.
+        return countable.awaiting.isEmpty ? .notRecoverable : .notConfirmed
     }
 
     /// Whether the saved relay address file holds an address the service's

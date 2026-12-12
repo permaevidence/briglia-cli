@@ -818,17 +818,13 @@ def main():
         check("R4: the selector switches to it", o.active() == "openrouter")
         page.click("[data-edit=openrouter]")
         page.wait_for_selector("#or-presets")
-        check("picker: the nine OpenRouter presets in order, each with its host behaviour; the default is selected",
-              page.locator("#or-presets .choice[data-model]").count() == 9
-              and [page.get_attribute("#or-presets .choice[data-model] >> nth=%d" % i, "data-model") for i in (4, 5)] == ["openai/gpt-6.2-sol", "openai/gpt-6.2-astra"]
-              and "OpenAI, pinned automatically" in page.inner_text("#or-presets .choice[data-model] >> nth=4")
-              and "GPT-6.2 Astra" in page.inner_text("#or-presets .choice[data-model] >> nth=5")
-              and page.get_attribute("#or-presets .choice[data-model] >> nth=0", "data-model") == "deepseek/deepseek-v4.1-flash-1017"
-              and "sel" in page.get_attribute("#or-presets .choice[data-model] >> nth=0", "class")
-              and "Together, pinned automatically" in page.inner_text("#or-presets .choice[data-model] >> nth=0")
-              and "DeepSeek V4.1 Flash 1017" in page.inner_text("#or-presets .choice[data-model] >> nth=0")
-              and "Together, pinned automatically" in page.inner_text("#or-presets .choice[data-model] >> nth=1")
-              and page.is_visible("#or-other") and not page.is_visible("#f-or-model"))
+        cards = page.locator("#or-presets .choice[data-model]")
+        shown = [(cards.nth(i).get_attribute("data-model"), cards.nth(i).inner_text()) for i in range(cards.count())]
+        check("picker: the nine OpenRouter presets in order, each with its label and host behaviour (its host, pinned automatically); the default is selected",
+              [m for m, _ in shown] == [i for _, i, _, _ in OR_PRESETS]
+              and all(label in text and ("%s, pinned automatically" % host) in text for (m, text), (_, _, label, host) in zip(shown, OR_PRESETS))
+              and "sel" in (cards.nth(0).get_attribute("class") or "")
+              and page.is_visible("#or-other") and not page.is_visible("#f-or-model"), str(shown))
         check("picker: the per-model host toggle offers Briglia's host and Let OpenRouter choose",
               page.is_visible("#or-host-briglia >> text=Briglia’s host (Together)") and page.is_visible("#or-host-auto"))
         page.click("#or-presets .choice[data-model='anthropic/claude-haiku-5.5']")
@@ -856,6 +852,27 @@ def main():
               pc.get("choice") == "pin" and pc.get("host") == "deepinfra" and pc.get("model") == "anthropic/claude-haiku-5.5"
               and "primary" in (page.get_attribute("#or-company-deepinfra", "class") or ""), str(pc))
         shot(page, "64b-openrouter-companies")
+        # "Other model…": the vision choice follows what is typed, before
+        # anything is sent (a listed model, new or older, sees images as the
+        # list's own choice; a custom id gets the choice).
+        page.click("#or-other")
+        page.wait_for_selector("#f-or-model")
+        page.fill("#f-or-model", "openai/gpt-6.3-astra")
+        new_preset_hidden = not page.is_visible("#or-vision")
+        page.fill("#f-or-model", "moonshotai/kimi-k3")
+        custom_shown = page.is_visible("#or-vision")
+        page.fill("#f-or-model", "openai/gpt-6-luna")
+        older_preset_hidden = not page.is_visible("#or-vision")
+        check("picker: under Other, typing a listed model hides the vision choice (GPT-6.3 Astra, the older GPT-6 Luna); a custom id shows it",
+              new_preset_hidden and custom_shown and older_preset_hidden, "%s %s %s" % (new_preset_hidden, custom_shown, older_preset_hidden))
+        page.fill("#f-or-model", "openai/gpt-6.3-astra")
+        page.click("button:has-text('Use this model')")
+        page.wait_for_selector("text=Briglia now thinks with openai/gpt-6.3-astra on OpenRouter.")
+        pm_typed = [c for c in o.calls if c.get("action") == "provider_model"][-1]
+        page.wait_for_selector("#or-presets .choice.sel[data-model='openai/gpt-6.3-astra']")
+        check("picker: GPT-6.3 Astra typed under Other is sent as a vision model and then shown selected in the list, the Other field closed",
+              pm_typed.get("model") == "openai/gpt-6.3-astra" and pm_typed.get("text_only") is False
+              and not page.is_visible("#f-or-model") and not page.is_visible("#or-vision"), str(pm_typed))
         page.click("#or-other")
         page.wait_for_selector("#f-or-model")
         page.fill("#f-or-model", "moonshotai/kimi-k3")

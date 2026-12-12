@@ -70,6 +70,23 @@ extension PhoneManagerLab {
             if case .value(let record) = PhoneLinkConfirmations.read(directory: dataRoot) { return Set(record.entries.map(\.id)) }
             return []
         }
+        // What the guard counts now, read only (nothing is removed).
+        func countable() -> PhoneLinkRecovery.Countable? {
+            guard let link = manager.phoneLink, let key = KeychainHelper.load(key: KeychainHelper.phoneLinkKeyKey), let relays = link.relayList else { return nil }
+            return PhoneLinkRecovery.countable(keyHex: key, relays: relays, canonical: link.canonicalRelay, directory: dataRoot)
+        }
+        func countsNow() -> Set<String> { countable()?.confirmed ?? [] }
+        // The phones a restart would find still owed a relay announcement.
+        func owedNow() -> Set<String>? {
+            guard let link = manager.phoneLink, let hex = link.assistantPublicKeyHex, let assistant = try? LinkPublicKey(hex: hex),
+                  let state = PhoneLinkRecovery.recover(assistant: assistant, directory: dataRoot) else { return nil }
+            return state.relaysOwed
+        }
+        // A new session of `phone` completed (its own count moved and it
+        // reconciled after it), not a guess from elapsed time.
+        func freshSession(_ phone: TransportPhone, after before: Int, _ seconds: Double = 15) async -> Bool {
+            await transportEventually(seconds, { let snap = await phone.simulator.snapshot(); return snap.sessions > before && snap.reconciled })
+        }
         let firstSessions = await transportEventually(10, { confirmed().isSuperset(of: [one.pairing, two.pairing]) })
         log.check("RG21 a phone paired through the running service is confirmed by its first completed session (both pairing ids in the record, with the saved list's digest)",
                   firstSessions, "\(confirmed())")
@@ -176,6 +193,7 @@ extension PhoneManagerLab {
         // on): refused, nothing removed, no erase asked.
         let receiptsFile = dataRoot.appendingPathComponent(LinkFile.receipts.rawValue)
         let receiptsSaved = try? Data(contentsOf: receiptsFile)
+        let countedBefore = countsNow().contains(two.pairing)   // positive control: the other phone counted
         try? FileManager.default.removeItem(at: receiptsFile)
         let noReceipts = checked(["pairing": one.pairing, "keep_a_way": true, "erase": true])["code"] as? String ?? "-"
         if let receiptsSaved { _ = try? PrivateStorage.writeAtomically(receiptsSaved, to: receiptsFile, mode: 0o600) }
@@ -190,10 +208,11 @@ extension PhoneManagerLab {
         let missingOwed = checked(["pairing": one.pairing, "keep_a_way": true, "erase": true])["code"] as? String ?? "-"
         if let outboxSaved { _ = try? PrivateStorage.writeAtomically(outboxSaved, to: outboxFile, mode: 0o600) }
         await phoneTwo.simulator.start()
-        _ = await transportEventually(15, { await phoneTwo.simulator.snapshot().reconciled })
-        log.check("RG18d the receipts document gone, then a number owed to the other phone missing from the outbox → last_way each time; nothing removed, no erase asked",
-                  noReceipts == "last_way" && owed && missingOwed == "last_way" && count() == 2 && manager.phoneLink?.snapshot().erasuresOwed == 0,
-                  "\(noReceipts) owed \(owed) \(missingOwed)")
+        let backAfterGaps = await transportEventually(15, { countsNow().contains(two.pairing) })
+        log.check("RG18d the other phone counting before; the receipts document gone, then a number owed to it missing from the outbox → last_way each time; nothing removed, no erase asked; restored, it counts again",
+                  countedBefore && noReceipts == "last_way" && owed && missingOwed == "last_way" && backAfterGaps && count() == 2
+                    && manager.phoneLink?.snapshot().erasuresOwed == 0,
+                  "before \(countedBefore) \(noReceipts) owed \(owed) \(missingOwed) back \(backAfterGaps)")
 
         // RG18f: the evidence is bound to the saved relay list: changed
         // (an address no phone was told), nothing counts; restored, the
@@ -205,12 +224,6 @@ extension PhoneManagerLab {
         if let data = try? JSONSerialization.data(withJSONObject: moved) { try? data.write(to: relaysURL) }
         let afterMove = checked(["pairing": one.pairing, "keep_a_way": true])["code"] as? String ?? "-"
         if let relaysBefore { try? relaysBefore.write(to: relaysURL) }
-        // What the guard counts now, read only (nothing is removed).
-        func countsNow() -> Set<String> {
-            guard let link = manager.phoneLink, let key = KeychainHelper.load(key: KeychainHelper.phoneLinkKeyKey), let relays = link.relayList,
-                  let counted = PhoneLinkRecovery.countable(keyHex: key, relays: relays, canonical: link.canonicalRelay, directory: dataRoot) else { return [] }
-            return counted.confirmed
-        }
         let afterRestore = countsNow()
         log.check("RG18f the saved relay file changed in isolation after the phones were confirmed → last_way; restored with nothing else changed (the relay version did not move) → the same evidence counts again; nothing removed",
                   moved.count >= 2 && afterMove == "last_way" && count() == 2 && afterRestore.isSuperset(of: [one.pairing, two.pairing]),
@@ -223,16 +236,24 @@ extension PhoneManagerLab {
         let dialled = (relaysBefore.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String])?.first ?? ""
         let extra = dialled.replacingOccurrences(of: ":\(URL(string: dialled)?.port ?? 0)", with: ":\((URL(string: dialled)?.port ?? 0) + 1)")
         var migrated = false
+        let sessionsBeforeMigration = (await phoneOne.simulator.snapshot().sessions, await phoneTwo.simulator.snapshot().sessions)
+        let recordBeforeMigration = try? Data(contentsOf: PhoneLinkConfirmations.url(dataRoot))
         if let link = manager.phoneLink, extra != dialled, case .success = link.changeRelays(.add(extra), defaults: []),
            case .success = link.changeRelays(.remove(extra), defaults: []) { migrated = true }
+        // Both announcements settled (the online phones acknowledged them),
+        // with no new session and no new evidence: what still refuses is
+        // the version the evidence was seen under, not an owed announcement.
+        let settledAfterMigration = await transportEventually(15, { owedNow() == [] })
+        let noNewSession = (await phoneOne.simulator.snapshot().sessions, await phoneTwo.simulator.snapshot().sessions) == sessionsBeforeMigration
+            && (try? Data(contentsOf: PhoneLinkConfirmations.url(dataRoot))) == recordBeforeMigration
         let afterMigration = checked(["pairing": one.pairing, "keep_a_way": true])["code"] as? String ?? "-"
         let staleAfterMigration = countsNow().isEmpty
         await phoneOne.simulator.stop(); await phoneTwo.simulator.stop()
         await phoneOne.simulator.start(); await phoneTwo.simulator.start()
         let reacquired = await transportEventually(15, { countsNow().isSuperset(of: [one.pairing, two.pairing]) })
-        log.check("RG18f a migration A → B → A: the evidence from before does not count (last_way), even with the first list back; new sessions at the current version count again",
-                  migrated && afterMigration == "last_way" && staleAfterMigration && reacquired && count() == 2,
-                  "migrated \(migrated) \(afterMigration) reacquired \(reacquired)")
+        log.check("RG18f a migration A → B → A, both announcements settled with no new session or evidence: the evidence from before does not count (last_way), even with the first list back; new sessions at the current version count again",
+                  migrated && settledAfterMigration && noNewSession && afterMigration == "last_way" && staleAfterMigration && reacquired && count() == 2,
+                  "migrated \(migrated) settled \(settledAfterMigration) no new session \(noNewSession) \(afterMigration) reacquired \(reacquired)")
         // RG18f (relay state lost): after the migration, the relay state's
         // file gone (or unreadable): its identity with it, so no version can
         // pass for the recorded one; nothing counts until it is back.
@@ -242,9 +263,17 @@ extension PhoneManagerLab {
         let stateGone = countsNow().isEmpty
         try? Data("{not json".utf8).write(to: relayStateURL)
         let stateUnreadable = countsNow().isEmpty
+        // A document the service would not use (another version), its
+        // identity and version intact: nothing counts either.
+        var otherVersion = false
+        if let relayStateSaved, var object = (try? JSONSerialization.jsonObject(with: relayStateSaved)) as? [String: Any], object["id"] != nil {
+            object["v"] = 2
+            if let data = try? JSONSerialization.data(withJSONObject: object) { try? data.write(to: relayStateURL); otherVersion = countsNow().isEmpty }
+        }
         if let relayStateSaved { _ = try? PrivateStorage.writeAtomically(relayStateSaved, to: relayStateURL, mode: 0o600) }
-        log.check("RG18f the relay state's file gone, or unreadable, after a migration → nothing counts; restored → the evidence counts again",
-                  relayStateSaved != nil && stateGone && stateUnreadable && countsNow().isSuperset(of: [one.pairing, two.pairing]))
+        log.check("RG18f the relay state's file gone, unreadable, or of a document version the service does not use, after a migration → nothing counts; restored → the evidence counts again",
+                  relayStateSaved != nil && stateGone && stateUnreadable && otherVersion && countsNow().isSuperset(of: [one.pairing, two.pairing]),
+                  "gone \(stateGone) unreadable \(stateUnreadable) other version \(otherVersion)")
 
         // Provenance: a saved list whose first address the service refuses
         // (the relay set's endpoints skip it): a session through the valid
@@ -264,6 +293,46 @@ extension PhoneManagerLab {
             log.check("RG18f a saved list with a refused address before the valid one: sessions through the valid relay are seen as through a saved relay (the endpoint index is the relay set's own)",
                       mixedSeen && back, "mixed \(mixedSeen) back \(back)")
         } else { log.check("RG18f provenance fixture", false) }
+
+        // RG18i: a session accepted while the outbox cannot be read records
+        // no evidence: the relay announcement still owed to that phone could
+        // not be ruled out. Once the announcement settles, with no other
+        // session, the phone still does not count; a later session counts.
+        if let link = manager.phoneLink, let relayI = link.relayList?.first, let portI = URL(string: relayI)?.port {
+            let extraI = relayI.replacingOccurrences(of: ":\(portI)", with: ":\(portI + 2)")
+            await phoneOne.simulator.stop()
+            var changedI = false
+            if case .success = link.changeRelays(.add(extraI), defaults: []) { changedI = true }
+            let oneHex = one.key.hex.lowercased()
+            let owedToOne = (owedNow() ?? []).contains(oneHex)
+            link.diskForTesting.setUnreadableForTesting(LinkFile.outbox.rawValue, true)
+            let sessionsBeforeI = await phoneOne.simulator.snapshot().sessions
+            await phoneOne.simulator.start()
+            let acceptedDuringFailure = await freshSession(phoneOne, after: sessionsBeforeI)
+            link.diskForTesting.setUnreadableForTesting(LinkFile.outbox.rawValue, false)
+            let settledI = await transportEventually(15, { owedNow().map { !$0.contains(oneHex) } ?? false })
+            let noOtherSession = await phoneOne.simulator.snapshot().sessions == sessionsBeforeI + 1
+            let notCountedI = !countsNow().contains(one.pairing)
+            let sessionsBeforeLater = await phoneOne.simulator.snapshot().sessions
+            await phoneOne.simulator.stop(); await phoneOne.simulator.start()
+            let laterSessionI = await freshSession(phoneOne, after: sessionsBeforeLater)
+            let countsLaterI = await transportEventually(10, { countsNow().contains(one.pairing) })
+            // The list as before (the version moves again): both phones'
+            // next sessions count.
+            _ = link.changeRelays(.remove(extraI), defaults: [])
+            _ = await transportEventually(15, { owedNow() == [] })
+            let beforeBack = (await phoneOne.simulator.snapshot().sessions, await phoneTwo.simulator.snapshot().sessions)
+            await phoneOne.simulator.stop(); await phoneTwo.simulator.stop()
+            await phoneOne.simulator.start(); await phoneTwo.simulator.start()
+            let backOneI = await freshSession(phoneOne, after: beforeBack.0)
+            let backTwoI = await freshSession(phoneTwo, after: beforeBack.1)
+            let backI = backOneI && backTwoI
+            let countsBackI = await transportEventually(15, { countsNow().isSuperset(of: [one.pairing, two.pairing]) })
+            log.check("RG18i a session accepted while the outbox cannot be read, with a relay announcement owed to that phone: no evidence; the announcement settled with no other session → it does not count; a later session counts",
+                      changedI && owedToOne && acceptedDuringFailure && settledI && noOtherSession && notCountedI && laterSessionI && countsLaterI
+                        && backI && countsBackI && count() == 2,
+                      "changed \(changedI) owed \(owedToOne) accepted \(acceptedDuringFailure) settled \(settledI) one session \(noOtherSession) not counted \(notCountedI) later \(laterSessionI)/\(countsLaterI) back \(backI)/\(countsBackI)")
+        } else { log.check("RG18i fixture", false) }
 
         // RG18e: confirmed for the saved key. Another valid key saved before
         // the assistant starts (the files made under the first): nothing
@@ -287,39 +356,56 @@ extension PhoneManagerLab {
                   underOther.count == 2 && otherKeyAnswer == "last_way" && legacyAnswer == "last_way" && reconfirmed && count() == 2,
                   "\(otherKeyAnswer) \(legacyAnswer) \(confirmed())")
 
-        // RG18h: the record's write failing before its rename, then after
-        // it: the sessions go through, the link's own failed saves do not
-        // move; the first leaves the phones unconfirmed until a later
-        // session, the second leaves the entries readable (also after a
-        // restart).
+        // RG18h: the record's replacement failing before its rename, then
+        // after it: an ordinary message goes through during each, the
+        // sessions complete, the link's own failed saves do not move; the
+        // first leaves the phones unconfirmed until a later session, the
+        // second leaves the entries readable (also after a restart).
         let recordURL = PhoneLinkConfirmations.url(dataRoot)
-        func sessionsAgain() async {
+        func sessionsAgain() async -> Bool {
+            let before = (await phoneOne.simulator.snapshot().sessions, await phoneTwo.simulator.snapshot().sessions)
             await phoneOne.simulator.stop(); await phoneTwo.simulator.stop()
             await phoneOne.simulator.start(); await phoneTwo.simulator.start()
+            let first = await freshSession(phoneOne, after: before.0)
+            let second = await freshSession(phoneTwo, after: before.1)
+            return first && second
+        }
+        func delivered(_ text: String) async -> Bool {
+            manager.phoneLink?.notifyPhones(text, except: nil)
+            return await transportEventually(15, {
+                phoneOne.reports.shown.contains { $0.text.contains(text) } && phoneTwo.reports.shown.contains { $0.text.contains(text) }
+            })
         }
         try? FileManager.default.removeItem(at: recordURL)
-        try? FileManager.default.createDirectory(at: recordURL, withIntermediateDirectories: false)
+        PrivateStorage.failRenameForTesting = { $0.hasSuffix(PhoneLinkConfirmations.fileName) }
         manager = await restart()
         let savesBefore = manager.phoneLink?.failedLinkSavesForTesting ?? -1
-        await sessionsAgain()
+        let sessionsDuringFailure = await sessionsAgain()
         let failedOnce = await transportEventually(15, { (manager.phoneLink?.confirmationWriteFailuresForTesting ?? 0) >= 1 })
-        let linkSaves = manager.phoneLink?.failedLinkSavesForTesting ?? -2
+        let messageDuringFailure = await delivered("RG18h: a text while the record cannot be replaced")
+        let linkSavesAfterFirst = manager.phoneLink?.failedLinkSavesForTesting ?? -2
         let readyAfterFailure = manager.phoneLink?.snapshot().pause == nil
-        try? FileManager.default.removeItem(at: recordURL)
-        await sessionsAgain()
+        let unconfirmedAfterFailure = !FileManager.default.fileExists(atPath: recordURL.path) && countsNow().isEmpty
+        PrivateStorage.failRenameForTesting = nil
+        let laterSessions = await sessionsAgain()
         let laterSession = await transportEventually(15, { confirmed().isSuperset(of: [one.pairing, two.pairing]) })
         try? FileManager.default.removeItem(at: recordURL)
         PrivateStorage.failPostRenameBarrierForTesting = { $0.hasSuffix(PhoneLinkConfirmations.fileName) }
         manager = await restart()
-        await sessionsAgain()
+        let savesBeforeSecond = manager.phoneLink?.failedLinkSavesForTesting ?? -1
+        let sessionsUncertain = await sessionsAgain()
         let afterUncertain = await transportEventually(15, { confirmed().isSuperset(of: [one.pairing, two.pairing]) })
+        let messageDuringUncertain = await delivered("RG18h: a text while the record's durability is not confirmed")
+        let linkSavesAfterSecond = manager.phoneLink?.failedLinkSavesForTesting ?? -2
         PrivateStorage.failPostRenameBarrierForTesting = nil
         manager = await restart()
         let afterRestart = confirmed().isSuperset(of: [one.pairing, two.pairing])
-        _ = await transportEventually(10, { await phoneTwo.simulator.snapshot().reconciled })
-        log.check("RG18h the record's write failing before its rename → the sessions complete, the link's failed saves unchanged, the link ready, the phones unconfirmed until a later session; failing after its rename → the entries read back and count, and after a restart",
-                  failedOnce && linkSaves == savesBefore && readyAfterFailure && laterSession && afterUncertain && afterRestart && count() == 2,
-                  "failed \(failedOnce) saves \(savesBefore)→\(linkSaves) later \(laterSession) uncertain \(afterUncertain) restart \(afterRestart)")
+        let reconciledAfterRestart = await transportEventually(10, { await phoneTwo.simulator.snapshot().reconciled })
+        log.check("RG18h the record's replacement failing before its rename → sessions complete, an ordinary message is delivered, the link's failed saves unchanged, the link ready, the phones unconfirmed until a later session; failing after its rename → sessions complete, an ordinary message is delivered, the link's failed saves unchanged, the entries read back and count, and after a restart",
+                  sessionsDuringFailure && failedOnce && messageDuringFailure && linkSavesAfterFirst == savesBefore && readyAfterFailure && unconfirmedAfterFailure
+                    && laterSessions && laterSession && sessionsUncertain && afterUncertain && messageDuringUncertain && linkSavesAfterSecond == savesBeforeSecond
+                    && afterRestart && reconciledAfterRestart && count() == 2,
+                  "sessions \(sessionsDuringFailure) failed \(failedOnce) text \(messageDuringFailure) saves \(savesBefore)→\(linkSavesAfterFirst) unconfirmed \(unconfirmedAfterFailure) later \(laterSessions)/\(laterSession) uncertain \(sessionsUncertain)/\(afterUncertain) text \(messageDuringUncertain) saves \(savesBeforeSecond)→\(linkSavesAfterSecond) restart \(afterRestart)")
 
         // RG19: a pairing offer that would make the assistant's key while
         // the pairing file lists phones is refused; no key is made.
@@ -342,8 +428,24 @@ extension PhoneManagerLab {
         _ = chmod(pairingsURL.path, 0o600)
         let keyMade = KeychainHelper.load(key: KeychainHelper.phoneLinkKeyKey) != nil
         let pairingsAfter = try? Data(contentsOf: pairingsURL)
+        // Another link file damaged with the pairing file absent: not an
+        // orphaned pairing (the ordinary diagnosis follows once the link
+        // runs on the new key). Everything is put back afterwards.
+        let receiptsForOrphan = dataRoot.appendingPathComponent(LinkFile.receipts.rawValue)
+        let receiptsBeforeOrphan = try? Data(contentsOf: receiptsForOrphan)
+        let parkedPairings = pairingsURL.appendingPathExtension("rg19")
+        try? FileManager.default.moveItem(at: pairingsURL, to: parkedPairings)
+        try? Data("{not json".utf8).write(to: receiptsForOrphan)
+        var otherDamageText = "made"
+        if case .failure(let why) = manager.phonePairingCode() { otherDamageText = why.text }
+        let notOrphan = otherDamageText != ConversationManager.phoneOrphanedFilesText
+        try? KeychainHelper.delete(key: KeychainHelper.phoneLinkKeyKey)
+        if let receiptsBeforeOrphan { _ = try? PrivateStorage.writeAtomically(receiptsBeforeOrphan, to: receiptsForOrphan, mode: 0o600) }
+        try? FileManager.default.moveItem(at: parkedPairings, to: pairingsURL)
         if let firstKey { try? KeychainHelper.save(key: KeychainHelper.phoneLinkKeyKey, value: firstKey) }
         manager = await restart()
+        log.check("RG19 another link file damaged while the pairing file is absent → the offer is not refused as an orphaned pairing (the ordinary diagnosis)",
+                  notOrphan && (try? Data(contentsOf: pairingsURL)) == pairingsBefore, otherDamageText)
         let shownText = shown?.1 ?? ""
         log.check("RG19 an offer while no key is saved and the pairing file lists phones, or cannot be read → refused (files), no key made, the pairing file unchanged; the menu's Pair shows the reset-and-pair-again instruction",
                   offerCode == "files" && unreadableCode == "files" && !keyMade && pairingsBefore != nil && pairingsAfter == pairingsBefore && count() == 2
@@ -367,13 +469,25 @@ extension PhoneManagerLab {
         let plantedReads = (try? Data(contentsOf: receiptsURL)).map { String(decoding: $0, as: UTF8.self).contains("rg-in-flight-1") } ?? false
 
         // RG1 / RG3: with the saved relays back, the other phone may go;
-        // then the last one with no Telegram → last_way.
+        // then the last one with no Telegram → last_way. The first removal
+        // reads the reset epoch once: the file stops reading right after
+        // that first read, and every id it compares was computed with it.
+        let epochFileRG1 = PhoneLinkEpoch.url(dataRoot)
+        let epochBeforeRG1 = try? Data(contentsOf: epochFileRG1)
+        var epochReadsRG1 = 0
+        PhoneLinkEpoch.afterReadForTesting = {
+            epochReadsRG1 += 1
+            if epochReadsRG1 == 1 { try? Data("{not json".utf8).write(to: epochFileRG1) }
+        }
         let first = checked(["pairing": one.pairing, "keep_a_way": true])
+        PhoneLinkEpoch.afterReadForTesting = nil
+        if let epochBeforeRG1 { _ = try? PrivateStorage.writeAtomically(epochBeforeRG1, to: epochFileRG1, mode: 0o600) }
+        else { try? FileManager.default.removeItem(at: epochFileRG1) }
         let last = checked(["pairing": two.pairing, "keep_a_way": true, "erase": true])
-        log.check("RG1/RG3 one phone removed while another with a usable relay remains (a `.started` request record on disk does not refuse); the last phone with no Telegram and keep_a_way → last_way; it stays, no erase owed",
-                  plantedReads && first["ok"] as? Bool == true && last["code"] as? String == "last_way" && count() == 1
+        log.check("RG1/RG3 one phone removed while another with a usable relay remains (a `.started` request record on disk does not refuse), its ids all from the removal's one reading of the reset epoch; the last phone with no Telegram and keep_a_way → last_way; it stays, no erase owed",
+                  plantedReads && first["ok"] as? Bool == true && epochReadsRG1 >= 1 && last["code"] as? String == "last_way" && count() == 1
                     && manager.pairedPhoneEntries()?.first?.pairing == two.pairing && manager.phoneLink?.snapshot().erasuresOwed == 0,
-                  "\(first) \(last)")
+                  "\(first) \(last) epoch reads \(epochReadsRG1)")
 
         // RG18g: RE39 through the running service. The relay ignores a new
         // phone's subscription, so the computer's pairing answer never
@@ -511,32 +625,76 @@ extension PhoneManagerLab {
         let unreadableUntouched = (manager.pairedPhoneEntries()?.count ?? -1) == 2 && manager.phoneLink?.snapshot().erasuresOwed == 0
         // A session completed while the epoch cannot be read records nothing.
         let recordBefore = try? Data(contentsOf: PhoneLinkConfirmations.url(dataRoot))
-        for phone in pairedPhones.suffix(2) { await phone.simulator.stop(); await phone.simulator.start() }
-        await transportPause(3)
+        var sessionsWhileUnreadable = true
+        for phone in pairedPhones.suffix(2) {
+            let before = await phone.simulator.snapshot().sessions
+            await phone.simulator.stop(); await phone.simulator.start()
+            if !(await freshSession(phone, after: before)) { sessionsWhileUnreadable = false }
+        }
         let recordDuring = try? Data(contentsOf: PhoneLinkConfirmations.url(dataRoot))
         if let epochSaved { _ = try? PrivateStorage.writeAtomically(epochSaved, to: epochURL, mode: 0o600) }
         // Readable again: an id computed with the fallback authorizes nothing.
         let fallbackLater = nowPaired.first.map { checked(["pairing": $0.pairing, "erase": true])["code"] as? String ?? "-" } ?? "none"
-        log.check("RG14 the epoch unreadable: a session completed meanwhile records no evidence; once readable, an id computed with the fallback → gone; nothing removed",
-                  recordDuring == recordBefore && fallbackLater == "gone" && (manager.pairedPhoneEntries()?.count ?? -1) == 2, fallbackLater)
+        log.check("RG14 the epoch unreadable: a session of each phone completed meanwhile records no evidence; once readable, an id computed with the fallback → gone; nothing removed",
+                  sessionsWhileUnreadable && recordDuring == recordBefore && fallbackLater == "gone" && (manager.pairedPhoneEntries()?.count ?? -1) == 2,
+                  "sessions \(sessionsWhileUnreadable) \(fallbackLater)")
         manager = await restart()
         let idsAfterRestart = Set(manager.pairedPhoneEntries()?.map(\.pairing) ?? [])
-        // RG18d (real recovery): the receipts document lost, then a real
-        // restart (which writes an empty one), another completed session and
-        // another restart: the phones never count again in this wipe
-        // generation; nothing removed, no erase asked.
+        // RG18d (real recovery): both phones counting first. The receipts
+        // document lost; a restart whose loss record cannot be written stays
+        // paused with the receipts document still absent and the old record
+        // unchanged, and refuses; once the record can be written, the
+        // recovery records the loss and writes an empty receipts document.
+        // After another completed session and another restart the phones
+        // still never count in this wipe generation, and the refusal does
+        // not say that opening the app confirms them. A wipe restarts the
+        // numbering: the next sessions count again.
         let others = manager.pairedPhoneEntries() ?? []
-        try? FileManager.default.removeItem(at: dataRoot.appendingPathComponent(LinkFile.receipts.rawValue))
+        let othersIDs = Set(others.map(\.pairing))
+        let countedFirst = await transportEventually(15, { !othersIDs.isEmpty && countsNow().isSuperset(of: othersIDs) })
+        let receiptsURLReal = dataRoot.appendingPathComponent(LinkFile.receipts.rawValue)
+        let recordBeforeLoss = try? Data(contentsOf: PhoneLinkConfirmations.url(dataRoot))
+        try? FileManager.default.removeItem(at: receiptsURLReal)
+        PrivateStorage.failRenameForTesting = { $0.hasSuffix(PhoneLinkConfirmations.fileName) }
         manager = await restart()
-        let receiptsBack = FileManager.default.fileExists(atPath: dataRoot.appendingPathComponent(LinkFile.receipts.rawValue).path)
-        for phone in pairedPhones.suffix(2) { await phone.simulator.stop(); await phone.simulator.start() }
-        _ = await transportEventually(10, { await pairedPhones.last?.simulator.snapshot().reconciled ?? false })
-        let afterSession = others.first.map { checked(["pairing": $0.pairing, "keep_a_way": true])["code"] as? String ?? "-" } ?? "none"
+        let pausedOnLoss = manager.phoneLink?.snapshot().pause == .failedSave
+        let receiptsStillAbsent = !FileManager.default.fileExists(atPath: receiptsURLReal.path)
+        let recordUnchanged = recordBeforeLoss != nil && (try? Data(contentsOf: PhoneLinkConfirmations.url(dataRoot))) == recordBeforeLoss
+        let whileUnrecorded = others.first.map { checked(["pairing": $0.pairing, "keep_a_way": true])["code"] as? String ?? "-" } ?? "none"
+        PrivateStorage.failRenameForTesting = nil
+        let recovered = await transportEventually(15, { manager.phoneLink?.snapshot().pause == nil })
+        let receiptsBack = FileManager.default.fileExists(atPath: receiptsURLReal.path)
+        let lossRecorded: Bool = {
+            guard case .value(let record) = PhoneLinkConfirmations.read(directory: dataRoot) else { return false }
+            return othersIDs.isSubset(of: Set(record.lost.map(\.id))) && Set(record.entries.map(\.id)).isDisjoint(with: othersIDs)
+        }()
+        var sessionsAfterLoss = true
+        for phone in pairedPhones.suffix(2) {
+            let before = await phone.simulator.snapshot().sessions
+            await phone.simulator.stop(); await phone.simulator.start()
+            if !(await freshSession(phone, after: before)) { sessionsAfterLoss = false }
+        }
+        let afterSessionAnswer = others.first.map { checked(["pairing": $0.pairing, "keep_a_way": true]) } ?? [:]
+        let afterSession = afterSessionAnswer["code"] as? String ?? "-"
+        let refusalWords = afterSessionAnswer["message"] as? String ?? ""
         manager = await restart()
         let afterSecondRestart = others.first.map { checked(["pairing": $0.pairing, "keep_a_way": true])["code"] as? String ?? "-" } ?? "none"
-        log.check("RG18d through a real recovery: the receipts document lost, recreated empty by a restart; after another completed session and another restart → last_way each time; nothing removed, no erase asked",
-                  receiptsBack && afterSession == "last_way" && afterSecondRestart == "last_way" && (manager.pairedPhoneEntries()?.count ?? -1) == 2
-                    && manager.phoneLink?.snapshot().erasuresOwed == 0, "\(afterSession) \(afterSecondRestart)")
+        log.check("RG18d through a real recovery: both phones counting first; the receipts document lost and the loss record not writable → the link paused, the receipts document still absent, the old record unchanged, refused; writable → recovered, the loss recorded, an empty receipts document written; after another completed session and another restart → last_way each time, the refusal not saying that opening the app confirms it; nothing removed, no erase asked",
+                  countedFirst && pausedOnLoss && receiptsStillAbsent && recordUnchanged && whileUnrecorded == "last_way" && recovered && receiptsBack && lossRecorded
+                    && sessionsAfterLoss && afterSession == "last_way" && refusalWords == ReachRule.phoneNotRecoverableMessage && afterSecondRestart == "last_way"
+                    && (manager.pairedPhoneEntries()?.count ?? -1) == 2 && manager.phoneLink?.snapshot().erasuresOwed == 0,
+                  "counted \(countedFirst) paused \(pausedOnLoss) absent \(receiptsStillAbsent) unchanged \(recordUnchanged) \(whileUnrecorded) recovered \(recovered) back \(receiptsBack) recorded \(lossRecorded) sessions \(sessionsAfterLoss) \(afterSession) \(afterSecondRestart) words \(refusalWords)")
+        // The wipe, in the same run: the next sessions confirm the phones.
+        let wiped = manager.phoneLink?.wipe() == .taken
+        var sessionsAfterWipe = true
+        for phone in pairedPhones.suffix(2) {
+            let before = await phone.simulator.snapshot().sessions
+            await phone.simulator.stop(); await phone.simulator.start()
+            if !(await freshSession(phone, after: before)) { sessionsAfterWipe = false }
+        }
+        let countsAfterWipe = await transportEventually(15, { countsNow().isSuperset(of: othersIDs) })
+        log.check("RG18d after a wipe in the same run, the phones' next sessions confirm them again (a loss counts only in its own wipe generation)",
+                  wiped && sessionsAfterWipe && countsAfterWipe, "wiped \(wiped) sessions \(sessionsAfterWipe) counts \(countsAfterWipe)")
         let finished = manager.resetPhoneLink()
         log.check("RG14 the epoch unreadable → files for unpair_checked and the menu's unpair by pairing; the phones and their erase state unchanged",
                   unreadableChecked == "files" && unreadableMenu == "files" && unreadableUntouched, "\(unreadableChecked) \(unreadableMenu)")

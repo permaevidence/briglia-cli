@@ -387,8 +387,9 @@ extension SettingsWriter {
         }
         gate.enterDurablePhase(token)
         let change = PreparedChange(id: attempt, origin: "siwc", label: "ChatGPT sign-in", epoch: 0)
+        let witness = SIWCReplacementWitness()
         do {
-            let outcome = try await store.locked { try store.cancelOwnedPendingLocked(profile: profile, pending: pending) }
+            let outcome = try await store.locked { try store.cancelOwnedPendingLocked(profile: profile, pending: pending, witness: witness) }
             Self.finishAttempt(attempt, change: change, pending: nil, state: outcome == .foreign ? "failed" : "applied",
                                message: outcome == .foreign ? SIWCStore.foreignPendingMessage : nil)
             if outcome == .foreign { return .refused(SIWCStore.foreignPendingMessage) }
@@ -403,6 +404,22 @@ extension SettingsWriter {
             return SettingsCommitResult(state: .applied, message: outcome == .cancelled ? "ChatGPT sign-in cancelled." : "No pending ChatGPT sign-in.")
         } catch {
             let why = (error as? SIWCError)?.message ?? "\(error)"
+            // (0.2.80) The exact form, by what it did itself: its own
+            // replacement took effect (durability unconfirmed) or nothing it
+            // did changed the store. A different marker seen afterwards may
+            // be another writer's, whose activity and the store's staged
+            // changes are left alone.
+            if pending != nil {
+                guard witness.replaced else {
+                    Self.finishAttempt(attempt, change: change, pending: nil, state: "failed", message: why)
+                    return SettingsCommitResult(state: .error, message: why)
+                }
+                await SIWCActivity.shared.cancelOwned(store: store.directory, pending: pending)
+                SettingsSupersede.subscriptionChanged(store: store.directory.path)
+                let note = "ChatGPT sign-in cancelled; the disk did not confirm the change is saved (\(why))."
+                Self.finishAttempt(attempt, change: change, pending: nil, state: "partial", message: note)
+                return SettingsCommitResult(state: .partial, message: note)
+            }
             // Codex stage-C round 2: classify from the marker's evidence.
             switch SIWCRecovery.overall(SIWCRecovery.evaluate(effect, attempt: attempt)) {
             case .applied:

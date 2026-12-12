@@ -101,12 +101,13 @@ extension MenuSelftestContext {
                   ok(r2) && orEntry(w, "moonshotai/kimi-k3") == nil && (ai(wf)["openrouter_pin"] as? [String]) == []
                   && lastOpenRouterSection(w)["text_only"] as? Bool == true)
             // 6b. (0.2.80) A listed model's id typed under "Other" is that
-            // preset (the page sends text_only false): the new GPT-6.3 Astra
-            // requests its OpenAI host, as the list's own choice does. (An
-            // existing preset typed the same way: step 7, GPT-6 Luna.)
+            // preset, whatever vision choice the request carries (here
+            // text-only): the new GPT-6.3 Astra requests its OpenAI host, as
+            // the list's own choice does, and sees images. (An existing
+            // preset typed the same way: step 7, GPT-6 Luna.)
             w.orHosts["openai/gpt-6.3-astra"] = ["openai", "azure"]
-            r2 = await act(wf, ["action": "provider_model", "profile": "openrouter", "model": "openai/gpt-6.3-astra", "text_only": false])
-            check("or-picker: GPT-6.3 Astra typed as another model is handled as its preset: the OpenAI host pinned by the preset rule, images on",
+            r2 = await act(wf, ["action": "provider_model", "profile": "openrouter", "model": "openai/gpt-6.3-astra", "text_only": true])
+            check("or-picker: GPT-6.3 Astra typed as another model, sent text-only, is handled as its preset: the OpenAI host pinned by the preset rule, images on",
                   ok(r2) && orEntry(w, "openai/gpt-6.3-astra")?.hosts == ["openai"] && orEntry(w, "openai/gpt-6.3-astra")?.by == .preset
                   && lastOpenRouterSection(w)["text_only"] as? Bool == false, msg(r2))
             // 7. Luna: OpenAI's standard endpoint, never the flex tier (listing tier-first, no metadata → suffix rule).

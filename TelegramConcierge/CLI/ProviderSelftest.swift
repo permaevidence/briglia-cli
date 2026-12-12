@@ -1474,6 +1474,29 @@ struct ProviderSelftest: AsyncParsableCommand {
                   keptSnap[KeychainHelper.openAICompatibleModelKey] == model && keptSnap[KeychainHelper.openAICompatibleReasoningEffortKey] == "max"
                   && keptSnap[ProviderProfiles.subscriptionEffortKey] == "max" && !keptReply.contains("isn't available"), keptReply)
         }
+        // 0.2.80: GPT-6.3 Astra like GPT-6.2 Astra; GPT-6.1 Terra keeps none
+        // and rewrites minimal to low (the /model repair; activation repairs
+        // to the model's first level, none for Terra: SIWCSelftest R5).
+        try subscriptionSlots(model: "gpt-6-sol", effort: "none")
+        let astraReply = (await manager.handleTerminalCommand("/model gpt-6.3-astra") ?? []).joined(separator: "\n")
+        let astraSnap = KeychainHelper.loadSnapshot()
+        check("S3 /model gpt-6.3-astra on the subscription with effort 'none': model stored, effort 'low' in the runtime slot and the subscription profile, said so",
+              astraSnap[KeychainHelper.openAICompatibleModelKey] == "gpt-6.3-astra" && astraSnap[ProviderProfiles.subscriptionModelKey] == "gpt-6.3-astra"
+              && astraSnap[KeychainHelper.openAICompatibleReasoningEffortKey] == "low" && astraSnap[ProviderProfiles.subscriptionEffortKey] == "low"
+              && astraReply.contains("Reasoning effort \"none\" isn't available on gpt-6.3-astra; set to low."), astraReply)
+        try subscriptionSlots(model: "gpt-6-sol", effort: "minimal")
+        let terraReply = (await manager.handleTerminalCommand("/model gpt-6.1-terra") ?? []).joined(separator: "\n")
+        let terraSnap = KeychainHelper.loadSnapshot()
+        check("S3 /model gpt-6.1-terra on the subscription with effort 'minimal': effort 'low' in both slots, said so",
+              terraSnap[KeychainHelper.openAICompatibleModelKey] == "gpt-6.1-terra" && terraSnap[KeychainHelper.openAICompatibleReasoningEffortKey] == "low"
+              && terraSnap[ProviderProfiles.subscriptionEffortKey] == "low"
+              && terraReply.contains("Reasoning effort \"minimal\" isn't available on gpt-6.1-terra; set to low."), terraReply)
+        try subscriptionSlots(model: "gpt-6-sol", effort: "none")
+        let terraNoneReply = (await manager.handleTerminalCommand("/model gpt-6.1-terra") ?? []).joined(separator: "\n")
+        let terraNoneSnap = KeychainHelper.loadSnapshot()
+        check("S3 /model gpt-6.1-terra on the subscription with effort 'none': the effort is kept, no effort note",
+              terraNoneSnap[KeychainHelper.openAICompatibleModelKey] == "gpt-6.1-terra" && terraNoneSnap[KeychainHelper.openAICompatibleReasoningEffortKey] == "none"
+              && terraNoneSnap[ProviderProfiles.subscriptionEffortKey] == "none" && !terraNoneReply.contains("isn't available"), terraNoneReply)
         try subscriptionSlots(model: "gpt-6-sol", effort: "high")
         // Existing installs keep their model: the new default only fills an
         // unset subscription model (setup, status, sign-in, menu).

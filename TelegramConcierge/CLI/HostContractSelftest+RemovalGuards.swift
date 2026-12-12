@@ -232,15 +232,26 @@ enum HostContractRemovalGuards {
         log.check("RG9c a data folder that allows no writing, or that cannot be opened for reading (the durability barrier's open), is refused by the check; a writable empty one is accepted",
                   lockedRefused && unreadableRefused && (geteuid() == 0 || openFails) && PhoneLinkRecovery.replaceable(directory: locked),
                   "open fails \(openFails)")
-        // A `.started` request record (a request in flight) in the receipts:
-        // what a restart settles with a save is simulated, not refused.
+        // A `.started` request record (a request in flight) in the receipts
+        // of a confirmed phone: what a restart settles with a save is
+        // simulated, not refused. The phone is confirmed, and the bot
+        // removal's own decision finds that a way remains.
+        seedPhone()
         let started = "{\"v\":1,\"devices\":[],\"requests\":[{\"key\":\"\(devicePublic?.hex ?? "")\",\"pairing\":1,\"id\":\"rg9c-in-flight\","
             + "\"type\":\"\(ControlType.keyAdd.rawValue)\",\"gen\":0,\"deadline\":\(Int(Date().timeIntervalSince1970) + 3600),\"state\":\"started\"}],\"dropped\":[]}"
         try? PrivateStorage.writeAtomically(Data(started.utf8), to: receiptsFile, mode: 0o600)
+        let startedInFile = (try? Data(contentsOf: receiptsFile)).map { String(decoding: $0, as: UTF8.self).contains("rg9c-in-flight") } ?? false
         let device = devicePublic
         let recoverable = device.flatMap { _ in try? LinkSecretKey(hex: phoneKey) }.flatMap { PhoneLinkRecovery.recoverableDevices(assistant: $0.publicKey) }
-        log.check("RG9c a receipts document holding a `.started` request record is recovered by the simulation (the phone still counts)",
-                  recoverable?.count == 1, "\(String(describing: recoverable?.count))")
+        let savedList = (try? JSONSerialization.jsonObject(with: Data(validRelays.utf8))) as? [String] ?? []
+        let confirmedWithStarted = seededPairingID().map { id in PhoneLinkRecovery.countable(keyHex: phoneKey, relays: savedList)?.confirmed.contains(id) == true } ?? false
+        var withoutBot = KeychainHelper.loadSnapshot()
+        withoutBot[KeychainHelper.telegramBotTokenKey] = nil
+        withoutBot[KeychainHelper.telegramChatIdKey] = nil
+        let decisionWithStarted = ReachRule.wayAfterBotRemoval(withoutBot)
+        log.check("RG9c a confirmed phone whose receipts hold a `.started` request record: recovered by the simulation, confirmed, and the bot removal's decision finds that a way remains",
+                  startedInFile && recoverable?.count == 1 && confirmedWithStarted && decisionWithStarted == .remains,
+                  "recovered \(String(describing: recoverable?.count)) confirmed \(confirmedWithStarted) \(decisionWithStarted)")
         // A relay announcement still owed to the phone in the outbox: it may
         // still move to another list, so it does not count.
         if let device = recoverable?.first, let announcement = try? ControlMessage(.relays, [.init("version", .integer(2)), .init("set", .array([.string("wss://relay.example.net")]))]) {
@@ -250,9 +261,14 @@ enum HostContractRemovalGuards {
                 return Array((try? JSONSerialization.data(withJSONObject: ["v": 1, "entries": [entry]])) ?? Data())
             }
             let settled = max(device.acknowledged, device.floor, device.cutoff)
-            log.check("RG9c an outbox entry announcing relays above the phone's settled position is owed; at or below it, not",
+            let noRecipients = Array((try? JSONSerialization.data(withJSONObject: ["v": 1, "entries": [["id": "x", "at": 1, "kind": LinkEnvelope.controlKind,
+                                                                                                 "content": announcement.encoded(), "tags": [Any]()]]])) ?? Data())
+            log.check("RG9c an outbox entry announcing relays above the phone's settled position is owed; at or below it, not; no outbox, none; an outbox that cannot be read through (not JSON, an announcement without its recipients) → not known",
                       PhoneLinkRecovery.owedRelayAnnouncements(outbox: outbox(settled + 1), devices: [device]) == [device.key.hex.lowercased()]
-                        && PhoneLinkRecovery.owedRelayAnnouncements(outbox: outbox(settled), devices: [device]).isEmpty)
+                        && PhoneLinkRecovery.owedRelayAnnouncements(outbox: outbox(settled), devices: [device]) == []
+                        && PhoneLinkRecovery.owedRelayAnnouncements(outbox: nil, devices: [device]) == []
+                        && PhoneLinkRecovery.owedRelayAnnouncements(outbox: Array("{not json".utf8), devices: [device]) == nil
+                        && PhoneLinkRecovery.owedRelayAnnouncements(outbox: noRecipients, devices: [device]) == nil)
         } else { log.check("RG9c owed-announcement fixture", false) }
     }
 

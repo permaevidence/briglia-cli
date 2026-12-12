@@ -144,6 +144,23 @@ extension SIWCSelftest {
         c.check("R5: a saved login whose activation failed shows as signed in (not in use) and “Use ChatGPT” activates it",
                 infoSaved.login == "signed_in" && !infoSaved.selected && used == .success(applied: true)
                 && KeychainHelper.load(key: ChatGPTRoute.routeKey) == "siwc")
+        // (0.2.80, E.3) Activation repairs a saved effort the model does not
+        // take to the model's first supported level: GPT-6.1 Terra with
+        // minimal → none (/model repairs it to low: ProviderSelftest S3);
+        // GPT-6.3 Astra with none → low.
+        try? KeychainHelper.saveBatch([ChatGPTRoute.siwcModelKey: "gpt-6.1-terra", ChatGPTRoute.siwcEffortKey: "minimal"])
+        let terraUsed = await failing.activate(origin: "selftest")
+        let terraSnap = KeychainHelper.loadSnapshot()
+        try? KeychainHelper.saveBatch([ChatGPTRoute.siwcModelKey: "gpt-6.3-astra", ChatGPTRoute.siwcEffortKey: "none"])
+        let astraUsed = await failing.activate(origin: "selftest")
+        let astraSnap = KeychainHelper.loadSnapshot()
+        c.check("R5 (0.2.80): activation with GPT-6.1 Terra and a saved minimal stores Terra with effort none; with GPT-6.3 Astra and a saved none, Astra with effort low",
+                terraUsed == .success(applied: true) && terraSnap[KeychainHelper.openAICompatibleModelKey] == "gpt-6.1-terra"
+                    && terraSnap[KeychainHelper.openAICompatibleReasoningEffortKey] == "none"
+                    && astraUsed == .success(applied: true) && astraSnap[KeychainHelper.openAICompatibleModelKey] == "gpt-6.3-astra"
+                    && astraSnap[KeychainHelper.openAICompatibleReasoningEffortKey] == "low",
+                "terra \(terraUsed) \(terraSnap[KeychainHelper.openAICompatibleReasoningEffortKey] ?? "nil") astra \(astraUsed) \(astraSnap[KeychainHelper.openAICompatibleReasoningEffortKey] ?? "nil")")
+        try? KeychainHelper.saveBatch([ChatGPTRoute.siwcModelKey: String?.none, ChatGPTRoute.siwcEffortKey: String?.none])
 
         try await stageDRound1RetryTests(c)
         try await stageDRound1MenuTests(c, owner: owner, fake: fake)

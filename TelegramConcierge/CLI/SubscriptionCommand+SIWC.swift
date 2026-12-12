@@ -13,6 +13,12 @@ import Darwin
 // standard input, handed to the one paste parser and never printed.
 
 enum SIWCTerminal {
+    /// Selftests only: what the wait's ending prints goes here instead of
+    /// stdout (the cancel's own message and `report`'s lines).
+    nonisolated(unsafe) static var printForTesting: ((String) -> Void)?
+    static func say(_ line: String) {
+        if let seam = printForTesting { seam(line) } else { print(line) }
+    }
     /// One owner, whichever it is.
     struct Owner {
         var start: (SIWCFlow.Mode) async -> [String: Any]
@@ -153,7 +159,7 @@ enum SIWCTerminal {
                 || (failed && settled["outcome"] as? String == "browser_failed")
                 || !["done", "failed"].contains(settled["state"] as? String ?? "")
             if !won { return report(settled) }
-            print(settled["message"] as? String ?? r["message"] as? String ?? "Cancelled.")
+            say(settled["message"] as? String ?? r["message"] as? String ?? "Cancelled.")
             return 1
         }
         while true {
@@ -177,12 +183,12 @@ enum SIWCTerminal {
 
     static func report(_ r: [String: Any]) -> Int32 {
         let ok = r["state"] as? String == "done" && r["outcome"] as? String != "plan_usage_off"
-        print((ok ? "" : "✖ ") + (r["message"] as? String ?? "ChatGPT sign-in finished."))
-        if r["first_use"] as? Bool == true, ok { print(SIWCFlow.firstUseNotice) }
+        say((ok ? "" : "✖ ") + (r["message"] as? String ?? "ChatGPT sign-in finished."))
+        if r["first_use"] as? Bool == true, ok { say(SIWCFlow.firstUseNotice) }
         if r["legacy_login_kept"] as? Bool == true, ok {
-            print("Your legacy ChatGPT login is still saved on this computer. To remove it: briglia subscription logout --legacy.")
+            say("Your legacy ChatGPT login is still saved on this computer. To remove it: briglia subscription logout --legacy.")
         }
-        if r["outcome"] as? String == "plan_usage_off" { print("Run `briglia subscription login --official` again and allow plan usage.") }
+        if r["outcome"] as? String == "plan_usage_off" { say("Run `briglia subscription login --official` again and allow plan usage.") }
         return ok ? 0 : 1
     }
 

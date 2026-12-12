@@ -52,9 +52,10 @@ struct ResponsesAdapter {
     /// 0.2.80 (owner, 2026-12-12): the list shows the latest model of each
     /// family only. GPT-6.3 Astra and GPT-6.1 Terra added; checked that day
     /// on the subscription through Codex (Briglia's legacy ChatGPT route):
-    /// both answer at low…max, call a tool and read an image; `none` is
-    /// refused ("Supported values are: 'low', 'medium', 'high', 'xhigh',
-    /// and 'max'"). The older models are retired from the list only
+    /// both answer at low…max, call a tool and read an image. GPT-6.3 Astra
+    /// refuses `none` ("Supported values are: 'low', 'medium', 'high',
+    /// 'xhigh', and 'max'"); GPT-6.1 Terra answers at `none` and refuses
+    /// `minimal` (`allowedEfforts`). The older models are retired from the list only
     /// (`subscriptionRetiredModels`): a saved one keeps working, shows, and
     /// `/model <id>` still takes it.
     static let subscriptionModelChoices: [(id: String, label: String)] = [

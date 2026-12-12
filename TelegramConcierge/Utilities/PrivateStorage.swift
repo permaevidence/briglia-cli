@@ -221,6 +221,10 @@ enum PrivateStorage {
     /// Test seam (reminders-load selftest): make the post-rename directory
     /// barrier of `writeAtomicallyPhased` fail for matching target paths.
     nonisolated(unsafe) static var failPostRenameBarrierForTesting: ((String) -> Bool)?
+    /// Test seam (0.2.80, the phone confirmation record): make the rename
+    /// of matching target paths fail, so nothing is replaced and the old
+    /// file stays readable.
+    nonisolated(unsafe) static var failRenameForTesting: ((String) -> Bool)?
 
     /// `writeAtomically`, but a failure AFTER the rename (the directory fsync)
     /// is reported as `ReplacedButNotDurable` instead of a plain error, so a
@@ -354,6 +358,10 @@ enum PrivateStorage {
         if let failure {
             unlink(tmp.path)
             throw StorageError(description: "could not write \(target): \(failure)")
+        }
+        if let fail = failRenameForTesting, fail(target) {
+            unlink(tmp.path)
+            throw StorageError(description: "could not move \(tmp.lastPathComponent) into place at \(target): injected failure (test seam)")
         }
         guard rename(tmp.path, target) == 0 else {
             let why = String(cString: strerror(errno))
