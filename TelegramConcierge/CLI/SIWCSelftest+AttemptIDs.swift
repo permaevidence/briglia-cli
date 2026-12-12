@@ -4,6 +4,9 @@ import Glibc
 #else
 import Darwin
 #endif
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 /// 0.2.80: Sign in with ChatGPT attempts named by their id
 /// (`siwc_attempt_ids`): one immutable final answer per attempt, naming it;

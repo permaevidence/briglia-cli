@@ -5,6 +5,9 @@ import Glibc
 #else
 import Darwin
 #endif
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 /// Stage D: Telegram (SIWC plan §3.4, §5.1 items 1 and 4, D2, D23) with a
 /// real `ConversationManager` and the Bot API answered in process. Runs in
