@@ -768,6 +768,11 @@ extension SIWCSelftest {
                     && final["owner"] as? String == "this_process" && signInClean(), "\(events) \(final)")
 
         // A signal after the event: one event, one final, the same pending.
+        // (Linux: a dispatch signal source's handler is installed once per
+        // process, and this second wait mode in one process sets the signal
+        // ignored over it; each real process runs wait mode once. The same
+        // case runs there in a fresh process: AI15b(e).)
+        #if !os(Linux)
         events = []
         flow = flowFixture(owner, fake: FakeAuth(), sub: "sub-wait-2")
         run = waitRun(flow)
@@ -777,6 +782,7 @@ extension SIWCSelftest {
         c.check("AI15b: a signal after the event → one event and a cancelled final with the same pending; clean",
                 events.count == 1 && final["state"] as? String == "cancelled" && final["pending"] as? String == events.first?["pending"] as? String
                     && events.first?["pending"] != nil && signInClean(), "\(events) \(final)")
+        #endif
 
         // The callback (a paste in this process), the expiry, a refused save.
         events = []
