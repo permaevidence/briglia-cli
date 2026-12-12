@@ -216,8 +216,8 @@ enum HostContractRemovalGuards {
         // Lost continuity recorded by a recovery (no receipts found then):
         // the phone does not count, receipts present again or not.
         seedPhone()
-        if let id = seededPairingID(), case .value(var record) = PhoneLinkConfirmations.read() {
-            record.lost = [PhoneLinkConfirmations.Lost(id: id, wipe: 0)]
+        if let device = devicePublic, case .value(var record) = PhoneLinkConfirmations.read() {
+            record.lost = [PhoneLinkConfirmations.Lost(device: PhoneLinkConfirmations.deviceID(key: device, generation: 1, pairedAt: 1), wipe: 0)]
             _ = PhoneLinkConfirmations.write(record)
         }
         let lostContinuity = remove(["keep_a_way": true])
@@ -226,6 +226,35 @@ enum HostContractRemovalGuards {
                        relayVersionMoved, lostContinuity]
         log.check("RG9c another valid key stored (the files made under the first), a phone missing from the confirmation record (as after a lost pairing answer), an undecodable record, the saved relay list changed since the evidence, a receipts file the production writer would refuse (a link), no receipts document, a number still owed missing from the outbox, the relay state lost or unreadable, the relay version moved since the evidence with no announcement owed, a continuity loss recorded by a recovery → last_way; the bot stays",
                   answers.allSatisfy { code($0) == "last_way" } && bot == token, "\(answers.map { code($0) ?? "-" })")
+        // RG9e: no evidence yet. A relay state the service can use (absent,
+        // or a version-1 document with no identity) leaves the phone
+        // awaiting a session (opening the app confirms it); one the service
+        // cannot use (unreadable, another document version) means no session
+        // could confirm it: not known.
+        func withoutBot() -> [String: String] {
+            var store = KeychainHelper.loadSnapshot()
+            store[KeychainHelper.telegramBotTokenKey] = nil
+            store[KeychainHelper.telegramChatIdKey] = nil
+            return store
+        }
+        seedPhone(confirmed: false)
+        try? FileManager.default.removeItem(at: relayStateFile)
+        let awaitingAbsent = ReachRule.wayAfterBotRemoval(withoutBot())
+        _ = PhoneSideFiles(directory: StoragePaths.dataRoot).save(PhoneRelayStateDocument(), PhoneSideFiles.relayStateFileName)
+        let awaitingNoIdentity = ReachRule.wayAfterBotRemoval(withoutBot())
+        try? Data("{not json".utf8).write(to: relayStateFile)
+        let unusableUnreadable = ReachRule.wayAfterBotRemoval(withoutBot())
+        var otherVersion = PhoneRelayStateDocument()
+        otherVersion.v = 2
+        _ = PhoneSideFiles(directory: StoragePaths.dataRoot).save(otherVersion, PhoneSideFiles.relayStateFileName)
+        let unusableVersion = ReachRule.wayAfterBotRemoval(withoutBot())
+        let unusableReply = remove(["keep_a_way": true])
+        let unusableMessage = ((unusableReply?["error"] as? [String: Any])?["message"] as? String) ?? (unusableReply?["message"] as? String) ?? ""
+        log.check("RG9e no evidence yet: a usable relay state (absent, or with no identity) → not confirmed yet (opening the app confirms it); an unusable one (unreadable, another document version) → not known, and the refusal says it could not confirm a phone remains; the bot stays",
+                  awaitingAbsent == .notConfirmed && awaitingNoIdentity == .notConfirmed && unusableUnreadable == .notKnown && unusableVersion == .notKnown
+                    && code(unusableReply) == "last_way" && unusableMessage == ReachRule.botWayNotKnownMessage && bot == token,
+                  "\(awaitingAbsent) \(awaitingNoIdentity) \(unusableUnreadable) \(unusableVersion) \(unusableMessage)")
+        seedPhone()
         // A data folder without write access: the check refuses it.
         let locked = URL(fileURLWithPath: HostContractRoles.labTemporary).appendingPathComponent("rg9c-locked", isDirectory: true)
         try? FileManager.default.createDirectory(at: locked, withIntermediateDirectories: true)

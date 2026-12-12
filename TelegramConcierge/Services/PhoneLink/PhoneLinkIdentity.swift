@@ -104,8 +104,11 @@ enum PhoneLinkConfirmations {
     /// A pairing whose incoming numbering lost its continuity: recovery
     /// found the pairings without their receipts document and wrote an
     /// empty one. It never counts again in that wipe generation (a wipe
-    /// restarts the numbering).
-    struct Lost: Codable, Equatable { var id: String; var wipe: Int64 }
+    /// restarts the numbering). Recorded by `deviceID`: the device's
+    /// pairing whatever assistant key or reset epoch it is read under, so
+    /// a restore that briefly carried another key, or an interrupted reset,
+    /// cannot detach the loss from it.
+    struct Lost: Codable, Equatable { var device: String; var wipe: Int64 }
     struct Record: Equatable {
         var entries: [Entry] = []
         var lost: [Lost] = []
@@ -114,6 +117,19 @@ enum PhoneLinkConfirmations {
 
     static func url(_ directory: URL) -> URL { directory.appendingPathComponent(fileName) }
 
+    /// A device's pairing, independent of the assistant key and the reset
+    /// epoch: SHA-256 of `briglia-phone-device-v1 NUL <phone key hex> NUL
+    /// <pairing generation> NUL <pairing time>`, the first 32 hex
+    /// characters. What a continuity loss is recorded for.
+    static func deviceID(key: LinkPublicKey, generation: Int64, pairedAt: Int64) -> String {
+        let encoded = ["briglia-phone-device-v1", key.hex.lowercased(), String(generation), String(pairedAt)].joined(separator: "\u{0}")
+        return String(SHA256.hash(data: Data(encoded.utf8)).map { String(format: "%02x", $0) }.joined().prefix(32))
+    }
+
+    static func deviceID(_ device: LinkDevice) -> String {
+        deviceID(key: device.key, generation: device.pairingGeneration, pairedAt: device.pairedAt)
+    }
+
     /// The digest of a saved relay list: its canonical addresses, sorted,
     /// one per line (SHA-256, the first 32 hex characters).
     static func relayDigest(_ addresses: [String], canonical: (String) -> String) -> String {
@@ -121,14 +137,25 @@ enum PhoneLinkConfirmations {
         return String(SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined().prefix(32))
     }
 
-    /// The relay state's identity and version; nil when it cannot be read,
-    /// is absent, is not a document the service would use (its version
-    /// other than 1), or has no identity yet (then nothing recorded counts).
-    static func relayState(directory: URL = StoragePaths.dataRoot) -> (id: String, version: Int64)? {
+    /// The relay state as the service reads it. Usable: absent (the
+    /// service starts one), or a version-1 document; its identity nil when
+    /// none is given yet or the one there is not well formed (the service
+    /// gives a new one at the next session either way). Unusable: it cannot
+    /// be read, or it is a document the service does not use (another
+    /// version): no session can establish a configuration then.
+    enum RelayStateReading: Equatable { case usable(id: String?, version: Int64), unusable }
+
+    static func relayStateReading(directory: URL = StoragePaths.dataRoot) -> RelayStateReading {
         guard let state = PhoneSideFiles(directory: directory).load(PhoneRelayStateDocument.self, PhoneSideFiles.relayStateFileName,
-                                                                     empty: PhoneRelayStateDocument()), state.v == 1,
-              let id = state.id, ConversationManager.validPairingID(id) else { return nil }
-        return (id, state.version)
+                                                                     empty: PhoneRelayStateDocument()), state.v == 1 else { return .unusable }
+        return .usable(id: state.id.flatMap { ConversationManager.validPairingID($0) ? $0 : nil }, version: state.version)
+    }
+
+    /// The relay state's identity and version; nil when it is unusable or
+    /// has no well-formed identity yet (then nothing recorded counts).
+    static func relayState(directory: URL = StoragePaths.dataRoot) -> (id: String, version: Int64)? {
+        guard case .usable(let id?, let version) = relayStateReading(directory: directory) else { return nil }
+        return (id, version)
     }
 
     /// The production canonical form (the service's endpoint conversion).
@@ -144,7 +171,7 @@ enum PhoneLinkConfirmations {
             guard let document = try? JSONDecoder().decode(Document.self, from: data), document.v == 1,
                   document.entries.allSatisfy({ ConversationManager.validPairingID($0.id) && ConversationManager.validPairingID($0.relays)
                       && ConversationManager.validPairingID($0.state) }),
-                  (document.lost ?? []).allSatisfy({ ConversationManager.validPairingID($0.id) }),
+                  (document.lost ?? []).allSatisfy({ ConversationManager.validPairingID($0.device) }),
                   Set(document.entries.map(\.id)).count == document.entries.count else { return .notKnown }
             return .value(Record(entries: document.entries, lost: document.lost ?? []))
         }
@@ -188,14 +215,15 @@ enum PhoneLinkLosses {
 
     private static func key(_ directory: URL) -> String { directory.standardizedFileURL.path }
 
-    static func note(_ ids: [String], wipe: Int64, directory: URL) {
+    static func note(_ devices: [String], wipe: Int64, directory: URL) {
         lock.lock(); defer { lock.unlock() }
         var map = known[key(directory)] ?? [:]
-        for id in ids { map[id] = wipe }
+        for device in devices { map[device] = wipe }
         known[key(directory)] = map
     }
 
-    /// The pairing ids lost in wipe generation `wipe`.
+    /// The device pairings (`PhoneLinkConfirmations.deviceID`) lost in wipe
+    /// generation `wipe`.
     static func lost(directory: URL, wipe: Int64) -> Set<String> {
         lock.lock(); defer { lock.unlock() }
         return Set((known[key(directory)] ?? [:]).filter { $0.value == wipe }.keys)
@@ -367,17 +395,18 @@ enum PhoneLinkRecovery {
         }
         let recovered = Set(state.devices.map(id))
         let digest = PhoneLinkConfirmations.relayDigest(relays, canonical: canonical)
+        // The relay state as the service reads it, whether or not anything
+        // was recorded yet: one it cannot use means no session can confirm a
+        // phone now (not known, rather than "awaiting a session").
+        guard case .usable(let relayID, let relayVersion) = PhoneLinkConfirmations.relayStateReading(directory: directory) else { return nil }
         let evidence: Set<String>, lost: Set<String>
         switch PhoneLinkConfirmations.read(directory: directory) {
         case .absent: evidence = []; lost = []
         case .value(let record):
             // Evidence counts only under the relay state it was seen under:
             // its identity and version, readable now.
-            if record.entries.isEmpty { evidence = [] } else {
-                guard let relayState = PhoneLinkConfirmations.relayState(directory: directory) else { return nil }
-                evidence = Set(record.entries.filter { $0.relays == digest && $0.version == relayState.version && $0.state == relayState.id }.map(\.id))
-            }
-            lost = Set(record.lost.filter { $0.wipe == state.wipe }.map(\.id))
+            evidence = Set(record.entries.filter { relayID != nil && $0.state == relayID && $0.relays == digest && $0.version == relayVersion }.map(\.id))
+            lost = Set(record.lost.filter { $0.wipe == state.wipe }.map(\.device))
         case .notKnown: return nil
         }
         let knownLost = PhoneLinkLosses.lost(directory: directory, wipe: state.wipe)
@@ -388,8 +417,8 @@ enum PhoneLinkRecovery {
         if case .absent = HostFiles.read(directory.appendingPathComponent(LinkFile.receipts.rawValue)) { receiptsPresent = false }
         var confirmed: Set<String> = [], gaps: Set<String> = []
         for device in state.devices {
-            let key = device.key.hex.lowercased(), pairing = id(device)
-            if !receiptsPresent || !state.covered.contains(key) || lost.contains(pairing) || knownLost.contains(pairing) { gaps.insert(pairing) }
+            let key = device.key.hex.lowercased(), pairing = id(device), deviceKey = PhoneLinkConfirmations.deviceID(device)
+            if !receiptsPresent || !state.covered.contains(key) || lost.contains(deviceKey) || knownLost.contains(deviceKey) { gaps.insert(pairing) }
             else if evidence.contains(pairing), !state.relaysOwed.contains(key) { confirmed.insert(pairing) }
         }
         return Countable(recovered: recovered, confirmed: confirmed, gaps: gaps)

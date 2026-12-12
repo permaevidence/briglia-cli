@@ -1664,7 +1664,16 @@ final class PhoneLinkService: ChatChannel {
         let nobody = LinkSecretKey.generate(entropy: &entropy).publicKey
         func recovered() -> AssistantLink {
             var link = AssistantLink(assistant: nobody, storage: PhoneLinkStorage(disk: disk))
+            var receiptsAbsent = false
+            if case .absent = disk.read(LinkFile.receipts.rawValue) { receiptsAbsent = true }
             let lookups = link.beginRecovery()
+            // (0.2.80, C.0) Phones without their receipts document lose the
+            // continuity of their numbering: recorded, best effort, before
+            // this recovery writes an empty one (the wipe that follows
+            // restarts the numbering anyway when it is taken).
+            if receiptsAbsent, link.currentPhase == .recovering, !link.devices.isEmpty {
+                _ = recordLostContinuity(link.devices, wipe: link.wipeGeneration, removingEvidence: [], directory: disk.directory)
+            }
             _ = link.finishRecovery(lookups.map { ($0.receipt, LookupResult.unreadable) }, now: now, entropy: &entropy)
             return link
         }
@@ -3096,8 +3105,11 @@ final class PhoneLinkService: ChatChannel {
             ConversationManager.pairingID(assistant: assistant, phone: d.key, generation: d.pairingGeneration, pairedAt: d.pairedAt, resetEpoch: epoch)
         }
         let entry = PhoneLinkConfirmations.Entry(id: id(device), relays: config.digest, version: config.version, state: config.identity)
-        guard !PhoneLinkLosses.lost(directory: disk.directory, wipe: link.wipeGeneration).contains(entry.id) else { return }
+        // A loss is the device pairing's, whatever key or epoch it was found under.
+        let deviceKey = PhoneLinkConfirmations.deviceID(device)
+        guard !PhoneLinkLosses.lost(directory: disk.directory, wipe: link.wipeGeneration).contains(deviceKey) else { return }
         let current = Set(link.devices.map(id))
+        let currentDevices = Set(link.devices.map(PhoneLinkConfirmations.deviceID))
         guard current.contains(entry.id) else { return }
         // The record as it is now (never a guess: one that cannot be read
         // is not replaced, so no other phone's entry or loss is dropped).
@@ -3106,11 +3118,11 @@ final class PhoneLinkService: ChatChannel {
         case .absent: break
         case .notKnown: return
         case .value(let stored):
-            if stored.lost.contains(where: { $0.id == entry.id && $0.wipe == link.wipeGeneration }) { return }
+            if stored.lost.contains(where: { $0.device == deviceKey && $0.wipe == link.wipeGeneration }) { return }
             if stored.entries.contains(entry) { return }
             record.entries = stored.entries.filter { current.contains($0.id) && $0.id != entry.id }
             // A loss matters in its own wipe generation only.
-            record.lost = stored.lost.filter { current.contains($0.id) && $0.wipe == link.wipeGeneration }
+            record.lost = stored.lost.filter { currentDevices.contains($0.device) && $0.wipe == link.wipeGeneration }
         }
         record.entries.append(entry)
         if PhoneLinkConfirmations.write(record, directory: disk.directory) == .notWritten { confirmationWriteFailures += 1 }
@@ -3126,30 +3138,42 @@ final class PhoneLinkService: ChatChannel {
     /// once the record reads with the losses; false when it could not be
     /// written (the caller leaves the receipts document absent).
     private func noteLostContinuity(_ link: AssistantLink, key: LinkSecretKey) -> Bool {
+        // Their evidence under the key read now goes too (evidence under
+        // another key never counts against a recorded loss either).
         let epoch = PhoneLinkEpoch.read(directory: disk.directory)
-        let ids = link.devices.map {
+        let ids = Set(link.devices.map {
             ConversationManager.pairingID(assistant: key.publicKey.hex, phone: $0.key, generation: $0.pairingGeneration, pairedAt: $0.pairedAt, resetEpoch: epoch)
-        }
-        PhoneLinkLosses.note(ids, wipe: link.wipeGeneration, directory: disk.directory)
-        // Every pairing listed now is in `ids`, so a record that cannot be
-        // read is replaced by one holding these losses alone: nothing that
-        // still matters is dropped.
+        })
+        let recorded = Self.recordLostContinuity(link.devices, wipe: link.wipeGeneration, removingEvidence: ids, directory: disk.directory)
+        if !recorded { confirmationWriteFailures += 1 }
+        return recorded
+    }
+
+    /// (0.2.80, C.0) The continuity loss of `devices` in wipe generation
+    /// `wipe`, by device pairing (whatever key or reset epoch they are read
+    /// under: a restore can briefly carry another key), known to this
+    /// process from now on and written to the record. True once the record
+    /// reads with the losses. Also the file-only wipe's, best effort.
+    static func recordLostContinuity(_ devices: [LinkDevice], wipe: Int64, removingEvidence ids: Set<String>, directory: URL) -> Bool {
+        let lost = devices.map(PhoneLinkConfirmations.deviceID)
+        PhoneLinkLosses.note(lost, wipe: wipe, directory: directory)
+        // Every pairing listed now is among them, so a record that cannot
+        // be read is replaced by one holding these losses alone: nothing
+        // that still matters is dropped.
         var record = PhoneLinkConfirmations.Record()
-        if case .value(let stored) = PhoneLinkConfirmations.read(directory: disk.directory) { record = stored }
+        if case .value(let stored) = PhoneLinkConfirmations.read(directory: directory) { record = stored }
         record.entries.removeAll { ids.contains($0.id) }
-        record.lost.removeAll { $0.wipe != link.wipeGeneration }
-        for id in ids where !record.lost.contains(where: { $0.id == id && $0.wipe == link.wipeGeneration }) {
-            record.lost.append(PhoneLinkConfirmations.Lost(id: id, wipe: link.wipeGeneration))
+        record.lost.removeAll { $0.wipe != wipe }
+        for device in lost where !record.lost.contains(where: { $0.device == device && $0.wipe == wipe }) {
+            record.lost.append(PhoneLinkConfirmations.Lost(device: device, wipe: wipe))
         }
-        switch PhoneLinkConfirmations.write(record, directory: disk.directory) {
+        switch PhoneLinkConfirmations.write(record, directory: directory) {
         case .written:
             return true
         case .notDurable:
-            guard case .value(let readBack) = PhoneLinkConfirmations.read(directory: disk.directory) else { return false }
-            return ids.allSatisfy { id in readBack.lost.contains { $0.id == id && $0.wipe == link.wipeGeneration } }
-                && !readBack.entries.contains { ids.contains($0.id) }
+            guard case .value(let readBack) = PhoneLinkConfirmations.read(directory: directory) else { return false }
+            return lost.allSatisfy { device in readBack.lost.contains { $0.device == device && $0.wipe == wipe } }
         case .notWritten:
-            confirmationWriteFailures += 1
             return false
         }
     }
@@ -3161,6 +3185,9 @@ final class PhoneLinkService: ChatChannel {
     /// its identity if it has none (written first; nil if that fails).
     private func relayConfiguration(assigning: Bool) -> RelayConfiguration? {
         guard let saved = relayAddresses(), var state = delivery.relayState else { return nil }
+        // An identity the confirmation record would refuse is no identity:
+        // replaced when assigning, never written into the record.
+        if let existing = state.id, !ConversationManager.validPairingID(existing) { state.id = nil }
         if state.id == nil {
             guard assigning else { return nil }
             var generator = SystemRandomNumberGenerator()

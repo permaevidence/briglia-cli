@@ -449,8 +449,10 @@ extension SIWCSelftest {
         let failedStart = await flow.start(mode: .paste)
         PrivateStorage.failPostRenameBarrierForTesting = nil
         let left = ((try? SIWCHost.readReservations(.live))?.reservations ?? []).map(\.attemptId)
-        c.check("AI18b: a start whose reservation write fails after the rename: the injection ran, the start failed, its marker and reservation are gone, the unrelated reservation survives",
-                once.fired && failedStart.state == "failed" && (try? store.readTokens())?.pendingLogin == nil && left == [unrelated]
+        var markerAfterFailedStart: String?? = .none
+        do { let pendingNow = try store.readTokens()?.pendingLogin; markerAfterFailedStart = .some(pendingNow) } catch {}
+        c.check("AI18b: a start whose reservation write fails after the rename: the injection ran, the start failed, its marker (read successfully) and reservation are gone, the unrelated reservation survives",
+                once.fired && failedStart.state == "failed" && markerAfterFailedStart == .some(nil) && left == [unrelated]
                     && SIWCActivity.shared.ownedAttemptIds().isEmpty, "\(failedStart) \(left)")
         try? SIWCHost.release(.live, attemptId: unrelated)
         // AI18c: a publication whose token write fails after the rename
@@ -540,19 +542,29 @@ extension SIWCSelftest {
             _ = await flow.cancel()
             flow.commitActivation = flowFixture(owner, fake: fake, sub: "sub-menu-ai").commitActivation
             let a4 = await flow.start(mode: .paste)
+            final class StartBox: @unchecked Sendable { var status: SIWCFlow.Status? }
+            let between = StartBox()
             MenuWorkflow.afterPerformForTesting = { action in
                 guard action == "siwc_paste" else { return }
                 if refusedStart { setenv("BRIGLIA_CHATGPT_ROUTE", "legacy", 1) }
-                _ = await flow.start(mode: .paste)
+                between.status = await flow.start(mode: .paste)
                 unsetenv("BRIGLIA_CHATGPT_ROUTE")
             }
             let late = await wf.handle(["action": "siwc_paste", "text": callbackURL(a4).replacingOccurrences(of: "code=CODE-1", with: "error=access_denied")])
             MenuWorkflow.afterPerformForTesting = nil
-            let card = ((late?["status"] as? [String: Any])?["chatgpt"] as? [String: Any]).flatMap { $0["siwc"] as? [String: Any] }
-            c.check("AI16e: \(refusedStart ? "a refused start" : "B started") after A's refused paste finished and before the response: the payload carries A's refusal (not ok) beside the card",
+            let cardFlow = ((late?["status"] as? [String: Any])?["chatgpt"] as? [String: Any]).flatMap { $0["siwc"] as? [String: Any] }
+                .flatMap { $0["flow"] as? [String: Any] }
+            // The intervening start did what it was meant to, and the card
+            // shows that, not A: B waiting (its own pending), or the refusal.
+            let interleaved: Bool = {
+                guard let started = between.status else { return false }
+                if refusedStart { return started.state == "failed" && cardFlow?["state"] as? String == "failed" && cardFlow?["pending"] as? String != a4.pending }
+                return started.state == "waiting" && started.pending != nil && started.pending != a4.pending && cardFlow?["pending"] as? String == started.pending
+            }()
+            c.check("AI16e: \(refusedStart ? "a refused start" : "B started") after A's refused paste finished and before the response: the payload carries A's refusal (not ok); the card shows \(refusedStart ? "the refused start" : "B")",
                     outcome(late)["message"] as? String == SIWCFlow.cancelledInBrowser && outcome(late)["ok"] as? Bool == false
-                        && outcome(late)["pending"] as? String == a4.pending && card != nil,
-                    "\(String(describing: late?["siwc_outcome"]))")
+                        && outcome(late)["pending"] as? String == a4.pending && interleaved,
+                    "\(String(describing: late?["siwc_outcome"])) between \(String(describing: between.status?.state)) card \(String(describing: cardFlow))")
         }
         // AI16f: another page request completes while A's response is held
         // (after A's paste finished, before A's response is built): A's
@@ -561,15 +573,18 @@ extension SIWCSelftest {
         let a5 = await flow.start(mode: .paste)
         final class ReplyBox: @unchecked Sendable { var reply: [String: Any]? }
         let other = ReplyBox()
+        final class Asked: @unchecked Sendable { var done = false }
+        let asked = Asked()
         MenuWorkflow.afterPerformForTesting = { action in
-            guard action == "siwc_paste", other.reply == nil else { return }
-            other.reply = await wf.handle(["action": "siwc_cancel"]) ?? [:]
+            guard action == "siwc_paste", !asked.done else { return }
+            asked.done = true
+            other.reply = await wf.handle(["action": "siwc_cancel"])
         }
         let own = await wf.handle(["action": "siwc_paste", "text": callbackURL(a5).replacingOccurrences(of: "code=CODE-1", with: "error=access_denied")])
         MenuWorkflow.afterPerformForTesting = nil
         c.check("AI16f: another page request completed while A's response was held: A's response carries A's own outcome (its refusal); the other response carries none",
                 outcome(own)["pending"] as? String == a5.pending && outcome(own)["ok"] as? Bool == false
-                    && other.reply != nil && other.reply?["siwc_outcome"] == nil,
+                    && other.reply?["ok"] as? Bool == true && other.reply?["siwc_outcome"] == nil,
                 "own \(String(describing: own?["siwc_outcome"])) other \(String(describing: other.reply?["siwc_outcome"]))")
         _ = await flow.cancel()
         // With the card still showing A, the answer is as before (no message
@@ -581,6 +596,17 @@ extension SIWCSelftest {
                 same?["ok"] as? Bool == true && same?["message"] == nil && outcome(same)["pending"] as? String == a3.pending
                     && ((same?["status"] as? [String: Any]).flatMap { ($0["chatgpt"] as? [String: Any])?["siwc"] as? [String: Any] }
                         .flatMap { $0["flow"] as? [String: Any] })?["pending"] as? String == a3.pending, "\(String(describing: same))")
+        // AI16h: a paste from a stale page after the attempt ended and a new
+        // start was refused: the unnamed paste's reply as before, and no
+        // outcome attached (no final names an attempt).
+        _ = await flow.cancel()
+        setenv("BRIGLIA_CHATGPT_ROUTE", "legacy", 1)
+        let refusedNew = await flow.start(mode: .paste)
+        unsetenv("BRIGLIA_CHATGPT_ROUTE")
+        let stale = await wf.handle(["action": "siwc_paste", "text": callbackURL(a3).replacingOccurrences(of: "code=CODE-1", with: "error=access_denied")])
+        c.check("AI16h: a paste after the attempt ended and a new start was refused (no attempt id): answered as before, no outcome attached",
+                refusedNew.state == "failed" && (refusedNew.pending ?? "").isEmpty && stale != nil && stale?["siwc_outcome"] == nil,
+                "start \(refusedNew.state) \(String(describing: refusedNew.pending)) reply \(String(describing: stale))")
         flow.resetForTests()
 
         // AI20: the terminal's local owner joins the cleanup.
@@ -1028,10 +1054,15 @@ extension SIWCSelftest {
             let event = child.stderrJSON(within: 30) { $0["event"] as? String == "siwc_authorize" }
             kill(child.pid, SIGTERM)
             let done = child.finish()
-            let final = answers(done.output).first
-            c.check("AI15b(e): a child with a working stderr pipe gets the authorize event on it; a signal → the cancelled final with the same pending",
-                    event?["pending"] != nil && final?["state"] as? String == "cancelled" && final?["pending"] as? String == event?["pending"] as? String
-                        && done.status == 0 && signInClean(), "\(String(describing: event)) \(done.output)")
+            // The complete streams: exactly one authorize event, exactly one
+            // final answer, the same nonempty pending.
+            let authorizeEvents = child.stderrText.split(separator: "\n").compactMap { (try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [String: Any] }
+                .filter { $0["event"] as? String == "siwc_authorize" }
+            let finals = answers(done.output)
+            let pendingE = event?["pending"] as? String ?? ""
+            c.check("AI15b(e): a child with a working stderr pipe gets exactly one authorize event on it; a signal → exactly one final, cancelled, with the same nonempty pending",
+                    !pendingE.isEmpty && authorizeEvents.count == 1 && finals.count == 1 && finals.first?["state"] as? String == "cancelled"
+                        && finals.first?["pending"] as? String == pendingE && done.status == 0 && signInClean(), "\(child.stderrText) \(done.output)")
         } else { c.check("AI15b(e): child", false) }
 
         // AI22e: a barrier after the authorize event → the cancelled final, exit 75.
