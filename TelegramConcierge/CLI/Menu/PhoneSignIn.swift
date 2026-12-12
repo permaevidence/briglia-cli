@@ -299,13 +299,15 @@ struct PhoneSignIn {
         guard validity.isValid else { return .refused("revoked") }
         guard flow.isWaiting, flow.status.pending == attempt else { return .refused("stale") }
         Self.finishingByRequest = attempt
-        _ = await flow.paste(address, authority: Self.checkpoint(validity))
+        // (0.2.80) The result of the attempt this paste acted on (checked
+        // above, with no suspension in between), never a later attempt's.
+        let result = await flow.pasteResult(address, authority: Self.checkpoint(validity))
         if Self.finishingByRequest == attempt { Self.finishingByRequest = nil }
         // An address the flow refused (another attempt's, malformed, …):
         // the sign-in still waits.
-        if flow.isWaiting, flow.status.pending == attempt { return .refused("bad_address") }
+        if result.status.state == "waiting" { return .refused("bad_address") }
         guard validity.isValid else { return .refused("revoked") }
-        let final = flow.status
+        let final = result.status
         let code = Self.code(final)
         let ok = ["applied", "pending", "saved"].contains(code)
         var members: [LinkJSON.Member] = [.init("attempt", .string(attempt)), .init("state", .string(final.state))]
@@ -331,10 +333,22 @@ struct PhoneSignIn {
         guard ["waiting", "finishing"].contains(flow.status.state), flow.status.pending == attempt else { return .refused("stale") }
         // (Its own result says so: no end notice as well.)
         Self.finishingByRequest = attempt
-        let final = await flow.cancel()
+        // (0.2.80) This attempt exactly, by its id (checked above with no
+        // suspension in between).
+        let answer = await flow.cancelAttempt(attempt)
         if Self.finishingByRequest == attempt { Self.finishingByRequest = nil }
-        return PhoneProviderResult(ok: true, code: final.outcome == "saved" ? "saved" : "cancelled",
-                                   state: .object([.init("attempt", .string(attempt)), .init("state", .string(final.state))]))
+        guard case .answer(let final) = answer else { return .refused("stale") }
+        let members: [LinkJSON.Member] = [.init("attempt", .string(attempt)), .init("state", .string(final.state))]
+        // (0.2.80) A cancellation that won answers as before (a login saved
+        // without switching says so). One that lost, while the attempt was
+        // finishing, to another result (an exchange that failed, an
+        // activation already decided) reports that result as `finish` does.
+        if final.state == "cancelled" {
+            return PhoneProviderResult(ok: true, code: final.outcome == "saved" ? "saved" : "cancelled", state: .object(members))
+        }
+        let code = Self.code(final)
+        return PhoneProviderResult(ok: ["applied", "pending", "saved"].contains(code), code: code,
+                                   status: code == "applied" || code == "pending" ? code : nil, state: .object(members))
     }
 
     // MARK: siwc use, logout (the official route)

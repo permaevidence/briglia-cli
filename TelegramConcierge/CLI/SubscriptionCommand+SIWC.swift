@@ -19,19 +19,32 @@ enum SIWCTerminal {
         var paste: (String) async -> [String: Any]
         var status: () async -> [String: Any]
         var cancel: (_ failed: Bool) async -> [String: Any]
+        /// (0.2.80) The final answer to report for the attempt `pending`:
+        /// this process's own attempt only once its cleanup has completed
+        /// (a final status is visible while cleanup runs, and this process
+        /// exits after reporting); a daemon's answer as it came.
+        var settle: (_ pending: String?, _ reported: [String: Any]) async -> [String: Any] = { _, reported in reported }
     }
 
     @MainActor
-    static var local: Owner {
-        Owner(start: { await SIWCFlow.shared.start(mode: $0).json },
+    static var local: Owner { localOwner(.shared) }
+
+    @MainActor
+    static func localOwner(_ flow: SIWCFlow) -> Owner {
+        Owner(start: { await flow.start(mode: $0).json },
               paste: { text in
-                  var r = SIWCFlow.shared.status.json
-                  r["reply"] = await SIWCFlow.shared.paste(text)
-                  r.merge(SIWCFlow.shared.status.json) { $1 }
+                  // The status of the attempt the paste acted on (0.2.80).
+                  let result = await flow.pasteResult(text)
+                  var r = result.status.json
+                  r["reply"] = result.reply
                   return r
               },
-              status: { SIWCFlow.shared.status.json },
-              cancel: { await SIWCFlow.shared.cancel(browserFailed: $0).json })
+              status: { flow.status.json },
+              cancel: { await flow.cancel(browserFailed: $0).json },
+              settle: { pending, reported in
+                  guard let pending else { return reported }
+                  return await flow.waitForEnd(pending: pending).json
+              })
     }
 
     static var remote: Owner {
@@ -79,39 +92,86 @@ enum SIWCTerminal {
         case .noOwner, .lost: owner = local
         }
         let ssh = ProcessInfo.processInfo.environment["SSH_CONNECTION"] != nil || ProcessInfo.processInfo.environment["SSH_TTY"] != nil
-        let started = await owner.start(ssh ? .paste : .browser)
+        return await runLogin(owner: owner, mode: ssh ? .paste : .browser)
+    }
+
+    /// The sign-in from its start to its settled answer. (0.2.80) Ctrl-C is
+    /// armed before the start (the source registered, A.4's latch): an
+    /// interrupt while the start runs, or right after the link is printed,
+    /// cancels exactly the attempt it returned and joins its cleanup.
+    /// SIGINT's disposition is restored afterwards. `lines`/`report`:
+    /// selftest seams (stdin and the printed report otherwise).
+    @MainActor
+    static func runLogin(owner: Owner, mode: SIWCFlow.Mode, lines: (() -> String?)? = nil,
+                         report reporter: (([String: Any]) -> Int32)? = nil) async -> Int32 {
+        let latch = WaitSignalLatch()
+        signal(SIGINT, SIG_IGN)
+        let interrupt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
+        interrupt.setEventHandler { MainActor.assumeIsolated { latch.signalled = true } }
+        await withCheckedContinuation { (registered: CheckedContinuation<Void, Never>) in
+            interrupt.setRegistrationHandler { registered.resume() }
+            interrupt.resume()
+        }
+        defer { interrupt.cancel(); signal(SIGINT, SIG_DFL) }
+        let started = await owner.start(mode)
         guard started["state"] as? String == "waiting", let url = started["url"] as? String else {
             print("✖ " + (started["message"] as? String ?? "ChatGPT sign-in could not start.")); return 1
         }
         print("Sign in to ChatGPT (\(SIWCSurface.label)). Open this link in a browser:\n\n  \(url)\n")
         print("If the browser is on this computer, Briglia finishes on its own. If it is on another device, after you approve copy the address the browser ends on (a page that can't load) and paste it here. \(SIWCFlow.pasteHint)")
         print("Type `failed` if ChatGPT shows an error, `cancel` to stop. The link expires in 10 minutes.")
-        // Ctrl-C cancels the attempt (its pending marker and reservation).
-        signal(SIGINT, SIG_IGN)
-        let interrupt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
-        var interrupted = false
-        interrupt.setEventHandler { interrupted = true }
-        interrupt.resume()
-        defer { interrupt.cancel(); signal(SIGINT, SIG_DFL) }
-        let reader = LineReader()
-        reader.start()
+        let take: () -> String?
+        if let lines { take = lines } else {
+            let reader = LineReader()
+            reader.start()
+            take = { reader.take() }
+        }
+        return await waitLoop(owner: owner, pending: started["pending"] as? String,
+                              take: take, interrupted: { latch.signalled }, report: reporter ?? { report($0) })
+    }
+
+    /// The wait for the attempt `pending` (its owner's final answer), with
+    /// pastes and `cancel` / `failed` read from `take`. (0.2.80) A paste
+    /// rejected while the attempt is finishing or cancelling does not end
+    /// the command; the final answer is reported once settled (`Owner.settle`).
+    @MainActor
+    static func waitLoop(owner: Owner, pending: String?, take: () -> String?, interrupted: () -> Bool,
+                         report: ([String: Any]) -> Int32, pollNanos: UInt64 = 300_000_000) async -> Int32 {
+        let live: Set<String> = ["waiting", "finishing", "cancelling"]
+        // Every exit after a successful start reports the settled final:
+        // this process's own attempt only once its cleanup has completed
+        // (an unnamed cancel during that cleanup answers `idle`).
+        func cancelled(_ failed: Bool) async -> Int32 {
+            let r = await owner.cancel(failed)
+            let settled = await owner.settle(pending, r)
+            // The cancel (or `failed`) that won prints its message, as before,
+            // and exits 1. One that lost to another final (a sign-in that had
+            // already succeeded, an expiry, a failure) reports that final
+            // through `report` itself, whose predicate decides the exit
+            // status (it tells done/saved from cancelled/saved).
+            let won = settled["state"] as? String == "cancelled"
+                || (failed && settled["outcome"] as? String == "browser_failed")
+                || !["done", "failed"].contains(settled["state"] as? String ?? "")
+            if !won { return report(settled) }
+            print(settled["message"] as? String ?? r["message"] as? String ?? "Cancelled.")
+            return 1
+        }
         while true {
-            if interrupted { let r = await owner.cancel(false); print(r["message"] as? String ?? "Cancelled."); return 1 }
-            if let line = reader.take() {
+            if interrupted() { return await cancelled(false) }
+            if let line = take() {
                 let word = line.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                if word == "cancel" || word == "failed" {
-                    let r = await owner.cancel(word == "failed"); print(r["message"] as? String ?? "Cancelled."); return 1
-                }
+                if word == "cancel" || word == "failed" { return await cancelled(word == "failed") }
                 if !word.isEmpty {
                     let r = await owner.paste(line)
-                    if r["state"] as? String == "waiting" { print(r["reply"] as? String ?? CallbackPaste.Rejection.notSignInAddress.rawValue); continue }
-                    return report(r)
+                    let state = r["state"] as? String ?? "failed"
+                    if state == "waiting" { print(r["reply"] as? String ?? CallbackPaste.Rejection.notSignInAddress.rawValue); continue }
+                    if live.contains(state) { continue }
+                    return report(await owner.settle(pending, r))
                 }
             }
             let s = await owner.status()
-            let state = s["state"] as? String ?? "failed"
-            if state != "waiting" && state != "finishing" { return report(s) }
-            try? await Task.sleep(nanoseconds: 300_000_000)
+            if !live.contains(s["state"] as? String ?? "failed") { return report(await owner.settle(pending, s)) }
+            try? await Task.sleep(nanoseconds: pollNanos)
         }
     }
 

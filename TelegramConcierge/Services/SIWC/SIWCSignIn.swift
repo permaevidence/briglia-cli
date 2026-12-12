@@ -64,7 +64,16 @@ struct SIWCSignIn {
             SIWCActivity.shared.register(attempt, signIn: self)
             return attempt
         } catch {
-            try? await store.cancelPending(pending)
+            // (0.2.80) Exactly this start's marker and reservation (the
+            // reservations file may have been written before the error),
+            // in a task that inherits no cancellation: a cancelled start
+            // must not leave them behind. Releasing a reservation that was
+            // never written is harmless.
+            let store = self.store, paths = hostPaths
+            await Task {
+                try? await store.cancelPending(pending)
+                try? SIWCHost.release(paths, attemptId: id)
+            }.value
             throw error
         }
     }

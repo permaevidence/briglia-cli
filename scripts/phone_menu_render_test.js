@@ -91,7 +91,10 @@ async function session(state) {
 
 // The running Briglia's own switch state (PHONE_MENU_DEFAULT_ON_PLAN §3.3).
 const ON = { on: true, source: 'default' };
-const PHONES = [{ id: '0a0b0c0d', name: 'iPhone di Matteo', paired_at: 1800000000 }, { id: '11223344', name: 'iPad', paired_at: 1800000100 }];
+// (0.2.80) Each row carries its opaque pairing id: the confirmation, the
+// buttons' ids and the removal request use it, never the short id.
+const PHONES = [{ id: '0a0b0c0d', pairing: '5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e', name: 'iPhone di Matteo', paired_at: 1800000000 },
+  { id: '11223344', pairing: 'a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7', name: 'iPad', paired_at: 1800000100 }];
 const words = {
   en: { stopped: 'Briglia is not running', pair: 'Pair a phone', another: 'Pair another phone', fresh: 'This phone starts a new chat', erase: 'Remove and erase', lost: 'lost phone', stays: 'stays readable', reset: 'Every phone is removed', paired: 'Paired: iPhone di Matteo', owed: 'will be told to erase its chat', never: 'will erase its chat', kept: '30 days', after: 'will not be told after the reset' },
   it: { stopped: 'non è in funzione', pair: 'Abbina un telefono', another: 'Abbina un altro telefono', fresh: 'inizia una chat nuova', erase: 'Rimuovi e cancella', lost: 'smarrito', stays: 'resta leggibile', reset: 'Tutti i telefoni vengono rimossi', paired: 'Abbinato: iPhone di Matteo', owed: 'verrà detto di cancellare la chat', never: 'cancellerà la sua chat', kept: '30 giorni', after: 'non verrà più detto di farlo' },
@@ -133,14 +136,14 @@ const words = {
       const s = await session(state);
       const listed = s.text().includes('iPhone di Matteo') && s.text().includes('iPad') && s.text().includes('0a0b0c0d') && s.text().includes(w.another) && s.text().includes(w.owed)
         && !s.text().includes(w.never) && s.text().includes(w.kept);
-      await s.click('phone-erase-0a0b0c0d');
+      await s.click('phone-erase-5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e');
       const asked = s.text().includes(w.lost) && s.text().includes(w.kept) && !state.posts.length;
-      await s.click('phone-confirm-0a0b0c0d');
-      const erased = state.posts.some(p => p.action === 'phone_remove' && p.id === '0a0b0c0d' && p.erase === true);
-      await s.click('phone-remove-11223344');
+      await s.click('phone-confirm-5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e');
+      const erased = state.posts.some(p => p.action === 'phone_remove' && p.pairing === '5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e' && p.erase === true);
+      await s.click('phone-remove-a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7');
       const askedPlain = s.text().includes(w.stays);
-      await s.click('phone-confirm-11223344');
-      const removed = state.posts.some(p => p.action === 'phone_remove' && p.id === '11223344' && p.erase === false);
+      await s.click('phone-confirm-a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7');
+      const removed = state.posts.some(p => p.action === 'phone_remove' && p.pairing === 'a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7' && p.erase === false);
       check(`${lang}: two phones — each is listed with its id; “${w.erase}” and Remove each ask first, in their own words, and then send the right form`,
             listed && asked && erased && askedPlain && removed, JSON.stringify({ listed, asked, erased, askedPlain, removed }));
       await s.click('phone-reset');
@@ -161,6 +164,25 @@ const words = {
       const lost = await session({ posts: [], status: () => baseStatus(lang, true, { running: true, switch_running: ON, phones: [], known: true, pairing_open: true, code_untracked: true }), act: () => ({}) });
       check(`${lang}: a code the assistant no longer tracks (it recovered its phone link) — the page says so and does not call the code invalid`,
             lost.text().includes(trackedWords) && !lost.text().includes(validWords) && !lost.el('phone-qr'), lost.text().slice(0, 300));
+    }
+    {
+      // (0.2.80) A reset that did not finish, with a code showing whose news
+      // arrives with the same answer: the reset's instruction stays, the
+      // code's news is shown beside it.
+      const code = { payload: 'briglia://pair?v=1&a=KEY&r=0&s=SECRET&n=Bree&e=1', expires_at: 1, seconds_left: 300, qr: ['1'] };
+      let after = false;
+      const runAgain = lang === 'en' ? 'The reset did not finish (the disk reported a problem). Run it again.'
+                                     : 'L’azzeramento non è finito (il disco ha segnalato un problema). Eseguilo di nuovo.';
+      const state = { posts: [], status: () => baseStatus(lang, true, after
+                        ? { running: true, switch_running: ON, phones: PHONES, known: true, pairing_open: false, code_untracked: true }
+                        : { running: true, switch_running: ON, phones: PHONES, known: true, pairing_open: true, code }),
+                      act: req => { if (req.action === 'phone_reset') { after = true; return { ok: false, message: runAgain }; } return {}; } };
+      const s = await session(state);
+      await s.click('phone-reset');
+      await s.click('phone-reset-confirm-yes');
+      const trackedWords = lang === 'en' ? 'no longer tracked here' : 'non è più seguito qui';
+      check(`${lang}: a reset that did not finish, with the code's news in the same answer — the run-it-again instruction stays visible, and the code's news is shown beside it`,
+            s.text().includes(runAgain) && s.text().includes(trackedWords) && !!s.el('phone-code-news'), s.text().slice(0, 400));
     }
     {
       // Stage S11: the relays in one line, and the user's own relay.
@@ -187,7 +209,7 @@ const words = {
     }
     {
       const s = await session({ posts: [], status: () => baseStatus(lang, true, { running: true, switch_running: ON, phones: PHONES, known: true, pairing_open: false, held: 'restoring' }), act: () => ({}) });
-      const pair = s.el('phone-pair'), remove = s.el('phone-remove-0a0b0c0d'), reset = s.el('phone-reset');
+      const pair = s.el('phone-pair'), remove = s.el('phone-remove-5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e'), reset = s.el('phone-reset');
       check(`${lang}: while Briglia replaces its memory every phone button is off`, !!pair && 'disabled' in pair.attrs && !!remove && 'disabled' in remove.attrs && !!reset && 'disabled' in reset.attrs);
     }
   }

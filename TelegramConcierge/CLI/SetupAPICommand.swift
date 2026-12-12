@@ -51,12 +51,27 @@ struct SetupAPI: AsyncParsableCommand {
         // response to the ORIGINAL stdout at the end, so callers always
         // read exactly one JSON object no matter what the internals print.
         fflush(stdout)
+        // (0.2.80) Descriptor 2 was closed when this process started: the
+        // entry gave it /dev/null (so the saved stdout below can never be
+        // descriptor 2). Wait mode has no progress channel then and cancels
+        // its attempt.
+        if AdaCLI.stderrWasClosedAtStart { SIWCSetupAPI.progressChannelClosedAtStart = true }
         let realStdout = dup(1)
         dup2(2, 1)
         func respond(_ payload: [String: Any], exitCode: Int32 = 0) -> Never {
             fflush(stdout)
+            // (0.2.80) One decision with the session's barrier watcher
+            // (`SessionExitGate`): a forced barrier exit under way ends the
+            // process and nothing is written; otherwise the answer, then the
+            // exit status the gate chooses (75 when the barrier is ending a
+            // registered wait mode, this answer's own otherwise).
+            let gate = SessionExitGate.shared
+            guard gate.beginAnswer() else { while true { Thread.sleep(forTimeInterval: 60) } }
+            if adaCLIVersion.hasSuffix("-dev"), let ms = Double(ProcessInfo.processInfo.environment["BRIGLIA_TEST_ANSWER_PAUSE_MS"] ?? ""), ms > 0 {
+                Thread.sleep(forTimeInterval: ms / 1000)   // dev-only seam: the barrier opening mid-answer
+            }
             SetupAPICore.emit(payload, toFileDescriptor: realStdout)
-            Foundation.exit(exitCode)
+            Foundation.exit(gate.answerWritten(normal: exitCode))
         }
 
         guard extra.isEmpty else {
@@ -87,12 +102,26 @@ struct SetupAPI: AsyncParsableCommand {
                 request = object
             }
             respond(SetupAPICore.migrate(request))
-        case "probe", "apply", "service", "subscription":
+        case "probe", "apply", "service", "subscription", "telegram-remove":
             let data = FileHandle.standardInput.readDataToEndOfFile()
             guard !data.isEmpty,
-                  let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+                  var object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
                 respond(SetupAPICore.transportError(
                     "stdin must carry exactly one JSON request object"), exitCode: 64)
+            }
+            // (0.2.80) The guarded bot removal, a verb of its own: a binary
+            // from before 0.2.80 refuses it before dispatch (unknown verb),
+            // so it can never become an unguarded removal of another bot.
+            // It is the `apply` removal with its guard, prepared and
+            // committed the same way; it takes no request id.
+            let telegramGuard: TelegramRemoveGuard?
+            if verb == "telegram-remove" {
+                do { telegramGuard = try SetupAPICore.telegramRemoveGuard(verbRequest: object) } catch let e as SetupAPICore.APIError {
+                    respond(SetupAPICore.errorResponse(code: e.code, message: e.message))
+                } catch { respond(SetupAPICore.errorResponse(code: "invalid_value", message: "\(error)")) }
+                object = ["telegram": ["remove": true]]
+            } else {
+                telegramGuard = nil
             }
             // The intake stop across processes (Codex stage-3 S3-R14-1):
             // apply and subscription write state a /deleteuserdata wipe
@@ -101,7 +130,7 @@ struct SetupAPI: AsyncParsableCommand {
             // waits (bounded) while the running assistant replaces memory.
             // The migration refusal comes first: a refused request must not
             // touch the roots.
-            if verb == "apply" || verb == "subscription" {
+            if verb == "apply" || verb == "subscription" || verb == "telegram-remove" {
                 if let refusal = SetupAPICore.migrationRefusal() { respond(refusal) }
                 var request = object
                 // The caller's own request id (Mac app plan H11): validated
@@ -138,7 +167,12 @@ struct SetupAPI: AsyncParsableCommand {
                 // replacement lock or lease is held while the human waits.
                 // (A request id was refused above: `subscription` takes none.)
                 if verb == "subscription", let action = object["action"] as? String, SIWCSetupAPI.actions.contains(action) {
-                    respond(await SIWCSetupAPI.perform(object))
+                    let answer = await SIWCSetupAPI.perform(object)
+                    // (0.2.80) An upgrade barrier decided before wait mode
+                    // started anything: no answer; the barrier watcher's
+                    // exit (75) ends this process, as at any barrier.
+                    if answer[SIWCSetupAPI.barrierEndingKey] != nil { while true { try? await Task.sleep(nanoseconds: 60_000_000_000) } }
+                    respond(answer)
                 }
                 // KEYLESS_WEB_AND_LIVE_MENU plan B.6: the request is prepared
                 // here (validation, probes; nothing written) under the shared
@@ -162,10 +196,10 @@ struct SetupAPI: AsyncParsableCommand {
                 case .failed(let why):
                     respond(tagged(SetupAPICore.errorResponse(code: "memory_operation_lock", message: why)))
                 }
-                let isApply = verb == "apply"
+                let isApply = verb == "apply" || verb == "telegram-remove"
                 let (change, prepared) = await SettingsCapture.prepare(origin: "setup-api",
                     label: isApply ? MenuSettings.label(request) : "ChatGPT", acceptPending: acceptPending) {
-                    isApply ? await SetupAPICore.apply(request, ownsLease: true)
+                    isApply ? await SetupAPICore.apply(request, ownsLease: true, telegramGuard: telegramGuard)
                             : await SubscriptionSetup().perform(request, ownsLease: true)
                 }
                 replacementLock?.release()
@@ -288,15 +322,26 @@ enum SetupAPICore {
     }
 
     static func emit(_ payload: [String: Any], toFileDescriptor fd: Int32) {
+        // Every object on stdout names the answering process's own code
+        // (0.2.80, `responder_cdhash`); absent when it cannot be read.
+        var payload = payload
+        if payload["responder_cdhash"] == nil, let cdhash = ResponderIdentity.cdhash { payload["responder_cdhash"] = cdhash }
         let data = (try? JSONSerialization.data(
             withJSONObject: payload, options: [.sortedKeys, .withoutEscapingSlashes]))
-            ?? Data("""
-                {"schema":\(schemaVersion),"ok":false,"error":{"code":"encode_failed",\
-                "message":"response was not JSON-encodable"}}
-                """.utf8)
+            ?? encodeFailedLine()
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
         try? handle.write(contentsOf: data)
         try? handle.write(contentsOf: Data("\n".utf8))
+    }
+
+    /// The literal answer when a reply cannot be encoded; it names the
+    /// answering code too (0.2.80).
+    static func encodeFailedLine() -> Data {
+        let hash = ResponderIdentity.cdhash.map { ",\"responder_cdhash\":\"\($0)\"" } ?? ""
+        return Data("""
+            {"schema":\(schemaVersion),"ok":false,"error":{"code":"encode_failed",\
+            "message":"response was not JSON-encodable"}\(hash)}
+            """.utf8)
     }
 
     private static func nonEmptyString(_ value: Any?) -> String? {
@@ -817,10 +862,19 @@ enum SetupAPICore {
     /// contract): its operation id, saved in the same batch as the bot and
     /// the chat. Nothing in the request itself can set it.
     static func apply(_ request: [String: Any], ownsLease: Bool = false, checkpoint generationCheckpoint: () throws -> Void = {},
-                      pairingReceipt: String? = nil) async -> [String: Any] {
+                      pairingReceipt: String? = nil, telegramGuard: TelegramRemoveGuard? = nil) async -> [String: Any] {
         if let refusal = migrationRefusal() { return refusal }
         if Task.isCancelled && !OpenRouterPinMap.broken(32) {
             var payload = errorResponse(code: "cancelled", message: "cancelled before anything was saved")
+            payload["applied"] = [String]()
+            return payload
+        }
+        // (0.2.80) The bot removal's guards belong to `setup-api
+        // telegram-remove` (an older binary refuses that verb). In `apply`,
+        // at either level, they are refused before any section is touched.
+        if telegramGuard == nil, request["expect_masked_token"] != nil || request["keep_a_way"] != nil
+            || (request["telegram"] as? [String: Any]).map({ $0["expect_masked_token"] != nil || $0["keep_a_way"] != nil }) == true {
+            var payload = errorResponse(code: "invalid_value", message: "expect_masked_token and keep_a_way go with setup-api telegram-remove, not apply")
             payload["applied"] = [String]()
             return payload
         }
@@ -893,7 +947,7 @@ enum SetupAPICore {
                 applied.append("assistant")
             }
             if let section = request["telegram"] as? [String: Any] {
-                try applyTelegram(section, pairingReceipt: pairingReceipt)
+                try applyTelegram(section, pairingReceipt: pairingReceipt, guardValue: telegramGuard)
                 applied.append("telegram")
             }
             if let section = request["email_calendar"] as? [String: Any] {
@@ -1583,13 +1637,29 @@ enum SetupAPICore {
         return saveFailed(error)
     }
 
-    private static func applyTelegram(_ section: [String: Any], pairingReceipt: String? = nil) throws {
+    private static func applyTelegram(_ section: [String: Any], pairingReceipt: String? = nil, guardValue: TelegramRemoveGuard? = nil) throws {
+        // (0.2.80) The guarded removal is the `telegram-remove` verb (an
+        // older binary refuses it); here the guard fields are refused, so
+        // the unguarded form is never used by mistake.
+        if section["expect_masked_token"] != nil || section["keep_a_way"] != nil {
+            throw APIError(code: "invalid_value", message: "expect_masked_token and keep_a_way go with setup-api telegram-remove, not apply")
+        }
         if section["remove"] as? Bool == true {
             // Removing the bot of a running assistant with several assistants
             // set up: its poller keeps the bot until a restart (S2-3 extended
             // to removal, Codex stage-2 R4).
             if IdentityChange.processMode == .assistant, CoordinationMode.multi {
                 throw APIError(code: "use_switchbot", message: "Stop this assistant before removing its Telegram bot. / Ferma questo assistente prima di rimuovere il suo bot Telegram.")
+            }
+            // (0.2.80, `telegram-remove`) The removal's guards. Here only the
+            // displayed mask, for an early `bot_changed`; the remaining way
+            // is decided once, at the settings writer's decision point, on
+            // the store as the change would leave it.
+            if let guardValue {
+                var store: [String: String] = [:]
+                if let token = KeychainHelper.load(key: KeychainHelper.telegramBotTokenKey) { store[KeychainHelper.telegramBotTokenKey] = token }
+                if let refused = guardValue.maskRefusal(store) { throw APIError(code: refused.code, message: refused.message) }
+                SettingsCapture.current?.recordTelegramRemoveGuard(guardValue)
             }
             do {
                 try IdentityChange.apply(kind: .bot, rawValue: nil) {
@@ -1644,6 +1714,30 @@ enum SetupAPICore {
                 try KeychainHelper.saveBatch(batch)
             }
         } catch { throw identityRefused(error) }
+    }
+
+    /// The body of `setup-api telegram-remove`: optional `expect_masked_token`
+    /// (the masked token as `status` shows it) and `keep_a_way` (a JSON
+    /// boolean); nothing else.
+    static func telegramRemoveGuard(verbRequest object: [String: Any]) throws -> TelegramRemoveGuard {
+        let unknown = Set(object.keys).subtracting(["expect_masked_token", "keep_a_way"])
+        guard unknown.isEmpty else {
+            throw APIError(code: "invalid_value", message: "telegram-remove takes only expect_masked_token and keep_a_way (not \(unknown.sorted().joined(separator: ", ")))")
+        }
+        var guardValue = TelegramRemoveGuard()
+        if let raw = object["expect_masked_token"] {
+            guard let text = raw as? String, !text.isEmpty, text.count <= 200 else {
+                throw APIError(code: "invalid_value", message: "expect_masked_token must be the masked token as status shows it")
+            }
+            guardValue.expectMaskedToken = text
+        }
+        if let raw = object["keep_a_way"] {
+            guard BashTools.isJSONBoolean(raw), let flag = raw as? Bool else {
+                throw APIError(code: "invalid_value", message: "keep_a_way must be true or false")
+            }
+            if flag { guardValue.keepAWay = true }
+        }
+        return guardValue
     }
 
     private static func applyEmailCalendar(

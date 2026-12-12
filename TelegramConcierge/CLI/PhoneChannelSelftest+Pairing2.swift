@@ -378,7 +378,8 @@ extension PhoneChannelSelftest {
                 guard generation == seam.current else { throw PageAuthorizer.Superseded() }
             }
             seam.arm()
-            let reply = await menu.handle(["action": action, "id": "0a0b0c0d", "name": "iPhone", "erase": true], generation: 1)
+            let reply = await menu.handle(["action": action, "id": "0a0b0c0d", "pairing": String(repeating: "5e", count: 16), "name": "iPhone", "erase": true],
+                                          generation: 1)
             // (A revocation that was handed to the main actor has run by now.)
             await Task.yield()
             let made = assistant.requests[before...].compactMap { $0["action"] as? String }.filter { $0 != "status" }
@@ -521,11 +522,15 @@ extension PhoneChannelSelftest {
                     && PhoneCommand.untrackedCodeWords.contains("no longer tracked") && PhoneCommand.untrackedCodeWords.contains("may still work")
                     && !PhoneCommand.untrackedCodeWords.contains("no longer valid"))
         assistant.pairingOpen = false
-        let erased = menu.phoneAction("phone_remove", ["id": "0a0b0c0d", "name": "iPhone", "erase": true])
+        let pairing = String(repeating: "5e", count: 16)
+        let erased = menu.phoneAction("phone_remove", ["id": "0a0b0c0d", "pairing": pairing, "name": "iPhone", "erase": true])
         let sent = assistant.requests.last
-        let plain = menu.phoneAction("phone_remove", ["id": "0a0b0c0d", "name": "iPhone"])
-        log.check("ME7 Remove and Remove and erase reach the assistant with the phone's id and the right form, and the page says which of the two happened",
-                  erased?.0 == true && sent?["action"] as? String == "unpair" && sent?["phone"] as? String == "0a0b0c0d" && sent?["erase"] as? Bool == true
+        let plain = menu.phoneAction("phone_remove", ["id": "0a0b0c0d", "pairing": pairing, "name": "iPhone"])
+        // (0.2.80, RG11) By the row's pairing id only: no short id is sent,
+        // so a phone that went is never replaced by another with that id.
+        log.check("ME7 Remove and Remove and erase reach the assistant with the row's pairing id (no short id) and the right form, and the page says which of the two happened",
+                  erased?.0 == true && sent?["action"] as? String == "unpair" && sent?["pairing"] as? String == pairing && sent?["phone"] == nil
+                    && sent?["erase"] as? Bool == true
                     && assistant.requests.last?["erase"] as? Bool == false && plain?.0 == true && erased?.1 != plain?.1 && erased?.1?.contains("iPhone") == true,
                   "\(String(describing: erased)) \(String(describing: plain))")
         _ = await menu.handle(["action": "lang", "lang": "en"])

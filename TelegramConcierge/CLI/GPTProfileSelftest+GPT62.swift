@@ -24,8 +24,8 @@ extension GPTProfileSelftest {
             for id in [model, "openai/" + model, model + "-2026-11-17", "openai/" + model + ":nitro", model.uppercased(), "azure/openai/" + model] {
                 t.check("G matcher accepts \(id)", GPTModelMatcher.isGPT(id))
             }
-            t.check("G \(model) is in the subscription catalog and matched (drift)",
-                    ResponsesAdapter.subscriptionModelChoices.contains { $0.id == model } && GPTModelMatcher.isGPT(model))
+            t.check("G \(model) is known to the subscription catalog (listed or retired, 0.2.80) and matched (drift)",
+                    ResponsesAdapter.subscriptionKnownModels.contains { $0.id == model } && GPTModelMatcher.isGPT(model))
 
             // Route forms, the same table as GPT-6.1 Sol.
             func legacyContext(_ m: String) -> ProviderExecutionContext {

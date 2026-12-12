@@ -37,15 +37,15 @@ SIWC = ["__siwc-selftest", "--only", "gpt-patch"]
 MENU = ["__menu-selftest"]
 CONTROLS = [PROVIDER, TELEGRAM, PIN, GP, SIWC, MENU]
 
-EFFORT_ROW = '        if ["gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra"].contains(where: {\n            model == $0 || model.hasPrefix($0 + "-20")\n        }) {\n            return ["low", "medium", "high", "xhigh", "max"]'
+EFFORT_ROW = '        if ["gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"].contains(where: {\n            model == $0 || model.hasPrefix($0 + "-20")\n        }) {\n            return ["low", "medium", "high", "xhigh", "max"]'
 
 # (id label, failing check prefix, [(file, old, new), ...], selftest args)
 BREAKS = [
-    ("B1 the new-setup default left at GPT-6.1 Sol", "P1d GPT-6.2 Sol is the subscription default and first in the catalog", [(S + "ResponsesAdapter.swift",
+    ("B1 the new-setup default left at GPT-6.1 Sol", "P1d GPT-6.2 Sol is the subscription default and first in the list", [(S + "ResponsesAdapter.swift",
         '    static let subscriptionDefaultModel = "gpt-6.2-sol"', '    static let subscriptionDefaultModel = "gpt-6.1-sol"')], PROVIDER),
     ("B2 the default left at GPT-6.1 Sol: an unset profile", "S2 with no stored subscription model the default is GPT-6.2 Sol", [(S + "ResponsesAdapter.swift",
         '    static let subscriptionDefaultModel = "gpt-6.2-sol"', '    static let subscriptionDefaultModel = "gpt-6.1-sol"')], PROVIDER),
-    ("B3 the default is GPT-6.2 Astra", "P1d GPT-6.2 Sol is the subscription default and first in the catalog", [(S + "ResponsesAdapter.swift",
+    ("B3 the default is GPT-6.2 Astra", "P1d GPT-6.2 Sol is the subscription default and first in the list", [(S + "ResponsesAdapter.swift",
         '    static let subscriptionDefaultModel = "gpt-6.2-sol"', '    static let subscriptionDefaultModel = "gpt-6.2-astra"')], PROVIDER),
     ("B4 GPT-6.2 Sol missing from the low…max effort row", "P1d gpt-6.2-sol takes low…max only", [(S + "ResponsesAdapter.swift",
         EFFORT_ROW, EFFORT_ROW.replace('"gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra"', '"gpt-6.1-sol", "gpt-6.2-astra"'))], PROVIDER),
@@ -69,18 +69,21 @@ BREAKS = [
         '''            }
         }
         // Phone polish §1.4, enforcement point 3''')], PROVIDER),
-    ("B11 catalog order: Astra before Sol", "chatgpt list: exactly the owner's nine", [(S + "ResponsesAdapter.swift",
-        '        ("gpt-6.2-sol", "GPT-6.2 Sol"),\n        ("gpt-6.2-astra", "GPT-6.2 Astra"),', '        ("gpt-6.2-astra", "GPT-6.2 Astra"),\n        ("gpt-6.2-sol", "GPT-6.2 Sol"),')], TELEGRAM),
-    ("B12 GPT-6.2 Astra missing from the catalog", "model menu (ChatGPT): exactly GPT-6.2 Sol, GPT-6.2 Astra", [(S + "ResponsesAdapter.swift",
-        '        ("gpt-6.2-sol", "GPT-6.2 Sol"),\n        ("gpt-6.2-astra", "GPT-6.2 Astra"),', '        ("gpt-6.2-sol", "GPT-6.2 Sol"),')], TELEGRAM),
-    ("B13 an older model dropped from the catalog", "chatgpt list: exactly the owner's nine", [(S + "ResponsesAdapter.swift",
+    # 0.2.80: the list is the latest of each family; the older ids are known, not listed.
+    ("B11 list order: Astra before Sol", "chatgpt list (0.2.80): exactly the latest of each family", [(S + "ResponsesAdapter.swift",
+        '        ("gpt-6.2-sol", "GPT-6.2 Sol"),\n        ("gpt-6.3-astra", "GPT-6.3 Astra"),', '        ("gpt-6.3-astra", "GPT-6.3 Astra"),\n        ("gpt-6.2-sol", "GPT-6.2 Sol"),')], TELEGRAM),
+    ("B12 GPT-6.3 Astra missing from the list", "model menu (ChatGPT, 0.2.80): exactly the latest of each family", [(S + "ResponsesAdapter.swift",
+        '        ("gpt-6.3-astra", "GPT-6.3 Astra"),\n', '')], TELEGRAM),
+    ("B13 a listed model dropped from the list", "chatgpt list (0.2.80): exactly the latest of each family", [(S + "ResponsesAdapter.swift",
+        '        ("gpt-6-luna", "GPT-6 Luna"),\n', '')], TELEGRAM),
+    ("B13b a retired model no longer known", "chatgpt list: the seven older ids stay known", [(S + "ResponsesAdapter.swift",
         '        ("gpt-6.1-sol", "GPT-6.1 Sol"),\n', '')], TELEGRAM),
-    ("B14 settings page picker lacks GPT-6.2 Astra", "chatgpt list: settings.html picker matches the Swift list", [(Q + "settings.html",
-        '<option value="gpt-6.2-astra">GPT-6.2 Astra</option>', '')], TELEGRAM),
-    ("B15 settings page effort rule lacks the new models", "chatgpt efforts: settings.js offers gpt-6.2-sol exactly", [(Q + "settings.js",
-        " || /^gpt-6\\.2-(?:sol|astra)(?:-20.*)?$/.test(model)) return", ") return")], TELEGRAM),
-    ("B16 settings page effort rule covers only Sol", "chatgpt efforts: settings.js offers gpt-6.2-astra exactly", [(Q + "settings.js",
-        "/^gpt-6\\.2-(?:sol|astra)(?:-20.*)?$/", "/^gpt-6\\.2-sol(?:-20.*)?$/")], TELEGRAM),
+    ("B14 settings page picker lacks GPT-6.3 Astra", "chatgpt list: settings.html picker matches the Swift list", [(Q + "settings.html",
+        '<option value="gpt-6.3-astra">GPT-6.3 Astra</option>', '')], TELEGRAM),
+    ("B15 settings page effort rule lacks GPT-6.3 Astra", "chatgpt efforts: settings.js offers gpt-6.3-astra exactly", [(Q + "settings.js",
+        " || /^gpt-6\\.3-astra(?:-20.*)?$/.test(model)) return", ") return")], TELEGRAM),
+    ("B16 settings page effort rule lacks GPT-6.1 Terra (and its none)", "chatgpt efforts: settings.js offers gpt-6.1-terra exactly", [(Q + "settings.js",
+        " || /^gpt-6\\.1-terra(?:-20.*)?$/.test(model)) return", ") return")], TELEGRAM),
     ("B17 the menu page still recommends GPT-6.1 Sol", "chatgpt list: menu.js recommends the new-setup default by name", [(Q + "menu.js",
         "T('Model — GPT-6.2 Sol is recommended. Not every plan includes every model.', 'Modello: consigliato GPT-6.2 Sol.",
         "T('Model — GPT-6.1 Sol is recommended. Not every plan includes every model.', 'Modello: consigliato GPT-6.1 Sol.")], TELEGRAM),
@@ -163,7 +166,7 @@ BREAKS = [
     ("B43 an upgrade pins the new presets on existing installs", "W62 openai/gpt-6.2-sol: the frozen upgrade rule gives no upgrade marker", [(S + "OpenRouterPinMap.swift",
         '        "deepseek/deepseek-v4.1-flash", "anthropic/claude-haiku-5.5", "openai/gpt-6-luna", "z-ai/glm-5.3-flash",',
         '        "deepseek/deepseek-v4.1-flash", "anthropic/claude-haiku-5.5", "openai/gpt-6-luna", "z-ai/glm-5.3-flash", "openai/gpt-6.2-sol",')], PIN),
-    ("B44 the Telegram picker drops a preset row", "W62 the OpenRouter menu: seven preset buttons in order + Other", [(S + "ConversationManager+ModelCommands.swift",
+    ("B44 the Telegram picker drops a preset row", "W62 the OpenRouter menu: nine preset buttons in order + Other", [(S + "ConversationManager+ModelCommands.swift",
         '        OpenRouterPresets.all.map { preset in', '        OpenRouterPresets.all.dropLast().map { preset in')], PIN),
 ]
 

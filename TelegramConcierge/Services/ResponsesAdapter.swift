@@ -48,17 +48,47 @@ struct ResponsesAdapter {
     /// stored login on the probing Mac); there the two ids rest on OpenAI's
     /// statement that both models are available in Codex on supported plans
     /// (private-docs docs/research/GPT_62_PROBE_2026-11-17.md, section 9).
+    ///
+    /// 0.2.80 (owner, 2026-12-12): the list shows the latest model of each
+    /// family only. GPT-6.3 Astra and GPT-6.1 Terra added; checked that day
+    /// on the subscription through Codex (Briglia's legacy ChatGPT route):
+    /// both answer at low…max, call a tool and read an image; `none` is
+    /// refused ("Supported values are: 'low', 'medium', 'high', 'xhigh',
+    /// and 'max'"). The older models are retired from the list only
+    /// (`subscriptionRetiredModels`): a saved one keeps working, shows, and
+    /// `/model <id>` still takes it.
     static let subscriptionModelChoices: [(id: String, label: String)] = [
         ("gpt-6.2-sol", "GPT-6.2 Sol"),
+        ("gpt-6.3-astra", "GPT-6.3 Astra"),
+        ("gpt-6.1-terra", "GPT-6.1 Terra"),
+        ("gpt-6-luna", "GPT-6 Luna"),
+    ]
+
+    /// Models Briglia still knows (labels, efforts, a saved choice kept) but
+    /// no longer lists: an older model of a family the list shows.
+    static let subscriptionRetiredModels: [(id: String, label: String)] = [
         ("gpt-6.2-astra", "GPT-6.2 Astra"),
         ("gpt-6.1-sol", "GPT-6.1 Sol"),
         ("gpt-6-sol", "GPT-6 Sol"),
-        ("gpt-6-luna", "GPT-6 Luna"),
         ("gpt-6-astra", "GPT-6 Astra"),
         ("gpt-5.6-luna", "GPT-5.6 Luna"),
         ("gpt-5.6-terra", "GPT-5.6 Terra"),
         ("gpt-5.6-sol", "GPT-5.6 Sol"),
     ]
+
+    /// Listed and retired: what a label, a validation or a kept saved
+    /// choice is looked up in.
+    static var subscriptionKnownModels: [(id: String, label: String)] { subscriptionModelChoices + subscriptionRetiredModels }
+
+    static func subscriptionLabel(_ id: String) -> String? { subscriptionKnownModels.first { $0.id == id }?.label }
+
+    /// The list a picker shows, with `saved` appended when it is a retired
+    /// model, so a saved older choice is shown (and never replaced silently).
+    static func subscriptionPickerChoices(saved: String?) -> [(id: String, label: String)] {
+        guard let saved, !subscriptionModelChoices.contains(where: { $0.id == saved }),
+              let retired = subscriptionRetiredModels.first(where: { $0.id == saved }) else { return subscriptionModelChoices }
+        return subscriptionModelChoices + [retired]
+    }
 
     /// Default model for a new ChatGPT subscription profile.
     static let subscriptionDefaultModel = "gpt-6.2-sol"
@@ -68,13 +98,19 @@ struct ResponsesAdapter {
     static func allowedEfforts(model: String) -> [String] {
         // No none/minimal: GPT-6 Astra, GPT-6.1 Sol, and GPT-6.2 Sol / Astra
         // (api.openai.com 2026-11-17: "Supported values are: 'low',
-        // 'medium', 'high', 'xhigh', and 'max'").
-        if ["gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra"].contains(where: {
+        // 'medium', 'high', 'xhigh', and 'max'"), and GPT-6.3 Astra (0.2.80:
+        // the subscription backend's refusal of `none` lists exactly these;
+        // OpenAI's Astra page lists the same five). Codex's own `ultra` and
+        // `persistent` are not `reasoning.effort` values.
+        // GPT-6.1 Terra (0.2.80) is in the next row, with `none`: it answers
+        // at `none` on the subscription, and the backend's refusal of
+        // `minimal` lists "'none', 'low', 'medium', 'high', 'xhigh', and 'max'".
+        if ["gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"].contains(where: {
             model == $0 || model.hasPrefix($0 + "-20")
         }) {
             return ["low", "medium", "high", "xhigh", "max"]
         }
-        if ["gpt-6-sol", "gpt-6-luna", "gpt-5.6", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"].contains(where: {
+        if ["gpt-6-sol", "gpt-6-luna", "gpt-5.6", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-6.1-terra"].contains(where: {
             model == $0 || model.hasPrefix($0 + "-20")
         }) {
             return ["none", "low", "medium", "high", "xhigh", "max"]

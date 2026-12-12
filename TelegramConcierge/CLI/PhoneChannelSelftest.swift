@@ -91,6 +91,8 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
         "manager-fallback", "manager-presence",
         // The OpenRouter host picker (the phone's listing, a named host).
         "manager-hosts", "manager-hosts2",
+        // 0.2.80: the checked phone removal (pairing id, keep_a_way).
+        "manager-guards",
         "manager-restart",
     ] + execGroups
 

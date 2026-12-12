@@ -1,5 +1,10 @@
 import ArgumentParser
 import Foundation
+#if canImport(Glibc)
+import Glibc
+#else
+import Darwin
+#endif
 
 let adaCLIVersion = "0.1.0-dev"
 
@@ -23,7 +28,27 @@ struct AdaCLI: AsyncParsableCommand {
     /// Entry point: select the assistant profile (MULTI_ASSISTANT_PLAN §3.2)
     /// before ArgumentParser or any storage/preferences static runs, then
     /// parse the remaining argv exactly as before.
+    /// (0.2.80) Descriptor 2 was closed when this process started, or when
+    /// the image it was re-executed from by `UpgradeBarrier.reexecIfOlder`
+    /// started. Kept in the process: it is put in the environment only for
+    /// that exec, and every image consumes and removes it at entry, so no
+    /// child any command launches inherits it.
+    nonisolated(unsafe) static var stderrWasClosedAtStart = false
+    static let stderrWasClosedKey = "BRIGLIA_STDERR_WAS_CLOSED"
+
     static func main() async {
+        if let inherited = getenv(stderrWasClosedKey) {
+            if String(cString: inherited) == "1" { stderrWasClosedAtStart = true }
+            unsetenv(stderrWasClosedKey)
+        }
+        // (0.2.80) Descriptor 2 closed at start: /dev/null takes it before
+        // anything (a member lease, a log, the saved stdout of setup-api)
+        // can open a file and be given descriptor 2.
+        if fcntl(2, F_GETFD) == -1 {
+            let devnull = open("/dev/null", O_WRONLY)
+            if devnull >= 0, devnull != 2 { dup2(devnull, 2); close(devnull) }
+            stderrWasClosedAtStart = true
+        }
         // The pack installer's supervisor and its worker gate run before
         // anything else: no profile, no settings, no assistant start-up
         // (private toolchain plan §4.1).

@@ -1094,7 +1094,7 @@ def _section_host_contract():
                               text=True, timeout=1800)
     bad_lines = [line for line in result.stdout.splitlines() if line.startswith("✖")]
     check("host-contract-selftest", result.returncode == 0 and not bad_lines
-          and "RESULT: host contract selftest passed (12 groups)" in result.stdout,   # provider-ops and key-rule are the 11th and 12th
+          and "RESULT: host contract selftest passed (14 groups)" in result.stdout,   # 0.2.80: removal-guards and responder are the 13th and 14th
           ("\n".join(bad_lines[:8]) or (result.stdout + result.stderr).strip()[-800:]))
 
 
@@ -1838,14 +1838,19 @@ def _section_menu():
         result = subprocess.run(["node", os.path.join(REPO_ROOT, "scripts", "phone_menu_render_test.js")],
                                 capture_output=True, text=True, timeout=120)
         check("phone menu render test", result.returncode == 0, (result.stdout + result.stderr)[-2500:])
+        # (0.2.80) A pasted sign-in's own outcome, shown exactly once.
+        result = subprocess.run(["node", os.path.join(REPO_ROOT, "scripts", "siwc_outcome_render_test.js")],
+                                capture_output=True, text=True, timeout=120)
+        check("siwc outcome render test", result.returncode == 0, (result.stdout + result.stderr)[-2500:])
     elif MODE == "release" and PLATFORM == "linux":
         # Release CI installs no Node on Linux (its only installer moved to the
         # nightly live-Playwright job). These two DOM-shim renders are
         # host-independent JavaScript; the macOS release shards run them.
-        permitted_skip("node-render-linux", ["siwc menu render test", "phone menu render test"])
+        permitted_skip("node-render-linux", ["siwc menu render test", "phone menu render test", "siwc outcome render test"])
     elif MODE == "release":
         check("siwc menu render test", False, "node is not on PATH (required in release mode on macOS)")
         check("phone menu render test", False, "node is not on PATH (required in release mode on macOS)")
+        check("siwc outcome render test", False, "node is not on PATH (required in release mode on macOS)")
 
 
 @section("live-menu")

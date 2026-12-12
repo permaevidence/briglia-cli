@@ -411,6 +411,21 @@ enum MemberEntry {
                 Thread.sleep(forTimeInterval: poll)
                 if watchStopped || isCoordinator { continue }
                 if let b = UpgradeBarrier.current(), b.state == .open || b.state == .stuck {
+                    // (0.2.80) Decided with an operation that ends through
+                    // its own answer (setup-api's wait-mode sign-in) in one
+                    // place (`SessionExitGate`): from here on the barrier
+                    // ends this session. A registered wait mode is asked to
+                    // end and its answer exits (75); past the handshake's
+                    // bound, the forced exit below follows.
+                    switch SessionExitGate.shared.watcherDecides() {
+                    case .answerOwnsExit:
+                        while true { Thread.sleep(forTimeInterval: 60) }
+                    case .handshake(let handshake):
+                        if handshake() { while true { Thread.sleep(forTimeInterval: 60) } }
+                        SessionExitGate.shared.watcherForces()
+                    case .exitNow:
+                        break
+                    }
                     // Never cut a settings write in half: wait for a short
                     // settings commit of this process (plan B.10), the
                     // pending-changes lock and the secrets lock (every

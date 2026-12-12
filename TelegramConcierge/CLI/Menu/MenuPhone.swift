@@ -124,6 +124,11 @@ extension MenuWorkflow {
                      "Briglia sta sostituendo la sua memoria. Riprova tra un momento.")
         case "updating":
             return L("Briglia is updating. Try again in a moment.", "Briglia si sta aggiornando. Riprova tra un momento.")
+        case "files" where reply["message"] as? String == ConversationManager.phoneOrphanedFilesText:
+            // (0.2.80) Trying again cannot help: the key the pairings were
+            // made with is missing.
+            return L("The phone link\u{2019}s files belong to a phone key that is missing, so a new pairing cannot use them. Use \u{201c}Reset phone link\u{2026}\u{201d} below, then pair the phones again.",
+                     "I file del collegamento con il telefono appartengono a una chiave che non c\u{2019}\u{00e8} pi\u{00f9}, quindi un nuovo abbinamento non pu\u{00f2} usarli. Usa \u{201c}Azzera il collegamento\u{2026}\u{201d} qui sotto, poi abbina di nuovo i telefoni.")
         case "files":
             return L("The list of phones cannot be read right now. Try again in a moment.",
                      "L\u{2019}elenco dei telefoni non si pu\u{00f2} leggere in questo momento. Riprova tra un momento.")
@@ -194,7 +199,9 @@ extension MenuWorkflow {
         case "phone_remove":
             let erase = body["erase"] as? Bool ?? false
             let name = str(body, "name")
-            let reply = try change(["action": "unpair", "phone": str(body, "id"), "erase": erase])
+            // (0.2.80) The confirmation carries the row's pairing id: exactly
+            // that phone, never another with the same short id.
+            let reply = try change(["action": "unpair", "pairing": str(body, "pairing"), "erase": erase])
             guard reply["ok"] as? Bool == true else { return (false, phoneRefusalText(reply)) }
             return (true, erase
                 ? L("Removed \u{201c}\(name)\u{201d}. When that phone is next online, Briglia tells it to erase its chat. Briglia keeps trying for 30 days, unless you reset the phone link.",
@@ -228,8 +235,17 @@ extension MenuWorkflow {
                     "Tornati ai relay predefiniti. Ai telefoni abbinati viene comunicato prima il nuovo elenco."))
         default:
             let reply = try change(["action": "reset"])
+            guard reply["ok"] as? Bool == true else {
+                // (0.2.80) A refused reset changed nothing: an open code
+                // still works and stays. After an uncertain one the page's
+                // usual serial and status checks decide whether it shows.
+                if reply["code"] as? String == "unknown_outcome" {
+                    return (false, L("The reset did not finish (the disk reported a problem). Run it again.",
+                                     "L\u{2019}azzeramento non \u{00e8} finito (il disco ha segnalato un problema). Eseguilo di nuovo."))
+                }
+                return (false, phoneRefusalText(reply))
+            }
             phoneCode = nil
-            guard reply["ok"] as? Bool == true else { return (false, phoneRefusalText(reply)) }
             return (true, L("The phone link was reset. Every phone was removed; pair them again to use the app.",
                             "Il collegamento con i telefoni \u{00e8} stato azzerato. Tutti i telefoni sono stati rimossi: abbinali di nuovo per usare l\u{2019}app."))
         }

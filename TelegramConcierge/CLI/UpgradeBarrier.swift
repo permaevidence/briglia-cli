@@ -317,7 +317,11 @@ enum UpgradeBarrier {
             HostContext.prepareForReexec()
             HostExitRecord.write(.reexec)
         }
+        // (0.2.80) A descriptor 2 that was closed at this process's start
+        // crosses this exec, and only this one (the new image consumes it).
+        if AdaCLI.stderrWasClosedAtStart { setenv(AdaCLI.stderrWasClosedKey, "1", 1) }
         exec(rec.executable, RestartArgv.current)
+        unsetenv(AdaCLI.stderrWasClosedKey)
         // Only reached when exec failed: never continue on the old image.
         let failure = String(cString: strerror(errno))
         FileHandle.standardError.write(Data("✖ Could not start the updated Briglia (\(failure)); try again in a minute.\n".utf8))

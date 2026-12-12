@@ -48,9 +48,14 @@ enum HostContractProviderOps {
 
     private static func capabilitiesAndDefault(_ log: HostCheckLog) {
         let status = setupAPI("status")
-        let wanted = ["request_id", "settings_result", "settings_cancel", "settings_pending",
-                      "key_address_rule", "server_models", "openrouter_setup_default", "packs_setup"]
-        log.check("PO1a `status` lists the eight capabilities, exactly",
+        // (0.2.80) Three more everywhere, and on macOS `responder_cdhash`.
+        var wanted = ["request_id", "settings_result", "settings_cancel", "settings_pending",
+                      "key_address_rule", "server_models", "openrouter_setup_default", "packs_setup",
+                      "siwc_attempt_ids", "telegram_remove", "unpair_checked"]
+        #if os(macOS)
+        wanted.append("responder_cdhash")
+        #endif
+        log.check("PO1a `status` lists the capabilities, exactly (eleven, and responder_cdhash on macOS)",
                   status?["capabilities"] as? [String] == wanted, "\(String(describing: status?["capabilities"]))")
         let discover = setupAPI("discover")
         log.check("PO1b `discover` lists the same capabilities",

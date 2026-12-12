@@ -159,7 +159,9 @@ enum SIWCHost {
             }
             return
         }
-        _ = try PrivateStorage.writeAtomically(try SIWCStore.encode(file), to: paths.reservationsFile)
+        // Phased (0.2.80), as the token file: a failure after the rename is
+        // `ReplacedButNotDurable`, still a failure for the caller.
+        _ = try PrivateStorage.writeAtomicallyPhased(try SIWCStore.encode(file), to: paths.reservationsFile)
     }
 
     /// Live = unexpired and its owner lease not provably gone. An owner that

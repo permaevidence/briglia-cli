@@ -75,18 +75,21 @@ final class SIWCActivity: @unchecked Sendable {
         return nil
     }
 
-    private func owned(store: URL?) -> [(attempt: SIWCAttempt, signIn: SIWCSignIn)] {
+    private func owned(store: URL?, pending: String?) -> [(attempt: SIWCAttempt, signIn: SIWCSignIn)] {
         lock.lock(); defer { lock.unlock() }
         let path = store?.standardizedFileURL.path
-        return attempts.values.filter { path == nil || $0.attempt.storeDirectory.standardizedFileURL.path == path }
+        return attempts.values.filter {
+            (path == nil || $0.attempt.storeDirectory.standardizedFileURL.path == path) && (pending == nil || $0.attempt.pending == pending)
+        }
     }
 
     func ownedAttemptIds() -> [String] { lock.lock(); defer { lock.unlock() }; return Array(attempts.keys) }
 
-    /// Cancel this process's own attempts (all, or those of `store`): their
-    /// pending markers and host reservations are cleared.
-    func cancelOwned(store: URL? = nil) async {
-        let mine = owned(store: store)
+    /// Cancel this process's own attempts (all, or those of `store`, or
+    /// only the one with `pending`): their pending markers and host
+    /// reservations are cleared.
+    func cancelOwned(store: URL? = nil, pending: String? = nil) async {
+        let mine = owned(store: store, pending: pending)
         for owned in mine { await owned.signIn.cancel(owned.attempt) }
     }
 

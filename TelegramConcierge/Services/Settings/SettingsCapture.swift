@@ -31,6 +31,7 @@ final class SettingsCaptureBox: @unchecked Sendable {
     private var subscriptionOp: SettingsSubscriptionOp?
     private var expectations: [SettingsSubscriptionExpectation] = []
     private var wipeInstall = false
+    private var telegramGuard: TelegramRemoveGuard?
     private var webMirror: String?
     private var refusal: String?
     /// A login published from this change re-checks the active-login
@@ -143,6 +144,11 @@ final class SettingsCaptureBox: @unchecked Sendable {
         if !expectations.contains(expectation) { expectations.append(expectation) }
     }
 
+    func recordTelegramRemoveGuard(_ guardValue: TelegramRemoveGuard) {
+        lock.lock(); defer { lock.unlock() }
+        telegramGuard = guardValue
+    }
+
     func recordAgentMailInstallWipe() {
         lock.lock(); defer { lock.unlock() }
         wipeInstall = true
@@ -176,6 +182,7 @@ final class SettingsCaptureBox: @unchecked Sendable {
         change.subscription = subscriptionOp
         change.subscriptionExpectations = expectations
         change.wipeAgentMailInstall = wipeInstall
+        change.telegramRemoveGuard = telegramGuard
         change.webBackendMirror = webMirror
         change.category = SettingsKeyRoles.category(of: change)
         change.acceptPending = acceptPending

@@ -311,6 +311,68 @@ extension PhoneManagerLab {
                   second?.code == "waiting" && told && siTexts(phone).filter { $0 == PhoneSignInText.end(SIWCFlow.Status(outcome: "cancelled"), PhoneSignInText.language()) }.count == 1
                     && manager.phoneLink?.boundNoticeCountsForTesting.sent == sent0 + 1,
                   "texts \(siTexts(phone)) sent \(sent0)→\(manager.phoneLink?.boundNoticeCountsForTesting.sent ?? -1)")
+
+        await siCancelLoses(manager, phone)
+    }
+
+    struct SIExchangeFailure: Error {}
+
+    /// AI16g (0.2.80): a phone's `cancel` while its attempt is finishing
+    /// reports what actually ended it: a cancellation that wins is
+    /// `cancelled`; one that loses to an exchange that fails reports that
+    /// failure; one that loses to an activation already decided reports
+    /// `applied`. One outcome each, no separate end notice.
+    private func siCancelLoses(_ manager: ConversationManager, _ phone: TransportPhone) async {
+        let flow = SIWCFlow.shared
+        let gate = SIWCSelftest.SeamGate()
+        let realExchange = flow.exchange
+        let realCommit = flow.commitActivation
+        defer { flow.exchange = realExchange; flow.commitActivation = realCommit; gate.releaseAll() }
+        func finishing(_ label: String) async -> (attempt: String, paste: Task<String, Never>)? {
+            await kpSend(phone, siSignIn("\(label)a", "start"))
+            let started = await kpAwait(phone, "\(label)a")
+            guard started?.code == "waiting", let attempt = siState(started, "attempt"), let url = flow.status.url else { return nil }
+            let paste = Task { @MainActor in await flow.paste(SIWCSelftest.callbackURL(SIWCFlow.Status(url: url), code: "\(label)-" + UUID().uuidString)) }
+            return (attempt, paste)
+        }
+        // Losing to an exchange that fails.
+        gate.hold("exchange")
+        flow.exchange = { _, _, _, _ in
+            await gate.arrive("exchange")
+            throw SIExchangeFailure()
+        }
+        let textsBefore = siTexts(phone).count
+        guard let first = await finishing("si16ga") else { return log.check("AI16g: a finishing attempt (exchange)", false) }
+        _ = await transportEventually(10) { await MainActor.run { gate.isWaiting("exchange") } }
+        await kpSend(phone, siSignIn("si16gac", "cancel", attempt: first.attempt))
+        await transportPause(0.3)
+        gate.release("exchange")
+        _ = await first.paste.value
+        let lostToFailure = await kpAwait(phone, "si16gac", 30)
+        await transportPause(0.5)
+        log.check("AI16g a phone's cancel that loses to an exchange that fails → that failure's code (not cancelled, not ok), and no separate end notice",
+                  lostToFailure?.ok == false && lostToFailure?.code != "cancelled" && lostToFailure?.code != nil
+                    && (lostToFailure?.state ?? "").contains("\"state\":\"failed\"") && siTexts(phone).count == textsBefore,
+                  "\(String(describing: lostToFailure)) texts \(siTexts(phone).dropFirst(textsBefore))")
+        // Losing to an activation held after its successful decision.
+        flow.exchange = realExchange
+        gate.hold("activated")
+        flow.commitActivation = { change, check in
+            let decided = await realCommit(change, check)
+            await gate.arrive("activated")
+            return decided
+        }
+        guard let second = await finishing("si16gb") else { return log.check("AI16g: a finishing attempt (activation)", false) }
+        _ = await transportEventually(10) { await MainActor.run { gate.isWaiting("activated") } }
+        await kpSend(phone, siSignIn("si16gbc", "cancel", attempt: second.attempt))
+        await transportPause(0.3)
+        gate.release("activated")
+        _ = await second.paste.value
+        let lostToActivation = await kpAwait(phone, "si16gbc", 30)
+        await transportPause(0.5)
+        log.check("AI16g a phone's cancel that loses to an activation already decided → applied (ok), and no separate end notice",
+                  lostToActivation?.ok == true && lostToActivation?.code == "applied" && siTexts(phone).count == textsBefore,
+                  "\(String(describing: lostToActivation)) texts \(siTexts(phone).dropFirst(textsBefore))")
     }
 
     /// SI9: the phone that started a sign-in is removed and another is

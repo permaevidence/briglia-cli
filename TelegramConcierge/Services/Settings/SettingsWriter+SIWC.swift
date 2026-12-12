@@ -365,14 +365,20 @@ extension SettingsWriter {
         }
     }
 
-    /// Cancel this profile's pending SIWC sign-in in `store` (S).
-    func commitSIWCCancel(store: SIWCStore, profile: String = AssistantProfile.selectedName) async -> SettingsCommitResult {
+    /// Cancel this profile's pending SIWC sign-in in `store` (S). With
+    /// `pending` (0.2.80, what a flow's own cancel passes): only that
+    /// attempt's marker, compared under the store lock, and only that
+    /// attempt's activity; a marker a later attempt superseded it with is
+    /// left alone. Without it, the profile's marker, whichever it is.
+    func commitSIWCCancel(store: SIWCStore, profile: String = AssistantProfile.selectedName, pending: String? = nil) async -> SettingsCommitResult {
         guard let (token, reused) = await acquireOrReuse() else { return .refused(gate.admissionClosedReason ?? "Briglia is busy; try again in a moment.") }
         defer { if !reused { gate.release(token); kickAfterSIWC() } }
         if let why = host?.admissionRefusal() { return .refused(why) }
         let file: SIWCTokenFile?
         do { file = try store.readTokens() } catch { return .refused((error as? SIWCError)?.message ?? error.localizedDescription) }
-        guard file?.pendingLogin != nil else { return SettingsCommitResult(state: .applied, message: "No pending ChatGPT sign-in.") }
+        guard let marker = file?.pendingLogin, pending == nil || marker == pending else {
+            return SettingsCommitResult(state: .applied, message: "No pending ChatGPT sign-in.")
+        }
         let attempt = UUID().uuidString
         let effect = SIWCJournalEffect(effectId: UUID().uuidString, kind: .cancel, storePath: store.directory.standardizedFileURL.path,
                                        file: "tokens", targets: ["store"], oldEvidence: ["store": .pendingMarker(file)])
@@ -382,11 +388,17 @@ extension SettingsWriter {
         gate.enterDurablePhase(token)
         let change = PreparedChange(id: attempt, origin: "siwc", label: "ChatGPT sign-in", epoch: 0)
         do {
-            let outcome = try await store.locked { try store.cancelOwnedPendingLocked(profile: profile) }
+            let outcome = try await store.locked { try store.cancelOwnedPendingLocked(profile: profile, pending: pending) }
             Self.finishAttempt(attempt, change: change, pending: nil, state: outcome == .foreign ? "failed" : "applied",
                                message: outcome == .foreign ? SIWCStore.foreignPendingMessage : nil)
             if outcome == .foreign { return .refused(SIWCStore.foreignPendingMessage) }
-            await SIWCActivity.shared.cancelOwned(store: store.directory)
+            // (0.2.80) The exact form whose marker was superseded under the
+            // lock: that other attempt's activity and the store's staged
+            // changes are left alone.
+            if pending != nil, outcome != .cancelled {
+                return SettingsCommitResult(state: .applied, message: "No pending ChatGPT sign-in.")
+            }
+            await SIWCActivity.shared.cancelOwned(store: store.directory, pending: pending)
             SettingsSupersede.subscriptionChanged(store: store.directory.path)
             return SettingsCommitResult(state: .applied, message: outcome == .cancelled ? "ChatGPT sign-in cancelled." : "No pending ChatGPT sign-in.")
         } catch {
@@ -394,7 +406,7 @@ extension SettingsWriter {
             // Codex stage-C round 2: classify from the marker's evidence.
             switch SIWCRecovery.overall(SIWCRecovery.evaluate(effect, attempt: attempt)) {
             case .applied:
-                await SIWCActivity.shared.cancelOwned(store: store.directory)
+                await SIWCActivity.shared.cancelOwned(store: store.directory, pending: pending)
                 SettingsSupersede.subscriptionChanged(store: store.directory.path)
                 let note = "ChatGPT sign-in cancelled; the disk did not confirm the change is saved (\(why))."
                 Self.finishAttempt(attempt, change: change, pending: nil, state: "partial", message: note)

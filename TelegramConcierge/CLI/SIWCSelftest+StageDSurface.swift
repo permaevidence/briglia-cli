@@ -93,7 +93,7 @@ extension SIWCSelftest {
         let owner = FakeSettingsOwner()
         let flow = flowFixture(owner, fake: FakeAuth(), sub: "sub-setupapi")
         var events: [String] = []
-        SIWCSetupAPI.progressForTesting = { events.append($0) }
+        SIWCSetupAPI.progressForTesting = { events.append($0); return true }
         defer { SIWCSetupAPI.progressForTesting = nil }
         let task = Task { @MainActor in await SIWCSetupAPI.perform(["action": "siwc_start", "wait": true, "mode": "paste"], forward: { _ in .noOwner }, flow: flow) }
         var waited = 0

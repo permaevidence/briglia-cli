@@ -345,6 +345,11 @@ struct PhoneRelayStateDocument: Codable, Equatable {
     var kept: [PhoneKeptRelay] = []
     /// The newest announcement not acknowledged by every phone yet.
     var announcement: PhoneRelayAnnouncement?
+    /// (0.2.80) A random identity, given when the document is first
+    /// written for a phone's evidence (`PhoneLinkConfirmations`): a lost
+    /// file comes back without it, so its version cannot pass for an old
+    /// one. Older versions ignore it.
+    var id: String?
 }
 
 // MARK: The supervisor

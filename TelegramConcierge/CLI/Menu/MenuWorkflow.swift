@@ -257,6 +257,8 @@ final class MenuWorkflow {
     private(set) var login: Login?
     /// Sign in with ChatGPT sign-in of the process serving this page (SIWC plan §3.10).
     var siwcFlow: SIWCFlow = .shared
+    /// (0.2.80) The outcome of the last paste, until the response is built.
+    var siwcPasteOutcome: SIWCFlow.Status?
     private var loginTask: Task<Void, Never>?
     private var loginAttempt: UUID?
 
@@ -674,7 +676,7 @@ final class MenuWorkflow {
     }
 
     static func modelLabel(_ id: String) -> String {
-        ResponsesAdapter.subscriptionModelChoices.first { $0.id == id }?.label ?? id
+        ResponsesAdapter.subscriptionLabel(id) ?? id
     }
 
     func summary(_ item: MenuItem) -> String {
@@ -725,7 +727,9 @@ final class MenuWorkflow {
         let steps: [[String: Any]] = MenuItem.allCases.map {
             ["id": $0.rawValue, "title": stepTitle($0), "required": isRequired($0), "done": isDone($0), "summary": summary($0)]
         }
-        var chatgpt: [String: Any] = ["models": ResponsesAdapter.subscriptionModelChoices.map {
+        var savedChatGPTModel: String?
+        if case .signedIn(_, let model, _, _) = s.chatgpt { savedChatGPTModel = model }
+        var chatgpt: [String: Any] = ["models": ResponsesAdapter.subscriptionPickerChoices(saved: savedChatGPTModel).map {
             ["id": $0.id, "label": $0.label, "recommended": $0.id == ResponsesAdapter.subscriptionDefaultModel] as [String: Any]
         }]
         switch s.chatgpt {
@@ -1012,6 +1016,9 @@ final class MenuWorkflow {
         }
         if result.0, pending.pending { result.1 = pendingNote }
         var out: [String: Any] = ["ok": result.0, "status": status(generation: g)]
+        // (0.2.80) A paste's own final outcome, for the page to show when
+        // what it renders does not (`takePasteOutcome`).
+        if let own = takePasteOutcome() { out["siwc_outcome"] = own }
         if let message = result.1 { out["message"] = message }
         return out
     }
@@ -1196,7 +1203,7 @@ final class MenuWorkflow {
 
         case "chatgpt_model":
             let model = str(body, "model")
-            guard ResponsesAdapter.subscriptionModelChoices.contains(where: { $0.id == model }) else { return (false, L("Unknown model.", "Modello sconosciuto.")) }
+            guard ResponsesAdapter.subscriptionKnownModels.contains(where: { $0.id == model }) else { return (false, L("Unknown model.", "Modello sconosciuto.")) }
             try checkpoint()
             // (Phone route changes, stage S8: the stored effort repaired by
             // the Telegram command's rule, when it differs. The page never

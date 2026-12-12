@@ -1276,6 +1276,8 @@ enum HostContractRoles {
         switch role {
         case "assistant": assistant(arguments.first ?? "restart")
         case "update-exec": updateExec(arguments.first ?? "ok")
+        case "cdhash": HostContractResponder.childRole()
+        case "stderr-fact": stderrFact(spawn: arguments.first == "spawn")
         case "hold-lease":
             // Another process on the instance lease, until its input closes.
             guard case .success(let lease) = InstanceLease.acquire(label: "daemon") else { Foundation.exit(1) }
@@ -1284,6 +1286,32 @@ enum HostContractRoles {
             Foundation.exit(0)
         default: Foundation.exit(64)
         }
+    }
+
+    /// (0.2.80) One JSON line: whether descriptor 2 was closed at this
+    /// process's start (`AdaCLI.stderrWasClosedAtStart`) and whether the
+    /// variable is in its environment now; with `spawn`, the same for a
+    /// child of this process given a working stderr (a pipe) and this
+    /// process's current environment.
+    static func stderrFact(spawn: Bool) -> Never {
+        var report: [String: Any] = ["was_closed": AdaCLI.stderrWasClosedAtStart, "env": getenv(AdaCLI.stderrWasClosedKey) != nil]
+        if spawn {
+            let child = Process()
+            child.executableURL = UpgradeService.executableURL
+            child.arguments = ["__host-contract-selftest", "--role", "stderr-fact"]
+            let out = Pipe(), err = Pipe()
+            child.standardOutput = out
+            child.standardError = err
+            child.standardInput = FileHandle.nullDevice
+            if (try? child.run()) != nil {
+                let data = out.fileHandleForReading.readDataToEndOfFile()
+                child.waitUntilExit()
+                report["child"] = (try? JSONSerialization.jsonObject(with: data)) ?? NSNull()
+            }
+        }
+        let data = (try? JSONSerialization.data(withJSONObject: report, options: [.sortedKeys])) ?? Data("{}".utf8)
+        FileHandle.standardOutput.write(data + Data("\n".utf8))
+        exit(0)
     }
 
     static var reportPath: String { ProcessInfo.processInfo.environment["BRIGLIA_HOST_CONTRACT_REPORT"] ?? "/dev/null" }

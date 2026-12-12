@@ -24,7 +24,13 @@ enum ResearchSpend {
     /// GPT-6.2 Astra $8 / $40 and GPT-6.2 Sol $2 / $10 (0.2.71): OpenAI's
     /// pricing page, read 2026-11-17 (cached input $0.40 / $0.10, cache
     /// writes 1.25x input, the same >272K rule as below).
+    ///
+    /// GPT-6.3 Astra $8 / $40 and GPT-6.1 Terra $1 / $5 (0.2.80): OpenAI's
+    /// model pages, read 2026-12-12 (cached input $0.40 / $0.05); OpenRouter
+    /// lists the same rates for its OpenAI endpoints.
     static let openAIRates: [(prefix: String, input: Double, output: Double)] = [
+        ("gpt-6.3-astra", 8.0, 40.0),
+        ("gpt-6.1-terra", 1.0, 5.0),
         ("gpt-6.2-astra", 8.0, 40.0),
         ("gpt-6.2-sol", 2.0, 10.0),
         ("gpt-6-astra", 10.0, 50.0),

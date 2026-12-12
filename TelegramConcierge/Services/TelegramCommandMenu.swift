@@ -240,7 +240,7 @@ enum TelegramCommandMenu {
         if let typed = encode(.modelTyped) {
             buttons.append([Button(label: "Other model… (type /model vendor/model-id)", data: typed)])
         }
-        lines.append("Or /model <vendor/model-id> for any OpenRouter model (no host pinned automatically). Takes effect from the next message.")
+        lines.append("Or /model <vendor/model-id> for any OpenRouter model (a model listed above is handled as listed, its suggested host included; others get no automatic host). Takes effect from the next message.")
         return Menu(text: lines.joined(separator: "\n"), rows: buttons)
     }
 

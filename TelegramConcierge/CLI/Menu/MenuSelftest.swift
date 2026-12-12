@@ -569,10 +569,10 @@ final class MenuSelftestContext {
         check("browser sign-in opens the ChatGPT link", ok(r) && w.urlsOpened.first?.hasPrefix("https://auth.example/") == true)
         check("after sign-in ChatGPT is selected with GPT-6.2 Sol (the new-setup default since 0.2.71) + high and checked", w.snap.chatgpt == .signedIn(active: true, model: "gpt-6.2-sol", effort: "high", generation: "g1") && done(wf, "ai"))
         let offered = ((wf.status()["chatgpt"] as? [String: Any])?["models"] as? [[String: Any]]) ?? []
-        check("the ChatGPT model list starts with GPT-6.2 Sol (the only recommended one) and GPT-6.2 Astra, then the older seven",
-              offered.map { $0["id"] as? String ?? "" } == ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-6-astra", "gpt-5.6-luna", "gpt-5.6-terra", "gpt-5.6-sol"]
+        check("the ChatGPT model list (0.2.80): the latest of each family, GPT-6.2 Sol (the only recommended one), GPT-6.3 Astra, GPT-6.1 Terra, GPT-6 Luna",
+              offered.map { $0["id"] as? String ?? "" } == ["gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.1-terra", "gpt-6-luna"]
               && offered.filter { $0["recommended"] as? Bool == true }.map { $0["id"] as? String ?? "" } == ["gpt-6.2-sol"]
-              && offered.first?["label"] as? String == "GPT-6.2 Sol" && offered.dropFirst().first?["label"] as? String == "GPT-6.2 Astra",
+              && offered.first?["label"] as? String == "GPT-6.2 Sol" && offered.dropFirst().first?["label"] as? String == "GPT-6.3 Astra",
               "\(offered)")
         st = wf.status()
         check("a finished sign-in leaves no login state behind", (st["chatgpt"] as? [String: Any])?["login"] == nil)

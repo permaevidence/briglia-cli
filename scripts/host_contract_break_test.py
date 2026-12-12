@@ -718,8 +718,8 @@ BREAKS = [
     ("HB198 the setup default does not say what the provider section must carry", "PO1f", PROVOPS,
      '                "apply_fields": ["preset_host_pin": true]]\n', '                "apply_fields": [String: Any]()]\n', group("provider-ops"), False),
     ("HB199 the capabilities leave request ids out", "PO1a", PROVOPS,
-     '        "request_id", "settings_result", "settings_cancel", "settings_pending",\n',
-     '        "settings_result", "settings_cancel", "settings_pending",\n', group("provider-ops"), False),
+     '            "request_id", "settings_result", "settings_cancel", "settings_pending",\n',
+     '            "settings_result", "settings_cancel", "settings_pending",\n', group("provider-ops"), False),
     # 0.2.78 B1 stage 2: the shared verifier, the trust floor's three-way
     # read, the shared placement lock, and the installer's signed-only switch.
     ("HB200 authentication returns a payload whose signature failed", "authenticateEnvelope alone refuses a bad", RVERIFY,

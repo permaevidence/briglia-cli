@@ -116,6 +116,15 @@
                                   : { kind: 'bad', text: j.message || T('Something went wrong. Try again.', 'Qualcosa è andato storto. Riprova.') };
       }
       render();
+      // (0.2.80) A pasted sign-in's own outcome, unless the page already
+      // says it: the reply's own message, or that very final rendered in the
+      // official sign-in panel (another attempt, the legacy panel, or the
+      // selector would otherwise hide it).
+      var o = j.siwc_outcome;
+      if (step && o && o.message && !j.message && !(o.pending && renderedSiwcFinal === o.pending)) {
+        local[step].notice = { kind: o.ok ? 'ok' : 'bad', text: o.message };
+        render();
+      }
       return j;
     }).catch(function (e) { inflight--; if (!e || !e.gone) { if (step) { local[step] = local[step] || {}; local[step].notice = { kind: 'bad', text: hostedApp()
       ? T('Briglia stopped answering. Open the Briglia app to see what happened.', 'Briglia non risponde più. Apri l’app Briglia per vedere cosa è successo.')
@@ -226,7 +235,11 @@
   }
 
   // ---------- views ----------
+  // (0.2.80) The pending id of the sign-in final the last render showed in
+  // the official panel (`siwc-flow-message`), or null.
+  var renderedSiwcFinal = null;
   function render() {
+    renderedSiwcFinal = null;
     // Re-rendering must not steal the caret from a field being typed in.
     var focused = document.activeElement && document.activeElement.id ? document.activeElement.id : null;
     var caret = focused && document.activeElement.selectionStart !== undefined ? document.activeElement.selectionStart : null;
@@ -449,12 +462,18 @@
       local.phone = { notice: { kind: 'ok', text: T('Paired: ', 'Abbinato: ') + (who ? who.name : P.just_paired) + '. ' +
         T('This phone starts a new chat.', 'Questo telefono inizia una chat nuova.') } };
       kids[2] = notice('phone');
-    } else if (P.code_ended) {
-      local.phone = { notice: { kind: 'info', text: T('The code is no longer valid. Make a new one to pair a phone.', 'Il codice non è più valido. Creane uno nuovo per abbinare un telefono.') } };
-      kids[2] = notice('phone');
-    } else if (P.code_untracked) {
-      local.phone = { notice: { kind: 'info', text: T('This code is no longer tracked here, so it is not shown any more. Make a new one to pair a phone.', 'Questo codice non è più seguito qui, quindi non viene più mostrato. Creane uno nuovo per abbinare un telefono.') } };
-      kids[2] = notice('phone');
+    } else if (P.code_ended || P.code_untracked) {
+      var codeNews = P.code_ended
+        ? T('The code is no longer valid. Make a new one to pair a phone.', 'Il codice non è più valido. Creane uno nuovo per abbinare un telefono.')
+        : T('This code is no longer tracked here, so it is not shown any more. Make a new one to pair a phone.', 'Questo codice non è più seguito qui, quindi non viene più mostrato. Creane uno nuovo per abbinare un telefono.');
+      // (0.2.80) An action that failed keeps its notice (a reset that did
+      // not finish says to run it again); the code's news goes beside it.
+      if (local.phone && local.phone.notice && local.phone.notice.kind === 'bad') {
+        kids.splice(3, 0, h('div', { class: 'notice info', id: 'phone-code-news' }, [codeNews]));
+      } else {
+        local.phone = { notice: { kind: 'info', text: codeNews } };
+        kids[2] = notice('phone');
+      }
     }
     if (P.code) {
       var left = P.code.seconds_left || 0;
@@ -474,7 +493,7 @@
     }
     if (phones.length) {
       kids.push(h('div', { class: 'acards', id: 'phone-list' }, phones.map(function (p) {
-        var confirming = phoneConfirm && phoneConfirm.id === p.id;
+        var confirming = phoneConfirm && phoneConfirm.pairing === p.pairing;
         var body = [h('div', { class: 'top' }, [h('span', { class: 'ttl', text: p.name }), h('span', { class: 'badge ok', text: T('Paired', 'Abbinato') })]),
           h('div', { class: 'val', text: T('Since ', 'Dal ') + phoneDate(p.paired_at) + ' · id ' + p.id })];
         if (confirming) {
@@ -484,17 +503,17 @@
             : T('Remove this phone? It stops receiving messages. Its chat stays readable on that phone.',
                 'Rimuovere questo telefono? Non riceverà più messaggi. La sua chat resta leggibile su quel telefono.') }));
           body.push(h('div', { class: 'acts' }, [
-            h('button', { class: 'btn danger small', type: 'button', id: 'phone-confirm-' + p.id, disabled: inflight > 0, onclick: function () {
+            h('button', { class: 'btn danger small', type: 'button', id: 'phone-confirm-' + p.pairing, disabled: inflight > 0, onclick: function () {
               var erase = phoneConfirm.kind === 'erase'; phoneConfirm = null;
-              act('phone_remove', { id: p.id, name: p.name, erase: erase }, 'phone');
+              act('phone_remove', { id: p.id, pairing: p.pairing, name: p.name, erase: erase }, 'phone');
             } }, [phoneConfirm.kind === 'erase' ? T('Remove and erase', 'Rimuovi e cancella') : T('Remove', 'Rimuovi')]),
             h('button', { class: 'btn ghost small', type: 'button', onclick: function () { phoneConfirm = null; render(); } }, [T('Cancel', 'Annulla')])]));
         } else {
           body.push(h('div', { class: 'acts' }, [
-            h('button', { class: 'btn secondary small', type: 'button', id: 'phone-remove-' + p.id, disabled: inflight > 0 || !!P.held,
-              onclick: function () { phoneConfirm = { kind: 'remove', id: p.id }; render(); } }, [T('Remove', 'Rimuovi')]),
-            h('button', { class: 'btn ghost small', type: 'button', id: 'phone-erase-' + p.id, disabled: inflight > 0 || !!P.held,
-              onclick: function () { phoneConfirm = { kind: 'erase', id: p.id }; render(); } }, [T('Remove and erase', 'Rimuovi e cancella')])]));
+            h('button', { class: 'btn secondary small', type: 'button', id: 'phone-remove-' + p.pairing, disabled: inflight > 0 || !!P.held,
+              onclick: function () { phoneConfirm = { kind: 'remove', pairing: p.pairing }; render(); } }, [T('Remove', 'Rimuovi')]),
+            h('button', { class: 'btn ghost small', type: 'button', id: 'phone-erase-' + p.pairing, disabled: inflight > 0 || !!P.held,
+              onclick: function () { phoneConfirm = { kind: 'erase', pairing: p.pairing }; render(); } }, [T('Remove and erase', 'Rimuovi e cancella')])]));
         }
         return h('div', { class: 'acard on' }, body);
       })));
@@ -1438,16 +1457,20 @@
           [h('div', { class: 'n', text: pr.label + (i === 0 ? T(' · default', ' · predefinito') : '') }), h('div', { class: 's', text: orHostText(pr) })]);
       }).concat([h('button', { class: 'choice' + (!isPreset || ms.other ? ' sel' : ''), type: 'button', disabled: inflight > 0, id: 'or-other',
         onclick: function () { ms.other = true; render(); } },
-        [h('div', { class: 'n', text: T('Other model…', 'Altro modello…') }), h('div', { class: 's', text: T('Any OpenRouter model id. No host is pinned automatically.', 'Qualsiasi ID di modello OpenRouter. Nessun host viene fissato in automatico.') })])])));
+        [h('div', { class: 'n', text: T('Other model…', 'Altro modello…') }), h('div', { class: 's', text: T('Any OpenRouter model id. A model listed above is handled as listed, its suggested host included; others get no automatic host.', 'Qualsiasi ID di modello OpenRouter. Un modello dell’elenco qui sopra viene trattato come nell’elenco, host suggerito compreso; gli altri non ricevono un host in automatico.') })])])));
       if (ms.other || !isPreset) {
         out.push(field('or-model', { label: T('Model id', 'ID del modello'), placeholder: 'moonshotai/kimi-k3', auto: false, button: T('Use this model', 'Usa questo modello'), onSubmit: function (v, current) {
-          return act('provider_model', { profile: 'openrouter', model: v, text_only: !!ms.textOnly }, 'ai', current);
+          // (0.2.80) A listed model typed here is that model: it sees images, as the list's own choice.
+          var listed = presets.some(function (pr) { return pr.id === String(v).trim(); });
+          return act('provider_model', { profile: 'openrouter', model: v, text_only: listed ? false : !!ms.textOnly }, 'ai', current);
         } }));
         out.push(h('p', { class: 'small' }, [link('https://openrouter.ai/models', T('Browse models', 'Sfoglia i modelli'))]));
       }
       out.push(h('p', { class: 'small' }, [T('In use: ', 'In uso: '), h('b', { text: p.model })]));
       out.push(orHostToggle());
-      if (ms.other || !isPreset) out.push(visionToggle('or-model'));
+      // (0.2.80) No vision choice for a listed model typed under "Other": it would be ignored.
+      var typedListed = presets.some(function (pr) { return pr.id === String(ms.value || '').trim(); });
+      if ((ms.other || !isPreset) && !typedListed) out.push(visionToggle('or-model'));
       if (p.active) out.push(effortRow('openrouter'));
       out.push(newKeyButton(st));
       out.push(switchRow());
@@ -1637,7 +1660,8 @@
     // The flow's own outcome (a browser callback error, the timeout, saved
     // but not switched): shown after polling, not only after a button.
     if (sw.flow_message && (f.state === 'failed' || f.state === 'cancelled' || (f.state === 'done' && f.outcome !== 'signed_in'))) {
-      out.push(h('div', { class: 'notice ' + (f.state === 'done' ? 'info' : 'warn'), id: 'siwc-flow-message' }, [sw.flow_message]));
+      out.push(h('div', { class: 'notice ' + (f.state === 'done' ? 'info' : 'warn'), id: 'siwc-flow-message', 'data-siwc-final': f.pending || null }, [sw.flow_message]));
+      renderedSiwcFinal = f.pending || null;
     }
     if (f.first_use && f.state === 'done' && !siwcUI.firstUseSeen) {
       out.push(h('div', { class: 'notice info', id: 'siwc-first-use' }, [h('div', {}, [

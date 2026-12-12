@@ -48,12 +48,14 @@ extension MenuSelftestContext {
                   && ai(wf)["openrouter_default_label"] as? String == "DeepSeek V4.1 Flash 1017"
                   && ai(wf)["openrouter_default_host"] as? String == "Together"
                   && (ai(wf)["openrouter_pin"] as? [String]) == [])
-            check("or-picker: seven presets in the owner's order (GPT-6.2 Sol and Astra after GPT-6 Luna since 0.2.71), each saying whether/which host is pinned automatically",
-                  rows.map { $0["id"] as? String ?? "" } == [MenuWorkflow.openRouterDefaultModel, plain, haiku, luna, "openai/gpt-6.2-sol", "openai/gpt-6.2-astra", glm]
+            check("or-picker: nine presets in the owner's order (GPT-6.2 Sol and Astra after GPT-6 Luna since 0.2.71, GPT-6.3 Astra and GPT-6.1 Terra after them since 0.2.80), each saying whether/which host is pinned automatically",
+                  rows.map { $0["id"] as? String ?? "" } == [MenuWorkflow.openRouterDefaultModel, plain, haiku, luna, "openai/gpt-6.2-sol", "openai/gpt-6.2-astra",
+                                                              "openai/gpt-6.3-astra", "openai/gpt-6.1-terra", glm]
                   && MenuWorkflow.openRouterDefaultModel == ds1017
-                  && rows.map { $0["label"] as? String ?? "" }[4...5] == ["GPT-6.2 Sol", "GPT-6.2 Astra"]
-                  && rows.map { $0["host_state"] as? String ?? "" } == Array(repeating: "auto_will_pin", count: 7)
-                  && rows.map { ($0["hosts"] as? [String]) ?? [] } == [["Together"], ["Together"], ["Google Vertex"], ["OpenAI"], ["OpenAI"], ["OpenAI"], ["Together"]], "\(rows)")
+                  && rows.map { $0["label"] as? String ?? "" }[4...7] == ["GPT-6.2 Sol", "GPT-6.2 Astra", "GPT-6.3 Astra", "GPT-6.1 Terra"]
+                  && rows.map { $0["host_state"] as? String ?? "" } == Array(repeating: "auto_will_pin", count: 9)
+                  && rows.map { ($0["hosts"] as? [String]) ?? [] } == [["Together"], ["Together"], ["Google Vertex"], ["OpenAI"], ["OpenAI"], ["OpenAI"],
+                                                                          ["OpenAI"], ["OpenAI"], ["Together"]], "\(rows)")
 
             // 2. First setup → the default preset's host, with the host list and the page's basis.
             let r = await act(wf, ["action": "provider_key", "profile": "openrouter", "key": w.good["openrouter"]!])
@@ -98,6 +100,15 @@ extension MenuSelftestContext {
             check("or-picker: another model gets no automatic host and keeps the page's vision choice",
                   ok(r2) && orEntry(w, "moonshotai/kimi-k3") == nil && (ai(wf)["openrouter_pin"] as? [String]) == []
                   && lastOpenRouterSection(w)["text_only"] as? Bool == true)
+            // 6b. (0.2.80) A listed model's id typed under "Other" is that
+            // preset (the page sends text_only false): the new GPT-6.3 Astra
+            // requests its OpenAI host, as the list's own choice does. (An
+            // existing preset typed the same way: step 7, GPT-6 Luna.)
+            w.orHosts["openai/gpt-6.3-astra"] = ["openai", "azure"]
+            r2 = await act(wf, ["action": "provider_model", "profile": "openrouter", "model": "openai/gpt-6.3-astra", "text_only": false])
+            check("or-picker: GPT-6.3 Astra typed as another model is handled as its preset: the OpenAI host pinned by the preset rule, images on",
+                  ok(r2) && orEntry(w, "openai/gpt-6.3-astra")?.hosts == ["openai"] && orEntry(w, "openai/gpt-6.3-astra")?.by == .preset
+                  && lastOpenRouterSection(w)["text_only"] as? Bool == false, msg(r2))
             // 7. Luna: OpenAI's standard endpoint, never the flex tier (listing tier-first, no metadata → suffix rule).
             w.orHosts[luna] = ["openai/flex", "openai/fast", "azure", "openai"]
             r2 = await act(wf, ["action": "provider_model", "profile": "openrouter", "model": luna])
@@ -299,6 +310,18 @@ extension MenuSelftestContext {
         res = await SetupAPICore.apply(provider(haiku, key: nil, extra: ["preset_host_pin": true]))
         check("or-picker api: A→B→A keeps Haiku automatic (no list read, no preset override)",
               res["ok"] as? Bool == true && entry(haiku)?.hosts == [] && OpenRouterProviderPin.pinnedSlugs().isEmpty && asked.isEmpty, "\(asked)")
+        // (0.2.80, H.3) openrouter_pin reset_default for a model that is now
+        // a preset: with a listing that has the standard OpenAI host, it pins
+        // OpenAI; with a listing that fails, no pin.
+        for (label, listing) in [("a listing with OpenAI's standard host", ["model": "openai/gpt-6.3-astra", "endpoints": [["tag": "openai", "service_tier": NSNull()], ["tag": "azure", "service_tier": NSNull()]]] as [String: Any]),
+                                 ("a listing that failed", ["model": "openai/gpt-6.3-astra", "error": "OpenRouter answered HTTP 503"] as [String: Any])] {
+            res = await SetupAPICore.apply(["openrouter_pin": ["model": "openai/gpt-6.3-astra", "choice": "reset_default", "expected_basis": basis(), "host_listing": listing]])
+            let pinned = entry("openai/gpt-6.3-astra")?.hosts ?? []
+            check("or-picker api (0.2.80): openrouter_pin reset_default for GPT-6.3 Astra with \(label) → \(label.hasPrefix("a listing with") ? "OpenAI pinned by the preset rule" : "no pin")",
+                  res["ok"] as? Bool == true && (label.hasPrefix("a listing with") ? pinned == ["openai"] && entry("openai/gpt-6.3-astra")?.by == .preset : pinned.isEmpty),
+                  "\(res) \(pinned)")
+        }
+
         // Stale basis on openrouter_pin: refused, nothing written.
         let stale = basis()
         try? OpenRouterProviderPin._testSetPin(["anthropic"])

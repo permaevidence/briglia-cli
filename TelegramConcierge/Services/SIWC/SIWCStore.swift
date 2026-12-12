@@ -475,7 +475,16 @@ struct SIWCStore {
             file.pendingLogin = id
             file.pendingLoginBy = owner
             file.pendingExpiresAt = nowSeconds + Int(SIWCEndpoint.attemptLifetime)
-            try writeTokens(file)
+            do { try writeTokens(file) } catch {
+                // (0.2.80) A failure after the rename (`ReplacedButNotDurable`)
+                // leaves this marker in the file, and the caller never gets
+                // its id: clear exactly it now, while the id is known.
+                if var now = try? readTokens(), now.pendingLogin == id {
+                    now.pendingLogin = nil; now.pendingLoginBy = nil; now.pendingExpiresAt = nil
+                    try? writeTokens(now)
+                }
+                throw error
+            }
             return id
         }
     }
@@ -497,9 +506,12 @@ struct SIWCStore {
         try await locked { try cancelOwnedPendingLocked(profile: profile) }
     }
 
-    func cancelOwnedPendingLocked(profile: String) throws -> OwnedCancel {
+    /// With `pending` (0.2.80): only that marker; another one (a later
+    /// attempt superseded it) is left alone and answered `.none`.
+    func cancelOwnedPendingLocked(profile: String, pending: String? = nil) throws -> OwnedCancel {
         do {
-            guard var file = try readTokens(), file.pendingLogin != nil else { return .none }
+            guard var file = try readTokens(), let marker = file.pendingLogin else { return .none }
+            if let pending, marker != pending { return .none }
             guard (file.pendingLoginBy ?? AssistantProfile.defaultName) == profile else { return .foreign }
             file.pendingLogin = nil; file.pendingLoginBy = nil; file.pendingExpiresAt = nil
             try writeTokens(file)

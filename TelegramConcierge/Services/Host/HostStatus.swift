@@ -88,6 +88,11 @@ enum HostStatus {
             "pairing": pairing,
         ] as [String: Any]
         out["keep_awake"] = KeepAwake.statusBlock(settings: settings)
+        // (0.2.80) This running owner's own capabilities (an older owner may
+        // still run until it restarts): what a managing program shows.
+        // Safety does not depend on it: an older owner refuses
+        // `unpair_checked` and the attempt-named sign-in actions.
+        out["capabilities"] = SetupAPICore.capabilities
         // The landing folder (~/Documents/Briglia), as this owner's own check
         // last found it: available, waiting (macOS is asking), not_allowed,
         // not_known (not back yet, or another failure, in landing_reason).

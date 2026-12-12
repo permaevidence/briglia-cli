@@ -85,6 +85,7 @@ struct GPTProfileSelftest: AsyncParsableCommand {
         if t.runs("M") { matcherTests(t) }
         if t.runs("R") { resolutionTests(t) }
         if t.runs("G") { gpt62Tests(t) }
+        if t.runs("E") { gpt63Tests(t) }
         if t.runs("U") { surfaceTests(t) }
         if t.runs("P") { await promptTests(t) }
         if t.runs("L") { await leaseTests(t) }

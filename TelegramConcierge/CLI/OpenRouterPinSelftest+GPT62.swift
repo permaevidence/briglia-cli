@@ -7,13 +7,16 @@ import Foundation
 extension ORPinSuite {
     func gpt62Presets() {
         let sol = "openai/gpt-6.2-sol", astra = "openai/gpt-6.2-astra"
+        let astra63 = "openai/gpt-6.3-astra", terra61 = "openai/gpt-6.1-terra"
         let all = OpenRouterPresets.all
-        check("W62 the two new presets: keys, ids, labels and the OpenAI host; right after GPT-6 Luna, Sol before Astra",
+        check("W62 the GPT presets: keys, ids, labels and the OpenAI host; right after GPT-6 Luna: GPT-6.2 Sol, GPT-6.2 Astra, then (0.2.80) GPT-6.3 Astra and GPT-6.1 Terra",
               OpenRouterPresets.preset(forKey: "sol62") == OpenRouterPresets.Preset(key: "sol62", id: sol, label: "GPT-6.2 Sol", autoHost: "openai", autoHostName: "OpenAI")
               && OpenRouterPresets.preset(forKey: "astra62") == OpenRouterPresets.Preset(key: "astra62", id: astra, label: "GPT-6.2 Astra", autoHost: "openai", autoHostName: "OpenAI")
-              && all.map(\.key) == ["dsflash1017", "default", "haiku55", "luna", "sol62", "astra62", "glm53flash"])
+              && OpenRouterPresets.preset(forKey: "astra63") == OpenRouterPresets.Preset(key: "astra63", id: astra63, label: "GPT-6.3 Astra", autoHost: "openai", autoHostName: "OpenAI")
+              && OpenRouterPresets.preset(forKey: "terra61") == OpenRouterPresets.Preset(key: "terra61", id: terra61, label: "GPT-6.1 Terra", autoHost: "openai", autoHostName: "OpenAI")
+              && all.map(\.key) == ["dsflash1017", "default", "haiku55", "luna", "sol62", "astra62", "astra63", "terra61", "glm53flash"])
         check("W62 the five older presets keep their keys, ids, labels and hosts, in the same relative order",
-              all.filter { !["sol62", "astra62"].contains($0.key) } == [
+              all.filter { !["sol62", "astra62", "astra63", "terra61"].contains($0.key) } == [
                 OpenRouterPresets.Preset(key: "dsflash1017", id: ds1017, label: "DeepSeek V4.1 Flash 1017", autoHost: "together", autoHostName: "Together"),
                 OpenRouterPresets.Preset(key: "default", id: dflt, label: "DeepSeek V4.1 Flash", autoHost: "together", autoHostName: "Together"),
                 OpenRouterPresets.Preset(key: "haiku55", id: haiku, label: "Claude Haiku 5.5", autoHost: "google-vertex", autoHostName: "Google Vertex"),
@@ -22,7 +25,7 @@ extension ORPinSuite {
         check("W62 the setup default is still the first preset (the 1017 snapshot), not a GPT model",
               ProviderProfiles.openRouterSetupDefaultModel == ds1017 && all.first?.id == ds1017)
         check("W62 preset keys and ids are unique", Set(all.map(\.key)).count == all.count && Set(all.map(\.id)).count == all.count)
-        for (key, id) in [("sol62", sol), ("astra62", astra)] {
+        for (key, id) in [("sol62", sol), ("astra62", astra), ("astra63", astra63), ("terra61", terra61)] {
             check("W62 Telegram button bm1:r:\(key): decoded back, command is /model \(id)",
                   TelegramCommandMenu.encode(.openRouterPreset(key: key)) == "bm1:r:\(key)"
                   && TelegramCommandMenu.decode("bm1:r:\(key)") == .openRouterPreset(key: key)
@@ -42,7 +45,7 @@ extension ORPinSuite {
         check("W62 today's listing without tier metadata: the tier endpoints are still not covered by the base slug",
               !Pin.matches(pin: "openai", endpoint: ep("openai/fast")) && !Pin.matches(pin: "openai", endpoint: ep("openai/ultrafast")))
 
-        for model in [sol, astra] {
+        for model in [sol, astra, astra63, terra61] {
             let served = Pin.HostListing(model: model, result: .success(real))
             // A first pick on an install that never chose a host for it.
             reset(orStore(model: dflt))
@@ -85,14 +88,16 @@ extension ORPinSuite {
                   == "Host: OpenAI, pinned automatically when picked")
         }
 
-        // The Telegram picker with seven presets.
+        // The Telegram picker with nine presets (0.2.80).
         let rows = ConversationManager.openRouterRows(store: orStore(model: dflt))
         let menu = TelegramCommandMenu.modelMenu(catalog: .openrouter(rows), profile: "openrouter", current: sol)
-        check("W62 the OpenRouter menu: seven preset buttons in order + Other; the text stays inside Telegram's 4096 characters",
-              menu.rows.count == 8 && menu.rows.prefix(7).map { $0[0].data } == all.map { "bm1:r:\($0.key)" }
-              && menu.rows[7][0].data == "bm1:m:?" && menu.rows[4][0].label.contains("GPT-6.2 Sol") && menu.rows[5][0].label.contains("GPT-6.2 Astra")
+        check("W62 the OpenRouter menu: nine preset buttons in order + Other; the text stays inside Telegram's 4096 characters",
+              menu.rows.count == 10 && menu.rows.prefix(9).map { $0[0].data } == all.map { "bm1:r:\($0.key)" }
+              && menu.rows[9][0].data == "bm1:m:?" && menu.rows[4][0].label.contains("GPT-6.2 Sol") && menu.rows[5][0].label.contains("GPT-6.2 Astra")
+              && menu.rows[6][0].label.contains("GPT-6.3 Astra") && menu.rows[7][0].label.contains("GPT-6.1 Terra")
               && menu.rows.allSatisfy { $0[0].data.utf8.count <= 64 } && menu.text.count < 4096
-              && menu.text.contains("• GPT-6.2 Sol — openai/gpt-6.2-sol") && menu.text.contains("• GPT-6.2 Astra — openai/gpt-6.2-astra"),
+              && menu.text.contains("• GPT-6.2 Sol — openai/gpt-6.2-sol") && menu.text.contains("• GPT-6.2 Astra — openai/gpt-6.2-astra")
+              && menu.text.contains("• GPT-6.3 Astra — openai/gpt-6.3-astra") && menu.text.contains("• GPT-6.1 Terra — openai/gpt-6.1-terra"),
               "\(menu.rows.map { $0[0].label }) \(menu.text.count)")
         reset()
     }

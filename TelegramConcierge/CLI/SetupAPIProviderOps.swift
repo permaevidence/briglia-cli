@@ -12,10 +12,20 @@ extension SetupAPICore {
     /// preparation changes nothing durable before the owner admits the id.
     static let callerIDSections: Set<String> = ["provider", "openrouter_pin", "server", "openai", "serper", "jina", "identity"]
 
-    static let capabilities = [
-        "request_id", "settings_result", "settings_cancel", "settings_pending",
-        "key_address_rule", "server_models", "openrouter_setup_default", "packs_setup",
-    ]
+    /// 0.2.80: `siwc_attempt_ids` (the sign-in actions that name an attempt,
+    /// and `pending` on every answer about one), `telegram_remove` (the
+    /// guarded bot removal verb), `unpair_checked` (the guarded phone removal
+    /// by pairing id, every answer marked `checked`), and on macOS, when this
+    /// process can read its own code, `responder_cdhash`.
+    static let capabilities: [String] = {
+        var list = [
+            "request_id", "settings_result", "settings_cancel", "settings_pending",
+            "key_address_rule", "server_models", "openrouter_setup_default", "packs_setup",
+            "siwc_attempt_ids", "telegram_remove", "unpair_checked",
+        ]
+        if ResponderIdentity.cdhash != nil { list.append("responder_cdhash") }
+        return list
+    }()
 
     private static func okPayload() -> [String: Any] { ["schema": schemaVersion, "ok": true] }
 

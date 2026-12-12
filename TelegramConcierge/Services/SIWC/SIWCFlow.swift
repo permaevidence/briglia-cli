@@ -153,8 +153,19 @@ final class SIWCFlow {
         let mode: Mode
         let epoch: Int
         var task: Task<Void, Never>?
-        var finished = false
-        var waiters: [CheckedContinuation<Void, Never>] = []
+        /// (0.2.80) The attempt's one final answer, fixed (with its
+        /// `pending`) the moment it ends, before cleanup runs. Every waiter,
+        /// the finish callback, the operation that ended it and every request
+        /// naming it get exactly this value.
+        var final: Status?
+        var finished: Bool { final != nil }
+        /// Cleanup after the end (listener, marker, reservation, activity) is
+        /// done; waiters resume only then.
+        var cleaned = false
+        /// A callback or a paste is being handled: a second one is ignored
+        /// (claimed synchronously, before the first suspension).
+        var claimed = false
+        var waiters: [CheckedContinuation<Status, Never>] = []
         var onFinish: ((Status) -> Void)?
         /// The authority of the request whose paste is being finished (a
         /// phone's `siwc finish`): checked at the save's last write-free
@@ -168,9 +179,18 @@ final class SIWCFlow {
 
     private var session: Session?
     private(set) var status = Status()
-    /// The last session that ended had a finish callback (its own result
-    /// message), so a paste that ended it needs no second reply.
-    private(set) var lastFinishNotified = false
+    /// (0.2.80) The final answer of the last attempt that ended, kept apart
+    /// from `status` (a later refused start does not erase it): what a
+    /// request naming that attempt is answered with.
+    private(set) var lastFinal: Status?
+    /// A start is between its check and its session (it suspends there): a
+    /// second start is refused, as during a wait.
+    private var starting = false
+
+    /// Selftests only: named suspension points (`start` after the
+    /// reservation, `end` after the final is fixed and before cleanup,
+    /// `watch` after the listener's `take()` returned a callback).
+    nonisolated(unsafe) static var suspendForTesting: (@MainActor (String) async -> Void)?
     /// The pending sign-in of this process is still waiting for the user.
     var isWaiting: Bool { session != nil && status.state == "waiting" }
 
@@ -178,12 +198,17 @@ final class SIWCFlow {
     /// `newRegistration` = "register Briglia again" / another account.
     func start(mode: Mode, consent: Bool = false, newRegistration: Bool = false,
                onFinish: ((Status) -> Void)? = nil) async -> Status {
-        if session != nil, ["waiting", "finishing", "cancelling"].contains(status.state) {
+        if starting || (session != nil && ["waiting", "finishing", "cancelling"].contains(status.state)) {
             return fail(Self.alreadyWaitingMessage, outcome: "refused", keepSession: true)
         }
         if SIWCEndpoint.disabledByEnvironment() { return fail(SIWCEndpoint.disabledMessage, outcome: "refused") }
         let epoch: Int
         do { epoch = try ReplacementEpoch.read() } catch { return fail("Briglia's settings can't be read; nothing was started.", outcome: "refused") }
+        // (0.2.80) Reserved before the first suspension: two starts can no
+        // longer both pass the check above.
+        starting = true
+        defer { starting = false }
+        if let hook = Self.suspendForTesting { await hook("start") }
         let signIn = makeSignIn()
         // A returning sign-in reuses the store's active registration (unless
         // it is broken, or the user asked for a new one).
@@ -230,6 +255,17 @@ final class SIWCFlow {
                 return
             }
             if let outcome = await s.listener?.take() {
+                // (0.2.80) A paste may have claimed the attempt (or a cancel
+                // revoked it) while `take()` was suspended: then the paste
+                // or the cancel decides, and this callback is not used.
+                if let hook = Self.suspendForTesting { await hook("watch") }
+                guard !Task.isCancelled, session === s, !s.finished, !s.claimed, !s.validity.isRevoked else { return }
+                // A memory operation took the attempt away meanwhile (it
+                // does not revoke it): settled as at the top of the loop.
+                guard SIWCActivity.shared.has(s.attempt.id) else {
+                    await end(s, state: "cancelled", message: Self.cancelledElsewhere, outcome: "cancelled", cancelAttempt: false)
+                    return
+                }
                 await handle(outcome, s)
                 return
             }
@@ -243,36 +279,71 @@ final class SIWCFlow {
     /// carried to the save's and the activation's decisions; nil for every
     /// other caller, whose paths are as they were.
     func paste(_ text: String, authority: (@Sendable () throws -> Void)? = nil) async -> String {
-        guard let s = session, status.state == "waiting" else {
-            // Caught with no attempt pending (never started, expired,
-            // cancelled, superseded, or after a restart).
-            if case .rejected(let r) = CallbackPaste.parse(text, expectation: nil), r != .noneWaiting { return r.rawValue }
-            return status.outcome == "expired" ? CallbackPaste.Rejection.expired.rawValue + " Start again with /subscription login."
-                                               : CallbackPaste.Rejection.noneWaiting.rawValue
+        await pasteResult(text, authority: authority).reply
+    }
+
+    /// (0.2.80) What a paste did, about the attempt it acted on, never a
+    /// later one's:
+    /// - `reply`: the fixed reply;
+    /// - `status`: that attempt's final answer when the paste ended it, its
+    ///   current status when it continues (waiting, finishing, cancelling),
+    ///   `status` when no attempt was live;
+    /// - `reportedByFinish`: the paste ended an attempt whose own finish
+    ///   callback reports the outcome (its result message).
+    struct PasteResult {
+        var reply: String
+        var status: Status
+        var reportedByFinish = false
+    }
+
+    func pasteResult(_ text: String, authority: (@Sendable () throws -> Void)? = nil) async -> PasteResult {
+        guard let s = session, !s.finished else {
+            // Caught with no attempt live (never started, ended, after a
+            // restart): today's answer.
+            return PasteResult(reply: noneWaitingReply(text, after: status), status: status)
+        }
+        guard status.state == "waiting", !s.claimed else {
+            // Live but no longer waiting (finishing, cancelling): the
+            // rejection, with that attempt's own status.
+            return PasteResult(reply: noneWaitingReply(text, after: status), status: status)
+        }
+        func ended(_ reply: String) -> PasteResult {
+            PasteResult(reply: reply, status: s.final ?? status, reportedByFinish: s.final != nil && s.onFinish != nil)
         }
         if !SIWCActivity.shared.has(s.attempt.id) {
             await end(s, state: "cancelled", message: Self.cancelledElsewhere, outcome: "cancelled", cancelAttempt: false)
-            return CallbackPaste.Rejection.noneWaiting.rawValue
+            return ended(CallbackPaste.Rejection.noneWaiting.rawValue)
         }
         if clock() >= s.attempt.expiresAt {
             await end(s, state: "failed", message: CallbackPaste.Rejection.expired.rawValue, outcome: "expired")
-            return CallbackPaste.Rejection.expired.rawValue + " Start again with /subscription login."
+            return ended(CallbackPaste.Rejection.expired.rawValue + " Start again with /subscription login.")
         }
         let outcome = CallbackPaste.parse(text, expectation: s.attempt.expectation)
-        if case .rejected(let reason) = outcome { return reason.rawValue }
+        if case .rejected(let reason) = outcome { return PasteResult(reply: reason.rawValue, status: status) }
         s.task?.cancel()
         s.authority = authority
         await handle(outcome, s)
-        return status.message ?? "Done."
+        let result = s.final ?? status
+        return PasteResult(reply: result.message ?? "Done.", status: result, reportedByFinish: s.final != nil && s.onFinish != nil)
+    }
+
+    /// The fixed reply to a paste with no attempt waiting; `after` is the
+    /// answer it is given beside (an expiry says so).
+    private func noneWaitingReply(_ text: String, after: Status) -> String {
+        if case .rejected(let r) = CallbackPaste.parse(text, expectation: nil), r != .noneWaiting { return r.rawValue }
+        return after.outcome == "expired" ? CallbackPaste.Rejection.expired.rawValue + " Start again with /subscription login."
+                                          : CallbackPaste.Rejection.noneWaiting.rawValue
     }
 
     private func handle(_ outcome: SIWCCallbackOutcome, _ s: Session) async {
-        guard session === s, !s.finished, !s.validity.isRevoked else { return }
+        guard session === s, !s.finished, !s.claimed, !s.validity.isRevoked else { return }
         switch outcome {
         case .rejected: return
         case .error(let recognized):
+            s.claimed = true
             await end(s, state: "failed", message: Self.refusalMessage(recognized), outcome: "browser_error")
         case .code(let code, let clientId, _):
+            s.claimed = true
             status.state = "finishing"
             await s.listener?.stop()
             let result: SIWCSignInResult
@@ -425,15 +496,20 @@ final class SIWCFlow {
             // revoked validity already decides the outcome (never switched);
             // that sign-in reports its own result.
             if SettingsClient.inProcessWriter?.gate.tokenHeldByCurrentTask != nil {
-                return Status(state: status.state, mode: s.mode, message: Self.cancelWhileFinishingMessage)
+                var answer = Status(state: status.state, mode: s.mode, message: Self.cancelWhileFinishingMessage)
+                answer.pending = s.attempt.pending
+                return answer
             }
-            return await waitForEnd()
+            return await waitForEnd(of: s)
         }
         status.state = "cancelling"   // a paste arriving now is refused
         s.task?.cancel()
         await s.listener?.stop()
         var result = SettingsCommitResult(state: .applied, message: nil)
-        if let refusal = await writer.run({ result = await $0.commitSIWCCancel(store: s.signIn.store) }) {
+        // (0.2.80) Exactly this attempt's marker: one a later attempt of the
+        // same profile superseded it with is left alone.
+        let pending = s.attempt.pending
+        if let refusal = await writer.run({ result = await $0.commitSIWCCancel(store: s.signIn.store, pending: pending) }) {
             result = .refused(refusal)
         }
         // The attempt of this process is cancelled whatever the writer said
@@ -443,14 +519,69 @@ final class SIWCFlow {
             : (result.state == .applied || result.state == .partial ? "ChatGPT sign-in cancelled." : (result.message ?? "ChatGPT sign-in cancelled."))
         await end(s, state: browserFailed ? "failed" : "cancelled", message: message,
                   outcome: browserFailed ? "browser_failed" : "cancelled", cancelAttempt: false)
-        return status
+        // Another path may have ended it first (an expiry while cancelling):
+        // that is its one definitive answer.
+        return s.final ?? status
     }
 
-    /// Wait until the current session ends (setup-api wait mode).
-    func waitForEnd() async -> Status {
-        guard let s = session, !s.finished else { return status }
-        await withCheckedContinuation { s.waiters.append($0) }
-        return status
+    /// (0.2.80) The answer to a request that names an attempt.
+    enum AttemptAnswer { case answer(Status), otherAttempt }
+
+    /// Cancel (or report a browser failure for) the attempt `pending` names,
+    /// decided on this actor before anything suspends:
+    /// - the current attempt is that one and has not ended: cancelled, as
+    ///   `cancel` does, answered with its final answer;
+    /// - it is that one and has ended (its final is fixed, even while its
+    ///   cleanup runs): that final answer, nothing more done;
+    /// - otherwise (another live attempt, another ended one, none):
+    ///   `otherAttempt`, nothing changes.
+    func cancelAttempt(_ pending: String, browserFailed: Bool = false) async -> AttemptAnswer {
+        switch which(pending) {
+        case .live: return .answer(await cancel(browserFailed: browserFailed))
+        case .ended(let final): return .answer(final)
+        case .other: return .otherAttempt
+        }
+    }
+
+    /// Paste for the attempt `pending` names: used only by that attempt
+    /// while it waits; for another one, `otherAttempt` and the text is not
+    /// used. That attempt ended: its final answer, with the fixed reply a
+    /// paste gets when none is waiting.
+    func pasteAttempt(_ pending: String, _ text: String, authority: (@Sendable () throws -> Void)? = nil) async -> (answer: AttemptAnswer, reply: String?) {
+        switch which(pending) {
+        case .live:
+            let result = await pasteResult(text, authority: authority)
+            return (.answer(result.status), result.reply)
+        case .ended(let final): return (.answer(final), noneWaitingReply(text, after: final))
+        case .other: return (.otherAttempt, nil)
+        }
+    }
+
+    private enum Which { case live, ended(Status), other }
+
+    /// Which attempt a named request is about (synchronous).
+    private func which(_ pending: String) -> Which {
+        if let s = session, s.attempt.pending == pending { return s.final.map { .ended($0) } ?? .live }
+        if let s = session, !s.finished { return .other }
+        if let last = lastFinal, last.pending == pending { return .ended(last) }
+        return .other
+    }
+
+    /// Wait until the current session ends (setup-api wait mode). With
+    /// `pending`: that attempt's final answer (at once when it already
+    /// ended), never another attempt's.
+    func waitForEnd(pending: String? = nil) async -> Status {
+        guard let s = session, pending == nil || s.attempt.pending == pending else {
+            if let pending, let last = lastFinal, last.pending == pending { return last }
+            return status
+        }
+        return await waitForEnd(of: s)
+    }
+
+    /// The final answer of `s`, after its cleanup.
+    private func waitForEnd(of s: Session) async -> Status {
+        if let final = s.final, s.cleaned { return final }
+        return await withCheckedContinuation { s.waiters.append($0) }
     }
 
     // MARK: End
@@ -467,17 +598,37 @@ final class SIWCFlow {
 
     private func end(_ s: Session, final: Status, cancelAttempt: Bool = false) async {
         guard !s.finished else { return }
-        s.finished = true
+        // (0.2.80) The one final answer of this attempt, naming it, fixed
+        // before anything suspends: every request about it now gets this.
+        var final = final
+        final.pending = s.attempt.pending
+        s.final = final
+        if session === s { status = final; lastFinal = final }
+        if let hook = Self.suspendForTesting { await hook("end") }
+        // (0.2.80) The cleanup runs in a task of its own, which inherits no
+        // cancellation: when the watcher itself ends the attempt (expiry, a
+        // browser error, a failed exchange), cancelling the watcher first
+        // made the store's lock throw and left the marker behind. The
+        // watcher is cancelled only after the cleanup; until then it cannot
+        // act on the attempt (its final is fixed).
+        // Always this attempt's exact, idempotent release (its marker only
+        // while still its own, its reservation by its id): a publication
+        // that replaced the token file and then threw before releasing the
+        // reservation leaves nothing behind either. (`cancelAttempt` only
+        // says the ending did not do it itself.)
+        _ = cancelAttempt
+        await Task { @MainActor in
+            await s.listener?.stop()
+            await s.signIn.cancel(s.attempt)
+            SIWCActivity.shared.finish(s.attempt.id)
+        }.value
         s.task?.cancel()
-        await s.listener?.stop()
-        if cancelAttempt { await s.signIn.cancel(s.attempt) }
-        SIWCActivity.shared.finish(s.attempt.id)
-        if session === s { status = final; lastFinishNotified = s.onFinish != nil }
-        for w in s.waiters { w.resume() }
+        s.cleaned = true
+        for w in s.waiters { w.resume(returning: final) }
         s.waiters = []
         s.onFinish?(final)
     }
 
     /// Selftests: forget the session (its attempt must already be ended).
-    func resetForTests() { session?.task?.cancel(); session = nil; status = Status() }
+    func resetForTests() { session?.task?.cancel(); session = nil; status = Status(); lastFinal = nil; starting = false }
 }

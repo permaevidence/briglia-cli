@@ -107,6 +107,7 @@ extension MidturnHarness {
             case "manager-fallback": await lab.s11Fallback()
             case "manager-presence": await lab.s11Presence()
             case "manager-phoneswitch": await lab.phoneSwitch()
+            case "manager-guards": await lab.guards()
             case "manager-hosts": await lab.s12Hosts()
             case "manager-hosts2": await lab.s12Hosts2()
             case PhoneChannelSelftest.killGroup: await lab.s7Kill()
@@ -139,6 +140,7 @@ final class PhoneManagerLab {
 
     static let phoneFiles = [LinkFile.pairings.rawValue, LinkFile.outbox.rawValue, LinkFile.receipts.rawValue, PhoneLinkDisk.relaysFileName]
         + PhoneSideFiles.all  // (Stage S11: the supervisor's files are phone files too)
+        + [PhoneLinkConfirmations.fileName]  // (0.2.80: goes with the pairings; the reset epoch stays across a reset)
 
     init(_ h: MidturnHarness, _ log: TransportLog, _ group: MultiThreadedEventLoopGroup) {
         self.h = h
@@ -165,7 +167,7 @@ final class PhoneManagerLab {
     /// state: no phone file, no phone key, no saved latest channel.
     func fresh() async -> ConversationManager {
         await endSection()
-        for name in Self.phoneFiles { try? FileManager.default.removeItem(at: StoragePaths.dataRoot.appendingPathComponent(name)) }
+        for name in Self.phoneFiles + [PhoneLinkEpoch.fileName] { try? FileManager.default.removeItem(at: StoragePaths.dataRoot.appendingPathComponent(name)) }
         try? KeychainHelper.delete(key: KeychainHelper.phoneLinkKeyKey)
         Prefs.store.removeObject(forKey: "last_user_channel_address")
         let made = await h.freshManager()
@@ -652,20 +654,20 @@ extension PhoneManagerLab {
                   none && inQueue && made.phoneReplacementRefusal() == nil, "none \(none) inQueue \(inQueue)")
         // A phone link that exists and has no key (a pairing was asked for
         // in this process and no key was made yet) has no receipts either.
-        for name in Self.phoneFiles { try? FileManager.default.removeItem(at: StoragePaths.dataRoot.appendingPathComponent(name)) }
+        for name in Self.phoneFiles + [PhoneLinkEpoch.fileName] { try? FileManager.default.removeItem(at: StoragePaths.dataRoot.appendingPathComponent(name)) }
         let service = made.ensurePhoneLink()
         log.check("CG13 a phone link without a key is not asked about receipts: a phone's message stays for the same reason as with no link",
                   service != nil && service?.snapshot().pause == .noKey
                     && made.phoneCarrierRemovalRefusal(of: [old]) == ConversationManager.phoneNoAuthorityRefusal,
                   "\(String(describing: service?.snapshot().pause)) \(made.phoneCarrierRemovalRefusal(of: [old]) ?? "nil")")
-        for name in Self.phoneFiles { try? FileManager.default.removeItem(at: StoragePaths.dataRoot.appendingPathComponent(name)) }
+        for name in Self.phoneFiles + [PhoneLinkEpoch.fileName] { try? FileManager.default.removeItem(at: StoragePaths.dataRoot.appendingPathComponent(name)) }
     }
 
     /// The seed of the paired-phone lifecycle fixture
     /// (`scripts/chat_lifecycle_baseline.py`).
     func seeded() async {
         await endSection()
-        for name in Self.phoneFiles { try? FileManager.default.removeItem(at: StoragePaths.dataRoot.appendingPathComponent(name)) }
+        for name in Self.phoneFiles + [PhoneLinkEpoch.fileName] { try? FileManager.default.removeItem(at: StoragePaths.dataRoot.appendingPathComponent(name)) }
         try? KeychainHelper.delete(key: KeychainHelper.phoneLinkKeyKey)
         var failure = ""
         do { try PhoneChannelSeed.pairedState() } catch { failure = "\(error)" }

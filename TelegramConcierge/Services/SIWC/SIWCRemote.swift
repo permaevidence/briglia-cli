@@ -12,6 +12,12 @@ enum SIWCRemote {
     static func handle(_ object: [String: Any], flow: SIWCFlow = .shared) async -> [String: Any] {
         let action = object["action"] as? String ?? ""
         var reply: [String: Any] = [:]
+        // (0.2.80) The plain actions never take `pending`: a caller that
+        // means one attempt uses the attempt-named action (an older owner
+        // refuses that instead of acting on whichever attempt is current).
+        if ["cancel", "failed", "paste"].contains(action), object["pending"] != nil {
+            return ["state": "failed", "refused": "invalid_value", "message": "pending goes with \(action)_attempt, not \(action).", "owner": "daemon"]
+        }
         switch action {
         case "start":
             let mode = SIWCFlow.Mode(rawValue: object["mode"] as? String ?? "browser") ?? .browser
@@ -20,13 +26,37 @@ enum SIWCRemote {
             if status.state == "waiting" { _ = await SIWCSurface.setOptIn(true, origin: "siwc") }
             reply = status.json
         case "paste":
-            let text = object["text"] as? String ?? ""
-            reply = flow.status.json
-            reply["reply"] = await flow.paste(text)
-            reply.merge(flow.status.json) { $1 }
+            // (0.2.80) The status of the attempt this paste acted on, not a
+            // merge of the statuses read before and after it (a later start
+            // could otherwise supply another attempt's fields).
+            let result = await flow.pasteResult(object["text"] as? String ?? "")
+            reply = result.status.json
+            reply["reply"] = result.reply
         case "status": reply = flow.status.json
         case "cancel": reply = await flow.cancel().json
         case "failed": reply = await flow.cancel(browserFailed: true).json
+        // (0.2.80) The same three, naming the attempt they are for. An owner
+        // from before 0.2.80 answers these with its unknown-action reply and
+        // acts on nothing; this one marks every answer `attempt_checked`.
+        case "cancel_attempt", "failed_attempt", "paste_attempt":
+            guard let pending = object["pending"] as? String, SIWCSetupAPI.validPending(pending) else {
+                reply = ["refused": "invalid_value", "message": SIWCSetupAPI.invalidPendingMessage]
+                break
+            }
+            let answer: SIWCFlow.AttemptAnswer
+            var pasteReply: String?
+            if action == "paste_attempt" {
+                (answer, pasteReply) = await flow.pasteAttempt(pending, object["text"] as? String ?? "")
+            } else {
+                answer = await flow.cancelAttempt(pending, browserFailed: action == "failed_attempt")
+            }
+            switch answer {
+            case .otherAttempt: reply = ["refused": "other_attempt", "message": SIWCSetupAPI.otherAttemptMessage]
+            case .answer(let status):
+                reply = status.json
+                if let pasteReply { reply["reply"] = pasteReply }
+            }
+            reply["attempt_checked"] = true
         case "logout":
             let r = await SIWCSurface.logout()
             reply = ["state": r.ok ? "done" : "failed", "message": r.message]

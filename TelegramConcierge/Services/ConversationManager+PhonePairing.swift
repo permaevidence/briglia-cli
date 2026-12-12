@@ -1,5 +1,10 @@
 import BrigliaLink
 import Foundation
+#if canImport(CryptoKit)
+import CryptoKit
+#else
+import Crypto
+#endif
 
 // MARK: - Pairing, the phones and their removal (experimental phone channel, stage S6)
 //
@@ -23,6 +28,10 @@ extension ConversationManager {
         let key: LinkPublicKey
         let name: String
         let pairedAt: Int64
+        /// (0.2.80) The stable, opaque pairing id a program removes a phone
+        /// by (`pairingID`): unlike the short id, no two pairings share it,
+        /// not even the same key paired again.
+        var pairing: String = ""
 
         static func == (one: PhoneEntry, other: PhoneEntry) -> Bool { one.id == other.id && one.key.hex == other.key.hex }
     }
@@ -134,13 +143,39 @@ extension ConversationManager {
         return short.isEmpty ? "phone" : short
     }
 
+    /// The first 32 hex characters of the SHA-256 of
+    /// `briglia-phone-pairing-v1 NUL <assistant key hex> NUL <phone key hex>
+    /// NUL <pairing generation> NUL <pairing time> NUL <reset epoch>`: public
+    /// values only. The assistant key changes with a reset (which restarts
+    /// the generation sequence); the generation changes when the same phone
+    /// key is paired again; the pairing time and the reset epoch
+    /// (`PhoneLinkEpoch`, written before a reset changes anything) tell
+    /// apart a pairing made after a reset that was interrupted before the
+    /// key went.
+    nonisolated static func pairingID(assistant: String, phone: LinkPublicKey, generation: Int64, pairedAt: Int64, resetEpoch: String) -> String {
+        let encoded = ["briglia-phone-pairing-v1", assistant.lowercased(), phone.hex.lowercased(), String(generation), String(pairedAt), resetEpoch]
+            .joined(separator: "\u{0}")
+        return String(SHA256.hash(data: Data(encoded.utf8)).map { String(format: "%02x", $0) }.joined().prefix(32))
+    }
+
+    nonisolated static func validPairingID(_ value: String) -> Bool {
+        value.count == 32 && value.allSatisfy { ("0"..."9").contains($0) || ("a"..."f").contains($0) }
+    }
+
     private func phoneEntry(_ device: LinkDevice) -> PhoneEntry {
-        PhoneEntry(id: LinkEnvelope.shortID(of: device.key), key: device.key, name: Self.phoneDisplayName(device.name), pairedAt: device.pairedAt)
+        PhoneEntry(id: LinkEnvelope.shortID(of: device.key), key: device.key, name: Self.phoneDisplayName(device.name), pairedAt: device.pairedAt,
+                   pairing: Self.pairingID(assistant: phoneLink?.assistantPublicKeyHex ?? "", phone: device.key, generation: device.pairingGeneration,
+                                           pairedAt: device.pairedAt, resetEpoch: PhoneLinkEpoch.read(directory: phoneLink?.dataDirectory ?? StoragePaths.dataRoot)))
     }
 
     /// The phones paired now; nil when it is not known (no phone link, or
     /// its files are not known right now).
+    /// Selftests only: the paired phones in place of the link's (0.2.80,
+    /// pairing ids that collide in their short id or repeat a key).
+    static var phoneEntriesForTesting: (() -> [PhoneEntry]?)?
+
     func pairedPhoneEntries() -> [PhoneEntry]? {
+        if let seam = Self.phoneEntriesForTesting { return seam() }
         guard let phoneLink else { return PhoneExperiment.isEnabled() ? [] : nil }
         // (No phone key: nothing was ever paired, or a reset removed it.)
         if phoneLink.snapshot().pause == .noKey { return [] }
@@ -148,13 +183,31 @@ extension ConversationManager {
     }
 
     /// Which phone a word names: its short id, or its name when exactly
-    /// one phone has it (compared without case).
-    func resolvePhone(_ word: String) -> Result<PhoneEntry, PhoneSurfaceRefusal> {
+    /// one phone has it (compared without case). `byPairing` (0.2.80, a
+    /// program's removal: `unpair_checked`, or `unpair` with `pairing`): the
+    /// word is a pairing id, matched exactly; none is `gone`. A short id or a
+    /// name is never tried there, so a phone that went is never replaced by
+    /// another one with the same short id.
+    func resolvePhone(_ word: String, byPairing: Bool = false) -> Result<PhoneEntry, PhoneSurfaceRefusal> {
+        // (0.2.80) No removal by pairing id while the reset epoch cannot be
+        // read: an id computed without it cannot tell two incarnations of a
+        // pairing apart.
+        if byPairing, PhoneLinkEpoch.read(directory: phoneLink?.dataDirectory ?? StoragePaths.dataRoot) == PhoneLinkEpoch.unreadableMarker {
+            return .failure(words(for: .filesNotKnown))
+        }
         guard let phones = pairedPhoneEntries() else {
             return .failure(words(for: .filesNotKnown))
         }
         let wanted = word.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !wanted.isEmpty else { return .failure(PhoneSurfaceRefusal(code: "which", text: "Say which phone: its name or its id (see /phones).")) }
+        if byPairing {
+            // Exactly one (a pairing id is unique; anything else is refused).
+            let matches = phones.filter { $0.pairing == wanted }
+            guard matches.count == 1 else {
+                return .failure(PhoneSurfaceRefusal(code: "gone", text: "That phone is not paired any more."))
+            }
+            return .success(matches[0])
+        }
         if let byID = phones.first(where: { $0.id == wanted.lowercased() }) { return .success(byID) }
         let byName = phones.filter { $0.name.caseInsensitiveCompare(wanted) == .orderedSame }
         if byName.count == 1 { return .success(byName[0]) }
@@ -181,6 +234,11 @@ extension ConversationManager {
         return nil
     }
 
+    /// (0.2.80) The refusal of an offer that would make a new phone key
+    /// over orphaned pairings (code `files`); the menu recognises it by
+    /// this text (it always talks to its own process).
+    nonisolated static let phoneOrphanedFilesText = "The phone link's files belong to a phone key that is missing, so a new pairing cannot use them. Reset the phone link (briglia menu, Phone app), then pair the phones again."
+
     private func words(for refusal: PhoneLinkRefusal) -> PhoneSurfaceRefusal {
         switch refusal {
         case .stopped: return PhoneSurfaceRefusal(code: "stopped", text: "The phone link is not running.")
@@ -188,6 +246,8 @@ extension ConversationManager {
             return PhoneSurfaceRefusal(
                 code: "files",
                 text: "The phone link's files cannot be read right now. Try again in a moment. If it stays like this, reset the phone link (briglia menu, Phone app) and pair the phones again.")
+        case .orphanedFiles:
+            return PhoneSurfaceRefusal(code: "files", text: Self.phoneOrphanedFilesText)
         case .storage: return PhoneSurfaceRefusal(code: "storage", text: "Could not save to disk. Nothing was changed. Try again.")
         case .relays: return PhoneSurfaceRefusal(code: "relays", text: "The relay addresses cannot be used.")
         case .offer:
@@ -291,13 +351,22 @@ extension ConversationManager {
     /// phone link. Without it the chat stays readable on the phone.
     /// `tellTelegram`: false when the removal was asked for on Telegram
     /// (its reply says it).
-    func removePhone(_ word: String, erase: Bool, tellTelegram: Bool = true) -> PhoneAnswer {
+    ///
+    /// `keepAWay` (0.2.80): refused `last_way` when removing this phone would
+    /// leave no way to talk to Briglia (the Mac app starter's rule,
+    /// `ReachRule`): decided on this owner's own phone list and stored
+    /// settings in the same main-actor section as the removal, so neither
+    /// can change in between. `byPairing`: see `resolvePhone`.
+    func removePhone(_ word: String, erase: Bool, tellTelegram: Bool = true, keepAWay: Bool = false, byPairing: Bool = false) -> PhoneAnswer {
         if let refusal = phoneOperationRefusal { return PhoneAnswer(ok: false, code: refusal.code, message: refusal.text) }
         guard let link = phoneLink else { return PhoneAnswer(ok: false, code: "gone", message: "No phone is paired.") }
         let entry: PhoneEntry
-        switch resolvePhone(word) {
+        switch resolvePhone(word, byPairing: byPairing) {
         case .failure(let why): return PhoneAnswer(ok: false, code: why.code, message: why.text)
         case .success(let found): entry = found
+        }
+        if keepAWay, let refusal = lastWayRefusal(removing: entry, link: link) {
+            return PhoneAnswer(ok: false, code: "last_way", message: refusal)
         }
         switch link.unpair(entry.key, erase: erase) {
         case .taken:
@@ -319,6 +388,40 @@ extension ConversationManager {
                 ok: false, code: "unknown_outcome",
                 message: "Could not confirm the removal (the disk reported a failure). Look at the list again in a moment.")
         }
+    }
+
+    /// (0.2.80, `keep_a_way`) Why removing `entry` would leave no way to
+    /// talk to Briglia, or nil when one remains. Synchronous, on the same
+    /// main-actor section as the removal. Unreadable facts never count: the
+    /// settings (never the default-on switch), the phone files, the record.
+    /// With Telegram absent another phone must count: the saved switch on,
+    /// a usable saved relay address, the saved key the running service's
+    /// (decoded exactly), and, by C.0, a phone of the running list other
+    /// than this one that a restart would recover from the saved files and
+    /// that the writer confirmed for that key, matched by pairing id.
+    private func lastWayRefusal(removing entry: PhoneEntry, link: PhoneLinkService) -> String? {
+        guard let phones = pairedPhoneEntries() else { return ReachRule.phoneWayNotKnownMessage }
+        guard case .value(let stored) = HostStoredState.settings() else { return ReachRule.phoneWayNotKnownMessage }
+        if HostStoredState.telegramConfigured(stored) { return nil }
+        let others = phones.filter { $0.key != entry.key }
+        guard !others.isEmpty, ReachRule.phoneSwitchSaved(stored) else { return ReachRule.phoneLastWayMessage }
+        switch link.savedRelayUsable() {
+        case true?: break
+        case false?: return ReachRule.phoneLastWayMessage
+        case nil: return ReachRule.phoneWayNotKnownMessage
+        }
+        guard let savedHex = stored[KeychainHelper.phoneLinkKeyKey], let saved = try? LinkSecretKey(hex: savedHex),
+              let running = link.assistantPublicKeyHex, saved.publicKey.hex == running else { return ReachRule.phoneWayNotKnownMessage }
+        guard let relays = link.relayList,
+              let countable = PhoneLinkRecovery.countable(keyHex: savedHex, relays: relays, canonical: link.canonicalRelay, directory: link.dataDirectory) else {
+            return ReachRule.phoneWayNotKnownMessage
+        }
+        let recovered = others.filter { countable.recovered.contains($0.pairing) }
+        guard !recovered.isEmpty else { return ReachRule.phoneNotRecoverableMessage }
+        guard recovered.contains(where: { countable.confirmed.contains($0.pairing) }) else {
+            return recovered.contains(where: { countable.gaps.contains($0.pairing) }) ? ReachRule.phoneNotRecoverableMessage : ReachRule.phoneNotConfirmedMessage
+        }
+        return nil
     }
 
     // MARK: Reset
@@ -362,6 +465,25 @@ extension ConversationManager {
         defer { endSwitchSensitive() }
         guard let link = ensurePhoneLink() else {
             return PhoneAnswer(ok: false, code: "unavailable", message: Self.phoneAppOffText)
+        }
+        // (0.2.80) The link's own refusals first, before anything is
+        // written; then a new reset epoch, part of every pairing id, so even
+        // a reset interrupted after the pairing files went (the same
+        // assistant key, the generation sequence restarted) never lets a
+        // later pairing repeat an earlier one's id. Not written: refused,
+        // nothing changed. Written but not confirmed durable: the reset
+        // stops before anything is removed (the ids have changed already).
+        if let refusal = link.resetRefusal() {
+            let why = words(for: refusal)
+            return PhoneAnswer(ok: false, code: why.code, message: why.text)
+        }
+        switch PhoneLinkEpoch.writeFresh(directory: link.dataDirectory) {
+        case .written: break
+        case .notWritten:
+            let why = words(for: .storage)
+            return PhoneAnswer(ok: false, code: why.code, message: why.text)
+        case .notDurable:
+            return PhoneAnswer(ok: false, code: "unknown_outcome", message: "The reset did not finish (the disk reported a failure). Run it again.")
         }
         switch link.reset() {
         case .taken:
@@ -480,7 +602,7 @@ extension ConversationManager {
         guard PhoneExperiment.isEnabled() else { return out }
         let snapshot = phoneLink?.snapshot()
         if let phones = pairedPhoneEntries() {
-            out["phones"] = phones.map { ["id": $0.id, "name": $0.name, "paired_at": $0.pairedAt] as [String: Any] }
+            out["phones"] = phones.map { ["id": $0.id, "name": $0.name, "paired_at": $0.pairedAt, "pairing": $0.pairing] as [String: Any] }
             out["known"] = true
         } else {
             out["phones"] = [[String: Any]]()
@@ -499,12 +621,40 @@ extension ConversationManager {
         return out
     }
 
+    /// `unpair_checked` while the phone app is off in this process: marked,
+    /// so a managing program can tell it from an older Briglia.
+    nonisolated static func uncheckedPhoneOff() -> [String: Any] {
+        ["ok": false, "code": "unavailable", "message": phoneAppOffText, "checked": true]
+    }
+
+    /// `unpair_checked` (fields strict: a present field of the wrong type is
+    /// refused before anything is looked up).
+    private func phoneRemoveChecked(_ request: [String: Any]) -> [String: Any] {
+        func invalid(_ message: String) -> [String: Any] { ["ok": false, "code": "invalid_value", "message": message] }
+        guard let pairing = request["pairing"] as? String, Self.validPairingID(pairing) else {
+            return invalid("pairing must be the phone's pairing id (32 lowercase hex characters).")
+        }
+        var erase = false
+        if let raw = request["erase"] {
+            guard BashTools.isJSONBoolean(raw), let flag = raw as? Bool else { return invalid("erase must be true or false.") }
+            erase = flag
+        }
+        var keepAWay = false
+        if let raw = request["keep_a_way"] {
+            guard BashTools.isJSONBoolean(raw), let flag = raw as? Bool else { return invalid("keep_a_way must be true or false.") }
+            keepAWay = flag
+        }
+        let result = removePhone(pairing, erase: erase, keepAWay: keepAWay, byPairing: true)
+        return ["ok": result.ok, "code": result.code, "message": result.message]
+    }
+
     /// One request of the menu page or of `briglia phone …` (the owner
     /// socket's `phone` request): `status`, `pair`, `pair_cancel`,
     /// `unpair` (`phone`, `erase`), `reset`. Always answers `ok` and, for a
     /// refusal, a `message` in plain words.
     func phoneRemote(_ request: [String: Any]) -> [String: Any] {
         guard PhoneExperiment.isEnabled() else {
+            if request["action"] as? String == "unpair_checked" { return Self.uncheckedPhoneOff() }
             return ["ok": false, "message": Self.phoneAppOffText]
         }
         switch request["action"] as? String ?? "" {
@@ -525,8 +675,32 @@ extension ConversationManager {
             cancelPhonePairing(serial: (request["serial"] as? NSNumber)?.intValue)
             return ["ok": true, "status": phoneStatus()]
         case "unpair":
-            let result = removePhone(request["phone"] as? String ?? "", erase: request["erase"] as? Bool ?? false)
+            // (0.2.80) Optional `pairing` (the menu, which always asks its
+            // own process): exactly that phone. Without it, as before.
+            // `keep_a_way` exists only on `unpair_checked`.
+            if request["keep_a_way"] != nil {
+                return ["ok": false, "code": "invalid_value", "message": "keep_a_way needs unpair_checked.", "status": phoneStatus()]
+            }
+            var word = request["phone"] as? String ?? ""
+            var byPairing = false
+            if let raw = request["pairing"] {
+                guard let pairing = raw as? String, Self.validPairingID(pairing) else {
+                    return ["ok": false, "code": "invalid_value", "message": "pairing must be the phone's pairing id.", "status": phoneStatus()]
+                }
+                word = pairing
+                byPairing = true
+            }
+            let result = removePhone(word, erase: request["erase"] as? Bool ?? false, byPairing: byPairing)
             return ["ok": result.ok, "code": result.code, "message": result.message, "status": phoneStatus()]
+        case "unpair_checked":
+            // (0.2.80) A managing program's guarded removal: by id only, with
+            // an optional `keep_a_way`. Its own action, so a Briglia from
+            // before 0.2.80 answers "unknown phone action" without acting;
+            // every answer here carries `checked: true`.
+            var out = phoneRemoveChecked(request)
+            out["checked"] = true
+            out["status"] = phoneStatus()
+            return out
         case "reset":
             let result = resetPhoneLink()
             return ["ok": result.ok, "code": result.code, "message": result.message, "status": phoneStatus()]

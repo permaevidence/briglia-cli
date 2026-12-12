@@ -110,14 +110,29 @@ struct TelegramMenuSelftest: ParsableCommand {
               kimiRow?.label == "✓ Kimi K3" && lunaRow?.label == "GPT 5.6 Luna"
               && taggedMenu.rows.first?.first?.label == "Text Model · text-only"
               && ocMenu.rows.last?.first?.label == "Type a model name…" && ocMenu.text.contains("Current model: kimi-k3"))
-        let gptMenu = Menu.modelMenu(catalog: .chatgpt, profile: "chatgpt", current: "gpt-6-astra")
-        check("model menu (ChatGPT): exactly GPT-6.2 Sol, GPT-6.2 Astra, GPT-6.1 Sol, GPT-6 Sol, Luna, Astra, then 5.6 Luna, Terra, Sol, bound to chatgpt + typed button",
-              gptMenu.rows.map { $0.map(\.data) } == [["bm1:m:chatgpt:gpt-6.2-sol"], ["bm1:m:chatgpt:gpt-6.2-astra"], ["bm1:m:chatgpt:gpt-6.1-sol"], ["bm1:m:chatgpt:gpt-6-sol"], ["bm1:m:chatgpt:gpt-6-luna"], ["bm1:m:chatgpt:gpt-6-astra"], ["bm1:m:chatgpt:gpt-5.6-luna"], ["bm1:m:chatgpt:gpt-5.6-terra"], ["bm1:m:chatgpt:gpt-5.6-sol"], ["bm1:m:?"]]
-              && gptMenu.rows[0].first?.label == "GPT-6.2 Sol" && gptMenu.rows[1].first?.label == "GPT-6.2 Astra"
-              && gptMenu.rows[2].first?.label == "GPT-6.1 Sol" && gptMenu.rows[5].first?.label == "✓ GPT-6 Astra", "\(gptMenu.rows.map { $0.map(\.label) })")
-        // 0.2.71: the two new models' buttons round-trip to the typed
-        // command, and their effort menus offer exactly what they accept.
-        for id in ["gpt-6.2-sol", "gpt-6.2-astra"] {
+        let gptMenu = Menu.modelMenu(catalog: .chatgpt, profile: "chatgpt", current: "gpt-6.3-astra")
+        check("model menu (ChatGPT, 0.2.80): exactly the latest of each family, GPT-6.2 Sol, GPT-6.3 Astra, GPT-6.1 Terra, GPT-6 Luna, bound to chatgpt + typed button",
+              gptMenu.rows.map { $0.map(\.data) } == [["bm1:m:chatgpt:gpt-6.2-sol"], ["bm1:m:chatgpt:gpt-6.3-astra"], ["bm1:m:chatgpt:gpt-6.1-terra"], ["bm1:m:chatgpt:gpt-6-luna"], ["bm1:m:?"]]
+              && gptMenu.rows[0].first?.label == "GPT-6.2 Sol" && gptMenu.rows[1].first?.label == "✓ GPT-6.3 Astra"
+              && gptMenu.rows[2].first?.label == "GPT-6.1 Terra" && gptMenu.rows[3].first?.label == "GPT-6 Luna", "\(gptMenu.rows.map { $0.map(\.label) })")
+        // A saved retired model: no button for it, nothing ticked; the text
+        // names it, and its button data (an older message) still decodes.
+        let retiredMenu = Menu.modelMenu(catalog: .chatgpt, profile: "chatgpt", current: "gpt-6-astra")
+        let retiredData = "bm1:m:chatgpt:gpt-6.2-astra"
+        check("model menu (ChatGPT): a saved retired model is named in the text, has no button and ticks nothing; an older retired button still decodes to its /model",
+              retiredMenu.rows.count == 5 && !retiredMenu.rows.contains { $0.first?.label.hasPrefix("✓ ") == true }
+              && retiredMenu.text.contains("gpt-6-astra") && Menu.decode(retiredData) == .model(profile: "chatgpt", id: "gpt-6.2-astra")
+              && Menu.decode(retiredData).flatMap { Menu.commandText(for: $0) } == "/model gpt-6.2-astra", retiredMenu.text)
+        // 0.2.80: Terra's effort menu offers none too.
+        let terraEffort = Menu.effortMenu(levels: ResponsesAdapter.allowedEfforts(model: "gpt-6.1-terra"),
+                                          context: Menu.effortContext(profile: "chatgpt", model: "gpt-6.1-terra"), current: "high",
+                                          currentDescription: "high", offAllowed: true).rows.flatMap { $0 }.map(\.label)
+        check("effort menu (gpt-6.1-terra): none, low, medium, high, xhigh and max; not minimal",
+              ["none", "low", "medium", "xhigh", "max"].allSatisfy { terraEffort.contains($0) } && terraEffort.contains("✓ high") && !terraEffort.contains("minimal"),
+              "\(terraEffort)")
+        // 0.2.71/0.2.80: the listed Sol and Astra buttons round-trip to the
+        // typed command, and their effort menus offer exactly what they accept.
+        for id in ["gpt-6.2-sol", "gpt-6.3-astra"] {
             let data = Menu.encode(.model(profile: "chatgpt", id: id)) ?? ""
             check("model menu (ChatGPT): the \(id) button round-trips to /model \(id)",
                   data == "bm1:m:chatgpt:\(id)" && data.utf8.count <= 64
@@ -219,8 +234,14 @@ struct TelegramMenuSelftest: ParsableCommand {
         // ---- 8. The ChatGPT list is one source: the browser settings picker
         // must list exactly these ids, in this order, plus "custom".
         let expected = ResponsesAdapter.subscriptionModelChoices.map(\.id)
-        check("chatgpt list: exactly the owner's nine, in order (GPT-6.2 Sol first and GPT-6.2 Astra second since 0.2.71; the older seven unchanged after them)",
-              expected == ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-6-astra", "gpt-5.6-luna", "gpt-5.6-terra", "gpt-5.6-sol"])
+        check("chatgpt list (0.2.80): exactly the latest of each family, in order: GPT-6.2 Sol (the default), GPT-6.3 Astra, GPT-6.1 Terra, GPT-6 Luna",
+              expected == ["gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.1-terra", "gpt-6-luna"])
+        check("chatgpt list: the seven older ids stay known (labels, a kept saved choice), not listed",
+              ResponsesAdapter.subscriptionRetiredModels.map(\.id) == ["gpt-6.2-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-astra", "gpt-5.6-luna", "gpt-5.6-terra", "gpt-5.6-sol"]
+              && ResponsesAdapter.subscriptionLabel("gpt-6-astra") == "GPT-6 Astra"
+              && ResponsesAdapter.subscriptionPickerChoices(saved: "gpt-6-astra").map(\.id) == expected + ["gpt-6-astra"]
+              && ResponsesAdapter.subscriptionPickerChoices(saved: "gpt-6.3-astra").map(\.id) == expected
+              && ResponsesAdapter.subscriptionPickerChoices(saved: "custom-model").map(\.id) == expected)
         if let quickSetup = Bundle.module.resourceURL?.appendingPathComponent("QuickSetup", isDirectory: true) {
             for page in ["settings.html"] {
                 let html = (try? String(contentsOf: quickSetup.appendingPathComponent(page), encoding: .utf8)) ?? ""
@@ -236,7 +257,8 @@ struct TelegramMenuSelftest: ParsableCommand {
             let rules = Self.settingsEffortRules(in: js)
             check("chatgpt efforts: settings.js effort rules are readable (two model rules and the fallback)",
                   rules.count == 3 && rules.last?.patterns.isEmpty == true, "\(rules.count)")
-            for model in expected + ["gpt-6.2-sol-2026-11-17", "gpt-6.2-astra-2026-11-17", "gpt-9-unknown"] {
+            for model in ResponsesAdapter.subscriptionKnownModels.map(\.id)
+                + ["gpt-6.2-sol-2026-11-17", "gpt-6.2-astra-2026-11-17", "gpt-6.3-astra-2026-12-11", "gpt-6.1-terra-2026-12-11", "gpt-9-unknown"] {
                 let page = Self.settingsEfforts(model, rules: rules)
                 check("chatgpt efforts: settings.js offers \(model) exactly the efforts the adapter accepts",
                       page == ResponsesAdapter.allowedEfforts(model: model), "\(page ?? [])")

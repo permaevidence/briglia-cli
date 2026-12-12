@@ -682,6 +682,13 @@ final class SettingsWriter {
             guard epoch == change.epoch else { return .refused(epochMessage, code: "epoch") }
             if let why = admission() { return .refused(why, code: "admission") }
             let current = holding.store
+            // (0.2.80) A bot removal's displayed-mask guard, against the
+            // store as it is now, under its lock: before the generic
+            // precondition check (which still runs after it), so a bot
+            // replaced since preparation answers `bot_changed`.
+            if let guardValue = change.telegramRemoveGuard, let refused = guardValue.maskRefusal(current) {
+                return .refused(refused.message, code: refused.code)
+            }
             var conflicts: [String] = []
             for (key, digest) in change.expected where SettingsDigest.of(current[key]) != digest { conflicts.append(key) }
             if let digest = change.storeDigest, SettingsDigest.ofStore(current) != digest, conflicts.isEmpty {
@@ -801,6 +808,13 @@ final class SettingsWriter {
             if let why = removalRefusal(current: current, projected: projected, change: change,
                                         oldAuth: oldAuth, newAuth: newAuth, siwcPlan: siwcPlan) {
                 return .refused(why, code: "last_provider")
+            }
+            // (0.2.80) A bot removal's `keep_a_way`, against the store as
+            // this change would leave it (the projected phone app switch and
+            // phone link key): one change that removes the bot and turns the
+            // phone app off, or resets the phone link, is refused. Write-free.
+            if let guardValue = change.telegramRemoveGuard, let refused = guardValue.wayRefusal(projected: projected, current: current) {
+                return .refused(refused.message, code: refused.code)
             }
             if routeChanged && !holdsBarrier && !immediate { return .needsBarrier }
 

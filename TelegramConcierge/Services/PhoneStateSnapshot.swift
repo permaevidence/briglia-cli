@@ -169,7 +169,12 @@ enum PhoneStateSnapshot {
         }
         let list: LinkJSON
         switch which {
-        case "chatgpt": list = entries(ResponsesAdapter.subscriptionModelChoices.map { ($0.id, $0.label) })
+        case "chatgpt":
+            // The latest model of each family, plus the ChatGPT profile's
+            // saved model when it is a retired one (0.2.80), also while
+            // another provider is active, so it is never replaced silently.
+            let saved = ProviderProfiles.configuredModel(.chatgpt)
+            list = entries(ResponsesAdapter.subscriptionPickerChoices(saved: saved).map { ($0.id, $0.label) })
         case "opencode": list = entries(OpenCodeGo.choices.map { ($0.id, $0.label) })
         case "openrouter": list = entries(OpenRouterPresets.all.map { ($0.id, $0.label) })
         case "server":

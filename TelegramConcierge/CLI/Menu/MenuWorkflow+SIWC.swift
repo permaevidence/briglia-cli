@@ -96,7 +96,7 @@ extension MenuWorkflow {
         switch action {
         case "chatgpt_model":
             let model = str(body, "model")
-            guard ResponsesAdapter.subscriptionModelChoices.contains(where: { $0.id == model }) else { return (false, L("Unknown model.", "Modello sconosciuto.")) }
+            guard ResponsesAdapter.subscriptionKnownModels.contains(where: { $0.id == model }) else { return (false, L("Unknown model.", "Modello sconosciuto.")) }
             result = await siwcFlow.activate(origin: origin, model: model, effort: requestedEffort(body, model: model), decide: decide, basis: basis)
         case "effort" where activeLane == .chatgpt:
             let effort = str(body, "effort")
@@ -140,13 +140,19 @@ extension MenuWorkflow {
             await reload()
             return status.state == "waiting" ? (true, nil) : (false, siwcMessage(status.message))
         case "siwc_paste":
-            let reply = await siwcFlow.paste(str(body, "text"))
+            // (0.2.80) Decided on the result of the attempt this paste acted
+            // on, not on the flow's status after the reload's suspension.
+            let result = await siwcFlow.pasteResult(str(body, "text"))
+            // (0.2.80) Kept for the response: `handle` decides, as it builds
+            // the page status it returns, whether that card shows this
+            // attempt's outcome (`settlePasteOutcome`).
+            if !["waiting", "finishing", "cancelling"].contains(result.status.state) { siwcPasteOutcome = result.status }
             await reload()
             // A finished flow's outcome is shown once, by the card itself
             // (flow_message); only a refused paste or a success answers here.
-            switch siwcFlow.status.state {
-            case "waiting": return (false, siwcMessage(reply))
-            case "done" where siwcFlow.status.outcome == "signed_in": return (true, siwcMessage(siwcFlow.status.message))
+            switch result.status.state {
+            case "waiting": return (false, siwcMessage(result.reply))
+            case "done" where result.status.outcome == "signed_in": return (true, siwcMessage(result.status.message))
             default: return (true, nil)
             }
         case "siwc_cancel", "siwc_failed":
@@ -174,7 +180,8 @@ extension MenuWorkflow {
             }
             let stored = KeychainHelper.loadSnapshot()
             let saved = stored[ChatGPTRoute.siwcModelKey] ?? ResponsesAdapter.subscriptionDefaultModel
-            let model = ResponsesAdapter.subscriptionModelChoices.contains { $0.id == saved } ? saved : ResponsesAdapter.subscriptionDefaultModel
+            // A saved retired model (0.2.80) is kept, never replaced by the default.
+            let model = ResponsesAdapter.subscriptionKnownModels.contains { $0.id == saved } ? saved : ResponsesAdapter.subscriptionDefaultModel
             var effort = stored[ChatGPTRoute.siwcEffortKey] ?? "high"
             if !ResponsesAdapter.allowedEfforts(model: model).contains(effort) { effort = "high" }
             let result = await env.subscription(["action": "select", "model": model, "effort": effort], {})
@@ -187,5 +194,20 @@ extension MenuWorkflow {
         default:
             return (false, L("Unknown action.", "Azione sconosciuta."))
         }
+    }
+
+    /// (0.2.80) The last paste's own final outcome, for the response
+    /// (`siwc_outcome`): the page shows its message unless it already shows
+    /// the response's own message or renders that same final in the official
+    /// sign-in panel (marked `data-siwc-final`), which only the page knows.
+    /// A login that was saved is `ok`. nil when nothing was kept.
+    func takePasteOutcome() -> [String: Any]? {
+        guard let outcome = siwcPasteOutcome else { return nil }
+        siwcPasteOutcome = nil
+        var out: [String: Any] = ["state": outcome.state, "ok": ["signed_in", "pending", "saved"].contains(outcome.outcome ?? "")]
+        if let pending = outcome.pending { out["pending"] = pending }
+        if let value = outcome.outcome { out["outcome"] = value }
+        if let message = siwcMessage(outcome.message) { out["message"] = message }
+        return out
     }
 }

@@ -284,6 +284,50 @@ extension SIWCSelftest {
         await manager.sendSIWCInvitationIfDue()
         c.check("invitation: sent once in Telegram", sent().dropFirst(inv0).filter { $0.hasPrefix(SIWCSurface.invitationText) }.count == 1)
 
+        // AI17 (0.2.80): the sign-in link's delivery fails only after the
+        // user has cancelled that attempt and started another one: the
+        // failure cancels its own attempt, never the newer one.
+        try resetLive()
+        try KeychainHelper.save(key: KeychainHelper.telegramBotTokenKey, value: token)
+        try KeychainHelper.save(key: KeychainHelper.telegramChatIdKey, value: String(chat))
+        SIWCFlow.shared.resetForTests()
+        final class LinkGate: @unchecked Sendable {
+            let lock = NSLock(); var armed = true; var released = false
+            var waiting: [CheckedContinuation<Void, Never>] = []
+            func park() async {
+                await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+                    lock.lock()
+                    if released { lock.unlock(); c.resume(); return }
+                    waiting.append(c); lock.unlock()
+                }
+            }
+            func release() { lock.lock(); released = true; let w = waiting; waiting = []; lock.unlock(); for c in w { c.resume() } }
+            func take() -> Bool { lock.lock(); defer { lock.unlock() }; let was = armed; armed = false; return was }
+        }
+        let linkGate = LinkGate()
+        TelegramBotService.transportOverrideForTesting = { request in
+            let body = request.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+            log.add(request.url?.lastPathComponent ?? "", body)
+            if (body["text"] as? String)?.hasPrefix("Sign in with ChatGPT here:") == true, linkGate.take() {
+                await linkGate.park()
+                let data = try JSONSerialization.data(withJSONObject: ["ok": false, "error_code": 400, "description": "Bad Request: chat not found"])
+                return (data, HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!)
+            }
+            return api.handle(request)
+        }
+        let login = Task { @MainActor in await manager._testProcessUpdate(update(130, "/subscription login official")) }
+        await waitFor { SIWCFlow.shared.isWaiting }
+        let first = SIWCFlow.shared.status.pending
+        _ = await SIWCFlow.shared.cancel()
+        let newer = await SIWCFlow.shared.start(mode: .paste)
+        linkGate.release()
+        await login.value
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        c.check("AI17: a sign-in link whose delivery fails after another attempt started cancels only its own attempt; the newer one still waits",
+                first != nil && newer.pending != first && SIWCFlow.shared.isWaiting && SIWCFlow.shared.status.pending == newer.pending,
+                "\(String(describing: first)) \(SIWCFlow.shared.status)")
+        _ = await SIWCFlow.shared.cancel()
+
         TelegramBotService.transportOverrideForTesting = nil
         print("SIWC telegram child: \(c.total - c.failed)/\(c.total)")
         if c.failed > 0 { throw ExitCode.failure }

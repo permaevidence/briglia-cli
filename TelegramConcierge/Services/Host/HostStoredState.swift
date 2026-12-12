@@ -103,7 +103,7 @@ enum HostStoredState {
     /// own label reads).
     static func modelLabel(_ profile: ProviderProfiles.Profile, _ id: String) -> String {
         switch profile {
-        case .chatgpt: return ResponsesAdapter.subscriptionModelChoices.first { $0.id == id }?.label ?? id
+        case .chatgpt: return ResponsesAdapter.subscriptionLabel(id) ?? id
         case .opencode: return OpenCodeGo.catalogEntry(for: id)?.label ?? id
         case .openrouter: return OpenRouterPresets.preset(forModel: id)?.label ?? id
         case .custom, .local, .openai: return id

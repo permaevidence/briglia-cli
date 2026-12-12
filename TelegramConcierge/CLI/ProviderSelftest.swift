@@ -1018,11 +1018,11 @@ struct ProviderSelftest: AsyncParsableCommand {
               && ProviderProfiles.wireProtocol(.local, model: "gpt-5.6-luna") == .chatCompletions)
         check("P1 the Responses effort list for Luna is the one the Go gateway accepts (none…max, no minimal)",
               ResponsesAdapter.allowedEfforts(model: "gpt-5.6-luna") == ["none", "low", "medium", "high", "xhigh", "max"])
-        check("P1 GPT-6 Sol/Luna take the live-verified subscription efforts (none…max, no minimal); GPT-6 Sol and Luna stay in the catalog",
+        check("P1 GPT-6 Sol/Luna take the live-verified subscription efforts (none…max, no minimal); Luna is listed, GPT-6 Sol stays known (0.2.80: retired from the list)",
               ["gpt-6-sol", "gpt-6-luna", "gpt-6-sol-2026-09-22"].allSatisfy {
                   ResponsesAdapter.allowedEfforts(model: $0) == ["none", "low", "medium", "high", "xhigh", "max"]
               }
-              && ResponsesAdapter.subscriptionModelChoices.contains { $0.id == "gpt-6-sol" }
+              && ResponsesAdapter.subscriptionKnownModels.contains { $0.id == "gpt-6-sol" }
               && ResponsesAdapter.subscriptionModelChoices.contains { $0.id == "gpt-6-luna" })
         // v0.2.44: GPT-6.1 Sol (live-verified 2026-09-30 on the subscription:
         // low…max; none and minimal answer 400) is the NEW-setup default.
@@ -1030,12 +1030,12 @@ struct ProviderSelftest: AsyncParsableCommand {
               ["gpt-6.1-sol", "gpt-6.1-sol-2026-09-27"].allSatisfy {
                   ResponsesAdapter.allowedEfforts(model: $0) == ["low", "medium", "high", "xhigh", "max"]
               }
-              && ResponsesAdapter.subscriptionModelChoices.contains { $0.id == "gpt-6.1-sol" && $0.label == "GPT-6.1 Sol" })
+              && ResponsesAdapter.subscriptionKnownModels.contains { $0.id == "gpt-6.1-sol" && $0.label == "GPT-6.1 Sol" })
         // 0.2.71: GPT-6.2 Sol and GPT-6.2 Astra (api.openai.com, 2026-11-17:
         // "Supported values are: 'low', 'medium', 'high', 'xhigh', and
         // 'max'"; none and minimal answer 400). GPT-6.2 Sol is the NEW-setup
         // default; GPT-6.2 Astra is selectable.
-        for model in ["gpt-6.2-sol", "gpt-6.2-astra"] {
+        for model in ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"] {
             check("P1d \(model) takes low…max only (no none/minimal), a dated id too",
                   [model, model + "-2026-11-17"].allSatisfy {
                       ResponsesAdapter.allowedEfforts(model: $0) == ["low", "medium", "high", "xhigh", "max"]
@@ -1048,10 +1048,22 @@ struct ProviderSelftest: AsyncParsableCommand {
             check("P1d \(model): the probe effort is one the model accepts",
                   ResponsesAdapter.probeEffort(model: model).map { ResponsesAdapter.allowedEfforts(model: model).contains($0) } == true)
         }
-        check("P1d GPT-6.2 Sol is the subscription default and first in the catalog; GPT-6.2 Astra is second",
+        check("P1d GPT-6.2 Sol is the subscription default and first in the list; GPT-6.3 Astra is second (0.2.80)",
               ResponsesAdapter.subscriptionDefaultModel == "gpt-6.2-sol"
               && ResponsesAdapter.subscriptionModelChoices.first.map { $0.id == "gpt-6.2-sol" && $0.label == "GPT-6.2 Sol" } == true
-              && ResponsesAdapter.subscriptionModelChoices.dropFirst().first.map { $0.id == "gpt-6.2-astra" && $0.label == "GPT-6.2 Astra" } == true)
+              && ResponsesAdapter.subscriptionModelChoices.dropFirst().first.map { $0.id == "gpt-6.3-astra" && $0.label == "GPT-6.3 Astra" } == true)
+        // 0.2.80: GPT-6.1 Terra takes none and low…max (its subscription
+        // probe: none answers; the refusal of minimal lists exactly these).
+        check("P1e gpt-6.1-terra takes none, low…max (no minimal), a dated id too; a stored minimal becomes low, none is kept",
+              ["gpt-6.1-terra", "gpt-6.1-terra-2026-12-11"].allSatisfy {
+                  ResponsesAdapter.allowedEfforts(model: $0) == ["none", "low", "medium", "high", "xhigh", "max"]
+              }
+              && ResponsesAdapter.compatibleEffort("minimal", model: "gpt-6.1-terra") == "low"
+              && ResponsesAdapter.compatibleEffort("none", model: "gpt-6.1-terra") == "none"
+              && ResponsesAdapter.probeEffort(model: "gpt-6.1-terra").map { ResponsesAdapter.allowedEfforts(model: "gpt-6.1-terra").contains($0) } == true)
+        check("P1e the new models' prices: GPT-6.3 Astra $8/$40, GPT-6.1 Terra $1/$5 per million tokens",
+              ResearchSpend.openAIRates.first { "gpt-6.3-astra".hasPrefix($0.prefix) }.map { $0.input == 8 && $0.output == 40 } == true
+              && ResearchSpend.openAIRates.first { "gpt-6.1-terra".hasPrefix($0.prefix) }.map { $0.input == 1 && $0.output == 5 } == true)
         check("P1d a model that only looks like GPT-6.2 Sol / Astra keeps the common list (no prefix leak)",
               ["gpt-6.2-solar", "gpt-6.2", "gpt-6.2-astra-pro", "gpt-6.20-sol", "xgpt-6.2-sol"].allSatisfy {
                   ResponsesAdapter.allowedEfforts(model: $0) == ["none", "minimal", "low", "medium", "high", "xhigh"]

@@ -230,6 +230,13 @@ struct AppChatSocketSelftest: AsyncParsableCommand {
         check("phone request with the switch off → the nack of an unknown request type",
               !PhoneExperiment.isEnabled() && phoneNack?["ref"] as? String == "ph1"
                 && "\(phoneNack ?? [:])".contains("unknown request type"), "\(phoneNack ?? [:])")
+        // (0.2.80) Except a managing program's checked removal: its answer
+        // is marked, so it is not taken for an older Briglia's.
+        client.sendLine(["type": "phone", "action": "unpair_checked", "pairing": String(repeating: "a", count: 32), "ref": "ph1c"])
+        let checkedOff = client.readEvent(ofType: "phone_result")
+        check("RG15: unpair_checked with the switch off → a marked refusal (phone_result, unavailable, checked), its ref kept",
+              checkedOff?["ref"] as? String == "ph1c" && checkedOff?["checked"] as? Bool == true
+                && checkedOff?["code"] as? String == "unavailable" && checkedOff?["ok"] as? Bool == false, "\(checkedOff ?? [:])")
         // (PHONE_MENU_DEFAULT_ON_PLAN §3.5) `phone_switch` is answered on or
         // off: the owner's own state, never a caller's guess.
         client.sendLine(["type": "phone_switch", "ref": "sw1"])

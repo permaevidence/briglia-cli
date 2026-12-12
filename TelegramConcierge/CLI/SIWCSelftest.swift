@@ -117,6 +117,8 @@ struct SIWCSelftest: AsyncParsableCommand {
             ("gpt-patch", Self.gptPatchTests),
             // 0.2.78: the Mac app lab's development sign-in issuer.
             ("dev-issuer", Self.devIssuerTests),
+            // 0.2.80: attempts named by their id; one final answer each.
+            ("attempt-ids", Self.attemptIDTests),
         ]
         for (name, group) in groups where only == nil || only == name {
             print("— \(name)")

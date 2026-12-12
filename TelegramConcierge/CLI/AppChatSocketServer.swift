@@ -729,6 +729,15 @@ final class AppChatSocketServer {
             if let ref { event["ref"] = ref }
             client.send(event)
 
+        // (0.2.80) With the switch off, `phone` is still not a request type,
+        // except for a managing program's checked removal: its answer is
+        // marked, so it is not taken for an older Briglia's.
+        case "phone" where object["action"] as? String == "unpair_checked":
+            var event = ConversationManager.uncheckedPhoneOff()
+            event["type"] = "phone_result"
+            if let ref { event["ref"] = ref }
+            client.send(event)
+
         // Tool packs (toolchain plan §6.4): launchers, `briglia-toolchain`
         // and the terminal install ask this assistant's pack owner. Answered
         // at once; the install runs on its own thread.

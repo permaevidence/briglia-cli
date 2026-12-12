@@ -940,7 +940,7 @@ def load_shards():
 REVIEWED_SKIPS = {
     "node-render-linux": {
         "mode": "release", "platform": "linux", "section": "menu",
-        "labels": ["siwc menu render test", "phone menu render test"],
+        "labels": ["siwc menu render test", "phone menu render test", "siwc outcome render test"],
         "why": "Release CI installs no Node on Linux; these host-independent DOM-shim renders run in the macOS release shards.",
     },
     # Private toolchain plan v7.11 §34.5: the official macOS apps have no Linux code path.

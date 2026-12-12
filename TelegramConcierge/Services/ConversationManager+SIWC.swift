@@ -123,7 +123,9 @@ extension ConversationManager {
         if telegram, let chat = Int(address.chatId) {
             let text = "Sign in with ChatGPT here: \(url)\n\nAfter you approve, your browser shows a page that can't load. That's expected: copy that page's address and paste it here. \(SIWCFlow.pasteHint) The link expires in 10 minutes.\n\(SIWCFlow.telegramCaveat)\nIf ChatGPT shows an error instead, send /subscription failed."
             do { try await telegramService.sendNoticeNoPreview(chatId: chat, text: text, expectedGeneration: generation ?? 0) } catch {
-                _ = await SIWCFlow.shared.cancel()
+                // (0.2.80) Only the attempt whose link failed, never one
+                // started since.
+                if let pending = status.pending { _ = await SIWCFlow.shared.cancelAttempt(pending) }
                 try? await sendText("The sign-in link couldn't be sent; nothing was started. Try again.")
             }
         } else {
@@ -168,13 +170,12 @@ extension ConversationManager {
     /// the fixed reply for the sender; what is done with it, and with the
     /// pasted message, is the transport's.
     func takeSignInPaste(_ text: String) async -> SignInPasteOutcome {
-        let hadNotifier = SIWCFlow.shared.isWaiting
-        let reply = await SIWCFlow.shared.paste(text)
-        // A paste that finished a sign-in this chat started is reported by
-        // that sign-in's own result message; anything else gets the reply.
-        return SignInPasteOutcome(
-            reply: reply,
-            reportedBySignIn: hadNotifier && !SIWCFlow.shared.isWaiting && SIWCFlow.shared.lastFinishNotified)
+        // A paste that finished a sign-in with its own result message is
+        // reported by that message; anything else gets the reply. (0.2.80)
+        // Decided on the attempt this paste acted on, not on the flow's
+        // state after the suspension.
+        let result = await SIWCFlow.shared.pasteResult(text)
+        return SignInPasteOutcome(reply: result.reply, reportedBySignIn: result.reportedByFinish)
     }
 
     // MARK: Plan-state notices (§5.1, D23) and the invitation (D2)
@@ -244,28 +245,29 @@ extension ConversationManager {
             guard let (address, chat) = telegram else { continue }
             guard stillBound(), SIWCPlanState.stillDue(store, notice) else { continue }
             var text = notice.text
-            var startedFlow = false
+            var startedFlow: String?
             // The sign-in notice carries its own paste-back link (§5.1 item 4).
             if !notice.recovery, notice.state == .signInRequired, !SIWCFlow.shared.isWaiting {
                 let status = await SIWCFlow.shared.start(mode: .paste, onFinish: { [weak self] final in
                     Task { @MainActor in await self?.reportSIWCFinish(final, to: address, generation: generation) }
                 })
-                if status.state == "waiting", let url = status.url {
-                    startedFlow = true
+                if status.state == "waiting", let url = status.url, let pending = status.pending {
+                    startedFlow = pending
                     text = SIWCPlanState.signInNotice + " Sign in again: \(url)\nPaste the address your browser ends on here. \(SIWCFlow.pasteHint)\n\(SIWCFlow.telegramCaveat)"
                 }
             }
             // Recheck after the await: a newer episode or a replaced bot
             // drops this notice (and the sign-in it opened).
             guard stillBound(), SIWCPlanState.stillDue(store, notice) else {
-                if startedFlow { _ = await SIWCFlow.shared.cancel() }
+                // (0.2.80) Only the attempt this notice opened.
+                if let pending = startedFlow { _ = await SIWCFlow.shared.cancelAttempt(pending) }
                 continue
             }
             do {
                 try await telegramService.sendNoticeNoPreview(chatId: chat, text: text, expectedGeneration: generation)
                 _ = await Task.detached { SIWCPlanState.markDelivered(store, notice) }.value
             } catch {
-                if startedFlow { _ = await SIWCFlow.shared.cancel() }
+                if let pending = startedFlow { _ = await SIWCFlow.shared.cancelAttempt(pending) }
                 print("[SIWC] plan notice not delivered now; it stays queued unless the bot changed")
             }
         }

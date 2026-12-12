@@ -224,5 +224,20 @@ extension SIWCSelftest {
         c.check("R7: “Switch to the legacy sign-in” selects legacy explicitly (SIWC keys removed, opt-in cleared)",
                 switched?["ok"] as? Bool == true && ChatGPTRoute.resolve(stored: after) == .legacy
                 && after[ChatGPTRoute.siwcRegistrationKey] == nil && after[SIWCSurface.optInKey] == nil, "\(switched ?? [:])")
+        // (0.2.80, E.5) The switch back keeps either new model saved on the
+        // official route (before, neither was known and the default came
+        // back), and a retired one.
+        for model in ["gpt-6.3-astra", "gpt-6.1-terra", "gpt-6-astra"] {
+            // Back to the official route first: the legacy selection's own
+            // generation and key slot would make the route ambiguous.
+            try? KeychainHelper.saveBatch([ProviderProfiles.subscriptionGenerationKey: String?.none, KeychainHelper.openAICompatibleApiKeyKey: String?.none])
+            _ = try await liveSelection(clientId: "oaiappR7", sub: "sub-r7")
+            try? KeychainHelper.save(key: ChatGPTRoute.siwcModelKey, value: model)
+            _ = await wf.handle(["action": "siwc_method", "route": "legacy"])
+            let back = await wf.handle(["action": "siwc_switch_legacy"])
+            c.check("R7 (0.2.80): switching back to the legacy sign-in with \(model) saved on the official route keeps \(model)",
+                    back?["ok"] as? Bool == true && ProviderProfiles.configuredModel(.chatgpt) == model,
+                    "\(back ?? [:]) model \(ProviderProfiles.configuredModel(.chatgpt) ?? "none")")
+        }
     }
 }

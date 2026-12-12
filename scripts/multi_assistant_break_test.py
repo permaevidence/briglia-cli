@@ -332,7 +332,7 @@ BREAKS = [
      '            case .acquired(let lock): memoryReplacementLock = lock; return true\n            case .busy: return false\n',
      '            case .acquired(let lock): lock.release(); return true\n            case .busy: return true\n'),
     ('M109 setup-api apply ignores a memory replacement in progress (S3-R14-1)', 'stage3e2e', T + 'CLI/SetupAPICommand.swift',
-     '            if verb == "apply" || verb == "subscription" {', '            if false {'),
+     '            if verb == "apply" || verb == "subscription" || verb == "telegram-remove" {', '            if false {'),
     ('M110 an admitted Stop is not counted (S3-R14-2)', 'stage3e2e', T + 'Services/ConversationManager+Channels.swift',
      '        browserSettingsCommandIngress += 1\n        defer { browserSettingsCommandIngress -= 1 }\n        await stopActiveExecution(notify: Self.appChannelAddress)',
      '        await stopActiveExecution(notify: Self.appChannelAddress)'),

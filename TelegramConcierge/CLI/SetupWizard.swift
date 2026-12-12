@@ -38,6 +38,12 @@ struct Setup: AsyncParsableCommand {
 /// where it stopped instead of starting over.
 @MainActor
 struct SetupWizard {
+    /// (0.2.80) A model id typed under "Other model…" that Briglia lists as
+    /// a preset (any of them, the older ones included) is handled as that
+    /// preset: no vision question, its suggested host requested under the
+    /// host rules. Anything else is a custom model.
+    nonisolated static func typedIsPreset(_ typed: String) -> Bool { OpenRouterPresets.preset(forModel: typed) != nil }
+
     // Setup state lives in the same file-backed store as the values it gates
     // (secrets.json, XDG-aware), not UserDefaults: macOS UserDefaults ignores
     // a HOME override, so file storage is what keeps scripted test runs from
@@ -446,7 +452,7 @@ struct SetupWizard {
             let current = preset.id == currentModel ? "  ← current" : ""
             print("   \(index + 1). \(preset.label)\(index == 0 ? " (default)" : "") — \(preset.id)\(current)\n      \(OpenRouterPresets.hostClause(status))")
         }
-        print("   \(presets.count + 1). Other model… (type any OpenRouter model id, e.g. moonshotai/kimi-k3; no host is pinned automatically)")
+        print("   \(presets.count + 1). Other model… (type any OpenRouter model id, e.g. moonshotai/kimi-k3; a model listed above is handled as listed, its suggested host included; others get no automatic host)")
         let currentIndex = presets.firstIndex { $0.id == currentModel }.map { $0 + 1 }
         let defaultChoice = currentModel.isEmpty ? "1" : (currentIndex.map(String.init) ?? "\(presets.count + 1)")
         var model = ""
@@ -458,7 +464,12 @@ struct SetupWizard {
             } else if Int(pick) == presets.count + 1 {
                 let typed = WizardIO.ask("Model ID", default: currentModel.isEmpty || currentIndex != nil ? nil : currentModel)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
-                if OpenRouterPinMap.isValidModelID(typed) { model = typed } else { print("  ✖ Type an OpenRouter model id such as vendor/model.") }
+                if OpenRouterPinMap.isValidModelID(typed) {
+                    model = typed
+                    // (0.2.80) A listed model typed here is that preset: no
+                    // vision question (presets all see images), its host.
+                    isPreset = Self.typedIsPreset(typed)
+                } else { print("  ✖ Type an OpenRouter model id such as vendor/model.") }
             } else {
                 print("  ✖ Type a number from 1 to \(presets.count + 1).")
             }

@@ -43,6 +43,14 @@ enum OpenRouterPresets {
                autoHost: "openai", autoHostName: "OpenAI"),
         Preset(key: "astra62", id: "openai/gpt-6.2-astra", label: "GPT-6.2 Astra",
                autoHost: "openai", autoHostName: "OpenAI"),
+        // 0.2.80 (owner, 2026-12-12). OpenRouter's public endpoint lists that
+        // day show an `openai` endpoint with tools and reasoning for both
+        // (and Bedrock for Astra; Vertex and Azure for Terra), at OpenAI's
+        // own rates. Pinned like GPT-6.2; not probed with a key.
+        Preset(key: "astra63", id: "openai/gpt-6.3-astra", label: "GPT-6.3 Astra",
+               autoHost: "openai", autoHostName: "OpenAI"),
+        Preset(key: "terra61", id: "openai/gpt-6.1-terra", label: "GPT-6.1 Terra",
+               autoHost: "openai", autoHostName: "OpenAI"),
         Preset(key: "glm53flash", id: "z-ai/glm-5.3-flash", label: "GLM 5.3 Flash",
                autoHost: "together", autoHostName: "Together"),
     ]

@@ -166,6 +166,10 @@ struct PreparedChange: Codable {
     var storeDigest: String?
     /// No net write, but explicit writes/transaction reads to validate.
     var validateOnly: Bool?
+    /// (0.2.80) A Telegram bot removal's guards, checked again at the
+    /// decision point (`expect_masked_token`, `keep_a_way`); nil for every
+    /// other change (and then absent from its encoding).
+    var telegramRemoveGuard: TelegramRemoveGuard?
     /// `ReplacementEpoch` read before preparation (plan B.8).
     var epoch: Int
     var identity: SettingsIdentityOp?
