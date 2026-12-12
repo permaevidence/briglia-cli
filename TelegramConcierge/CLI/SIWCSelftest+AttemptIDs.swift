@@ -55,16 +55,18 @@ extension SIWCSelftest {
         do { tokens = try store.readTokens() } catch { return false }
         guard tokens?.pendingLogin == nil else { return false }
         do {
-            guard try SIWCHost.readReservations(.live)?.reservations.isEmpty ?? true else { return false }
+            guard try SIWCHost.readReservations(.live).reservations.isEmpty else { return false }
         } catch { return false }
         return SIWCActivity.shared.ownedAttemptIds().isEmpty
     }
 
+    /// Lines collected by `printed`.
+    final class PrintedTerminalLines: @unchecked Sendable { var all: [String] = [] }
+
     /// What `SIWCTerminal` prints while `body` runs.
     @MainActor
     static func printed<T>(_ body: () async -> T) async -> (T, [String]) {
-        final class Lines: @unchecked Sendable { var all: [String] = [] }
-        let lines = Lines()
+        let lines = PrintedTerminalLines()
         SIWCTerminal.printForTesting = { lines.all.append($0) }
         defer { SIWCTerminal.printForTesting = nil }
         let value = await body()
