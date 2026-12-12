@@ -604,8 +604,9 @@ extension SIWCSelftest {
         let refusedNew = await flow.start(mode: .paste)
         unsetenv("BRIGLIA_CHATGPT_ROUTE")
         let stale = await wf.handle(["action": "siwc_paste", "text": callbackURL(a3).replacingOccurrences(of: "code=CODE-1", with: "error=access_denied")])
-        c.check("AI16h: a paste after the attempt ended and a new start was refused (no attempt id): answered as before, no outcome attached",
-                refusedNew.state == "failed" && (refusedNew.pending ?? "").isEmpty && stale != nil && stale?["siwc_outcome"] == nil,
+        c.check("AI16h: a paste after the attempt ended and a new start was refused (no attempt id): answered as before (ok, no message), no outcome attached",
+                refusedNew.state == "failed" && (refusedNew.pending ?? "").isEmpty && stale?["ok"] as? Bool == true && stale?["message"] == nil
+                    && stale?["siwc_outcome"] == nil,
                 "start \(refusedNew.state) \(String(describing: refusedNew.pending)) reply \(String(describing: stale))")
         flow.resetForTests()
 

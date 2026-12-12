@@ -390,14 +390,21 @@ extension PhoneManagerLab {
         // phones do not count, also after a completed session. A wipe then
         // restarts the numbering and the next sessions count again.
         let keyBeforeJ = KeychainHelper.load(key: KeychainHelper.phoneLinkKeyKey)
+        let originalPublicJ = keyBeforeJ.flatMap { try? LinkSecretKey(hex: $0) }?.publicKey.hex
+        let temporaryKeyJ = String(repeating: "0d", count: 32)
+        let temporaryPublicJ = (try? LinkSecretKey(hex: temporaryKeyJ))?.publicKey.hex
         let countedBeforeJ = await transportEventually(15, { countsNow().isSuperset(of: [one.pairing, two.pairing]) })
         try? FileManager.default.removeItem(at: dataRoot.appendingPathComponent(LinkFile.receipts.rawValue))
-        try? KeychainHelper.save(key: KeychainHelper.phoneLinkKeyKey, value: String(repeating: "0d", count: 32))
+        let temporarySavedJ = (try? KeychainHelper.save(key: KeychainHelper.phoneLinkKeyKey, value: temporaryKeyJ)) != nil
         manager = await restart()
+        // The recovery really ran under the other key.
+        let ranUnderOtherJ = temporarySavedJ && temporaryPublicJ != nil && temporaryPublicJ != originalPublicJ
+            && manager.phoneLink?.assistantPublicKeyHex == temporaryPublicJ
         let receiptsWrittenJ = FileManager.default.fileExists(atPath: dataRoot.appendingPathComponent(LinkFile.receipts.rawValue).path)
         if let keyBeforeJ { try? KeychainHelper.save(key: KeychainHelper.phoneLinkKeyKey, value: keyBeforeJ) }
         PhoneLinkLosses.forget(directory: dataRoot)
         manager = await restart()
+        let backUnderOriginalJ = originalPublicJ != nil && manager.phoneLink?.assistantPublicKeyHex == originalPublicJ
         let refusedJ = checked(["pairing": one.pairing, "keep_a_way": true])["code"] as? String ?? "-"
         let sessionsJ = await sessionsAgain()
         let refusedAfterSessionJ = checked(["pairing": one.pairing, "keep_a_way": true])["code"] as? String ?? "-"
@@ -406,9 +413,10 @@ extension PhoneManagerLab {
         let sessionsAfterWipeJ = await sessionsAgain()
         let countsAfterWipeJ = await transportEventually(15, { countsNow().isSuperset(of: [one.pairing, two.pairing]) })
         log.check("RG18j a restore with another valid key and no receipts document, then the right key back (no loss known in memory): last_way, also after a completed session; a wipe restarts the numbering and the phones count again",
-                  countedBeforeJ && receiptsWrittenJ && refusedJ == "last_way" && sessionsJ && refusedAfterSessionJ == "last_way" && notCountedJ
+                  countedBeforeJ && ranUnderOtherJ && receiptsWrittenJ && backUnderOriginalJ && refusedJ == "last_way" && sessionsJ
+                    && refusedAfterSessionJ == "last_way" && notCountedJ
                     && wipedJ && sessionsAfterWipeJ && countsAfterWipeJ && count() == 2,
-                  "before \(countedBeforeJ) receipts \(receiptsWrittenJ) \(refusedJ) sessions \(sessionsJ) \(refusedAfterSessionJ) wiped \(wipedJ) after \(sessionsAfterWipeJ)/\(countsAfterWipeJ)")
+                  "before \(countedBeforeJ) other key \(ranUnderOtherJ) receipts \(receiptsWrittenJ) original back \(backUnderOriginalJ) \(refusedJ) sessions \(sessionsJ) \(refusedAfterSessionJ) wiped \(wipedJ) after \(sessionsAfterWipeJ)/\(countsAfterWipeJ)")
 
         // RG18k: a relay state whose identity is not well formed (a JSON
         // string all the same) is never written into the record: the record
@@ -738,11 +746,13 @@ extension PhoneManagerLab {
         let whileUnrecorded = others.first.map { checked(["pairing": $0.pairing, "keep_a_way": true])["code"] as? String ?? "-" } ?? "none"
         PrivateStorage.failRenameForTesting = nil
         let recovered = await transportEventually(15, { manager.phoneLink?.snapshot().pause == nil })
-        // The receipts document written back, empty (no request, no number).
+        // The receipts document written back, empty: no device ledger (the
+        // incoming numbering), no request, nothing dropped.
         let receiptsBack: Bool = {
             guard let data = try? Data(contentsOf: receiptsURLReal),
                   let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return false }
-            return (object["v"] as? NSNumber)?.intValue == 1 && (object["requests"] as? [Any])?.isEmpty == true
+            return (object["v"] as? NSNumber)?.intValue == 1 && (object["devices"] as? [Any])?.isEmpty == true
+                && (object["requests"] as? [Any])?.isEmpty == true && (object["dropped"] as? [Any])?.isEmpty == true
         }()
         // The loss recorded on disk by device pairing, for this wipe
         // generation; the evidence under these ids gone.
