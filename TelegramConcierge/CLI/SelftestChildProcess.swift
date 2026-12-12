@@ -8,7 +8,9 @@ import Darwin
 /// Selftests: a child started with `posix_spawn` (so descriptor 2 can be
 /// closed at its start, which `Process` cannot do), stdin written from
 /// `input` and closed, stdout captured to its end, stderr closed or a pipe
-/// read on demand.
+/// read on demand. It starts as a launcher starts Briglia: every signal at
+/// its default and none blocked (a selftest's own signal sources leave
+/// signals ignored or blocked here, which a child would otherwise inherit).
 final class ChildProcess {
     let pid: pid_t
     private let outFD: Int32
@@ -22,11 +24,21 @@ final class ChildProcess {
         if !closedStderr { guard pipe(&errPipe) == 0 else { return nil } }
         #if os(Linux)
         var actions = posix_spawn_file_actions_t()
+        var attributes = posix_spawnattr_t()
         #else
         var actions: posix_spawn_file_actions_t? = nil
+        var attributes: posix_spawnattr_t? = nil
         #endif
         posix_spawn_file_actions_init(&actions)
-        defer { posix_spawn_file_actions_destroy(&actions) }
+        posix_spawnattr_init(&attributes)
+        defer { posix_spawn_file_actions_destroy(&actions); posix_spawnattr_destroy(&attributes) }
+        var defaults = sigset_t()
+        sigfillset(&defaults)
+        posix_spawnattr_setsigdefault(&attributes, &defaults)
+        var unblocked = sigset_t()
+        sigemptyset(&unblocked)
+        posix_spawnattr_setsigmask(&attributes, &unblocked)
+        posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSIGDEF) | Int16(POSIX_SPAWN_SETSIGMASK))
         posix_spawn_file_actions_adddup2(&actions, toChild[0], 0)
         posix_spawn_file_actions_adddup2(&actions, fromChild[1], 1)
         if closedStderr { posix_spawn_file_actions_addclose(&actions, 2) } else { posix_spawn_file_actions_adddup2(&actions, errPipe[1], 2) }
@@ -36,7 +48,7 @@ final class ChildProcess {
         var cenv: [UnsafeMutablePointer<CChar>?] = environment.map { strdup("\($0.key)=\($0.value)") } + [nil]
         defer { for pointer in cargs { free(pointer) }; for pointer in cenv { free(pointer) } }
         var child: pid_t = 0
-        let rc = posix_spawn(&child, argv[0], &actions, nil, &cargs, &cenv)
+        let rc = posix_spawn(&child, argv[0], &actions, &attributes, &cargs, &cenv)
         close(toChild[0]); close(fromChild[1]); if errPipe[1] >= 0 { close(errPipe[1]) }
         guard rc == 0 else {
             close(toChild[1]); close(fromChild[0]); if errPipe[0] >= 0 { close(errPipe[0]) }

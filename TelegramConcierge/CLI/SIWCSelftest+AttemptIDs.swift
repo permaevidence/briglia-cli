@@ -636,8 +636,10 @@ extension SIWCSelftest {
         SIWCTerminal.printForTesting = { interruptLines.all.append($0) }
         let login = Task { await SIWCTerminal.runLogin(owner: SIWCTerminal.localOwner(tflow), mode: .paste, lines: { nil },
                                                        report: { reportedInterrupt = true; return Self.reportStatus($0) }) }
+        // runLogin set SIGINT ignored and registered its source before the
+        // start it is held in. (Not restated here: on Linux that would
+        // replace the dispatch source's own handler.)
         _ = await until { gate.isWaiting("start") }
-        signal(SIGINT, SIG_IGN)   // runLogin set it already; restated so the signal can never end this process
         kill(getpid(), SIGINT)
         try? await Task.sleep(nanoseconds: 150_000_000)
         gate.release("start")
