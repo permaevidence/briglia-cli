@@ -655,26 +655,15 @@ extension SIWCSelftest {
         tflow.clock = { Int(Date().timeIntervalSince1970) }
         // AI20d: a genuine SIGINT while the start runs: Ctrl-C is armed
         // before it (registered), so the attempt it returns is cancelled.
-        gate.hold("start")
-        var reportedInterrupt = false
-        final class PrintedLines: @unchecked Sendable { var all: [String] = [] }
-        let interruptLines = PrintedLines()
-        SIWCTerminal.printForTesting = { interruptLines.all.append($0) }
-        let login = Task { await SIWCTerminal.runLogin(owner: SIWCTerminal.localOwner(tflow), mode: .paste, lines: { nil },
-                                                       report: { reportedInterrupt = true; return Self.reportStatus($0) }) }
-        // runLogin set SIGINT ignored and registered its source before the
-        // start it is held in. (Not restated here: on Linux that would
-        // replace the dispatch source's own handler.)
-        _ = await until { gate.isWaiting("start") }
-        kill(getpid(), SIGINT)
-        try? await Task.sleep(nanoseconds: 150_000_000)
-        gate.release("start")
-        let loginCode = await login.value
-        SIWCTerminal.printForTesting = nil
-        signal(SIGINT, SIG_DFL)
-        c.check("AI20d: a SIGINT while the start runs is latched: the returned attempt is cancelled and joined; the cancel won, so it prints its own message (the cancelled message, no report), exit 1; nothing left behind",
-                loginCode == 1 && !reportedInterrupt && interruptLines.all == [SIWCFlow.cancelledMessage] && !tflow.isWaiting && signInClean(),
-                "\(interruptLines.all)")
+        // (Linux: a dispatch signal source receives its signal only in a
+        // process that arms that signal once, as each real process does;
+        // earlier groups of this run armed it already. There it runs in a
+        // fresh process, with AI15a: `attempt-signals`.)
+        #if os(Linux)
+        await signalCasesInFreshProcess(c)
+        #else
+        await sigintDuringStart(c, flow: tflow, gate: gate)
+        #endif
         // AI20f: a typed `cancel` and a typed `failed` that win print their
         // own message (no report) and exit 1.
         for word in ["cancel", "failed"] {
@@ -696,7 +685,7 @@ extension SIWCSelftest {
         let winning = Task { await tflow.paste(callbackURL(won, code: "CODE-WIN")) }
         _ = await until { gate.isWaiting("end") }
         var reportedWin: [String: Any]?
-        let winLines = PrintedLines()
+        let winLines = PrintedTerminalLines()
         SIWCTerminal.printForTesting = { winLines.all.append($0) }
         // The production report (its own predicate and lines), not a stand-in.
         let lost = Task { await SIWCTerminal.waitLoop(owner: SIWCTerminal.localOwner(tflow), pending: won.pending, take: { nil }, interrupted: { true },
@@ -751,9 +740,90 @@ extension SIWCSelftest {
         func open() { opened = true; for w in waiters { w.resume() }; waiters = [] }
     }
 
+    /// AI20d: a genuine SIGINT while the start runs. Ctrl-C is armed before
+    /// it (registered), so the attempt it returns is cancelled and joined.
+    @MainActor
+    static func sigintDuringStart(_ c: Checks, flow tflow: SIWCFlow, gate: SeamGate) async {
+        gate.hold("start")
+        var reportedInterrupt = false
+        let interruptLines = PrintedTerminalLines()
+        SIWCTerminal.printForTesting = { interruptLines.all.append($0) }
+        let login = Task { await SIWCTerminal.runLogin(owner: SIWCTerminal.localOwner(tflow), mode: .paste, lines: { nil },
+                                                       report: { reportedInterrupt = true; return Self.reportStatus($0) }) }
+        // runLogin set SIGINT ignored and registered its source before the
+        // start it is held in. (Not restated here: on Linux that would
+        // replace the dispatch source's own handler.)
+        _ = await until { gate.isWaiting("start") }
+        kill(getpid(), SIGINT)
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        gate.release("start")
+        let loginCode = await login.value
+        SIWCTerminal.printForTesting = nil
+        signal(SIGINT, SIG_DFL)
+        c.check("AI20d: a SIGINT while the start runs is latched: the returned attempt is cancelled and joined; the cancel won, so it prints its own message (the cancelled message, no report), exit 1; nothing left behind",
+                loginCode == 1 && !reportedInterrupt && interruptLines.all == [SIWCFlow.cancelledMessage] && !tflow.isWaiting && signInClean(),
+                "\(interruptLines.all)")
+    }
+
+    /// AI15a: a signal before the authorize event: wait mode armed before
+    /// the start, zero events, one cancelled final naming the attempt.
+    @MainActor
+    static func signalBeforeEvent(_ c: Checks, owner: FakeSettingsOwner, gate: SeamGate) async {
+        var events: [[String: Any]] = []
+        SIWCSetupAPI.progressForTesting = { line in
+            if let o = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any] { events.append(o) }
+            return true
+        }
+        defer { SIWCSetupAPI.progressForTesting = nil }
+        let flow = flowFixture(owner, fake: FakeAuth(), sub: "sub-wait-1")
+        gate.hold("start")
+        let run = Task { @MainActor in await SIWCSetupAPI.perform(["action": "siwc_start", "wait": true, "mode": "paste"], forward: { _ in .noOwner }, flow: flow) }
+        _ = await until { gate.isWaiting("start") }
+        kill(getpid(), SIGTERM)
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        gate.release("start")
+        let final = await run.value
+        c.check("AI15a: a signal before the authorize event → zero events and one cancelled final naming the attempt; clean",
+                events.isEmpty && final["state"] as? String == "cancelled" && (final["pending"] as? String)?.isEmpty == false
+                    && final["owner"] as? String == "this_process" && signInClean(), "\(events) \(final)")
+    }
+
+    /// `attempt-signals` (never part of a plain run): AI20d, then AI15a, the
+    /// first arming of SIGINT and of SIGTERM in this process, as in every
+    /// real one. Linux runs it in a fresh process (`signalCasesInFreshProcess`).
+    @MainActor
+    static func attemptSignalTests(_ root: URL, _ c: Checks) async throws {
+        try resetLive()
+        SIWCPlanState.destination = { nil }
+        let owner = FakeSettingsOwner()
+        let gate = SeamGate()
+        SIWCFlow.suspendForTesting = { point in await gate.arrive(point) }
+        defer { SIWCFlow.suspendForTesting = nil; gate.releaseAll(); signal(SIGTERM, SIG_DFL); signal(SIGINT, SIG_DFL) }
+        let tflow = flowFixture(owner, fake: FakeAuth(), sub: "sub-terminal-ai")
+        await sigintDuringStart(c, flow: tflow, gate: gate)
+        tflow.resetForTests()
+        try resetLive()
+        await signalBeforeEvent(c, owner: owner, gate: gate)
+    }
+
+    /// Linux: AI20d and AI15a in a fresh process (`__siwc-selftest --only
+    /// attempt-signals`), each passing there as it does in process elsewhere.
+    @MainActor
+    static func signalCasesInFreshProcess(_ c: Checks) async {
+        guard let child = ChildProcess([UpgradeService.executableURL.path, "__siwc-selftest", "--only", "attempt-signals"], input: "", extra: [:], closedStderr: false) else {
+            return c.check("AI20d/AI15a: the fresh process started", false)
+        }
+        let done = child.finish(within: 180)
+        let lines = done.output.split(separator: "\n").map(String.init)
+        c.check("AI20d (a fresh process): a SIGINT while the start runs is latched: the attempt cancelled and joined, its own message, exit 1; clean",
+                done.status == 0 && lines.contains { $0.hasPrefix("✔ AI20d") } && !lines.contains { $0.hasPrefix("✖") }, done.output)
+        c.check("AI15a (a fresh process): a signal before the authorize event → zero events and one cancelled final naming the attempt; clean",
+                done.status == 0 && lines.contains { $0.hasPrefix("✔ AI15a") } && !lines.contains { $0.hasPrefix("✖") }, done.output)
+    }
+
     /// AI15: wait mode, in this process (the signals are this process's own,
     /// with SIGTERM and SIGINT ignored at the process level before any is
-    /// sent; the dispatch sources still see them).
+    /// sent; the dispatch sources still see them; on Linux once per process).
     @MainActor
     static func waitModeAttemptTests(_ c: Checks) async throws {
         try resetLive()
@@ -780,18 +850,25 @@ extension SIWCSelftest {
         func terminate() { kill(getpid(), SIGTERM) }
 
         // A signal before the event: zero events, one cancelled final.
+        // (Linux: in a fresh process, `attempt-signals`, run from AI20d's
+        // place; see there.)
+        var flow: SIWCFlow
+        var run: Task<[String: Any], Never>
+        var final: [String: Any]
+        #if !os(Linux)
         events = []
-        var flow = flowFixture(owner, fake: FakeAuth(), sub: "sub-wait-1")
+        flow = flowFixture(owner, fake: FakeAuth(), sub: "sub-wait-1")
         gate.hold("start")
-        var run = waitRun(flow)
+        run = waitRun(flow)
         _ = await until { gate.isWaiting("start") }
         terminate()
         try? await Task.sleep(nanoseconds: 150_000_000)
         gate.release("start")
-        var final = await run.value
+        final = await run.value
         c.check("AI15a: a signal before the authorize event → zero events and one cancelled final naming the attempt; clean",
                 events.isEmpty && final["state"] as? String == "cancelled" && (final["pending"] as? String)?.isEmpty == false
                     && final["owner"] as? String == "this_process" && signInClean(), "\(events) \(final)")
+        #endif
 
         // A signal after the event: one event, one final, the same pending.
         // (Linux: a dispatch signal source's handler is installed once per

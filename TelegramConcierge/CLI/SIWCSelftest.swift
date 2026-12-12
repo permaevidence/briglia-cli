@@ -119,8 +119,12 @@ struct SIWCSelftest: AsyncParsableCommand {
             ("dev-issuer", Self.devIssuerTests),
             // 0.2.80: attempts named by their id; one final answer each.
             ("attempt-ids", Self.attemptIDTests),
+            // 0.2.80: the genuine signal cases, each signal armed once in the
+            // process (Linux runs this in a fresh process); asked for only.
+            ("attempt-signals", Self.attemptSignalTests),
         ]
-        for (name, group) in groups where only == nil || only == name {
+        let askedOnly: Set<String> = ["attempt-signals"]
+        for (name, group) in groups where only == nil ? !askedOnly.contains(name) : only == name {
             print("— \(name)")
             SIWCFence.shared.resetForTests()
             SIWCActivity.shared.resetForTests()
