@@ -222,8 +222,8 @@ enum PackRun {
         let path = getenv("PATH").map { String(cString: $0) } ?? "/usr/bin:/bin"
         for d in path.split(separator: ":").map(String.init) where !d.isEmpty && !own.contains(d) {
             let candidate = d + "/" + inv.command
-            guard access(candidate, X_OK) == 0, let f = PackCLT.resolved(candidate),
-                  PackLaunchers.header(of: f) == nil, let launch = PackCLT.launch([f] + inv.args) else { continue }
+            guard access(candidate, X_OK) == 0,
+                  let launch = PackCLT.pythonFallback(candidate, pip: PythonUserEnv.isPip(inv.command), args: inv.args) else { continue }
             var cargs: [UnsafeMutablePointer<CChar>?] = launch.map { strdup($0) }
             cargs.append(nil)
             execv(launch[0], cargs)

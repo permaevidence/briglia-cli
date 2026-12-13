@@ -106,12 +106,39 @@ enum PackCLT {
         return tool
     }
 
+    /// Python itself must pass the same check as the cached interpreter.
+    /// A pip entry point can also be a script, but only when its fully
+    /// resolved interpreter is a native Python, never a forwarding shell.
+    static func pythonFallback(_ candidate: String, pip: Bool, args: [String]) -> [String]? {
+        guard let tool = resolved(candidate), PackLaunchers.header(of: tool) == nil else { return nil }
+        #if os(macOS)
+        if pythonForProbe(tool) == nil {
+            guard pip, let plan = dispatch([tool] + args, environment: ProcessInfo.processInfo.environment, cwd: nil),
+                  plan.command < plan.argv.count,
+                  let python = pythonForProbe(plan.argv[plan.command]),
+                  (python as NSString).lastPathComponent.hasPrefix("python") else { return nil }
+            return plan.argv
+        }
+        #endif
+        return launch([tool] + args)
+    }
+
+    private static func directories(_ path: String, cwd: URL?) -> [(path: String, relative: Bool)] {
+        path.split(separator: ":", omittingEmptySubsequences: false).compactMap { dir in
+            if dir.hasPrefix("/") { return (String(dir), false) }
+            guard let cwd else { return nil }
+            return (dir.isEmpty ? cwd.path : cwd.appendingPathComponent(String(dir)).path, true)
+        }
+    }
+
     static func find(_ name: String, on path: String, cwd: URL? = nil) -> String? {
-        for dir in path.split(separator: ":", omittingEmptySubsequences: false) {
-            let candidate: String
-            if dir.hasPrefix("/") { candidate = "\(dir)/\(name)" }
-            else if let cwd { candidate = cwd.appendingPathComponent(String(dir)).appendingPathComponent(name).path }
-            else { continue }
+        #if os(macOS)
+        let directory = cwd ?? URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+        #else
+        let directory = cwd
+        #endif
+        for dir in directories(path, cwd: directory) {
+            let candidate = "\(dir.path)/\(name)"
             if FileManager.default.isExecutableFile(atPath: candidate),
                let tool = resolved(candidate), !PackLaunchers.isLineScript(tool) { return tool }
         }
@@ -119,23 +146,27 @@ enum PackCLT {
     }
 
     #if os(macOS)
-    /// Pip runs its own subprocesses (e.g. git for a recorded VCS source).
-    /// Shadow only lookups that would hit a shim. Keep earlier user tools
-    /// and do not depend on launcher sync having succeeded for every name.
-    static func workerPath(_ path: String, front: URL) throws -> String {
-        // A build can change directories. A relative entry cannot prove
-        // that a later system shim will stay shadowed.
-        let dirs = path.split(separator: ":").filter { $0.hasPrefix("/") }
+    /// Protect bare lookups delegated to pip or an MCP server. Builds can
+    /// change directories, so only a server with a known starting directory
+    /// can pin a relative entry ahead of a system shim.
+    static func workerPath(_ path: String, front: URL, cwd: URL? = nil) throws -> String {
+        let dirs = directories(path, cwd: cwd)
         for name in placeholderNames + ["python", "pip"] {
-            guard let first = dirs.lazy.map({ "\($0)/\(name)" }).first(where: { candidate in
+            guard let dir = dirs.first(where: { dir in
+                let candidate = "\(dir.path)/\(name)"
                 var st = stat()
                 return stat(candidate, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG && access(candidate, X_OK) == 0
             }) else { continue }
-            let target = resolved(first)
-            if target == first { continue }
+            let first = "\(dir.path)/\(name)"
+            let target = launch([first], environment: ["PATH": path], cwd: cwd)
+            // Leave an earlier binary or directly usable script in place.
+            // If dispatch redirected any interpreter, pin the checked argv.
+            if !dir.relative, let target, target.last == first,
+               target.count == 1 || interpreter(first) == Array(target.dropLast()) { continue }
             let script: String
             if let target {
-                script = "#!/bin/sh\nexec \(PackLaunchers.shQuote(target)) \"$@\"\n"
+                let command = target.map(PackLaunchers.shQuote).joined(separator: " ")
+                script = "#!/bin/sh\nexec \(command) \"$@\"\n"
             } else {
                 script = PackLaunchers.lineScript(header: PackLaunchers.placeholderHeader, line: PackLaunchers.placeholderLine(name))
             }
@@ -146,6 +177,19 @@ enum PackCLT {
             }
         }
         return front.path + ":" + path
+    }
+
+    static func serverLaunch(_ argv: [String], environment: [String: String], cwd: URL, front: URL) throws
+        -> (argv: [String], environment: [String: String])? {
+        guard var plan = dispatch(argv, environment: environment, cwd: cwd) else { return nil }
+        let protected = try workerPath(plan.path, front: front, cwd: cwd)
+        var child = environment
+        child["PATH"] = protected
+        // A nested env may reset PATH after the trampoline starts.
+        if plan.command > 0, plan.command < plan.argv.count {
+            plan.argv.insert("PATH=" + protected, at: plan.command)
+        }
+        return (plan.argv, child)
     }
 
     /// Empty for a binary. An unreadable or ambiguous interpreter line
@@ -159,11 +203,10 @@ enum PackCLT {
               let line = String(data: head[2..<end], encoding: .utf8), !line.contains("\0") else { return nil }
         var words = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
         guard let exe = words.first, exe.hasPrefix("/") else { return nil }
-        // env -S in a shebang splits simple words. Leave no second split
-        // (quotes, escapes or variable substitutions) for env to perform.
+        // Keep the split string as one operand, just like a direct env -S.
         if PackStore.realPath(exe) == "/usr/bin/env", words.dropFirst().first == "-S" {
-            guard !line.contains(where: { "'\"\\$".contains($0) }) else { return nil }
-            words.remove(at: 1)
+            guard words.count > 2 else { return nil }
+            words = [exe, "-S", words.dropFirst(2).joined(separator: " ")]
         }
         return words
     }
@@ -175,6 +218,17 @@ enum PackCLT {
     static func launch(_ argv: [String], environment: [String: String] = ProcessInfo.processInfo.environment,
                        cwd: URL? = nil) -> [String]? {
         #if os(macOS)
+        return dispatch(argv, environment: environment, cwd: cwd)?.argv
+        #else
+        return argv
+        #endif
+    }
+
+    #if os(macOS)
+    /// Track the final command and its effective PATH as well as argv.
+    /// An env assignment or reset can override even an entry-specific PATH.
+    private static func dispatch(_ argv: [String], environment: [String: String], cwd: URL?)
+        -> (argv: [String], command: Int, path: String)? {
         var result = argv
         let directory = cwd ?? URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
         let systemPath = "/usr/bin:/bin"
@@ -196,23 +250,36 @@ enum PackCLT {
             }
             guard PackStore.realPath(tool) == "/usr/bin/env" else { break }
             i += 1
+            var options = true
             while i < result.count {
                 let arg = result[i]
-                if arg == "--" { i += 1; break }
-                if arg == "-i" || arg == "-" { path = systemPath }
-                else if arg == "-u", i + 1 < result.count {
+                if options && arg == "--" { options = false; i += 1; continue }
+                if options && arg.hasPrefix("-S") {
+                    // Only simple words. Never forward a second split,
+                    // expansion or substitution to env after validation.
+                    let end = arg == "-S" ? i + 1 : i
+                    guard end < result.count else { return nil }
+                    let operand = end == i ? String(arg.dropFirst(2)) : result[end]
+                    guard !operand.contains(where: { "'\"\\$#\n\r\0".contains($0) }) else { return nil }
+                    let words = operand.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+                    guard !words.isEmpty else { return nil }
+                    result.replaceSubrange(i...end, with: words)
+                    continue
+                }
+                if options && (arg == "-i" || arg == "-") { path = systemPath }
+                else if options && arg == "-u", i + 1 < result.count {
                     i += 1
                     if result[i] == "PATH" { path = systemPath }
-                } else if arg.hasPrefix("PATH=") { path = String(arg.dropFirst(5)) }
-                else if !arg.contains("=") && arg != "-v" { break }
+                } else if arg.contains("=") {
+                    options = false
+                    if arg.hasPrefix("PATH=") { path = String(arg.dropFirst(5)) }
+                } else if !options || arg != "-v" { break }
                 i += 1
             }
         }
-        return result
-        #else
-        return argv
-        #endif
+        return (result, i, path)
     }
+    #endif
 
     /// A set DEVELOPER_DIR decides alone. Otherwise use the selected
     /// directory, falling back from a stale link to the standalone CLT.

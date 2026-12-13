@@ -65,9 +65,9 @@ extension PacksHarness {
                 use([fx.pin])                                   // not installed
                 let sys = group.appendingPathComponent("sysbin", isDirectory: true)
                 try FileManager.default.createDirectory(at: sys, withIntermediateDirectories: true)
+                // Native stand-ins: shell wrappers are ineligible on macOS.
                 for n in ["python3", "pip"] {
-                    try Data("#!/bin/sh\necho \"fake-system-\(n) $*\"\n".utf8).write(to: sys.appendingPathComponent(n))
-                    chmod(sys.appendingPathComponent(n).path, 0o755)
+                    try FileManager.default.createSymbolicLink(atPath: sys.appendingPathComponent(n).path, withDestinationPath: "/bin/echo")
                 }
                 let path = sys.path                              // nothing else: a failing fake must not fall through to the host's
 
@@ -77,8 +77,8 @@ extension PacksHarness {
                 let offPip = try runTool(pip, ["install", "y"], env: ["PATH": path])
                 let on = try runTool(py, ["x"], env: ["PATH": path, "BRIGLIA_PACK_TEST_SYSTEM_FALLBACK": "1"])
                 check("TV62", "until the pack is installed python3 is the computer's own (with the test switch, a fake); a development build without it never runs a system python3 or pip",
-                      !off.out.contains("fake-system") && !offPip.out.contains("fake-system") && off.status != 0 && offPip.status != 0
-                      && on.out.contains("fake-system-python3 x"), off.out + off.err + offPip.out + on.out + on.err)
+                      off.status != 0 && offPip.status != 0 && on.status == 0 && on.out == "x\n",
+                      off.out + off.err + offPip.out + on.out + on.err)
             }
         }
     }
@@ -210,12 +210,12 @@ extension PacksHarness {
                 let sys = group.appendingPathComponent("sysbin", isDirectory: true)
                 let fake = group.appendingPathComponent("brigliaish", isDirectory: true)
                 for d in [sys, fake] { try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true) }
-                try Data("#!/bin/sh\necho \"system-python $*\"\n".utf8).write(to: sys.appendingPathComponent("python3"))
+                try FileManager.default.createSymbolicLink(atPath: sys.appendingPathComponent("python3").path, withDestinationPath: "/bin/echo")
                 try Data("#!/bin/sh\n# briglia-launcher v1\nexit 0\n".utf8).write(to: fake.appendingPathComponent("python3"))
-                for f in [sys, fake] { chmod(f.appendingPathComponent("python3").path, 0o755) }
+                chmod(fake.appendingPathComponent("python3").path, 0o755)
                 let ctx = PackLaunchers.Context(table: table, binary: selfPath, profile: "default", binDir: group.appendingPathComponent("b"),
                                                 fallbackDir: group.appendingPathComponent("f"), developerToolsMissing: false)
-                let agentPath = [ctx.binDir.path, PythonUserEnv.currentBin.path, fake.path, sys.path, "/usr/bin", "/bin"].joined(separator: ":")
+                let agentPath = [ctx.binDir.path, PythonUserEnv.currentBin.path, fake.path, sys.path].joined(separator: ":")
                 PythonUserEnv.recordSystemPython(ctx, agentPath: agentPath)
                 let recorded = PythonUserEnv.systemPython()
                 let env = BashTools.pythonAgentEnv()
@@ -231,7 +231,7 @@ extension PacksHarness {
                 try FileManager.default.createSymbolicLink(atPath: projPy.appendingPathComponent("python").path, withDestinationPath: recorded ?? "/nonexistent")
                 try Data("home = \(sys.path)\n".utf8).write(to: group.appendingPathComponent("proj/.venv/pyvenv.cfg"))
                 let pr = try runTool(projPy.appendingPathComponent("python").path, ["x"])
-                check("TV41", "a project venv made from the computer's own Python runs that Python", pr.out.contains("system-python x"), pr.out + pr.err)
+                check("TV41", "a project venv made from the computer's own Python runs that Python", pr.status == 0 && pr.out == "x\n", pr.out + pr.err)
                 // (c) an activated project venv wins over Briglia's python3 and pip; briglia-python stays Briglia's.
                 let venv = group.appendingPathComponent("act/.venv", isDirectory: true)
                 try FileManager.default.createDirectory(at: venv.appendingPathComponent("bin"), withIntermediateDirectories: true)

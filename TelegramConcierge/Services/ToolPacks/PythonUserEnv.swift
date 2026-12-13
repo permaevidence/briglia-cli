@@ -1299,7 +1299,7 @@ enum PythonUserEnv {
             let f = d + "/python3"
             var st = stat()
             guard stat(f, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, access(f, X_OK) == 0,
-                  let tool = PackCLT.resolved(f),
+                  let tool = PackCLT.pythonForProbe(f),
                   PackLaunchers.header(of: tool) == nil, !PackLaunchers.isLegacyPythonWrapper(tool) else { continue }
             return tool
         }
@@ -1325,7 +1325,7 @@ enum PythonUserEnv {
     /// The recorded path, when there is one and it still runs.
     static func systemPython() -> String? {
         guard let p = loadSystemPython()?.path, access(p, X_OK) == 0 else { return nil }
-        return PackCLT.resolved(p)
+        return PackCLT.pythonForProbe(p)
     }
 
     /// An activated project venv (`VIRTUAL_ENV`, not Briglia's own

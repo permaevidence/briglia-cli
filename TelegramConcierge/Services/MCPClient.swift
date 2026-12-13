@@ -123,12 +123,21 @@ actor MCPClient {
         let cwd = AssistantProfile.isExtra && isManagedEntry
             ? StoragePaths.dataRoot : FileManager.default.homeDirectoryForCurrentUser
         #if os(macOS)
-        // Resolve here so relative PATH entries use the server's cwd.
-        guard let argv = PackCLT.launch([executable] + arguments, environment: environment, cwd: cwd) else {
+        // Protect lookups delegated by the server (including a shell
+        // launcher) for the lifetime of this process, using its own PATH.
+        let front = FileManager.default.temporaryDirectory.appendingPathComponent("mcp-tools-\(UUID().uuidString)")
+        guard !front.path.contains(":"), mkdir(front.path, 0o700) == 0 else {
+            throw MCPClientError.spawnFailed("could not prepare the server's PATH")
+        }
+        var started = false
+        defer { if !started { try? FileManager.default.removeItem(at: front) } }
+        guard let server = try PackCLT.serverLaunch([executable] + arguments, environment: environment, cwd: cwd, front: front) else {
             throw MCPClientError.spawnFailed("\(executable) is not installed")
         }
-        let resolved = (executable: argv[0], arguments: Array(argv.dropFirst()))
+        let resolved = (executable: server.argv[0], arguments: Array(server.argv.dropFirst()))
+        proc.environment = server.environment
         #else
+        proc.environment = environment
         let resolved: (executable: String, arguments: [String]) =
             executable.hasPrefix("/")
                 ? (executable, arguments)
@@ -138,7 +147,6 @@ actor MCPClient {
             executable: resolved.executable, arguments: resolved.arguments)
         proc.executableURL = URL(fileURLWithPath: invocation.executable)
         proc.arguments = invocation.arguments
-        proc.environment = environment
 
         // macOS GUI apps launch with cwd=/. MCP servers that create files
         // relative to cwd (e.g. Playwright creating .playwright-mcp/) would
@@ -153,6 +161,9 @@ actor MCPClient {
         proc.standardError = stderr
 
         proc.terminationHandler = { [weak self] _ in
+            #if os(macOS)
+            try? FileManager.default.removeItem(at: front)
+            #endif
             guard let self = self else { return }
             Task { await self.handleTermination() }
         }
@@ -180,6 +191,9 @@ actor MCPClient {
         let spawnToken = StageMarkers.enter("mcp.spawn", detail: serverName, call: nil)
         do {
             try proc.run()
+            #if os(macOS)
+            started = true
+            #endif
         } catch {
             StageMarkers.exit(spawnToken, .error)
             throw MCPClientError.spawnFailed(error.localizedDescription)

@@ -1280,6 +1280,9 @@ enum HostContractRoles {
         case "assistant": assistant(arguments.first ?? "restart")
         case "update-exec": updateExec(arguments.first ?? "ok")
         case "cdhash": HostContractResponder.childRole()
+        #if os(macOS)
+        case "developer-tools": await HostContractDeveloperTools.childRole()
+        #endif
         case "stderr-fact": stderrFact(spawn: arguments.first == "spawn")
         case "hold-lease":
             // Another process on the instance lease, until its input closes.

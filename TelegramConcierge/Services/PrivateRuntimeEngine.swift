@@ -707,12 +707,13 @@ enum RuntimeProcess {
     static let tarPrivateScript = "umask 077; exec /usr/bin/tar --no-same-permissions \"$@\""
 
     static func runBlocking(_ executable: String, _ args: [String], env: [String: String]?, cwd: URL?, timeout: Int) -> Result {
-        guard let tool = PackCLT.resolved(executable) else {
+        guard let argv = PackCLT.launch([executable] + args, environment: env ?? ProcessInfo.processInfo.environment, cwd: cwd),
+              let tool = argv.first else {
             return Result(status: -1, stdout: "", stderr: "\(executable) is not installed", timedOut: false)
         }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: tool)
-        p.arguments = args
+        p.arguments = Array(argv.dropFirst())
         if let env { p.environment = env }
         if let cwd { p.currentDirectoryURL = cwd }
         p.standardInput = FileHandle.nullDevice

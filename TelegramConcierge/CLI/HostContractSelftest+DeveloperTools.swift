@@ -17,6 +17,70 @@ enum HostContractDeveloperTools {
     }
 
     #if os(macOS)
+    static func childRole() async {
+        let env = ProcessInfo.processInfo.environment
+        guard PackSeams.isDev, let home = env["HOME"], let bin = PackCLT.testBin,
+              bin == PackStore.realPath(home + "/usr/bin"), bin != "/usr/bin",
+              env["DEVELOPER_DIR"] == home + "/Xcode.app", env["XDG_DATA_HOME"] == home + "/d",
+              FileManager.default.changeCurrentDirectoryPath(home) else { Foundation.exit(1) }
+        let root = URL(fileURLWithPath: home, isDirectory: true)
+        let log = HostCheckLog()
+        let wrapper = home + "/links/python3"
+        log.check("DT4f discovery, cache and agent export reject a forwarding Python",
+                  PythonUserEnv.findSystemPython(path: home + "/links", own: []) == nil
+                  && PythonUserEnv.loadSystemPython()?.path == wrapper && PythonUserEnv.systemPython() == nil
+                  && BashTools.pythonAgentEnv()["BRIGLIA_SYSTEM_PYTHON"] == nil)
+        PythonUserEnv.recordSystemPython(PackLaunchers.liveContext(), agentPath: home + "/links:" + bin)
+        let refreshed = PythonUserEnv.loadSystemPython()
+        log.check("DT4f launcher refresh clears the stale wrapper", refreshed != nil && refreshed?.path == nil)
+        let relative = PackCLT.find("python3", on: ".venv/bin")
+        log.check("DT4i a relative-only PATH defaults to the current directory",
+                  relative != nil && relative.flatMap(PackStore.realPath) == PackStore.realPath(home + "/.venv/bin/python3"))
+
+        guard let pin = NodeRuntime.runtimePin else { Foundation.exit(1) }
+        let (candidate, reasons) = await NodeRuntime.acceptableShared(pin: pin, candidates: [bin + "/node", home + "/other/node"])
+        log.check("DT4j startup checks both node's env interpreter and npm's absolute interpreter",
+                  candidate == nil && reasons == [bin + "/node: version unknown", home + "/other/npm does not run"]
+                  && !FileManager.default.fileExists(atPath: home + "/shim-ran"), "\(reasons)")
+        let project = RuntimeProcess.runBlocking(bin + "/node", ["--version"], env: ["PATH": "bin"],
+                                                 cwd: root.appendingPathComponent(".venv", isDirectory: true), timeout: 5)
+        log.check("DT4j runtime probes use the child's PATH and working directory",
+                  project.status == 0 && project.stdout == "local \(bin)/node --version\n", project.stdout + project.stderr)
+        do {
+            let front = root.appendingPathComponent("worker")
+            try FileManager.default.createDirectory(at: front, withIntermediateDirectories: false)
+            let path = try PackCLT.workerPath(home + "/other:" + bin, front: front)
+            let git = RuntimeProcess.runBlocking("/bin/sh", ["-c", "exec git --version"], env: ["PATH": path], cwd: root, timeout: 5)
+            log.check("DT4k an earlier worker git cannot use an unavailable interpreter",
+                      git.status == 127 && git.stderr.contains("git is not installed")
+                      && !FileManager.default.fileExists(atPath: home + "/shim-ran"), git.stderr)
+            try await checkServer(log, root: root, path: bin, local: false)
+            try await checkServer(log, root: root, path: home + "/.venv/bin:" + bin, local: true)
+        } catch { log.check("DT4l child launch", false, "\(error)") }
+        guard log.failures == 0 else { Foundation.exit(1) }
+        print("developer-tools child passed")
+    }
+
+    private static func checkServer(_ log: HostCheckLog, root: URL, path: String, local: Bool) async throws {
+        let output = root.appendingPathComponent(local ? "server-local" : "server-blocked")
+        let config = MCPServerConfig(name: "fixture", command: root.appendingPathComponent("shell-server").path,
+                                     arguments: [output.path], environment: ["PATH": path])
+        let env = ProcessInfo.processInfo.environment.merging(config.environment) { _, entry in entry }
+        let client = MCPClient(config: config, resolvedEnvironment: env)
+        try await client.start()
+        let deadline = Date().addingTimeInterval(5)
+        while await client.isAlive, Date() < deadline { try? await Task.sleep(nanoseconds: 20_000_000) }
+        let exited = !(await client.isAlive)
+        await client.shutdown()
+        let lookup = try String(contentsOfFile: output.path + ".lookup", encoding: .utf8)
+        let result = try String(contentsOf: output, encoding: .utf8)
+        let expected = local ? "local server.py request" : PackLaunchers.placeholderLine("python3")
+        let correctPath = local ? lookup == root.path + "/.venv/bin/python3\n" : lookup.hasSuffix("/python3\n")
+        log.check("DT4l shell MCP server \(local ? "keeps the entry's earlier Python" : "cannot run the shim")",
+                  exited && correctPath && result == expected + "\n"
+                  && !FileManager.default.fileExists(atPath: root.appendingPathComponent("shim-ran").path), lookup + result)
+    }
+
     private static func checkCommands(_ log: HostCheckLog) throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("dt-\(UUID().uuidString.prefix(8))")
@@ -117,12 +181,47 @@ enum HostContractDeveloperTools {
         let wrapped = child(["setup-api", "status"])
         log.check("DT4f passive Python discovery skips a forwarding wrapper",
                   python(wrapped, present: false) && !fm.fileExists(atPath: forwarded.path) && untouched(), wrapped.output)
-        try fm.removeItem(at: wrapper)
+        // Run in a fresh process so even the resolver's cached test root
+        // and the agent's data directory belong to this fixture.
+        let cache = root.appendingPathComponent("d/briglia/runtime/python-user/system-python.json")
+        try fm.createDirectory(at: cache.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let cachedWrapper = PythonUserEnv.SystemPython(path: wrapper.path, recordedAt: Date())
+        try PythonUserEnv.coding.encoder.encode(cachedWrapper).write(to: cache)
+        if PythonPack.applies() {
+            let cached = child(["toolchain", "status", "python"])
+            log.check("DT4f cached forwarding wrapper is absent from toolchain status",
+                      cached.status == 0 && cached.output.contains("system Python: none found") && untouched(), cached.output)
+        }
+        let node = bin.appendingPathComponent("node")
+        let other = root.appendingPathComponent("other")
+        try fm.createDirectory(at: other, withIntermediateDirectories: true)
+        try executable(node, "#!/usr/bin/env python3")
+        try executable(other.appendingPathComponent("node"), "#!/usr/bin/env fixture-version")
+        try executable(other.appendingPathComponent("fixture-version"), "#!/bin/sh\necho v\(NodeRuntime.pinnedVersion)")
+        try executable(other.appendingPathComponent("npm"), "#!\(shim.path)")
+        try executable(other.appendingPathComponent("git"), "#!\(shim.path)")
+        try executable(root.appendingPathComponent("shell-server"), """
+        #!/bin/sh
+        command -v python3 > "$1.lookup"
+        exec python3 server.py request > "$1" 2>&1
+        """)
+        let checks = child(["__host-contract-selftest", "--role", "developer-tools"])
+        log.check("DT4g isolated cache, runtime, relative PATH and MCP child checks",
+                  checks.status == 0 && checks.output.contains("developer-tools child passed")
+                  && !fm.fileExists(atPath: forwarded.path) && untouched(), checks.output)
+        try executable(node, "#!/bin/sh\nprintf '%s\\n' \"$@\"")
+        let split = root.appendingPathComponent("split")
+        try executable(split, "#!/usr/bin/env -S node --enable-source-maps")
+        let ordinary = child(["__setsid-exec", "--", "/usr/bin/env", "-S", "node --enable-source-maps", "server file.js"])
+        let shebang = child(["__setsid-exec", "--", split.path, "server file.js"])
+        let blocked = child(["__setsid-exec", "--", "/usr/bin/env", "-S", "git --version"])
+        log.check("DT4h direct and shebang env -S preserve arguments and reject an absent developer tool",
+                  ordinary.status == 0 && ordinary.output.contains("--enable-source-maps\nserver file.js\n")
+                  && shebang.status == 0 && shebang.output.contains("--enable-source-maps\n\(split.path)\nserver file.js\n")
+                  && blocked.status == 127 && untouched(), ordinary.output + shebang.output + blocked.output)
         if PythonPack.applies() {
             // A previous launch may have recorded the shim while the
             // developer tools were installed. Recheck it on every read.
-            let cache = root.appendingPathComponent("d/briglia/runtime/python-user/system-python.json")
-            try fm.createDirectory(at: cache.deletingLastPathComponent(), withIntermediateDirectories: true)
             let stale = PythonUserEnv.SystemPython(path: bin.appendingPathComponent("python3").path, recordedAt: Date())
             try PythonUserEnv.coding.encoder.encode(stale).write(to: cache)
             let pack = child(["toolchain", "status", "python"])
@@ -138,11 +237,12 @@ enum HostContractDeveloperTools {
             try executable(aliases.appendingPathComponent("pip"), "#!/usr/bin/env python3")
             for name in PythonUserEnv.aliases {
                 let fallback = child(["__pack-run", "python", name, "--profile", "default", "--pins", "other", "--", "--version"])
-                log.check("DT6b \(name) fallback skips the Apple shim before the pack is installed",
-                          fallback.status == PackRun.exitFailure && untouched(), fallback.output)
+                log.check("DT6b \(name) fallback skips shims and the forwarding wrapper before the pack is installed",
+                          fallback.status == PackRun.exitFailure && !fm.fileExists(atPath: forwarded.path) && untouched(), fallback.output)
             }
             env.removeValue(forKey: "BRIGLIA_PACK_TEST_SYSTEM_FALLBACK")
         }
+        try fm.removeItem(at: wrapper)
 
         try fm.createDirectory(at: dev, withIntermediateDirectories: true)
         try script(dev.appendingPathComponent("git"), recording: opened)
