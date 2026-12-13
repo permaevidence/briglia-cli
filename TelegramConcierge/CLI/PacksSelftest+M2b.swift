@@ -266,6 +266,53 @@ extension PacksHarness {
     }
 
     #if os(macOS)
+    private func checkShellPip(installed: Bool, root: URL, shim: URL, environment: [String: String]) throws {
+        let fm = FileManager.default
+        let project = root.appendingPathComponent("My Project/.venv")
+        let bin = project.appendingPathComponent("bin")
+        let later = root.appendingPathComponent("later")
+        for dir in [bin, later] { try fm.createDirectory(at: dir, withIntermediateDirectories: true) }
+        try Data("home = \(root.path)\n".utf8).write(to: project.appendingPathComponent("pyvenv.cfg"))
+        let marker = later.appendingPathComponent("ran")
+        for name in ["python", "python3", "pip", "pip3"] {
+            let file = later.appendingPathComponent(name)
+            try Data("\(TestToolShims.pythonHeader): > \(RuntimeFS.shellQuote(marker.path))\n".utf8).write(to: file)
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
+        }
+        var env = environment
+        env.removeValue(forKey: "VIRTUAL_ENV")
+        env["PATH"] = bin.path + ":" + later.path
+        env["BRIGLIA_PYTHON_TEST_BASE_DIRS"] = later.path
+        var active = env
+        active["VIRTUAL_ENV"] = project.path
+        let environments = installed ? [active] : [active, env]
+        let args = ["install", "demo==1.0"]
+        for name in ["pip", "pip3"] {
+            let command = try launcher(PythonPack.id, name)
+            let pip = bin.appendingPathComponent(name)
+            let python = bin.appendingPathComponent(name == "pip" ? "python" : "python3")
+            try fm.createSymbolicLink(atPath: python.path, withDestinationPath: "/bin/echo")
+            func entryPoint(_ interpreter: URL) throws {
+                let script = "#!/bin/sh\n'''exec' \"\(interpreter.path)\" \"$0\" \"$@\"\n' '''\n"
+                try Data(script.utf8).write(to: pip)
+                try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: pip.path)
+            }
+            try entryPoint(python)
+            let good = try environments.map { try runTool(command, args, env: $0) }
+            try fm.removeItem(at: python)
+            try fm.createSymbolicLink(at: python, withDestinationURL: shim)
+            var bad = try environments.map { try runTool(command, args, env: $0) }
+            try entryPoint(later.appendingPathComponent("python3"))
+            bad.append(try runTool(command, args, env: active))
+            let id = (installed ? "TV42e" : "TV42d") + (name == "pip" ? "1" : "2")
+            check(id, "\(name) in a path with spaces uses only its validated Python (installed=\(installed))",
+                  good.allSatisfy { $0.status == 0 && $0.out == "-m pip install demo==1.0\n" }
+                  && bad.allSatisfy { $0.status == PackRun.exitFailure && $0.out.isEmpty }
+                  && !fm.fileExists(atPath: marker.path) && !fm.fileExists(atPath: root.appendingPathComponent("ran").path),
+                  (good + bad).map { $0.out + $0.err }.joined())
+        }
+    }
+
     private func checkUnavailableProject(installed: Bool) throws {
         let fm = FileManager.default
         let root = group.appendingPathComponent(installed ? "installed" : "missing")
@@ -321,6 +368,7 @@ extension PacksHarness {
               && repaired.status == 0 && repaired.out == pip.path + " uninstall keepme\n"
               && (!installed || current.map { PythonUserEnv.userLayer($0.dir) } == ["keepme==1.0"]),
               [py, rm, redirected, redirectedPip, repaired].map { $0.out + $0.err }.joined())
+        try checkShellPip(installed: installed, root: root, shim: shim, environment: env)
     }
     #endif
 
@@ -481,10 +529,11 @@ extension PacksHarness {
                 try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
                 try Data("#!/bin/sh\necho ran > \(RuntimeFS.shellQuote(ran.path))\n".utf8).write(to: git)
                 try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: git.path)
-                let result = try runChild(["--op", "user-env-auto-rebuild"], env: [
+                var env = [
                     "PATH": bin.path + ":/usr/bin:/bin", "BRIGLIA_PACK_TEST_CLT_BIN": bin.path,
                     "DEVELOPER_DIR": group.appendingPathComponent("absent").path
-                ])
+                ]
+                let result = try runChild(["--op", "user-env-auto-rebuild"], env: env)
                 let lookups = try String(contentsOf: group.appendingPathComponent("git-lookup"), encoding: .utf8)
                 let state = withDataRoot(child) { PythonUserEnv.loadState() }
                 let kept = withDataRoot(child) { PythonUserEnv.current()?.id == old.id && PythonUserEnv.ids() == [old.id] }
@@ -492,6 +541,18 @@ extension PacksHarness {
                       result.status == 0 && result.out.contains("keptOld") && kept && state?.base == base
                       && state?.failed == ["demo @ git+file:///fixture/repo@abc123"]
                       && lookups == "127\n127\n" && RuntimeFS.kind(ran.path) == .absent, result.out + lookups)
+                // Force a retry through the failure hold, this time with a
+                // usable native Git ahead of the shim on a relative PATH.
+                let tools = group.appendingPathComponent("tools")
+                try FileManager.default.createDirectory(at: tools, withIntermediateDirectories: false)
+                try FileManager.default.createSymbolicLink(atPath: tools.path + "/git", withDestinationPath: "/bin/echo")
+                env["PATH"] = "tools:" + bin.path + ":/usr/bin:/bin"
+                let retry = try runChild(["--op", "user-env-rebuild"], env: env, cwd: group)
+                let retried = try String(contentsOf: group.appendingPathComponent("git-lookup"), encoding: .utf8)
+                let switched = withDataRoot(child) { PythonUserEnv.current()?.info.base == base && PythonUserEnv.loadState() == nil }
+                check("TV99b", "a rebuild uses the earlier relative Git and reinstalls the recorded dependency",
+                      retry.status == 0 && retry.out.contains("rebuilt(reinstalled: 1)") && switched
+                      && retried == lookups + "0\n" && RuntimeFS.kind(ran.path) == .absent, retry.out + retried)
             }
         }
     }

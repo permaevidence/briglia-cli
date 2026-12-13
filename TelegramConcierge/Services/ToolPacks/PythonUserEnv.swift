@@ -1000,7 +1000,8 @@ enum PythonUserEnv {
         }
         defer { try? FileManager.default.removeItem(at: front) }
         var worker = env
-        do { worker["PATH"] = try PackCLT.workerPath(env, front: front) }
+        let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+        do { worker["PATH"] = try PackCLT.workerPath(env, front: front, cwd: cwd) }
         catch { return RunResult(ok: false, tail: "\(error)") }
         p.environment = worker
         #else

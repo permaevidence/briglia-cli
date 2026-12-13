@@ -242,11 +242,12 @@ final class PacksHarness {
     struct ChildResult { var status: Int32; var killed: Bool; var out: String }
 
     /// Runs `__packs-selftest --op <op>` to completion.
-    func runChild(_ args: [String], env extra: [String: String] = [:]) throws -> ChildResult {
+    func runChild(_ args: [String], env extra: [String: String] = [:], cwd: URL? = nil) throws -> ChildResult {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: selfPath)
         p.arguments = ["__packs-selftest"] + args
         p.environment = try childEnv(extra)
+        if let cwd { p.currentDirectoryURL = cwd }
         let out = Pipe()
         p.standardOutput = out
         p.standardError = out

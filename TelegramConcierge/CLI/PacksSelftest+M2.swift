@@ -102,7 +102,7 @@ extension PacksHarness {
           git --version
           rc=$?
           echo "$rc" >> "$XDG_DATA_HOME/git-lookup"
-          exit "$rc" ;;
+          [ "$rc" -eq 0 ] || exit "$rc" ;;
         esac
         for r in $reqs; do case "$r" in nowheel*|*==0.0) echo "ERROR: No matching distribution found for $r" >&2; exit 1;; esac; done
         at=""; last=""
@@ -123,7 +123,9 @@ extension PacksHarness {
             dv="$sp/$last-1.0.dist-info"
             # A url naming "-v2" builds version 2.0 (a local project that moved on, M2b round 12).
             case "$base" in *-v2*) mv "$dv" "$sp/$last-2.0.dist-info"; dv="$sp/$last-2.0.dist-info"; printf 'Metadata-Version: 2.1\nName: %s\nVersion: 2.0\n\n' "$last" > "$dv/METADATA"; printf '%s-2.0.dist-info/INSTALLER,,\n' "$last" > "$dv/RECORD";; esac
-            if [ -n "$frag" ]; then
+            if [ "$r" = "git+file:///fixture/repo@abc123" ]; then
+              echo '{"url":"file:///fixture/repo","vcs_info":{"vcs":"git","commit_id":"abc123"}}' > "$sp/$last-1.0.dist-info/direct_url.json"
+            elif [ -n "$frag" ]; then
               alg=${frag%%=*}; hex=${frag#*=}
               case "$base" in *otherbuild*) hex=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb;; esac
               printf '{"url":"%s","archive_info":{"hashes":{"%s":"%s"}}}' "$base" "$alg" "$hex" > "$dv/direct_url.json"

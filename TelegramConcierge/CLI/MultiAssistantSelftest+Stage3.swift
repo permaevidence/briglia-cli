@@ -846,20 +846,35 @@ extension ProfileHarness {
               handoff.status == 0 && handoff.out.contains("git merge --ff-only briglia/work/invoices")
               && !FileManager.default.fileExists(atPath: r + "/b.txt"), handoff.out)
         // S3-3: a failing `git worktree list` never counts as "not checked out".
-        let shim = root.appendingPathComponent("gitshim", isDirectory: true)
-        try? FileManager.default.createDirectory(at: shim, withIntermediateDirectories: true)
         #if os(macOS)
-        let realGit = TestToolShims.fixtureTool("git", linux: "git")
+        // The child's private profile bin comes first on its augmented PATH.
+        // Use the selected developer tools directly, including the interpreter.
+        let shim = AssistantProfile.extraDataRoot("work", environment: env).appendingPathComponent("bin")
+        let injected = ["S3_REAL_GIT": TestToolShims.fixtureTool("git", linux: "git")]
+        let script = """
+        #!/usr/bin/env -S \(RuntimeFS.shellQuote(TestToolShims.python)) -I -S
+        import os, sys
+        args = sys.argv[1:]
+        if args[:1] == ["-C"] and args[2:4] == ["worktree", "list"]:
+            sys.exit("fatal: injected enumeration error")
+        git = os.environ["S3_REAL_GIT"]
+        os.execv(git, [git] + args)
+
+        """
         #else
+        let shim = root.appendingPathComponent("gitshim", isDirectory: true)
+        let injected = ["PATH": shim.path + ":" + (env["PATH"] ?? "/usr/bin:/bin")]
         let realGit = ["/usr/bin/git", "/usr/local/bin/git", "/opt/homebrew/bin/git"].first { FileManager.default.isExecutableFile(atPath: $0) } ?? "/usr/bin/git"
-        #endif
         let script = "#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = list ]; then echo 'fatal: injected enumeration error' >&2; exit 1; fi; done\nexec \(RuntimeFS.shellQuote(realGit)) \"$@\"\n"
+        #endif
+        try? FileManager.default.createDirectory(at: shim, withIntermediateDirectories: true)
         FileManager.default.createFile(atPath: shim.path + "/git", contents: Data(script.utf8), attributes: [.posixPermissions: 0o755])
         let beforeMain = WorktreeCommand.git(["rev-parse", "main"], in: r).out
-        let broken = run(["--profile", "work", "worktree", "integrate", "main", "--worktree", landing],
-                         extraEnv: ["PATH": shim.path + ":" + (env["PATH"] ?? "/usr/bin:/bin")])
+        let broken = run(["--profile", "work", "worktree", "integrate", "main", "--worktree", landing], extraEnv: injected)
+        unlink(shim.path + "/git")
         check("S3-3: a failed checkout enumeration refuses and leaves the target unchanged",
-              broken.status != 0 && broken.out.contains("could not list the checkouts") && WorktreeCommand.git(["rev-parse", "main"], in: r).out == beforeMain
+              broken.status != 0 && broken.out.contains("could not list the checkouts") && broken.out.contains("injected enumeration error")
+              && WorktreeCommand.git(["rev-parse", "main"], in: r).out == beforeMain
               && WorktreeCommand.git(["status", "--porcelain"], in: r).out.isEmpty, broken.out)
         _ = WorktreeCommand.git(["switch", "-q", "-c", "user-elsewhere"], in: r)
         let ff = run(["--profile", "work", "worktree", "integrate", "main", "--worktree", landing, "--test", "test -f b.txt"])

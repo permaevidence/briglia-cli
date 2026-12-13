@@ -229,13 +229,24 @@ enum PackRun {
         if PackSeams.isDev, PackSeams.env("BRIGLIA_PACK_TEST_SYSTEM_FALLBACK") != "1" { return }
         let own = Set([RuntimePaths.binDir.path, RuntimePaths.fallbackBinDir.path, PythonUserEnv.currentBin.path])
         let path = getenv("PATH").map { String(cString: $0) } ?? "/usr/bin:/bin"
+        let pip = PythonUserEnv.isPip(inv.command)
         for d in path.split(separator: ":").map(String.init) where !d.isEmpty && !own.contains(d) {
             let candidate = d + "/" + inv.command
-            guard access(candidate, X_OK) == 0,
-                  let launch = PackCLT.pythonFallback(candidate, pip: PythonUserEnv.isPip(inv.command), args: inv.args) else { continue }
-            var cargs: [UnsafeMutablePointer<CChar>?] = launch.map { strdup($0) }
-            cargs.append(nil)
-            execv(launch[0], cargs)
+            guard access(candidate, X_OK) == 0, let tool = PackCLT.resolved(candidate),
+                  PackLaunchers.header(of: tool) == nil else { continue }
+            if let launch = PackCLT.pythonFallback(tool, pip: pip, args: inv.args) {
+                var cargs: [UnsafeMutablePointer<CChar>?] = launch.map { strdup($0) }
+                cargs.append(nil)
+                execv(launch[0], cargs)
+            }
+            #if os(macOS)
+            // Once PATH selects a real pip, neither validation nor exec
+            // failure authorizes changing a different installation.
+            if pip {
+                printErr("\(inv.command): cannot run \(candidate)")
+                exit(exitFailure)
+            }
+            #endif
         }
     }
 

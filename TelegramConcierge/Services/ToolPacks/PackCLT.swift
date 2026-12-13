@@ -119,20 +119,56 @@ enum PackCLT {
         default: return false
         }
     }
+
+    /// distlib uses a shell preamble when the Python path contains spaces
+    /// or is too long for a shebang. Take only the literal interpreter path.
+    /// Never execute the shell or search PATH for a replacement Python.
+    private static func shellPipPython(_ tool: String) -> String? {
+        guard let file = FileHandle(forReadingAtPath: tool) else { return nil }
+        defer { try? file.close() }
+        guard let data = try? file.read(upToCount: 4096), let head = String(data: data, encoding: .utf8) else { return nil }
+        let prefix = "#!/bin/sh\n'''exec' "
+        let suffix = " \"$0\" \"$@\"\n' '''\n"
+        guard head.hasPrefix(prefix), let end = head.range(of: suffix) else { return nil }
+        var path = head[..<end.lowerBound].dropFirst(prefix.count)
+        if path.first == "\"", path.last == "\"" {
+            path = path.dropFirst().dropLast()
+        } else if path.contains(where: { $0.isWhitespace }) { return nil }
+        guard path.hasPrefix("/"), !path.contains(where: { "\"\n\0".contains($0) }) else { return nil }
+        return String(path)
+    }
+
+    private static func pipScriptLaunch(_ argv: [String], environment: [String: String], project: Bool) -> [String]? {
+        let tool = argv[0]
+        let python: String
+        let launch: [String]
+        if interpreter(tool) == ["/bin/sh"] {
+            guard let path = shellPipPython(tool), resolved(path, probe: .child(environment)) == path,
+                  access(path, X_OK) == 0 else { return nil }
+            python = path
+            launch = [path, "-m", "pip"] + Array(argv.dropFirst())
+        } else {
+            guard let plan = dispatch(argv, environment: environment, cwd: nil), plan.command < plan.argv.count else { return nil }
+            python = plan.argv[plan.command]
+            launch = plan.argv
+        }
+        guard (python as NSString).lastPathComponent.hasPrefix("python"), isNative(python) else { return nil }
+        if project {
+            guard let bin = PackStore.realPath((tool as NSString).deletingLastPathComponent),
+                  PackStore.realPath((python as NSString).deletingLastPathComponent) == bin else { return nil }
+        }
+        return launch
+    }
     #endif
 
     /// Python itself must pass the same check as the cached interpreter.
     /// A pip entry point can also be a script, but only when its fully
     /// resolved interpreter is a native Python, never a forwarding shell.
-    static func pythonFallback(_ candidate: String, pip: Bool, args: [String]) -> [String]? {
-        guard let tool = resolved(candidate), PackLaunchers.header(of: tool) == nil else { return nil }
+    static func pythonFallback(_ tool: String, pip: Bool, args: [String]) -> [String]? {
         #if os(macOS)
         if !isNative(tool) {
-            guard pip, let plan = dispatch([tool] + args, environment: ProcessInfo.processInfo.environment, cwd: nil),
-                  plan.command < plan.argv.count,
-                  isNative(plan.argv[plan.command]),
-                  (plan.argv[plan.command] as NSString).lastPathComponent.hasPrefix("python") else { return nil }
-            return plan.argv
+            guard pip else { return nil }
+            return pipScriptLaunch([tool] + args, environment: ProcessInfo.processInfo.environment, project: false)
         }
         #endif
         return launch([tool] + args)
@@ -168,14 +204,8 @@ enum PackCLT {
         let probe = Probe.child(environment)
         guard let program = argv.first, resolved(program, probe: probe) == program else { return nil }
         if isNative(program) { return argv }
-        guard PythonUserEnv.isPip((program as NSString).lastPathComponent),
-              let plan = dispatch(argv, environment: environment, cwd: nil), plan.command < plan.argv.count,
-              let bin = PackStore.realPath((program as NSString).deletingLastPathComponent) else { return nil }
-        let interpreter = plan.argv[plan.command]
-        guard (interpreter as NSString).lastPathComponent.hasPrefix("python"),
-              PackStore.realPath((interpreter as NSString).deletingLastPathComponent) == bin,
-              isNative(interpreter) else { return nil }
-        return plan.argv
+        guard PythonUserEnv.isPip((program as NSString).lastPathComponent) else { return nil }
+        return pipScriptLaunch(argv, environment: environment, project: true)
     }
 
     /// A shell interpreter says nothing about where a developer-tool
