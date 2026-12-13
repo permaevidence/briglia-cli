@@ -1,0 +1,165 @@
+import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+
+/// Decode the socket's JSON strictly. In particular, JSON booleans also
+/// bridge to NSNumber and can otherwise pass a check for Int zero or one.
+struct HostActivityReading: Equatable {
+    let state: String
+    let since: Int
+    let started: Int
+    let finished: Int
+
+    init?(_ reply: [String: Any]?) {
+        guard let block = reply?["activity"] as? [String: Any],
+              Set(block.keys) == ["state", "since", "turns_started", "turns_finished"] else { return nil }
+        func integer(_ key: String) -> Int? {
+            guard let number = block[key] as? NSNumber,
+                  ["i", "l", "q", "I", "L", "Q"].contains(String(cString: number.objCType)) else { return nil }
+            return number as? Int
+        }
+        guard let state = block["state"] as? String, let since = integer("since"),
+              since > 1_600_000_000, since <= Int(Date().timeIntervalSince1970),
+              let started = integer("turns_started"), let finished = integer("turns_finished"),
+              finished >= 0, started >= finished, started - finished <= 1,
+              state == (started == finished ? "idle" : "working") else { return nil }
+        self.state = state
+        self.since = since
+        self.started = started
+        self.finished = finished
+    }
+
+    func idle(after count: Int) -> Bool {
+        state == "idle" && started == count && finished == count
+    }
+}
+
+extension HostContractSocket {
+    @MainActor
+    static func activity(_ log: HostCheckLog, manager: ConversationManager) async {
+        func poll() async -> HostActivityReading? {
+            HostActivityReading(await ask(["type": "host_status"], reply: "host_status_result"))
+        }
+        let initial = await poll()
+        let setupReplies = ConversationManager.setupRepliesForTesting
+        // The socket lab has no provider. Drive app ingress without launching
+        // any polling services, then stand in only for the model/tool loop.
+        guard manager.runMode == .setup else { return log.check("HA1 the socket lab starts in setup mode", false) }
+        manager.isPolling = true
+        defer {
+            manager.isPolling = false
+            manager.turnResponseForTesting = nil
+        }
+        _ = await manager.sendFromApp(text: "setup exchange", attachments: [])
+        let setup = await poll()
+        log.check("HA1 a setup exchange leaves the initial idle state and both zero counters unchanged",
+                  ConversationManager.setupRepliesForTesting == setupReplies + 1
+                    && setup == initial && initial?.idle(after: 0) == true)
+
+        manager.runMode = .full
+        let idle = await poll()
+        log.check("HA2 full mode starts idle with the same recorder", idle == initial && idle != nil)
+        let answer = ConversationManager.ToolAwareResponse(
+            finalText: "offline answer", finalReasoning: nil, finalReasoningDetails: nil, compactToolLog: nil,
+            toolInteractions: [], accessedProjects: nil, measuredToolTokens: nil, measuredUserTokens: nil,
+            measuredAssistantTokens: nil, measuredAssistantCompletionTokens: nil, editedFilePaths: [],
+            generatedFilePaths: [], subagentSessionEvents: [])
+        var hold = true
+        manager.turnResponseForTesting = {
+            while hold { try await Task.sleep(nanoseconds: 10_000_000) }
+            return answer
+        }
+        let beforeStart = Int(Date().timeIntervalSince1970)
+        _ = await manager.sendFromApp(text: "first turn", attachments: [])
+        let working = await poll()
+        log.check("HA3 app ingress starts one main turn",
+                  working?.state == "working" && working?.started == 1 && working?.finished == 0
+                    && (working?.since ?? 0) >= beforeStart)
+        // since has whole-second precision. Hold this turn across a boundary.
+        _ = await HostContractLab.waitUntilAsync(3) { Int(Date().timeIntervalSince1970) > (working?.since ?? 0) }
+        let stillWorking = await poll()
+        hold = false
+        await manager.activeProcessingTask?.value
+        let answered = await poll()
+        log.check("HA4 since stays fixed while working and advances on delivery",
+                  stillWorking == working && answered?.idle(after: 1) == true
+                    && (answered?.since ?? 0) > (working?.since ?? 0)
+                    && manager.messages.last?.content == answer.finalText)
+
+        let maintenance = manager._testBeginMaintenance()
+        let pruning = await poll()
+        manager._testEndMaintenance(maintenance)
+        let registry = SubagentBackgroundRegistry.shared
+        let handle = SubagentBackgroundRegistry.Handle(id: "host-activity", subagentType: "general",
+                                                       description: "offline work", startedAt: Date())
+        await registry._testRegisterRunning(handle)
+        let running = await poll()
+        await registry._testMarkCompleted(id: handle.id, result: .init(
+            sessionId: "activity", isNewSession: true, finalMessage: "finished", turnsUsed: 1,
+            toolsCalled: [], filesTouched: [], spendUSD: 0, error: nil))
+        let queued = await poll()
+        log.check("HA5 pruning and a subagent running and finishing on its own leave activity unchanged",
+                  answered != nil && pruning == answered && running == answered && queued == answered)
+
+        // No poll between the delivery starting a main turn and its end.
+        await manager._testSubagentDrainOnly()
+        await manager.activeProcessingTask?.value
+        let quick = await poll()
+        log.check("HA6 a background result delivered between polls advances both counters once",
+                  quick?.idle(after: 2) == true && manager.messages.contains { $0.kind == .subagentComplete }
+                    && manager.messages.last?.content == answer.finalText)
+
+        manager.error = nil
+        manager.turnResponseForTesting = { throw URLError(.badServerResponse) }
+        manager._testStartTurn(for: Message(role: .user, content: "fail", originChannel: ConversationManager.appChannelAddress))
+        await manager.activeProcessingTask?.value
+        let failed = await poll()
+        log.check("HA7 a failed main turn finishes once", manager.error != nil && failed?.idle(after: 3) == true)
+
+        // A stopped owner may release the slot immediately or keep it until
+        // checkpoint salvage. Await the original task even after early release.
+        manager.turnResponseForTesting = {
+            try await Task.sleep(nanoseconds: 30_000_000_000)
+            return answer
+        }
+        for checkpoint in [false, true] {
+            let trigger = Message(role: .user, content: "stop me")
+            manager._testStartTurn(for: trigger)
+            let task = manager.activeProcessingTask
+            if checkpoint, let run = manager.activeRunId {
+                var record = TurnCheckpoint(runID: run, taskMessageID: trigger.id)
+                record.generation = 1
+                manager.activeTurnCheckpoints[run] = record
+            }
+            let busy = await poll()
+            await manager._testStop()
+            await task?.value
+            let stopped = await poll()
+            let count = checkpoint ? 5 : 4
+            log.check("HA8 /stop finishes once including late teardown (checkpoint \(checkpoint))",
+                      busy?.state == "working" && busy?.started == count && task?.isCancelled == true
+                        && stopped?.idle(after: count) == true)
+        }
+
+        // The active run's open claim scope engages the restore gate.
+        // A held turn owns the slot even when it never reaches the model.
+        let held = ConversationManager.turnsHeldByRestoreGateForTesting
+        let dropped = ConversationManager.turnsDroppedAfterReplacementForTesting
+        manager.turnResponseForTesting = { return answer }
+        let gate = manager.beginMindRestore()
+        manager._testStartTurnOnly(for: Message(role: .user, content: "before replacement"))
+        let waiting = await HostContractLab.waitUntilAsync(5) {
+            ConversationManager.turnsHeldByRestoreGateForTesting > held
+        }
+        let blocked = await poll()
+        await manager.invalidateArchiveJobForReplacedHistory()
+        if gate { manager.endMindRestore() }
+        await manager.activeProcessingTask?.value
+        let replaced = await poll()
+        log.check("HA9 a turn dropped after history replacement returns to idle exactly once",
+                  gate && waiting && blocked?.state == "working" && blocked?.started == 6
+                    && ConversationManager.turnsDroppedAfterReplacementForTesting == dropped + 1
+                    && replaced?.idle(after: 6) == true)
+    }
+}

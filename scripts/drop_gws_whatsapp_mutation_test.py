@@ -20,8 +20,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 BIN = ROOT / ".build/debug/briglia"
 S = "TelegramConcierge/Services/"
-RI, BR, NO, AR = S + "RetiredIntegrations.swift", S + "RetiredIntegrations+Bridge.swift", \
-    S + "RetiredIntegrationsNotice.swift", S + "ConversationArchiveService.swift"
+RI, BR, AR = S + "RetiredIntegrations.swift", S + "RetiredIntegrations+Bridge.swift", \
+    S + "ConversationArchiveService.swift"
 LINUX = platform.system() == "Linux"
 
 # (label, file, [(old, new), ...], expected check ids, platform or None)
@@ -29,9 +29,7 @@ MUTATIONS = [
     ("B1 conversion overwrites a concurrent explicit choice", RI,
      [('if raw == "gws" || (raw == nil && gws.legacyUnset) {', 'if true {')], ["G9"], None),
     ("B2 legacy-unset installs are not converted", RI,
-     [('if raw == "gws" || (raw == nil && gws.legacyUnset) {', 'if raw == "gws" {')], ["G2.0", "G5"], None),
-    ("B3 the legacy probe runs again (no durable negative evaluation)", RI,
-     [("        case .ok(let loaded):\n            state = loaded\n", "        case .ok(let loaded):\n            state = loaded.gws == nil ? evaluate(env) : loaded\n")], ["G3b"], None),
+     [('if raw == "gws" || (raw == nil && gws.legacyUnset) {', 'if raw == "gws" {')], ["G5"], None),
     ("B4 stale OAuth copies are not cleaned silently", RI,
      [("            try KeychainHelper.conditionalTransaction { store in\n                store.removeValue(forKey: KeychainHelper.retiredGwsOAuthClientIDKey)\n                store.removeValue(forKey: KeychainHelper.retiredGwsOAuthClientSecretKey)\n                if store",
        "            try KeychainHelper.conditionalTransaction { store in\n                if store")], ["G10"], None),
@@ -51,20 +49,8 @@ MUTATIONS = [
        "               address.kind == .whatsapp && false {\n                report.lastUserChannelWasWhatsApp = true")], ["W1b", "W2"], None),
     ("B10 the folder is removed although a bridge may be running", RI,
      [("            if case .unknown(let why) = stop {", "            if case .unknown(let why) = stop, false {")], ["W6"], None),
-    ("B11 text B not used while the folder is pending", RI,
-     [("            if wa?.folder == .pending {", "            if false {")], ["W6"], None),
     ("B12 no crash recovery from the recorded topKind", RI,
      [("                    wa.folder = wa.topKind == nil ? .absent : .done", "                    wa.folder = .absent")], ["W7"], None),
-    ("B13 a WhatsApp notice for a disabled leftover", RI,
-     [("folderDetail: nil, notice: wasEnabled ? .pending : .none)", "folderDetail: nil, notice: .pending)")], ["W3"], None),
-    ("B14 notices due while conversion is pending", RI,
-     [("if let g = state.gws, g.conversion == .done, g.notice == .pending,", "if let g = state.gws, g.notice == .pending,")], ["N1", "G6"], None),
-    ("B15 consume does not require a pending notice", RI,
-     [("            guard var g = state.gws, g.conversion == .done, g.notice == .pending else { return nil }",
-       "            guard var g = state.gws else { return nil }")], ["N4"], None),
-    ("B16 a failed consume write still returns the text", RI,
-     [("        do { try save(state, to: env.stateURL) } catch { return nil }\n        return text",
-       "        try? save(state, to: env.stateURL)\n        return text")], ["N2"], None),
     ("B17 the remover follows inner symlinks", BR,
      [("            case S_IFDIR:\n                try removeTree(", "            case S_IFDIR, S_IFLNK:\n                try removeTree("),
       ("            case S_IFREG, S_IFLNK:\n                guard unlinkat(", "            case S_IFREG:\n                guard unlinkat("),
@@ -102,21 +88,12 @@ MUTATIONS = [
      [("            let stop = env.bridge.stopBridges(target:", "            let stop: BridgeOutcome = !present ? .clear : env.bridge.stopBridges(target:")], ["W9", "W10"], None),
     ("B38 (impl R4) unfinished cleanup after done is not reopened", RI,
      [("                    wa.folder = .pending; wa.folderDetail = why", "                    if wa.folder == .pending { wa.folderDetail = why }")], ["W10"], None),
-    ("B39 (impl R3) polling not re-checked before each consume", NO,
-     [("            let idle = isPolling && activeRunId == nil", "            let idle = (isPolling || true) && activeRunId == nil")], ["M10", "M6"], None),
     ("B28 queued retired alerts are kept", AR,
      [("        let kept = store.undelivered.filter { alert in !retiredAlertPrefixes.contains { alert.hasPrefix($0) } }",
        "        let kept = store.undelivered")], ["A1", "A2"], None),
     ("B29 the alert filter matches any mention of gws/WhatsApp", AR,
      [("!retiredAlertPrefixes.contains { alert.hasPrefix($0) }", '!(alert.contains("gws") || alert.contains("WhatsApp"))')], ["A1"], None),
-    ("B30 an ambiguous send is retried", NO,
-     [("            case .accepted, .ambiguous:\n                RetiredIntegrations.settle(which, .done, env: env)",
-       "            case .accepted:\n                RetiredIntegrations.settle(which, .done, env: env)\n            case .ambiguous:\n                RetiredIntegrations.settle(which, .retry(now), env: env)")], ["M8"], None),
-    ("B31 a local notice without an attached sink", NO,
-     [("        guard RetiredNoticeSinks.terminalAttached || AppChatSocketServer.shared.hasConnectedClients else { return nil }\n", "")], ["M5"], None),
-    ("B32 notices sent while polling is stopped", NO,
-     [("        let idle = isPolling && activeRunId == nil", "        let idle = activeRunId == nil")], ["M6"], None),
-    ("B33 the in-memory WhatsApp fallback is not normalised", NO,
+    ("B33 the in-memory WhatsApp fallback is not normalised", RI,
      [("        if lastUserChannelAddress?.kind == .whatsapp {", "        if false {")], ["M1", "M3"], None),
     ("B34 the fallback is normalised only when the durable steps run", RI,
      [("        report.lastUserChannelReplacement = pairedTelegramAddress()\n        var state: State", "        var state: State"),

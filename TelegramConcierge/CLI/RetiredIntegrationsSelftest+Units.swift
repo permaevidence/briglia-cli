@@ -236,43 +236,38 @@ extension MidturnHarness {
                 && MaintenanceAlertCenter.retiredAlertPrefixes.contains("⚠️ Maintenance issue: Google Workspace (gws) access is failing."))
     }
 
-    // MARK: Notice state machine
+    // MARK: Legacy v1 records
 
-    func riNoticeStateSection(_ scratch: URL) {
+    func riLegacyStateSection(_ scratch: URL) {
         let env = RIUnits.env(root: scratch)
-        RIUnits.resetStore(env)
-        let now = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))
-        let dest = RetiredIntegrations.Attempt(channelKind: "telegram", chatId: "42", channelGeneration: 3, at: now)
-        func seed(_ g: RetiredIntegrations.NoticeState, conversion: RetiredIntegrations.Step = .done) {
-            try? RetiredIntegrations.save(RetiredIntegrations.State(version: 1, evaluated: true,
-                gws: .init(legacyUnset: false, conversion: conversion, notice: g), whatsapp: nil), to: env.stateURL)
+        let at = Date(timeIntervalSince1970: 1_700_000_000)
+        let dest = RetiredIntegrations.Attempt(channelKind: "telegram", chatId: "42", channelGeneration: 3, at: at)
+        let notices: [RetiredIntegrations.NoticeState] = [.pending, .attempted, .done, .none]
+        for g in notices {
+            for w in notices {
+                RIUnits.resetStore(env)
+                let old = RetiredIntegrations.State(version: 1, evaluated: true,
+                    gws: .init(legacyUnset: true, conversion: .pending, notice: g, retryAt: at, attempt: dest),
+                    whatsapp: .init(wasEnabled: true, settings: .pending, folder: .absent, topKind: nil,
+                                    folderDetail: nil, notice: w, retryAt: at, attempt: dest))
+                try? RetiredIntegrations.save(old, to: env.stateURL)
+                let label = "gws \(g), WhatsApp \(w)"
+                let lines = RetiredIntegrations.doctorLines(env)
+                check("N1 v1 metadata decodes, doctor reports only unfinished cleanup (\(label))",
+                      RIUnits.state(env) == old && lines.contains { $0.contains("conversion pending") }
+                        && lines.contains { $0.contains("settings cleanup pending") }
+                        && !lines.contains { $0.contains("notice") })
+                RetiredIntegrations.migrate(env)
+                var expected = old
+                expected.gws?.conversion = .done
+                expected.whatsapp?.settings = .done
+                expected.gws?.notice = g == .done ? .done : .none
+                expected.whatsapp?.notice = w == .done ? .done : .none
+                check("N2 v1 cleanup finishes without a delivery or retry (\(label))",
+                      RIUnits.state(env) == expected && RetiredIntegrations.doctorLines(env).isEmpty
+                        && KeychainHelper.load(key: KeychainHelper.emailCalendarProviderKey) == "none")
+            }
         }
-        seed(.pending, conversion: .pending)
-        check("N1 not due while conversion is pending", RetiredIntegrations.dueNotices(RIUnits.state(env)!, now: now).isEmpty)
-        seed(.pending)
-        RetiredIntegrations.saveFaultForTesting = { _ in true }
-        check("N2 a failed consume write sends nothing and keeps pending",
-              RetiredIntegrations.consume(.gws, destination: dest, language: "en", env: env) == nil
-                && RIUnits.state(env)?.gws?.notice == .pending)
-        RetiredIntegrations.saveFaultForTesting = nil
-        let text = RetiredIntegrations.consume(.gws, destination: dest, language: "en", env: env)
-        check("N3 consume → attempted with the destination captured, EN text",
-              text?.contains("Google email via gws has been removed from Briglia") == true
-                && RIUnits.state(env)?.gws?.notice == .attempted && RIUnits.state(env)?.gws?.attempt == dest)
-        check("N4 a second consume (crash after attempted) never repeats",
-              RetiredIntegrations.consume(.gws, destination: dest, language: "en", env: env) == nil)
-        RetiredIntegrations.settle(.gws, .retry(now.addingTimeInterval(120)), env: env)
-        check("N5 refused → pending with a persisted retryAt; not due before it",
-              RIUnits.state(env)?.gws?.notice == .pending && RetiredIntegrations.dueNotices(RIUnits.state(env)!, now: now).isEmpty
-                && RetiredIntegrations.dueNotices(RIUnits.state(env)!, now: now.addingTimeInterval(121)) == [.gws])
-        _ = RetiredIntegrations.consume(.gws, destination: dest, language: "it", env: env)
-        RetiredIntegrations.settle(.gws, .done, env: env)
-        check("N6 accepted/ambiguous → done, never due again",
-              RIUnits.state(env)?.gws?.notice == .done && RetiredIntegrations.dueNotices(RIUnits.state(env)!, now: now.addingTimeInterval(9999)).isEmpty)
-        check("N7 IT text", RetiredIntegrations.text(.gws, state: RIUnits.state(env)!, language: "it", dataRoot: env.dataRoot)
-                .contains("L'email Google tramite gws è stata rimossa da Briglia"))
-        RetiredIntegrations.settle(.gws, .retry(now), env: env)
-        check("N8 a late settle after done changes nothing", RIUnits.state(env)?.gws?.notice == .done)
         RIUnits.resetStore(env)
     }
 }

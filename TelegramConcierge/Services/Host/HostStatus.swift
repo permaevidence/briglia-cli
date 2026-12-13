@@ -10,6 +10,29 @@ import Darwin
 /// (hosted or not) once the conversation manager exists and the socket's
 /// request loop runs; "running" means this reply arrived.
 enum HostStatus {
+    /// Owned by the main actor's conversation manager for this process image.
+    /// One main turn can own the slot, so a busy slot accounts for exactly
+    /// one start that has yet to finish, even within a single clock second.
+    struct Activity {
+        private var since = Int(Date().timeIntervalSince1970)
+        private var started = 0
+        private var working = false
+
+        mutating func setWorking(_ value: Bool) {
+            guard value != working else { return }
+            working = value
+            since = Int(Date().timeIntervalSince1970)
+            if working { started += 1 }
+        }
+
+        var reply: [String: Any] {
+            ["state": working ? "working" : "idle",
+             "since": since,
+             "turns_started": started,
+             "turns_finished": started - (working ? 1 : 0)]
+        }
+    }
+
     /// The kernel's start time of this process, in whole seconds since the
     /// epoch. It does not change across the in-place restart.
     static func processStartTime() -> Int? {
@@ -46,6 +69,7 @@ enum HostStatus {
             "data_root": StoragePaths.dataRoot.path,
             "mode": manager.runMode == .full ? "full" : "setup",
             "task": ["active": manager.hostTaskActive],
+            "activity": manager.hostActivity.reply,
             "admission": HostQuit.shared.accepted ? "closing" : "open",
         ]
         out["owner"] = [

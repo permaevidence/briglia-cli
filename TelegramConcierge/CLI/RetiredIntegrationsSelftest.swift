@@ -8,14 +8,13 @@ import Darwin
 
 /// Hidden test of the gws / WhatsApp retirement (plan
 /// `DROP_GWS_WHATSAPP_PLAN.md` v3): migration state machine and crash/fault
-/// safety, the bridge scanner, the descriptor remover, retired alerts, the
-/// notice state machine, and (in +Manager) the manager-level routing and
-/// notice loop. Re-execs itself under a private link name in a scratch home
+/// safety, the bridge scanner, the descriptor remover, retired alerts,
+/// legacy state, routing and silent startup. Re-execs under a private name
 /// (files AND preferences isolated; never the live install).
 struct RetiredIntegrationsSelftest: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "__retired-integrations-selftest",
-        abstract: "Internal: verify the gws / WhatsApp retirement migration and notices.",
+        abstract: "Internal: verify the gws / WhatsApp silent retirement migration.",
         shouldDisplay: false
     )
 
@@ -143,18 +142,14 @@ enum RIUnits {
             dataRoot: StoragePaths.dataRoot,
             stateURL: StoragePaths.dataRoot.appendingPathComponent("retired-integrations.json"),
             defaults: defaults,
-            gwsCandidates: ["opt-homebrew-bin", "usr-local-bin", "cargo-bin", "local-bin", "usr-bin"]
-                .map { fake.appendingPathComponent($0 + "/gws").path },
             gwsConfigDirectory: fake.appendingPathComponent("home/.config/gws", isDirectory: true),
-            userBinGws: fake.appendingPathComponent("local-bin/gws").path,
-            isExecutable: { FileManager.default.isExecutableFile(atPath: $0) },
+            userBinGws: fake.appendingPathComponent("home/.local/bin/gws").path,
             bridge: table.scanner(resolve: { path in
                 guard let p = realpath(path, nil) else { return nil }
                 defer { free(p) }
                 return String(cString: p)
             }),
-            remover: .live,
-            now: { Date() })
+            remover: .live)
     }
 
     static func resetStore(_ env: RetiredIntegrations.Env) {
@@ -214,7 +209,7 @@ extension MidturnHarness {
         if section("scanner") { riScannerSection(scratch) }
         if section("remover") { riRemoverSection(scratch) }
         if section("alerts") { riAlertsSection() }
-        if section("notices") { riNoticeStateSection(scratch) }
+        if section("notices") { riLegacyStateSection(scratch) }
         if section("manager") { try await riManagerSection(scratch) }
     }
 
@@ -225,27 +220,26 @@ extension MidturnHarness {
         func reset() { RIUnits.resetStore(env); try? FileManager.default.removeItem(at: scratch.appendingPathComponent("fake-host")) }
         func provider() -> String? { KeychainHelper.load(key: KeychainHelper.emailCalendarProviderKey) }
 
-        // G1 stored gws → none, OAuth copies deleted, notice owed.
+        // G1 stored gws → none, OAuth copies deleted silently.
         reset()
         try? KeychainHelper.saveBatch([KeychainHelper.emailCalendarProviderKey: "gws",
                                        KeychainHelper.retiredGwsOAuthClientIDKey: "id",
                                        KeychainHelper.retiredGwsOAuthClientSecretKey: "secret"])
         RetiredIntegrations.migrate(env)
         var s = RIUnits.state(env)
-        check("G1 stored gws → provider none, OAuth copies deleted, conversion done, notice pending",
+        check("G1 stored gws → provider none, OAuth copies deleted, conversion done, no notice",
               provider() == "none" && KeychainHelper.load(key: KeychainHelper.retiredGwsOAuthClientIDKey) == nil
                 && KeychainHelper.load(key: KeychainHelper.retiredGwsOAuthClientSecretKey) == nil
-                && s?.gws == RetiredIntegrations.Gws(legacyUnset: false, conversion: .done, notice: .pending) && s?.evaluated == true)
+                && s?.gws == RetiredIntegrations.Gws(legacyUnset: false, conversion: .done, notice: .none) && s?.evaluated == true)
 
-        // G2 legacy rule at each candidate path.
-        for (i, path) in env.gwsCandidates.enumerated() {
-            reset()
-            RIUnits.plantExecutable(path)
-            RetiredIntegrations.migrate(env)
-            s = RIUnits.state(env)
-            check("G2.\(i) unset + gws binary at candidate \(i) → legacy-unset record, explicit none, notice pending",
-                  provider() == "none" && s?.gws?.legacyUnset == true && s?.gws?.notice == .pending && s?.gws?.conversion == .done)
-        }
+        // A machine's own gws never selects a provider.
+        reset()
+        RIUnits.plantExecutable(env.userBinGws)
+        RetiredIntegrations.migrate(env)
+        s = RIUnits.state(env)
+        check("G2 unset + executable gws → no settings or integration records",
+              FileManager.default.isExecutableFile(atPath: env.userBinGws) && provider() == nil
+                && s?.evaluated == true && s?.gws == nil && s?.whatsapp == nil)
 
         // G3 unset + no binary → evaluated, no record; a binary added later never earns a notice.
         reset()
@@ -253,7 +247,7 @@ extension MidturnHarness {
         s = RIUnits.state(env)
         check("G3 unset + no gws → evaluated, no gws record, provider still unset",
               s?.evaluated == true && s?.gws == nil && provider() == nil)
-        RIUnits.plantExecutable(env.gwsCandidates[3])
+        RIUnits.plantExecutable(env.userBinGws)
         RetiredIntegrations.migrate(env)
         check("G3b a gws installed later never creates a record or a notice (durable negative evaluation)",
               RIUnits.state(env)?.gws == nil && provider() == nil)
@@ -261,7 +255,7 @@ extension MidturnHarness {
         // G4 explicit agentmail / none untouched.
         for value in ["agentmail", "none"] {
             reset()
-            RIUnits.plantExecutable(env.gwsCandidates[0])
+            RIUnits.plantExecutable(env.userBinGws)
             try? KeychainHelper.save(key: KeychainHelper.emailCalendarProviderKey, value: value)
             RetiredIntegrations.migrate(env)
             check("G4 stored \(value) (gws binary present) → unchanged, no gws record",
@@ -276,20 +270,22 @@ extension MidturnHarness {
                 gws: .init(legacyUnset: legacy, conversion: .pending, notice: .pending), whatsapp: nil), to: env.stateURL)
             RetiredIntegrations.migrate(env)
             check("G5 crash after the first write (\(legacy ? "legacy-unset" : "stored gws")) → next start converts to explicit none",
-                  provider() == "none" && RIUnits.state(env)?.gws?.conversion == .done)
+                  provider() == "none" && RIUnits.state(env)?.gws?.conversion == .done
+                    && RIUnits.state(env)?.gws?.notice == RetiredIntegrations.NoticeState.none)
         }
 
         // G6 secret-store transaction failure → pending, no notice eligibility; then retried.
         reset()
         try? KeychainHelper.save(key: KeychainHelper.emailCalendarProviderKey, value: "gws")
-        RetiredIntegrations.save(fault: false, env)
+        try? RetiredIntegrations.save(RetiredIntegrations.evaluate(env), to: env.stateURL)
         KeychainHelper._testFailWrites = true
         let failed = RetiredIntegrations.migrate(env)
         KeychainHelper._testFailWrites = false
         s = RIUnits.state(env)
         check("G6 a failed conversion transaction leaves conversion pending and no notice due",
               failed.conversionFailed != nil && s?.gws?.conversion == .pending
-                && RetiredIntegrations.dueNotices(s!, now: Date()).isEmpty)
+                && s?.gws?.notice == RetiredIntegrations.NoticeState.none
+                && RetiredIntegrations.doctorLines(env).contains { $0.contains("conversion pending") })
         RetiredIntegrations.migrate(env)
         check("G6b the next start converts", provider() == "none" && RIUnits.state(env)?.gws?.conversion == .done)
 
@@ -359,7 +355,7 @@ extension MidturnHarness {
 
         // G14 an unreadable secret store at first evaluation → inert, no record.
         reset()
-        RIUnits.plantExecutable(env.gwsCandidates[1])
+        RIUnits.plantExecutable(env.userBinGws)
         let secrets = URL(fileURLWithPath: KeychainHelper.secretStorePath)
         let savedSecrets = try? Data(contentsOf: secrets)
         try? PrivateStorage.writeAtomically(Data("{damaged".utf8), to: secrets)
@@ -403,7 +399,7 @@ extension MidturnHarness {
         }
         let wa = ChannelAddress(kind: .whatsapp, chatId: "393330000000@s.whatsapp.net")
 
-        // W1 enabled + phone + folder → wasEnabled captured, settings removed, folder deleted, notice pending.
+        // W1 enabled + phone + folder → wasEnabled captured, settings removed, folder deleted, no notice.
         RIUnits.resetStore(env)
         env.defaults.set(true, forKey: enabledKey)
         env.defaults.set(try? JSONEncoder().encode(wa), forKey: lastKey)
@@ -412,15 +408,12 @@ extension MidturnHarness {
         let dir = RIUnits.plantBridge(env)
         let r1 = RetiredIntegrations.migrate(env)
         var s = RIUnits.state(env)
-        check("W1 enabled WhatsApp: wasEnabled, settings done, folder done (dir), notice pending",
+        check("W1 enabled WhatsApp: wasEnabled, settings done, folder done (dir), no notice",
               s?.whatsapp?.wasEnabled == true && s?.whatsapp?.settings == .done && s?.whatsapp?.folder == .done
-                && s?.whatsapp?.topKind == .dir && s?.whatsapp?.notice == .pending && !FileManager.default.fileExists(atPath: dir.path))
+                && s?.whatsapp?.topKind == .dir && s?.whatsapp?.notice == RetiredIntegrations.NoticeState.none && !FileManager.default.fileExists(atPath: dir.path))
         check("W1b settings removed; stored last channel WhatsApp → paired Telegram",
               env.defaults.object(forKey: enabledKey) == nil && KeychainHelper.load(key: KeychainHelper.retiredWhatsappOwnerPhoneKey) == nil
                 && lastStored() == ChannelAddress(kind: .telegram, chatId: "42") && r1.lastUserChannelReplacement == lastStored())
-        check("W1c text A says the folder was deleted and how to unlink the phone",
-              RetiredIntegrations.text(.whatsapp, state: s!, language: "en", dataRoot: env.dataRoot).contains("deleted its private WhatsApp bridge folder")
-                && RetiredIntegrations.text(.whatsapp, state: s!, language: "it", dataRoot: env.dataRoot).contains("Dispositivi collegati"))
 
         // W2 no Telegram → last channel removed.
         RIUnits.resetStore(env)
@@ -437,7 +430,7 @@ extension MidturnHarness {
         s = RIUnits.state(env)
         check("W3 disabled leftovers: cleaned, no notice owed",
               s?.whatsapp?.wasEnabled == false && s?.whatsapp?.notice == RetiredIntegrations.NoticeState.none
-                && s?.whatsapp?.folder == .done && RetiredIntegrations.dueNotices(s!, now: Date()).isEmpty)
+                && s?.whatsapp?.folder == .done)
 
         // W4 wasEnabled survives a crash after the first write; reused.
         RIUnits.resetStore(env)
@@ -451,7 +444,7 @@ extension MidturnHarness {
               RIUnits.state(env)?.whatsapp?.wasEnabled == true && env.defaults.object(forKey: enabledKey) == nil)
         RetiredIntegrations.migrate(env)
         s = RIUnits.state(env)
-        check("W4b next start finishes and still owes the notice", s?.whatsapp?.settings == .done && s?.whatsapp?.notice == .pending)
+        check("W4b next start finishes silently", s?.whatsapp?.settings == .done && s?.whatsapp?.notice == RetiredIntegrations.NoticeState.none)
 
         // W5 restored settings or folder after done → cleaned silently, notice untouched.
         var d = s!; d.whatsapp?.notice = .done
@@ -463,7 +456,7 @@ extension MidturnHarness {
               env.defaults.object(forKey: enabledKey) == nil && !FileManager.default.fileExists(atPath: again.path)
                 && RIUnits.state(env)?.whatsapp?.notice == .done)
 
-        // W6 a running bridge (unknown) → folder kept, text B, doctor reason.
+        // W6 a running bridge (unknown) → folder kept, doctor reason.
         RIUnits.resetStore(env)
         env.defaults.set(true, forKey: enabledKey)
         try? KeychainHelper.save(key: KeychainHelper.retiredWhatsappOwnerPhoneKey, value: "39")
@@ -474,36 +467,33 @@ extension MidturnHarness {
         let busy = RIUnits.env(root: scratch, table: table)
         RetiredIntegrations.migrate(busy)
         s = RIUnits.state(busy)
-        check("W6 a bridge that will not die → folder kept, pending with a reason, notice due with text B",
+        check("W6 a bridge that will not die → folder kept, pending with a reason, no notice",
               FileManager.default.fileExists(atPath: kept.path) && s?.whatsapp?.folder == .pending && s?.whatsapp?.folderDetail != nil
-                && RetiredIntegrations.dueNotices(s!, now: Date()) == [.whatsapp]
-                && RetiredIntegrations.text(.whatsapp, state: s!, language: "en", dataRoot: busy.dataRoot).contains("could not finish removing")
+                && s?.whatsapp?.notice == RetiredIntegrations.NoticeState.none
                 && RetiredIntegrations.doctorLines(busy).contains { $0.contains("is not finished") })
         table.immortal = []
         RetiredIntegrations.migrate(busy)
-        check("W6b once the bridge can be stopped the next start removes the folder (done, notice still owed once)",
+        check("W6b once the bridge can be stopped the next start removes the folder silently",
               !FileManager.default.fileExists(atPath: kept.path) && RIUnits.state(busy)?.whatsapp?.folder == .done)
 
-        // W7 crash after unlink before done: topKind recorded → done; without a record → absent, text C.
+        // W7 crash after unlink before done: topKind recorded → done; without a record → absent.
         RIUnits.resetStore(env)
         try? RetiredIntegrations.save(RetiredIntegrations.State(version: 1, evaluated: true, gws: nil,
             whatsapp: .init(wasEnabled: true, settings: .done, folder: .pending, topKind: .link, folderDetail: nil, notice: .pending)), to: env.stateURL)
         RetiredIntegrations.migrate(env)
         s = RIUnits.state(env)
-        check("W7 crash between unlink and done (link) → done, text A-link after restart",
-              s?.whatsapp?.folder == .done
-                && RetiredIntegrations.text(.whatsapp, state: s!, language: "en", dataRoot: env.dataRoot).contains("removed the link"))
+        check("W7 crash between unlink and done (link) → done after restart",
+              s?.whatsapp?.folder == .done && s?.whatsapp?.topKind == .link
+                && s?.whatsapp?.notice == RetiredIntegrations.NoticeState.none)
         RIUnits.resetStore(env)
         env.defaults.set(true, forKey: enabledKey)
         try? KeychainHelper.save(key: KeychainHelper.retiredWhatsappOwnerPhoneKey, value: "39")
         RetiredIntegrations.migrate(env)
         s = RIUnits.state(env)
-        check("W7b enabled but no folder ever → absent, text C (nothing claimed deleted)",
-              s?.whatsapp?.folder == .absent
-                && RetiredIntegrations.text(.whatsapp, state: s!, language: "en", dataRoot: env.dataRoot).contains("No WhatsApp bridge folder was found")
-                && !RetiredIntegrations.text(.whatsapp, state: s!, language: "en", dataRoot: env.dataRoot).contains("deleted"))
+        check("W7b enabled but no folder ever → absent",
+              s?.whatsapp?.folder == .absent && s?.whatsapp?.notice == RetiredIntegrations.NoticeState.none)
 
-        // W8 top-level symlink → only the link removed, target kept, text A-link.
+        // W8 top-level symlink → only the link removed, target kept.
         RIUnits.resetStore(env)
         env.defaults.set(true, forKey: enabledKey)
         try? KeychainHelper.save(key: KeychainHelper.retiredWhatsappOwnerPhoneKey, value: "39")
@@ -514,11 +504,11 @@ extension MidturnHarness {
         RetiredIntegrations.migrate(env)
         s = RIUnits.state(env)
         var lst = stat()
-        check("W8 a top-level symlink: only the link is removed, its target survives, text A-link",
+        check("W8 a top-level symlink: only the link is removed, its target survives",
               lstat(env.dataRoot.appendingPathComponent("whatsapp-bridge").path, &lst) != 0
                 && FileManager.default.fileExists(atPath: outside.appendingPathComponent("keep.txt").path)
                 && s?.whatsapp?.topKind == .link
-                && RetiredIntegrations.text(.whatsapp, state: s!, language: "en", dataRoot: env.dataRoot).contains("was not touched"))
+                && s?.whatsapp?.folder == .done)
 
         // W9 folder already gone, record pending: an orphan bridge (its script
         // deleted, so only the literal path identifies it) is still stopped.
@@ -548,7 +538,7 @@ extension MidturnHarness {
                 && s?.whatsapp?.notice == .done && RetiredIntegrations.doctorLines(env).contains { $0.contains("is not finished") })
 
         // W11 a folder that reappears after done and cannot be removed: the
-        // record reopens truthfully (doctor and a still-pending notice say so).
+        // record reopens truthfully (doctor shows the reason).
         RIUnits.resetStore(env)
         try? RetiredIntegrations.save(RetiredIntegrations.State(version: 1, evaluated: true, gws: nil,
             whatsapp: .init(wasEnabled: true, settings: .done, folder: .done, topKind: .dir, folderDetail: nil, notice: .pending)), to: env.stateURL)
@@ -556,14 +546,13 @@ extension MidturnHarness {
         mkfifo(back.appendingPathComponent("special").path, 0o600)
         RetiredIntegrations.migrate(env)
         s = RIUnits.state(env)
-        check("W11 a reappeared folder that cannot be removed → pending with the reason, text B, doctor 'not deleted yet'",
+        check("W11 a reappeared folder that cannot be removed → pending with the reason shown by doctor",
               s?.whatsapp?.folder == .pending && s?.whatsapp?.folderDetail?.contains("special file") == true
-                && RetiredIntegrations.text(.whatsapp, state: s!, language: "en", dataRoot: env.dataRoot).contains("could not finish removing")
-                && RetiredIntegrations.doctorLines(env).contains { $0.contains("is not finished") } && s?.whatsapp?.notice == .pending)
+                && RetiredIntegrations.doctorLines(env).contains { $0.contains("is not finished") } && s?.whatsapp?.notice == RetiredIntegrations.NoticeState.none)
         try? FileManager.default.removeItem(at: back.appendingPathComponent("special"))
         RetiredIntegrations.migrate(env)
-        check("W11b once removable it is done again; the notice is still owed exactly once",
-              RIUnits.state(env)?.whatsapp?.folder == .done && RIUnits.state(env)?.whatsapp?.notice == .pending)
+        check("W11b once removable it is done again silently",
+              RIUnits.state(env)?.whatsapp?.folder == .done && RIUnits.state(env)?.whatsapp?.notice == RetiredIntegrations.NoticeState.none)
 
         // W12 after absent, a symlink appears: removed as a link, kind recorded.
         RIUnits.resetStore(env)
@@ -572,21 +561,10 @@ extension MidturnHarness {
         try? FileManager.default.createSymbolicLink(at: env.dataRoot.appendingPathComponent("whatsapp-bridge"), withDestinationURL: outside)
         RetiredIntegrations.migrate(env)
         s = RIUnits.state(env)
-        check("W12 a link appearing after absent → done with kind link, text A-link, target kept",
+        check("W12 a link appearing after absent → done with kind link, target kept",
               s?.whatsapp?.folder == .done && s?.whatsapp?.topKind == .link
                 && FileManager.default.fileExists(atPath: outside.appendingPathComponent("keep.txt").path)
-                && RetiredIntegrations.text(.whatsapp, state: s!, language: "en", dataRoot: env.dataRoot).contains("removed the link"))
+                && s?.whatsapp?.notice == RetiredIntegrations.NoticeState.none)
         RIUnits.resetStore(env)
-    }
-}
-
-extension RetiredIntegrations {
-    /// Selftest helper: write a fresh "evaluated" record (optionally faulted).
-    static func save(fault: Bool, _ env: Env) {
-        var s = State(version: stateVersion, evaluated: true, gws: nil, whatsapp: nil)
-        if KeychainHelper.load(key: KeychainHelper.emailCalendarProviderKey) == "gws" {
-            s.gws = Gws(legacyUnset: false, conversion: .pending, notice: .pending)
-        }
-        if !fault { try? save(s, to: env.stateURL) }
     }
 }

@@ -7,36 +7,89 @@ import OpenCombine
 
 extension MidturnHarness {
 
-    /// Either language (the notice follows the machine's language).
-    static func isGwsNotice(_ text: String) -> Bool {
-        text.contains("Google email via gws has been removed from Briglia")
-            || text.contains("L'email Google tramite gws è stata rimossa da Briglia")
-    }
-
-    /// Manager-level checks: in-memory ambient fallback normalisation, kept
-    /// WhatsApp origins, and the notice loop (readiness, polling lifetime,
-    /// at-most-once). Uses the live Env (private preference domain + scratch
-    /// XDG roots of this child process).
+    /// Drive the same migration as startPolling, without starting pollers.
+    /// Use the child's private preferences and a fake bridge process table.
     @MainActor
     func riManagerSection(_ scratch: URL) async throws {
-        server = try CaptureServer()
-        defer { server.stop() }
-        try configureProvider()
-        let env = RetiredIntegrations.env
-        let defaults = UserDefaults.standard
+        let env = RIUnits.env(root: scratch)
+        RetiredIntegrations.envOverrideForTesting = env
+        defer { RetiredIntegrations.envOverrideForTesting = nil }
+        let defaults = env.defaults
         let lastKey = RetiredIntegrations.lastUserChannelDefaultsKey
         let wa = ChannelAddress(kind: .whatsapp, chatId: "393330000000@s.whatsapp.net")
         let tg = ChannelAddress(kind: .telegram, chatId: "42")
         // No automatic startPolling from the initializer: these checks drive
         // the startup steps by hand.
         defaults.set(false, forKey: "should_resume_polling_on_launch")
-        func clear() {
-            try? FileManager.default.removeItem(at: env.stateURL)
-            defaults.removeObject(forKey: lastKey)
-            try? KeychainHelper.delete(key: KeychainHelper.telegramBotTokenKey)
-            try? KeychainHelper.delete(key: KeychainHelper.telegramChatIdKey)
-            RetiredNoticeSinks.terminalAttached = false
+        func clear() { RIUnits.resetStore(env) }
+
+        // The terminal and app socket share stopNoticeEvents. Also watch
+        // every live channel and the undelivered queue, including on restart.
+        @MainActor func silentStart(_ label: String) async {
+            let manager = ConversationManager()
+            manager._svSetPairedChatId(42)
+            let channels = [SVRecordingChannel(kind: .telegram), SVRecordingChannel(kind: .phone),
+                            SVRecordingChannel(kind: .app)]
+            for channel in channels { manager._svRegisterChannel(channel) }
+            var local: [String] = []
+            let subscription = manager.stopNoticeEvents.sink { local.append($0) }
+            defer { subscription.cancel() }
+            manager.isPolling = true
+            manager.applyRetiredIntegrationsMigration()
+            await Task.yield()
+            manager.isPolling = false
+            check(label, manager.ambientAddress == tg && channels.allSatisfy { $0.callCount == 0 }
+                    && local.isEmpty && manager._svParkedTexts.isEmpty && manager.messages.isEmpty)
         }
+
+        clear()
+        RIUnits.plantExecutable(env.userBinGws)
+        let writes = KeychainHelper._testWriteCount
+        check("M5 empty secret store and a private executable at a former candidate path",
+              KeychainHelper.loadSnapshot().isEmpty && FileManager.default.isExecutableFile(atPath: env.userBinGws))
+        for start in 1...2 {
+            await silentStart("M5.\(start) fresh install with gws sends nothing")
+            let state = RIUnits.state(env)
+            check("M5.\(start)b no settings written or integration detected",
+                  KeychainHelper._testWriteCount == writes && KeychainHelper.loadSnapshot().isEmpty
+                    && RIUnits.defaultsKeys.allSatisfy { defaults.object(forKey: $0) == nil }
+                    && state?.evaluated == true && state?.gws == nil && state?.whatsapp == nil)
+        }
+
+        clear()
+        try KeychainHelper.save(key: KeychainHelper.emailCalendarProviderKey, value: "gws")
+        await silentStart("M6 explicit gws sends nothing")
+        check("M6b explicit gws becomes none without scheduling a notice",
+              KeychainHelper.load(key: KeychainHelper.emailCalendarProviderKey) == "none"
+                && RIUnits.state(env)?.gws?.notice == RetiredIntegrations.NoticeState.none)
+
+        for notice in [RetiredIntegrations.NoticeState.pending, .attempted] {
+            clear()
+            try RetiredIntegrations.save(.init(version: 1, evaluated: true,
+                gws: .init(legacyUnset: true, conversion: .pending, notice: notice),
+                whatsapp: .init(wasEnabled: true, settings: .done, folder: .absent, notice: notice)), to: env.stateURL)
+            await silentStart("M7 v1 \(notice) sends nothing")
+            let state = RIUnits.state(env)
+            check("M7b legacy conversion finishes and both notices are retired",
+                  KeychainHelper.load(key: KeychainHelper.emailCalendarProviderKey) == "none"
+                    && state?.gws?.conversion == .done && state?.gws?.notice == RetiredIntegrations.NoticeState.none
+                    && state?.whatsapp?.notice == RetiredIntegrations.NoticeState.none)
+            await silentStart("M7c v1 \(notice) remains silent after restart")
+        }
+
+        // Even a fully eligible old record that cannot be rewritten is inert.
+        clear()
+        try RetiredIntegrations.save(.init(version: 1, evaluated: true,
+            gws: .init(legacyUnset: false, conversion: .done, notice: .pending),
+            whatsapp: .init(wasEnabled: true, settings: .done, folder: .absent, notice: .pending)), to: env.stateURL)
+        RetiredIntegrations.saveFaultForTesting = { _ in true }
+        await silentStart("M8 old pending notices stay silent when state writes fail")
+        RetiredIntegrations.saveFaultForTesting = nil
+        let pending = RIUnits.state(env)
+        check("M8b pending notices survive the failed write without a doctor warning",
+              pending?.gws?.notice == .pending && pending?.whatsapp?.notice == .pending
+                && !RetiredIntegrations.doctorLines(env).contains { $0.contains("notice") })
+        await silentStart("M8c retrying the state write is silent")
 
         // M1/M2: the already-loaded WhatsApp fallback is corrected before configure().
         for paired in [true, false] {
@@ -46,7 +99,7 @@ extension MidturnHarness {
                                                KeychainHelper.telegramChatIdKey: "42"])
             }
             defaults.set(try JSONEncoder().encode(wa), forKey: lastKey)
-            let manager = await freshManager()
+            let manager = ConversationManager()
             let loaded = manager.lastUserChannelAddress
             manager.applyRetiredIntegrationsMigration()
             check("M\(paired ? 1 : 2) init loaded the WhatsApp fallback; migration makes it \(paired ? "the paired Telegram address" : "nil")",
@@ -59,7 +112,7 @@ extension MidturnHarness {
         try? KeychainHelper.saveBatch([KeychainHelper.telegramBotTokenKey: "123:synthetic-token", KeychainHelper.telegramChatIdKey: "42"])
         defaults.set(try JSONEncoder().encode(wa), forKey: lastKey)
         try PrivateStorage.writeAtomically(Data("{corrupt".utf8), to: env.stateURL)
-        var manager = await freshManager()
+        var manager = ConversationManager()
         manager.applyRetiredIntegrationsMigration()
         check("M3 unreadable state: durable steps inert, but the in-memory fallback still moves to Telegram",
               manager.lastUserChannelAddress == tg && defaults.data(forKey: lastKey) != nil)
@@ -71,7 +124,8 @@ extension MidturnHarness {
         json["originChannel"] = ["kind": "whatsapp", "chatId": wa.chatId]
         let decoded = try JSONDecoder().decode(Message.self, from: JSONSerialization.data(withJSONObject: json))
         check("M4 a saved message with a WhatsApp origin decodes and keeps it", decoded.originChannel == wa)
-        manager = await freshManager(history: [decoded])
+        manager = ConversationManager()
+        manager._testSeedHistory([decoded])
         let telegram = SVRecordingChannel(kind: .telegram)
         manager._svRegisterChannel(telegram)
         manager._svSetLastUserAddress(tg)
@@ -80,83 +134,6 @@ extension MidturnHarness {
               telegram.delivered.isEmpty && manager._svParkedTexts.isEmpty)
         check("M4c a recovered WhatsApp-origin history still loads", manager._testMessages.contains { $0.originChannel == wa })
 
-        // M5–M8: the notice loop.
-        func seedOwed() throws {
-            try RetiredIntegrations.save(RetiredIntegrations.State(version: 1, evaluated: true,
-                gws: .init(legacyUnset: false, conversion: .done, notice: .pending), whatsapp: nil), to: env.stateURL)
-        }
-        var emitted: [String] = []
-        var bag = Set<AnyCancellable>()
-        clear(); try seedOwed()
-        manager = await freshManager()
-        manager.stopNoticeEvents.sink { emitted.append($0) }.store(in: &bag)
-        manager.isPolling = true
-        var owed = await manager.retiredNoticeTick()
-        check("M5 no Telegram and no attached local sink → nothing sent, still owed",
-              owed && emitted.isEmpty && RIUnits.state(env)?.gws?.notice == .pending)
-        RetiredNoticeSinks.terminalAttached = true
-        manager.isPolling = false
-        owed = await manager.retiredNoticeTick()
-        check("M6 polling stopped → nothing sent", emitted.isEmpty && RIUnits.state(env)?.gws?.notice == .pending)
-        manager.isPolling = true
-        owed = await manager.retiredNoticeTick()
-        _ = await manager.retiredNoticeTick()
-        check("M7 interactive terminal attached → exactly one local notice, then done and silent",
-              !owed && emitted.count == 1 && emitted.first.map(Self.isGwsNotice) == true
-                && RIUnits.state(env)?.gws?.notice == .done,
-              "owed \(owed) emitted \(emitted) state \(String(describing: RIUnits.state(env)?.gws))")
-
-        clear(); try seedOwed(); emitted = []
-        let tgChannel = SVRecordingChannel(kind: .telegram)
-        manager._svRegisterChannel(tgChannel)
-        manager._svSetLastUserAddress(tg)
-        tgChannel.failAll(true)
-        owed = await manager.retiredNoticeTick()
-        check("M8 a send that fails (ambiguous) is never repeated: done after one attempt",
-              !owed && tgChannel.callCount == 1 && RIUnits.state(env)?.gws?.notice == .done)
-        tgChannel.failAll(false)
-        clear(); try seedOwed()
-        manager._svSetLastUserAddress(tg)
-        owed = await manager.retiredNoticeTick()
-        check("M9 Telegram registered → sent there once (not locally)",
-              !owed && tgChannel.delivered.filter(Self.isGwsNotice).count == 1 && emitted.isEmpty,
-              "owed \(owed) delivered \(tgChannel.delivered) emitted \(emitted)")
-
-        // M10: polling stops while the first of two notices is being sent →
-        // the second is not consumed (re-checked before each consume).
-        clear()
-        try RetiredIntegrations.save(RetiredIntegrations.State(version: 1, evaluated: true,
-            gws: .init(legacyUnset: false, conversion: .done, notice: .pending),
-            whatsapp: .init(wasEnabled: true, settings: .done, folder: .absent, topKind: nil, folderDetail: nil, notice: .pending)),
-                                     to: env.stateURL)
-        let flip = RIFlipChannel(kind: .telegram) { await MainActor.run { manager.isPolling = false } }
-        manager._svRegisterChannel(flip)
-        manager._svSetLastUserAddress(tg)
-        manager.isPolling = true
-        _ = await manager.retiredNoticeTick()
-        let s10 = RIUnits.state(env)
-        check("M10 polling stops during the first send → one send, the second notice still pending",
-              flip.sent.count == 1 && s10?.gws?.notice == .done && s10?.whatsapp?.notice == .pending,
-              "sent \(flip.sent.count) gws \(String(describing: s10?.gws?.notice)) wa \(String(describing: s10?.whatsapp?.notice))")
-        manager.isPolling = false
-        manager._svUnregisterChannel(.telegram)
-        bag.removeAll()
         clear()
     }
-}
-
-/// A channel that runs `onSend` (e.g. stops polling) inside each send.
-final class RIFlipChannel: ChatChannel, @unchecked Sendable {
-    let kind: ChannelKind
-    private let onSend: @Sendable () async -> Void
-    private let lock = NSLock()
-    private var _sent: [String] = []
-    var sent: [String] { lock.lock(); defer { lock.unlock() }; return _sent }
-    init(kind: ChannelKind, onSend: @escaping @Sendable () async -> Void) { self.kind = kind; self.onSend = onSend }
-    func sendText(chatId: String, text: String) async throws {
-        lock.lock(); _sent.append(text); lock.unlock()
-        await onSend()
-    }
-    func sendPhoto(chatId: String, imageData: Data, caption: String?, mimeType: String) async throws {}
-    func sendDocument(chatId: String, documentData: Data, filename: String, caption: String?, mimeType: String) async throws {}
 }

@@ -55,8 +55,14 @@ class ConversationManager: ObservableObject {
     /// A /subscription login from Telegram is waiting for the user.
     var subscriptionLoginInProgress: Bool { subscriptionLoginTask != nil }
     var subscriptionLoginRunID: UUID?
+    private(set) var hostActivity = HostStatus.Activity()
     var activeRunId: UUID? {
         didSet {
+            // startActiveProcessing takes ownership before the restore gate.
+            // /stop and stopPolling can release it before the run's guarded
+            // defer, or leave it to that defer for a checkpoint owner.
+            // Recovery may start a real turn just before .starting → .full.
+            hostActivity.setWorking(activeRunId != nil && runMode != .setup)
             isTurnActive = activeRunId != nil
             // Multi-assistant claim lifetime (A2): the turn is a claim scope.
             if oldValue != activeRunId {
@@ -771,6 +777,9 @@ class ConversationManager: ObservableObject {
             return PruneSummaryRetention.isValidRenderKey(key) ? key : PruneSummaryRetention.unknownRenderKey
         }
     }
+
+    /// Host-contract tests exercise admission, delivery and teardown offline.
+    var turnResponseForTesting: (@MainActor () async throws -> ToolAwareResponse)?
 
     struct ToolAwareResponse {
         let finalText: String

@@ -189,7 +189,7 @@ extension ConversationManager {
         }
 
         // gws / WhatsApp retirement (2026-10-24): settings and Briglia's own
-        // leftovers, before configure() reads them; notices come later.
+        // leftovers, before configure() reads them.
         applyRetiredIntegrationsMigration()
 
         await configure()
@@ -210,7 +210,6 @@ extension ConversationManager {
         // Update-available notice (security plan v8 §5): detached, one
         // signed-manifest check every 6 h, never installs anything.
         startUpdateNoticeService()
-        startRetiredIntegrationsNotices()
 
         // Crash-recovery passes, in dependency order, before the first poll
         // tick: buffered attachments first (a recovered turn may reference

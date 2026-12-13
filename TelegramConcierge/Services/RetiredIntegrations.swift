@@ -4,9 +4,8 @@ import Foundation
 /// bridge (owner decision, 2026-10-24; plan `DROP_GWS_WHATSAPP_PLAN.md` v2).
 ///
 /// Runs in `startPolling`, before `configure()`, in the process that polls.
-/// It never sends anything itself: it converts settings, cleans Briglia's
-/// own leftovers and records which one-time notice is owed; the notice loop
-/// (`ConversationManager+RetiredNotice.swift`) delivers it at most once.
+/// Silently converts settings and cleans Briglia's own leftovers. The v1
+/// notice fields remain on disk for compatibility with older builds.
 ///
 /// Never touched: any gws binary, `~/.config/gws/**`, gws keyring entries,
 /// anything outside `<dataRoot>/whatsapp-bridge`.
@@ -18,7 +17,7 @@ enum RetiredIntegrations {
     enum NoticeState: String, Codable { case none, pending, attempted, done }
     enum FolderState: String, Codable { case pending, done, absent }
 
-    /// What a consumed attempt was addressed to (kept for doctor/diagnosis).
+    /// Historical v1 delivery metadata only.
     struct Attempt: Codable, Equatable {
         var channelKind: String?
         var chatId: String?
@@ -27,9 +26,7 @@ enum RetiredIntegrations {
     }
 
     struct Gws: Codable, Equatable {
-        /// Detected through the legacy rule (no stored provider + a gws
-        /// binary at a fixed path), so conversion also rewrites an ABSENT
-        /// provider to an explicit "none".
+        /// Only old v1 records can request conversion of an absent provider.
         var legacyUnset: Bool
         var conversion: Step
         var notice: NoticeState
@@ -38,16 +35,15 @@ enum RetiredIntegrations {
     }
 
     struct WhatsApp: Codable, Equatable {
-        /// Enabled AND configured before the settings were removed. Captured
-        /// in the first write, reused after crashes; only then is a notice owed.
+        /// Historical v1 setting, captured before cleanup.
         var wasEnabled: Bool
         var settings: Step
         var folder: FolderState
         /// Recorded BEFORE the first destructive call, so a crash between the
-        /// unlink and `done` is recognised and the notice text stays true.
+        /// unlink and `done` is recognised.
         /// `link`: only the link was removed, its target untouched.
         var topKind: BridgeFolderRemover.TopKind?
-        /// Why the folder step is still pending (doctor, notice text B).
+        /// Why the folder step is still pending (doctor).
         var folderDetail: String?
         var notice: NoticeState
         var retryAt: Date?
@@ -56,9 +52,7 @@ enum RetiredIntegrations {
 
     struct State: Codable, Equatable {
         var version: Int
-        /// Set in the first write of this build: the legacy gws probe never
-        /// runs again (durable negative completion), so a gws installed
-        /// later never earns a retirement notice.
+        /// Keep even a negative evaluation so older builds skip their probe.
         var evaluated: Bool
         var gws: Gws?
         var whatsapp: WhatsApp?
@@ -71,8 +65,7 @@ enum RetiredIntegrations {
         case absent
         case ok(State)
         /// Unreadable, too large, undecodable or a version this build does
-        /// not know: the migration stays inert (never rebuilt automatically,
-        /// so a corrupt file can never re-announce anything). Doctor says so.
+        /// not know: stay inert and let doctor explain.
         case unreadable(String)
     }
 
@@ -101,20 +94,16 @@ enum RetiredIntegrations {
         try PrivateStorage.writeAtomically(data, to: url)
     }
 
-    // MARK: - Environment (every path, clock and process seam injectable)
+    // MARK: - Environment (every path and process seam injectable)
 
     struct Env {
         var dataRoot: URL
         var stateURL: URL
         var defaults: UserDefaults
-        /// The five fixed paths the removed legacy rule probed.
-        var gwsCandidates: [String]
         var gwsConfigDirectory: URL
         var userBinGws: String
-        var isExecutable: (String) -> Bool
         var bridge: BridgeScanner
         var remover: BridgeFolderRemover.Seams
-        var now: () -> Date
 
         static var live: Env {
             let home = NSHomeDirectory()
@@ -123,14 +112,10 @@ enum RetiredIntegrations {
                 dataRoot: root,
                 stateURL: root.appendingPathComponent("retired-integrations.json"),
                 defaults: Prefs.store,
-                gwsCandidates: ["/opt/homebrew/bin/gws", "/usr/local/bin/gws", home + "/.cargo/bin/gws",
-                                home + "/.local/bin/gws", "/usr/bin/gws"],
                 gwsConfigDirectory: URL(fileURLWithPath: home).appendingPathComponent(".config/gws", isDirectory: true),
                 userBinGws: home + "/.local/bin/gws",
-                isExecutable: { FileManager.default.isExecutableFile(atPath: $0) },
                 bridge: .live,
-                remover: .live,
-                now: { Date() })
+                remover: .live)
         }
     }
 
@@ -170,9 +155,7 @@ enum RetiredIntegrations {
             report.inert = why
             return report
         case .absent:
-            // Never evaluate against an unreadable secret store: an absent
-            // provider there is not "unset", and a wrong first record cannot
-            // be repaired (the legacy probe never runs again).
+            // An unreadable store cannot establish which settings need cleanup.
             if let problem = KeychainHelper.storeReadProblem() {
                 report.inert = "secret store unreadable (\(problem)); retirement steps wait for it"
                 return report
@@ -184,6 +167,15 @@ enum RetiredIntegrations {
             }
         case .ok(let loaded):
             state = loaded
+            // Cancel old deliveries even for a subsequent downgrade. Failure
+            // to save this bookkeeping must not hold up the actual cleanup.
+            if state.gws?.notice == .pending || state.gws?.notice == .attempted {
+                state.gws?.notice = .none
+            }
+            if state.whatsapp?.notice == .pending || state.whatsapp?.notice == .attempted {
+                state.whatsapp?.notice = .none
+            }
+            if state != loaded { _ = persist(state, env, &report) }
         }
 
         // gws step 1: conversion (one conditional transaction; an explicit
@@ -233,7 +225,9 @@ enum RetiredIntegrations {
                     env.defaults.removeObject(forKey: lastUserChannelDefaultsKey)
                 }
             }
-            env.defaults.removeObject(forKey: whatsappEnabledDefaultsKey)
+            if env.defaults.object(forKey: whatsappEnabledDefaultsKey) != nil {
+                env.defaults.removeObject(forKey: whatsappEnabledDefaultsKey)
+            }
             try KeychainHelper.conditionalTransaction { store in
                 store.removeValue(forKey: KeychainHelper.retiredWhatsappOwnerPhoneKey)
             }
@@ -249,8 +243,7 @@ enum RetiredIntegrations {
         // WhatsApp steps 2–3: stop any bridge of this install — also when its
         // folder is gone (a running Node need not keep its script on disk) —
         // then remove the folder. Every start while a WhatsApp record exists
-        // or the folder is present; a folder that reappears reopens the work
-        // (its notice state is never touched here).
+        // or the folder is present; a folder that reappears reopens the work.
         let bridgeDir = env.dataRoot.appendingPathComponent("whatsapp-bridge")
         var lst = stat()
         var present = false
@@ -321,9 +314,7 @@ enum RetiredIntegrations {
         var state = State(version: stateVersion, evaluated: true, gws: nil, whatsapp: nil)
         let raw = KeychainHelper.load(key: KeychainHelper.emailCalendarProviderKey)
         if raw == "gws" {
-            state.gws = Gws(legacyUnset: false, conversion: .pending, notice: .pending)
-        } else if raw == nil, env.gwsCandidates.contains(where: env.isExecutable) {
-            state.gws = Gws(legacyUnset: true, conversion: .pending, notice: .pending)
+            state.gws = Gws(legacyUnset: false, conversion: .pending, notice: .none)
         }
         let enabledKeyPresent = env.defaults.object(forKey: whatsappEnabledDefaultsKey) != nil
         let enabled = env.defaults.bool(forKey: whatsappEnabledDefaultsKey)
@@ -340,7 +331,7 @@ enum RetiredIntegrations {
             let wasEnabled = enabled && !phone.isEmpty
             state.whatsapp = WhatsApp(wasEnabled: wasEnabled, settings: .pending,
                                       folder: folderPresent ? .pending : .absent, topKind: nil,
-                                      folderDetail: nil, notice: wasEnabled ? .pending : .none)
+                                      folderDetail: nil, notice: .none)
         }
         return state
     }
@@ -354,111 +345,6 @@ enum RetiredIntegrations {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !token.isEmpty, let id = Int(chat) else { return nil }
         return ChannelAddress(kind: .telegram, chatId: String(id))
-    }
-
-    // MARK: - Notices
-
-    enum Which: String, CaseIterable { case gws, whatsapp }
-
-    /// The notices owed right now (eligible, not throttled), oldest first.
-    static func dueNotices(_ state: State, now: Date) -> [Which] {
-        var out: [Which] = []
-        if let g = state.gws, g.conversion == .done, g.notice == .pending, (g.retryAt ?? .distantPast) <= now {
-            out.append(.gws)
-        }
-        // The folder step must have run once (done/absent, or pending with
-        // the reason it could not finish) so the text tells the truth.
-        if let w = state.whatsapp, w.wasEnabled, w.settings == .done, w.notice == .pending,
-           w.folder != .pending || w.folderDetail != nil,
-           (w.retryAt ?? .distantPast) <= now {
-            out.append(.whatsapp)
-        }
-        return out
-    }
-
-    static func text(_ which: Which, state: State, language: String, dataRoot: URL) -> String {
-        let italian = language == "it"
-        switch which {
-        case .gws:
-            return italian
-                ? "L'email Google tramite gws è stata rimossa da Briglia. Per continuare ad avere email e calendario, configura AgentMail in `briglia menu`. Il programma gws e il suo accesso a Google su questo computer non sono stati toccati."
-                : "Google email via gws has been removed from Briglia. To keep email and calendar, set up AgentMail in `briglia menu`. Your own gws program and its Google sign-in on this computer were not touched."
-        case .whatsapp:
-            let wa = state.whatsapp
-            let path = dataRoot.appendingPathComponent("whatsapp-bridge").path
-            let phoneEN = " On your phone, open WhatsApp → Linked devices and remove the old Briglia entry."
-            let phoneIT = " Sul telefono apri WhatsApp → Dispositivi collegati e rimuovi la vecchia voce di Briglia."
-            let headEN = "The WhatsApp connection has been removed from Briglia; Telegram keeps working as before."
-            let headIT = "Il collegamento WhatsApp è stato rimosso da Briglia; Telegram continua a funzionare come prima."
-            if wa?.folder == .pending {
-                return italian
-                    ? headIT + " Briglia non è ancora riuscita a rimuovere del tutto il suo bridge WhatsApp privato (cartella \(path)); riprova a ogni avvio e `briglia doctor` ne mostra lo stato." + phoneIT
-                    : headEN + " Briglia could not finish removing its private WhatsApp bridge yet (folder \(path)); it retries at each start and `briglia doctor` shows the state." + phoneEN
-            }
-            if wa?.folder == .absent {
-                return italian
-                    ? headIT + " Su questo computer non è stata trovata alcuna cartella del bridge WhatsApp." + phoneIT
-                    : headEN + " No WhatsApp bridge folder was found on this computer." + phoneEN
-            }
-            if wa?.topKind == .link {
-                return italian
-                    ? headIT + " Briglia ha rimosso il collegamento alla sua cartella del bridge WhatsApp; la cartella a cui puntava non è stata toccata." + phoneIT
-                    : headEN + " Briglia removed the link to its WhatsApp bridge folder; the folder it pointed to was not touched." + phoneEN
-            }
-            return italian
-                ? headIT + " Briglia ha cancellato la sua cartella privata del bridge WhatsApp su questo computer." + phoneIT
-                : headEN + " Briglia deleted its private WhatsApp bridge folder on this computer." + phoneEN
-        }
-    }
-
-    /// Consume one owed notice before its single send: `pending → attempted`
-    /// durably, with the destination captured. Returns the text to send, or
-    /// nil (not owed any more, or the write failed → nothing is sent).
-    static func consume(_ which: Which, destination: Attempt, language: String, env: Env = env) -> String? {
-        guard case .ok(var state) = load(env.stateURL) else { return nil }
-        let text: String
-        switch which {
-        case .gws:
-            guard var g = state.gws, g.conversion == .done, g.notice == .pending else { return nil }
-            text = Self.text(.gws, state: state, language: language, dataRoot: env.dataRoot)
-            g.notice = .attempted; g.attempt = destination; g.retryAt = nil
-            state.gws = g
-        case .whatsapp:
-            guard var w = state.whatsapp, w.wasEnabled, w.notice == .pending else { return nil }
-            text = Self.text(.whatsapp, state: state, language: language, dataRoot: env.dataRoot)
-            w.notice = .attempted; w.attempt = destination; w.retryAt = nil
-            state.whatsapp = w
-        }
-        do { try save(state, to: env.stateURL) } catch { return nil }
-        return text
-    }
-
-    enum Settle: Equatable {
-        /// accepted or ambiguous: never sent again.
-        case done
-        /// proven not delivered (refused / dropped): owed again after `retryAt`.
-        case retry(Date)
-    }
-
-    static func settle(_ which: Which, _ outcome: Settle, env: Env = env) {
-        guard case .ok(var state) = load(env.stateURL) else { return }
-        switch which {
-        case .gws:
-            guard var g = state.gws, g.notice == .attempted else { return }
-            switch outcome {
-            case .done: g.notice = .done
-            case .retry(let at): g.notice = .pending; g.retryAt = at
-            }
-            state.gws = g
-        case .whatsapp:
-            guard var w = state.whatsapp, w.notice == .attempted else { return }
-            switch outcome {
-            case .done: w.notice = .done
-            case .retry(let at): w.notice = .pending; w.retryAt = at
-            }
-            state.whatsapp = w
-        }
-        try? save(state, to: env.stateURL)
     }
 
     // MARK: - Doctor and the wipe warning
@@ -476,24 +362,14 @@ enum RetiredIntegrations {
         case .unreadable(let why):
             lines.append("retired integrations: state file \(env.stateURL.path) is unreadable (\(why)) — the gws/WhatsApp retirement steps are paused; move the file aside to let Briglia redo them")
         case .ok(let state):
-            if let g = state.gws {
-                let notice: String
-                switch g.notice {
-                case .none: notice = "no notice owed"
-                case .pending: notice = "notice not sent yet"
-                case .attempted, .done: notice = "notice sent"
-                }
-                lines.append("gws (Google email) was removed from Briglia — settings conversion \(g.conversion == .done ? "done" : "pending"), \(notice); set up AgentMail in `briglia menu` for email and calendar")
+            if state.gws?.conversion == .pending {
+                lines.append("gws settings conversion pending — Briglia retries at each start")
             }
-            if let w = state.whatsapp {
-                switch w.folder {
-                case .pending:
-                    lines.append("WhatsApp was removed from Briglia — cleanup of its private bridge (folder \(env.dataRoot.appendingPathComponent("whatsapp-bridge").path)) is not finished\(w.folderDetail.map { " (\($0))" } ?? ""); Briglia retries at each start")
-                case .absent:
-                    lines.append("WhatsApp was removed from Briglia — no bridge folder was found")
-                case .done:
-                    lines.append("WhatsApp was removed from Briglia — bridge folder \(w.topKind == .link ? "link removed (its target was not touched)" : "deleted")")
-                }
+            if state.whatsapp?.settings == .pending {
+                lines.append("WhatsApp settings cleanup pending — Briglia retries at each start")
+            }
+            if let w = state.whatsapp, w.folder == .pending {
+                lines.append("WhatsApp cleanup of its private bridge (folder \(env.dataRoot.appendingPathComponent("whatsapp-bridge").path)) is not finished\(w.folderDetail.map { " (\($0))" } ?? ""); Briglia retries at each start")
             }
         }
         var st = stat()
@@ -501,6 +377,28 @@ enum RetiredIntegrations {
             lines.append("a gws program is at \(env.userBinGws) (an earlier Briglia may have installed it); Briglia no longer uses or updates it — remove it if you don't use it yourself")
         }
         return lines
+    }
+}
+
+extension ConversationManager {
+
+    /// Startup pass (before `configure()`): run the migration and fix the
+    /// in-memory last channel when it pointed at WhatsApp.
+    func applyRetiredIntegrationsMigration() {
+        let report = RetiredIntegrations.migrate()
+        if let inert = report.inert {
+            print("[RetiredIntegrations] state file unreadable (\(inert)); retirement steps paused — see `briglia doctor`")
+        }
+        if report.stateWriteFailed { print("[RetiredIntegrations] could not write the retirement state; retried at the next start") }
+        if let e = report.conversionFailed { print("[RetiredIntegrations] gws settings conversion failed (\(e)); retried at the next start") }
+        if let e = report.cleanupFailed { print("[RetiredIntegrations] gws leftover cleanup failed (\(e)); retried at the next start") }
+        if let e = report.settingsFailed { print("[RetiredIntegrations] WhatsApp settings cleanup failed (\(e)); retried at the next start") }
+        if case .deferred(let why)? = report.folder { print("[RetiredIntegrations] WhatsApp bridge folder kept for now: \(why)") }
+        if case .failed(let why)? = report.folder { print("[RetiredIntegrations] WhatsApp bridge folder not fully removed: \(why)") }
+        // Routing hygiene, independent of the durable steps' success.
+        if lastUserChannelAddress?.kind == .whatsapp {
+            lastUserChannelAddress = report.lastUserChannelReplacement
+        }
     }
 }
 

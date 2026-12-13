@@ -626,6 +626,9 @@ enum HostContractDaemon {
                   restarted && second?["pid"] as? Int == Int(daemon.pid) && second?["instance_id"] as? String == instance
                   && second?["start_time"] as? Int == first["start_time"] as? Int && daemon.process.isRunning
                   && (second?["owner"] as? [String: Any])?["kind"] as? String == "host", "\(String(describing: second))\n\(daemon.text.suffix(600))")
+        log.check("DA4a setup mode reports idle and zero turns in each image",
+                  HostActivityReading(first)?.idle(after: 0) == true && second?["mode"] as? String == "setup"
+                    && HostActivityReading(second)?.idle(after: 0) == true)
         log.check("DA5 the restart's record is gone once the new image runs, and a hosted restart still records no tool folders",
                   exitRecord() == nil && !FileManager.default.fileExists(atPath: HostFiles.lastPath.path))
         // The connection the old image accepted: its peer sees the end of

@@ -12,7 +12,7 @@ import Foundation
 /// The former `gws` provider (the user's Gmail through Google's `gws` CLI) was
 /// removed on 2026-10-24 (owner decision, attack surface). A stored "gws" —
 /// or any value this build does not know — reads as `none` everywhere;
-/// `RetiredIntegrations` rewrites it durably and tells the user once.
+/// `RetiredIntegrations` silently rewrites a stored "gws" to "none".
 enum EmailCalendarProvider: String, CaseIterable {
     case none
     case agentmail

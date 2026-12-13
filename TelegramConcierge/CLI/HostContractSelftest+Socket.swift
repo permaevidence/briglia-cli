@@ -53,6 +53,7 @@ enum HostContractSocket {
         await teardownAndLateStop(log, manager: manager, instance: instance)
         HostQuit.shutdownHandler = { shutdowns += 1 }
         HostQuit.shared.resetForTesting()
+        await activity(log, manager: manager)
         HostContext.setForTesting(nil)
     }
 
@@ -83,6 +84,8 @@ enum HostContractSocket {
         let took = Date().timeIntervalSince(started)
         guard let reply else { return log.check("HS1 host_status answers on a new connection", false) }
         log.check("HS1 host_status answers on a new connection, in well under 2 s", took < 2, "\(took)")
+        log.check("HS1a activity has exactly four typed fields and starts idle with zero turns",
+                  HostActivityReading(reply)?.idle(after: 0) == true)
         let owner = reply["owner"] as? [String: Any] ?? [:]
         let channels = reply["channels"] as? [String: Any] ?? [:]
         let pairing = channels["pairing"] as? [String: Any] ?? [:]

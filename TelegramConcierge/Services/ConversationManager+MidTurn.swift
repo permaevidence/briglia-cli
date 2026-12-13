@@ -958,11 +958,16 @@ extension ConversationManager {
         do {
             let turnStartDate = turnStartedAt
             try Task.checkCancellation()
-            let response = try await generateResponseWithTools(
-                currentUserMessageId: userMessage.id,
-                turnStartDate: turnStartDate,
-                salvageRunId: runId
-            )
+            let response: ToolAwareResponse
+            if let turnResponseForTesting {
+                response = try await turnResponseForTesting()
+            } else {
+                response = try await generateResponseWithTools(
+                    currentUserMessageId: userMessage.id,
+                    turnStartDate: turnStartDate,
+                    salvageRunId: runId
+                )
+            }
             try Task.checkCancellation()
             
             guard activeRunId == runId else {
