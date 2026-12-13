@@ -256,7 +256,8 @@ extension PhoneManagerLab {
         // (the version moves twice; the online phones take the
         // announcements but open no new session): the old evidence never
         // counts again, until each phone completes a session.
-        let dialled = (relaysBefore.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String])?.first ?? ""
+        let originalRelays = (relaysBefore.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String]) ?? []
+        let dialled = originalRelays.first ?? ""
         let extra = dialled.replacingOccurrences(of: ":\(URL(string: dialled)?.port ?? 0)", with: ":\((URL(string: dialled)?.port ?? 0) + 1)")
         var migrated = false
         if let link = manager.phoneLink, extra != dialled, case .success = link.changeRelays(.add(extra), defaults: []),
@@ -277,7 +278,14 @@ extension PhoneManagerLab {
         let staleAfterMigration = countsNow().isEmpty
         await phoneOne.simulator.stop(); await phoneTwo.simulator.stop()
         await phoneOne.simulator.start(); await phoneTwo.simulator.start()
-        let reacquired = await transportEventually(15, { countsNow().isSuperset(of: [one.pairing, two.pairing]) })
+        // Both can count before upkeep retires the announcement and the
+        // extra address. Restoring that intermediate snapshot with a
+        // different list can move the version mid-handshake.
+        let reacquired = await transportEventually(60) {
+            guard let state = manager.phoneLink?.delivery.relayState else { return false }
+            return state.version == versionNow && state.announcement == nil && state.kept.isEmpty
+                && countsNow().isSuperset(of: [one.pairing, two.pairing])
+        }
         log.check("RG18f a migration A → B → A: right after it, every recorded entry was seen under an older relay version, and the evidence from before does not count (last_way), even with the first list back; new sessions at the current version count again",
                   migrated && versionMoved && afterMigration == "last_way" && staleAfterMigration && reacquired && count() == 2,
                   "migrated \(migrated) version moved \(versionMoved) (\(recordedVersions) < \(versionNow)) \(afterMigration) reacquired \(reacquired)")
@@ -330,21 +338,36 @@ extension PhoneManagerLab {
                   relayStateSaved != nil && stateGone && stateUnreadable && otherVersion && countsNow().isSuperset(of: [one.pairing, two.pairing]),
                   "gone \(stateGone) unreadable \(stateUnreadable) other version \(otherVersion)")
 
+        // Both phones are stopped. Wait for the restarted service's
+        // subscription on the valid relay, then for its evidence under
+        // this list. The bounds only guard against a stalled fixture.
+        func startAndCountBoth(on expected: [String]) async -> Bool {
+            guard let link = manager.phoneLink, link.relayList == expected else { return false }
+            let address = link.canonicalRelay(dialled)
+            guard await transportEventually(60, {
+                guard let status = await link.relayStatus() else { return false }
+                return status.relays.contains { $0.address == address && $0.up && $0.caughtUp }
+            }) else { return false }
+            await phoneOne.simulator.start(); await phoneTwo.simulator.start()
+            return await transportEventually(60) {
+                guard await phoneOne.simulator.snapshot().reconciled, await phoneTwo.simulator.snapshot().reconciled else { return false }
+                return countsNow().isSuperset(of: [one.pairing, two.pairing])
+            }
+        }
+
         // Provenance: a saved list whose first address the service refuses
         // (the relay set's endpoints skip it): a session through the valid
         // one is still seen as through a saved relay.
-        if let relaysBefore, let list = try? JSONSerialization.jsonObject(with: relaysBefore) as? [String],
-           let mixed = try? JSONSerialization.data(withJSONObject: ["not a relay"] + list) {
+        let mixedRelays = ["not a relay"] + originalRelays
+        if let relaysBefore, !originalRelays.isEmpty, let mixed = try? JSONSerialization.data(withJSONObject: mixedRelays) {
+            await phoneOne.simulator.stop(); await phoneTwo.simulator.stop()
             try? mixed.write(to: relaysURL)
             manager = await restart()
+            let mixedSeen = await startAndCountBoth(on: mixedRelays)
             await phoneOne.simulator.stop(); await phoneTwo.simulator.stop()
-            await phoneOne.simulator.start(); await phoneTwo.simulator.start()
-            let mixedSeen = await transportEventually(15, { countsNow().isSuperset(of: [one.pairing, two.pairing]) })
             try? relaysBefore.write(to: relaysURL)
             manager = await restart()
-            await phoneOne.simulator.stop(); await phoneTwo.simulator.stop()
-            await phoneOne.simulator.start(); await phoneTwo.simulator.start()
-            let back = await transportEventually(15, { countsNow().isSuperset(of: [one.pairing, two.pairing]) })
+            let back = await startAndCountBoth(on: originalRelays)
             log.check("RG18f a saved list with a refused address before the valid one: sessions through the valid relay are seen as through a saved relay (the endpoint index is the relay set's own)",
                       mixedSeen && back, "mixed \(mixedSeen) back \(back)")
         } else { log.check("RG18f provenance fixture", false) }
@@ -404,9 +427,7 @@ extension PhoneManagerLab {
         try? FileManager.default.removeItem(at: PhoneLinkConfirmations.url(dataRoot))
         manager = await restart()
         let legacyAnswer = checked(["pairing": one.pairing, "keep_a_way": true])["code"] as? String ?? "-"
-        await phoneOne.simulator.start()
-        await phoneTwo.simulator.start()
-        let reconfirmed = await transportEventually(15, { confirmed().isSuperset(of: [one.pairing, two.pairing]) })
+        let reconfirmed = await startAndCountBoth(on: originalRelays)
         log.check("RG18e another valid key saved before the restart → last_way (the phones are not confirmed for it); a legacy installation (no record) → last_way until each phone completes a session",
                   underOther.count == 2 && otherKeyAnswer == "last_way" && legacyAnswer == "last_way" && reconfirmed && count() == 2,
                   "\(otherKeyAnswer) \(legacyAnswer) \(confirmed())")
