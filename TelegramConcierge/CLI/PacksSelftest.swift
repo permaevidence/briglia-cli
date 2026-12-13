@@ -410,6 +410,8 @@ enum PacksSelftestOps {
             m5bOp(o, pack ?? "")
         case "user-env-rebuild":
             userEnvRebuild(table)
+        case "user-env-auto-rebuild":
+            print("RESULT \(PythonUserEnv.rebuild(table: table))")
         case "user-env-create":
             // M2b: the user's Python environment made in a child (crash seams).
             userEnvCreate(table)

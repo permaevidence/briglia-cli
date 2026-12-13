@@ -57,6 +57,9 @@ struct HostContractSelftest: AsyncParsableCommand {
         if let group {
             let log = HostCheckLog()
             await Self.runGroup(group, log)
+            if log.passed == 0 && log.failures == 0 {
+                log.check("\(group) ran no host contract checks", false)
+            }
             print(log.failures == 0 ? "All \(log.passed) host contract checks passed (\(group))"
                                     : "\(log.failures) of \(log.passed + log.failures) host contract checks FAILED (\(group))")
             throw ExitCode(log.failures == 0 ? 0 : 1)

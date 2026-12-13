@@ -70,7 +70,7 @@ enum PythonRuntime {
             for n in names {
                 let candidate = d + "/" + n
                 guard FileManager.default.isExecutableFile(atPath: candidate),
-                      let p = PackCLT.resolved(candidate) else { continue }
+                      let p = PackCLT.pythonForProbe(candidate) else { continue }
                 let real = URL(fileURLWithPath: p).resolvingSymlinksInPath().path
                 if real.hasPrefix(root + "/") { continue }
                 if seen.insert(real).inserted { out.append(p) }

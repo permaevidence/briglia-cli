@@ -1037,6 +1037,16 @@ def selftest(group):
         return r.returncode, r.stdout + r.stderr
 
 
+def judge_attempts(run, witness, pre):
+    """Retry setup failures once. Exhausting both attempts is a miss."""
+    for _ in range(2):
+        rc, out = run()
+        verdict = break_matcher.judge(out, rc, witness, pre)
+        if verdict != "inconclusive":
+            break
+    return verdict in ("assertion", "precondition"), verdict, out
+
+
 def apply(path, pairs):
     text = path.read_text()
     for old, new in pairs:
@@ -1078,13 +1088,8 @@ def main():
                     print(f"✖ {mid} {label}: mutated tree does not compile (break not meaningful)\n{out[-800:]}")
                     missed.append(mid)
                     continue
-                verdict = "inconclusive"
-                for _ in range(2):
-                    rc, out = selftest(group)
-                    verdict = break_matcher.judge(out, rc, witness, pre)
-                    if verdict != "inconclusive":
-                        break
-                if verdict in ("assertion", "precondition"):
+                detected, verdict, out = judge_attempts(lambda: selftest(group), witness, pre)
+                if detected:
                     caught += 1
                     line = next((l for l in out.splitlines() if l.startswith(f"✖ {witness} ")), "")
                     print(f"✔ {mid} caught by {witness} ({verdict}): {label} — {line[:120]}", flush=True)

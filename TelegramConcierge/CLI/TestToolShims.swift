@@ -16,6 +16,9 @@ import Foundation
 /// and, at exit, fails (status 3) if anything tried to install, upgrade or
 /// link, or if the log cannot be read.
 enum TestToolShims {
+    /// Only the isolated development probes accept a shell stand-in.
+    static let pythonHeader = "#!/bin/sh\n# briglia-test-python\n"
+
     /// Existing fixtures which need a real interpreter or git run the
     /// selected tool directly on macOS, never the Apple dispatcher.
     static func fixtureTool(_ name: String, linux: String) -> String {

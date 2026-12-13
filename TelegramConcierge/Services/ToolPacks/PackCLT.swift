@@ -88,32 +88,112 @@ enum PackCLT {
         #endif
     }
 
-    static func find(_ name: String, on path: String) -> String? {
-        for dir in path.split(separator: ":") where dir.hasPrefix("/") {
-            let candidate = "\(dir)/\(name)"
+    /// A passive probe cannot establish where a shell wrapper will forward
+    /// its arguments. Only probe native or universal binaries on macOS.
+    static func pythonForProbe(_ candidate: String) -> String? {
+        guard let tool = resolved(candidate) else { return nil }
+        #if os(macOS)
+        guard let file = FileHandle(forReadingAtPath: tool) else { return nil }
+        defer { try? file.close() }
+        guard let head = try? file.read(upToCount: 128), head.count >= 4 else { return nil }
+        if RuntimeSeams.env("BRIGLIA_PYTHON_TEST_BASE_DIRS") != nil,
+           head.starts(with: TestToolShims.pythonHeader.utf8) { return tool }
+        switch head.prefix(4).reduce(UInt32(0), { ($0 << 8) | UInt32($1) }) {
+        case 0xcffaedfe, 0xfeedfacf, 0xcafebabe, 0xcafebabf, 0xbebafeca, 0xbfbafeca: break
+        default: return nil
+        }
+        #endif
+        return tool
+    }
+
+    static func find(_ name: String, on path: String, cwd: URL? = nil) -> String? {
+        for dir in path.split(separator: ":", omittingEmptySubsequences: false) {
+            let candidate: String
+            if dir.hasPrefix("/") { candidate = "\(dir)/\(name)" }
+            else if let cwd { candidate = cwd.appendingPathComponent(String(dir)).appendingPathComponent(name).path }
+            else { continue }
             if FileManager.default.isExecutableFile(atPath: candidate),
                let tool = resolved(candidate), !PackLaunchers.isLineScript(tool) { return tool }
         }
         return nil
     }
 
+    #if os(macOS)
+    /// Pip runs its own subprocesses (e.g. git for a recorded VCS source).
+    /// Shadow only lookups that would hit a shim. Keep earlier user tools
+    /// and do not depend on launcher sync having succeeded for every name.
+    static func workerPath(_ path: String, front: URL) throws -> String {
+        // A build can change directories. A relative entry cannot prove
+        // that a later system shim will stay shadowed.
+        let dirs = path.split(separator: ":").filter { $0.hasPrefix("/") }
+        for name in placeholderNames + ["python", "pip"] {
+            guard let first = dirs.lazy.map({ "\($0)/\(name)" }).first(where: { candidate in
+                var st = stat()
+                return stat(candidate, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG && access(candidate, X_OK) == 0
+            }) else { continue }
+            let target = resolved(first)
+            if target == first { continue }
+            let script: String
+            if let target {
+                script = "#!/bin/sh\nexec \(PackLaunchers.shQuote(target)) \"$@\"\n"
+            } else {
+                script = PackLaunchers.lineScript(header: PackLaunchers.placeholderHeader, line: PackLaunchers.placeholderLine(name))
+            }
+            let file = front.appendingPathComponent(name)
+            try Data(script.utf8).write(to: file)
+            guard chmod(file.path, 0o700) == 0, access(file.path, X_OK) == 0 else {
+                throw PackStoreError("could not protect the worker's \(name) lookup")
+            }
+        }
+        return front.path + ":" + path
+    }
+
+    /// Empty for a binary. An unreadable or ambiguous interpreter line
+    /// cannot safely be left to the kernel for a second, unchecked lookup.
+    private static func interpreter(_ tool: String) -> [String]? {
+        guard access(tool, X_OK) == 0, let file = FileHandle(forReadingAtPath: tool) else { return nil }
+        defer { try? file.close() }
+        guard let head = try? file.read(upToCount: 4096) else { return nil }
+        guard head.starts(with: "#!".utf8) else { return [] }
+        guard let end = head.firstIndex(of: 10),
+              let line = String(data: head[2..<end], encoding: .utf8), !line.contains("\0") else { return nil }
+        var words = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+        guard let exe = words.first, exe.hasPrefix("/") else { return nil }
+        // env -S in a shebang splits simple words. Leave no second split
+        // (quotes, escapes or variable substitutions) for env to perform.
+        if PackStore.realPath(exe) == "/usr/bin/env", words.dropFirst().first == "-S" {
+            guard !line.contains(where: { "'\"\\$".contains($0) }) else { return nil }
+            words.remove(at: 1)
+        }
+        return words
+    }
+    #endif
+
     /// Detached jobs and configured MCP servers can delegate a lookup to
-    /// env. Resolve the command before handing it to the child, using the
-    /// child's PATH. Shell source and arbitrary program arguments stay opaque.
+    /// env or a script interpreter. Pin each dispatch using the child's
+    /// PATH and cwd. Shell source and arbitrary program arguments stay opaque.
     static func launch(_ argv: [String], environment: [String: String] = ProcessInfo.processInfo.environment,
                        cwd: URL? = nil) -> [String]? {
         #if os(macOS)
         var result = argv
+        let directory = cwd ?? URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
         let systemPath = "/usr/bin:/bin"
         var path = environment["PATH"] ?? systemPath
         var i = 0
+        var scripts = 0
         while i < result.count {
             let command = result[i]
             let tool = command.contains("/")
-                ? resolved(URL(fileURLWithPath: command, relativeTo: cwd).path)
-                : find(command, on: path)
-            guard let tool else { return nil }
+                ? resolved(URL(fileURLWithPath: command, relativeTo: directory).path)
+                : find(command, on: path, cwd: directory)
+            guard let tool, let words = interpreter(tool) else { return nil }
             result[i] = tool
+            if !words.isEmpty {
+                scripts += 1
+                guard scripts <= 8 else { return nil }
+                result.insert(contentsOf: words, at: i)
+                continue
+            }
             guard PackStore.realPath(tool) == "/usr/bin/env" else { break }
             i += 1
             while i < result.count {

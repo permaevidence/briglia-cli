@@ -993,7 +993,19 @@ enum PythonUserEnv {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: argv[0])
         p.arguments = Array(argv.dropFirst())
+        #if os(macOS)
+        let front = log.deletingLastPathComponent().appendingPathComponent(".tools-\(UUID().uuidString)")
+        guard !front.path.contains(":"), mkdir(front.path, 0o700) == 0 else {
+            return RunResult(ok: false, tail: "could not prepare the Python worker's PATH")
+        }
+        defer { try? FileManager.default.removeItem(at: front) }
+        var worker = env
+        do { worker["PATH"] = try PackCLT.workerPath(env["PATH"] ?? "/usr/bin:/bin", front: front) }
+        catch { return RunResult(ok: false, tail: "\(error)") }
+        p.environment = worker
+        #else
         p.environment = env
+        #endif
         p.standardInput = FileHandle.nullDevice
         p.standardOutput = fh
         p.standardError = fh

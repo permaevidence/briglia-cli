@@ -78,10 +78,11 @@ enum PackRun {
         }
         // M2b: an activated project venv wins over Briglia's python3/pip
         // (VIRTUAL_ENV is the user's; it is never set or replaced here).
-        if inv.pack == PythonPack.id, PythonUserEnv.aliases.contains(inv.command), let prog = PythonUserEnv.activatedVenvProgram(inv.command) {
-            var cargs: [UnsafeMutablePointer<CChar>?] = (prog + inv.args).map { strdup($0) }
+        if inv.pack == PythonPack.id, PythonUserEnv.aliases.contains(inv.command),
+           let prog = PythonUserEnv.activatedVenvProgram(inv.command), let launch = PackCLT.launch(prog + inv.args) {
+            var cargs: [UnsafeMutablePointer<CChar>?] = launch.map { strdup($0) }
             cargs.append(nil)
-            execv(prog[0], cargs)
+            execv(launch[0], cargs)
         }
         let table = PackPinTable.compiled
         // LibreOffice (plan §32.6): never an exec; the pack on Linux, the
@@ -222,10 +223,10 @@ enum PackRun {
         for d in path.split(separator: ":").map(String.init) where !d.isEmpty && !own.contains(d) {
             let candidate = d + "/" + inv.command
             guard access(candidate, X_OK) == 0, let f = PackCLT.resolved(candidate),
-                  PackLaunchers.header(of: f) == nil else { continue }
-            var cargs: [UnsafeMutablePointer<CChar>?] = ([f] + inv.args).map { strdup($0) }
+                  PackLaunchers.header(of: f) == nil, let launch = PackCLT.launch([f] + inv.args) else { continue }
+            var cargs: [UnsafeMutablePointer<CChar>?] = launch.map { strdup($0) }
             cargs.append(nil)
-            execv(f, cargs)
+            execv(launch[0], cargs)
         }
     }
 

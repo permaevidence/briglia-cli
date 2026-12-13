@@ -17,7 +17,7 @@ extension RuntimeHarness {
     func fakePython(_ url: URL, version: String, venvMarker: URL? = nil, real: String?) throws {
         let venv = venvMarker.map { "[ -e '\($0.path)' ] || exit 3; " } ?? ""
         let rest = real.map { "exec '\($0)' \"$@\"" } ?? "exit 1"
-        try "#!/bin/sh\ncase \"$*\" in *briglia-base-probe*) echo \(version); \(venv)echo venv; exit 0;; esac\n\(rest)\n"
+        try "\(TestToolShims.pythonHeader)case \"$*\" in *briglia-base-probe*) echo \(version); \(venv)echo venv; exit 0;; esac\n\(rest)\n"
             .write(to: url, atomically: true, encoding: .utf8)
         chmod(url.path, 0o755)
     }

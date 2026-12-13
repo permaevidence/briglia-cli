@@ -196,11 +196,11 @@ extension RuntimeHarness {
         // first working one scanned (a Homebrew python@3.X has only
         // versioned names; a broken python3 first on PATH must not blind it).
         let broken = scratch.appendingPathComponent("hb-broken-\(UUID().uuidString.prefix(6))")
-        try "#!/bin/sh\nexit 1\n".write(to: broken, atomically: true, encoding: .utf8)
+        try "\(TestToolShims.pythonHeader)exit 1\n".write(to: broken, atomically: true, encoding: .utf8)
         chmod(broken.path, 0o755)
         let versionedDir = try freshDir("hb-versioned")
         let versioned = versionedDir.appendingPathComponent("python3.\(maxMinor)")
-        try "#!/bin/sh\necho 3\n".write(to: versioned, atomically: true, encoding: .utf8)
+        try "\(TestToolShims.pythonHeader)echo 3\n".write(to: versioned, atomically: true, encoding: .utf8)
         chmod(versioned.path, 0o755)
         check("tools check: a broken python3 first → the versioned python3.\(maxMinor) runs it",
               T.firstWorkingPython([broken.path, versioned.path], works: T.runsPython3) == versioned.path)

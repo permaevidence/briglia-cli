@@ -954,9 +954,8 @@ actor MCPRegistry {
         return env
     }
 
-    /// If `command` is bare (no slash), try to resolve via the augmented
-    /// PATH. Returns the config with the absolute path filled in so MCPClient
-    /// doesn't need to do its own lookup. Falls through untouched on miss.
+    /// Resolve managed Node here. On macOS MCPClient resolves other commands
+    /// once the child's PATH (including entry overrides) and cwd are known.
     static func resolveExecutable(config: MCPServerConfig) -> MCPServerConfig {
         // The managed Playwright entry's bare `node` resolves ONLY to the
         // Node Briglia selected (security plan v24 §7.9.3), never PATH;
@@ -968,6 +967,9 @@ actor MCPRegistry {
                                    environment: config.environment, disabled: config.disabled,
                                    secretRefs: config.secretRefs, description: config.description, managed: config.managed)
         }
+        #if os(macOS)
+        return config
+        #else
         if config.command.contains("/") { return config }
         let env = baseEnvironment()
         let path = env["PATH"] ?? ""
@@ -987,6 +989,7 @@ actor MCPRegistry {
             }
         }
         return config
+        #endif
     }
 
     // MARK: - Name routing

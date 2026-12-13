@@ -116,16 +116,14 @@ actor MCPClient {
         let proc = Process()
 
         // MCP servers are usually run via `npx` or `uvx`, so we need to locate
-        // the executable through PATH. MCPRegistry resolves this up-front and
-        // passes the absolute path. The server runs detached from
+        // the executable through PATH. The server runs detached from
         // the controlling terminal (setsid trampoline): a startup command
         // that hits a /dev/tty prompt (sudo) fails fast instead of writing
         // `Password:` into Briglia's terminal.
         let cwd = AssistantProfile.isExtra && isManagedEntry
             ? StoragePaths.dataRoot : FileManager.default.homeDirectoryForCurrentUser
         #if os(macOS)
-        // A miss in the registry must not fall through to env and end up
-        // running the very shim that the PATH scan skipped.
+        // Resolve here so relative PATH entries use the server's cwd.
         guard let argv = PackCLT.launch([executable] + arguments, environment: environment, cwd: cwd) else {
             throw MCPClientError.spawnFailed("\(executable) is not installed")
         }

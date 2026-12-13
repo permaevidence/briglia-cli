@@ -235,7 +235,7 @@ enum ToolchainService {
     static func firstWorkingPython(_ candidates: [String], works: (String) -> Bool) -> String? {
         var tried = Set<String>()
         for candidate in candidates where FileManager.default.isExecutableFile(atPath: candidate) {
-            guard let c = PackCLT.resolved(candidate), tried.insert(c).inserted,
+            guard let c = PackCLT.pythonForProbe(candidate), tried.insert(c).inserted,
                   PackLaunchers.header(of: c) == nil, !PackLaunchers.isLegacyPythonWrapper(c) else { continue }
             if works(c) { return c }
         }

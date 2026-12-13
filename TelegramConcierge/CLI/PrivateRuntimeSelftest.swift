@@ -1215,7 +1215,7 @@ final class RuntimeHarness {
               && r4rec?.extra?["baseVersion"] == found.version && r4rec?.extra?["treeSHA256"]?.count == 64, "\(r4a) \(String(describing: r4rec?.extra))")
         // Same path, other interpreter → refused at use and in status.
         let other = baseDir.appendingPathComponent("other-python")
-        try "#!/bin/sh\nexec '\(found.path)' \"$@\"\n".write(to: other, atomically: true, encoding: .utf8)
+        try "\(TestToolShims.pythonHeader)exec '\(found.path)' \"$@\"\n".write(to: other, atomically: true, encoding: .utf8)
         chmod(other.path, 0o755)
         try fm.removeItem(at: baseLink)
         try fm.createSymbolicLink(atPath: baseLink.path, withDestinationPath: other.path)
@@ -1226,7 +1226,7 @@ final class RuntimeHarness {
         _ = await PythonRuntime.converge(trigger: .install)
         let r4dirB = receipt(.python)?.verified
         let minor = found.version.split(separator: ".")[1]
-        try "#!/bin/sh\ncase \"$*\" in *briglia-base-probe*) echo 3.\(minor).99; echo venv; exit 0;; esac\nexec '\(found.path)' \"$@\"\n".write(to: other, atomically: true, encoding: .utf8)
+        try "\(TestToolShims.pythonHeader)case \"$*\" in *briglia-base-probe*) echo 3.\(minor).99; echo venv; exit 0;; esac\nexec '\(found.path)' \"$@\"\n".write(to: other, atomically: true, encoding: .utf8)
         // An atomic write replaces the file: corelibs Foundation (Linux) does
         // not carry the old mode over, so the wrapper must be made executable
         // again or the base would simply vanish from the candidate list.

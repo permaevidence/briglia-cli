@@ -18,6 +18,9 @@ extension PacksHarness {
         runM2bUnits()
         runM2bLaunchers()
         runM2bRebuild()
+        #if os(macOS)
+        runM2bGitRebuild()
+        #endif
         runM2bSystemPython()
         runM2bChanges()
         runM2bLate()
@@ -388,6 +391,46 @@ extension PacksHarness {
             }
         }
     }
+
+    #if os(macOS)
+    func runM2bGitRebuild() {
+        run("m2b python env rebuild git") {
+            try withServer { s in
+                let fx = try pythonPin(server: s)
+                use([fx.pin])
+                _ = try install(PythonPack.id)
+                let py = try launcher(PythonPack.id, "python3")
+                _ = try runTool(py, ["hi"])
+                let child = group.appendingPathComponent("briglia")
+                guard let old = withDataRoot(child, { PythonUserEnv.current() }) else { throw PackStoreError("no old env") }
+                try distInfo(old.dir, "demo", "1.0", direct: #"{"url":"file:///fixture/repo","vcs_info":{"vcs":"git","commit_id":"abc123"}}"#)
+                var next = try pythonPin(server: s)
+                next.pin.version = "3.14.11"
+                use([next.pin])
+                _ = try install(PythonPack.id)
+                let base = try XCTUnwrapGen(PythonPack.readySelection(table))
+
+                let bin = group.appendingPathComponent("apple")
+                let git = bin.appendingPathComponent("git")
+                let ran = group.appendingPathComponent("shim-ran")
+                try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+                try Data("#!/bin/sh\necho ran > \(RuntimeFS.shellQuote(ran.path))\n".utf8).write(to: git)
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: git.path)
+                let result = try runChild(["--op", "user-env-auto-rebuild"], env: [
+                    "PATH": bin.path + ":/usr/bin:/bin", "BRIGLIA_PACK_TEST_CLT_BIN": bin.path,
+                    "DEVELOPER_DIR": group.appendingPathComponent("absent").path
+                ])
+                let lookups = try String(contentsOf: group.appendingPathComponent("git-lookup"), encoding: .utf8)
+                let state = withDataRoot(child) { PythonUserEnv.loadState() }
+                let kept = withDataRoot(child) { PythonUserEnv.current()?.id == old.id && PythonUserEnv.ids() == [old.id] }
+                check("TV99", "automatic rebuild refuses bare git without developer tools and retains the old environment",
+                      result.status == 0 && result.out.contains("keptOld") && kept && state?.base == base
+                      && state?.failed == ["demo @ git+file:///fixture/repo@abc123"]
+                      && lookups == "127\n127\n" && RuntimeFS.kind(ran.path) == .absent, result.out + lookups)
+            }
+        }
+    }
+    #endif
 
     func runM2bRebuild() {
         run("m2b python env rebuild") {

@@ -95,6 +95,15 @@ extension PacksHarness {
         # Like pip: PIP_REQUIREMENT adds the requirements of that file (M2b round 14).
         [ -n "${PIP_REQUIREMENT-}" ] && reqs="$reqs $(grep -v '^#' "$PIP_REQUIREMENT" | tr '\n' ' ')"
         echo "pip-ran prefix=$here timeout=${PIP_DEFAULT_TIMEOUT-} check=${PIP_DISABLE_PIP_VERSION_CHECK-}"
+        # TV99: a recorded Git source. Even a broken PATH must never
+        # let this fixture invoke anything outside its private root.
+        case "$reqs" in *git+file:///fixture/repo@abc123*)
+          case "$(command -v git)" in "$XDG_DATA_HOME"/*) ;; *) exit 98;; esac
+          git --version
+          rc=$?
+          echo "$rc" >> "$XDG_DATA_HOME/git-lookup"
+          exit "$rc" ;;
+        esac
         for r in $reqs; do case "$r" in nowheel*|*==0.0) echo "ERROR: No matching distribution found for $r" >&2; exit 1;; esac; done
         at=""; last=""
         for r in $reqs; do
