@@ -122,27 +122,73 @@ extension PacksHarness {
                 _ = waitFor(5) { kill(child, 0) != 0 }
                 let rec2 = recoverNow("wd")
                 check("TB87", "recovery: once the group is gone the next recovery cleans", rec2?.kind == .clean && attemptLeftovers("wd").isEmpty, "\(String(describing: rec2))")
-                // Leader present at entry, exits on SIGTERM leaving a child: no SIGKILL (r7-1).
-                let lateFile = group.appendingPathComponent("late").path
-                var wt = try sleeperPin("wt", server: s, script: "#!/bin/sh\nexec 2>/dev/null >/dev/null\ntrap 'sleep 300 & echo $! > \"$2\"; exit 0' TERM\ntouch \"$1/started\"\nwhile :; do sleep 1; done\n")
-                wt.selfTest = PackSelfTestSpec(timeoutSeconds: 120, steps: [.init(argv: ["bin/wt", "{scratch}", lateFile])])
-                use([wt])
-                let (p2, out2) = try startInstallChild("wt")
-                _ = waitFor(30) { scratchOf("wt").map { RuntimeFS.kind($0.appendingPathComponent("started").path) != .absent } ?? false }
-                if let sup = attempt("wt")?.supervisor { kill(sup.pid, SIGKILL) }
-                _ = childResult(p2, out2)
-                let rec3 = recoverNow("wt")
-                let late = (try? String(contentsOfFile: lateFile, encoding: .utf8))
-                    .flatMap { Int32($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? -1
-                var t = false
-                if case .survivors(let l)? = rec3?.kind { t = l.contains { $0.pid == late } }
-                check("TB88", "recovery: a leader that exits after SIGTERM leaving a child → survivors_unconfirmed, no SIGKILL",
-                      t && kill(late, 0) == 0, "\(String(describing: rec3)) late=\(late)")
-                if late > 0 { kill(late, SIGKILL) }
-                _ = waitFor(5) { recoverNow("wt")?.kind == .clean }
+                try runLeaderExitRecovery()
                 try runPgidReuse()
             }
         }
+    }
+
+    /// TB88 (r7-1). Own and reap the leader ourselves so the second leader
+    /// check does not depend on a container's init reaping an orphan.
+    private func runLeaderExitRecovery() throws {
+        let label = "recovery: a leader that exits after SIGTERM leaving a child → survivors_unconfirmed, no SIGKILL"
+        let pin = PackPinRef(pack: "wt", version: "1.0", digest: String(repeating: "b", count: 64))
+        guard case .acquired(let lock) = PackInstallLock.acquire(pin, timeout: 2) else { throw PackStoreError("lock") }
+        defer { lock.release() }
+        _ = try PackStore.allocateGeneration(lock, attemptId: "wt")
+
+        // The child's read sees EOF only when we close the sole writer.
+        // Publish readiness from the child after it has opened the FIFO
+        // and installed its signal dispositions, before recovery sends TERM.
+        let fifo = group.appendingPathComponent("wt-release").path
+        let ready = group.appendingPathComponent("wt-ready").path
+        guard mkfifo(fifo, 0o600) == 0 else { throw PackStoreError("TB88 mkfifo") }
+        defer { unlink(fifo); unlink(ready) }
+        let gate = open(fifo, O_RDWR | O_NONBLOCK | O_CLOEXEC)
+        guard gate >= 0 else { throw PackStoreError("TB88 open FIFO") }
+        let script = """
+        exec >/dev/null 2>&1
+        trap 'exit 0' TERM
+        /bin/sh -c 'trap "" TERM HUP; echo "$$" > "$1"; read -r release' child "$2" < "$1" &
+        wait "$!"
+        exit 1
+        """
+        guard let leader = PacksRun.spawnGroup(["/bin/sh", "-c", script, "leader", fifo, ready]) else {
+            close(gate)
+            throw PackStoreError("TB88 spawn")
+        }
+        let exitedOnTerm = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            var status: Int32 = 0
+            var result: Int32
+            repeat { result = waitpid(leader, &status, 0) } while result == -1 && errno == EINTR
+            if result == leader && status == 0 { exitedOnTerm.signal() }
+        }
+        defer {
+            close(gate)
+            if waitFor(5, { PackProcessTable.groupGone(leader) == true }) { _ = PackRecovery.recover(lock) }
+        }
+        var child: PackProcessInfo?
+        let started = waitFor(30) {
+            guard let raw = try? String(contentsOfFile: ready, encoding: .utf8),
+                  let pid = Int32(raw.trimmingCharacters(in: .whitespacesAndNewlines)) else { return false }
+            child = PackProcessTable.liveMembers(of: leader)?.first { $0.pid == pid && $0.ppid == leader }
+            return child != nil
+        }
+        guard started, let child, let start = RuntimeProcessIdentity.startTime(pid: leader), getpgid(leader) == leader else {
+            check("TB88", label, false, "leader \(leader) and its live child were not ready in the same group")
+            return
+        }
+        try PackSupervisorRecords.appendWorker(lock, .init(pgid: leader, leaderPid: leader, leaderStart: start, step: "selftest-0"))
+        let rec = PackRecovery.recover(lock)
+        let exited = exitedOnTerm.wait(timeout: .now() + 1) == .success
+        func sameChild(_ p: PackProcessInfo) -> Bool { p.pid == child.pid && p.start == child.start && p.pgid == leader }
+        var reported = false
+        if case .survivors(let list) = rec.kind { reported = list.contains(where: sameChild) }
+        let alive = PackProcessTable.liveMembers(of: leader)?.contains(where: sameChild) == true
+        check("TB88", label, exited && reported && rec.report?.cause == .survivors_unconfirmed
+              && rec.killedGroups.isEmpty && alive && kill(child.pid, 0) == 0,
+              "\(rec) leader=\(leader) exitedOnTerm=\(exited) child=\(child.pid) alive=\(alive)")
     }
 
     /// The recorded group's number now belongs to an unrelated group whose
