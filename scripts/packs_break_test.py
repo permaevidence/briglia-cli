@@ -646,10 +646,10 @@ MUTATIONS = [
        '        if doctor.contains("pandoc") { logical.append("pandoc") }')]),
     # P413 removed with its target: the M4 merge replaced firstUseExclusions by the skills' requires: scopes
     # (first-use rows are covered by __skills-requires-selftest SR72–SR75 and planted bugs P545/P548).
-    ("P414", "a recorded refusal is not reported (a new request is made)", "TO15", "m5b engine decisions", OEN,
+    ("P414", "a recorded refusal is reported as an install in progress", "TO15", "m5b engine decisions", OEN,
      [('        case .failed(let rep, let retryAfter, let error):',
        '        case .failed(let rep, let retryAfter, let error):\n'
-       '            if rep?.step == .refused { _ = post(reason); return OfficeFailure(error: "engine_installing") }')]),
+       '            if rep?.step == .refused { return OfficeFailure(error: "engine_installing") }')]),
     ("P415", "an unanswered install request is reported as installing", "TO16", "m5b engine decisions", OEN,
      [('        case .noAssistant:\n            return OfficeFailure(error: "assistant_not_running",',
        '        case .noAssistant:\n            return OfficeFailure(error: "engine_installing",')]),
