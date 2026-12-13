@@ -188,6 +188,10 @@ enum LSPLanguages {
     /// expectations are consistent across tools.
     static func locateExecutable(_ name: String) -> String? {
         let candidatePaths = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+        #if os(macOS)
+        let path = candidatePaths + [ProcessInfo.processInfo.environment["PATH"] ?? ""]
+        return PackCLT.find(name, on: path.joined(separator: ":"))
+        #else
         for dir in candidatePaths {
             let p = "\(dir)/\(name)"
             if FileManager.default.isExecutableFile(atPath: p) { return p }
@@ -213,5 +217,6 @@ enum LSPLanguages {
             return path
         }
         return nil
+        #endif
     }
 }

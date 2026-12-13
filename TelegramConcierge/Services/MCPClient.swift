@@ -117,15 +117,25 @@ actor MCPClient {
 
         // MCP servers are usually run via `npx` or `uvx`, so we need to locate
         // the executable through PATH. MCPRegistry resolves this up-front and
-        // passes the absolute path; if it's still bare, let the shell do the
-        // lookup via /usr/bin/env. Either way the server runs detached from
+        // passes the absolute path. The server runs detached from
         // the controlling terminal (setsid trampoline): a startup command
         // that hits a /dev/tty prompt (sudo) fails fast instead of writing
         // `Password:` into Briglia's terminal.
+        let cwd = AssistantProfile.isExtra && isManagedEntry
+            ? StoragePaths.dataRoot : FileManager.default.homeDirectoryForCurrentUser
+        #if os(macOS)
+        // A miss in the registry must not fall through to env and end up
+        // running the very shim that the PATH scan skipped.
+        guard let argv = PackCLT.launch([executable] + arguments, environment: environment, cwd: cwd) else {
+            throw MCPClientError.spawnFailed("\(executable) is not installed")
+        }
+        let resolved = (executable: argv[0], arguments: Array(argv.dropFirst()))
+        #else
         let resolved: (executable: String, arguments: [String]) =
             executable.hasPrefix("/")
                 ? (executable, arguments)
                 : ("/usr/bin/env", [executable] + arguments)
+        #endif
         let invocation = BashTools.detachedInvocation(
             executable: resolved.executable, arguments: resolved.arguments)
         proc.executableURL = URL(fileURLWithPath: invocation.executable)
@@ -135,9 +145,7 @@ actor MCPClient {
         // macOS GUI apps launch with cwd=/. MCP servers that create files
         // relative to cwd (e.g. Playwright creating .playwright-mcp/) would
         // fail with ENOENT trying to write to /. Set a sane working directory.
-        proc.currentDirectoryURL = AssistantProfile.isExtra && isManagedEntry
-            ? StoragePaths.dataRoot
-            : FileManager.default.homeDirectoryForCurrentUser
+        proc.currentDirectoryURL = cwd
 
         let stdin = Pipe()
         let stdout = Pipe()

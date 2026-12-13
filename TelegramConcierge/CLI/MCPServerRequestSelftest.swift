@@ -169,8 +169,7 @@ struct MCPServerRequestSelftest: AsyncParsableCommand {
     }
 
     static var pythonPath: String {
-        ["/usr/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/bin/python3"]
-            .first { FileManager.default.isExecutableFile(atPath: $0) } ?? "python3"
+        TestToolShims.python
     }
 
     static func decode(_ text: String) -> [String: Any]? {

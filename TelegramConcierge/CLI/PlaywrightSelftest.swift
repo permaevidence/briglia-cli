@@ -150,8 +150,7 @@ struct PlaywrightSelftest: AsyncParsableCommand {
 
     static func makeFixtures(root: URL) throws -> Fixtures {
         let fm = FileManager.default
-        let python = ["/usr/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/bin/python3"]
-            .first { fm.isExecutableFile(atPath: $0) } ?? "python3"
+        let python = TestToolShims.python
         let nodeDir = root.appendingPathComponent("fake-node", isDirectory: true)
         try fm.createDirectory(at: nodeDir, withIntermediateDirectories: true)
         func executable(_ url: URL, _ content: String) throws {

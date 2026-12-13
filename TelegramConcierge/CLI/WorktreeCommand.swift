@@ -27,7 +27,15 @@ struct WorktreeCommand: ParsableCommand {
     struct GitResult { var ok: Bool; var out: String; var detail: String }
 
     static func git(_ args: [String], in dir: String, timeout: Int = 120) -> GitResult {
+        #if os(macOS)
+        let path = BashTools.augmentedPath(ProcessInfo.processInfo.environment["PATH"])
+        guard let git = PackCLT.find("git", on: path) else {
+            return GitResult(ok: false, out: "", detail: "git is not installed")
+        }
+        let r = ProcessRunner.runBlockingProcess(executable: git, args: ["-C", dir] + args, timeoutSeconds: timeout)
+        #else
         let r = ProcessRunner.runBlockingProcess(executable: "/usr/bin/env", args: ["git", "-C", dir] + args, timeoutSeconds: timeout)
+        #endif
         if let out = r.stdout { return GitResult(ok: true, out: out.trimmingCharacters(in: .whitespacesAndNewlines), detail: "") }
         return GitResult(ok: false, out: "", detail: r.failureDetail ?? "git failed")
     }

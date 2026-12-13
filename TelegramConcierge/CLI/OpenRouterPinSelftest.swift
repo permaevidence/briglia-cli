@@ -877,10 +877,13 @@ final class ORPinSuite {
         Thread.sleep(forTimeInterval: 1.0)
         let lockPath = StoragePaths.configRoot.appendingPathComponent("secrets.lock").path
         let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        proc.executableURL = URL(fileURLWithPath: TestToolShims.fixtureTool("python3", linux: "/usr/bin/python3"))
         proc.arguments = ["-c", "import fcntl,sys,time; f=open(sys.argv[1],'a'); fcntl.flock(f, fcntl.LOCK_EX); print('L', flush=True); time.sleep(2)", lockPath]
         let out = Pipe(); proc.standardOutput = out
-        try? proc.run()
+        do { try proc.run() } catch {
+            check("U19 lock holder could not start", false, "\(error)")
+            return
+        }
         _ = out.fileHandleForReading.availableData  // wait for "L"
         t = Date()
         let crossBusy = (try? KeychainHelper.tryTransaction { $0["x"] = "y" }) ?? .wrote

@@ -205,17 +205,14 @@ extension RuntimeHarness {
         check("tools check: a broken python3 first → the versioned python3.\(maxMinor) runs it",
               T.firstWorkingPython([broken.path, versioned.path], works: T.runsPython3) == versioned.path)
         check("tools check: no working Python 3 at all → none", T.firstWorkingPython([broken.path, "/nonexistent/python3"], works: T.runsPython3) == nil)
-        let localPython = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".local/bin/python3")
-        try fm.createDirectory(at: localPython.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try "#!/bin/sh\nexit 1\n".write(to: localPython, atomically: true, encoding: .utf8)
-        chmod(localPython.path, 0o755)
-        setenv("BRIGLIA_PYTHON_TEST_BASE_DIRS", versionedDir.path, 1)
+        let brokenDir = try freshDir("hb-broken-first")
+        try fm.copyItem(at: broken, to: brokenDir.appendingPathComponent("python3"))
+        setenv("BRIGLIA_PYTHON_TEST_BASE_DIRS", brokenDir.path + ":" + versionedDir.path, 1)
         let p1 = T.python3Path()
         check("tools check (python3Path): a broken python3 first on PATH → the scanned python3.\(maxMinor)", p1 == versioned.path, p1 ?? "nil")
         setenv("BRIGLIA_PYTHON_TEST_BASE_DIRS", try freshDir("hb-empty").path, 1)
         let p2 = T.python3Path()
         check("tools check (python3Path): no working Python 3 anywhere → none (the menu then plans the bootstrap)", p2 == nil, p2 ?? "nil")
-        try? fm.removeItem(at: localPython)
 
         // The setup wizard's bootstrap offer.
         let W = SetupWizard.self

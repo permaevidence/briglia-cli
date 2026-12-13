@@ -73,8 +73,7 @@ struct MCPLifecycleSelftest: AsyncParsableCommand {
             print("✖ cannot resolve own executable path"); throw ExitCode(1)
         }
         let fm = FileManager.default
-        let python = ["/usr/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/bin/python3"]
-            .first { fm.isExecutableFile(atPath: $0) } ?? "python3"
+        let python = TestToolShims.python
 
         // MARK: 1. Startup sweep
 

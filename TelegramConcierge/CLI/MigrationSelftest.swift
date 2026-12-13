@@ -234,7 +234,7 @@ struct MigrationSelftest: AsyncParsableCommand {
             if [ "${FAKE_SYSTEMCTL_LOG_OUTPATH:-0}" = "1" ]; then
                 # Where does fd 1 point? (Linux: /proc; macOS: F_GETPATH.)
                 exec 5>&1
-                p=$(python3 -c 'import fcntl,os; p=os.path.exists("/proc/self/fd/5") and os.readlink("/proc/self/fd/5") or fcntl.fcntl(5, fcntl.F_GETPATH, b"\\0"*1024).split(b"\\0",1)[0].decode(); print(p)' 2>/dev/null)
+                p=$(\(TestToolShims.shellPython) -c 'import fcntl,os; p=os.path.exists("/proc/self/fd/5") and os.readlink("/proc/self/fd/5") or fcntl.fcntl(5, fcntl.F_GETPATH, b"\\0"*1024).split(b"\\0",1)[0].decode(); print(p)' 2>/dev/null)
                 exec 5>&-
                 echo "$p" >> "$SD/outpaths"
             fi
@@ -291,7 +291,7 @@ struct MigrationSelftest: AsyncParsableCommand {
                      if [ -n "${FAKE_SYSTEMCTL_FAIL_START_UNIT:-}" ] && [ "$unit" = "$FAKE_SYSTEMCTL_FAIL_START_UNIT" ]; then echo "start refused for $unit"; exit 1; fi
                      touch "$SD/$unit.active"
                      if [ "$unit" = "briglia-test.service" ]; then
-                       nohup python3 "$SD/lockholder.py" "\(newData)/instance.lock" "$SD/$unit.pid" >/dev/null 2>&1 &
+                       nohup \(TestToolShims.shellPython) "$SD/lockholder.py" "\(newData)/instance.lock" "$SD/$unit.pid" >/dev/null 2>&1 &
                      fi
                      exit 0;;
             esac
@@ -1778,7 +1778,7 @@ struct MigrationSelftest: AsyncParsableCommand {
                          # it admits. A lock-holder that cannot refuse is how the
                          # 0.2.0 systemd rollback shipped blind.
                          if "\(newBinary)" __migrate-gate >> "$SD/gate.log" 2>&1; then
-                           nohup python3 "$SD/lockholder.py" "\(data)/briglia/instance.lock" "$SD/$unit.pid" >/dev/null 2>&1 &
+                           nohup \(TestToolShims.shellPython) "$SD/lockholder.py" "\(data)/briglia/instance.lock" "$SD/$unit.pid" >/dev/null 2>&1 &
                          else
                            echo "gate refused (exit $?)" >> "$SD/gate.log"
                          fi

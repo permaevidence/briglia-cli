@@ -973,10 +973,10 @@ actor MCPRegistry {
         let path = env["PATH"] ?? ""
         for dir in path.split(separator: ":") {
             let candidate = "\(dir)/\(config.command)"
-            if FileManager.default.isExecutableFile(atPath: candidate) {
+            if FileManager.default.isExecutableFile(atPath: candidate), let tool = PackCLT.resolved(candidate) {
                 return MCPServerConfig(
                     name: config.name,
-                    command: candidate,
+                    command: tool,
                     arguments: config.arguments,
                     environment: config.environment,
                     disabled: config.disabled,

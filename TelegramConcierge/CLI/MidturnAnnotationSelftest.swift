@@ -636,7 +636,7 @@ struct MidturnAnnotationSelftest: AsyncParsableCommand {
     private static func gitTrackedFiles(at root: URL) -> [String] {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = ["git", "-C", root.path, "ls-files"]
+        process.arguments = [TestToolShims.fixtureTool("git", linux: "git"), "-C", root.path, "ls-files"]
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice

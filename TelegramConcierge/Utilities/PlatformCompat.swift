@@ -70,7 +70,10 @@ enum PlatformBinary {
         ]
         // Briglia's own placeholder and hint scripts (toolchain plan §6.6,
         // §6.7) only print a line: they are never the tool.
-        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) && !PackLaunchers.isLineScript($0) }
+        for candidate in candidates where FileManager.default.isExecutableFile(atPath: candidate) {
+            if let tool = PackCLT.resolved(candidate), !PackLaunchers.isLineScript(tool) { return tool }
+        }
+        return nil
     }
 
     /// Run a binary synchronously, capturing stdout. Returns nil on launch

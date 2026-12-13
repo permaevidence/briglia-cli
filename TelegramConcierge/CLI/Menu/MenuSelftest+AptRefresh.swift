@@ -257,7 +257,7 @@ extension MenuSelftestContext {
         // itself; in real use the refresh is a terminal job, whose child starts with an empty mask.
         func killSelf(_ name: String) -> String {
             if name == "SIGKILL" { return "kill -KILL $$" }   // cannot be blocked or caught
-            return "exec /usr/bin/python3 -I -c \"import os,signal; signal.signal(signal.\(name), signal.SIG_DFL); signal.pthread_sigmask(signal.SIG_SETMASK, []); os.kill(os.getpid(), signal.\(name))\""
+            return "exec \(RuntimeFS.shellQuote(TestToolShims.fixtureTool("python3", linux: "/usr/bin/python3"))) -I -c \"import os,signal; signal.signal(signal.\(name), signal.SIG_DFL); signal.pthread_sigmask(signal.SIG_SETMASK, []); os.kill(os.getpid(), signal.\(name))\""
         }
         for (name, number) in [("SIGINT", 2), ("SIGTERM", 15), ("SIGKILL", 9)] {
             let d = fakeDir(update: 0, install: 0, updateCommand: killSelf(name))

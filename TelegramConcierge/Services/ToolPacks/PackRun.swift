@@ -219,16 +219,10 @@ enum PackRun {
         if PackSeams.isDev, PackSeams.env("BRIGLIA_PACK_TEST_SYSTEM_FALLBACK") != "1" { return }
         let own = Set([RuntimePaths.binDir.path, RuntimePaths.fallbackBinDir.path, PythonUserEnv.currentBin.path])
         let path = getenv("PATH").map { String(cString: $0) } ?? "/usr/bin:/bin"
-        #if os(macOS)
-        // Apple's /usr/bin placeholders open an install dialog (§6.7).
-        let placeholders = PackCLT.toolsMissing()
-        #else
-        let placeholders = false
-        #endif
         for d in path.split(separator: ":").map(String.init) where !d.isEmpty && !own.contains(d) {
-            if placeholders && d == "/usr/bin" { continue }
-            let f = d + "/" + inv.command
-            guard access(f, X_OK) == 0, PackLaunchers.header(of: f) == nil else { continue }
+            let candidate = d + "/" + inv.command
+            guard access(candidate, X_OK) == 0, let f = PackCLT.resolved(candidate),
+                  PackLaunchers.header(of: f) == nil else { continue }
             var cargs: [UnsafeMutablePointer<CChar>?] = ([f] + inv.args).map { strdup($0) }
             cargs.append(nil)
             execv(f, cargs)

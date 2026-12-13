@@ -157,6 +157,7 @@ enum PackLaunchers {
         var binDir: URL
         var fallbackDir: URL
         var developerToolsMissing: Bool
+        var missingTargets: [String] = []
     }
 
     /// binDir: name → script.
@@ -165,6 +166,10 @@ enum PackLaunchers {
         let pins = c.table.digest
         if c.developerToolsMissing {
             for name in PackCLT.placeholderNames {
+                out[name] = lineScript(header: placeholderHeader, line: placeholderLine(name))
+            }
+        } else {
+            for name in c.missingTargets {
                 out[name] = lineScript(header: placeholderHeader, line: placeholderLine(name))
             }
         }
@@ -241,9 +246,17 @@ enum PackLaunchers {
     /// The running binary, its profile and its table (the assistant's own
     /// launchers).
     static func liveContext(table: PackPinTable = PackPinTable.compiled) -> Context {
-        Context(table: table, binary: PackInstaller.selfPath, profile: AssistantProfile.selectedName,
-                binDir: RuntimePaths.binDir, fallbackDir: RuntimePaths.fallbackBinDir,
-                developerToolsMissing: PackCLT.toolsMissing())
+        var context = Context(table: table, binary: PackInstaller.selfPath, profile: AssistantProfile.selectedName,
+                              binDir: RuntimePaths.binDir, fallbackDir: RuntimePaths.fallbackBinDir,
+                              developerToolsMissing: PackCLT.toolsMissing())
+        #if os(macOS)
+        // A CLT install with git need not supply all the Xcode tools.
+        if !context.developerToolsMissing {
+            let probe = PackCLT.Probe.live
+            context.missingTargets = PackCLT.placeholderNames.filter { PackCLT.developerTool($0, probe) == nil }
+        }
+        #endif
+        return context
     }
 }
 

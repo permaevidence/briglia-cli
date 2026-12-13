@@ -88,6 +88,8 @@ struct StageMarkersSelftest: AsyncParsableCommand {
         ((try? FileManager.default.attributesOfItem(atPath: path))?[.posixPermissions] as? NSNumber)?.intValue ?? -1
     }
 
+    static var shellGit: String { RuntimeFS.shellQuote(TestToolShims.fixtureTool("git", linux: "git")) }
+
     @discardableResult
     static func shell(_ command: String, in dir: String) -> Int32 {
         let p = Process()
@@ -161,7 +163,7 @@ struct StageMarkersSelftest: AsyncParsableCommand {
     static func realWriteFile(_ check: Check, root: URL) async throws {
         let repo = root.appendingPathComponent("work/sm-secret-dir")
         try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
-        shell("git init -q . && printf 'one\\n' > tracked.txt && git add tracked.txt && git -c user.name=t -c user.email=t@example.invalid commit -q -m init && printf 'two\\n' > tracked.txt", in: repo.path)
+        shell("\(shellGit) init -q . && printf 'one\\n' > tracked.txt && \(shellGit) add tracked.txt && \(shellGit) -c user.name=t -c user.email=t@example.invalid commit -q -m init && printf 'two\\n' > tracked.txt", in: repo.path)
         let target = repo.appendingPathComponent("notes.txt").path
         let secret = "SM-CONTENT-7f3a-do-not-log"
         let call = writeFileCall(path: target, content: secret + "\n")
@@ -388,7 +390,7 @@ struct StageMarkersSelftest: AsyncParsableCommand {
         let path = dir.appendingPathComponent("fake-git").path
         let script = """
         #!/bin/sh
-        python3 -c 'import os,time; os.closerange(3,65536); time.sleep(\(hold))' &
+        \(TestToolShims.shellPython) -c 'import os,time; os.closerange(3,65536); time.sleep(\(hold))' &
         echo deadbeefcafe
         exit 0
         """
@@ -427,13 +429,13 @@ struct StageMarkersSelftest: AsyncParsableCommand {
         // G1 real git, unchanged output.
         let repo = root.appendingPathComponent("realgit")
         try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
-        shell("git init -q . && printf 'a\\n' > a.txt && git add a.txt && git -c user.name=t -c user.email=t@example.invalid commit -q -m init", in: repo.path)
+        shell("\(shellGit) init -q . && printf 'a\\n' > a.txt && \(shellGit) add a.txt && \(shellGit) -c user.name=t -c user.email=t@example.invalid commit -q -m init", in: repo.path)
         let head = GitCheckpointTracker.runGit(["rev-parse", "HEAD"], in: repo.path)
         check("G1 real git rev-parse HEAD returns the 40-hex SHA", head?.count == 40
               && head?.allSatisfy { $0.isHexDigit } == true, head ?? "nil")
 
         // G2 large output is captured completely (reader keeps up while git runs).
-        let big = fakeGit(in: dir, name: "fake-big", body: "python3 -c 'import sys; sys.stdout.write(\"a\" * 300000)'\nexit 0")
+        let big = fakeGit(in: dir, name: "fake-big", body: "\(TestToolShims.shellPython) -c 'import sys; sys.stdout.write(\"a\" * 300000)'\nexit 0")
         let bigOut = GitCheckpointTracker.runGit(["stash", "create"], in: dir.path, executable: big)
         check("G2 300 KB of stdout is returned in full", bigOut?.count == 300_000, "\(bigOut?.count ?? -1)")
 
@@ -553,7 +555,7 @@ struct StageMarkersSelftest: AsyncParsableCommand {
         let dir = URL(fileURLWithPath: env["SM_BENCH_DIR"] ?? "/tmp/sm-bench")
         let count = Int(env["SM_BENCH_COUNT"] ?? "200") ?? 200
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        shell("git init -q . && printf 'one\\n' > tracked.txt && git add tracked.txt && git -c user.name=t -c user.email=t@example.invalid commit -q -m init && printf 'two\\n' > tracked.txt", in: dir.path)
+        shell("\(shellGit) init -q . && printf 'one\\n' > tracked.txt && \(shellGit) add tracked.txt && \(shellGit) -c user.name=t -c user.email=t@example.invalid commit -q -m init && printf 'two\\n' > tracked.txt", in: dir.path)
         let executor = ToolExecutor()
         // Warm-up call (first checkpoint, lazy singletons) is excluded.
         _ = try await executor.execute(writeFileCall(path: dir.appendingPathComponent("warm.txt").path, content: "w\n"))

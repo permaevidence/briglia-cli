@@ -1718,6 +1718,9 @@ actor BackgroundProcessRegistry {
         env["BRIGLIA_PATH_BACK"] = RuntimePaths.fallbackBinDir.path
         // Briglia's private Python (security plan v24 §7.9.4): skills call
         // `briglia-python`; scripts may use this absolute path.
+        #if os(macOS)
+        env.removeValue(forKey: "BRIGLIA_SYSTEM_PYTHON")
+        #endif
         for (k, v) in BashTools.pythonAgentEnv() { env[k] = v }
         BashTools.applyToolchainEnv(&env)
         BashTools.applyNonInteractiveEnv(&env)

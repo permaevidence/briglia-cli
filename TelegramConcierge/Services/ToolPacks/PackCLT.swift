@@ -10,7 +10,7 @@ import Darwin
 // On a Mac without the Command Line Tools, `/usr/bin/git`, `python3`,
 // `make`, the compilers and ~90 other names are shims that open Apple's
 // "install developer tools" dialog. Briglia never runs one: detection is
-// path logic over `readlink` and `lstat`, and while no developer directory
+// path logic over `readlink`, `realpath`, `stat` and `access`. When no target
 // is found, Briglia puts its own front launchers for every shim name in
 // `binDir` (first on the agent's PATH). They print one line instead of
 // opening the dialog; `python3` points to Briglia's Python.
@@ -49,10 +49,10 @@ enum PackCLT {
                   },
                   isRegularExecutable: { p in
                       var st = stat()
-                      // stat (not lstat) on purpose for the leaf: Xcode's git
-                      // can itself be a link inside the developer directory;
-                      // the directory chosen is what must exist. Never run.
-                      guard stat(p, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return false }
+                      // Follow links within Xcode, but never a link back
+                      // to a shim (or DEVELOPER_DIR=/).
+                      guard stat(p, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG,
+                            let real = PackStore.realPath(p), PackCLT.shimName(real) == nil else { return false }
                       return access(p, X_OK) == 0
                   })
         }
@@ -61,29 +61,107 @@ enum PackCLT {
     static let selectLink = "/var/db/xcode_select_link"
     static let cltDir = "/Library/Developer/CommandLineTools"
 
-    /// The validated `git` of the active developer directory, or nil when the
-    /// Mac has none (the shims would open Apple's dialog). Order (§25.3 item
-    /// 15): a set `DEVELOPER_DIR` decides alone; otherwise the
-    /// `xcode-select` link; otherwise the Command Line Tools folder. Each
-    /// candidate counts only when `<dir>/usr/bin/git` is a regular
-    /// executable file. Nothing is executed.
-    static func developerGit(_ probe: Probe = .live) -> String? {
+    // Include older Python aliases without changing the inventory of 95
+    // launchers. The test directory is additional; it never exempts /usr/bin.
+    static let shimNames = Set(placeholderNames.map { $0.lowercased() } + ["python", "pip"])
+    static let testBin = PackSeams.env("BRIGLIA_PACK_TEST_CLT_BIN").flatMap { PackStore.realPath($0) }
+
+    private static func shimName(_ real: String) -> String? {
+        let dir = (real as NSString).deletingLastPathComponent
+        guard dir.lowercased() == "/usr/bin" || dir == testBin else { return nil }
+        let name = (real as NSString).lastPathComponent
+        return shimNames.contains(name.lowercased()) ? name : nil
+    }
+
+    /// Resolve aliases too (including e.g. a versioned Python symlink).
+    /// Use the actual tool directly so a child with a different environment
+    /// never asks Apple's dispatcher to repeat the selection.
+    static func resolved(_ path: String) -> String? {
         #if os(macOS)
-        func git(in dir: String) -> String? {
+        var st = stat()
+        guard stat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG,
+              let real = PackStore.realPath(path) else { return nil }
+        guard let name = shimName(path) ?? shimName(real) else { return path }
+        return developerTool(name)
+        #else
+        return path
+        #endif
+    }
+
+    static func find(_ name: String, on path: String) -> String? {
+        for dir in path.split(separator: ":") where dir.hasPrefix("/") {
+            let candidate = "\(dir)/\(name)"
+            if FileManager.default.isExecutableFile(atPath: candidate),
+               let tool = resolved(candidate), !PackLaunchers.isLineScript(tool) { return tool }
+        }
+        return nil
+    }
+
+    /// Detached jobs and configured MCP servers can delegate a lookup to
+    /// env. Resolve the command before handing it to the child, using the
+    /// child's PATH. Shell source and arbitrary program arguments stay opaque.
+    static func launch(_ argv: [String], environment: [String: String] = ProcessInfo.processInfo.environment,
+                       cwd: URL? = nil) -> [String]? {
+        #if os(macOS)
+        var result = argv
+        let systemPath = "/usr/bin:/bin"
+        var path = environment["PATH"] ?? systemPath
+        var i = 0
+        while i < result.count {
+            let command = result[i]
+            let tool = command.contains("/")
+                ? resolved(URL(fileURLWithPath: command, relativeTo: cwd).path)
+                : find(command, on: path)
+            guard let tool else { return nil }
+            result[i] = tool
+            guard PackStore.realPath(tool) == "/usr/bin/env" else { break }
+            i += 1
+            while i < result.count {
+                let arg = result[i]
+                if arg == "--" { i += 1; break }
+                if arg == "-i" || arg == "-" { path = systemPath }
+                else if arg == "-u", i + 1 < result.count {
+                    i += 1
+                    if result[i] == "PATH" { path = systemPath }
+                } else if arg.hasPrefix("PATH=") { path = String(arg.dropFirst(5)) }
+                else if !arg.contains("=") && arg != "-v" { break }
+                i += 1
+            }
+        }
+        return result
+        #else
+        return argv
+        #endif
+    }
+
+    /// A set DEVELOPER_DIR decides alone. Otherwise use the selected
+    /// directory, falling back from a stale link to the standalone CLT.
+    /// Check the requested tool itself, including Xcode's compiler tree.
+    static func developerTool(_ name: String, _ probe: Probe = .live) -> String? {
+        #if os(macOS)
+        func tool(in dir: String) -> String? {
+            guard dir.hasPrefix("/") else { return nil }
             var d = dir
             while d.count > 1 && d.hasSuffix("/") { d.removeLast() }
             if d.hasSuffix(".app") { d += "/Contents/Developer" }
-            let g = d + "/usr/bin/git"
-            return probe.isRegularExecutable(g) ? g : nil
+            for bin in ["/usr/bin/", "/Toolchains/XcodeDefault.xctoolchain/usr/bin/"] {
+                let target = d + bin + name
+                if probe.isRegularExecutable(target) { return target }
+            }
+            return nil
         }
         if let dev = probe.developerDir, !dev.isEmpty {
-            return git(in: dev)          // decides alone, valid or not
+            return tool(in: dev)          // decides alone, valid or not
         }
-        if let target = probe.readLink(selectLink), target.hasPrefix("/"), let g = git(in: target) { return g }
-        return git(in: cltDir)
+        if let target = probe.readLink(selectLink), let found = tool(in: target) { return found }
+        return tool(in: cltDir)
         #else
         return nil
         #endif
+    }
+
+    static func developerGit(_ probe: Probe = .live) -> String? {
+        developerTool("git", probe)
     }
 
     /// True on a Mac with no usable developer directory (front launchers

@@ -16,6 +16,27 @@ import Foundation
 /// and, at exit, fails (status 3) if anything tried to install, upgrade or
 /// link, or if the log cannot be read.
 enum TestToolShims {
+    /// Existing fixtures which need a real interpreter or git run the
+    /// selected tool directly on macOS, never the Apple dispatcher.
+    static func fixtureTool(_ name: String, linux: String) -> String {
+        #if os(macOS)
+        return PackCLT.developerTool(name) ?? "/nonexistent/briglia-test-\(name)"
+        #else
+        return linux
+        #endif
+    }
+
+    static var python: String {
+        #if os(macOS)
+        return fixtureTool("python3", linux: "python3")
+        #else
+        return ["/usr/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/bin/python3"]
+            .first { FileManager.default.isExecutableFile(atPath: $0) } ?? "python3"
+        #endif
+    }
+
+    static var shellPython: String { RuntimeFS.shellQuote(fixtureTool("python3", linux: "python3")) }
+
     static let marker = "BRIGLIA-TEST-SHIM"
     static let names = ["brew", "apt-get", "apt", "dnf", "pacman", "sudo"]
     static let refusedStatus: Int32 = 97

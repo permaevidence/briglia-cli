@@ -958,7 +958,7 @@ struct ReleaseSigningSelftest: ParsableCommand {
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = ["python3", serverScript.path, work.path]
+        process.arguments = [TestToolShims.fixtureTool("python3", linux: "python3"), serverScript.path, work.path]
         let out = Pipe()
         process.standardOutput = out
         try process.run()

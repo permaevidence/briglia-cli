@@ -395,7 +395,11 @@ extension AgentMailService {
 
     /// Foreign `agentmail` executables on the standard prefix dirs.
     static func foreignAgentMailInstalls() -> [String] {
-        ["/opt/homebrew/bin/agentmail", "/usr/local/bin/agentmail", "/usr/bin/agentmail"]
+        #if os(macOS)
+        // The isolated Mac setup probe must not inspect the host's Homebrew.
+        if PackCLT.testBin != nil { return [] }
+        #endif
+        return ["/opt/homebrew/bin/agentmail", "/usr/local/bin/agentmail", "/usr/bin/agentmail"]
             .filter { FileManager.default.isExecutableFile(atPath: $0) }
     }
 

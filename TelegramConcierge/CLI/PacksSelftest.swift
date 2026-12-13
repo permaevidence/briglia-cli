@@ -65,7 +65,7 @@ struct PacksSelftest: ParsableCommand {
                            // M5a (§31.7): Linux library check.
                            "BRIGLIA_PACK_TEST_MISSING_SONAMES", "BRIGLIA_PACK_TEST_HTMLPDF_ENGINE",
                            // Test runs: package managers resolve only to the refusing shims.
-                           "BRIGLIA_PACK_TEST_SHIMS"]
+                           "BRIGLIA_PACK_TEST_SHIMS", "BRIGLIA_PACK_TEST_CLT_BIN"]
 
     /// Seams that are honoured for `version`, given each one set to "1".
     static func honouredSeams(version: String) -> [String] {

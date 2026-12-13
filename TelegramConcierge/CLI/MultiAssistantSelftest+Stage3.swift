@@ -848,8 +848,12 @@ extension ProfileHarness {
         // S3-3: a failing `git worktree list` never counts as "not checked out".
         let shim = root.appendingPathComponent("gitshim", isDirectory: true)
         try? FileManager.default.createDirectory(at: shim, withIntermediateDirectories: true)
+        #if os(macOS)
+        let realGit = TestToolShims.fixtureTool("git", linux: "git")
+        #else
         let realGit = ["/usr/bin/git", "/usr/local/bin/git", "/opt/homebrew/bin/git"].first { FileManager.default.isExecutableFile(atPath: $0) } ?? "/usr/bin/git"
-        let script = "#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = list ]; then echo 'fatal: injected enumeration error' >&2; exit 1; fi; done\nexec \(realGit) \"$@\"\n"
+        #endif
+        let script = "#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = list ]; then echo 'fatal: injected enumeration error' >&2; exit 1; fi; done\nexec \(RuntimeFS.shellQuote(realGit)) \"$@\"\n"
         FileManager.default.createFile(atPath: shim.path + "/git", contents: Data(script.utf8), attributes: [.posixPermissions: 0o755])
         let beforeMain = WorktreeCommand.git(["rev-parse", "main"], in: r).out
         let broken = run(["--profile", "work", "worktree", "integrate", "main", "--worktree", landing],

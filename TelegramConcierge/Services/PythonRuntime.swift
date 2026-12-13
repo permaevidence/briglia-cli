@@ -68,8 +68,9 @@ enum PythonRuntime {
         var seen = Set<String>(), out: [String] = []
         for d in dirs {
             for n in names {
-                let p = d + "/" + n
-                guard FileManager.default.isExecutableFile(atPath: p) else { continue }
+                let candidate = d + "/" + n
+                guard FileManager.default.isExecutableFile(atPath: candidate),
+                      let p = PackCLT.resolved(candidate) else { continue }
                 let real = URL(fileURLWithPath: p).resolvingSymlinksInPath().path
                 if real.hasPrefix(root + "/") { continue }
                 if seen.insert(real).inserted { out.append(p) }
@@ -432,7 +433,8 @@ enum PythonRuntime {
         let py = dir.appendingPathComponent("env/bin/python")
         let link = RuntimeFS.readLink(py)
         if let want = record.extra?["pythonLink"], link != want { return "env/bin/python changed" }
-        guard let base = record.extra?["base"], FileManager.default.isExecutableFile(atPath: base) else {
+        guard let base = record.extra?["base"], FileManager.default.isExecutableFile(atPath: base),
+              PackCLT.resolved(base) == base else {
             return "its base interpreter \(record.extra?["base"] ?? "?") is gone"
         }
         guard let resolved = record.extra?["baseResolved"], let interp = record.extra?["interpreterResolved"] else {
@@ -440,7 +442,9 @@ enum PythonRuntime {
         }
         if URL(fileURLWithPath: base).resolvingSymlinksInPath().path != resolved { return "its base interpreter \(base) now points elsewhere" }
         if py.resolvingSymlinksInPath().path != interp { return "the environment's interpreter now points elsewhere" }
-        guard FileManager.default.isExecutableFile(atPath: interp) else { return "the environment's interpreter \(interp) is gone" }
+        guard FileManager.default.isExecutableFile(atPath: interp), PackCLT.resolved(interp) == interp else {
+            return "the environment's interpreter \(interp) is gone"
+        }
         guard let bid = record.extra?["baseIdentity"], let iid = record.extra?["interpreterIdentity"] else {
             return "the record lacks the base interpreter identity (built by an older Briglia)"
         }

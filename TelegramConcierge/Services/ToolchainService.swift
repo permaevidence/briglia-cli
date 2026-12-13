@@ -223,15 +223,20 @@ enum ToolchainService {
     /// python@3.X has only versioned names, and a broken python3 first on
     /// PATH must not blind the tools check. nil = no working Python 3 at all.
     static func macPython3Path() -> String? {
-        let which = ProcessRunner.runBlockingProcess(executable: "/usr/bin/which", args: ["python3"], timeoutSeconds: 5)
-        let first = which.stdout?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        // A status probe must not run a Briglia launcher (it can ask the
+        // owner to install a pack). The private pack has its own readiness row.
+        let path = RuntimeSeams.env("BRIGLIA_PYTHON_TEST_BASE_DIRS")
+            ?? BashTools.augmentedPath(ProcessInfo.processInfo.environment["PATH"])
+        let first = PackCLT.find("python3", on: path) ?? ""
         return firstWorkingPython((first.isEmpty ? [] : [first]) + PythonRuntime.baseCandidates(), works: runsPython3)
     }
 
     /// The first executable candidate (each tried once) that `works`.
     static func firstWorkingPython(_ candidates: [String], works: (String) -> Bool) -> String? {
         var tried = Set<String>()
-        for c in candidates where tried.insert(c).inserted && FileManager.default.isExecutableFile(atPath: c) {
+        for candidate in candidates where FileManager.default.isExecutableFile(atPath: candidate) {
+            guard let c = PackCLT.resolved(candidate), tried.insert(c).inserted,
+                  PackLaunchers.header(of: c) == nil, !PackLaunchers.isLegacyPythonWrapper(c) else { continue }
             if works(c) { return c }
         }
         return nil

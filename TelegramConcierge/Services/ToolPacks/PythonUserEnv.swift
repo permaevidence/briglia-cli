@@ -646,6 +646,9 @@ enum PythonUserEnv {
             // Re-check under the use lock: a cleanup deletes an old env only
             // holding its use lock exclusively, completion file first.
             guard info(env.id) != nil else { u.release(); continue }
+            guard PackCLT.resolved(env.python) == env.python else {
+                return .unavailable("your Python environment has no usable interpreter")
+            }
             // A launcher package change moves the generation before it runs,
             // so a rebuild that snapshotted before it does not switch.
             if pip, !bumpGeneration(env.id) {
@@ -980,6 +983,9 @@ enum PythonUserEnv {
 
     /// Output goes to a log file (no pipe can fill); the tail is returned.
     static func runLogged(_ argv: [String], env: [String: String], deadline: TimeInterval, log: URL) -> RunResult {
+        guard PackCLT.resolved(argv[0]) == argv[0] else {
+            return RunResult(ok: false, tail: "Python is not installed")
+        }
         try? RuntimeFS.ensureDir(log.deletingLastPathComponent())
         guard FileManager.default.createFile(atPath: log.path, contents: nil, attributes: [.posixPermissions: 0o600]),
               let fh = FileHandle(forWritingAtPath: log.path) else { return RunResult(ok: false, tail: "cannot write \(log.path)") }
@@ -1276,14 +1282,14 @@ enum PythonUserEnv {
     /// The first `python3` on `path` that is a real program outside
     /// Briglia's own folders (never a Briglia script; never Apple's
     /// placeholder on a Mac without the developer tools).
-    static func findSystemPython(path: String, own: Set<String>, placeholders: Bool) -> String? {
+    static func findSystemPython(path: String, own: Set<String>) -> String? {
         for d in path.split(separator: ":").map(String.init) where !d.isEmpty && !own.contains(d) {
-            if placeholders && d == "/usr/bin" { continue }
             let f = d + "/python3"
             var st = stat()
             guard stat(f, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, access(f, X_OK) == 0,
-                  PackLaunchers.header(of: f) == nil, !PackLaunchers.isLegacyPythonWrapper(f) else { continue }
-            return f
+                  let tool = PackCLT.resolved(f),
+                  PackLaunchers.header(of: tool) == nil, !PackLaunchers.isLegacyPythonWrapper(tool) else { continue }
+            return tool
         }
         return nil
     }
@@ -1292,7 +1298,7 @@ enum PythonUserEnv {
     /// changed.
     static func recordSystemPython(_ c: PackLaunchers.Context, agentPath: String) {
         let own: Set<String> = [c.binDir.path, c.fallbackDir.path, currentBin.path, RuntimePaths.binDir.path, RuntimePaths.fallbackBinDir.path]
-        let found = findSystemPython(path: agentPath, own: own, placeholders: c.developerToolsMissing)
+        let found = findSystemPython(path: agentPath, own: own)
         if let old = loadSystemPython(), old.path == found { return }
         guard (try? RuntimeFS.ensureDir(root)) != nil,
               let data = try? coding.encoder.encode(SystemPython(path: found, recordedAt: Date())) else { return }
@@ -1307,7 +1313,7 @@ enum PythonUserEnv {
     /// The recorded path, when there is one and it still runs.
     static func systemPython() -> String? {
         guard let p = loadSystemPython()?.path, access(p, X_OK) == 0 else { return nil }
-        return p
+        return PackCLT.resolved(p)
     }
 
     /// An activated project venv (`VIRTUAL_ENV`, not Briglia's own
@@ -1317,8 +1323,9 @@ enum PythonUserEnv {
         guard let v = environment["VIRTUAL_ENV"], v.hasPrefix("/"), RuntimeFS.kind(v + "/pyvenv.cfg") == .regular else { return nil }
         if let real = PackStore.realPath(v), let mine = PackStore.realPath(root.path), real == mine || real.hasPrefix(mine + "/") { return nil }
         let direct = v + "/bin/" + command
-        if access(direct, X_OK) == 0 { return [direct] }
-        if isPip(command), access(v + "/bin/python", X_OK) == 0 { return [v + "/bin/python", "-m", "pip"] }
+        if access(direct, X_OK) == 0, let tool = PackCLT.resolved(direct) { return [tool] }
+        if isPip(command), access(v + "/bin/python", X_OK) == 0,
+           let python = PackCLT.resolved(v + "/bin/python") { return [python, "-m", "pip"] }
         return nil
     }
 

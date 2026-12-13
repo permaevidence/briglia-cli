@@ -190,11 +190,12 @@ struct SetsidExec: ParsableCommand {
     }
 
     func run() throws {
-        guard let exe = argv.first, exe.hasPrefix("/") else {
+        guard self.argv.first?.hasPrefix("/") == true else {
             FileHandle.standardError.write(Data(
                 "briglia __setsid-exec: usage: briglia __setsid-exec -- /abs/path arg...\n".utf8))
             throw ExitCode(64)
         }
+        guard let argv = PackCLT.launch(self.argv), let exe = argv.first else { throw ExitCode(127) }
         var cargs: [UnsafeMutablePointer<CChar>?] = argv.map { strdup($0) }
         cargs.append(nil)
 
@@ -367,11 +368,12 @@ struct GateExec: ParsableCommand {
     var argv: [String] = []
 
     func run() throws {
-        guard let exe = argv.first, exe.hasPrefix("/") else {
+        guard self.argv.first?.hasPrefix("/") == true else {
             FileHandle.standardError.write(Data(
                 "briglia __gate-exec: usage: briglia __gate-exec --ready-fd N --release-fd M -- /abs/path arg...\n".utf8))
             throw ExitCode(64)
         }
+        guard let argv = PackCLT.launch(self.argv), let exe = argv.first else { throw ExitCode(127) }
         var cargs: [UnsafeMutablePointer<CChar>?] = argv.map { strdup($0) }
         cargs.append(nil)
         StartGate.awaitRelease(readyFd: readyFd, releaseFd: releaseFd)

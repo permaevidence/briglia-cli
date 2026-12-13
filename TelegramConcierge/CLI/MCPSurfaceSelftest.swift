@@ -199,8 +199,7 @@ struct MCPSurfaceSelftest: AsyncParsableCommand {
 
         // MARK: 3. Live fake servers
 
-        let python = ["/usr/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/bin/python3"]
-            .first { fm.isExecutableFile(atPath: $0) } ?? "python3"
+        let python = TestToolShims.python
         let script = tempRoot.appendingPathComponent("fake_mcp.py")
         try fakeServerSource.write(to: script, atomically: true, encoding: .utf8)
         let callLog = tempRoot.appendingPathComponent("calls.jsonl")

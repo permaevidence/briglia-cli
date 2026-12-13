@@ -1094,7 +1094,7 @@ def _section_host_contract():
                               text=True, timeout=1800)
     bad_lines = [line for line in result.stdout.splitlines() if line.startswith("✖")]
     check("host-contract-selftest", result.returncode == 0 and not bad_lines
-          and "RESULT: host contract selftest passed (14 groups)" in result.stdout,   # 0.2.80: removal-guards and responder are the 13th and 14th
+          and "RESULT: host contract selftest passed (15 groups)" in result.stdout,   # includes developer-tools
           ("\n".join(bad_lines[:8]) or (result.stdout + result.stderr).strip()[-800:]))
 
 
