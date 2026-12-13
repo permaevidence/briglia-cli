@@ -707,14 +707,32 @@ enum RuntimeProcess {
     static let tarPrivateScript = "umask 077; exec /usr/bin/tar --no-same-permissions \"$@\""
 
     static func runBlocking(_ executable: String, _ args: [String], env: [String: String]?, cwd: URL?, timeout: Int) -> Result {
-        guard let argv = PackCLT.launch([executable] + args, environment: env ?? ProcessInfo.processInfo.environment, cwd: cwd),
-              let tool = argv.first else {
+        var environment = env
+        let argv: [String]?
+        #if os(macOS)
+        // Node and npm may be shell launchers whose version checks run
+        // other developer tools before we have accepted the installation.
+        var front: URL?
+        defer { if let front { try? FileManager.default.removeItem(at: front) } }
+        let child = env ?? ProcessInfo.processInfo.environment
+        if ["node", "npm"].contains((executable as NSString).lastPathComponent) {
+            let launch = try? PackCLT.protectedLaunch([executable] + args, environment: child, cwd: cwd)
+            front = launch?.front
+            argv = launch?.argv
+            environment = launch?.environment
+        } else {
+            argv = PackCLT.launch([executable] + args, environment: child, cwd: cwd)
+        }
+        #else
+        argv = [executable] + args
+        #endif
+        guard let argv, let tool = argv.first else {
             return Result(status: -1, stdout: "", stderr: "\(executable) is not installed", timedOut: false)
         }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: tool)
         p.arguments = Array(argv.dropFirst())
-        if let env { p.environment = env }
+        if let environment { p.environment = environment }
         if let cwd { p.currentDirectoryURL = cwd }
         p.standardInput = FileHandle.nullDevice
         let out = Pipe(), err = Pipe()

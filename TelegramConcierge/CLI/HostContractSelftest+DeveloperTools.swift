@@ -47,24 +47,122 @@ enum HostContractDeveloperTools {
         log.check("DT4j runtime probes use the child's PATH and working directory",
                   project.status == 0 && project.stdout == "local \(bin)/node --version\n", project.stdout + project.stderr)
         do {
+            try await checkShellProbes(log, root: root, bin: bin, pin: pin)
             let front = root.appendingPathComponent("worker")
             try FileManager.default.createDirectory(at: front, withIntermediateDirectories: false)
-            let path = try PackCLT.workerPath(home + "/other:" + bin, front: front)
+            var worker = env
+            worker["PATH"] = home + "/other:" + bin
+            let path = try PackCLT.workerPath(worker, front: front)
             let git = RuntimeProcess.runBlocking("/bin/sh", ["-c", "exec git --version"], env: ["PATH": path], cwd: root, timeout: 5)
             log.check("DT4k an earlier worker git cannot use an unavailable interpreter",
                       git.status == 127 && git.stderr.contains("git is not installed")
                       && !FileManager.default.fileExists(atPath: home + "/shim-ran"), git.stderr)
-            try await checkServer(log, root: root, path: bin, local: false)
-            try await checkServer(log, root: root, path: home + "/.venv/bin:" + bin, local: true)
+            let worktree = WorktreeCommand.git(["status"], in: home, timeout: 5, environment: worker)
+            log.check("DT4k worktree Git rejects the same unavailable interpreter",
+                      !worktree.ok && worktree.detail == "git is not installed"
+                      && !FileManager.default.fileExists(atPath: home + "/shim-ran"), worktree.detail)
+            let localGit = root.appendingPathComponent("local-git")
+            try FileManager.default.createDirectory(at: localGit, withIntermediateDirectories: false)
+            try executable(localGit.appendingPathComponent("git"), "#!/usr/bin/env python3")
+            worker["PATH"] = localGit.path + ":" + home + "/shell-good:" + bin
+            let usable = WorktreeCommand.git(["status"], in: home, timeout: 5, environment: worker)
+            log.check("DT4k worktree Git keeps a usable earlier interpreter and arguments",
+                      usable.ok && usable.out == localGit.path + "/git -C " + home + " status", usable.out + usable.detail)
+            let links = home + "/links:" + bin
+            try await checkServer(log, root: root, path: bin, label: "blocked")
+            try await checkServer(log, root: root, path: links, label: "forwarding")
+            try await checkServer(log, root: root, path: home + "/.venv/bin:" + bin, label: "local")
+            for command in ["python3", wrapper] {
+                let config = MCPServerConfig(name: "forwarding", command: command, arguments: ["server.py"], environment: ["PATH": links])
+                var refused = false
+                do { _ = try await runServer(config) }
+                catch MCPClientError.spawnFailed(let reason) { refused = reason.contains("is not installed") }
+                log.check("DT4l forwarding Python as the MCP command is refused",
+                          refused && !FileManager.default.fileExists(atPath: home + "/wrapper-ran"), command)
+            }
+            try await checkDeveloperSelection(log, root: root, bin: bin)
         } catch { log.check("DT4l child launch", false, "\(error)") }
         guard log.failures == 0 else { Foundation.exit(1) }
         print("developer-tools child passed")
     }
 
-    private static func checkServer(_ log: HostCheckLog, root: URL, path: String, local: Bool) async throws {
-        let output = root.appendingPathComponent(local ? "server-local" : "server-blocked")
-        let config = MCPServerConfig(name: "fixture", command: root.appendingPathComponent("shell-server").path,
-                                     arguments: [output.path], environment: ["PATH": path])
+    private static func checkShellProbes(_ log: HostCheckLog, root: URL, bin: String, pin: RuntimePin) async throws {
+        let fm = FileManager.default
+        let badNode = root.appendingPathComponent("shell-node")
+        let badNpm = root.appendingPathComponent("shell-npm")
+        let good = root.appendingPathComponent("shell-good")
+        for dir in [badNode, badNpm, good] {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: false)
+            // Every lookup has a fixture in the candidate directory even
+            // if the protection is removed. Never fall through to /usr/bin.
+            for name in ["python3", "git"] {
+                let blocked = (dir == badNode && name == "python3") || (dir == badNpm && name == "git")
+                try fm.createSymbolicLink(atPath: dir.path + "/" + name,
+                                          withDestinationPath: blocked ? bin + "/" + name : "/bin/echo")
+            }
+            try executable(dir.appendingPathComponent("node"), "#!/bin/sh\nexec python3 v\(pin.version)")
+            try executable(dir.appendingPathComponent("npm"), "#!/bin/sh\nexec git \"$@\"")
+        }
+        let candidates = [badNode, badNpm, good].map { $0.path + "/node" }
+        let (selected, reasons) = await NodeRuntime.acceptableShared(pin: pin, candidates: candidates)
+        let marker = root.appendingPathComponent("shim-ran").path
+        log.check("DT4j shell node and npm probes block delegated Python and Git shims, keeping earlier native tools",
+                  selected?.node == candidates[2] && reasons == [candidates[0] + ": version unknown", badNpm.path + "/npm does not run"]
+                  && !fm.fileExists(atPath: marker), "\(reasons)")
+        for dir in [badNpm, good] {
+            var env = ProcessInfo.processInfo.environment
+            env["PATH"] = dir.path + ":" + bin
+            let result = ManagedPlaywright.runDetached(executable: dir.path + "/npm", arguments: ["ci"], cwd: root,
+                                                       environment: env, timeout: 5)
+            let expected = dir == good ? result.exitCode == 0 && result.output.contains("ci")
+                : result.exitCode == 127 && result.output.contains("git is not installed")
+            log.check("DT4j managed npm ci uses protected Git lookup (\(dir.lastPathComponent))",
+                      expected && !fm.fileExists(atPath: marker), result.output)
+        }
+    }
+
+    private static func checkDeveloperSelection(_ log: HostCheckLog, root: URL, bin: String) async throws {
+        let fm = FileManager.default
+        let parent = root.appendingPathComponent("Xcode.app")
+        let child = root.appendingPathComponent("Child Developer")
+        func install(_ directory: URL, _ label: String) throws {
+            let tools = directory.appendingPathComponent("usr/bin")
+            try fm.createDirectory(at: tools, withIntermediateDirectories: true)
+            try executable(tools.appendingPathComponent("python3"), TestToolShims.pythonHeader + "echo \(label) > \"$1\"")
+        }
+        try install(child, "child")
+        let shell = root.appendingPathComponent("select-python")
+        try executable(shell, "#!/bin/sh\nexec python3 \"$1\"")
+        func check(_ label: String, _ command: String, _ args: [String], developer: URL, expected: String) async throws {
+            let output = root.appendingPathComponent("selection-" + label)
+            let config = MCPServerConfig(name: "selection", command: command, arguments: args + [output.path],
+                                         environment: ["PATH": bin, "DEVELOPER_DIR": developer.path])
+            let exited = try await runServer(config)
+            let result = try String(contentsOf: output, encoding: .utf8)
+            log.check("DT4m MCP developer selection \(label)", exited && result == expected + "\n"
+                      && !fm.fileExists(atPath: root.appendingPathComponent("shim-ran").path), result)
+        }
+        try await check("unavailable-parent", "python3", [], developer: child, expected: "child")
+        try install(parent.appendingPathComponent("Contents/Developer"), "parent")
+        defer { try? fm.removeItem(at: parent.appendingPathComponent("Contents/Developer/usr/bin/python3")) }
+        try await check("parent", "python3", [], developer: parent, expected: "parent")
+        try await check("override", "python3", [], developer: child, expected: "child")
+        try await check("delegated", shell.path, [], developer: child, expected: "child")
+        try await check("assignment", "/usr/bin/env", ["-S", "DEVELOPER_DIR=\"\(child.path)\" python3"],
+                        developer: parent, expected: "child")
+        try await check("reset-override", "/usr/bin/env", ["-i", "PATH=" + bin, "DEVELOPER_DIR=" + child.path, shell.path],
+                        developer: parent, expected: "child")
+        for options in [["-u", "DEVELOPER_DIR"], ["-i", "PATH=" + bin]] {
+            let config = MCPServerConfig(name: "reset", command: "/usr/bin/env", arguments: options + ["python3"],
+                                         environment: ["PATH": bin, "DEVELOPER_DIR": child.path])
+            var refused = false
+            do { _ = try await runServer(config) }
+            catch MCPClientError.spawnFailed(let reason) { refused = reason.contains("is not installed") }
+            log.check("DT4m env reset clears the selected developer directory", refused, "\(options)")
+        }
+    }
+
+    private static func runServer(_ config: MCPServerConfig) async throws -> Bool {
         let env = ProcessInfo.processInfo.environment.merging(config.environment) { _, entry in entry }
         let client = MCPClient(config: config, resolvedEnvironment: env)
         try await client.start()
@@ -72,13 +170,27 @@ enum HostContractDeveloperTools {
         while await client.isAlive, Date() < deadline { try? await Task.sleep(nanoseconds: 20_000_000) }
         let exited = !(await client.isAlive)
         await client.shutdown()
+        return exited
+    }
+
+    private static func checkServer(_ log: HostCheckLog, root: URL, path: String, label: String) async throws {
+        let output = root.appendingPathComponent("server-" + label)
+        let config = MCPServerConfig(name: "fixture", command: root.appendingPathComponent("shell-server").path,
+                                     arguments: [output.path], environment: ["PATH": path])
+        let exited = try await runServer(config)
+        let local = label == "local"
         let lookup = try String(contentsOfFile: output.path + ".lookup", encoding: .utf8)
         let result = try String(contentsOf: output, encoding: .utf8)
         let expected = local ? "local server.py request" : PackLaunchers.placeholderLine("python3")
         let correctPath = local ? lookup == root.path + "/.venv/bin/python3\n" : lookup.hasSuffix("/python3\n")
-        log.check("DT4l shell MCP server \(local ? "keeps the entry's earlier Python" : "cannot run the shim")",
+        log.check("DT4l shell MCP server checks the first Python on PATH (\(label))",
                   exited && correctPath && result == expected + "\n"
                   && !FileManager.default.fileExists(atPath: root.appendingPathComponent("shim-ran").path), lookup + result)
+    }
+
+    private static func executable(_ file: URL, _ body: String) throws {
+        try Data((body + "\n").utf8).write(to: file)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
     }
 
     private static func checkCommands(_ log: HostCheckLog) throws {
@@ -93,10 +205,6 @@ enum HostContractDeveloperTools {
         let ran = root.appendingPathComponent("python-ran")
         for dir in [bin, aliases] { try fm.createDirectory(at: dir, withIntermediateDirectories: true) }
 
-        func executable(_ file: URL, _ body: String) throws {
-            try Data((body + "\n").utf8).write(to: file)
-            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
-        }
         func script(_ file: URL, recording: URL) throws {
             try executable(file, TestToolShims.pythonHeader + "echo \"$*\" >> \(RuntimeFS.shellQuote(recording.path))\necho 3")
         }
@@ -164,7 +272,7 @@ enum HostContractDeveloperTools {
 
         let local = root.appendingPathComponent(".venv/bin/python3")
         try fm.createDirectory(at: local.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try executable(local, "#!/bin/sh\necho \"local $*\"")
+        try executable(local, TestToolShims.pythonHeader + "echo \"local $*\"")
         // As in MCPClient, resolve for a different working directory before
         // handing the command to the detached launcher.
         let relative = ["/usr/bin/env", "PATH=.venv/bin:\(bin.path)", "python3", "server.py"]
@@ -219,6 +327,17 @@ enum HostContractDeveloperTools {
                   ordinary.status == 0 && ordinary.output.contains("--enable-source-maps\nserver file.js\n")
                   && shebang.status == 0 && shebang.output.contains("--enable-source-maps\n\(split.path)\nserver file.js\n")
                   && blocked.status == 127 && untouched(), ordinary.output + shebang.output + blocked.output)
+        let quoted = child(["__setsid-exec", "--", "/usr/bin/env", "-S",
+                            #""node" "server file.js" 'single  space' "a\"b" a\_b "c\_d" "" end"#])
+        try executable(split, #"#!/usr/bin/env -S node "two  spaces" 'last arg'"#)
+        let scriptArgs = child(["__setsid-exec", "--", split.path])
+        let denied = [#""git" "some path""#, "'\(shim.path)' --version", #"node "unfinished"#].map {
+            child(["__setsid-exec", "--", "/usr/bin/env", "-S", $0])
+        }
+        log.check("DT4h quoted and escaped split strings preserve argument boundaries and check the decoded executable",
+                  quoted.status == 0 && quoted.output.contains("server file.js\nsingle  space\na\"b\na\nb\nc d\n\nend\n")
+                  && scriptArgs.status == 0 && scriptArgs.output.contains("two  spaces\nlast arg\n\(split.path)\n")
+                  && denied.allSatisfy { $0.status == 127 } && untouched(), quoted.output + scriptArgs.output)
         if PythonPack.applies() {
             // A previous launch may have recorded the shim while the
             // developer tools were installed. Recheck it on every read.

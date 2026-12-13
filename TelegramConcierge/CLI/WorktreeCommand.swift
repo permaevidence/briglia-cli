@@ -26,15 +26,18 @@ struct WorktreeCommand: ParsableCommand {
 
     struct GitResult { var ok: Bool; var out: String; var detail: String }
 
-    static func git(_ args: [String], in dir: String, timeout: Int = 120) -> GitResult {
+    static func git(_ args: [String], in dir: String, timeout: Int = 120,
+                    environment: [String: String] = ProcessRunner.augmentedEnvironment) -> GitResult {
         #if os(macOS)
-        let path = BashTools.augmentedPath(ProcessInfo.processInfo.environment["PATH"])
-        guard let git = PackCLT.find("git", on: path) else {
+        guard let launch = try? PackCLT.protectedLaunch(["git", "-C", dir] + args, environment: environment) else {
             return GitResult(ok: false, out: "", detail: "git is not installed")
         }
-        let r = ProcessRunner.runBlockingProcess(executable: git, args: ["-C", dir] + args, timeoutSeconds: timeout)
+        defer { try? FileManager.default.removeItem(at: launch.front) }
+        let r = ProcessRunner.runBlockingProcess(executable: launch.argv[0], args: Array(launch.argv.dropFirst()),
+                                                 timeoutSeconds: timeout, environment: launch.environment)
         #else
-        let r = ProcessRunner.runBlockingProcess(executable: "/usr/bin/env", args: ["git", "-C", dir] + args, timeoutSeconds: timeout)
+        let r = ProcessRunner.runBlockingProcess(executable: "/usr/bin/env", args: ["git", "-C", dir] + args,
+                                                 timeoutSeconds: timeout, environment: environment)
         #endif
         if let out = r.stdout { return GitResult(ok: true, out: out.trimmingCharacters(in: .whitespacesAndNewlines), detail: "") }
         return GitResult(ok: false, out: "", detail: r.failureDetail ?? "git failed")

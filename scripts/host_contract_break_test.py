@@ -844,7 +844,7 @@ BREAKS = [
     ("HB240 the lab's infra pack gets the wrong layer", "TU91", PACKLAB,
      '("lab-infra", "infra", "Lab infra pack")', '("lab-infra", "onDemand", "Lab infra pack")', PACKS_SETUP, False),
     ("HB241 setup runs an Apple shim without developer tools", "DT1", "TelegramConcierge/Services/ToolPacks/PackCLT.swift",
-     "        return developerTool(name)\n", "        return path\n", group("developer-tools"), True),
+     "        return developerTool(name, probe)\n", "        return path\n", group("developer-tools"), True),
 ]
 
 

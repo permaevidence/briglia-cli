@@ -205,6 +205,9 @@ extension PacksHarness {
             try withServer { s in
                 let fx = try pythonPin(server: s)
                 use([fx.pin])
+                #if os(macOS)
+                try checkUnavailableProject(installed: false)
+                #endif
                 _ = try install(PythonPack.id)
                 // (b) the shadowed python3 is recorded: Briglia's own folders and scripts skipped.
                 let sys = group.appendingPathComponent("sysbin", isDirectory: true)
@@ -236,10 +239,10 @@ extension PacksHarness {
                 let venv = group.appendingPathComponent("act/.venv", isDirectory: true)
                 try FileManager.default.createDirectory(at: venv.appendingPathComponent("bin"), withIntermediateDirectories: true)
                 try Data("home = /usr/bin\n".utf8).write(to: venv.appendingPathComponent("pyvenv.cfg"))
-                try Data("#!/bin/sh\necho \"project-venv $0 $* VIRTUAL_ENV=$VIRTUAL_ENV\"\n".utf8).write(to: venv.appendingPathComponent("bin/python3"))
-                try Data("#!/bin/sh\necho \"project-venv-python $*\"\n".utf8).write(to: venv.appendingPathComponent("bin/python"))
+                try Data("\(TestToolShims.pythonHeader)echo \"project-venv $0 $* VIRTUAL_ENV=$VIRTUAL_ENV\"\n".utf8).write(to: venv.appendingPathComponent("bin/python3"))
+                try Data("\(TestToolShims.pythonHeader)echo \"project-venv-python $*\"\n".utf8).write(to: venv.appendingPathComponent("bin/python"))
                 for n in ["python3", "python"] { chmod(venv.appendingPathComponent("bin/\(n)").path, 0o755) }
-                let act = ["VIRTUAL_ENV": venv.path]
+                let act = ["VIRTUAL_ENV": venv.path, "BRIGLIA_PYTHON_TEST_BASE_DIRS": venv.path + "/bin"]
                 let a = try runTool(try launcher(PythonPack.id, "python3"), ["y"], env: act)
                 let p = try runTool(try launcher(PythonPack.id, "pip"), ["install", "z"], env: act)
                 let b = try runTool(try launcher(PythonPack.id, PythonPack.command), ["w"], env: act)
@@ -247,6 +250,9 @@ extension PacksHarness {
                 check("TV42", "an activated project venv (VIRTUAL_ENV) wins: python3 and pip run it, untouched; briglia-python stays Briglia's; Briglia's own env as VIRTUAL_ENV is not a project",
                       a.out.contains("project-venv \(venv.path)/bin/python3 y VIRTUAL_ENV=\(venv.path)") && p.out.contains("project-venv-python -m pip install z")
                       && b.out.contains("fakepy w") && !b.out.contains("project-venv") && mine.out.contains("fakepy v"), a.out + p.out + b.out + mine.out + a.err)
+                #if os(macOS)
+                try checkUnavailableProject(installed: true)
+                #endif
                 // (a) the user's shell is never changed: nothing outside Briglia's folders was written in HOME.
                 let home = ProcessInfo.processInfo.environment["HOME"] ?? NSHomeDirectory()
                 let rc = [".zshrc", ".zprofile", ".bashrc", ".bash_profile", ".profile", ".config/fish/config.fish"]
@@ -258,6 +264,65 @@ extension PacksHarness {
             }
         }
     }
+
+    #if os(macOS)
+    private func checkUnavailableProject(installed: Bool) throws {
+        let fm = FileManager.default
+        let root = group.appendingPathComponent(installed ? "installed" : "missing")
+        let shimBin = root.appendingPathComponent("usr/bin")
+        let project = root.appendingPathComponent("project")
+        let fallback = root.appendingPathComponent("system")
+        for dir in [shimBin, project.appendingPathComponent("bin"), fallback] {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        let shim = shimBin.appendingPathComponent("python3")
+        let marker = root.appendingPathComponent("ran")
+        try Data("#!/bin/sh\n: > \(RuntimeFS.shellQuote(marker.path))\n".utf8).write(to: shim)
+        try Data("home = \(shimBin.path)\n".utf8).write(to: project.appendingPathComponent("pyvenv.cfg"))
+        try fm.createSymbolicLink(at: project.appendingPathComponent("bin/python3"), withDestinationURL: shim)
+        let pip = project.appendingPathComponent("bin/pip")
+        try Data("#!\(shim.path)\n".utf8).write(to: pip)
+        for file in [shim, pip] { try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path) }
+        var env = ["VIRTUAL_ENV": project.path, "BRIGLIA_PACK_TEST_CLT_BIN": shimBin.path,
+                   "DEVELOPER_DIR": root.appendingPathComponent("absent").path]
+        if !installed {
+            // Only the two echo stand-ins can receive a system fallback.
+            for name in ["python3", "pip"] {
+                try fm.createSymbolicLink(atPath: fallback.path + "/" + name, withDestinationPath: "/bin/echo")
+            }
+            env["PATH"] = fallback.path
+            env["BRIGLIA_PACK_TEST_SYSTEM_FALLBACK"] = "1"
+        }
+        let current = withDataRoot(group.appendingPathComponent("briglia")) { PythonUserEnv.current() }
+        if installed { try distInfo(current?.dir, "keepme", "1.0") }
+        let py = try runTool(try launcher(PythonPack.id, "python3"), ["-m", "pip", "install", "wrong==1.0"], env: env)
+        let rm = try runTool(try launcher(PythonPack.id, "pip"), ["uninstall", "keepme"], env: env)
+        // Even a usable developer target would change sys.prefix if
+        // substituted for the project's own invocation path.
+        let dev = root.appendingPathComponent("developer")
+        try fm.createDirectory(at: dev.appendingPathComponent("usr/bin"), withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: dev.path + "/usr/bin/python3", withDestinationPath: "/bin/echo")
+        env["DEVELOPER_DIR"] = dev.path
+        let redirected = try runTool(try launcher(PythonPack.id, "python3"), ["-m", "pip", "install", "wrong==1.0"], env: env)
+        let redirectedPip = try runTool(try launcher(PythonPack.id, "pip"), ["uninstall", "keepme"], env: env)
+        let refused = [py, rm, redirected, redirectedPip].allSatisfy {
+            $0.status == PackRun.exitFailure && $0.out.isEmpty && $0.err.contains("activated project environment")
+        }
+        // Repair the project in place. The pip script must now reach this
+        // interpreter with its own path and package arguments intact.
+        let python = project.appendingPathComponent("bin/python3")
+        try fm.removeItem(at: python)
+        try fm.createSymbolicLink(atPath: python.path, withDestinationPath: "/bin/echo")
+        try Data("#!\(python.path)\n".utf8).write(to: pip)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: pip.path)
+        let repaired = try runTool(try launcher(PythonPack.id, "pip"), ["uninstall", "keepme"], env: env)
+        check(installed ? "TV42c" : "TV42b", "unavailable project Python and pip never redirect package changes (installed=\(installed))",
+              refused && !fm.fileExists(atPath: marker.path)
+              && repaired.status == 0 && repaired.out == pip.path + " uninstall keepme\n"
+              && (!installed || current.map { PythonUserEnv.userLayer($0.dir) } == ["keepme==1.0"]),
+              [py, rm, redirected, redirectedPip, repaired].map { $0.out + $0.err }.joined())
+    }
+    #endif
 
     func runM2bUnits() {
         run("m2b python env units") {

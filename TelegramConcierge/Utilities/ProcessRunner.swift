@@ -28,16 +28,20 @@ enum ProcessRunner {
         }
     }
 
-    static func runBlockingProcess(executable: String, args: [String], timeoutSeconds: Int) -> ProcessRunResult {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = args
-
+    static var augmentedEnvironment: [String: String] {
         // Augment PATH so `gws` can find its own helpers (some versions invoke
         // git/etc.) and so `#!/usr/bin/env node` shims resolve ~/.local/bin.
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = BashTools.augmentedPath(env["PATH"])
-        process.environment = env
+        return env
+    }
+
+    static func runBlockingProcess(executable: String, args: [String], timeoutSeconds: Int,
+                                   environment: [String: String] = augmentedEnvironment) -> ProcessRunResult {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = args
+        process.environment = environment
 
         let outPipe = Pipe()
         let errPipe = Pipe()

@@ -870,11 +870,20 @@ enum ManagedPlaywright {
     static func runDetached(executable: String, arguments: [String], cwd: URL?,
                             environment: [String: String], timeout: TimeInterval) -> RunResult {
         let process = Process()
+        #if os(macOS)
+        guard let launch = try? PackCLT.protectedLaunch([executable] + arguments, environment: environment, cwd: cwd) else {
+            return RunResult(exitCode: 127, output: "\(executable) is not installed", processGroupVerifiedGone: nil)
+        }
+        defer { try? FileManager.default.removeItem(at: launch.front) }
+        var env = launch.environment
+        let (exe, launchArgs) = BashTools.detachedInvocation(executable: launch.argv[0], arguments: Array(launch.argv.dropFirst()))
+        #else
+        var env = environment
         let (exe, launchArgs) = BashTools.detachedInvocation(executable: executable, arguments: arguments)
+        #endif
         process.executableURL = URL(fileURLWithPath: exe)
         process.arguments = launchArgs
         if let cwd { process.currentDirectoryURL = cwd }
-        var env = environment
         let pgidFile = FileManager.default.temporaryDirectory.appendingPathComponent(
             "briglia-playwright-pgid-\(UUID().uuidString)")
         env["BRIGLIA_SETSID_PGID_FILE"] = pgidFile.path

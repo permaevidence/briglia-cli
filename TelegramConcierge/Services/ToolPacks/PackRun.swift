@@ -78,11 +78,20 @@ enum PackRun {
         }
         // M2b: an activated project venv wins over Briglia's python3/pip
         // (VIRTUAL_ENV is the user's; it is never set or replaced here).
-        if inv.pack == PythonPack.id, PythonUserEnv.aliases.contains(inv.command),
-           let prog = PythonUserEnv.activatedVenvProgram(inv.command), let launch = PackCLT.launch(prog + inv.args) {
-            var cargs: [UnsafeMutablePointer<CChar>?] = launch.map { strdup($0) }
-            cargs.append(nil)
-            execv(launch[0], cargs)
+        if inv.pack == PythonPack.id, PythonUserEnv.aliases.contains(inv.command) {
+            switch PythonUserEnv.activatedVenvProgram(inv.command, args: inv.args) {
+            case .none: break
+            case .run(let launch):
+                var cargs: [UnsafeMutablePointer<CChar>?] = launch.map { strdup($0) }
+                cargs.append(nil)
+                execv(launch[0], cargs)
+                #if os(macOS)
+                fallthrough
+                #endif
+            case .unavailable:
+                printErr("\(inv.command): cannot run the activated project environment. Repair or deactivate VIRTUAL_ENV before retrying.")
+                exit(exitFailure)
+            }
         }
         let table = PackPinTable.compiled
         // LibreOffice (plan §32.6): never an exec; the pack on Linux, the

@@ -1000,7 +1000,7 @@ enum PythonUserEnv {
         }
         defer { try? FileManager.default.removeItem(at: front) }
         var worker = env
-        do { worker["PATH"] = try PackCLT.workerPath(env["PATH"] ?? "/usr/bin:/bin", front: front) }
+        do { worker["PATH"] = try PackCLT.workerPath(env, front: front) }
         catch { return RunResult(ok: false, tail: "\(error)") }
         p.environment = worker
         #else
@@ -1328,17 +1328,25 @@ enum PythonUserEnv {
         return PackCLT.pythonForProbe(p)
     }
 
-    /// An activated project venv (`VIRTUAL_ENV`, not Briglia's own
-    /// environment) wins over Briglia's python3/pip: the program it would
-    /// run, or nil.
-    static func activatedVenvProgram(_ command: String, environment: [String: String] = ProcessInfo.processInfo.environment) -> [String]? {
-        guard let v = environment["VIRTUAL_ENV"], v.hasPrefix("/"), RuntimeFS.kind(v + "/pyvenv.cfg") == .regular else { return nil }
-        if let real = PackStore.realPath(v), let mine = PackStore.realPath(root.path), real == mine || real.hasPrefix(mine + "/") { return nil }
+    enum ProjectLaunch {
+        case none, unavailable
+        case run([String])
+    }
+
+    /// Once a project is selected, a failed interpreter lookup must never
+    /// redirect a package operation to Briglia's or the system's Python.
+    static func activatedVenvProgram(_ command: String, args: [String],
+                                     environment: [String: String] = ProcessInfo.processInfo.environment) -> ProjectLaunch {
+        guard let v = environment["VIRTUAL_ENV"], v.hasPrefix("/"), RuntimeFS.kind(v + "/pyvenv.cfg") == .regular else { return .none }
+        if let real = PackStore.realPath(v), let mine = PackStore.realPath(root.path), real == mine || real.hasPrefix(mine + "/") { return .none }
         let direct = v + "/bin/" + command
-        if access(direct, X_OK) == 0, let tool = PackCLT.resolved(direct) { return [tool] }
-        if isPip(command), access(v + "/bin/python", X_OK) == 0,
-           let python = PackCLT.resolved(v + "/bin/python") { return [python, "-m", "pip"] }
-        return nil
+        let program = isPip(command) && access(direct, X_OK) != 0 ? [v + "/bin/python", "-m", "pip"] : [direct]
+        #if os(macOS)
+        guard let launch = PackCLT.projectLaunch(program + args, environment: environment) else { return .unavailable }
+        return .run(launch)
+        #else
+        return access(program[0], X_OK) == 0 ? .run(program + args) : .none
+        #endif
     }
 
     // MARK: status

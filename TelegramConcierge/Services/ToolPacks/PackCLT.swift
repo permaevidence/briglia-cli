@@ -39,8 +39,17 @@ enum PackCLT {
         var readLink: (String) -> String?
         var isRegularExecutable: (String) -> Bool
 
-        static var live: Probe {
-            Probe(developerDir: ProcessInfo.processInfo.environment["DEVELOPER_DIR"],
+        static var live: Probe { child(ProcessInfo.processInfo.environment) }
+
+        static func child(_ environment: [String: String]) -> Probe {
+            var selection = environment["DEVELOPER_DIR"]
+            // An isolated child's default selection (including env -i/-u)
+            // must never fall back to the host's Xcode or standalone CLT.
+            if let bin = PackCLT.testBin, (selection ?? "").isEmpty {
+                selection = bin + "/default"
+            }
+            return Probe(
+                  developerDir: selection,
                   readLink: { p in
                       var buf = [CChar](repeating: 0, count: Int(PATH_MAX) + 1)
                       let n = readlink(p, &buf, buf.count - 1)
@@ -76,13 +85,13 @@ enum PackCLT {
     /// Resolve aliases too (including e.g. a versioned Python symlink).
     /// Use the actual tool directly so a child with a different environment
     /// never asks Apple's dispatcher to repeat the selection.
-    static func resolved(_ path: String) -> String? {
+    static func resolved(_ path: String, probe: Probe = .live) -> String? {
         #if os(macOS)
         var st = stat()
         guard stat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG,
               let real = PackStore.realPath(path) else { return nil }
         guard let name = shimName(path) ?? shimName(real) else { return path }
-        return developerTool(name)
+        return developerTool(name, probe)
         #else
         return path
         #endif
@@ -93,18 +102,24 @@ enum PackCLT {
     static func pythonForProbe(_ candidate: String) -> String? {
         guard let tool = resolved(candidate) else { return nil }
         #if os(macOS)
-        guard let file = FileHandle(forReadingAtPath: tool) else { return nil }
-        defer { try? file.close() }
-        guard let head = try? file.read(upToCount: 128), head.count >= 4 else { return nil }
-        if RuntimeSeams.env("BRIGLIA_PYTHON_TEST_BASE_DIRS") != nil,
-           head.starts(with: TestToolShims.pythonHeader.utf8) { return tool }
-        switch head.prefix(4).reduce(UInt32(0), { ($0 << 8) | UInt32($1) }) {
-        case 0xcffaedfe, 0xfeedfacf, 0xcafebabe, 0xcafebabf, 0xbebafeca, 0xbfbafeca: break
-        default: return nil
-        }
+        guard isNative(tool) else { return nil }
         #endif
         return tool
     }
+
+    #if os(macOS)
+    private static func isNative(_ tool: String) -> Bool {
+        guard let file = FileHandle(forReadingAtPath: tool) else { return false }
+        defer { try? file.close() }
+        guard let head = try? file.read(upToCount: 128), head.count >= 4 else { return false }
+        if head.starts(with: TestToolShims.pythonHeader.utf8),
+           RuntimeSeams.env("BRIGLIA_PYTHON_TEST_BASE_DIRS") != nil { return true }
+        switch head.prefix(4).reduce(UInt32(0), { ($0 << 8) | UInt32($1) }) {
+        case 0xcffaedfe, 0xfeedfacf, 0xcafebabe, 0xcafebabf, 0xbebafeca, 0xbfbafeca: return true
+        default: return false
+        }
+    }
+    #endif
 
     /// Python itself must pass the same check as the cached interpreter.
     /// A pip entry point can also be a script, but only when its fully
@@ -112,11 +127,11 @@ enum PackCLT {
     static func pythonFallback(_ candidate: String, pip: Bool, args: [String]) -> [String]? {
         guard let tool = resolved(candidate), PackLaunchers.header(of: tool) == nil else { return nil }
         #if os(macOS)
-        if pythonForProbe(tool) == nil {
+        if !isNative(tool) {
             guard pip, let plan = dispatch([tool] + args, environment: ProcessInfo.processInfo.environment, cwd: nil),
                   plan.command < plan.argv.count,
-                  let python = pythonForProbe(plan.argv[plan.command]),
-                  (python as NSString).lastPathComponent.hasPrefix("python") else { return nil }
+                  isNative(plan.argv[plan.command]),
+                  (plan.argv[plan.command] as NSString).lastPathComponent.hasPrefix("python") else { return nil }
             return plan.argv
         }
         #endif
@@ -131,7 +146,7 @@ enum PackCLT {
         }
     }
 
-    static func find(_ name: String, on path: String, cwd: URL? = nil) -> String? {
+    static func find(_ name: String, on path: String, cwd: URL? = nil, probe: Probe = .live) -> String? {
         #if os(macOS)
         let directory = cwd ?? URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
         #else
@@ -140,16 +155,45 @@ enum PackCLT {
         for dir in directories(path, cwd: directory) {
             let candidate = "\(dir.path)/\(name)"
             if FileManager.default.isExecutableFile(atPath: candidate),
-               let tool = resolved(candidate), !PackLaunchers.isLineScript(tool) { return tool }
+               let tool = resolved(candidate, probe: probe), !PackLaunchers.isLineScript(tool) { return tool }
         }
         return nil
     }
 
     #if os(macOS)
-    /// Protect bare lookups delegated to pip or an MCP server. Builds can
-    /// change directories, so only a server with a known starting directory
-    /// can pin a relative entry ahead of a system shim.
-    static func workerPath(_ path: String, front: URL, cwd: URL? = nil) throws -> String {
+    /// Python locates pyvenv.cfg from the invoked path. Check its directory
+    /// without following the last symlink. Neither rewriting a shim to a
+    /// developer target nor resolving a pip shebang outside the venv is safe.
+    static func projectLaunch(_ argv: [String], environment: [String: String]) -> [String]? {
+        let probe = Probe.child(environment)
+        guard let program = argv.first, resolved(program, probe: probe) == program else { return nil }
+        if isNative(program) { return argv }
+        guard PythonUserEnv.isPip((program as NSString).lastPathComponent),
+              let plan = dispatch(argv, environment: environment, cwd: nil), plan.command < plan.argv.count,
+              let bin = PackStore.realPath((program as NSString).deletingLastPathComponent) else { return nil }
+        let interpreter = plan.argv[plan.command]
+        guard (interpreter as NSString).lastPathComponent.hasPrefix("python"),
+              PackStore.realPath((interpreter as NSString).deletingLastPathComponent) == bin,
+              isNative(interpreter) else { return nil }
+        return plan.argv
+    }
+
+    /// A shell interpreter says nothing about where a developer-tool
+    /// wrapper forwards. Keep native tools, our launchers and Python entry
+    /// points with a checked Python interpreter. Ordinary server scripts
+    /// (including node/npm launchers) get the protected PATH below.
+    private static func requiresPythonEntryPoint(_ tool: String) -> Bool {
+        let name = (tool as NSString).lastPathComponent.lowercased()
+        guard shimNames.contains(name) || name.hasPrefix("python3."), !isNative(tool) else { return false }
+        if (tool as NSString).deletingLastPathComponent == RuntimePaths.binDir.path,
+           let header = PackLaunchers.header(of: tool),
+           header == PackLaunchers.launcherHeader || header == PackLaunchers.placeholderHeader { return false }
+        return true
+    }
+
+    /// Protect delegated lookups using the final command's environment.
+    static func workerPath(_ environment: [String: String], front: URL, cwd: URL? = nil) throws -> String {
+        let path = environment["PATH"] ?? "/usr/bin:/bin"
         let dirs = directories(path, cwd: cwd)
         for name in placeholderNames + ["python", "pip"] {
             guard let dir = dirs.first(where: { dir in
@@ -158,7 +202,7 @@ enum PackCLT {
                 return stat(candidate, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG && access(candidate, X_OK) == 0
             }) else { continue }
             let first = "\(dir.path)/\(name)"
-            let target = launch([first], environment: ["PATH": path], cwd: cwd)
+            let target = dispatch([first], environment: environment, cwd: cwd, automatic: true)?.argv
             // Leave an earlier binary or directly usable script in place.
             // If dispatch redirected any interpreter, pin the checked argv.
             if !dir.relative, let target, target.last == first,
@@ -179,17 +223,33 @@ enum PackCLT {
         return front.path + ":" + path
     }
 
-    static func serverLaunch(_ argv: [String], environment: [String: String], cwd: URL, front: URL) throws
-        -> (argv: [String], environment: [String: String])? {
-        guard var plan = dispatch(argv, environment: environment, cwd: cwd) else { return nil }
-        let protected = try workerPath(plan.path, front: front, cwd: cwd)
+    struct ProtectedLaunch {
+        let argv: [String]
+        let environment: [String: String]
+        let front: URL
+    }
+
+    /// The caller keeps the private PATH entries until its child exits.
+    static func protectedLaunch(_ argv: [String], environment: [String: String], cwd: URL? = nil) throws -> ProtectedLaunch? {
+        let directory = cwd ?? URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+        guard var plan = dispatch(argv, environment: environment, cwd: directory, automatic: true) else { return nil }
+        let front = FileManager.default.temporaryDirectory.appendingPathComponent("briglia-tools-\(UUID().uuidString)")
+        guard !front.path.contains(":"), mkdir(front.path, 0o700) == 0 else {
+            throw PackStoreError("could not prepare the worker's PATH")
+        }
+        let protected: String
+        do { protected = try workerPath(plan.environment, front: front, cwd: directory) }
+        catch {
+            try? FileManager.default.removeItem(at: front)
+            throw error
+        }
         var child = environment
         child["PATH"] = protected
         // A nested env may reset PATH after the trampoline starts.
         if plan.command > 0, plan.command < plan.argv.count {
             plan.argv.insert("PATH=" + protected, at: plan.command)
         }
-        return (plan.argv, child)
+        return ProtectedLaunch(argv: plan.argv, environment: child, front: front)
     }
 
     /// Empty for a binary. An unreadable or ambiguous interpreter line
@@ -204,9 +264,9 @@ enum PackCLT {
         var words = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
         guard let exe = words.first, exe.hasPrefix("/") else { return nil }
         // Keep the split string as one operand, just like a direct env -S.
-        if PackStore.realPath(exe) == "/usr/bin/env", words.dropFirst().first == "-S" {
-            guard words.count > 2 else { return nil }
-            words = [exe, "-S", words.dropFirst(2).joined(separator: " ")]
+        if PackStore.realPath(exe) == "/usr/bin/env", words.dropFirst().first?.hasPrefix("-S") == true {
+            let parts = line.split(maxSplits: 1, whereSeparator: { $0 == " " || $0 == "\t" })
+            words = [exe, "-S", String(parts[1].dropFirst(2))]
         }
         return words
     }
@@ -225,23 +285,84 @@ enum PackCLT {
     }
 
     #if os(macOS)
-    /// Track the final command and its effective PATH as well as argv.
-    /// An env assignment or reset can override even an entry-specific PATH.
-    private static func dispatch(_ argv: [String], environment: [String: String], cwd: URL?)
-        -> (argv: [String], command: Int, path: String)? {
+    /// Decode literal env -S arguments once, before looking up the command.
+    /// No shell evaluation or variable substitution. Quotes can cover part
+    /// of a word, and an empty quoted argument still occupies an argv slot.
+    private static func splitString(_ operand: String) -> [String]? {
+        guard !operand.utf8.contains(0) else { return nil }
+        var words: [String] = []
+        var word = ""
+        var started = false
+        var quote: Character?
+        var chars = operand.makeIterator()
+        func finishWord() {
+            if started { words.append(word) }
+            word = ""
+            started = false
+        }
+        parse: while let ch = chars.next() {
+            if quote == nil {
+                if ch.isWhitespace { finishWord(); continue }
+                if ch == "#" && !started { break }
+            }
+            if ch == quote {
+                quote = nil
+            } else if quote == nil && (ch == "'" || ch == "\"") {
+                quote = ch
+            } else if ch == "\\" {
+                guard let next = chars.next() else { return nil }
+                if quote == "'" {
+                    if next != "'" && next != "\\" { word.append("\\") }
+                    word.append(next)
+                } else {
+                    switch next {
+                    case "\\", "\"", "'", "#", "$", " ": word.append(next)
+                    case "_":
+                        if quote == nil { finishWord(); continue }
+                        word.append(" ")
+                    case "c" where quote == nil: break parse
+                    case "f": word.append("\u{c}")
+                    case "n": word.append("\n")
+                    case "r": word.append("\r")
+                    case "t": word.append("\t")
+                    case "v": word.append("\u{b}")
+                    default: return nil
+                    }
+                }
+            } else {
+                if ch == "$" && quote != "'" { return nil }
+                word.append(ch)
+            }
+            started = true
+        }
+        guard quote == nil else { return nil }
+        finishWord()
+        return words.isEmpty ? nil : words
+    }
+
+    /// Track both lookup variables across nested env commands and shebangs.
+    private static func dispatch(_ argv: [String], environment: [String: String], cwd: URL?, automatic: Bool = false)
+        -> (argv: [String], command: Int, environment: [String: String])? {
         var result = argv
         let directory = cwd ?? URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
         let systemPath = "/usr/bin:/bin"
-        var path = environment["PATH"] ?? systemPath
+        var child = environment
         var i = 0
         var scripts = 0
+        var splits = 0
+        var requiresPython = false
         while i < result.count {
             let command = result[i]
+            let probe = Probe.child(child)
             let tool = command.contains("/")
-                ? resolved(URL(fileURLWithPath: command, relativeTo: directory).path)
-                : find(command, on: path, cwd: directory)
+                ? resolved(URL(fileURLWithPath: command, relativeTo: directory).path, probe: probe)
+                : find(command, on: child["PATH"] ?? systemPath, cwd: directory, probe: probe)
             guard let tool, let words = interpreter(tool) else { return nil }
             result[i] = tool
+            if automatic && requiresPythonEntryPoint(tool) {
+                guard !words.isEmpty, !(tool as NSString).lastPathComponent.lowercased().hasPrefix("python") else { return nil }
+                requiresPython = true
+            }
             if !words.isEmpty {
                 scripts += 1
                 guard scripts <= 8 else { return nil }
@@ -255,29 +376,33 @@ enum PackCLT {
                 let arg = result[i]
                 if options && arg == "--" { options = false; i += 1; continue }
                 if options && arg.hasPrefix("-S") {
-                    // Only simple words. Never forward a second split,
-                    // expansion or substitution to env after validation.
+                    splits += 1
                     let end = arg == "-S" ? i + 1 : i
-                    guard end < result.count else { return nil }
+                    guard splits <= 8, end < result.count else { return nil }
                     let operand = end == i ? String(arg.dropFirst(2)) : result[end]
-                    guard !operand.contains(where: { "'\"\\$#\n\r\0".contains($0) }) else { return nil }
-                    let words = operand.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
-                    guard !words.isEmpty else { return nil }
+                    guard let words = splitString(operand) else { return nil }
                     result.replaceSubrange(i...end, with: words)
                     continue
                 }
-                if options && (arg == "-i" || arg == "-") { path = systemPath }
-                else if options && arg == "-u", i + 1 < result.count {
-                    i += 1
-                    if result[i] == "PATH" { path = systemPath }
-                } else if arg.contains("=") {
+                if options && (arg == "-i" || arg == "-") { child.removeAll() }
+                else if options && arg.hasPrefix("-u") {
+                    if arg == "-u" { i += 1 }
+                    guard i < result.count else { return nil }
+                    child.removeValue(forKey: arg == "-u" ? result[i] : String(arg.dropFirst(2)))
+                } else if options && arg.hasPrefix("-") {
+                    guard arg == "-v" else { return nil }
+                } else if let equals = arg.firstIndex(of: "=") {
                     options = false
-                    if arg.hasPrefix("PATH=") { path = String(arg.dropFirst(5)) }
-                } else if !options || arg != "-v" { break }
+                    child[String(arg[..<equals])] = String(arg[arg.index(after: equals)...])
+                } else { break }
                 i += 1
             }
         }
-        return (result, i, path)
+        if requiresPython {
+            guard i < result.count, (result[i] as NSString).lastPathComponent.hasPrefix("python"),
+                  isNative(result[i]) else { return nil }
+        }
+        return (result, i, child)
     }
     #endif
 

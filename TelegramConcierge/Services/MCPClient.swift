@@ -125,15 +125,12 @@ actor MCPClient {
         #if os(macOS)
         // Protect lookups delegated by the server (including a shell
         // launcher) for the lifetime of this process, using its own PATH.
-        let front = FileManager.default.temporaryDirectory.appendingPathComponent("mcp-tools-\(UUID().uuidString)")
-        guard !front.path.contains(":"), mkdir(front.path, 0o700) == 0 else {
-            throw MCPClientError.spawnFailed("could not prepare the server's PATH")
-        }
-        var started = false
-        defer { if !started { try? FileManager.default.removeItem(at: front) } }
-        guard let server = try PackCLT.serverLaunch([executable] + arguments, environment: environment, cwd: cwd, front: front) else {
+        guard let server = try PackCLT.protectedLaunch([executable] + arguments, environment: environment, cwd: cwd) else {
             throw MCPClientError.spawnFailed("\(executable) is not installed")
         }
+        let front = server.front
+        var started = false
+        defer { if !started { try? FileManager.default.removeItem(at: front) } }
         let resolved = (executable: server.argv[0], arguments: Array(server.argv.dropFirst()))
         proc.environment = server.environment
         #else
