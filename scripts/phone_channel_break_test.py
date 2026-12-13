@@ -1724,6 +1724,27 @@ BREAKS = [
     ("N346 after a restart the link drops every backlog wrap (a text the phone sent while the computer was off is never taken)", 'LV1', SERVICE,
      '        case .wrap(let wrap, let relay, let live):\n',
      '        case .wrap(let wrap, let relay, let live):\n            guard live else { return }\n', 'host-presence'),
+    # --stop-after needs enough of the assertion name to skip earlier RG18f/RG18j checks.
+    ("X81-R1a existing evidence short-circuits the session before it repairs the missing relay identity",
+     "RG18f missing relay state, same owner", SERVICE,
+     "            record = stored\n",
+     "            if stored.entries.contains(entry) { return }\n"
+     "            record = stored\n", "manager-guards"),
+    # The guard must refuse before the next session. Repairing here bypasses the
+    # outbox, outstanding announcement, current pairing and loss checks in confirm.
+    ("X81-R1b checking relay availability rewrites a malformed identity before a qualifying session",
+     "RG18f malformed identity in relay state, same owner", SERVICE,
+     "        ReachRule.savedRelayUsable(disk.loadRelays(), accepts: { configuration.endpoint($0) != nil })",
+     "        let files = PhoneSideFiles(directory: disk.directory)\n"
+     "        if let saved = files.load(PhoneRelayStateDocument.self, PhoneSideFiles.relayStateFileName, empty: PhoneRelayStateDocument()),\n"
+     "           let id = saved.id, !ConversationManager.validPairingID(id), let state = delivery.relayState {\n"
+     "            _ = delivery.saveRelayState(state)\n"
+     "        }\n"
+     "        return ReachRule.savedRelayUsable(disk.loadRelays(), accepts: { configuration.endpoint($0) != nil })", "manager-guards"),
+    ("X81-R3a a wipe leaves losses from the previous generation active in memory",
+     "RG18j a wipe with a loss still in memory", S + "PhoneLink/PhoneLinkIdentity.swift",
+     "        return Set((known[key(directory)] ?? [:]).filter { $0.value == wipe }.keys)",
+     "        return Set((known[key(directory)] ?? [:]).keys)", "manager-guards"),
 ]
 
 

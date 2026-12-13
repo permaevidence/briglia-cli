@@ -452,6 +452,20 @@ BREAKS = [
     ("L12 a typed system item is no longer refused", "live3: an explicitly typed system item is still refused", W + "SIWCBody.swift",
      "                if object[\"type\"]?.responsesString == \"message\" && object[\"role\"]?.responsesString == \"system\" {",
      "                if object[\"type\"]?.responsesString == \"message\" && object[\"role\"]?.responsesString == \"never\" {", "live-replay"),
+    ("X81-R2a a paste with no live session claims it ended the attempt", "AI16i: late paste immediately after A ended",
+     W + "SIWCFlow.swift",
+     "            return PasteResult(reply: noneWaitingReply(text, after: status), status: status)\n"
+     "        }\n        guard status.state == \"waiting\", !s.claimed else {",
+     "            return PasteResult(reply: noneWaitingReply(text, after: status), status: status, endedAttempt: true)\n"
+     "        }\n        guard status.state == \"waiting\", !s.claimed else {", "attempt-ids"),
+    ("X81-R2b the menu attaches siwc_outcome even when the paste ended no attempt", "AI16j: late paste for A after B ended",
+     "TelegramConcierge/CLI/Menu/MenuWorkflow+SIWC.swift",
+     '            if result.endedAttempt, ["done", "failed", "cancelled"].contains(result.status.state),',
+     '            if ["done", "failed", "cancelled"].contains(result.status.state),', "attempt-ids"),
+    ("X81-R3b ChildProcess.finish stops polling stderr at stdout EOF", "AI15b: stderr drains past stdout EOF",
+     "TelegramConcierge/CLI/SelftestChildProcess.swift",
+     "            if !fds.contains(where: { $0.fd >= 0 }) {",
+     "            if fds[0].fd < 0 {", "attempt-ids"),
 ]
 
 

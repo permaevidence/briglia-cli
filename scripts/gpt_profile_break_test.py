@@ -307,6 +307,17 @@ BREAKS = [
     ("B2 legacy refusal page promises a paste-back", "legacy listener: a refusal is a readable page", [(S + "SubscriptionBrowserLogin.swift",
         "    static let callbackPolicy = QuickSetupHTTPServer.Policy.legacyOAuthCallback",
         "    static let callbackPolicy = QuickSetupHTTPServer.Policy.oauthCallback")], SUB_RUN),
+    # Retry a hard link once, then refuse it so the poll can report the extra open.
+    ("X81-R4a the reader reopens a multiply linked auth.json",
+     "neither reader nor poll retries a multiply linked credential", [
+        (S + "SubscriptionAuth.swift", "        for _ in 0..<3 {", "        for attempt in 0..<3 {"),
+        (S + "SubscriptionAuth.swift", "            if info.st_nlink == 0 { continue }",
+         "            if info.st_nlink == 0 || (info.st_nlink > 1 && attempt == 0) { continue }")], SUB_RUN),
+    # The fixture replaces only the first three descriptors. An unbounded loop
+    # succeeds on open four and reaches the explicit failure assertion.
+    ("X81-R4b the reader retries atomic replacements without a bound",
+     "atomic replacement read is bounded", [(S + "SubscriptionAuth.swift",
+        "        for _ in 0..<3 {", "        for _ in (0...) {")], SUB_RUN),
     # 0.2.71 Linux audit: the shell checks work on Unicode scalars ("\r\n" is
     # ONE Character, and Foundation's String search differs by platform).
     ("X2 heredoc body expansion check back on Characters", "I does not intercept: unquoted body with $ + combining mark", [(S + "ToolExecutor+GPTPatch.swift",
