@@ -141,19 +141,12 @@ extension PacksHarness {
         // Publish readiness from the child after it has opened the FIFO
         // and installed its signal dispositions, before recovery sends TERM.
         let fifo = group.appendingPathComponent("wt-release").path
-        let ready = group.appendingPathComponent("wt-ready").path
+        let ready = fifo + ".ready"
         guard mkfifo(fifo, 0o600) == 0 else { throw PackStoreError("TB88 mkfifo") }
         defer { unlink(fifo); unlink(ready) }
         let gate = open(fifo, O_RDWR | O_NONBLOCK | O_CLOEXEC)
         guard gate >= 0 else { throw PackStoreError("TB88 open FIFO") }
-        let script = """
-        exec >/dev/null 2>&1
-        trap 'exit 0' TERM
-        /bin/sh -c 'trap "" TERM HUP; echo "$$" > "$1"; read -r release' child "$2" < "$1" &
-        wait "$!"
-        exit 1
-        """
-        guard let leader = PacksRun.spawnGroup(["/bin/sh", "-c", script, "leader", fifo, ready]) else {
+        guard let leader = PacksRun.spawnGroup([selfPath, "__packs-selftest", "--op", "tb88-leader", "--pack", fifo]) else {
             close(gate)
             throw PackStoreError("TB88 spawn")
         }
@@ -176,7 +169,7 @@ extension PacksHarness {
             return child != nil
         }
         guard started, let child, let start = RuntimeProcessIdentity.startTime(pid: leader), getpgid(leader) == leader else {
-            check("TB88", label, false, "leader \(leader) and its live child were not ready in the same group")
+            check("TB88", label, false, "inconclusive: leader \(leader) and its live child were not ready in the same group")
             return
         }
         try PackSupervisorRecords.appendWorker(lock, .init(pgid: leader, leaderPid: leader, leaderStart: start, step: "selftest-0"))
@@ -222,5 +215,35 @@ extension PacksHarness {
         check("TB91", "recovery: a different boot id counts every group as gone (nothing signalled)", rec3.kind == .clean && kill(leader, 0) == 0, "\(rec3)")
         for m in members { kill(m.pid, SIGKILL) }
         kill(leader, SIGKILL); waitpid(leader, &st, 0)
+    }
+}
+
+extension PacksSelftestOps {
+    /// TB88's group leader. Unlike the worker launcher, spawnGroup inherits
+    /// ignored signals and the calling thread's mask. Handle TERM directly
+    /// before the child can announce readiness, even while blocked in waitpid.
+    static func tb88Leader(fifo: String) -> Never {
+        signal(SIGTERM, { _ in _exit(0) })
+        var term = sigset_t()
+        sigemptyset(&term)
+        sigaddset(&term, SIGTERM)
+        guard pthread_sigmask(SIG_UNBLOCK, &term, nil) == 0 else { _exit(2) }
+
+        // No new process group. Only the harness holds the FIFO writer.
+        let script = """
+        exec < "$1" >/dev/null 2>&1
+        trap "" TERM HUP
+        echo "$$" > "$1.ready" || exit 2
+        read -r release
+        """
+        let words = ["/bin/sh", "-c", script, "child", fifo]
+        let argv: [UnsafeMutablePointer<CChar>?] = words.map { strdup($0) } + [nil]
+        var child: pid_t = 0
+        let rc = posix_spawn(&child, "/bin/sh", nil, nil, argv, environ)
+        for arg in argv { free(arg) }
+        guard rc == 0 else { _exit(2) }
+        var status: Int32 = 0
+        while waitpid(child, &status, 0) < 0 && errno == EINTR {}
+        _exit(1) // Child ended first. Only the TERM handler may exit zero.
     }
 }

@@ -394,6 +394,9 @@ enum PacksSelftestOps {
             lock.release()
         case "install":
             install(pack ?? "")
+        case "tb88-leader":
+            guard let pack else { throw ExitCode(3) }
+            tb88Leader(fifo: pack)
         case "zip-list":
             zipList(pack ?? "")
         case "legacy-remove":
