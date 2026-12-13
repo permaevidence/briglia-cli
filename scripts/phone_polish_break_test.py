@@ -135,9 +135,13 @@ def build(tree, scratch):
 PRIVATE_NAME = f"briglia-polish-breaks-{os.getpid()}"
 
 
-def private_binary(binary, workdir):
-    """The freshly built binary under the private name, inside the scratch directory."""
-    linked = Path(workdir) / PRIVATE_NAME
+def private_binary(binary):
+    """Keep the private link beside SwiftPM's real resource bundle.
+
+    ProfileHarness links it into child installs and the upgrade fixtures
+    copy it into two independent, writable releases.
+    """
+    linked = binary.parent / PRIVATE_NAME
     if linked.exists() or linked.is_symlink():
         linked.unlink()
     try:
@@ -159,10 +163,16 @@ def selftest(binary, workdir, command):
     name = Path(binary).name
     if name != PRIVATE_NAME or name == "briglia":
         raise RuntimeError(f"refusing to launch {name!r}: selftests run only under the private name {PRIVATE_NAME}")
-    env = {k: v for k, v in os.environ.items() if not k.startswith("BRIGLIA_")}
-    env["XDG_CONFIG_HOME"] = str(Path(workdir) / "outer-config")
-    env["XDG_DATA_HOME"] = str(Path(workdir) / "outer-data")
-    return run([str(binary)] + command.split(), workdir, timeout=1800, env=env)
+    # Stage 3 creates Git repositories and commits in the parent process
+    # as well as running children with ProfileHarness's private home.
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("BRIGLIA_", "ADA_", "GIT_"))}
+    home = Path(workdir) / "outer-home"
+    for sub in (".config", ".local/share", ".cache"):
+        (home / sub).mkdir(parents=True, exist_ok=True)
+    env.update(HOME=str(home), CFFIXED_USER_HOME=str(home), GIT_CONFIG_NOSYSTEM="1",
+               XDG_CONFIG_HOME=str(home / ".config"), XDG_DATA_HOME=str(home / ".local/share"),
+               XDG_CACHE_HOME=str(home / ".cache"))
+    return run([str(binary)] + command.split(), Path(workdir) / "tree", timeout=1800, env=env)
 
 
 def isolation_selftest():
@@ -170,21 +180,27 @@ def isolation_selftest():
     global run
     seen = []
     real = run
-    run = lambda cmd, cwd, timeout=None, env=None: seen.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", "")
+    run = lambda cmd, cwd, timeout=None, env=None: seen.append((cmd, cwd, env)) or subprocess.CompletedProcess(cmd, 0, "", "")
     work = Path(tempfile.mkdtemp(prefix="briglia-polish-iso-"))
     try:
-        fake = work / "briglia"
+        (work / "bin").mkdir()
+        (work / "tree").mkdir()
+        fake = work / "bin" / "briglia"
         fake.write_text("#!/bin/sh\nexit 0\n")
         refused = False
         try:
             selftest(fake, work, POLISH)
         except RuntimeError:
             refused = True
-        linked = private_binary(fake, work)
+        linked = private_binary(fake)
         selftest(linked, work, MW_POLISH)
-        ok = refused and len(seen) == 1 and Path(seen[0][0]).name == PRIVATE_NAME and seen[0][1:] == MW_POLISH.split()
+        selftest(linked, work, MULTI)
+        ok = (refused and linked == fake.parent / PRIVATE_NAME
+              and [cmd for cmd, _, _ in seen] == [[str(linked)] + command.split() for command in (MW_POLISH, MULTI)]
+              and all(cwd == work / "tree" and env["HOME"] == env["CFFIXED_USER_HOME"] == str(work / "outer-home")
+                      and "GIT_DIR" not in env and "GIT_WORK_TREE" not in env for _, cwd, env in seen))
         print(("✔" if ok else "✖") + " ISO1 the runner refuses a binary named briglia and launches only the private name"
-              + ("" if ok else f" (refused {refused}, launched {seen})"))
+              + ("" if ok else f" (refused {refused}, launched {[cmd for cmd, _, _ in seen]})"))
         return 0 if ok else 1
     finally:
         run = real
@@ -236,25 +252,30 @@ def main():
         shutil.copy2(ROOT / name, tree / name)
     shutil.copytree(ROOT / "TelegramConcierge", tree / "TelegramConcierge")
     shutil.copytree(ROOT / "BrigliaLink", tree / "BrigliaLink")
+    shutil.copytree(ROOT / "scripts", tree / "scripts")  # same layout as multi_assistant_break_test
     scratch = Path(args.keep_build) if args.keep_build else work / "build"
     failures = executed = 0
     kinds = {}
     preconditions = break_matcher.precondition_lines(ROOT, ["TelegramConcierge/CLI/ChatRetrySelftest*.swift", "TelegramConcierge/CLI/PolishSelftest.swift",
                                                          "TelegramConcierge/CLI/MultiAssistantSelftest*.swift",
                                                          "TelegramConcierge/CLI/MidturnWakeSelftest+Polish.swift"])
+    binary = None
     try:
-        binary = private_binary(build(tree, scratch), work)
+        binary = private_binary(build(tree, scratch))
         for command in sorted({b[5] for b in wanted}):
             r = selftest(binary, work, command)
             ok = r.returncode == 0
             print(("✔" if ok else "✖") + f" positive control: the unmodified copy passes {command}", flush=True)
             if not ok:
+                for line in r.stdout.splitlines():
+                    if line.lstrip().startswith("✖"):
+                        print(line)
                 print((r.stdout + r.stderr)[-3000:])
                 return 1
         for label, check, rel, old, new, command in wanted:
             original = mutate(tree, rel, old, new)
             try:
-                binary = private_binary(build(tree, scratch), work)
+                binary = private_binary(build(tree, scratch))
                 try:
                     r = selftest(binary, work, command)
                 except subprocess.TimeoutExpired:
@@ -282,11 +303,10 @@ def main():
         break_matcher.report(executed, failures, kinds)
         return 1 if failures else 0
     finally:
+        if binary is not None:
+            binary.unlink(missing_ok=True)
         forget_private_domain()
-        if not args.keep_build:
-            shutil.rmtree(work, ignore_errors=True)
-        else:
-            shutil.rmtree(tree, ignore_errors=True)
+        shutil.rmtree(work, ignore_errors=True)
 
 
 if __name__ == "__main__":

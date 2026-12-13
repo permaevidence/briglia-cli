@@ -286,6 +286,34 @@ extension PhoneManagerLab {
         // pass for the recorded one; nothing counts until it is back.
         let relayStateURL = dataRoot.appendingPathComponent(PhoneSideFiles.relayStateFileName)
         let relayStateSaved = try? Data(contentsOf: relayStateURL)
+        // Keep the owner running with its cached state. Even a phone with
+        // evidence already on file must make the guard's advice effective.
+        func checkRelayRepair(_ damage: String) async {
+            let missing = PhoneLinkConfirmations.relayState(directory: dataRoot) == nil && countsNow().isEmpty
+            let refusal = checked(["pairing": one.pairing, "keep_a_way": true])
+            let advised = refusal["code"] as? String == "last_way" && refusal["message"] as? String == ReachRule.phoneNotConfirmedMessage
+            let before = await phoneTwo.simulator.snapshot().sessions
+            await phoneTwo.simulator.stop()
+            await phoneTwo.simulator.start()
+            let completed = await freshSession(phoneTwo, after: before)
+            let counted = await transportEventually(15, { countsNow().contains(two.pairing) })
+            let restored = PhoneLinkConfirmations.relayState(directory: dataRoot)
+            log.check("RG18f \(damage) relay state, same owner → a completed session restores the identity and the guard counts the phone",
+                      missing && advised && completed && restored?.version == versionNow && counted && count() == 2,
+                      "missing \(missing) advised \(advised) completed \(completed) restored \(String(describing: restored)) counted \(counted)")
+        }
+        do {
+            try FileManager.default.removeItem(at: relayStateURL)
+            await checkRelayRepair("missing")
+            if let relayStateSaved, var object = try JSONSerialization.jsonObject(with: relayStateSaved) as? [String: Any] {
+                object.removeValue(forKey: "id")
+                _ = try PrivateStorage.writeAtomically(JSONSerialization.data(withJSONObject: object), to: relayStateURL, mode: 0o600)
+                await checkRelayRepair("identity-less")
+                object["id"] = "malformed"
+                _ = try PrivateStorage.writeAtomically(JSONSerialization.data(withJSONObject: object), to: relayStateURL, mode: 0o600)
+                await checkRelayRepair("malformed identity in")
+            } else { log.check("RG18f relay state repair fixture", false) }
+        } catch { log.check("RG18f relay state repair fixture", false, "\(error)") }
         try? FileManager.default.removeItem(at: relayStateURL)
         let stateGone = countsNow().isEmpty
         try? Data("{not json".utf8).write(to: relayStateURL)
@@ -417,6 +445,24 @@ extension PhoneManagerLab {
                     && refusedAfterSessionJ == "last_way" && notCountedJ
                     && wipedJ && sessionsAfterWipeJ && countsAfterWipeJ && count() == 2,
                   "before \(countedBeforeJ) other key \(ranUnderOtherJ) receipts \(receiptsWrittenJ) original back \(backUnderOriginalJ) \(refusedJ) sessions \(sessionsJ) \(refusedAfterSessionJ) wiped \(wipedJ) after \(sessionsAfterWipeJ)/\(countsAfterWipeJ)")
+
+        // Isolate the same-process exclusion from the persisted losses
+        // above. Keep the table populated through the wipe and new sessions.
+        if let link = manager.phoneLink, let device = link.pairedPhones()?.first {
+            let oldWipe = link.snapshot().wipeGeneration
+            let deviceID = PhoneLinkConfirmations.deviceID(device)
+            PhoneLinkLosses.note([deviceID], wipe: oldWipe, directory: dataRoot)
+            let present = PhoneLinkLosses.lost(directory: dataRoot, wipe: oldWipe).contains(deviceID)
+                && countsNow().intersection([one.pairing, two.pairing]).count == 1
+            let wiped = link.wipe() == .taken
+            let newWipe = link.snapshot().wipeGeneration
+            let cleared = newWipe > oldWipe && PhoneLinkLosses.lost(directory: dataRoot, wipe: newWipe).isEmpty
+            let sessions = await sessionsAgain()
+            let counted = await transportEventually(15, { countsNow().isSuperset(of: [one.pairing, two.pairing]) })
+            log.check("RG18j a wipe with a loss still in memory clears it for the new generation and later sessions do not revive it",
+                      present && wiped && cleared && sessions && counted && PhoneLinkLosses.lost(directory: dataRoot, wipe: newWipe).isEmpty,
+                      "present \(present) wiped \(wiped) cleared \(cleared) sessions \(sessions) counted \(counted)")
+        } else { log.check("RG18j same-process wipe fixture", false) }
 
         // RG18k: a relay state whose identity is not well formed (a JSON
         // string all the same) is never written into the record: the record

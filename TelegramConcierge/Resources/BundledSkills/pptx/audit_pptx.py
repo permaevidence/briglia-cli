@@ -18,8 +18,8 @@ Findings are leads for review, not verdicts. When LibreOffice is
 available, the rendered pages remain authoritative.
 
 Usage:
-  python3 audit_pptx.py deck.pptx
-  python3 audit_pptx.py deck.pptx --min-font-pt 9 --overflow-ratio 1.5
+  briglia-python audit_pptx.py deck.pptx
+  briglia-python audit_pptx.py deck.pptx --min-font-pt 9 --overflow-ratio 1.5
 """
 
 from __future__ import annotations

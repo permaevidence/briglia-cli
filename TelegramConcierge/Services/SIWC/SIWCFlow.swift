@@ -288,11 +288,13 @@ final class SIWCFlow {
     /// - `status`: that attempt's final answer when the paste ended it, its
     ///   current status when it continues (waiting, finishing, cancelling),
     ///   `status` when no attempt was live;
+    /// - `endedAttempt`: this call ended a live attempt, even without a callback.
     /// - `reportedByFinish`: the paste ended an attempt whose own finish
     ///   callback reports the outcome (its result message).
     struct PasteResult {
         var reply: String
         var status: Status
+        var endedAttempt = false
         var reportedByFinish = false
     }
 
@@ -308,7 +310,8 @@ final class SIWCFlow {
             return PasteResult(reply: noneWaitingReply(text, after: status), status: status)
         }
         func ended(_ reply: String) -> PasteResult {
-            PasteResult(reply: reply, status: s.final ?? status, reportedByFinish: s.final != nil && s.onFinish != nil)
+            PasteResult(reply: reply, status: s.final ?? status, endedAttempt: s.final != nil,
+                        reportedByFinish: s.final != nil && s.onFinish != nil)
         }
         if !SIWCActivity.shared.has(s.attempt.id) {
             await end(s, state: "cancelled", message: Self.cancelledElsewhere, outcome: "cancelled", cancelAttempt: false)
@@ -323,8 +326,7 @@ final class SIWCFlow {
         s.task?.cancel()
         s.authority = authority
         await handle(outcome, s)
-        let result = s.final ?? status
-        return PasteResult(reply: result.message ?? "Done.", status: result, reportedByFinish: s.final != nil && s.onFinish != nil)
+        return ended((s.final ?? status).message ?? "Done.")
     }
 
     /// The fixed reply to a paste with no attempt waiting; `after` is the

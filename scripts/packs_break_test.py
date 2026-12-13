@@ -647,12 +647,14 @@ MUTATIONS = [
     # P413 removed with its target: the M4 merge replaced firstUseExclusions by the skills' requires: scopes
     # (first-use rows are covered by __skills-requires-selftest SR72–SR75 and planted bugs P545/P548).
     ("P414", "a recorded refusal is not reported (a new request is made)", "TO15", "m5b engine decisions", OEN,
-     [("        if refused {", "        if refused && false {")]),
+     [('        case .failed(let rep, let retryAfter, let error):',
+       '        case .failed(let rep, let retryAfter, let error):\n'
+       '            if rep?.step == .refused { _ = post(reason); return OfficeFailure(error: "engine_installing") }')]),
     ("P415", "an unanswered install request is reported as installing", "TO16", "m5b engine decisions", OEN,
      [('        case .noAssistant:\n            return OfficeFailure(error: "assistant_not_running",',
        '        case .noAssistant:\n            return OfficeFailure(error: "engine_installing",')]),
     ("P416", "the assistant's refusal of an install request becomes accepted", "TO17", "m5b engine decisions", OEN,
-     [('            if reply["state"] as? String == "started" { return .started }', '            if reply["state"] != nil { return .started }')]),
+     [('        case "started": return .started', '        case "started", "failed": return .started')]),
     ("P417", "the raw launcher replaces the caller's own profile", "TO18", "m5b engine decisions", ORW,
      [("        hasOwnProfile(args) ? args : [", "        false ? args : [")]),
     ("P418", "an existing output is not refused before the conversion", "TO19", "m5b request checks", OCV,
@@ -749,7 +751,8 @@ MUTATIONS = [
     ("P453", "the absolute Homebrew lookup ignores the test-shim guard", "TO46", "m5b test shims", TCS,
      [('        if let guarded = PackageManagerGuard.lookup("brew") { return guarded }\n', "")]),
     ("P454", "ready but not admissible reported as installing", "TO51", "m5b engine decisions", OEN,
-     [('error: "engine_unavailable", cause: "not_ready_after_ready",', 'error: "engine_installing", cause: "not_ready_after_ready",')]),
+     [('return .unavailable(OfficeFailure(error: "engine_unavailable", cause: "not_ready_after_ready",',
+       'return .unavailable(OfficeFailure(error: "engine_installing", cause: "not_ready_after_ready",')]),
     ("P455", "a failed engine-record lookup counts as no record", "TO53", "m5b run folders", ORF,
      [("        if lstat(rec.path, &st) != 0 { return (nil, errno != ENOENT) }", "        if lstat(rec.path, &st) != 0 { return (nil, false) }")]),
     ("P456", "a close error still publishes", "TO50", "m5b output checks", OCV,

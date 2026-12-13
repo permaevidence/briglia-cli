@@ -16,7 +16,8 @@ final class ChildProcess {
     private let outFD: Int32
     private let errFD: Int32
     private var errBuffer = Data()
-    private(set) var stderrText = ""
+    private var stderrData = Data()
+    var stderrText: String { String(decoding: stderrData, as: UTF8.self) }
 
     init?(_ argv: [String], input: String?, extra: [String: String], closedStderr: Bool) {
         var toChild: [Int32] = [-1, -1], fromChild: [Int32] = [-1, -1], errPipe: [Int32] = [-1, -1]
@@ -81,38 +82,63 @@ final class ChildProcess {
             let n = read(errFD, &chunk, chunk.count)
             if n <= 0 { return nil }
             errBuffer.append(contentsOf: chunk.prefix(n))
-            stderrText += String(decoding: chunk.prefix(n), as: UTF8.self)
+            stderrData.append(contentsOf: chunk.prefix(n))
         }
     }
 
-    /// Stdout to its end (`seconds` at most), the rest of stderr, and the
+    /// Both streams to EOF (one shared deadline), and the
     /// exit status (a signal's number plus 128).
     func finish(within seconds: Double = 60) -> (status: Int32, output: String) {
         var data = Data()
         var chunk = [UInt8](repeating: 0, count: 4096)
-        let deadline = Date().addingTimeInterval(seconds)
+        let deadline = ProcessInfo.processInfo.systemUptime + seconds
+        defer {
+            close(outFD)
+            if errFD >= 0 { close(errFD) }
+        }
         var fds = [pollfd(fd: outFD, events: Int16(POLLIN), revents: 0)]
         if errFD >= 0 { fds.append(pollfd(fd: errFD, events: Int16(POLLIN), revents: 0)) }
-        var outOpen = true
-        while outOpen, Date() < deadline {
+        var status: Int32 = 0
+        var exited = false
+        while true {
+            if !exited {
+                let result = waitpid(pid, &status, WNOHANG)
+                if result < 0 && errno != EINTR { return (-1, String(decoding: data, as: UTF8.self)) }
+                exited = result == pid
+            }
+            let left = deadline - ProcessInfo.processInfo.systemUptime
+            if left <= 0 { break }
+            if !fds.contains(where: { $0.fd >= 0 }) {
+                if exited { break }
+                usleep(1_000)   // both streams closed before the child exited
+                continue
+            }
+            // After exit, drain all buffered bytes without waiting for a
+            // descendant that inherited a pipe to close its copy.
             for i in fds.indices { fds[i].revents = 0 }
-            guard poll(&fds, nfds_t(fds.count), 500) >= 0 else { break }
+            let ready = poll(&fds, nfds_t(fds.count), exited ? 0 : Int32(min(left, 0.5) * 1000))
+            if ready == 0 && exited { break }
+            if ready < 0 {
+                if errno == EINTR { continue }
+                break
+            }
             for i in fds.indices where fds[i].fd >= 0 && fds[i].revents != 0 {
                 let fd = fds[i].fd
                 let n = read(fd, &chunk, chunk.count)
+                if n < 0 && errno == EINTR { continue }
                 if n <= 0 {
                     fds[i].fd = -1   // ignored by poll from now on
-                    if fd == outFD { outOpen = false }
                     continue
                 }
-                if fd == outFD { data.append(contentsOf: chunk.prefix(n)) } else { stderrText += String(decoding: chunk.prefix(n), as: UTF8.self) }
+                if fd == outFD { data.append(contentsOf: chunk.prefix(n)) } else { stderrData.append(contentsOf: chunk.prefix(n)) }
             }
         }
-        if outOpen { kill(pid, SIGKILL) }
-        close(outFD)
-        if errFD >= 0 { close(errFD) }
-        var status: Int32 = 0
-        waitpid(pid, &status, 0)
+        if !exited {
+            kill(pid, SIGKILL)
+            while waitpid(pid, &status, 0) < 0 {
+                if errno != EINTR { return (-1, String(decoding: data, as: UTF8.self)) }
+            }
+        }
         let code: Int32 = (status & 0x7f) == 0 ? (status >> 8) & 0xff : 128 + (status & 0x7f)
         return (code, String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
     }

@@ -596,6 +596,24 @@ extension SIWCSelftest {
                 same?["ok"] as? Bool == true && same?["message"] == nil && outcome(same)["pending"] as? String == a3.pending
                     && ((same?["status"] as? [String: Any]).flatMap { ($0["chatgpt"] as? [String: Any])?["siwc"] as? [String: Any] }
                         .flatMap { $0["flow"] as? [String: Any] })?["pending"] as? String == a3.pending, "\(String(describing: same))")
+        // The stale page still submits A's callback. The card keeps the
+        // current final, whether A's or a subsequent attempt's.
+        let oldCallback = callbackURL(a3)
+        func checkLatePaste(_ label: String, pending: String?) async {
+            let reply = await wf.handle(["action": "siwc_paste", "text": oldCallback])
+            let chat = (reply?["status"] as? [String: Any])?["chatgpt"] as? [String: Any]
+            let card = (chat?["siwc"] as? [String: Any])?["flow"] as? [String: Any]
+            c.check(label, pending != nil && card?["pending"] as? String == pending && card?["state"] as? String == "failed"
+                    && reply?["ok"] as? Bool == true && reply?["message"] == nil && reply?["siwc_outcome"] == nil,
+                    "\(String(describing: reply))")
+        }
+        await checkLatePaste("AI16i: late paste immediately after A ended keeps A's card and has no outcome", pending: a3.pending)
+        let next = await flow.start(mode: .paste)
+        let denied = callbackURL(next).replacingOccurrences(of: "code=CODE-1", with: "error=access_denied")
+        _ = await flow.paste(denied)
+        await checkLatePaste("AI16j: late paste for A after B ended keeps B's card and has no outcome",
+                             pending: next.pending != a3.pending ? next.pending : nil)
+
         // AI16h: a paste from a stale page after the attempt ended and a new
         // start was refused: the unnamed paste's reply as before, and no
         // outcome attached (no final names an attempt).
@@ -1079,6 +1097,14 @@ extension SIWCSelftest {
             _ = await until(20) { found = leaseSidecar(of: pid); return found != nil }
             return found
         }
+
+        // stdout can close before several more reads of stderr are due.
+        if let child = ChildProcess(["/bin/sh", "-c", "exec 1>&-; printf '%16384sEND' '' >&2"],
+                                    input: nil, extra: [:], closedStderr: false) {
+            let result = child.finish(within: 5)
+            c.check("AI15b: stderr drains past stdout EOF", result.status == 0 && result.output.isEmpty
+                    && child.stderrText == String(repeating: " ", count: 16384) + "END")
+        } else { c.check("AI15b: stderr drain fixture", false) }
 
         // AI15b(a): descriptor 2 closed at start → the prompt cancelled final.
         var started = Date()

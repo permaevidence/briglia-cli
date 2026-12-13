@@ -39,7 +39,7 @@ section.left_margin = Inches(1)
 section.right_margin = Inches(1)
 
 style = doc.styles["Normal"]
-style.font.name = "Aptos"
+style.font.name = "Inter"
 style.font.size = Pt(11)
 
 doc.add_heading("Decision Memo", level=1)

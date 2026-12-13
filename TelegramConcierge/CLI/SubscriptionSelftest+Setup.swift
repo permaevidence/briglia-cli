@@ -59,6 +59,7 @@ extension SubscriptionSelftest {
         let wrong = await setup.perform(["action": "select", "generation": UUID().uuidString], ownsLease: true)
         c.check("selection rejects changed account generation", wrong["ok"] as? Bool == false)
 
+        try await replacementReadTests(root, c)
         // Both serializations of refresh/logout, with a deterministic suspended refresh.
         let raceStore = SubscriptionAuthStore(directory: root.appendingPathComponent("race-auth"))
         let pending = try await raceStore.beginLogin()
@@ -81,8 +82,8 @@ extension SubscriptionSelftest {
         var deviceLogin = SubscriptionLogin(store: raceStore)
         deviceLogin.post = { _, _, _ in (Data(#"{"device_auth_id":"id","user_code":"CODE","interval":1}"#.utf8), 200) }
         let deviceTask = Task { try await deviceLogin.device { _, _ in } }
-        while try raceStore.read()?.pendingLogin == nil { try await Task.sleep(nanoseconds: 1_000_000) }
-        try await raceStore.cancelLogin(try raceStore.read()!.pendingLogin!)
+        let devicePending = try await waitForDeviceLogin(raceStore)
+        try await raceStore.cancelLogin(devicePending)
         await c.rejects("device owner observes cancellation during polling") { _ = try await deviceTask.value }
         deviceLogin.deviceTimeout = 0
         await c.rejects("device owner observes expiry") { _ = try await deviceLogin.device { _, _ in } }
@@ -108,6 +109,62 @@ extension SubscriptionSelftest {
         catch { c.check("active revoked profile can re-login", false) }
         try await defaultStore.logout()
         try await wizardRecoveryTests(c)
+    }
+
+    private func waitForDeviceLogin(_ store: SubscriptionAuthStore) async throws -> String {
+        let deadline = ProcessInfo.processInfo.systemUptime + 15
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            do {
+                if let pending = try store.read()?.pendingLogin { return pending }
+            } catch let error as SubscriptionError where error.replacedWhileReading {
+                // A burst of replacements exhausted one read's three tries.
+            }
+            try await Task.sleep(nanoseconds: 1_000_000)
+        }
+        throw SubscriptionError("Timed out waiting for the test device login")
+    }
+
+    private func replacementReadTests(_ root: URL, _ c: Checks) async throws {
+        let writer = SubscriptionAuthStore(directory: root.appendingPathComponent("replace-auth"))
+        try PrivateStorage.ensureDirectory(writer.directory)
+        try writer.write(SubscriptionAuthState(generation: UUID().uuidString))
+        var reader = writer
+        let pending = UUID().uuidString
+        let replacement = SubscriptionAuthState(generation: UUID().uuidString, pendingLogin: pending)
+        var opens = 0
+        reader.beforeReadStat = {
+            opens += 1
+            if opens == 1 { try writer.write(replacement) }
+        }
+        let fresh = try reader.read()
+        c.check("atomic replacement before fstat reopens and reads the new generation",
+                opens == 2 && fresh?.generation == replacement.generation)
+
+        opens = 0
+        reader.beforeReadStat = {
+            opens += 1
+            if opens <= 3 { try writer.write(replacement) }
+        }
+        do {
+            _ = try reader.read()
+            c.check("atomic replacement read is bounded", false)
+        } catch let error as SubscriptionError {
+            c.check("three replaced descriptors exhaust the read with the existing error",
+                    opens == 3 && error.replacedWhileReading && error.message == "Subscription credential file must be an owner-only regular file.")
+        }
+        opens = 0
+        let observed = try await waitForDeviceLogin(reader)
+        c.check("the device poll survives a read exhausted by replacements", opens == 4 && observed == pending)
+
+        try FileManager.default.linkItem(at: writer.file, to: writer.directory.appendingPathComponent("second-link"))
+        opens = 0
+        reader.beforeReadStat = { opens += 1 }
+        do {
+            _ = try await waitForDeviceLogin(reader)
+            c.check("a multiply linked credential is refused", false)
+        } catch let error as SubscriptionError {
+            c.check("neither reader nor poll retries a multiply linked credential", opens == 1 && !error.replacedWhileReading)
+        }
     }
 
     @MainActor

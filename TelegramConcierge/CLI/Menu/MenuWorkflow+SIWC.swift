@@ -143,11 +143,10 @@ extension MenuWorkflow {
             // (0.2.80) Decided on the result of the attempt this paste acted
             // on, not on the flow's status after the reload's suspension.
             let result = await siwcFlow.pasteResult(str(body, "text"))
-            // (0.2.80) Kept with this request, for its own response
-            // (`siwc_outcome`), only when the paste ended an attempt: a final
-            // naming it (not the idle status or a start refused without
-            // one). The page decides whether its card already shows it.
-            if ["done", "failed", "cancelled"].contains(result.status.state), let pending = result.status.pending, !pending.isEmpty,
+            // An idle paste can see a previous final, complete with its id.
+            // Only the paste that ended the attempt owns its extra outcome.
+            if result.endedAttempt, ["done", "failed", "cancelled"].contains(result.status.state),
+               let pending = result.status.pending, !pending.isEmpty,
                let box = Self.requestPending { box.pasteOutcome = result.status }
             await reload()
             // A finished flow's outcome is shown once, by the card itself

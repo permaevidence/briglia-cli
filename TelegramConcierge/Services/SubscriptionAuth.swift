@@ -16,6 +16,7 @@ import Crypto
 struct SubscriptionError: Error, LocalizedError {
     let message: String
     var requiresLogin: Bool
+    var replacedWhileReading = false
     /// The subscription reported its usage limit. Never retried, and never
     /// moved to API billing: the main agent is on the same allowance, so web
     /// research fails with this message like every other subscription request.
@@ -255,6 +256,7 @@ struct SubscriptionAuthStore {
     var lockFile: URL { directory.appendingPathComponent("subscription-auth.lock") }
 
     // Injection only on an explicitly constructed store; never global/env-driven.
+    var beforeReadStat: (() throws -> Void)? = nil
     var beforeWrite: (() throws -> Void)? = nil
     var afterWrite: (() throws -> Void)? = nil
 
@@ -274,18 +276,30 @@ struct SubscriptionAuthStore {
     }
 
     private func readStored() throws -> SubscriptionAuthState? {
-        let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
-        if fd < 0 {
-            if errno == ENOENT { return nil }
-            throw SubscriptionError("Cannot read subscription credentials; repair file access or sign out. Credentials were preserved.")
+        let invalid = SubscriptionError("Subscription credential file must be an owner-only regular file.")
+        for _ in 0..<3 {
+            let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+            if fd < 0 {
+                if errno == ENOENT { return nil }
+                throw SubscriptionError("Cannot read subscription credentials; repair file access or sign out. Credentials were preserved.")
+            }
+            defer { close(fd) }
+            try beforeReadStat?()
+            var info = stat()
+            guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+                  info.st_uid == getuid(), info.st_size <= 131072, info.st_mode & 0o077 == 0 else { throw invalid }
+            // An atomic replacement can unlink the inode between open and
+            // fstat. Only retry that case, closing the old fd on each pass.
+            if info.st_nlink == 0 { continue }
+            guard info.st_nlink == 1 else { throw invalid }
+            return try decodeStored(fd)
         }
-        defer { close(fd) }
-        var info = stat()
-        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
-              info.st_uid == getuid(), info.st_nlink == 1, info.st_size <= 131072,
-              info.st_mode & 0o077 == 0 else {
-            throw SubscriptionError("Subscription credential file must be an owner-only regular file.")
-        }
+        var replaced = invalid
+        replaced.replacedWhileReading = true
+        throw replaced
+    }
+
+    private func decodeStored(_ fd: Int32) throws -> SubscriptionAuthState {
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
         var data = Data()
         while let chunk = try handle.read(upToCount: min(4096, 131073 - data.count)), !chunk.isEmpty {

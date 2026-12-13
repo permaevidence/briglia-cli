@@ -22,7 +22,7 @@ Findings are leads for review, not verdicts. When LibreOffice is
 available, the rendered pages remain authoritative.
 
 Usage:
-  python3 audit_docx.py document.docx
+  briglia-python audit_docx.py document.docx
 """
 
 from __future__ import annotations

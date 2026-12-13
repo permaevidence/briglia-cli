@@ -3111,19 +3111,31 @@ final class PhoneLinkService: ChatChannel {
         let current = Set(link.devices.map(id))
         let currentDevices = Set(link.devices.map(PhoneLinkConfirmations.deviceID))
         guard current.contains(entry.id) else { return }
-        // The record as it is now (never a guess: one that cannot be read
-        // is not replaced, so no other phone's entry or loss is dropped).
+        // Check persisted losses as well before repairing anything.
+        // Never replace a record that cannot be read.
         var record = PhoneLinkConfirmations.Record()
         switch PhoneLinkConfirmations.read(directory: disk.directory) {
         case .absent: break
         case .notKnown: return
         case .value(let stored):
             if stored.lost.contains(where: { $0.device == deviceKey && $0.wipe == link.wipeGeneration }) { return }
-            if stored.entries.contains(entry) { return }
-            record.entries = stored.entries.filter { current.contains($0.id) && $0.id != entry.id }
-            // A loss matters in its own wipe generation only.
-            record.lost = stored.lost.filter { currentDevices.contains($0.device) && $0.wipe == link.wipeGeneration }
+            record = stored
         }
+        // The guard reads the file again, even while we still have the
+        // challenge's state in memory. Repair a missing identity before
+        // returning for existing evidence. Leave unreadable, unsupported
+        // and differently identified documents alone.
+        switch PhoneLinkConfirmations.relayStateReading(directory: disk.directory) {
+        case .unusable: return
+        case .usable(nil, _):
+            guard let state = delivery.relayState, delivery.saveRelayState(state) else { return }
+        case .usable(let identity?, let version):
+            guard identity == config.identity, version == config.version else { return }
+        }
+        if record.entries.contains(entry) { return }
+        record.entries.removeAll { !current.contains($0.id) || $0.id == entry.id }
+        // A loss matters in its own wipe generation only.
+        record.lost.removeAll { !currentDevices.contains($0.device) || $0.wipe != link.wipeGeneration }
         record.entries.append(entry)
         if PhoneLinkConfirmations.write(record, directory: disk.directory) == .notWritten { confirmationWriteFailures += 1 }
     }

@@ -1067,8 +1067,8 @@ BREAKS = [
      '            if value == "chatgpt", SIWCSelection.selectsSIWC(KeychainHelper.loadSnapshot()) {\n',
      '            if value == "chatgpt", SIWCSelection.selectsSIWC(KeychainHelper.loadSnapshot()), false {\n', 'manager-routes2'),
     ("N109 a change the page staged is not recorded for the request that made it", 'RS4', MENUWORKFLOW,
-     '            if reply["state"] as? String == "pending" { box?.pending = true; scope?.markPending() }\n            return reply\n        }\n        env.subscription',
-     '            if reply["state"] as? String == "pending" { box?.pending = true }\n            return reply\n        }\n        env.subscription', 'manager-routes'),
+     '            let reply = await apply(request, checkpoint)\n            if reply["state"] as? String == "pending" { box?.pending = true; scope?.markPending() }',
+     '            let reply = await apply(request, checkpoint)\n            if reply["state"] as? String == "pending" { box?.pending = true }', 'manager-routes'),
     ("N110 a Sign in with ChatGPT change saved as waiting is reported as applied", 'RS9', MENUWORKFLOWSIWC,
      '            if !applied { scope?.markPending() }\n', '', 'manager-routes2'),
     ("N111 from the phone, a name ending in \"erase\" is read as the erase option (Codex note)", 'UP1', PAIRING,
@@ -1120,8 +1120,8 @@ BREAKS = [
      '        if Self.checkExpect(request, current: PhoneRoute.current(), change: change) != nil { return Self.refused("stale", Self.staleLine) }\n',
      '', 'manager-routes3'),
     ("N128 a change saved as waiting is not recorded for its own request's reply text (Codex note)", 'RS17', MENUWORKFLOW,
-     '            if reply["state"] as? String == "pending" { box?.pending = true; scope?.markPending() }\n            return reply\n        }\n        env.subscription',
-     '            if reply["state"] as? String == "pending" { scope?.markPending() }\n            return reply\n        }\n        env.subscription', 'manager-routes3'),
+     '            let reply = await apply(request, checkpoint)\n            if reply["state"] as? String == "pending" { box?.pending = true; scope?.markPending() }',
+     '            let reply = await apply(request, checkpoint)\n            if reply["state"] as? String == "pending" { scope?.markPending() }', 'manager-routes3'),
     ("N129 every typed request registers its authority before its type is known (Codex note)", 'TR1', SERVICE,
      '        guard let carriers else { return nil }\n        // (Codex round 2, a note:',
      '        guard let carriers, requestContext(of: item, in: link) != nil || true else { return nil }\n        // (Codex round 2, a note:', 'manager-authority2'),
@@ -1722,8 +1722,8 @@ BREAKS = [
     # wrap. The wait must not make LV1 vacuous: a host that drops what the
     # relays serve from their backlog after a restart is still caught.
     ("N346 after a restart the link drops every backlog wrap (a text the phone sent while the computer was off is never taken)", 'LV1', SERVICE,
-     '        case .wrap(let wrap, _, let live):\n',
-     '        case .wrap(let wrap, _, let live):\n            guard live else { return }\n', 'host-presence'),
+     '        case .wrap(let wrap, let relay, let live):\n',
+     '        case .wrap(let wrap, let relay, let live):\n            guard live else { return }\n', 'host-presence'),
 ]
 
 

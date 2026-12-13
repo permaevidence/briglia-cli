@@ -4,72 +4,39 @@ description: Create and edit Microsoft Excel .xlsx workbooks with reliable data 
 requires: [python, libreoffice@onuse]
 ---
 
-# XLSX Skill
+# Excel
 
-Use this skill when the user needs a real spreadsheet. Spreadsheet quality starts with data integrity: correct sheets, headers, rows, data types, formulas, ranges, and formats. Visual polish matters after the workbook is structurally correct.
+Design for the task. Distinguish inputs, assumptions and calculations. Store numbers and dates as typed values with number formats; preserve identifiers with significant leading zeros as text.
 
-Do not fake spreadsheet verification with screenshots alone. Open the workbook programmatically and inspect cells, dimensions, formulas, and types.
+For edits, inspect first and save a separate file unless asked to overwrite. Load the original rather than rebuilding sheets or exporting through pandas: both can silently discard workbook features. `openpyxl` can also lose unsupported objects. For `.xlsm`, retain the extension and use `keep_vba=True` with `load_workbook`; verify preservation separately.
 
-**Tools**: Briglia provides everything this skill uses: its Python (with openpyxl, formulas for true formula evaluation in `check`, and pandas), and LibreOffice for the optional PDF view and headless recalculation (installed on first use if it is missing). Run every helper of this skill, and any script of yours that imports python-docx, python-pptx, openpyxl, pandas, matplotlib, pillow, pypdfium2 or formulas, with `briglia-python`. In Briglia's shells `python3`, `pip` and `briglia-python` are Briglia's own Python, and `pip install <package>` adds packages to your Python environment there; this computer's own Python, with its system packages, is `$BRIGLIA_SYSTEM_PYTHON` when it has one.
+## Briglia tools
 
-`${CLAUDE_SKILL_DIR}/reference.md` holds the detail: schema planning checklist, common formulas, CSV import rules, full verification checklists, and the symptom→fix table. Read it when planning a non-trivial workbook or debugging a defect.
+Use `briglia-python` for helpers and scripts using bundled `openpyxl`, pandas or `formulas`. Quote paths containing spaces. Input comparisons apply to edits.
 
-## Reliable Workflow
-
-1. Decide the mode: create new workbook, edit existing workbook, template-follow, or CSV/data conversion.
-2. For existing workbooks, inspect and preserve before editing. Never rebuild unless asked.
-3. Define the workbook schema: sheets, columns, row counts, formulas, formats, validation, charts/tables.
-4. Write typed values, formulas, widths, formats, freeze panes, filters, and sheets with `openpyxl`.
-5. Reopen the saved file and verify structure programmatically (helper below).
-6. Run `verify_xlsx.py check` — formula lint plus, when the `formulas` package is installed, full evaluation of every formula. Fix every error; judge every warning.
-7. If visual layout matters, convert it to PDF with Briglia's LibreOffice (`briglia-python ${CLAUDE_SKILL_DIR}/office_convert.py output.xlsx output.pdf`) and inspect it (the pdf skill's `render_pdf_pages.py` turns it into page images).
-8. Fix objective defects and repeat up to 3 times.
-
-Do not overwrite the user's original workbook unless explicitly asked.
-
-## Verification Helper
-
-```bash
-briglia-python ${CLAUDE_SKILL_DIR}/verify_xlsx.py manifest book.xlsx              # sheets, dims, tables, charts, named ranges, hidden sheets
-briglia-python ${CLAUDE_SKILL_DIR}/verify_xlsx.py inspect book.xlsx --rows 3      # headers + sample rows with types and number formats
-briglia-python ${CLAUDE_SKILL_DIR}/verify_xlsx.py diff before.xlsx after.xlsx     # cell-by-cell diff of an edit
-briglia-python ${CLAUDE_SKILL_DIR}/verify_xlsx.py check book.xlsx                 # formula lint + evaluation + data-integrity lint
+```sh
+briglia-python ${CLAUDE_SKILL_DIR}/verify_xlsx.py manifest input.xlsx
+briglia-python ${CLAUDE_SKILL_DIR}/verify_xlsx.py manifest output.xlsx
+briglia-python ${CLAUDE_SKILL_DIR}/verify_xlsx.py diff input.xlsx output.xlsx
+briglia-python ${CLAUDE_SKILL_DIR}/verify_xlsx.py inspect output.xlsx --rows 3
+briglia-python ${CLAUDE_SKILL_DIR}/verify_xlsx.py check output.xlsx
 ```
 
-For existing-workbook edits: run `manifest` before and after — any sheet, table, chart, image, named-range, or hidden-sheet change must be intentional. Run `diff` to confirm edits touched only the intended cells.
+For recalculation or print preview, use LibreOffice only through this helper. It converts a copy with a temporary profile, macros and network disabled, and a time limit. Use a fresh output filename each time. If it reports `user_must_act`, relay the `user_action`.
 
-`check` is the formula safety net — run it on every workbook that contains formulas:
+```sh
+briglia-python ${CLAUDE_SKILL_DIR}/office_convert.py output.xlsx recalculated.xlsx --to xlsx
+briglia-python ${CLAUDE_SKILL_DIR}/office_convert.py output.xlsx preview.pdf
+```
 
-- Errors (always fix): references to nonexistent sheets, `#REF!` in formula text, formulas stored as text that will never calculate.
-- Warnings (judge): aggregation ranges that stop short of adjacent data (`SUM(B2:B9)` while B10 holds data — the classic bug from writing formulas before appending rows), references to empty areas.
-- Evaluation (when the `formulas` package is installed): every formula is actually computed — `error_cells` lists `#REF!`/`#DIV/0!`/`#N/A`/`#NAME?` results and must be empty; sanity-check the computed totals against what the data implies. An `#N/A` from a lookup means the key genuinely is not in the lookup table.
-- Data lint: numbers/dates stored as text, header whitespace, blank rows inside data, merged cells in data regions. Leading-zero IDs are correctly text and not flagged.
+Optional troubleshooting: `${CLAUDE_SKILL_DIR}/reference.md`.
 
-## Existing Workbook Edits — Hard Rules
+## Before delivery
 
-This mode overrides creation guidance. These mistakes silently destroy user data:
+Reopen the workbook. Verify sheets, counts, types, formulas and ranges. Compare manifests and cell changes for edits. Check affected formatting, charts, hidden data and validation separately.
 
-- Do not start from `Workbook()` — load the existing file (copy it to the output path first, then `load_workbook`).
-- Do not export an existing workbook through pandas `to_excel()`; it drops formulas, formatting, charts, images, tables, filters, hidden sheets, named ranges, and workbook properties. pandas is for new workbooks, new sheets, or raw data imports only.
-- Do not recreate sheets that already exist unless the user asks for a rebuild.
-- Save to a new output path unless the user explicitly asks to overwrite.
-- Edit only the requested cells/ranges/sheets; preserve everything else — formulas, formatting, widths, filters, freeze panes, hidden rows/columns/sheets, charts, images, comments, validation, merged cells, named ranges, protection.
+Resolve formula errors and judge warnings. For workbooks with formulas, check `evaluation` for skipped or failed calculations and `error_cells`; `computed_total` plus the error count should equal `formulas_found`. Independently reconcile key totals against source data: a valid formula can sum the wrong range.
 
-## Data Integrity Rules
+`openpyxl` writes formulas without calculating results. Quick previews may show blanks. Read recalculated values with `data_only=True` without saving over formulas. LibreOffice rewrites the workbook; repeat structural and formula checks on any converted copy intended for delivery. When layout matters, open the rendered preview and check for truncation and bad page breaks.
 
-- Write numbers as numbers, dates as `datetime.date`/`datetime.datetime` — never strings — then set number formats. (`openpyxl` stores what you give it; numbers-as-text break SUM, dates-as-text sort alphabetically.)
-- Write formulas as strings beginning with `=`. `openpyxl` writes formulas but does not calculate them — verify formula text and ranges, or recalculate headlessly with Briglia's LibreOffice: `briglia-python ${CLAUDE_SKILL_DIR}/office_convert.py output.xlsx recalculated.xlsx --to xlsx`.
-- Use absolute references (`$A$1`) where copied formulas should not shift.
-- Store IDs with leading zeros (ZIP codes, phone numbers, SKUs, account numbers) as text.
-- One header row, no leading/trailing whitespace in headers, no merged cells or blank rows inside data tables (they break sorting/filtering).
-- Keep raw data separate from summaries in analytical workbooks. Freeze panes and add filters for tables users will scan.
-- Set column widths explicitly — openpyxl has no auto-fit.
-- Use explicit number formats for currency, percentages, dates, and decimals.
-
-## When To Redirect
-
-Narrative reports → DOCX or PDF. Fixed printable invoices/statements → PDF unless formulas/editing matter. Heavy interactive dashboards → a BI tool or app.
-
-## Stopping Criterion
-
-Ship when the workbook opens cleanly, has the expected sheets and schema, stores values with correct data types, contains correct formulas/ranges, preserves requested template behavior, and passes programmatic verification. If print layout or visual polish matters, also verify the rendered output.
+Fix defects and recheck. If progress stalls, change approach or disclose remaining limitations. When requested, send the final workbook via `send_document_to_chat`.

@@ -4,41 +4,29 @@ description: Create and edit editable PowerPoint .pptx decks with native slides,
 requires: [python, fonts, libreoffice@render, pandoc@onuse]
 ---
 
-# PPTX Skill
+# PowerPoint
 
-Use this skill when the user needs editable slides. A good PPTX is made of native slide objects: layouts, placeholders, text boxes, shapes, tables, charts, images, speaker notes, and theme-aware styling where possible.
+Let the purpose, audience and supplied material drive the story and design. Keep text, tables and charts editable; avoid flattening slides into screenshots. Treat visual references as style, not evidence. Don't invent metrics, sources, logos, endorsements or product screenshots.
 
-This skill is not a single deck style. Follow the user's template, reference, audience, and content. Use presentation craft to make the deck clear, not to force every deck into the same consulting format.
+Inspect a supplied deck before editing. Work on a copy unless asked otherwise. Preserve unrelated slides, speaker notes and theme. When matching a template, reuse its layouts, placeholders and dimensions.
 
-**Tools**: Briglia provides everything this skill uses: its Python (with python-pptx and pypdfium2), its fonts, LibreOffice for the rendered check (installed on first use if it is missing), and pandoc for quick outline drafts (installed on first use). Run every helper of this skill, and any script of yours that imports python-docx, python-pptx, openpyxl, pandas, matplotlib, pillow, pypdfium2 or formulas, with `briglia-python`. In Briglia's shells `python3`, `pip` and `briglia-python` are Briglia's own Python, and `pip install <package>` adds packages to your Python environment there; this computer's own Python, with its system packages, is `$BRIGLIA_SYSTEM_PYTHON` when it has one.
+## Briglia tools
 
-`${CLAUDE_SKILL_DIR}/reference.md` holds the detail: planning checklist, slide craft defaults, geometry rules, template handling, full QA checklist, and the symptom→fix table. Read it before building a deck of any substance.
+Run helpers and scripts using bundled libraries with `briglia-python`, not a project interpreter. Quote paths containing spaces. Briglia includes `python-pptx` (blank decks default to 4:3; set the intended aspect ratio before positioning objects). Pandoc is available for outline drafts.
 
-## Reliable Workflow
+```sh
+briglia-python ${CLAUDE_SKILL_DIR}/inspect_pptx.py template.pptx --layouts
+briglia-python ${CLAUDE_SKILL_DIR}/inspect_pptx.py output.pptx
+briglia-python ${CLAUDE_SKILL_DIR}/audit_pptx.py output.pptx
+briglia-python ${CLAUDE_SKILL_DIR}/render_doc_pages.py output.pptx --out-dir qa --sheet
+```
 
-1. Decide the mode: create, targeted edit, template-follow, or content-to-deck.
-2. Separate source facts from visual/style references.
-3. Author with `python-pptx`. When the user supplied a template or source deck, inspect it first: `briglia-python ${CLAUDE_SKILL_DIR}/inspect_pptx.py template.pptx --layouts` lists layouts and placeholders; without the flag it summarizes slides, titles, and shapes. Reuse the template's layouts and styles instead of rebuilding the look. Pandoc is only for quick outline drafts.
-4. Plan the slide sequence and what each slide needs to prove or communicate. Not every deck needs aggressive "claim/proof" titles, but every important slide needs a reason to exist — a slide that is only a topic label plus generic bullets should be improved, merged, or made an intentional agenda/divider.
-5. Build editable native slides. Do not invent metrics, logos, customer marks, product UI, citations, or financial data.
-6. Audit structurally: `briglia-python ${CLAUDE_SKILL_DIR}/audit_pptx.py output.pptx` — exact geometry checks (shapes off the slide, stretched images) plus conservative heuristics (likely text overflow, tiny fonts, empty placeholders, overlapping text). Fix everything exact; judge the heuristics. It needs no renderer, so run it first.
-7. Render and look: `briglia-python ${CLAUDE_SKILL_DIR}/render_doc_pages.py output.pptx --out-dir deck_qa --sheet` rasterizes every slide AND tiles them into one labelled contact-sheet image. Judge sequence and thumbnail rhythm on the sheet; read full-size slides where the sheet or audit flagged problems. Rendered output stays authoritative — a clean audit does not guarantee a clean render.
-8. Fix objective defects and repeat up to 3 times.
+Omit `--layouts` to inspect slide contents. Use LibreOffice only through the render helper: it previews a copy with a temporary profile, macros and network disabled, and a time limit. If it reports `user_must_act`, relay the `user_action`. Renders replace earlier page images; use a task-specific QA folder. Optional troubleshooting: `${CLAUDE_SKILL_DIR}/reference.md`.
 
-Do not overwrite source decks. Save a new output file unless the user explicitly asks otherwise.
+## Before delivery
 
-## Hard Rules
+Check the saved deck's sequence, content and editability. Compare chart values, units and scales with their sources. Check requested notes, links and animations separately; a static preview cannot establish playback behavior.
 
-- One main idea per slide is the default; split or move detail to appendix rather than overcrowding.
-- Text boxes need enough internal margin and height — text overflow is the most common defect.
-- Preserve template conventions (theme fonts, colors, logo placement, footers, page numbers) and do not restyle unrelated slides during targeted edits.
-- Preserve image aspect ratios; crop deliberately instead of stretching.
-- Charts need honest scales, units, source notes, and legible labels.
+Resolve exact geometry findings, including unintended off-slide elements and stretched images. Judge heuristic warnings visually: an overlap may be deliberate. Open the contact sheet and assess the deck as a sequence. Inspect each layout, changed slide and flagged area at presentation size. Check text overflow, clipping and readability even after a clean audit. Font substitution can change text fit in PowerPoint.
 
-## When To Redirect
-
-Final non-editable handout → PDF. Text-heavy reports → DOCX or PDF. Data-heavy workbooks → XLSX. Complex animation/video → the video skill or a real editor.
-
-## Stopping Criterion
-
-Ship when the PPTX opens without repair prompts, uses editable native slides, preserves any requested template, renders cleanly, has the expected slide count, and contains no clipped text, distorted images, broken charts, accidental blank slides, or unresolved placeholders.
+Fix defects and recheck the final deck. If progress stalls, change approach or explain what remains unverified. When delivery is requested, send the PPTX via `send_document_to_chat`; keep QA files local.
