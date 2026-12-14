@@ -155,7 +155,7 @@ extension UpgradeIntentSelftest {
                 guard UpgradeCoordinator.closeIfPossible(settings) else { Foundation.exit(3) }
                 try? UpgradeCoordinator.reconcileDecision(settings, now: now, running: .init(version: "9.9.21", sequence: 999))
                 UpgradeJournal.killPoint("done")
-                exit(4)
+                Foundation.exit(4)
             }
             fx.start()
             for _ in 0..<10 {
