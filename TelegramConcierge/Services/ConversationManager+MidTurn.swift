@@ -1333,6 +1333,7 @@ extension ConversationManager {
     /// the process before returning (S3-R2-4): it must block until the
     /// client has the lines (the app socket's queued write).
     func handleTerminalCommand(_ text: String, followUps: ChannelAddress? = nil, validity: PhoneRequestValidity? = nil,
+                               upgradePhone: PhoneRequestContext? = nil,
                                deliver: @escaping ([String]?) -> Void, drainBeforeExit: (() -> Void)? = nil) async {
         let capture = CommandResponseCapture()
         // Stage S8: a phone's command names the app chat and carries its
@@ -1340,6 +1341,7 @@ extension ConversationManager {
         // nothing (their local default, unchanged).
         capture.followUpAddress = followUps
         capture.validity = validity
+        capture.upgradePhone = upgradePhone
         capture.exitDelivery = { lines in deliver(lines); drainBeforeExit?() }
         let handled = await Self.$commandCapture.withValue(capture) {
             await handleControlCommandIfNeeded(text)

@@ -287,6 +287,7 @@ extension ConversationManager {
         defer { browserSettingsCommandIngress -= 1; kickSettingsApply() }
         switch token {
         case "/stop":
+            if stopWaitingIntent() { try? await sendText("The waiting engine update was cancelled.") }
             await cancelWaitingUpgradeForStop()
             await stopActiveExecution()
             return true
@@ -409,7 +410,8 @@ extension ConversationManager {
             await handleKeepSummariesCommand(argument: commandArgument(from: text))
             return true
         case "/upgrade":
-            if await handleUpgradeSubcommand(commandArgument(from: text)) { return true }
+            let arg = text.trimmingCharacters(in: .whitespacesAndNewlines).drop(while: { !$0.isWhitespace })
+            if await routeUpgrade(String(arg).trimmingCharacters(in: .whitespacesAndNewlines)) { return true }
             await handleUpgradeCommand()
             return true
         case "/upgradecheck":
@@ -1674,6 +1676,23 @@ extension ConversationManager {
     /// start, or another assistant's upgrade monitor).
     func announceMissedRestart(_ text: String) async {
         try? await sendText(text, to: formerlyTelegramNoticeAddress)
+    }
+
+    /// XE/XR only. Exercise the original swap guards after a real durable
+    /// admission without teaching the waiting executor to install anything.
+    func driveWaitingUpgradeForTesting() async {
+        guard adaCLIVersion.hasSuffix("-dev"), UpgradeService.checkOverrideForTesting != nil,
+              UpgradeService.installOverrideForTesting != nil, UpgradeService.stageOverrideForTesting != nil,
+              UpgradeCoordinator.runOverrideForTesting != nil || !CoordinationMode.active,
+              UpgradeService.restartInterceptForTesting != nil,
+              let record = UpgradeIntentStore.live.read(now: upgradeClock()).value?.active,
+              record.steps.first?.state == .waiting, upgradeClock() >= record.created + 120,
+              let grant = record.grants.first(where: { $0.steps.contains(.cli) }),
+              grant.authority.validity() == .valid else { return }
+        let capture = CommandResponseCapture()
+        capture.validity = PhoneRequestValidity(upgradeGrantForTesting: grant.authority)
+        await Self.$commandCapture.withValue(capture) { await handleUpgradeCommand() }
+        capture.close()
     }
 
     /// `/upgrade` — remote self-update: check the release CDN, swap the

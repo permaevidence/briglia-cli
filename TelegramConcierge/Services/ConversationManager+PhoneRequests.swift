@@ -37,6 +37,7 @@ enum PhoneCommandTable {
     enum Argument: Equatable {
         /// One of these words (compared lower-cased).
         case word([String])
+        case upgrade
         /// A number in the range, or one of the words.
         case count(ClosedRange<Int>, words: [String])
         /// Free text of 1...n characters on one line (a name).
@@ -71,7 +72,7 @@ enum PhoneCommandTable {
         Entry(command: "/more10", bare: true, argument: nil, control: "Settings › Spending › Allow more today (+$10)"),
         Entry(command: "/transcribe_local", bare: true, argument: nil, control: "Settings › Voice notes"),
         Entry(command: "/transcribe_openai", bare: true, argument: nil, control: "Settings › Voice notes"),
-        Entry(command: "/upgrade", bare: true, argument: .word(["status", "cancel"]), control: "Status › Update"),
+        Entry(command: "/upgrade", bare: true, argument: .upgrade, control: "Status › Update"),
         Entry(command: "/upgradecheck", bare: true, argument: onOff, control: "Settings › Notifications › Tell me about updates"),
         Entry(command: "/restart", bare: true, argument: nil, control: "Settings › Advanced › Restart"),
         Entry(command: "/setname", bare: true, argument: .text(100), control: "Settings › Advanced › Your name"),
@@ -118,6 +119,12 @@ enum PhoneCommandTable {
             return .refused(badArgument)
         }
         switch rule {
+        case .upgrade:
+            let arg = argument.lowercased()
+            let fields = arg.components(separatedBy: " ")
+            let named = fields.count == 2 && ((fields[0] == "all" && UpgradeGeneration.hex(fields[1], length: 16))
+                || (fields[0] == "cancel" && UpgradeGeneration.hex(fields[1])))
+            return named || ["check", "status", "cancel"].contains(arg) ? .accepted("\(word) \(arg)") : .refused(badArgument)
         case .word(let words):
             return words.contains(argument.lowercased()) ? .accepted("\(word) \(argument.lowercased())") : .refused(badArgument)
         case .count(let range, let words):
@@ -220,9 +227,10 @@ extension ConversationManager {
                                      deliver: @escaping @MainActor (PhoneRequestResult) -> Void) async -> PhoneRequestResult {
         let box = PhoneCaptureBox()
         phoneRequestsRunForTesting += 1
-        await handleTerminalCommand(line, followUps: context.address, validity: context.validity, deliver: { lines in
+        await handleTerminalCommand(line, followUps: context.address, validity: context.validity, upgradePhone: context, deliver: { lines in
             box.lines = lines
             deliver(Self.phoneResult(lines))
+            if line == "/upgrade" { Self.upgradeDeliveredForTesting?() }
         })
         let result = Self.phoneResult(box.lines)
         sendPhoneStateChanged()
@@ -232,6 +240,8 @@ extension ConversationManager {
     /// Selftests only: awaited when a request's handler starts, before its
     /// authority is checked (a delayed start, Codex round 1 R2).
     nonisolated(unsafe) static var phoneRequestStartForTesting: (@MainActor (ControlMessage) async -> Void)?
+
+    nonisolated(unsafe) static var upgradeDeliveredForTesting: (@MainActor () -> Void)?
 
     /// What a request that lost its authority answers (nobody is told: the
     /// host does not give a result to a link or pairing that is gone).

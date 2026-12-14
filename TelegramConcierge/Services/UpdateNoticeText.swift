@@ -136,7 +136,7 @@ enum UpdateNoticeText {
         if saveFailed {
             reason("update state cannot be saved", "lo stato degli aggiornamenti non può essere salvato")
         }
-        details.append("update checks: \(setting.enabled ? "on — every 6 hours Briglia downloads the signed release manifest from GitHub (reveals this machine's IP address and timing); it never installs anything by itself" : "off — no requests")")
+        details.append("update checks: \(setting.enabled ? "on — every 6 hours Briglia downloads the signed release manifest from GitHub (reveals this machine's IP address and timing); it never installs anything by itself" : "off — no automatic requests. Sending /upgrade check requests a check now.")")
         details.append("last successful check: \(s.lastSuccess.map { age($0, now: now) } ?? "never")" + (s.lastCheckProblem.map { "; last problem: \($0)" } ?? ""))
         if let o = observed {
             details.append("newest release seen: \(o.version) (sequence \(o.sequence), first seen \(day(o.firstSeenAt)), information valid until \(day(o.expires)))")

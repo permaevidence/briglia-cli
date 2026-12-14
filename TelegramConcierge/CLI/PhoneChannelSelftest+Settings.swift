@@ -117,8 +117,36 @@ extension PhoneManagerLab {
         await sgRuns(manager, phone)
         await sgLaterStop(manager, phone)
         await sgStopTurn(manager, phone, telegram)
+        await sgUpgrade(manager, phone)
         await sgStopOrder()
         await sgTwoPhones()
+    }
+
+    private func sgUpgrade(_ manager: ConversationManager, _ phone: TransportPhone) async {
+        let clock = UpgradeIntentSelftest.Clock()
+        clock.prepare(manager)
+        defer { ConversationManager.upgradeFetchForTesting = nil }
+        await sgCommand(phone, "sg-update-check", "/upgrade check")
+        let check = await sgAwaitResult(phone, "sg-update-check")
+        let card = UpgradeStatus(now: clock.now, blocked: false).phone
+        guard let token = card?.member("token")?.stringValue else { log.check("SGU1 selection token", false); return }
+        let wrong = token == "aaaaaaaaaaaaaaaa" ? "bbbbbbbbbbbbbbbb" : "aaaaaaaaaaaaaaaa"
+        await sgCommand(phone, "sg-update-stale", "/upgrade all \(wrong)")
+        let stale = await sgAwaitResult(phone, "sg-update-stale")
+        log.check("SGU1 explicit check and a changed selection refused",
+                  check?.lines.joined().contains("9.9.21") == true && stale?.lines.joined().contains("superseded") == true
+                    && manager.activeUpgradeLine == nil)
+        await sgCommand(phone, "sg-update-all", "/upgrade all \(token)")
+        let reply = await sgAwaitResult(phone, "sg-update-all")
+        guard let active = UpgradeIntentStore.live.read(now: clock.now).value?.active else {
+            log.check("SGU2 phone update admitted", false); return
+        }
+        await sgCommand(phone, "sg-update-cancel", "/upgrade cancel \(active.id)")
+        let cancelled = await sgAwaitResult(phone, "sg-update-cancel")
+        log.check("SGU2 displayed engine only, durable phone grant, cancel by displayed id",
+                  reply?.lines.joined().contains("waiting") == true && active.steps.map(\.kind) == [.cli]
+                    && active.grants.first?.authority.origin == "phone" && active.grants.first?.authority.validity() == .valid
+                    && cancelled?.lines.joined().contains("cancelled") == true && manager.activeUpgradeLine == nil)
     }
 
     /// SG1–SG3: `state_get` answers with one `state`, read-only.
@@ -144,6 +172,20 @@ extension PhoneManagerLab {
             .values.filter { $0.count >= 8 }
         let status = sections.first { $0.name == "status" }?.value
         let phones = sections.first { $0.name == "phones" }?.value.member("list")?.arrayValue ?? []
+        let updates = status?.member("updates")
+        log.check("SG3a the optional update card fits inside status alongside the old update string",
+                  updates?.member("schema") == .integer(1) && (updates?.encoded().utf8.count ?? 999) <= 768
+                    && status?.member("update")?.stringValue != nil)
+        let legacy = await PhoneStateSnapshot.status(manager)
+        let settings = PhoneStateSnapshot.settings(manager)
+        PhoneStateSnapshot.maximumBytesForTesting = legacy.encoded().utf8.count + settings.encoded().utf8.count
+        await sgStateGet(phone, "sg3b", ["status", "settings"])
+        let small = await sgAwaitState(phone, "sg3b")
+        PhoneStateSnapshot.maximumBytesForTesting = nil
+        let kept = small?.value("sections")
+        log.check("SG3b a later settings section displaces only the optional update card",
+                  kept?.member("status")?.member("updates") == nil && kept?.member("status")?.member("update") != nil
+                    && kept?.member("settings") == settings)
         log.check("SG3 the document carries the status (idle, the version), the phones (this one marked) and no secret value of the store",
                   status?.member("activity")?.stringValue == "idle" && status?.member("version")?.stringValue == adaCLIVersion
                     && phones.count == 1 && phones.first?.member("this_phone") == .bool(true)
@@ -155,7 +197,8 @@ extension PhoneManagerLab {
         // Every row of UI_COVERAGE.md that maps a command to an app control.
         let reachable = ["/prune", "/keepsummaries 10", "/keepsummaries all", "/prunebackground on", "/archiveinline off", "/gptpatch on",
                          "/websearch openrouter", "/freesearch on", "/websubagent off", "/subagents on", "/subagentmodels", "/spend", "/more1",
-                         "/more5", "/more10", "/transcribe_local", "/transcribe_openai", "/upgrade", "/upgrade cancel", "/upgradecheck off",
+                         "/more5", "/more10", "/transcribe_local", "/transcribe_openai", "/upgrade", "/upgrade cancel", "/upgrade status", "/upgrade check",
+                         "/upgrade all 0123456789abcdef", "/upgrade cancel 0123456789abcdef0123456789abcdef", "/upgradecheck off",
                          "/restart", "/setname Ann", "/assistantname Bree", "/board", "/exportmind", "/exportmind lite", "/rotateaffinity",
                          "/unpair iPhone"]
         let notReachable = reachable.filter { PhoneCommandTable.check($0) != .accepted($0) }
@@ -169,6 +212,8 @@ extension PhoneManagerLab {
             ("/spend accept-unknown", "bad_argument"), ("/prune nosnapshot", "bad_argument"), ("/freesearch reset", "bad_argument"),
             ("/keepsummaries 0", "bad_argument"), ("/keepsummaries 51", "bad_argument"), ("/restart now", "bad_argument"),
             ("/unpair", "bad_argument"), ("/keepsummaries  5", "bad_argument"), ("/upgradecheck maybe", "bad_argument"),
+            ("/upgrade all", "bad_argument"), ("/upgrade all 0123456789abcdeg", "bad_argument"),
+            ("/upgrade cancel 1234", "bad_argument"), ("/upgrade get 0123456789abcdef0123456789abcdef", "bad_argument"),
         ]
         for (index, pair) in refusedLines.enumerated() { await sgCommand(phone, "sg5-\(index)", pair.0) }
         let ids = refusedLines.indices.map { "sg5-\($0)" }

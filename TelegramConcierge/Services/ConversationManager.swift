@@ -962,6 +962,9 @@ class ConversationManager: ObservableObject {
     var staleChannelEpisodeSwept = false
 
     init() {
+        // Resolve an interrupted wipe before link recovery can change the
+        // phone evidence. Failure disables intent work only.
+        if AssistantProfile.isDefault { try? UpgradeIntentStore.live.startup(now: Int(Date().timeIntervalSince1970)) }
         // Phone polish §1.2: the mode is decided first, from the same
         // readiness rule startup uses, so that job reconciliation below
         // keeps every record of a setup-mode start (§1.2 "job reconciliation").
@@ -1005,6 +1008,7 @@ class ConversationManager: ObservableObject {
         loadContextUsageSnapshot()
         loadLastUserChannelAddress()
         loadPendingContinuation()
+        resumeUpgradeIntent()
 
         // Wire up archive status notifications to the active channel
         let archiveSvc = archiveService
@@ -1247,6 +1251,7 @@ class ConversationManager: ObservableObject {
         /// checked at the command's entry, which a settings command passes
         /// again after it waited for the settings token.
         var validity: PhoneRequestValidity?
+        var upgradePhone: PhoneRequestContext?
 
         /// Codex stage-3 S3-R2-4: set by `handleTerminalCommand` for the
         /// duration of the handler — hands the captured lines to the client
@@ -1649,6 +1654,8 @@ class ConversationManager: ObservableObject {
     /// The default's coordinated `/upgrade`, running beside the poll loop
     /// (S2-12): `/status`, `/stop` and `/upgrade cancel` keep working.
     var upgradeCoordinatorTask: Task<Void, Never>?
+    var pendingUpgradeCheck: Task<Void, Never>?
+    var upgradeClock: () -> Int = { Int(Date().timeIntervalSince1970) }
     /// The assistants the coordinator still waits for (for `/status`).
     var upgradeWaitingFor: [String] = []
     let upgradeCancelFlag = UpgradeCancelFlag()

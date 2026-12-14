@@ -127,8 +127,15 @@ extension PhoneLinkCarriers {
 final class PhoneRequestValidity: @unchecked Sendable {
     private let lock = NSLock()
     private var revoked = false
+    // The XE/XR synthetic install reuses the ordinary path's decision
+    // points after the S8 request itself has finished.
+    private let upgradeGrantForTesting: UpgradeAuthority?
+    init(upgradeGrantForTesting: UpgradeAuthority? = nil) { self.upgradeGrantForTesting = upgradeGrantForTesting }
     func revoke() { lock.lock(); revoked = true; lock.unlock() }
-    var isValid: Bool { lock.lock(); defer { lock.unlock() }; return !revoked }
+    var isValid: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return !revoked && (upgradeGrantForTesting?.validity() ?? .valid) == .valid
+    }
 
     struct Revoked: Error, CustomStringConvertible {
         var description: String { "the phone request lost its authority (its phone was removed or paired again, or the link was stopped or recovered)" }

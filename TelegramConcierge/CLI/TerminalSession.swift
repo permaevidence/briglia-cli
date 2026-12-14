@@ -540,6 +540,7 @@ final class TerminalSession {
         case line == "/status":
             let state = manager.isTurnActive ? "working" : (manager.isPolling ? "idle, listening" : "stopped")
             print("  status: \(state) — \(manager.statusMessage)")
+            if let line = manager.activeUpgradeLine { print("  " + line) }
             if let activity = manager.turnActivity, case .tools(let names) = activity.kind {
                 let seconds = Int(Date().timeIntervalSince(activity.startedAt))
                 print("  running: \(names.joined(separator: ", ")) (\(seconds)s)")

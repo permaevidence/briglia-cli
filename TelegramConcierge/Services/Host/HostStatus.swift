@@ -117,6 +117,7 @@ enum HostStatus {
         // Safety does not depend on it: an older owner refuses
         // `unpair_checked` and the attempt-named sign-in actions.
         out["capabilities"] = SetupAPICore.capabilities
+        out["updates"] = UpgradeStatus(now: manager.upgradeClock(), blocked: manager.isRestoringMind).host
         // The landing folder (~/Documents/Briglia), as this owner's own check
         // last found it: available, waiting (macOS is asking), not_allowed,
         // not_known (not back yet, or another failure, in landing_reason).

@@ -17,6 +17,8 @@ struct UpdateNoticeState: Codable, Equatable {
     var nextCheckAt: Date?
     /// Short reason of the last failed check (status only).
     var lastCheckProblem: String?
+    // Latest verified platform facts for intent admission (never used for notice decisions).
+    var upgradeObservation: UpgradeObservation?
 
     var domains: [DomainRecord] = []
     /// The trust domain the class tables below belong to (the running binary's).

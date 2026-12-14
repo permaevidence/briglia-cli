@@ -1219,6 +1219,7 @@ extension ConversationManager {
         // Security (auto-update plan, Phase 0): read-only; the host check
         // runs in the background at most every 6 h, /status never waits.
         contextLine += "\n" + SecurityStatusCache.shared.statusLine()
+        if let line = activeUpgradeLine { contextLine += "\n" + line }
         // Sign in with ChatGPT (SIWC plan §5, §5.1, D2): route, plan state,
         // the invitation, a waiting sign-in. Empty when none applies.
         for line in SIWCSurface.statusLines(waiting: SIWCFlow.shared.isWaiting) { contextLine += "\n" + line }

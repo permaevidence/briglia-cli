@@ -642,8 +642,9 @@ extension ConversationManager {
         // here on a phone's text of before is refused as stale, whatever
         // happens to this process: a crash below leaves a wipe that the
         // phones finish and that `/deleteuserdata` finishes here when it
-        // is asked again. With no phone file on disk nothing is done.
-        switch commitPhoneWipe() {
+        // is asked again. For default, pending-wipe spans this call.
+        // Without phone files the update generation itself commits it.
+        switch commitReplacementWipe() {
         case .done(let note):
             if let note { failures.append(note) }
         case .refused(let why):
@@ -1565,6 +1566,7 @@ extension ConversationManager {
               maintenanceActivities.isEmpty,
               archiveRecoveryTask == nil else { return false }
         isRestoringMind = true
+        cancelPendingCheck()
         return true
     }
 
@@ -1573,6 +1575,7 @@ extension ConversationManager {
         // Intake restarts for other Briglia processes too (S3-R14-1).
         memoryReplacementLock?.release()
         memoryReplacementLock = nil
+        resumeUpgradeIntent()
         // Intake restarts (owner decision 2026-10-29): archive recovery that a
         // startup's configure() deferred under the gate runs now, against the
         // state that exists after the wipe / import (context rebuilt here).

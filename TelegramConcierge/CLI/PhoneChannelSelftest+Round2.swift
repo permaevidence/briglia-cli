@@ -409,6 +409,7 @@ extension PhoneManagerLab {
         }
         defer {
             ConversationManager.phoneBeforeExecDrainForTesting = nil
+            ConversationManager.upgradeFetchForTesting = nil
             UpgradeService.restartInterceptForTesting = nil
             UpgradeService.checkOverrideForTesting = nil
             UpgradeService.installOverrideForTesting = nil
@@ -466,12 +467,25 @@ extension PhoneManagerLab {
         let exec0 = execCount()
         let id = label.lowercased()
         let isCoordinated = CoordinationMode.active
+        let clock = UpgradeIntentSelftest.Clock()
+        clock.prepare(manager)
         await sgCommand(phone, id, "/upgrade")
+        let answer = await sgAwaitResult(phone, id)
+        let settled = receiptsOpen().map { $0.open == 0 && $0.behind == 0 } ?? false
+        log.check("\(label)a the phone got its one settled admission result before any download",
+                  settled && answer?.ok == true && answer?.lines.joined().contains("waiting") == true
+                    && steps.downloads == 0 && steps.stages == 0 && !gate.hasEntered)
+        clock.now += 120
+        var finished = false
+        Task { @MainActor in
+            await manager.driveWaitingUpgradeForTesting()
+            finished = true
+        }
         let held = await transportEventually(15) { gate.hasEntered }
         let removed = manager.pairedPhoneEntries()?.first.map { manager.removePhone($0.id, erase: false).ok } ?? false
         gate.release()
         await transportPause(2.0)
-        _ = await transportEventually(10) { service.requestsInFlightForTesting <= 0 || execCount() > exec0 }
+        _ = await transportEventually(10) { finished || execCount() > exec0 }
         let swaps = UpgradeService.swapsForTesting - swaps0
         let execs = execCount() - exec0
         let markerWritten = FileManager.default.fileExists(atPath: marker.path)
@@ -496,11 +510,12 @@ extension PhoneManagerLab {
             case "XR4": after = steps.stages == 1 && !coordinator.ran; afterText = "the coordinator is not started"
             default: after = coordinator.ran && !coordinator.committed; afterText = "the coordinator commits nothing"
             }
-            log.check("\(label) a phone's \(path) whose phone is removed \(where_) installs nothing and restarts nothing: \(afterText), no swap, no restart marker, no exec, and no result is shown",
-                      isCoordinated == coordinated && held && removed && after && swaps == 0 && !coordinator.committed && !markerWritten && execs == 0
-                        && auResults(phone, id).isEmpty,
+            log.check("\(label) a phone's \(path) whose phone is removed \(where_) installs nothing and restarts nothing: \(afterText), no swap, no restart marker, no exec, and no second result is shown",
+                      isCoordinated == coordinated && held && removed && finished && after && swaps == 0 && !coordinator.committed && !markerWritten && execs == 0
+                        && auResults(phone, id).count == 1,
                       "coordinated \(isCoordinated) held \(held) removed \(removed) downloads \(steps.downloads) stages \(steps.stages) swaps \(swaps) coordinator ran \(coordinator.ran) committed \(coordinator.committed) marker \(markerWritten) execs \(execs) results \(auResults(phone, id))")
         }
+        _ = manager.stopWaitingIntent()
         try? FileManager.default.removeItem(at: marker)
     }
 }

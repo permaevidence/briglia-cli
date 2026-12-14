@@ -70,10 +70,12 @@ extension PhoneManagerLab {
         }
         let log = self.log
         let id = "xe-\(path)"
-        let expected = path == "restart" ? "Restarting now" : "installed — restarting now"
+        let expected = path == "restart" ? "Restarting now" : "waiting"
+        let clock = UpgradeIntentSelftest.Clock()
         if path != "restart" {
+            clock.prepare(manager)
             UpgradeService.checkOverrideForTesting = {
-                .available(UpgradeService.Update(version: "9.9.20", sequence: 999, url: "https://invalid.example/briglia.tar.gz", sha256: "00", size: 1))
+                .available(UpgradeService.Update(version: "9.9.21", sequence: 999, url: "https://invalid.example/briglia.tar.gz", sha256: "00", size: 1))
             }
             UpgradeService.installOverrideForTesting = { _ in }
             UpgradeService.stageOverrideForTesting = { u in
@@ -94,9 +96,16 @@ extension PhoneManagerLab {
         let coordinated = CoordinationMode.active
         final class Seen { var outbox = false; var settled = false; var reached = false }
         let seen = Seen()
+        // A fast phone can acknowledge (and trim) its result before
+        // the synthetic clock advances. Inspect the log at hand-over.
+        ConversationManager.upgradeDeliveredForTesting = { [self] in
+            seen.outbox = fileText(Self.outboxFile).contains(id) && fileText(Self.outboxFile).contains(#"\"result\""#)
+        }
         ConversationManager.phoneBeforeExecDrainForTesting = { [self] in
             seen.reached = true
-            seen.outbox = fileText(Self.outboxFile).contains(id) && fileText(Self.outboxFile).contains(#"\"result\""#)
+            if path == "restart" {
+                seen.outbox = fileText(Self.outboxFile).contains(id) && fileText(Self.outboxFile).contains(#"\"result\""#)
+            }
             seen.settled = receiptsOpen().map { $0.open == 0 && $0.behind == 0 } ?? false
         }
         UpgradeService.restartInterceptForTesting = {
@@ -122,12 +131,20 @@ extension PhoneManagerLab {
             log.check("\(label) a phone's \(what), up to the exec: its captured result (the reply through \"\(expected)\") is in the outgoing log with its request settled before the phone link's drain, the phone is shown it exactly once, and the process that starts afterwards, with the relay serving every event again, runs nothing of it again",
                       seen.reached && seen.outbox && seen.settled && shownOnce && result?.ok == true && result?.code == "done"
                         && (result?.lines.joined(separator: " ").contains(expected) ?? false) && settled && drained && up && rerun == 0 && count == 1
-                        && coordinated == (path == "coordinated"),
+                        && coordinated == (path == "coordinated") && (path == "restart" || next.activeUpgradeLine?.contains("waiting") == true),
                       "before drain: reached \(seen.reached) outbox \(seen.outbox) settled \(seen.settled); shown once \(shownOnce) result \(String(describing: result)) settled \(settled) drained \(drained) up \(up) rerun \(rerun) count \(count) coordinated \(coordinated)")
             fflush(stdout)
             exit(PhoneChannelSelftest.summary(log))
         }
         await sgCommand(phone, id, path == "restart" ? "/restart" : "/upgrade")
+        if path != "restart" {
+            let admitted = await transportEventually(12) {
+                manager.activeUpgradeLine?.contains("waiting") == true && service.requestsInFlightForTesting == 0
+            }
+            log.check("\(label)a durable engine-only admission does not execute the command", admitted && !seen.reached)
+            clock.now += 120
+            await manager.driveWaitingUpgradeForTesting()
+        }
         _ = await transportEventually(60) { false }
         // Only reached when the command did not get to the exec.
         ConversationManager.phoneExecObservedForTesting = nil

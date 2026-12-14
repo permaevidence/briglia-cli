@@ -63,9 +63,28 @@ enum PhoneStateSnapshot {
                 total += size
             }
         }
+        // Budget every legacy section first. Even a later section has
+        // priority over the optional update card.
+        if sections.contains(where: { $0.name == "status" }),
+           let updates = UpgradeStatus(now: manager.upgradeClock(), blocked: manager.isRestoringMind).phone {
+            addUpdates(updates, to: &sections, budget: maximumBytes)
+        }
         return try? ControlMessage(.state, [
             .init("id", .string(id)), .init("v", .integer(version)), .init("sections", .object(sections)),
         ])
+    }
+
+    static func addUpdates(_ updates: LinkJSON, to sections: inout [LinkJSON.Member], budget: Int) {
+        guard !sections.contains(where: { $0.value.member("omitted") != nil }),
+              let index = sections.firstIndex(where: { $0.name == "status" }),
+              case .object(var fields) = sections[index].value,
+              updates.encoded().utf8.count <= 768 else { return }
+        let otherBytes = sections.filter { $0.name != "status" }.reduce(0) { $0 + $1.value.encoded().utf8.count }
+        fields.append(.init("updates", updates))
+        let status = LinkJSON.object(fields)
+        if otherBytes + status.encoded().utf8.count <= budget {
+            sections[index] = .init("status", status)
+        }
     }
 
     static func strings(_ lines: [String]) -> LinkJSON { .array(lines.map { .string($0) }) }

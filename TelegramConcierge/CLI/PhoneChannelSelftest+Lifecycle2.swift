@@ -198,6 +198,7 @@ extension PhoneManagerLab {
     private func wipeNotKnown() async {
         guard let (manager, _, service) = await pairedWithHistory("WM10") else { return }
         let disk = service.diskForTesting
+        let updateEpoch = UpgradeIntentStore.live.read(now: manager.upgradeClock()).value?.epoch.generation
         let epoch = (try? ReplacementEpoch.read()) ?? -1
         let kept = savedHistory().count
         disk.failNextSaveForTesting(of: Self.pairingsFile, .after, thenUnreadable: true)
@@ -206,6 +207,8 @@ extension PhoneManagerLab {
             && (first.first ?? "").contains("run /deleteuserdata again")
         let whole = kept >= 2 && savedHistory().count == kept && manager._testMessages.count == kept && !manager.isRestoringMind
         let marked = ((try? ReplacementEpoch.read()) ?? -2) > epoch
+        log.check("WM10a indeterminate phone commit invalidates update grants despite the abort",
+                  updateEpoch != nil && UpgradeIntentStore.live.read(now: manager.upgradeClock()).value?.epoch.generation == updateEpoch.map { $0 + 1 })
         // Asked again while the files still cannot be read: refused before
         // anything is cancelled or marked.
         let between = (try? ReplacementEpoch.read()) ?? -2
@@ -377,7 +380,9 @@ extension PhoneManagerLab {
         var names: [String] = []
         var leaks = 0
         var carried = false
+        var upgradeAbsent = false
         if let staged = try? await MindExportService.shared.stageMind(from: archive) {
+            upgradeAbsent = !FileManager.default.fileExists(atPath: staged.tempDir.appendingPathComponent("upgrade").path)
             for (name, data) in tree(staged.tempDir) {
                 names.append(name)
                 if data.range(of: Data(key.utf8)) != nil || data.range(of: Data("MI1 only in the outgoing log".utf8)) != nil { leaks += 1 }
@@ -385,6 +390,9 @@ extension PhoneManagerLab {
             }
             await MindExportService.shared.discardStagedMind(staged)
         }
+        let generation = StoragePaths.dataRoot.appendingPathComponent("upgrade/generation")
+        let original = try? Data(contentsOf: generation)
+        log.check("MI1a the Mind archive excludes upgrade state", original != nil && !names.isEmpty && upgradeAbsent)
         let phoneNames = names.filter { $0.hasPrefix("phone-") }
         log.check("MI1 a Mind export carries the conversation and nothing of the phone link: no phone file is in the archive, and neither the phone key nor a text that is only in the outgoing log is anywhere in it",
                   exported && !key.isEmpty && !names.isEmpty && carried && phoneNames.isEmpty && leaks == 0,
@@ -396,6 +404,7 @@ extension PhoneManagerLab {
         let outcome = await manager.performMindImport(from: archive)
         var imported = false
         if case .success = outcome { imported = true }
+        log.check("MI1b the import preserves the local generation", imported && original == (try? Data(contentsOf: generation)))
         let same = bytes() == before && KeychainHelper.load(key: KeychainHelper.phoneLinkKeyKey) == key && manager.phoneLink === service
             && service.snapshot().devices.count == devices && service.snapshot().wipeGeneration == 0 && devices == 1
         await phone.simulator.start()

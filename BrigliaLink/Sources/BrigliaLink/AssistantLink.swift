@@ -318,7 +318,16 @@ public struct AssistantLink {
     /// The storage, for a host that keeps it by value.
     public var currentStorage: any LinkStorage { storage }
 
-    public var devices: [LinkDevice] {
+    /// A read-only identity check must not recover or settle in-flight
+    /// requests. Validate just the document that owns pairing and wipe.
+    public static func storedPairings(_ bytes: [UInt8]) throws -> (wipe: Int64, devices: [LinkDevice]) {
+        let document = try PairingsDocument(bytes: bytes)
+        return (document.wipe, devices(in: document))
+    }
+
+    public var devices: [LinkDevice] { Self.devices(in: pairings) }
+
+    private static func devices(in pairings: PairingsDocument) -> [LinkDevice] {
         pairings.devices.compactMap { record in
             guard let key = try? LinkPublicKey(hex: record.key) else { return nil }
             return LinkDevice(

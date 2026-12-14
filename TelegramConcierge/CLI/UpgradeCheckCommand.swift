@@ -8,7 +8,7 @@ import Foundation
 struct UpgradeCheck: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "upgradecheck",
-        abstract: "Show or set the update check (Briglia tells you once about a new version; it never installs by itself)."
+        abstract: "Show or set automatic update checks. You can still request a check with /upgrade check in chat."
     )
 
     @Argument(help: "on | off (omit to show the current state)")

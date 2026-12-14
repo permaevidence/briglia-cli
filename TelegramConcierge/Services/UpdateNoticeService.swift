@@ -202,6 +202,10 @@ final class UpdateNoticeService {
         do {
             try UpdateNoticeStore.transaction(deps.paths, now: env.now) { setting, s in
                 guard setting.enabled, setting.generation == generation else { return (false, ()) }
+                if deps.installed == adaCLIReleaseSequence, deps.installedVersion == adaCLIVersion,
+                   domain == Self.noticeDomain(.effective), deps.platform == UpgradeService.platformKey {
+                    s.upgradeObservation = UpgradeObservation.verified(manifest, now: Int(env.now.timeIntervalSince1970), floor: floor)
+                }
                 if manifest.sequence < floor {
                     // Below max(installed, persisted trust): always a lower
                     // observation (§5.3), also when it equals the observed

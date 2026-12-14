@@ -671,6 +671,7 @@ extension ConversationManager {
         // or is marked: refused while it runs, counted otherwise.
         guard beginSwitchSensitive() else { return Self.startingRefusal }
         defer { endSwitchSensitive() }
+        _ = stopWaitingIntent()
         browserSettingsCommandIngress += 1
         defer { browserSettingsCommandIngress -= 1 }
         await stopActiveExecution(notify: Self.appChannelAddress)

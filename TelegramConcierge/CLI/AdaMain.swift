@@ -122,7 +122,7 @@ struct AdaCLI: AsyncParsableCommand {
                       EmailCalendarSelftest.self, AgentMailKeyCommand.self, AgentMailExecCommand.self, AgentMailCommand.self, PythonExecCommand.self, PythonEnvCommand.self,
                       WebLiveTest.self, QuickSetupSelftest.self, MenuSelftest.self,
                       StageMarkersCommand.self, StageMarkersSelftest.self, SecurityStatusSelftest.self,
-                      UpgradeCheck.self, UpdateCheckOnceCommand.self, UpdateNoticeSendOnceCommand.self, UpdateNoticeSelftest.self, ReleaseSecurityParseCommand.self,
+                      UpgradeCheck.self, UpgradeIntentSelftest.self, UpdateCheckOnceCommand.self, UpdateNoticeSendOnceCommand.self, UpdateNoticeSelftest.self, ReleaseSecurityParseCommand.self,
                       LocalToolsSelftest.self, TestSignAdvisoryCommand.self, AdvisoryListParseCommand.self,
                       LocalToolsInventoryCommand.self, LocalToolsCheckOnceCommand.self, LocalToolsVersionCompareCommand.self,
                       RetiredIntegrationsSelftest.self, PrivateRuntimeSelftest.self, PacksSelftest.self, MacAppsSelftest.self, MacAppDetectCommand.self, MacAppInstallCommand.self, HTMLPDFCommand.self, HTMLPDFMatrixCommand.self, HTMLPDFSelftest.self, SkillsRequiresSelftest.self, WebKitMatrixCommand.self,

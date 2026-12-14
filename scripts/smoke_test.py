@@ -638,6 +638,14 @@ def _section_release_signing():
           (result.stdout + result.stderr)[-1500:])
 
 
+@section("upgrade-intent")
+def _section_upgrade_intent():
+    result = run_selftest([os.path.abspath(ADA), "__upgrade-intent-selftest"],
+                          capture_output=True, text=True, timeout=150)
+    check("upgrade-intent-selftest", result.returncode == 0 and "upgrade intent checks passed" in result.stdout,
+          (result.stdout + result.stderr)[-1500:])
+
+
 @section("publisher")
 def _section_publisher():
     # 3c1a3. publisher fault-injection battery (RELEASE_SIGNING_PLAN §11.3):

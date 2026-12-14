@@ -30,6 +30,10 @@ struct Upgrade: AsyncParsableCommand {
             return
         }
         try IdentityMigration.gateMutatingEntry()
+        if case .notKnown = UpgradeIntentStore.live.read(now: Int(Date().timeIntervalSince1970)) {
+            print("Update request refused (request_unreadable).")
+            throw ExitCode(1)
+        }
         if CoordinationMode.active {
             try await runCoordinated()
             return

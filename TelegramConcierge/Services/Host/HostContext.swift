@@ -226,7 +226,13 @@ enum HostFiles {
 final class HostDir {
     let descriptor: Int32
 
-    private init(descriptor: Int32) { self.descriptor = descriptor }
+    // Nested state directories can also require the opened directory and
+    // every ancestor to retain their names through the final entry check.
+    let stillNamed: () -> Bool
+    init(descriptor: Int32, stillNamed: @escaping () -> Bool = { true }) {
+        self.descriptor = descriptor
+        self.stillNamed = stillNamed
+    }
     deinit { close(descriptor) }
 
     struct Refused: Error, CustomStringConvertible {
@@ -343,6 +349,7 @@ final class HostDir {
     /// Whether `name` is absent or a plain file (a link or another kind of
     /// entry refuses).
     private func requireAbsentOrPlain(_ name: String) throws {
+        guard stillNamed() else { throw Refused("state directory changed") }
         var info = stat()
         if fstatat(descriptor, name, &info, AT_SYMLINK_NOFOLLOW) != 0 {
             if errno == ENOENT { return }
@@ -429,6 +436,7 @@ final class HostDir {
             }
         }
         if adaCLIVersion.hasSuffix("-dev") { Self.afterFinalReadForTesting?(name) }
+        guard stillNamed() else { throw Refused("state directory changed") }
         var entry = stat()
         guard fstatat(descriptor, name, &entry, AT_SYMLINK_NOFOLLOW) == 0 else {
             if errno == ENOENT { return }

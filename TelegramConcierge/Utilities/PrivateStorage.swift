@@ -69,7 +69,7 @@ enum PrivateStorage {
         // Snapshot settlement sidecars and the legacy/expired lists (mid-turn
         // early wake §3.12.3). Top-level detached-jobs.json and
         // stop-marker.json are harness state as top-level files.
-        "prune-archive-settlements",
+        "prune-archive-settlements", "upgrade",
     ]
     /// Subpaths (relative to the data root) that are harness state even
     /// though their parent is user-authored.
