@@ -182,7 +182,7 @@ def scenario_interactive(base):
         ok &= bool(m); s.send("Sofia")
         m = s.wait_for(r"Paste your OpenRouter API key \(hidden\): ", m.end() if m else 0)
         ok &= bool(m); s.send(BAD_OR_KEY)
-        m = s.wait_for(r"OpenRouter refused this key\. Paste it again, or Ctrl-C to stop\.\nPaste your OpenRouter API key \(hidden\): ", m.end() if m else 0)
+        m = s.wait_for(r"OpenRouter refused this key\.\nPaste it again, or Ctrl-C to stop\.\nPaste your OpenRouter API key \(hidden\): ", m.end() if m else 0)
         check("interactive: a wrong key gets the spec's refusal and is asked again", bool(m), s.text()[-800:])
         s.send(OR_KEY)
         m = s.wait_for(r"then paste the token here \(hidden\): ", m.end() if m else 0)

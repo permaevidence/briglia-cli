@@ -285,6 +285,8 @@ struct MenuEnvironment {
     var serverCredential: (_ id: String, _ expectedBase: String) -> MenuServerCredential = { id, expectedBase in
         MenuServerCredential.resolve(ProviderServers.list()?.first { $0.id == id }, expectedBase: expectedBase)
     }
+    /// Full store only for the input check. The page snapshot masks credentials.
+    var modelInputStore: () -> [String: String] = { KeychainHelper.loadSnapshot() }
     /// The saved API key of a provider profile (never sent to the page;
     /// used to check a new model before switching to it).
     var providerKey: (ProviderProfiles.Profile) -> String? = { profile in

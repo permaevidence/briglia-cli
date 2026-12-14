@@ -348,6 +348,9 @@ class Fake:
             else:
                 self.startup = None
                 self.closing = body["what"]
+        if a == "provider_key" and ok and body["profile"] == "openrouter" and self.or_stored_model == "vendor/retired":
+            return {"ok": True, "unavailable_model": self.or_stored_model, "status": self.status(),
+                    "message": "Your key works, but vendor/retired isn't available any more. Choose another model."}
         return {"ok": ok, "message": msg, "status": self.status()}
 
     def tick(self):
@@ -815,6 +818,19 @@ def main():
             check("or: the missing key is saved with the advertised model",
                   partial.providers["openrouter"]["model"] == model and not errors, errors)
             ctx.close()
+
+        partial = Fake()
+        partial.name = "Sofia"
+        partial.or_stored_model = "vendor/retired"
+        ctx, page, errors = session(partial)
+        page.click("button:has-text('Continue')")
+        page.fill("#f-ai", GOOD["openrouter"])
+        page.press("#f-ai", "Enter")
+        page.wait_for_selector("#or-presets")
+        check("or: a restored key with a retired model keeps the guided picker open",
+              page.is_visible("text=Choose another model.") and page.is_visible("#or-other")
+              and partial.providers["openrouter"]["model"] == "vendor/retired" and not errors, errors)
+        ctx.close()
 
         # ---- OpenCode lane, then switching and adding providers ----
         o = Fake()

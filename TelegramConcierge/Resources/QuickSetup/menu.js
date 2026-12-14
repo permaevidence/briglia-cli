@@ -1314,7 +1314,7 @@
     if (ln === 'local') return serverView(edit ? edit.id : (S.ai.active === 'local' ? S.ai.active_server : null));
     return chatgptView(st);
   }
-  function afterSave(j) { if (j && j.ok && !j.stale && guided && S.ai && S.ai.ready) next('ai'); return j; }
+  function afterSave(j) { if (j && j.ok && !j.stale && !j.unavailable_model && guided && S.ai && S.ai.ready) next('ai'); return j; }
   // The OpenAI key a lane needs (OpenCode Go, servers): asked right here
   // when none is saved, with the same automatic check as Other settings.
   function openAIInline(kind) {

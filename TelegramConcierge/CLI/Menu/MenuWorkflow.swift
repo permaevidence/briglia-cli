@@ -175,6 +175,8 @@ final class MenuWorkflow {
         var pending = false
         /// This request's settings change was saved (`ok` from the save).
         var committed = false
+        /// A restored OpenRouter key needs a new model before setup can continue.
+        var unavailableModel: String?
         /// (0.2.80) This request's paste's own final outcome, for its
         /// response (`siwc_outcome`): never a field another request can take.
         var pasteOutcome: SIWCFlow.Status?
@@ -1024,8 +1026,12 @@ final class MenuWorkflow {
             }
             return nil
         }
-        if result.0, pending.pending { result.1 = pendingNote }
         var out: [String: Any] = ["ok": result.0, "status": status(generation: g)]
+        if result.0, pending.pending { result.1 = pendingNote }
+        else if result.0, let model = pending.unavailableModel {
+            out["unavailable_model"] = model
+            result.1 = Self.unavailableModelMessage(model, lang: lang, terminal: false)
+        }
         // (0.2.80) This request's paste's own final outcome, for the page to
         // show when what it renders does not (`pasteOutcomeJSON`).
         if let own = pending.pasteOutcome { out["siwc_outcome"] = pasteOutcomeJSON(own) }
@@ -1837,6 +1843,36 @@ final class MenuWorkflow {
 
     // MARK: OpenCode Go, OpenRouter, local
 
+    private var modelKeyWarning: String {
+        L("That looks like a key, not a model name.", "Sembra una chiave, non il nome di un modello.")
+    }
+
+    static func unavailableModelMessage(_ model: String, lang: String, terminal: Bool) -> String {
+        if lang == "it" {
+            return "La tua chiave funziona, ma \(model) non è più disponibile. "
+                + (terminal ? "Esegui `briglia setup` per scegliere un altro modello." : "Scegli un altro modello.")
+        }
+        return "Your key works, but \(model) isn't available any more. "
+            + (terminal ? "Run `briglia setup` to choose another model." : "Choose another model.")
+    }
+
+    /// The chat probe reports the HTTP status followed by a short provider
+    /// explanation. A key, credit or transport failure isn't a model refusal.
+    private static func modelUnavailable(_ reason: String) -> Bool {
+        if let status = PhoneKeyReason.httpStatus(reason) {
+            switch status {
+            case 404, 410: return true
+            case 400, 422: break // Check the explanation for a model error.
+            default: return false
+            }
+        }
+        let lower = reason.lowercased()
+        if lower.contains("key") || lower.contains("unauthorized") || lower.contains("unreachable") { return false }
+        let failures = ["invalid", "not a valid", "unknown", "not found", "unavailable", "not available",
+                        "no longer", "does not exist", "doesn't exist", "retired"]
+        return lower.contains("no endpoints found") || (lower.contains("model") && failures.contains { lower.contains($0) })
+    }
+
     /// A new OpenCode Go or OpenRouter key: checked against the service,
     /// then saved with the lane's current (or default) model and switched
     /// to. The key never goes back to the page.
@@ -1857,10 +1893,28 @@ final class MenuWorkflow {
         } else {
             model = lane == .opencode ? OpenCodeGo.defaultModel : Self.openRouterDefaultModel
         }
+        if lane == .openrouter, CredentialCatalog.unsafeModelInput(model, store: env.modelInputStore(), apiKey: key) {
+            return (false, modelKeyWarning)
+        }
         let probe = await env.probe(lane == .opencode ? ["kind": "opencode", "api_key": key]
                                                       : ["kind": "openrouter", "api_key": key, "model": model])
         try checkpoint()
-        guard probe["ok"] as? Bool == true else { return (false, keyError(service: lane.title(lang), Self.probeReason(probe))) }
+        let probeFailed = probe["ok"] as? Bool != true
+        if probeFailed {
+            let reason = Self.probeReason(probe)
+            guard savedOR != nil, snapshot.orStore[KeychainHelper.openRouterApiKeyKey] == nil,
+                  Self.modelUnavailable(reason),
+                  let alternate = OpenRouterPresets.picker.first(where: { $0.id != model }) else {
+                return (false, keyError(service: lane.title(lang), reason))
+            }
+            // Validate only the key on the default (next preset if the
+            // default itself failed). Never save this probe's model.
+            let fallback = await env.probe(["kind": "openrouter", "api_key": key, "model": alternate.id])
+            try checkpoint()
+            guard fallback["ok"] as? Bool == true else {
+                return (false, keyError(service: lane.title(lang), Self.probeReason(fallback)))
+            }
+        }
         // OpenRouter: the host pin is decided by setup-api's one model/pin
         // rule (OpenRouterProviderPin.reconcile) inside the same locked
         // write as the profile. A NEW setup on the default model asks for
@@ -1873,10 +1927,12 @@ final class MenuWorkflow {
         // A missing key hides the profile's display model, but its vision
         // setting still belongs to the saved OpenRouter model.
         let keepVision = savedOR != nil || (stored.configured && model == stored.model)
-        return try await saveProvider(lane, apiKey: key, model: model, baseURL: nil,
-                                      textOnly: keepVision ? stored.textOnly : nil,
-                                      effort: stored.effort.isEmpty ? nil : stored.effort,
-                                      activate: activatesOnSave(lane, isActive: activeLane == lane), extra: extra, basis: basis, checkpoint: checkpoint)
+        let result = try await saveProvider(lane, apiKey: key, model: model, baseURL: nil,
+                                            textOnly: keepVision ? stored.textOnly : nil,
+                                            effort: stored.effort.isEmpty ? nil : stored.effort,
+                                            activate: activatesOnSave(lane, isActive: activeLane == lane), extra: extra, basis: basis, checkpoint: checkpoint)
+        if result.0, probeFailed { Self.requestPending?.unavailableModel = model }
+        return result
     }
 
     /// The provider-section fields for an OpenRouter save: whether to ask
@@ -2087,8 +2143,12 @@ final class MenuWorkflow {
     private func changeProviderModel(_ body: [String: Any], basis: MenuAIState, checkpoint: @escaping @Sendable () throws -> Void) async throws -> (Bool, String?) {
         guard let lane = MenuLane(rawValue: str(body, "profile")), lane != .chatgpt else { return (false, L("Unknown provider.", "Fornitore sconosciuto.")) }
         let model = str(body, "model")
-        guard !model.isEmpty, model.count <= 300, !model.contains(where: { $0.isWhitespace }) else {
+        guard !model.isEmpty else {
             return (false, L("Type the model name first.", "Scrivi prima il nome del modello."))
+        }
+        let savedKey = env.providerKey(lane.profile)
+        guard !CredentialCatalog.unsafeModelInput(model, store: env.modelInputStore(), apiKey: savedKey) else {
+            return (false, modelKeyWarning)
         }
         if let raw = body["text_only"], !(raw is Bool) || !BashTools.isJSONBoolean(raw) { return (false, L("Unknown option.", "Opzione sconosciuta.")) }
         let textOnly = body["text_only"] as? Bool
@@ -2098,10 +2158,10 @@ final class MenuWorkflow {
         switch lane {
         case .opencode:
             guard OpenCodeGo.choices.contains(where: { $0.id == model }) else { return (false, L("Unknown model.", "Modello sconosciuto.")) }
-            guard let key = env.providerKey(.opencode) else { return (false, L("Paste your OpenCode key first.", "Incolla prima la chiave OpenCode.")) }
+            guard let key = savedKey else { return (false, L("Paste your OpenCode key first.", "Incolla prima la chiave OpenCode.")) }
             probe = await env.probe(["kind": OpenCodeGo.usesResponses(model) ? "responses" : "custom", "base_url": OpenCodeGo.baseURL, "api_key": key, "model": model])
         case .openrouter:
-            guard let key = env.providerKey(.openrouter) else { return (false, L("Paste your OpenRouter key first.", "Incolla prima la chiave OpenRouter.")) }
+            guard let key = savedKey else { return (false, L("Paste your OpenRouter key first.", "Incolla prima la chiave OpenRouter.")) }
             probe = await env.probe(["kind": "openrouter", "api_key": key, "model": model])
             orKey = key
         case .local:

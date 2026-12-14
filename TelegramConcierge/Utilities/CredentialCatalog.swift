@@ -273,7 +273,30 @@ enum CredentialCatalog {
         return nil
     }
 
-    /// Catch accidental pastes in the wizard's model field, including a
+    /// Check copied shell syntax without ever turning the unwrapped value
+    /// into a model ID. Apply the same rule to the saved prompt default.
+    static func unsafeModelInput(_ input: String, store: [String: String], apiKey: String? = nil) -> Bool {
+        guard input.count <= OpenRouterPinMap.maxModelIDLength else { return true }
+        var value = input[...]
+        while let first = value.first, !value.dropFirst().isEmpty {
+            if (first == "<" && value.last == ">") || ("'\"`".contains(first) && value.last == first) {
+                value = value.dropFirst().dropLast()
+            } else if let assignment = value.range(of: #"^(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*="#, options: .regularExpression) {
+                value = value[assignment.upperBound...]
+            } else {
+                break
+            }
+        }
+        let unwrapped = String(value)
+        return unwrapped == apiKey || input == apiKey
+            || looksLikeCredential(unwrapped, store: store)
+            || (value != input && looksLikeCredential(input, store: store))
+            || input.unicodeScalars.contains {
+                $0 == "=" || $0 == "`" || $0.properties.isQuotationMark || $0.properties.isWhitespace
+            }
+    }
+
+    /// Catch accidental pastes in a model field, including a
     /// saved credential with no distinctive prefix. "sk-" includes "sk-or-".
     static func looksLikeCredential(_ value: String, store: [String: String]) -> Bool {
         guard !value.isEmpty else { return false }
@@ -283,8 +306,11 @@ enum CredentialCatalog {
         if prefixes.contains(where: { lower.hasPrefix($0) }) { return true }
         if let colon = value.firstIndex(of: ":"), let id = Int64(value[..<colon]),
            ManagedBots.looksLikeToken(value, botId: id) { return true }
+        // Unbound servers have no carrier slot. Only decoded records
+        // contribute keys, never a damaged list's raw text.
+        if ProviderServers.decode(store)?.contains(where: { $0.apiKey == value }) == true { return true }
         return store.contains { key, stored in
-            guard stored == value, let treatment = treatment(forKey: key) else { return false }
+            guard key != ProviderServers.listKey, stored == value, let treatment = treatment(forKey: key) else { return false }
             return treatment != .notSecret
         }
     }

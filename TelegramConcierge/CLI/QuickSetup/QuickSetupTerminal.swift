@@ -263,6 +263,7 @@ struct QuickSetupIO {
     var ask: (String) async -> String?
     /// Shows `prompt` and reads a line without echo; nil = input closed.
     var askSecret: (String) async throws -> String?
+    var language = "en"
 
     // SIGINT already has a handler that restores the terminal and shuts down the menu.
     static let hiddenTerminal = WizardIO.Terminal(echo: .init(signals: [SIGTERM, SIGHUP, SIGQUIT]))
@@ -276,7 +277,7 @@ struct QuickSetupIO {
         },
         askSecret: { prompt in
             try await Task.detached { try hiddenTerminal.readHidden(prompt) }.value
-        })
+        }, language: MenuEnvironment.defaultLanguage())
 }
 
 // MARK: - The flow
@@ -433,9 +434,9 @@ final class QuickSetupFlow {
         return nil
     }
 
-    private func act(_ body: [String: Any]) async -> (ok: Bool, message: String) {
-        guard let r = await menu.handle(body) else { return (false, "The quick setup was stopped.") }
-        return (r["ok"] as? Bool == true, r["message"] as? String ?? "")
+    private func act(_ body: [String: Any]) async -> (ok: Bool, message: String, unavailableModel: String?) {
+        guard let r = await menu.handle(body) else { return (false, "The quick setup was stopped.", nil) }
+        return (r["ok"] as? Bool == true, r["message"] as? String ?? "", r["unavailable_model"] as? String)
     }
 
     private var status: [String: Any] { menu.status() }
@@ -473,6 +474,7 @@ final class QuickSetupFlow {
         io.say("\n[2/5] OpenRouter")
         var fromEnvironment = secrets.openRouter
         let saved = menu.stored(.openrouter)
+        var retry = ""
         while true {
             var key = fromEnvironment ?? ""
             fromEnvironment = nil
@@ -483,7 +485,7 @@ final class QuickSetupFlow {
                     return await useSavedOpenRouter()
                 }
                 if saved.configured, let masked = saved.keyMasked { io.say("A saved key \(masked) was found — press Enter to keep it.") }
-                guard let typed = await secret("Paste your OpenRouter API key (hidden): ") else { return false }
+                guard let typed = await secret(retry + "Paste your OpenRouter API key (hidden): ") else { return false }
                 key = typed.trimmingCharacters(in: .whitespacesAndNewlines)
                 if key.isEmpty {
                     if saved.configured { return await useSavedOpenRouter() }
@@ -494,15 +496,19 @@ final class QuickSetupFlow {
             io.write("Checking… ")
             let r = await act(["action": "provider_key", "profile": "openrouter", "key": key])
             if r.ok {
+                if let model = r.unavailableModel {
+                    io.say(MenuWorkflow.unavailableModelMessage(model, lang: io.language, terminal: true))
+                    return false
+                }
                 io.say("✔ The key works.")
                 guard await ensureOpenRouterInUse() else { return false }
                 reportOpenRouter()
                 return true
             }
             io.say(r.message.contains("refused this key")
-                   ? "✖ OpenRouter refused this key." + (interactive ? " Paste it again, or Ctrl-C to stop." : "")
-                   : "✖ \(r.message)" + (interactive ? " Paste it again, or Ctrl-C to stop." : ""))
+                   ? "✖ OpenRouter refused this key." : "✖ \(r.message)")
             if !interactive { return false }
+            retry = "Paste it again, or Ctrl-C to stop.\n"
         }
     }
 
@@ -647,6 +653,7 @@ final class QuickSetupFlow {
     func stepEmail() async -> Bool {
         io.say("\n[4/5] Email (optional)")
         var key = secrets.agentMail ?? ""
+        var prompt = "Give \(assistant) its own email inbox with AgentMail? Paste an AgentMail API key, or press Enter to skip. You can add it later in briglia menu.\n> "
         if key.isEmpty, menu.snapshot.emailProvider == "agentmail", menu.snapshot.agentMailMasked != nil {
             emailInbox = menu.snapshot.agentMailInbox
             io.say("✔ AgentMail is already connected." + (menu.snapshot.agentMailInbox.isEmpty ? "" : " Inbox: \(menu.snapshot.agentMailInbox)"))
@@ -655,7 +662,7 @@ final class QuickSetupFlow {
         while true {
             if key.isEmpty {
                 if !interactive { io.say("– Email skipped"); return true }
-                guard let typed = await secret("Give \(assistant) its own email inbox with AgentMail? Paste an AgentMail API key, or press Enter to skip. You can add it later in briglia menu.\n> ") else { return false }
+                guard let typed = await secret(prompt) else { return false }
                 key = typed.trimmingCharacters(in: .whitespacesAndNewlines)
                 if key.isEmpty { io.say("– Email skipped"); return true }
             }
@@ -670,8 +677,9 @@ final class QuickSetupFlow {
                 if let error = (status["tools"] as? [String: Any])?["error"] as? String { io.say("⚠ \(error) Retry later in briglia menu.") }
                 return true
             }
-            io.say("✖ \(r.message)" + (interactive ? " Paste it again, or press Enter to skip." : ""))
+            io.say(r.message.contains("refused this key.") ? "✖ AgentMail refused this key." : "✖ \(r.message)")
             if !interactive { return false }
+            prompt = "Paste it again, or press Enter to skip.\n> "
         }
     }
 

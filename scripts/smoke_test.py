@@ -1808,6 +1808,8 @@ def _section_quicksetup():
     result = run_selftest([os.path.abspath(ADA), "__quicksetup-selftest"],
                             capture_output=True, text=True, timeout=600)
     qs_out = result.stdout + result.stderr
+    check("settings model refusals keep credentials out of stdout and stderr",
+          "sk-or-misplaced-0283" not in qs_out and "opaque-browser-key-0283" not in qs_out)
     qs_failed = "\n".join(l for l in qs_out.splitlines() if l.startswith("✖") or "FAILED" in l or "threw" in l)
     check("quicksetup-selftest", result.returncode == 0, (qs_failed or qs_out)[-4000:])
     result = subprocess.run([sys.executable, os.path.join(REPO_ROOT, "scripts", "quicksetup_terminal_test.py"), os.path.abspath(ADA)],
@@ -1826,6 +1828,8 @@ def _section_menu():
     result = run_selftest([os.path.abspath(ADA), "__menu-selftest"],
                           capture_output=True, text=True, timeout=240)
     menu_out = result.stdout + result.stderr
+    check("menu model refusals keep credentials out of stdout and stderr",
+          "sk-or-misplaced-0283" not in menu_out and "opaque-browser-key-0283" not in menu_out)
     menu_failed = "\n".join(l for l in menu_out.splitlines() if l.startswith("✖") or "FAILED" in l)
     check("menu-selftest", result.returncode == 0, (menu_failed or menu_out)[-3000:])
     result = subprocess.run([sys.executable, os.path.join(REPO_ROOT, "scripts", "menu_headless_test.py"), os.path.abspath(ADA)],

@@ -78,7 +78,7 @@ struct MenuSelftest: AsyncParsableCommand {
 /// from the env closures the app awaits one at a time.
 final class MenuFakeWorld: @unchecked Sendable {
     var snap = MenuSnapshot()
-    let good = ["serper": "srp-good-0123456789abcdef", "jina": "jina_good_0123456789abcdef",
+    var good = ["serper": "srp-good-0123456789abcdef", "jina": "jina_good_0123456789abcdef",
                 "openai": "sk-good-0123456789abcdefghij", "agentmail": "am_good_0123456789abcdef",
                 "telegram": "123456789:AAgoodtoken0123456789",
                 "opencode": "oc-good-0123456789abcdef", "openrouter": "sk-or-good-0123456789abcdef",
@@ -91,6 +91,7 @@ final class MenuFakeWorld: @unchecked Sendable {
     var localNeedsKey: String?
     var applied: [[String: Any]] = []
     var probes: [String] = []
+    var orProbeModels: [String] = []
     var scan: MenuTelegramScan = .waiting
     var scanCount = 0
     var loginFailure: String?
@@ -322,7 +323,12 @@ final class MenuFakeWorld: @unchecked Sendable {
         if kind == "local" {
             return req["base_url"] as? String == "http://localhost:1234/v1" ? ["ok": true] : ["ok": false, "reason": "connection refused"]
         }
-        if kind == "openrouter", req["model"] as? String == "nobody/nothing" { return ["ok": false, "reason": "HTTP 400 — not a valid model ID"] }
+        if kind == "openrouter" {
+            let model = req["model"] as? String ?? ""
+            orProbeModels.append(model)
+            if model == "nobody/nothing" { return ["ok": false, "reason": "HTTP 400 — not a valid model ID"] }
+            if model == "vendor/retired" { return ["ok": false, "reason": "endpoint returned HTTP 404 — No endpoints found"] }
+        }
         if kind == "telegram" {
             return req["token"] as? String == good["telegram"] ? ["ok": true, "bot_username": "sofia_test_bot"] : ["ok": false, "reason": "Telegram returned HTTP 401"]
         }
@@ -458,6 +464,13 @@ final class MenuSelftestContext {
             world.localModelAsks.append(base); world.localModelKeys.append(key)
             if let need = world.localNeedsKey, key != need { return .failure(.http(401)) }
             return world.localModels
+        }
+        env.modelInputStore = {
+            var store = world.snap.orStore
+            if world.snap.providers["openrouter"]?.configured == true {
+                store[KeychainHelper.openRouterApiKeyKey] = world.good["openrouter"]
+            }
+            return store
         }
         env.providerKey = { profile in world.snap.providers[profile.rawValue]?.configured == true ? world.good[profile.rawValue] : nil }
         env.serverCredential = { id, base in

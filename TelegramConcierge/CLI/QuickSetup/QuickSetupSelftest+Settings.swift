@@ -72,7 +72,8 @@ extension SelftestContext {
         // default was the undated model (D9 is frozen to it).
         // Name the old model explicitly so this stays independent of setup.
         let legacyDefault = "deepseek/deepseek-v4.1-flash"
-        try KeychainHelper.saveBatch([KeychainHelper.openRouterApiKeyKey: "sk-or-fixture", KeychainHelper.openRouterModelKey: legacyDefault,
+        let savedORKey = "opaque-browser-key-0283"
+        try KeychainHelper.saveBatch([KeychainHelper.openRouterApiKeyKey: savedORKey, KeychainHelper.openRouterModelKey: legacyDefault,
                                       OpenRouterProviderPin.storageKey: "together"])
         var listedBeforeGate: [String] = []
         settings.env.openRouterListing = { store, model, _ in
@@ -84,6 +85,21 @@ extension SelftestContext {
         var appliedRequests: [[String: Any]] = []
         let realApply = settings.env.apply
         settings.env.apply = { req, cp in appliedRequests.append(req); return await realApply(req, cp) }
+        let beforeProbes = probes.count
+        for lang in ["en", "it"] {
+            settings.env.language = lang
+            for input in ["sk-or-misplaced-0283", savedORKey, "<\(savedORKey)>"] {
+                let body: [String: Any] = ["section": "provider", "values": ["profile": "openrouter", "model": input]]
+                for verb in ["verify", "save"] {
+                    let (code, reply) = await settings.handle(verb, body: body, generation: g)
+                    let response = String(decoding: try JSONSerialization.data(withJSONObject: reply), as: UTF8.self)
+                    check("settings: \(verb) refuses credentials before probes or echo (\(lang))",
+                          code == 400 && reply["message"] as? String == (lang == "it" ? "Sembra una chiave, non il nome di un modello." : "That looks like a key, not a model name.")
+                          && !response.contains(input) && !response.contains(savedORKey)
+                          && probes.count == beforeProbes && listedBeforeGate.isEmpty && appliedRequests.isEmpty)
+                }
+            }
+        }
         let haiku = "anthropic/claude-haiku-5.5"
         let orBody: [String: Any] = ["section": "provider", "values": ["profile": "openrouter", "model": haiku, "effort": "high", "text_only": false, "activate": false]]
         _ = await settings.handle("verify", body: orBody, generation: g)

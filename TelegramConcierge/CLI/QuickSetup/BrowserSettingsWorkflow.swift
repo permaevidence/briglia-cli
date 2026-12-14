@@ -10,6 +10,7 @@ import Crypto
 @MainActor
 final class BrowserSettingsWorkflow {
     struct Environment {
+        var language = MenuEnvironment.defaultLanguage()
         var probe: ([String: Any]) async -> [String: Any] = { await SetupAPICore.probe($0) }
         var apply: ([String: Any], () throws -> Void) async -> [String: Any] = {
             await SetupAPICore.apply($0, ownsLease: true, checkpoint: $1)
@@ -165,6 +166,13 @@ final class BrowserSettingsWorkflow {
             guard Set(values.keys).isSubset(of: ["profile", "api_key", "base_url", "model", "effort", "text_only", "protocol", "native_tool_media", "activate", "generation"]),
                   let profile = ProviderProfiles.Profile(rawValue: try text("profile")) else { throw Invalid(text: "Unknown provider settings.") }
             let model = try text("model")
+            // Both verify and save resolve the submission, including the
+            // final recheck under the mutation gate.
+            if CredentialCatalog.unsafeModelInput(model, store: env.loadStore(),
+                                                   apiKey: (values["api_key"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                throw Invalid(text: env.language == "it" ? "Sembra una chiave, non il nome di un modello."
+                                                        : "That looks like a key, not a model name.")
+            }
             let effort = try text("effort", required: false)
             // OpenCode Go's protocol follows the SUBMITTED model (GPT ids →
             // Responses); the page's echoed protocol is for the model it was

@@ -620,9 +620,13 @@ final class ORPinSuite {
     // MARK: 0.2.83 picker, saved models and new setup
 
     func hiddenInput0283() {
-        enum Scenario: CaseIterable { case success, eof, interrupt, getFailed, setFailed, verifyFailed, stillEchoing, restoreFailed, pipe }
+        enum Scenario: CaseIterable {
+            case success, eof, interrupt, getFailed, setFailed, verifyFailed, stillEchoing, restoreFailed, pipe
+            case restoreTwice, interruptRestoreTwice
+        }
         for scenario in Scenario.allCases {
             var events: [String] = []
+            let twice = scenario == .restoreTwice || scenario == .interruptRestoreTwice
             var state = termios()
             state.c_lflag = tcflag_t(ECHO | ICANON)
             let original = state.c_lflag
@@ -633,7 +637,7 @@ final class ORPinSuite {
                 return state
             }, set: { target in
                 let restoring = target.c_lflag == original
-                if restoring && scenario == .restoreFailed && events.last != "retry" {
+                if restoring && (twice || (scenario == .restoreFailed && events.last != "retry")) {
                     events.append("retry")
                     return false
                 }
@@ -642,10 +646,10 @@ final class ORPinSuite {
                 if restoring || scenario != .stillEchoing { state = target }
                 return true
             })
-            let echo = WizardIO.Echo(operations: operations, signals: [])
+            let echo = WizardIO.Echo(operations: operations, signals: [], language: scenario == .interruptRestoreTwice ? "it" : "en")
             let io = WizardIO.Terminal(read: { hidden in
                 events.append(hidden ? "read" : "visible")
-                if scenario == .interrupt { echo.interrupt() }
+                if scenario == .interrupt || scenario == .interruptRestoreTwice { echo.interrupt { events.append($0) } }
                 return scenario == .eof ? nil : "answer"
             }, write: { events.append($0) }, echo: echo)
             var answer: String?
@@ -657,6 +661,11 @@ final class ORPinSuite {
             case .success, .eof: expected = ["get", "disable", "verify", "prompt", "read", "restore", "\n"]
             case .interrupt: expected = ["get", "disable", "verify", "prompt", "read", "restore"]
             case .restoreFailed: expected = ["get", "disable", "verify", "prompt", "read", "retry", "restore"]
+            case .restoreTwice, .interruptRestoreTwice:
+                let warning = scenario == .restoreTwice
+                    ? "\nYour terminal may not show what you type. Type `stty sane` and press Return.\n"
+                    : "\nIl terminale potrebbe non mostrare ciò che scrivi. Digita `stty sane` e premi Invio.\n"
+                expected = ["get", "disable", "verify", "prompt", "read", "retry", "retry", warning]
             case .getFailed: expected = ["get"]
             case .setFailed: expected = ["get", "disable", "restore"]
             case .verifyFailed, .stillEchoing: expected = ["get", "disable", "verify", "restore"]
@@ -664,7 +673,7 @@ final class ORPinSuite {
             }
             let accepts = scenario == .success || scenario == .pipe
             check("P83 hidden input \(scenario) verifies before prompting and restores before returning",
-                  events == expected && state.c_lflag == original && failed == (!accepts && scenario != .eof)
+                  events == expected && (state.c_lflag == original) == !twice && failed == (!accepts && scenario != .eof)
                   && answer == (accepts ? "answer" : nil), "\(events)")
         }
     }
@@ -700,11 +709,13 @@ final class ORPinSuite {
             let privateInputs = rejected + [replacement, "sk-or-v1-SYNTHETIC"]
             let clean = privateInputs.allSatisfy { input in
                 !output.contains(input) && !after.contains { field, value in
-                    field != KeychainHelper.openRouterApiKeyKey && (field.contains(input) || value.contains(input))
+                    field != KeychainHelper.openRouterApiKeyKey && field != ProviderServers.listKey
+                        && (field.contains(input) || value.contains(input))
                 }
             }
             check("P83 wizard \(label) never echoes or stores a key as ordinary text and re-asks for each bad ID",
-                  clean && output.components(separatedBy: "That looks like a key, not a model name.").count == rejected.count + 1)
+                  clean && after[ProviderServers.listKey] == store[ProviderServers.listKey]
+                  && output.components(separatedBy: "That looks like a key, not a model name.").count == rejected.count + 1)
         }
 
         check("P83 wizard introduction names the saved model or suggests the available default host",
@@ -740,6 +751,14 @@ final class ORPinSuite {
             await run("wrapped paste \(index) with saved key", store: previous, answers: ["3", input, "", "", ""],
                       hidden: [false, true, true, true, false], expected: custom, rejected: [input], keepKey: true)
         }
+        let serverKey = "opaque-inactive-server-0283"
+        let inactive = ProviderServers.Server(id: "srv-inactive", name: "Inactive", baseURL: "https://example.test/v1",
+                                              apiKey: serverKey, model: "vendor/other", textOnly: false)
+        previous[ProviderServers.listKey] = ProviderServers.encode([inactive])
+        await run("inactive server key under Other", store: previous, answers: ["3", serverKey, "", "", ""],
+                  hidden: [false, true, true, true, false], expected: custom, rejected: [serverKey], keepKey: true)
+        check("P83 a damaged server list contributes no credentials",
+              !CredentialCatalog.looksLikeCredential(serverKey, store: [ProviderServers.listKey: serverKey]))
     }
 
     func telegram0283() async {

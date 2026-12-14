@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Glibc)
+import Glibc
+#else
+import Darwin
+#endif
 
 // MARK: 19. Terminal quick setup (OpenRouter only)
 
@@ -143,7 +148,7 @@ enum QuickSetupTerminalBattery {
             t.check("qs A: [1/5] name asked as the spec says, typed by the user",
                     o.contains("[1/5] Your name\nWhat should Bree call you?\n> ") && o.contains("✔ Hi, Sofia. (Your name is also the confirm word for /deleteuserdata.)"))
             t.check("qs A: [2/5] wrong key → spec refusal, asked again", o.contains("[2/5] OpenRouter\nPaste your OpenRouter API key (hidden): ")
-                    && o.contains("Checking… ✖ OpenRouter refused this key. Paste it again, or Ctrl-C to stop.") && o.contains("Checking… ✔ The key works."))
+                    && o.contains("Checking… ✖ OpenRouter refused this key.\nPaste it again, or Ctrl-C to stop.") && o.contains("Checking… ✔ The key works."))
             t.check("qs A: main model = the shared 1214 default, hosted on Cloudflare",
                     o.contains("✔ Main model: \(MenuWorkflow.openRouterDefaultLabel), hosted on Cloudflare. Change it anytime with /model or briglia menu.")
                     && MenuWorkflow.openRouterDefaultModel == ProviderProfiles.openRouterSetupDefaultModel, o)
@@ -347,6 +352,33 @@ enum QuickSetupTerminalBattery {
             await wf.shutdown()
         }
 
+        for kind in ["openrouter", "agentmail"] {
+            let w = freshWorld(t)
+            let wf = await workflow(t, w)
+            let script = QuickSetupScript()
+            var state = termios()
+            state.c_lflag = tcflag_t(ECHO)
+            var reads = 0, attempts = 0
+            let ops = WizardIO.TerminalOperations(isTTY: { true }, get: {
+                attempts += 1
+                // First read disables echo, verifies it and restores it.
+                // The second read cannot even get the terminal settings.
+                return reads == 0 ? state : nil
+            }, set: { state = $0; return true })
+            let terminal = WizardIO.Terminal(read: { _ in reads += 1; return "wrong-key" },
+                                             write: { script.out += $0 }, echo: .init(operations: ops, signals: []))
+            var io = script.io
+            var prompts: [String] = []
+            io.askSecret = { prompt in prompts.append(prompt); return try terminal.readHidden(prompt) }
+            let flow = QuickSetupFlow(menu: wf, options: QuickSetupOptions(), secrets: QuickSetupSecrets(), io: io, system: system(w, Greetings()))
+            let saved = kind == "openrouter" ? await flow.stepOpenRouter() : await flow.stepEmail()
+            t.check("qs H: \(kind) retry waits for hidden input even after a rejection",
+                    !saved && reads == 1 && attempts == 3 && prompts.count == 2 && prompts.last?.contains("Paste it again") == true
+                    && script.has("refused this key.") && script.has(WizardIO.Echo.failureMessage)
+                    && !script.out.lowercased().contains("paste it again") && w.probes == [kind] && w.applied.isEmpty)
+            await wf.shutdown()
+        }
+
         // ── I. Cloudflare not available: the host line says OpenRouter chooses.
         do {
             let w = freshWorld(t)
@@ -408,6 +440,30 @@ enum QuickSetupTerminalBattery {
                     result == .macStarting && section["api_key"] as? String == good["openrouter"]
                     && section["model"] as? String == expected && w.snap.providers["openrouter"]?.model == expected
                     && OpenRouterPinMap.effectiveORModel(w.snap.orStore) == expected && w.orHostAsks.isEmpty, script.out)
+            await wf.shutdown()
+        }
+
+        for lang in ["en", "it"] {
+            let w = freshWorld(t)
+            let model = "vendor/retired"
+            w.snap.orStore[KeychainHelper.openRouterModelKey] = model
+            let wf = await workflow(t, w)
+            let script = QuickSetupScript(forbidQuestions: true)
+            var io = script.io
+            io.language = lang
+            let g = Greetings()
+            let result = await QuickSetupFlow(menu: wf, options: QuickSetupOptions(name: "Dev", yes: true),
+                                              secrets: QuickSetupSecrets(openRouter: good["openrouter"], telegram: good["telegram"]),
+                                              io: io, system: system(w, g)).run()
+            let section = t.lastOpenRouterSection(w)
+            let expected = lang == "it"
+                ? "La tua chiave funziona, ma vendor/retired non è più disponibile. Esegui `briglia setup` per scegliere un altro modello."
+                : "Your key works, but vendor/retired isn't available any more. Run `briglia setup` to choose another model."
+            t.check("qs J: a restored key with a retired model stops at the model choice (\(lang))",
+                    result == .failed(1) && script.has(expected) && !script.has("[3/5]") && !script.has("Main model:")
+                    && !script.askedWhenForbidden && !g.complete && w.orProbeModels == [model, MenuWorkflow.openRouterDefaultModel]
+                    && section["api_key"] as? String == good["openrouter"] && section["model"] as? String == model
+                    && OpenRouterPinMap.effectiveORModel(w.snap.orStore) == model)
             await wf.shutdown()
         }
 

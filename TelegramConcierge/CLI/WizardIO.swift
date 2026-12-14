@@ -149,31 +149,40 @@ enum WizardIO {
         struct Unavailable: Error {}
         private let operations: TerminalOperations
         private let signals: [Int32]
+        private let language: String
         private let lock = NSLock()
         private var original: termios?
         private var interrupted = false
 
-        init(operations: TerminalOperations = .init(), signals: [Int32] = [SIGINT, SIGTERM, SIGHUP, SIGQUIT]) {
+        init(operations: TerminalOperations = .init(), signals: [Int32] = [SIGINT, SIGTERM, SIGHUP, SIGQUIT],
+             language: String = MenuEnvironment.defaultLanguage()) {
             self.operations = operations
             self.signals = signals
+            self.language = language
         }
 
-        private func restoreLocked() -> Bool {
+        private func restoreLocked(write: (String) -> Void) -> Bool {
             guard let original else { return true }
-            let restored = operations.set(original)
+            self.original = nil
+            if operations.set(original) { return true }
             // Retry a failed restore, but discard the answer on any failure.
-            if restored || operations.set(original) { self.original = nil }
-            return restored
+            if !operations.set(original) {
+                interrupted = true
+                write(language == "it"
+                      ? "\nIl terminale potrebbe non mostrare ciò che scrivi. Digita `stty sane` e premi Invio.\n"
+                      : "\nYour terminal may not show what you type. Type `stty sane` and press Return.\n")
+            }
+            return false
         }
 
-        func interrupt() {
+        func interrupt(write: (String) -> Void = { print($0, terminator: ""); fflush(stdout) }) {
             lock.withLock {
                 interrupted = true
-                _ = restoreLocked()
+                _ = restoreLocked(write: write)
             }
         }
 
-        func readHidden(_ prompt: String, write: (String) -> Void, read: () -> String?) throws -> String? {
+        func readHidden(_ prompt: String, write: @escaping (String) -> Void, read: () -> String?) throws -> String? {
             guard operations.isTTY() else { write(prompt); return read() }
             // Dispatch handlers run outside signal context. Quick setup
             // supplies its own SIGINT handler to shut down the menu too.
@@ -181,7 +190,7 @@ enum WizardIO {
                 let source = DispatchSource.makeSignalSource(signal: number, queue: .global())
                 let previous = signal(number, SIG_IGN)
                 source.setEventHandler {
-                    self.interrupt()
+                    self.interrupt(write: write)
                     _exit(128 + number)
                 }
                 source.resume()
@@ -193,13 +202,13 @@ enum WizardIO {
                 original = hidden
                 hidden.c_lflag &= ~tcflag_t(ECHO)
                 guard operations.set(hidden), let actual = operations.get(), actual.c_lflag & tcflag_t(ECHO) == 0 else {
-                    _ = restoreLocked()
+                    _ = restoreLocked(write: write)
                     throw Unavailable()
                 }
                 write(prompt)
             }
             let answer = read()
-            guard lock.withLock({ restoreLocked() && !interrupted }) else { throw Unavailable() }
+            guard lock.withLock({ restoreLocked(write: write) && !interrupted }) else { throw Unavailable() }
             write("\n")
             return answer
         }

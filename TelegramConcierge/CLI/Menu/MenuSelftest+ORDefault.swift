@@ -124,6 +124,24 @@ extension MenuSelftestContext {
                   ok(r2) && orEntry(w, plain)?.hosts == ["together"] && orEntry(w, plain)?.by == .preset && (ai(wf)["openrouter_pin"] as? [String]) == ["together"], msg(r2))
         }
 
+        do {
+            let w = world()
+            let saved = "opaque-browser-key-0283"
+            w.good["openrouter"] = saved
+            orLane(w)
+            let wf = await make(w)
+            for lang in ["en", "it"] {
+                await act(wf, ["action": "lang", "lang": lang])
+                for input in ["sk-or-misplaced-0283", saved, "<\(saved)>"] {
+                    let r = await act(wf, ["action": "provider_model", "profile": "openrouter", "model": input])
+                    check("or-picker: credentials stop before any probe or echo (\(lang))",
+                          !ok(r) && msg(r) == (lang == "it" ? "Sembra una chiave, non il nome di un modello." : "That looks like a key, not a model name.")
+                          && !json(r).contains(input) && !json(r).contains(saved)
+                          && w.probes.isEmpty && w.orHostAsks.isEmpty && w.applied.isEmpty)
+                }
+            }
+        }
+
         for (model, label) in [(haiku, "Claude Haiku 5.5"), ("vendor/custom", "vendor/custom")] {
             let w = world()
             let textOnly = model == "vendor/custom"
@@ -143,6 +161,38 @@ extension MenuSelftestContext {
                   && aiProvider(wf, "openrouter")["text_only"] as? Bool == textOnly
                   && w.snap.orStore[ProviderProfiles.openrouterTextOnlyKey] == String(textOnly)
                   && w.snap.orStore[KeychainHelper.textOnlyModelEnabledKey] == String(textOnly))
+        }
+
+        for lang in ["en", "it"] {
+            let w = world()
+            let model = "nobody/nothing"
+            w.snap.orStore[KeychainHelper.openRouterModelKey] = model
+            w.snap.providers["openrouter"] = MenuSnapshot.Provider(textOnly: true)
+            w.snap.orStore[ProviderProfiles.openrouterTextOnlyKey] = "true"
+            let wf = await make(w)
+            await act(wf, ["action": "lang", "lang": lang])
+            let r = await act(wf, ["action": "provider_key", "profile": "openrouter", "key": w.good["openrouter"]!])
+            let expected = lang == "it" ? "La tua chiave funziona, ma nobody/nothing non è più disponibile. Scegli un altro modello."
+                                        : "Your key works, but nobody/nothing isn't available any more. Choose another model."
+            let section = lastOpenRouterSection(w)
+            check("or-picker: a retired model leaves the restored key and picker available (\(lang))",
+                  ok(r) && msg(r) == expected && r["unavailable_model"] as? String == model
+                  && w.orProbeModels == [model, ds1214] && section["api_key"] as? String == w.good["openrouter"]
+                  && section["model"] as? String == model && section["text_only"] as? Bool == true
+                  && OpenRouterPinMap.effectiveORModel(w.snap.orStore) == model && w.orHostAsks.isEmpty
+                  && aiProvider(wf, "openrouter")["configured"] as? Bool == true && !presetRows(wf).isEmpty)
+            let change = await act(wf, ["action": "provider_model", "profile": "openrouter", "model": ds1214])
+            check("or-picker: an explicit choice after recovery switches models", ok(change) && OpenRouterPinMap.effectiveORModel(w.snap.orStore) == ds1214)
+        }
+        for model in ["vendor/custom", "vendor/retired"] {
+            let w = world()
+            w.snap.orStore[KeychainHelper.openRouterModelKey] = model
+            let wf = await make(w)
+            let r = await act(wf, ["action": "provider_key", "profile": "openrouter", "key": "bad-key"])
+            check("or-picker: rejection on the saved or fallback model never saves a key",
+                  !ok(r) && msg(r).contains("refused this key") && r["unavailable_model"] == nil
+                  && w.orProbeModels == (model == "vendor/custom" ? [model] : [model, ds1214])
+                  && w.applied.isEmpty && OpenRouterPinMap.effectiveORModel(w.snap.orStore) == model)
         }
 
         // 8. A preset whose host can't be confirmed: automatic, SAID (EN + IT); unreadable list too.
