@@ -65,8 +65,10 @@ extension HostContractSocket {
             toolInteractions: [], accessedProjects: nil, measuredToolTokens: nil, measuredUserTokens: nil,
             measuredAssistantTokens: nil, measuredAssistantCompletionTokens: nil, editedFilePaths: [],
             generatedFilePaths: [], subagentSessionEvents: [])
+        var senderReady = false
         var hold = true
         manager.turnResponseForTesting = {
+            senderReady = true
             while hold { try await Task.sleep(nanoseconds: 10_000_000) }
             return answer
         }
@@ -76,13 +78,22 @@ extension HostContractSocket {
         log.check("HA3 app ingress starts one main turn",
                   working?.state == "working" && working?.started == 1 && working?.finished == 0
                     && (working?.since ?? 0) >= beforeStart)
-        // since has whole-second precision. Hold this turn across a boundary.
-        _ = await HostContractLab.waitUntilAsync(3) { Int(Date().timeIntervalSince1970) > (working?.since ?? 0) }
+        // The turn installs its sender before entering the model loop. Cross
+        // a whole-second boundary so a reset of since would also be visible.
+        let ready = await HostContractLab.waitUntilAsync(3) {
+            senderReady && Int(Date().timeIntervalSince1970) > (working?.since ?? 0)
+        }
+        let progress = ToolCall(id: "ha-progress", type: "function", function: FunctionCall(
+            name: "mid_turn_message_user", arguments: #"{"text":"offline progress"}"#))
+        let result = try? await manager.toolExecutor.execute(progress)
         let stillWorking = await poll()
+        log.check("HA3a mid-turn delivery keeps the same working span and finishes no turn",
+                  ready && result != nil && manager.messages.last?.content == "offline progress"
+                    && stillWorking?.state == "working" && stillWorking == working)
         hold = false
         await manager.activeProcessingTask?.value
         let answered = await poll()
-        log.check("HA4 since stays fixed while working and advances on delivery",
+        log.check("HA4 only the final reply returns to idle, advances since and finishes the turn once",
                   stillWorking == working && answered?.idle(after: 1) == true
                     && (answered?.since ?? 0) > (working?.since ?? 0)
                     && manager.messages.last?.content == answer.finalText)
