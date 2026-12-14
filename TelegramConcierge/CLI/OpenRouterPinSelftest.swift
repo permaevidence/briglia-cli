@@ -619,6 +619,56 @@ final class ORPinSuite {
 
     // MARK: 0.2.83 picker, saved models and new setup
 
+    func hiddenInput0283() {
+        enum Scenario: CaseIterable { case success, eof, interrupt, getFailed, setFailed, verifyFailed, stillEchoing, restoreFailed, pipe }
+        for scenario in Scenario.allCases {
+            var events: [String] = []
+            var state = termios()
+            state.c_lflag = tcflag_t(ECHO | ICANON)
+            let original = state.c_lflag
+            let operations = WizardIO.TerminalOperations(isTTY: { scenario != .pipe }, get: {
+                let verifying = !events.isEmpty
+                events.append(verifying ? "verify" : "get")
+                if scenario == .getFailed || (verifying && scenario == .verifyFailed) { return nil }
+                return state
+            }, set: { target in
+                let restoring = target.c_lflag == original
+                if restoring && scenario == .restoreFailed && events.last != "retry" {
+                    events.append("retry")
+                    return false
+                }
+                events.append(restoring ? "restore" : "disable")
+                if !restoring && scenario == .setFailed { return false }
+                if restoring || scenario != .stillEchoing { state = target }
+                return true
+            })
+            let echo = WizardIO.Echo(operations: operations, signals: [])
+            let io = WizardIO.Terminal(read: { hidden in
+                events.append(hidden ? "read" : "visible")
+                if scenario == .interrupt { echo.interrupt() }
+                return scenario == .eof ? nil : "answer"
+            }, write: { events.append($0) }, echo: echo)
+            var answer: String?
+            var failed = false
+            do { answer = try io.readHidden("prompt") }
+            catch { failed = error is WizardIO.Echo.Unavailable }
+            let expected: [String]
+            switch scenario {
+            case .success, .eof: expected = ["get", "disable", "verify", "prompt", "read", "restore", "\n"]
+            case .interrupt: expected = ["get", "disable", "verify", "prompt", "read", "restore"]
+            case .restoreFailed: expected = ["get", "disable", "verify", "prompt", "read", "retry", "restore"]
+            case .getFailed: expected = ["get"]
+            case .setFailed: expected = ["get", "disable", "restore"]
+            case .verifyFailed, .stillEchoing: expected = ["get", "disable", "verify", "restore"]
+            case .pipe: expected = ["prompt", "read"]
+            }
+            let accepts = scenario == .success || scenario == .pipe
+            check("P83 hidden input \(scenario) verifies before prompting and restores before returning",
+                  events == expected && state.c_lflag == original && failed == (!accepts && scenario != .eof)
+                  && answer == (accepts ? "answer" : nil), "\(events)")
+        }
+    }
+
     /// One ordered stream, just like piped setup answers. An unexpected
     /// prompt must fail the check even if the eventual model happens to match.
     func wizard0283() async {
@@ -627,7 +677,7 @@ final class ORPinSuite {
         defer { Pin.fetchOverride = nil }
 
         func run(_ label: String, store: [String: String], answers: [String], hidden: [Bool],
-                 expected: String, rejected: [String] = [], textOnly: Bool = false) async {
+                 expected: String, rejected: [String] = [], textOnly: Bool = false, keepKey: Bool = false) async {
             reset(store)
             var output = "", reads: [Bool] = [], probed: [String] = []
             let io = WizardIO.Terminal(read: { secret in
@@ -635,18 +685,19 @@ final class ORPinSuite {
                 // Finish a broken re-prompt loop without reading real stdin.
                 guard reads.count <= answers.count else { return secret ? "vendor/unexpected" : "" }
                 return answers[reads.count - 1]
-            }, write: { output += $0 })
+            }, write: { output += $0 }, echo: .init(operations: .init(isTTY: { false })))
             let saved = await SetupWizard().configureOpenRouter(io: io) { key, model in
                 probed.append(key == replacement ? model : "wrong key")
                 return nil
             }
             let after = snap()
-            check("P83 wizard \(label) saves the model it probed with the replacement key",
-                  saved && reads == hidden && probed == [expected] && after[KeychainHelper.openRouterModelKey] == expected
-                  && after[KeychainHelper.openRouterApiKeyKey] == replacement
+            let expectedKey = keepKey ? store[KeychainHelper.openRouterApiKeyKey] : replacement
+            check("P83 wizard \(label) saves the expected model and probes only a replacement key",
+                  saved && reads == hidden && probed == (keepKey ? [] : [expected]) && after[KeychainHelper.openRouterModelKey] == expected
+                  && after[KeychainHelper.openRouterApiKeyKey] == expectedKey
                   && after[ProviderProfiles.openrouterTextOnlyKey] == (textOnly ? "true" : "false")
                   && output.contains("✔ OpenRouter: \(expected)"))
-            let privateInputs = rejected + [replacement]
+            let privateInputs = rejected + [replacement, "sk-or-v1-SYNTHETIC"]
             let clean = privateInputs.allSatisfy { input in
                 !output.contains(input) && !after.contains { field, value in
                     field != KeychainHelper.openRouterApiKeyKey && (field.contains(input) || value.contains(input))
@@ -656,6 +707,9 @@ final class ORPinSuite {
                   clean && output.components(separatedBy: "That looks like a key, not a model name.").count == rejected.count + 1)
         }
 
+        check("P83 wizard introduction names the saved model or suggests the available default host",
+              SetupWizard.openRouterIntroduction(store: [:]) == "Briglia starts with DeepSeek V4.1 Flash 1214, suggested host Cloudflare (if available)."
+              && SetupWizard.openRouterIntroduction(store: orStore(model: haiku, key: false)) == "Briglia will keep using Claude Haiku 5.5.")
         await run("fresh", store: [:], answers: ["", replacement], hidden: [false, true], expected: ds1214)
         check("P83 wizard first save uses the confirmed host", entry(ds1214)?.hosts == ["cloudflare"])
         // 0.2.82: Enter, replacement key, blank for the following step.
@@ -669,12 +723,23 @@ final class ORPinSuite {
         var previous = orStore(model: haiku)
         let opaque = "synthetic-opaque-credential-0283"
         previous[KeychainHelper.openRouterApiKeyKey] = opaque
-        let bad = [opaque, "sk-or-SYNTHETIC-misplaced", "sk-proj-SYNTHETIC", "jina_SYNTHETIC", "am_SYNTHETIC",
+        let wrapped = ["BRIGLIA_OPENROUTER_KEY=sk-or-v1-SYNTHETIC", "\"sk-or-v1-SYNTHETIC\""]
+        let bad = wrapped + ["export NAME='\(opaque)'", "<\(opaque)>", "<sk-or-v1-SYNTHETIC>", "`\(opaque)`", "“\(opaque)”",
+                   "vendor/model=variant", "vendor/mo'del", opaque, "sk-or-SYNTHETIC-misplaced", "sk-proj-SYNTHETIC", "jina_SYNTHETIC", "am_SYNTHETIC",
                    "AIzaSYNTHETIC", "oc-SYNTHETIC", "srp-SYNTHETIC", "123456789:AAsyntheticBotToken0283",
                    "vendor/two words", " vendor/leading", "vendor/trailing\t"]
         await run("explicit Other from Haiku", store: previous, answers: ["3"] + bad + [luna, replacement],
                   hidden: [false] + Array(repeating: true, count: bad.count + 2), expected: luna, rejected: bad)
         check("P83 wizard a typed retired preset gets its own host", entry(luna)?.hosts == ["openai"])
+        let custom = "vendor/model:variant"
+        await run("typed variant", store: previous, answers: ["3", custom, replacement, ""],
+                  hidden: [false, true, true, false], expected: custom)
+        previous[KeychainHelper.openRouterModelKey] = custom
+        for (index, input) in wrapped.enumerated() {
+            // After refusal, blank answers keep the custom ID, key and default vision.
+            await run("wrapped paste \(index) with saved key", store: previous, answers: ["3", input, "", "", ""],
+                      hidden: [false, true, true, true, false], expected: custom, rejected: [input], keepKey: true)
+        }
     }
 
     func telegram0283() async {
@@ -731,6 +796,7 @@ final class ORPinSuite {
     }
 
     func picker0283() async {
+        hiddenInput0283()
         await wizard0283()
         await telegram0283()
         let picker = OpenRouterPresets.picker

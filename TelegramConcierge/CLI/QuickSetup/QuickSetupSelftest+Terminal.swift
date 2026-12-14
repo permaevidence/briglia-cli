@@ -330,6 +330,23 @@ enum QuickSetupTerminalBattery {
             await wf.shutdown()
         }
 
+        do {
+            let w = freshWorld(t)
+            let wf = await workflow(t, w)
+            let script = QuickSetupScript()
+            let ops = WizardIO.TerminalOperations(isTTY: { true }, get: { nil }, set: { _ in false })
+            let terminal = WizardIO.Terminal(read: { _ in good["openrouter"] }, write: { script.out += $0 },
+                                             echo: .init(operations: ops, signals: []))
+            var io = script.io
+            io.askSecret = { try terminal.readHidden($0) }
+            let flow = QuickSetupFlow(menu: wf, options: QuickSetupOptions(), secrets: QuickSetupSecrets(), io: io, system: system(w, Greetings()))
+            let saved = await flow.stepOpenRouter()
+            t.check("qs H: a terminal error stops before asking for, checking or saving a key",
+                    !saved && script.has("Couldn't hide your typing here; run setup in a normal terminal.")
+                    && !script.has("Paste your OpenRouter") && !script.has("Input closed") && w.probes.isEmpty && w.applied.isEmpty)
+            await wf.shutdown()
+        }
+
         // ── I. Cloudflare not available: the host line says OpenRouter chooses.
         do {
             let w = freshWorld(t)

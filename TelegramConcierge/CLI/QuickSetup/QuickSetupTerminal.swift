@@ -140,7 +140,7 @@ struct QuickSetup: AsyncParsableCommand {
         let interrupt = DispatchSource.makeSignalSource(signal: SIGINT, queue: DispatchQueue.global())
         signal(SIGINT, SIG_IGN)
         interrupt.setEventHandler {
-            QuickSetupIO.restoreEcho()
+            QuickSetupIO.hiddenTerminal.echo.interrupt()
             print("\nStopping quick setup… (what was saved is kept; run briglia quicksetup again to continue)")
             fflush(stdout)
             DispatchQueue.global().asyncAfter(deadline: .now() + 8) { Foundation.exit(130) }
@@ -262,7 +262,10 @@ struct QuickSetupIO {
     /// Shows `prompt` and reads a visible line; nil = input closed.
     var ask: (String) async -> String?
     /// Shows `prompt` and reads a line without echo; nil = input closed.
-    var askSecret: (String) async -> String?
+    var askSecret: (String) async throws -> String?
+
+    // SIGINT already has a handler that restores the terminal and shuts down the menu.
+    static let hiddenTerminal = WizardIO.Terminal(echo: .init(signals: [SIGTERM, SIGHUP, SIGQUIT]))
 
     static let terminal = QuickSetupIO(
         say: { print($0); fflush(stdout) },
@@ -272,35 +275,8 @@ struct QuickSetupIO {
             return await Task.detached { readLine(strippingNewline: true) }.value
         },
         askSecret: { prompt in
-            print(prompt, terminator: ""); fflush(stdout)
-            return await Task.detached { QuickSetupIO.readHiddenLine() }.value
+            try await Task.detached { try hiddenTerminal.readHidden(prompt) }.value
         })
-
-    private static let echoLock = NSLock()
-    nonisolated(unsafe) private static var savedTermios: termios?
-
-    /// A line with terminal echo off (plain readLine when stdin isn't a TTY).
-    static func readHiddenLine() -> String? {
-        guard isatty(STDIN_FILENO) == 1 else { return readLine(strippingNewline: true) }
-        var original = termios()
-        tcgetattr(STDIN_FILENO, &original)
-        var noEcho = original
-        noEcho.c_lflag &= ~tcflag_t(ECHO)
-        echoLock.lock(); savedTermios = original; echoLock.unlock()
-        tcsetattr(STDIN_FILENO, TCSAFLUSH, &noEcho)
-        let line = readLine(strippingNewline: true)
-        restoreEcho()
-        print("")   // the newline the user typed wasn't echoed
-        return line
-    }
-
-    /// Puts echo back (also from the Ctrl-C handler, mid-read).
-    static func restoreEcho() {
-        echoLock.lock(); defer { echoLock.unlock() }
-        guard var original = savedTermios else { return }
-        tcsetattr(STDIN_FILENO, TCSAFLUSH, &original)
-        savedTermios = nil
-    }
 }
 
 // MARK: - The flow
@@ -447,6 +423,16 @@ final class QuickSetupFlow {
         return false
     }
 
+    private func secret(_ prompt: String) async -> String? {
+        do {
+            if let value = try await io.askSecret(prompt) { return value }
+            _ = inputClosed()
+        } catch {
+            io.say(WizardIO.Echo.failureMessage)
+        }
+        return nil
+    }
+
     private func act(_ body: [String: Any]) async -> (ok: Bool, message: String) {
         guard let r = await menu.handle(body) else { return (false, "The quick setup was stopped.") }
         return (r["ok"] as? Bool == true, r["message"] as? String ?? "")
@@ -497,7 +483,7 @@ final class QuickSetupFlow {
                     return await useSavedOpenRouter()
                 }
                 if saved.configured, let masked = saved.keyMasked { io.say("A saved key \(masked) was found — press Enter to keep it.") }
-                guard let typed = await io.askSecret("Paste your OpenRouter API key (hidden): ") else { return inputClosed() }
+                guard let typed = await secret("Paste your OpenRouter API key (hidden): ") else { return false }
                 key = typed.trimmingCharacters(in: .whitespacesAndNewlines)
                 if key.isEmpty {
                     if saved.configured { return await useSavedOpenRouter() }
@@ -586,7 +572,7 @@ final class QuickSetupFlow {
             fromEnvironment = nil
             if token.isEmpty {
                 if !interactive { io.say("✖ \(QuickSetupSecrets.telegramVar) is not set."); return false }
-                guard let typed = await io.askSecret("In Telegram, message @BotFather, send /newbot, follow the steps, then paste the token here (hidden): ") else { return inputClosed() }
+                guard let typed = await secret("In Telegram, message @BotFather, send /newbot, follow the steps, then paste the token here (hidden): ") else { return false }
                 token = typed.trimmingCharacters(in: .whitespacesAndNewlines)
                 if token.isEmpty { io.say("  The bot token is needed here."); continue }
             }
@@ -669,7 +655,7 @@ final class QuickSetupFlow {
         while true {
             if key.isEmpty {
                 if !interactive { io.say("– Email skipped"); return true }
-                guard let typed = await io.askSecret("Give \(assistant) its own email inbox with AgentMail? Paste an AgentMail API key, or press Enter to skip. You can add it later in briglia menu.\n> ") else { return inputClosed() }
+                guard let typed = await secret("Give \(assistant) its own email inbox with AgentMail? Paste an AgentMail API key, or press Enter to skip. You can add it later in briglia menu.\n> ") else { return false }
                 key = typed.trimmingCharacters(in: .whitespacesAndNewlines)
                 if key.isEmpty { io.say("– Email skipped"); return true }
             }

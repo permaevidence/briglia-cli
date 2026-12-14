@@ -41,6 +41,27 @@ struct SetupWizard {
     /// Other accepts retired presets too, with their vision and host rules.
     nonisolated static func typedIsPreset(_ typed: String) -> Bool { OpenRouterPresets.isCatalogModel(typed) }
 
+    /// Check copied shell syntax without ever turning the unwrapped value
+    /// into a model ID. Apply the same rule to the saved prompt default.
+    private static func unsafeModelInput(_ input: String, store: [String: String]) -> Bool {
+        guard input.count <= OpenRouterPinMap.maxModelIDLength else { return true }
+        var value = input[...]
+        while let first = value.first, !value.dropFirst().isEmpty {
+            if (first == "<" && value.last == ">") || ("'\"`".contains(first) && value.last == first) {
+                value = value.dropFirst().dropLast()
+            } else if let assignment = value.range(of: #"^(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*="#, options: .regularExpression) {
+                value = value[assignment.upperBound...]
+            } else {
+                break
+            }
+        }
+        return CredentialCatalog.looksLikeCredential(String(value), store: store)
+            || (value != input && CredentialCatalog.looksLikeCredential(input, store: store))
+            || input.unicodeScalars.contains {
+                $0 == "=" || $0 == "`" || $0.properties.isQuotationMark || $0.properties.isWhitespace
+            }
+    }
+
     /// An empty choice means Enter keeps a retired preset directly. The
     /// numbered Other choice still offers the saved ID as its default.
     static func openRouterSelection(store: [String: String]) -> (presets: [OpenRouterPresets.Preset], current: String?, choice: String, other: String?) {
@@ -50,7 +71,7 @@ struct SetupWizard {
             return (presets, current, String(index + 1), nil)
         }
         let other = String(presets.count + 1)
-        guard OpenRouterPinMap.isValidModelID(current), !CredentialCatalog.looksLikeCredential(current, store: store) else {
+        guard OpenRouterPinMap.isValidModelID(current), !unsafeModelInput(current, store: store) else {
             return (presets, nil, other, nil)
         }
         return (presets, current, typedIsPreset(current) ? "" : other, current)
@@ -321,14 +342,21 @@ struct SetupWizard {
         } catch { print("ChatGPT login failed: \(error.localizedDescription)"); return false }
     }
 
+    static func openRouterIntroduction(store: [String: String]) -> String {
+        if let current = openRouterSelection(store: store).current {
+            return "Briglia will keep using \(MenuWorkflow.modelLabel(.openrouter, current))."
+        }
+        return "Briglia starts with \(MenuWorkflow.openRouterDefaultLabel), suggested host \(OpenRouterProviderPin.setupDefaultHostName) (if available)."
+    }
+
     private func runProviderMenu() async {
         while true {
             print("""
 
             Briglia's main brain. You can configure SEVERAL providers and hop
             between them anytime with the /provider command. Recommended:
-            OpenRouter — pay as you go, one key for everything; it starts on
-            \(MenuWorkflow.openRouterDefaultLabel), hosted on \(OpenRouterProviderPin.setupDefaultHostName).
+            OpenRouter — pay as you go, one key for everything.
+            \(Self.openRouterIntroduction(store: KeychainHelper.loadSnapshot()))
             """)
             // OpenRouter first (1, the Enter default), ChatGPT second, then the
             // rest in their usual order (owner decision 2026-10-30).
@@ -476,7 +504,7 @@ struct SetupWizard {
             } else if Int(pick) == presets.count + 1 {
                 while model.isEmpty {
                     let typed = WizardIO.askModelID(default: selection.other, io: io)
-                    if typed.contains(where: \.isWhitespace) || CredentialCatalog.looksLikeCredential(typed, store: snapshot) {
+                    if Self.unsafeModelInput(typed, store: snapshot) {
                         io.say("  ✖ That looks like a key, not a model name.")
                     } else if OpenRouterPinMap.isValidModelID(typed) {
                         model = typed

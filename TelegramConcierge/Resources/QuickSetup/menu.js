@@ -1083,7 +1083,7 @@
   }; }
   function LANES() { return [
     { id: 'openrouter', name: 'OpenRouter', badge: T('Recommended', 'Consigliato'),
-      text: T('Pay as you go, with one key for everything. Briglia starts with ' + orDefaultLabel() + ', hosted on ' + orDefaultHost() + '.', 'Paghi a consumo, con una sola chiave per tutto. Briglia parte con ' + orDefaultLabel() + ', ospitato su ' + orDefaultHost() + '.') },
+      text: T('Pay as you go, with one key for everything. ', 'Paghi a consumo, con una sola chiave per tutto. ') + orIntroduction() },
     { id: 'chatgpt', name: 'ChatGPT',
       text: T('Use your ChatGPT Plus or Pro subscription. Nothing extra to pay per message — just sign in.', 'Usa il tuo abbonamento ChatGPT Plus o Pro. Nessun costo extra a messaggio: basta accedere.') },
     { id: 'opencode', name: 'OpenCode Go', text: T('A low-cost monthly plan with many AI models: GLM, Kimi, Qwen, MiMo and more.', 'Un abbonamento mensile economico con tanti modelli AI: GLM, Kimi, Qwen, MiMo e altri.') },
@@ -1092,6 +1092,12 @@
   // The OpenRouter setup default, as the server names it.
   function orDefaultLabel() { return (S && S.ai && S.ai.openrouter_default_label) || 'DeepSeek V4.1 Flash 1214'; }
   function orDefaultHost() { return (S && S.ai && S.ai.openrouter_default_host) || 'Cloudflare'; }
+  function orIntroduction() {
+    var stored = S && S.ai && S.ai.openrouter_stored_label;
+    if (stored) return T('Briglia will keep using ', 'Briglia continuerà a usare ') + stored + '.';
+    return T('Briglia starts with ' + orDefaultLabel() + ', suggested host ' + orDefaultHost() + ' (if available).',
+             'Briglia parte con ' + orDefaultLabel() + ', host suggerito ' + orDefaultHost() + ' (se disponibile).');
+  }
   function laneName(id) { return (LANES().filter(function (l) { return l.id === id; })[0] || { name: id }).name; }
   function needList(ln) {
     var first = {

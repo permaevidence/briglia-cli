@@ -116,6 +116,38 @@ extension SelftestContext {
         check("settings: an older host list never releases a newer user pin written during it",
               glmEntry?.hosts == ["deepinfra"] && glmEntry?.by == .user, "\(glmSaved) \(String(describing: glmEntry))")
         settings.env.apply = realApply
+        // Like settings.js, submit the initial model unchanged when restoring a key.
+        settings.env.openRouterListing = { _, _, _ in nil }
+        func openRouterStatus() async -> [String: Any] {
+            let reply = await settings.handle("status", body: [:], generation: g)
+            let profiles = reply.1["profiles"] as? [[String: Any]]
+            return profiles?.first { $0["id"] as? String == "openrouter" } ?? [:]
+        }
+        try KeychainHelper.saveBatch([KeychainHelper.openRouterModelKey: "vendor/custom", KeychainHelper.openRouterApiKeyKey: nil,
+                                      ProviderProfiles.openrouterTextOnlyKey: "true"])
+        let partial = await openRouterStatus()
+        let initial = partial["model"] as? String ?? ""
+        check("settings: a missing OpenRouter key leaves the saved model in the form",
+              partial["configured"] as? Bool == false && partial["has_key"] as? Bool == false && initial == "vendor/custom")
+        for model in [initial, "vendor/edited"] {
+            let values: [String: Any] = ["profile": "openrouter", "model": model, "api_key": "sk-or-restored",
+                                         "effort": "high", "text_only": partial["text_only"] as? Bool ?? false, "activate": false]
+            let body: [String: Any] = ["section": "provider", "values": values]
+            let verified = await settings.handle("verify", body: body, generation: g)
+            let result = await settings.handle("save", body: body, generation: g)
+            check("settings: restoring a key and explicitly editing the model both honor the displayed value \(model)",
+                  verified.0 == 200 && probes.last?["model"] as? String == model && result.0 == 200
+                  && ProviderProfiles.configuredModel(.openrouter) == model && BrowserSettingsWorkflow.key(.openrouter) == "sk-or-restored"
+                  && ProviderProfiles.textOnly(.openrouter) == true)
+        }
+        try KeychainHelper.delete(key: KeychainHelper.openRouterModelKey)
+        let keyOnly = await openRouterStatus()
+        check("settings: a key alone defaults to the implicit Gemini model",
+              keyOnly["model"] as? String == OpenRouterPinMap.implicitDefaultModel)
+        try KeychainHelper.delete(key: KeychainHelper.openRouterApiKeyKey)
+        let fresh = await openRouterStatus()
+        check("settings: without a key or model the form offers the setup default",
+              fresh["model"] as? String == ProviderProfiles.openRouterSetupDefaultModel)
         let status = settings.status()
         let text = String(data: try JSONSerialization.data(withJSONObject: status), encoding: .utf8)!
         check("settings: status includes all six providers but no keys", (status["profiles"] as? [[String: Any]])?.count == 6 && !text.contains("externally-replaced-key") && !text.contains("kept-bot"))

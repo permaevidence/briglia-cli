@@ -410,7 +410,7 @@ def main():
               page.locator(".lanecard").count() == 4 and "sel" in page.get_attribute(".lanecard[data-lane=openrouter]", "class")
               and page.get_attribute(".lanecard >> nth=0", "data-lane") == "openrouter"
               and page.is_visible(".lanecard[data-lane=openrouter] >> text=Recommended")
-              and "DeepSeek V4.1 Flash 1214" in page.inner_text(".lanecard[data-lane=openrouter]") and "Cloudflare" in page.inner_text(".lanecard[data-lane=openrouter]")
+              and "DeepSeek V4.1 Flash 1214, suggested host Cloudflare (if available)." in page.inner_text(".lanecard[data-lane=openrouter]")
               and not page.is_visible(".lanecard[data-lane=chatgpt] >> text=Easiest") and "sel" not in page.get_attribute(".lanecard[data-lane=chatgpt]", "class"))
         shot(page, "00b-lanes")
         # ChatGPT stays available: pick it for the rest of this walk-through.
@@ -604,7 +604,8 @@ def main():
         page.click(".langcard:has-text('Italiano')")
         page.wait_for_selector("text=Come deve ragionare Briglia?")
         check("the AI choice is in Italian too, OpenRouter marked Consigliato",
-              page.is_visible(".lanecard[data-lane=openrouter] >> text=Consigliato") and "ospitato su Cloudflare" in page.inner_text(".lanecard[data-lane=openrouter]"))
+              page.is_visible(".lanecard[data-lane=openrouter] >> text=Consigliato")
+              and "DeepSeek V4.1 Flash 1214, host suggerito Cloudflare (se disponibile)." in page.inner_text(".lanecard[data-lane=openrouter]"))
         page.click(".lanecard[data-lane=chatgpt]")
         page.click("#lane-continue")
         page.wait_for_selector("text=Configuriamo Briglia")
@@ -773,6 +774,29 @@ def main():
         page.click("button:has-text('Cancel')")
         page.wait_for_selector("text=Working through OpenRouter")
         check("or: no page errors", not errors, errors)
+        ctx.close()
+
+        # An existing installation can reach the same provider card via Add a lane.
+        existing = Fake()
+        existing.name = "Sofia"
+        existing.chatgpt.update({"state": "signed_in", "active": True})
+        existing.telegram.update({"configured": True, "chat_id": "5551234567", "bot": "sofia_test_bot"})
+        existing.computer["fda"] = True
+        existing.tools.update({"complete": True, "missing": []})
+        existing.or_stored_model = "anthropic/claude-haiku-5.5"
+        ctx, page, errors = session(existing)
+        page.click("#add-lane")
+        card = ".lanecard[data-lane=openrouter] .s"
+        check("or: Add a lane names the saved model without promising a new host",
+              page.text_content(card) == "Pay as you go, with one key for everything. Briglia will keep using Claude Haiku 5.5.")
+        page.click("#lang-switch [aria-label=Italiano]")
+        page.wait_for_selector("h1:has-text('Aggiungi un fornitore')")
+        check("or: the Italian card also names only the saved model",
+              page.text_content(card) == "Paghi a consumo, con una sola chiave per tutto. Briglia continuerà a usare Claude Haiku 5.5.")
+        page.click(".lanecard[data-lane=openrouter]")
+        page.wait_for_selector("#or-default")
+        check_or_notice("Briglia continuerà a usare Claude Haiku 5.5.", ["Claude Haiku 5.5"])
+        check("or: no page errors adding a partial lane", not errors, errors)
         ctx.close()
 
         for model, label in [("anthropic/claude-haiku-5.5", "Claude Haiku 5.5"), ("vendor/custom", "vendor/custom")]:

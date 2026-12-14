@@ -1846,8 +1846,9 @@ final class MenuWorkflow {
         let stored = stored(lane)
         // Replacing a key (including a resumed quick setup) keeps the
         // effective model. A model change has its own provider_model action.
+        let savedOR = lane == .openrouter ? OpenRouterPinMap.effectiveORModel(snapshot.orStore) : nil
         let model: String
-        if lane == .openrouter, let saved = OpenRouterPinMap.effectiveORModel(snapshot.orStore) {
+        if let saved = savedOR {
             model = saved
         } else if !requested.isEmpty {
             model = requested
@@ -1869,8 +1870,11 @@ final class MenuWorkflow {
         if lane == .openrouter {
             extra = try await openRouterPinFields(model: model, apiKey: key, checkpoint: checkpoint)
         }
+        // A missing key hides the profile's display model, but its vision
+        // setting still belongs to the saved OpenRouter model.
+        let keepVision = savedOR != nil || (stored.configured && model == stored.model)
         return try await saveProvider(lane, apiKey: key, model: model, baseURL: nil,
-                                      textOnly: model == stored.model && stored.configured ? stored.textOnly : nil,
+                                      textOnly: keepVision ? stored.textOnly : nil,
                                       effort: stored.effort.isEmpty ? nil : stored.effort,
                                       activate: activatesOnSave(lane, isActive: activeLane == lane), extra: extra, basis: basis, checkpoint: checkpoint)
     }

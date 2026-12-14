@@ -192,6 +192,7 @@ final class MenuFakeWorld: @unchecked Sendable {
             p.effort = pr["effort"] as? String ?? (profile == "local" ? "" : p.effort)
             if let t = pr["text_only"] as? Bool { p.textOnly = t }
             else if profile == "opencode" { p.textOnly = OpenCodeGo.catalogEntry(for: p.model)?.textOnly ?? false }
+            else if profile == "openrouter" { p.textOnly = false }
             if let b = pr["base_url"] as? String { p.endpoint = b }
             if let k = pr["api_key"] as? String { p.keyMasked = WizardIO.masked(k) }
             snap.providers[profile] = p
@@ -212,7 +213,7 @@ final class MenuFakeWorld: @unchecked Sendable {
                                                   ProviderProfiles.openrouterTextOnlyKey: p.textOnly ? "true" : "false"]
                 do {
                     let r = try OpenRouterProviderPin.applyOpenRouterSave(&store, changes: changes, model: p.model, textOnly: p.textOnly, listing: listing,
-                                                                          presetHostPin: try SetupAPICore.presetHostPinFlag(pr), activate: false,
+                                                                          presetHostPin: try SetupAPICore.presetHostPinFlag(pr), activate: pr["activate"] as? Bool,
                                                                           expected: try SetupAPICore.expectedBasis(pr["expected_basis"]), now: clock)
                     hostPin = r.outcome
                     snap.orStore = MenuSnapshot.orStore(from: store)

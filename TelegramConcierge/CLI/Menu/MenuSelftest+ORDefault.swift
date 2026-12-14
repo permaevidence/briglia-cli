@@ -7,7 +7,7 @@ import Darwin
 
 /// Owner request 2026-10-15: new users are steered to OpenRouter (not the
 /// ChatGPT subscription); the setup says the default model is DeepSeek V4.1
-/// Flash 1214 hosted on Cloudflare, and a NEW OpenRouter setup is pinned to
+/// Flash 1214 with Cloudflare suggested, and a NEW OpenRouter setup is pinned to
 /// `cloudflare` after the `/orprovider` host-list check. Existing installs,
 /// their provider, model and any stored pin are never changed blindly.
 /// Round 2 (Codex 2026-10-15): every OpenRouter save goes through ONE
@@ -126,16 +126,23 @@ extension MenuSelftestContext {
 
         for (model, label) in [(haiku, "Claude Haiku 5.5"), ("vendor/custom", "vendor/custom")] {
             let w = world()
+            let textOnly = model == "vendor/custom"
+            w.snap.providers["openrouter"] = MenuSnapshot.Provider(textOnly: textOnly)
             w.snap.orStore[KeychainHelper.openRouterModelKey] = model
+            w.snap.orStore[ProviderProfiles.openrouterTextOnlyKey] = String(textOnly)
             let wf = await make(w)
             check("or-picker: a missing key leaves the stored model visible before saving",
                   aiProvider(wf, "openrouter")["configured"] as? Bool == false
                   && ai(wf)["openrouter_stored_label"] as? String == label
                   && w.snap.orStore[KeychainHelper.openRouterModelKey] == model)
             let r = await act(wf, ["action": "provider_key", "profile": "openrouter", "key": w.good["openrouter"]!])
-            check("or-picker: adding the missing key keeps the advertised model",
+            check("or-picker: adding the missing key keeps \(model) and its vision setting through activation",
                   ok(r) && lastOpenRouterSection(w)["model"] as? String == model
-                  && w.snap.orStore[KeychainHelper.openRouterModelKey] == model)
+                  && lastOpenRouterSection(w)["text_only"] as? Bool == textOnly
+                  && w.snap.orStore[KeychainHelper.openRouterModelKey] == model
+                  && aiProvider(wf, "openrouter")["text_only"] as? Bool == textOnly
+                  && w.snap.orStore[ProviderProfiles.openrouterTextOnlyKey] == String(textOnly)
+                  && w.snap.orStore[KeychainHelper.textOnlyModelEnabledKey] == String(textOnly))
         }
 
         // 8. A preset whose host can't be confirmed: automatic, SAID (EN + IT); unreadable list too.

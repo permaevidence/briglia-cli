@@ -1,6 +1,8 @@
 import Foundation
 #if canImport(Glibc)
 import Glibc
+#else
+import Darwin
 #endif
 #if canImport(FoundationNetworking)
 import FoundationNetworking
@@ -12,25 +14,33 @@ import FoundationNetworking
 enum WizardIO {
     /// Script the same prompt, default and validation loops in offline tests.
     struct Terminal {
-        var read: (_ hidden: Bool) -> String = { $0 ? WizardIO.readSecretLine() : WizardIO.readLineOrExit() }
+        var read: (_ hidden: Bool) -> String? = { _ in readLine(strippingNewline: true) }
         var write: (String) -> Void = { print($0, terminator: ""); fflush(stdout) }
+        var echo = Echo()
         func say(_ line: String) { write(line + "\n") }
-    }
 
-    /// A closed stdin (EOF) means no answer can ever arrive — without this the
-    /// re-ask loops (askNonEmpty, askSecretValidated) would spin forever on
-    /// nil reads. Finished steps are already persisted, so stop cleanly.
-    private static func readLineOrExit() -> String {
-        guard let line = readLine(strippingNewline: true) else {
-            print("\nInput closed — stopping here. Finished steps stay saved; run `briglia setup` to continue.")
+        func readHidden(_ prompt: String) throws -> String? {
+            try echo.readHidden(prompt, write: write) { read(true) }
+        }
+
+        /// EOF and terminal errors must stop before any default is accepted.
+        /// Exit only after the terminal has been restored (exit skips defers).
+        func line(_ prompt: String, hidden: Bool = false) -> String {
+            do {
+                let answer: String?
+                if hidden { answer = try readHidden(prompt) }
+                else { write(prompt); answer = read(false) }
+                if let answer { return answer }
+                say("\nInput closed — stopping here. Finished steps stay saved; run `briglia setup` to continue.")
+            } catch {
+                say(Echo.failureMessage)
+            }
             Foundation.exit(1)
         }
-        return line
     }
 
     static func ask(_ prompt: String, default defaultValue: String? = nil, io: Terminal = Terminal()) -> String {
-        io.write("\(prompt): ")
-        let line = io.read(false).trimmingCharacters(in: .whitespaces)
+        let line = io.line("\(prompt): ").trimmingCharacters(in: .whitespaces)
         if line.isEmpty, let defaultValue { return defaultValue }
         return line
     }
@@ -38,8 +48,7 @@ enum WizardIO {
     /// A misplaced key must never be echoed. Preserve whitespace for validation.
     static func askModelID(default saved: String?, io: Terminal) -> String {
         let hint = saved.map { " [\($0)]" } ?? ""
-        io.write("Model ID\(hint) (input hidden): ")
-        let raw = io.read(true)
+        let raw = io.line("Model ID\(hint) (input hidden): ", hidden: true)
         return raw.isEmpty ? (saved ?? "") : raw
     }
 
@@ -64,8 +73,7 @@ enum WizardIO {
 
     /// Read a secret without echoing it, then show a masked preview.
     static func askSecret(_ prompt: String, io: Terminal = Terminal()) -> String {
-        io.write("\(prompt) (input hidden): ")
-        let secret = io.read(true)
+        let secret = io.line("\(prompt) (input hidden): ", hidden: true)
         io.say(secret.isEmpty ? "(empty)" : masked(secret))
         return secret.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -122,25 +130,79 @@ enum WizardIO {
         return "\(value.prefix(5))…\(value.suffix(4))"
     }
 
-    /// readLine with terminal echo disabled (falls back to plain readLine when
-    /// stdin is not a TTY, e.g. scripted runs).
-    private static func readSecretLine() -> String {
-        guard isatty(fileno(stdin)) == 1 else { return readLineOrExit() }
-        var original = termios()
-        tcgetattr(fileno(stdin), &original)
-        var noEcho = original
-        noEcho.c_lflag &= ~tcflag_t(ECHO)
-        tcsetattr(fileno(stdin), TCSAFLUSH, &noEcho)
-        let line = readLine(strippingNewline: true)
-        // Restore echo BEFORE any exit path — Foundation.exit skips defers,
-        // and a terminal left with echo off outlives the process.
-        tcsetattr(fileno(stdin), TCSAFLUSH, &original)
-        print("")  // the suppressed newline
-        guard let line else {
-            print("\nInput closed — stopping here. Finished steps stay saved; run `briglia setup` to continue.")
-            Foundation.exit(1)
+    struct TerminalOperations {
+        var isTTY: () -> Bool = { isatty(STDIN_FILENO) == 1 }
+        var get: () -> termios? = {
+            var state = termios()
+            return tcgetattr(STDIN_FILENO, &state) == 0 ? state : nil
         }
-        return line
+        var set: (termios) -> Bool = { state in
+            var target = state
+            return tcsetattr(STDIN_FILENO, TCSAFLUSH, &target) == 0
+        }
+    }
+
+    /// Keep verification and prompt output together under the lock, then
+    /// release it so a signal can restore stdin during the blocking read.
+    final class Echo {
+        static let failureMessage = "Couldn't hide your typing here; run setup in a normal terminal."
+        struct Unavailable: Error {}
+        private let operations: TerminalOperations
+        private let signals: [Int32]
+        private let lock = NSLock()
+        private var original: termios?
+        private var interrupted = false
+
+        init(operations: TerminalOperations = .init(), signals: [Int32] = [SIGINT, SIGTERM, SIGHUP, SIGQUIT]) {
+            self.operations = operations
+            self.signals = signals
+        }
+
+        private func restoreLocked() -> Bool {
+            guard let original else { return true }
+            let restored = operations.set(original)
+            // Retry a failed restore, but discard the answer on any failure.
+            if restored || operations.set(original) { self.original = nil }
+            return restored
+        }
+
+        func interrupt() {
+            lock.withLock {
+                interrupted = true
+                _ = restoreLocked()
+            }
+        }
+
+        func readHidden(_ prompt: String, write: (String) -> Void, read: () -> String?) throws -> String? {
+            guard operations.isTTY() else { write(prompt); return read() }
+            // Dispatch handlers run outside signal context. Quick setup
+            // supplies its own SIGINT handler to shut down the menu too.
+            let cancel = signals.map { number -> () -> Void in
+                let source = DispatchSource.makeSignalSource(signal: number, queue: .global())
+                let previous = signal(number, SIG_IGN)
+                source.setEventHandler {
+                    self.interrupt()
+                    _exit(128 + number)
+                }
+                source.resume()
+                return { source.cancel(); signal(number, previous) }
+            }
+            defer { for stop in cancel { stop() } }
+            try lock.withLock {
+                guard !interrupted, var hidden = operations.get() else { throw Unavailable() }
+                original = hidden
+                hidden.c_lflag &= ~tcflag_t(ECHO)
+                guard operations.set(hidden), let actual = operations.get(), actual.c_lflag & tcflag_t(ECHO) == 0 else {
+                    _ = restoreLocked()
+                    throw Unavailable()
+                }
+                write(prompt)
+            }
+            let answer = read()
+            guard lock.withLock({ restoreLocked() && !interrupted }) else { throw Unavailable() }
+            write("\n")
+            return answer
+        }
     }
 }
 
