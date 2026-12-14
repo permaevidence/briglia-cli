@@ -55,6 +55,9 @@ class ConversationManager: ObservableObject {
     /// A /subscription login from Telegram is waiting for the user.
     var subscriptionLoginInProgress: Bool { subscriptionLoginTask != nil }
     var subscriptionLoginRunID: UUID?
+    /// Host-contract tests exercise admission, delivery and teardown offline.
+    var turnResponseForTesting: (@MainActor () async throws -> ToolAwareResponse)?
+
     private(set) var hostActivity = HostStatus.Activity()
     var activeRunId: UUID? {
         didSet {
@@ -777,9 +780,6 @@ class ConversationManager: ObservableObject {
             return PruneSummaryRetention.isValidRenderKey(key) ? key : PruneSummaryRetention.unknownRenderKey
         }
     }
-
-    /// Host-contract tests exercise admission, delivery and teardown offline.
-    var turnResponseForTesting: (@MainActor () async throws -> ToolAwareResponse)?
 
     struct ToolAwareResponse {
         let finalText: String
