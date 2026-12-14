@@ -1635,6 +1635,8 @@ class ConversationManager: ObservableObject {
     var settingsApplyTask: Task<Void, Never>?
     var settingsApplyAgain = false
     var settingsRetryScheduled = false
+    /// Lets a selftest await the writer spawned by a Telegram command.
+    var settingsCommandTaskForTesting: ((Task<Void, Never>) -> Void)?
     /// The secret-store stamp the services were last configured from (B.7).
     var serviceConfigStamp: String?
     /// Upgrade barrier (MULTI_ASSISTANT_PLAN §6.4): new work is not admitted

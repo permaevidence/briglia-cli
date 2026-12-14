@@ -701,11 +701,33 @@ final class ORPinSuite {
         api.clear()
         try? ProviderProfiles.activate(.openrouter)
         let original = PM.effectiveORModel(snap())
+        check("P83 the historical Haiku tap starts from 1017", original == ds1017, "original=\(original ?? "nil")")
+
+        // The callback freezes the menu before dispatching /model. Keep both
+        // fakes installed until the writer has committed and sent its reply.
+        var writer: Task<Void, Never>?
+        manager.settingsCommandTaskForTesting = { writer = $0 }
+        defer { manager.settingsCommandTaskForTesting = nil }
         await manager._testProcessUpdate(tap)
-        check("P83 the same historical tap switches to Haiku after returning to OpenRouter",
-              original == ds1017 && ProviderProfiles.activeProfile() == .openrouter && PM.effectiveORModel(snap()) == haiku
-              && entry(haiku)?.hosts == ["google-vertex"]
-              && api.sent.contains { $0.method == "editMessageText" && ($0.body["text"] as? String)?.contains("/model \(haiku)") == true })
+        await writer?.value
+
+        let provider = ProviderProfiles.activeProfile()
+        let after = snap()
+        let model = PM.effectiveORModel(after)
+        let pin = PM.state(after).map?.models[haiku]
+        let sent = api.sent
+        let edits = sent.filter { $0.method == "editMessageText" }.compactMap { $0.body["text"] as? String }
+        let replies = sent.filter { $0.method == "sendMessage" }.compactMap { $0.body["text"] as? String }
+        check("P83 the historical tap keeps OpenRouter active",
+              provider == .openrouter, "provider=\(provider?.rawValue ?? "nil")")
+        check("P83 the historical tap switches the effective model to Haiku",
+              model == haiku, "model=\(model ?? "nil")")
+        check("P83 the historical tap applies Haiku's google-vertex preset pin",
+              pin?.hosts == ["google-vertex"] && pin?.by == .preset, "pin=\(String(describing: pin))")
+        check("P83 the edited menu names /model \(haiku)",
+              edits.contains { $0.contains("/model \(haiku)") }, "edits=\(edits)")
+        check("P83 Telegram confirms the switch to Haiku",
+              replies.contains { $0.contains("Model switched to \(haiku)") }, "replies=\(replies)")
     }
 
     func picker0283() async {
