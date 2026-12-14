@@ -152,7 +152,7 @@ extension UpgradeIntentSelftest {
             UpgradeService.restartInterceptForTesting = {
                 var settings = UpgradeCoordinator.Settings()
                 settings.executable = fx.executable
-                guard UpgradeCoordinator.closeIfPossible(settings) else { exit(3) }
+                guard UpgradeCoordinator.closeIfPossible(settings) else { Foundation.exit(3) }
                 try? UpgradeCoordinator.reconcileDecision(settings, now: now, running: .init(version: "9.9.21", sequence: 999))
                 UpgradeJournal.killPoint("done")
                 exit(4)
@@ -211,7 +211,7 @@ extension UpgradeIntentSelftest {
                   UpgradeBarrier.releaseIdentity(of: settings.executable)?.sequence == 138 else { throw ExitCode(1) }
             if point == "placed" {
                 UpgradeBarrier.reexecIfOlder(runningSequence: 999, executable: settings.executable) { path, _ in
-                    exit(path == settings.executable.path ? 0 : 1)
+                    Foundation.exit(path == settings.executable.path ? 0 : 1)
                 }
                 throw ExitCode(1)
             }
@@ -305,7 +305,7 @@ extension UpgradeIntentSelftest {
         let fm = FileManager.default
         let trust = ReleaseTrustStore.fileURL
         let prior = try? Data(contentsOf: trust)
-        UpgradeService.restartInterceptForTesting = { exit(1) }
+        UpgradeService.restartInterceptForTesting = { Foundation.exit(1) }
         defer {
             UpgradeService.restartInterceptForTesting = nil
             fx.finish()
