@@ -625,6 +625,10 @@ extension ConversationManager {
             return ["ABORTED: \(why) — nothing was deleted; try again in a moment"]
         }
 
+        guard !AssistantProfile.isDefault || UpgradeIntentStore.live.sameDataRoot else {
+            await restartEmailPollingAfterAbortedWipe()
+            return ["ABORTED: Briglia's data folder changed. Restart Briglia before deleting again."]
+        }
         // The replacement epoch advances durably BEFORE the first
         // destructive step (plan B.8): a change prepared before the wipe
         // can never be committed after it.
@@ -1567,12 +1571,16 @@ extension ConversationManager {
               maintenanceActivities.isEmpty,
               archiveRecoveryTask == nil else { return false }
         isRestoringMind = true
+        UpgradeWork.shared.changed()
+        upgradeExecution?.cancel()
+        upgradeDelivery?.cancel()
         cancelPendingCheck()
         return true
     }
 
     func endMindRestore() {
         isRestoringMind = false
+        UpgradeWork.shared.changed()
         // Intake restarts for other Briglia processes too (S3-R14-1).
         memoryReplacementLock?.release()
         memoryReplacementLock = nil

@@ -190,6 +190,8 @@ struct PhoneLinkStorage: LinkStorage {
     }
 
     mutating func save(_ file: LinkFile, _ bytes: [UInt8]) throws {
+        if file == .pairings { UpgradeAuthority.publication.lock() }
+        defer { if file == .pairings { UpgradeAuthority.publication.unlock() } }
         try disk.write(file.rawValue, bytes)
     }
 }

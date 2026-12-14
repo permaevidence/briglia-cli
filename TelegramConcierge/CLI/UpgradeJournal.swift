@@ -95,6 +95,8 @@ enum UpgradeJournal {
     /// during the wait.
     static func swap(_ staged: StagedUpgrade, barrierId: String, executable: URL,
                      paths: UpgradeBarrier.Paths = .live,
+                     expected: UpgradeIntent.Evidence? = nil,
+                     afterJournal: () throws -> Void = {},
                      underLock: () -> String? = { nil }) throws -> UpgradeBarrier.Journal {
         let fm = FileManager.default
         let installDir = executable.deletingLastPathComponent()
@@ -119,21 +121,36 @@ enum UpgradeJournal {
         do { placement = try UpgradeService.placementLock(in: installDir) } catch { throw nothingMoved(error.localizedDescription) }
         defer { placement?.release() }
         UpgradeService.swapHook("locked", staged.binary)
-        if let refusal = underLock() { throw nothingMoved(refusal) }
+        if let expected {
+            guard placement != nil, expected.executable == executable.path, expected.pair == new,
+                  UpgradeBarrier.identity(binary: n.stagedBinary, bundle: n.stagedBundle) == new else {
+                throw nothingMoved("trust_refused")
+            }
+        }
         // A bundle that is there but cannot be hashed is unreadable too (its
         // identity would otherwise read "absent").
         guard let old = UpgradeBarrier.identity(binary: executable, bundle: bundle),
               old.bundleHash != "absent" || !fm.fileExists(atPath: bundle.path) else {
             throw nothingMoved("cannot read the installed build; nothing was changed")
         }
+        var stagedInfo = stat()
+        guard lstat(n.stagedBinary.path, &stagedInfo) == 0, stagedInfo.st_mode & S_IFMT == S_IFREG else {
+            throw nothingMoved("cannot verify the staged executable")
+        }
+        if let refusal = underLock() { throw nothingMoved(refusal) }
         var j = UpgradeBarrier.Journal(barrierId: barrierId, phase: .prepared, nextStep: nil, old: old, new: new,
                                        newVersion: staged.version, newSequence: staged.sequence,
                                        executable: executable.path, bundle: bundle.path,
                                        backupBinary: n.backupBinary.path, backupBundle: n.backupBundle.path,
                                        stagedBinary: n.stagedBinary.path, stagedBundle: n.stagedBundle.path,
                                        bundleExisted: fm.fileExists(atPath: bundle.path))
+        j.stagedDevice = UInt64(truncatingIfNeeded: stagedInfo.st_dev)
+        j.stagedInode = UInt64(stagedInfo.st_ino)
+        if expected != nil { j.intentID = UpgradeBarrier.current(paths)?.intentID }
         try UpgradeBarrier.writeJournal(j, paths)
         killPoint("prepared")
+        try afterJournal()
+        UpgradeService.swapHook("installing", staged.binary)
         func step(_ name: String, _ body: () throws -> Void) throws {
             j.phase = .moving; j.nextStep = name
             try UpgradeBarrier.writeJournal(j, paths)
@@ -188,14 +205,32 @@ enum UpgradeJournal {
         if fm.fileExists(atPath: backupBin.path) || (j.bundleExisted && fm.fileExists(atPath: backupBundle.path)) {
             do { placement = try UpgradeService.placementLock(in: exe.deletingLastPathComponent(),
                                                               timeout: 2 * UpgradeService.placementLockWait) } catch { return false }
+            if j.intentID != nil && placement == nil { return false }
         }
         defer { placement?.release() }
+        // Never overwrite an independent install, including a repair during
+        // the binary-aside gap. An unknown pair requires explicit repair.
+        if fm.fileExists(atPath: exe.path) {
+            guard let disk = UpgradeBarrier.sha256(file: exe),
+                  disk == j.old.binarySHA256 || disk == j.new.binarySHA256 else { return false }
+            if j.phase == .moving, fm.fileExists(atPath: backupBin.path) {
+                var info = stat()
+                guard !fm.fileExists(atPath: j.stagedBinary), lstat(exe.path, &info) == 0,
+                      j.stagedDevice == UInt64(truncatingIfNeeded: info.st_dev),
+                      j.stagedInode == UInt64(info.st_ino) else { return false }
+            }
+        }
+        if (j.intentID != nil || j.phase == .moving), fm.fileExists(atPath: bundle.path) {
+            guard let disk = UpgradeBarrier.bundleHash(bundle), disk == j.old.bundleHash || disk == j.new.bundleHash else { return false }
+        }
         if fm.fileExists(atPath: backupBin.path) {
+            guard UpgradeBarrier.sha256(file: backupBin) == j.old.binarySHA256 else { return false }
             try? fm.removeItem(at: exe)
             guard (try? fm.moveItem(at: backupBin, to: exe)) != nil else { return false }
         }
         killPoint("recovery-binary-restored")
         if j.bundleExisted, fm.fileExists(atPath: backupBundle.path) {
+            guard UpgradeBarrier.bundleHash(backupBundle) == j.old.bundleHash else { return false }
             try? fm.removeItem(at: bundle)
             guard (try? fm.moveItem(at: backupBundle, to: bundle)) != nil else { return false }
         }
@@ -204,13 +239,38 @@ enum UpgradeJournal {
         return verifyPair(j, expect: j.old)
     }
 
+    static func valid(_ j: UpgradeBarrier.Journal, for barrier: UpgradeBarrier.Record) -> Bool {
+        guard UUID(uuidString: barrier.id) != nil, j.barrierId == barrier.id, j.intentID == barrier.intentID,
+              j.newVersion == barrier.targetVersion, j.newSequence == barrier.targetSequence,
+              j.executable == (barrier.executable ?? UpgradeService.executableURL.path),
+              j.executable.hasPrefix("/") else { return false }
+        let exe = URL(fileURLWithPath: j.executable)
+        let dir = exe.deletingLastPathComponent()
+        let n = names(barrierId: barrier.id, installDir: dir)
+        guard exe.standardizedFileURL.path == j.executable,
+              j.bundle == dir.appendingPathComponent(BundleCheck.bundleName).path,
+              j.backupBinary == n.backupBinary.path, j.backupBundle == n.backupBundle.path,
+              j.stagedBinary == n.stagedBinary.path, j.stagedBundle == n.stagedBundle.path else { return false }
+        for file in [j.executable, j.bundle, j.backupBinary, j.backupBundle, j.stagedBinary, j.stagedBundle] {
+            var info = stat()
+            if lstat(file, &info) == 0 {
+                let binary = file == j.executable || file == j.backupBinary || file == j.stagedBinary
+                guard info.st_mode & S_IFMT == (binary ? S_IFREG : S_IFDIR) else { return false }
+            } else if errno != ENOENT { return false }
+        }
+        return true
+    }
+
     /// Closure cleanup: backups and journal go.
     static func cleanup(_ paths: UpgradeBarrier.Paths = .live) {
-        if case .value(let j) = UpgradeBarrier.journal(paths) {
-            for p in [j.backupBinary, j.backupBundle, j.stagedBinary, j.stagedBundle] { try? FileManager.default.removeItem(atPath: p) }
-        }
-        try? FileManager.default.removeItem(at: paths.journal)
+        guard case .value(let j) = UpgradeBarrier.journal(paths),
+              let barrier = UpgradeBarrier.current(paths), barrier.state == .closed,
+              j.phase == .committed, valid(j, for: barrier) else { return }
+        for p in [j.backupBinary, j.backupBundle, j.stagedBinary, j.stagedBundle] { try? FileManager.default.removeItem(atPath: p) }
+        try? UpgradeFiles.remove(paths.journal)
     }
+
+    static let evidenceConflict = "The update evidence conflicts. Reinstall Briglia and run briglia upgrade --recover --accept-reinstall."
 
     // MARK: Recovery (§6.5)
 
@@ -230,11 +290,15 @@ enum UpgradeJournal {
                         paths: UpgradeBarrier.Paths = .live,
                         probe: (URL, String) -> Bool = probeInstalled) -> RecoveryOutcome {
         var barrier = barrierIn
+        if barrier.reason == evidenceConflict {
+            return .stuck(evidenceConflict)
+        }
         let journal: UpgradeBarrier.Journal?
         switch UpgradeBarrier.journal(paths) {
         case .absent: journal = nil
         case .value(let j):
             guard j.barrierId == barrier.id else { return .malformed("the update journal belongs to another update (\(j.barrierId)); nothing was changed") }
+            guard valid(j, for: barrier) else { return .malformed("unsafe update journal paths; reinstall and run briglia upgrade --recover --accept-reinstall") }
             journal = j
         case .malformed(let why): return .malformed(why)
         }
@@ -256,10 +320,12 @@ enum UpgradeJournal {
                 // not keep naming the pair that was just taken out.
                 if case .value(let rec) = UpgradeBarrier.readFile(paths.installed, as: UpgradeBarrier.Installed.self),
                    rec.binarySHA256 == j.new.binarySHA256 {
-                    try? FileManager.default.removeItem(at: paths.installed)
+                    try? UpgradeFiles.remove(paths.installed)
                 }
-                _ = write(.cancelled, "rolled back after an interrupted update")
-                try? FileManager.default.removeItem(at: paths.journal)
+                barrier.committedBinarySHA256 = nil
+                barrier.rolledBack = j.old
+                guard write(.cancelled, "rolled back after an interrupted update") else { return .stuck("could not record rollback") }
+                try? UpgradeFiles.remove(paths.journal)
                 return .cancelled("the interrupted update was undone; the previous version is installed")
             }
             _ = write(.stuck, "restoring the previous version failed")
@@ -285,7 +351,7 @@ enum UpgradeJournal {
                 return .nothing("the update is finished; assistants are restarting")
             default:
                 // R5-3: a stuck barrier without its journal stays stuck.
-                return .stuck("the update journal is missing; nothing can be verified. Reinstall Briglia with the installer, then remove \(paths.barrier.path)")
+                return .stuck("The update journal is missing. Reinstall Briglia and run briglia upgrade --recover --accept-reinstall.")
             }
         }
         switch (j.phase, barrier.state) {

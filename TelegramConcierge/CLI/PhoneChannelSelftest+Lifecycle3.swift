@@ -215,8 +215,8 @@ extension PhoneManagerLab {
                 if !previous.contains("settlePhoneLinkBeforeExec()") || !previous.contains("await") { bare.append("\(name):\(index + 1)") }
             }
         }
-        log.check("XL11 (read from the source) every path of the assistant that ends in the exec calls the phone link's hook on the line before it: /restart, the standalone /upgrade, the coordinated upgrade's coordinator and its followers. Four places, none without",
-                  sites.count == 4 && bare.isEmpty, "sites \(sites) without the hook \(bare)")
+        log.check("XL11 (read from the source) every path of the assistant that ends in the exec calls the phone link's hook on the line before it: /restart, the standalone /upgrade, the coordinated upgrade's coordinator and its followers, and the waiting intent. Five places, none without",
+                  sites.count == 5 && bare.isEmpty, "sites \(sites) without the hook \(bare)")
     }
 
     /// Plan §29 row 30: a reply whose question a reset released.

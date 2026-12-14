@@ -4,6 +4,9 @@ import Foundation
 /// Only identities, never a bot token or a phone secret. The same tuple is
 /// the destination for a future device-specific result.
 enum UpgradeAuthority: Codable, Hashable {
+    // Exclude the phone's durable pairings write and link reset during
+    // the final authorization and decision under intents.lock.
+    static let publication = NSRecursiveLock()
     enum Validity { case valid, revoked, unknown }
     case terminal
     case telegram(bot: Int64, chat: Int64)

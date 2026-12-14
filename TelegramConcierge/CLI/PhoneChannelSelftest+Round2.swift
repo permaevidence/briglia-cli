@@ -15,8 +15,8 @@ import Foundation
 // `manager-upgrade-revoked` (C2): a phone's `/upgrade` whose phone is
 //   removed while the update is checked, downloaded, staged or waits for the
 //   other assistants installs nothing and reaches no exec; once the swap has
-//   begun it finishes. Synthetic check, download, stage and coordinator: no
-//   network, no install, no real exec.
+//   begun it finishes. A local manifest and disposable pair run through
+//   the coordinator, the journal and the real pre-exec settlement hook.
 //
 // Busy is reported by the route barrier's test seam (no turn runs, so no
 // model is asked anything). `S8R2_ONLY` (labels, comma separated)
@@ -437,56 +437,59 @@ extension PhoneManagerLab {
         let marker = StoragePaths.dataRoot.appendingPathComponent("upgrade_restart.json")
         try? FileManager.default.removeItem(at: marker)
         let gate = LifeGate()
-        let update = UpgradeService.Update(version: "9.9.21", sequence: 999, url: "https://invalid.example/briglia.tar.gz", sha256: "00", size: 1)
-        final class Steps: @unchecked Sendable { var downloads = 0; var stages = 0 }
+        let clock = UpgradeIntentSelftest.Clock()
+        guard let fixture = try? UpgradeIntentSelftest.Fixture(manager, clock: clock, coordinated: coordinated) else {
+            log.check("\(label) private install", false)
+            return
+        }
+        defer { fixture.finish() }
+        final class Steps: @unchecked Sendable { var downloads = 0; var stages = 0; var probing = false; var ran = false }
         let steps = Steps()
-        UpgradeService.checkOverrideForTesting = { if hold == .check { await gate.wait() }; return .available(update) }
-        UpgradeService.installOverrideForTesting = { _ in steps.downloads += 1; if hold == .download { await gate.wait() } }
-        UpgradeService.swapStartedForTesting = { if hold == .swap { await gate.wait() } }
-        UpgradeService.stageOverrideForTesting = { u in
+        ConversationManager.upgradeFetchForTesting = {
+            if hold == .check { await gate.wait() }
+            return UpgradeIntentSelftest.manifest()
+        }
+        let staged = fixture.staged
+        UpgradeService.stageOverrideForTesting = { _ in
+            steps.downloads += 1
+            if hold == .download { await gate.wait() }
             steps.stages += 1
             if hold == .stage { await gate.wait() }
-            return StagedUpgrade(version: u.version, sequence: u.sequence, binary: URL(fileURLWithPath: "/nonexistent/briglia"),
-                                 bundle: URL(fileURLWithPath: "/nonexistent/bundle"), tempDirectory: nil)
+            return staged
         }
-        final class Coordinator: @unchecked Sendable { var ran = false; var committed = false }
-        let coordinator = Coordinator()
-        UpgradeCoordinator.runOverrideForTesting = { staged, settings, afterCommit in
-            coordinator.ran = true
-            if hold == .readiness { await gate.wait() }
-            // The coordinator's own last check before the swap.
-            if settings.cancelRequested() { return .cancelled("cancelled before anything was installed") }
-            coordinator.committed = true
-            let record = UpgradeBarrier.Record(id: "s8\(label)", state: .committed, targetVersion: staged.version, targetSequence: staged.sequence,
-                                               openedAt: Date(), coordinator: .init(lease: "s8-\(label)", pid: getpid(), processStartTime: ProcessIdentity.selfStartTime),
-                                               participants: nil, committedBinarySHA256: nil, reason: nil)
-            await afterCommit(record)
-            return .committed(version: staged.version, barrierId: record.id)
+        manager.upgradeEventForTesting = { event in
+            if event == "probe" { steps.probing = true }
+            if event == "ready" {
+                steps.ran = true
+                if hold == .readiness { await gate.wait() }
+            }
         }
-        let swaps0 = UpgradeService.swapsForTesting
+        let installed = DispatchSemaphore(value: 0)
+        UpgradeService.swapHookForTesting = { event, _ in
+            if event == "installing", hold == .swap {
+                Task { await gate.wait(); installed.signal() }
+                _ = installed.wait(timeout: .now() + 15)
+            }
+        }
         let exec0 = execCount()
         let id = label.lowercased()
         let isCoordinated = CoordinationMode.active
-        let clock = UpgradeIntentSelftest.Clock()
-        clock.prepare(manager)
         await sgCommand(phone, id, "/upgrade")
         let answer = await sgAwaitResult(phone, id)
         let settled = receiptsOpen().map { $0.open == 0 && $0.behind == 0 } ?? false
         log.check("\(label)a the phone got its one settled admission result before any download",
                   settled && answer?.ok == true && answer?.lines.joined().contains("waiting") == true
                     && steps.downloads == 0 && steps.stages == 0 && !gate.hasEntered)
-        clock.now += 120
-        var finished = false
-        Task { @MainActor in
-            await manager.driveWaitingUpgradeForTesting()
-            finished = true
-        }
+        fixture.start()
         let held = await transportEventually(15) { gate.hasEntered }
-        let removed = manager.pairedPhoneEntries()?.first.map { manager.removePhone($0.id, erase: false).ok } ?? false
+        let removed = service.pairedPhones()?.first.map { service.unpair($0.key) == .taken } ?? false
         gate.release()
-        await transportPause(2.0)
-        _ = await transportEventually(10) { finished || execCount() > exec0 }
-        let swaps = UpgradeService.swapsForTesting - swaps0
+        let finished = await transportEventually(12) {
+            guard let view = UpgradeIntentStore.live.read(now: clock.now).value else { return false }
+            return view.active == nil || execCount() > exec0
+        }
+        let swaps = fixture.installed == fixture.old ? 0 : 1
+        let committed = UpgradeBarrier.current()?.state == .committed
         let execs = execCount() - exec0
         let markerWritten = FileManager.default.fileExists(atPath: marker.path)
         let where_ = ["XR1": "while the update is checked", "XR2": "while it is downloaded", "XR3": "while the update is checked",
@@ -505,15 +508,15 @@ extension PhoneManagerLab {
             let afterText: String
             switch label {
             case "XR1": after = steps.downloads == 0; afterText = "nothing is downloaded"
-            case "XR2": after = steps.downloads == 1 && swaps == 0; afterText = "the downloaded update is not swapped in"
-            case "XR3": after = steps.stages == 0 && !coordinator.ran; afterText = "nothing is staged"
-            case "XR4": after = steps.stages == 1 && !coordinator.ran; afterText = "the coordinator is not started"
-            default: after = coordinator.ran && !coordinator.committed; afterText = "the coordinator commits nothing"
+            case "XR2": after = steps.downloads == 1 && !steps.probing && swaps == 0; afterText = "the downloaded update is not swapped in"
+            case "XR3": after = steps.stages == 0 && !steps.ran; afterText = "nothing is staged"
+            case "XR4": after = steps.stages == 1 && !steps.probing && !steps.ran; afterText = "the coordinator is not started"
+            default: after = steps.ran && !committed; afterText = "the coordinator commits nothing"
             }
             log.check("\(label) a phone's \(path) whose phone is removed \(where_) installs nothing and restarts nothing: \(afterText), no swap, no restart marker, no exec, and no second result is shown",
-                      isCoordinated == coordinated && held && removed && finished && after && swaps == 0 && !coordinator.committed && !markerWritten && execs == 0
+                      isCoordinated == coordinated && held && removed && finished && after && swaps == 0 && !committed && !markerWritten && execs == 0
                         && auResults(phone, id).count == 1,
-                      "coordinated \(isCoordinated) held \(held) removed \(removed) downloads \(steps.downloads) stages \(steps.stages) swaps \(swaps) coordinator ran \(coordinator.ran) committed \(coordinator.committed) marker \(markerWritten) execs \(execs) results \(auResults(phone, id))")
+                      "coordinated \(isCoordinated) held \(held) removed \(removed) downloads \(steps.downloads) stages \(steps.stages) swaps \(swaps) coordinator ran \(steps.ran) committed \(committed) marker \(markerWritten) execs \(execs) results \(auResults(phone, id))")
         }
         _ = manager.cancelUpdates(stopped: true)
         try? FileManager.default.removeItem(at: marker)

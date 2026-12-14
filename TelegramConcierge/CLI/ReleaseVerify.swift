@@ -543,6 +543,11 @@ struct ReleaseTrustStore {
     /// as it is (it may hold every domain's floor).
     @discardableResult
     func store(_ sequence: Int, domain: String) throws -> Int {
+        try merging(sequence, domain: domain) { $0 }
+    }
+
+    /// Keep the floor locked until the caller has recorded its decision.
+    func merging<T>(_ sequence: Int, domain: String, decide: (Int) throws -> T) throws -> T {
         precondition(sequence >= 1, "release sequences are positive")
         return try withLock(exclusive: true) {
             var state: State
@@ -558,7 +563,7 @@ struct ReleaseTrustStore {
             encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
             let data = try encoder.encode(state)
             try writeAtomically(data, fileURL)
-            return merged
+            return try decide(merged)
         }
     }
 }

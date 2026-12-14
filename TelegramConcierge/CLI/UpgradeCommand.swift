@@ -16,11 +16,19 @@ struct Upgrade: AsyncParsableCommand {
     @Flag(name: [.customShort("y"), .long], help: "Do not ask for confirmation.")
     var yes = false
 
-    @Flag(name: .long, help: "Finish or undo an interrupted update (when several assistants are set up).")
+    @Flag(name: .long, help: "Finish or undo an interrupted update. If the binary is missing, rerun the installer first.")
     var recover = false
+
+    @Flag(name: .long, help: "With --recover, authenticate an installer repair against the current signed release and retire a stuck update.")
+    var acceptReinstall = false
 
     func run() async throws {
         try AssistantProfile.requireDefault(AssistantProfile.upgradeMessage)
+        if acceptReinstall {
+            guard recover else { throw ValidationError("--accept-reinstall requires --recover") }
+            try await UpgradeCoordinator.acceptReinstall()
+            return
+        }
         if recover {
             // §6.5: takes upgrade.lock before any session check; no profile
             // initialisation, no bundle access except its own probes.
@@ -30,19 +38,31 @@ struct Upgrade: AsyncParsableCommand {
             return
         }
         try IdentityMigration.gateMutatingEntry()
-        switch UpgradeIntentStore.live.read(now: Int(Date().timeIntervalSince1970)) {
-        case .absent, .value: break
-        case .busy:
+        let lock: ProfileFileLock
+        switch UpgradeCoordinator.acquire() {
+        case .success(let held): lock = held
+        case .failure(let why): print("✖ \(why)"); throw ExitCode(1)
+        }
+        defer { lock.release() }
+        do {
+            guard try UpgradeCoordinator.ordinaryAdmission(now: Int(Date().timeIntervalSince1970)) else {
+                throw UpgradeRefusal.stale
+            }
+        } catch UpgradeRefusal.stale {
+            print("An update is already running. Check /upgrade status.")
+            throw ExitCode(1)
+        } catch UpgradeRefusal.busy {
             print("The update store is busy. Please retry shortly.")
             throw ExitCode(1)
-        case .notKnown:
+        } catch {
             print("Update request refused (request_unreadable).")
             throw ExitCode(1)
         }
         if CoordinationMode.active {
-            try await runCoordinated()
+            try await runCoordinated(holding: lock)
             return
         }
+        if let why = UpgradeCoordinator.settlePrevious(.init()) { print(why); throw ExitCode(1) }
         print("Checking for updates…")
         let update: UpgradeService.Update
         var checkedManifest: ReleaseSigning.Manifest? = nil
@@ -101,13 +121,7 @@ struct Upgrade: AsyncParsableCommand {
     /// a session coordinator. Every running assistant parks, the pair is
     /// swapped under the journal, every assistant restarts; this command
     /// closes the barrier when they are back.
-    func runCoordinated() async throws {
-        let lock: ProfileFileLock
-        switch UpgradeCoordinator.acquire() {
-        case .success(let l): lock = l
-        case .failure(let why): print("✖ \(why)"); throw ExitCode(1)
-        }
-        defer { lock.release() }
+    func runCoordinated(holding lock: ProfileFileLock) async throws {
         let settings = UpgradeCoordinator.Settings()
         if let why = UpgradeCoordinator.settlePrevious(settings) { print("✖ \(why)"); throw ExitCode(1) }
         let staged: StagedUpgrade

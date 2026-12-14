@@ -149,7 +149,18 @@ struct UpgradeIntentStore {
             for name in try names(cleanTemporary: prune) {
                 let read = intents.readIdentified(name)
                 guard let bytes = read.stored.value, let identity = read.identity else { throw UpgradeRefusal.unreadable }
-                let record = try JSONDecoder().decode(UpgradeIntent.self, from: bytes)
+                let record: UpgradeIntent
+                do { record = try JSONDecoder().decode(UpgradeIntent.self, from: bytes) }
+                catch {
+                    // A broken evidence field must still leave a decided
+                    // step identifiable, so recovery can fail it permanently.
+                    guard var object = try JSONSerialization.jsonObject(with: bytes) as? [String: Any],
+                          let steps = object["steps"] as? [[String: Any]],
+                          let state = steps.first?["state"] as? String,
+                          ["deciding", "installing", "restart_pending"].contains(state) else { throw error }
+                    for key in ["evidence", "previousPair", "barrierID"] { object.removeValue(forKey: key) }
+                    record = try JSONDecoder().decode(UpgradeIntent.self, from: JSONSerialization.data(withJSONObject: object))
+                }
                 guard name == record.id + ".json", record.generation <= epoch.generation,
                       record.valid,
                       ([record.id] + record.aliases).allSatisfy({ UpgradeGeneration.hex($0) && ids.insert($0).inserted })
@@ -175,7 +186,7 @@ struct UpgradeIntentStore {
         }
     }
 
-    private func child(_ parent: HostDir, _ name: String, create: Bool) throws -> HostDir {
+    func child(_ parent: HostDir, _ name: String, create: Bool) throws -> HostDir {
         let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
         var fd = openat(parent.descriptor, name, flags)
         if fd < 0, errno == ENOENT, create {
@@ -325,7 +336,7 @@ struct UpgradeIntentStore {
             let selected: UpgradeIntent?
             if let id { selected = view.find(id) } else { selected = view.active }
             guard var record = selected else { throw UpgradeRefusal.unknown }
-            if record.active {
+            if record.active && !record.decided {
                 record.finish(.cancelled, code: stopped ? "cancelled_stop" : "cancelled_user", now: now)
                 try files.save(record, operationID: id)
             } else {

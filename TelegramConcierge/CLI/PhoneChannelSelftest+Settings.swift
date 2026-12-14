@@ -210,7 +210,7 @@ extension PhoneManagerLab {
                           bundle: URL(fileURLWithPath: "/nonexistent/bundle"), tempDirectory: nil)
         }
         let store = UpgradeIntentStore.live
-        enum Action: String, CaseIterable { case cancel, locked, named, stop, localStop, late }
+        enum Action: String, CaseIterable { case cancel, locked, named, stop, localStop, phoneStop, late }
         for action in Action.allCases {
             let gate = LifeGate(), unpublished = TransportFlag()
             UpgradeCoordinator.runOverrideForTesting = { staged, settings, _ in
@@ -256,8 +256,15 @@ extension PhoneManagerLab {
                 reply = (await manager.handleTerminalCommand("/upgrade cancel") ?? []).joined()
                 lock.release()
                 log.check("SGU5 contention leaves coordinator progress visible", busy.contains("Waiting for Work."), busy)
+            case .phoneStop:
+                manager.pauseAdmission()
+                await sgStop(phone, "sg-paused-stop")
+                reply = (await sgAwaitResult(phone, "sg-paused-stop"))?.lines.joined() ?? ""
+                manager.resumeAdmission()
             case .localStop:
+                manager.pauseAdmission()
                 _ = await manager.stopFromApp()
+                manager.resumeAdmission()
             case .stop:
                 manager.pauseAdmission()
                 reply = (await manager.handleTerminalCommand("/stop") ?? []).joined()
@@ -284,7 +291,7 @@ extension PhoneManagerLab {
             case .named:
                 ok = !flagged && !unpublished.isOn && !reply.contains(confirmation)
                     && reply.contains(intent.id) && record?.steps.first?.outcome == "cancelled_user"
-            case .stop, .localStop:
+            case .stop, .localStop, .phoneStop:
                 ok = prevented && record?.steps.first?.outcome == "cancelled_stop"
                     && (action == .localStop || (reply.contains(confirmation) && reply.contains("waiting engine update was cancelled")))
             case .late:

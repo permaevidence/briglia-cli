@@ -176,6 +176,9 @@ extension ConversationManager {
                 return await runPhoneCommandLine(line, context: context, deliver: deliver)
             }
         case .routeSet:
+            if admissionPaused { return PhoneRequestResult(ok: false, code: "busy", lines: []) }
+            upgradeIngress += 1
+            defer { upgradeIngress -= 1 }
             phoneRequestsRunForTesting += 1
             let result = await phoneRoutes.apply(request, validity: context.validity)
             sendPhoneStateChanged()
@@ -200,6 +203,9 @@ extension ConversationManager {
         defer { if owed != 0 { Task { @MainActor in HostQuit.shared.endSave(owed) } } }
         if let hook = Self.phoneRequestStartForTesting { await hook(request) }
         guard context.validity.isValid else { return .refused("revoked") }
+        if admissionPaused { return .refused("busy") }
+        upgradeIngress += 1
+        defer { upgradeIngress -= 1 }
         if saves {
             noteUserActivity(on: context.address)
             phoneRequestsRunForTesting += 1

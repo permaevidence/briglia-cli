@@ -1,0 +1,121 @@
+import Foundation
+#if canImport(Glibc)
+import Glibc
+#else
+import Darwin
+#endif
+
+/// Anchor both the barrier and its locks at the same default data root
+/// as the intents. The acknowledged member names are single components.
+enum UpgradeFiles {
+    enum Missing: Error { case directory }
+    static func folder(_ url: URL, create: Bool) throws -> HostDir {
+        let ack = url.lastPathComponent == "ack"
+        let root = ack ? url.deletingLastPathComponent() : url
+        let live = root.path == UpgradeBarrier.Paths.live.root.path
+        let base = live ? UpgradeIntentStore.live.root : root.deletingLastPathComponent()
+        if create, !FileManager.default.fileExists(atPath: base.path) {
+            try PrivateStorage.ensureDirectory(base, mode: 0o700)
+        }
+        let fd = open(base.path, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW)
+        guard fd >= 0 else {
+            if errno == ENOENT && !create { throw Missing.directory }
+            throw UpgradeRefusal.unreadable
+        }
+        let parent = HostDir(descriptor: fd) {
+            var named = stat(), held = stat()
+            return lstat(base.path, &named) == 0 && fstat(fd, &held) == 0
+                && HostDir.FileIdentity(named) == HostDir.FileIdentity(held)
+                && (!live || UpgradeIntentStore.live.sameDataRoot)
+        }
+        var dir = parent
+        for name in (live ? ["machine", "upgrade"] : [root.lastPathComponent]) + (ack ? ["ack"] : []) {
+            if !create {
+                var info = stat()
+                if fstatat(dir.descriptor, name, &info, AT_SYMLINK_NOFOLLOW) != 0, errno == ENOENT {
+                    throw Missing.directory
+                }
+            }
+            dir = try UpgradeIntentStore.live.child(dir, name, create: create)
+        }
+        guard dir.stillNamed() else { throw UpgradeRefusal.unreadable }
+        dir.requireSingleLink = true
+        return dir
+    }
+
+    static func take(_ url: URL, shared: Bool = false, waitSeconds: Double = 0) -> ProfileFileLock.Outcome {
+        do {
+            let dir = try folder(url.deletingLastPathComponent(), create: true)
+            let result = dir.lockOutcome(url.lastPathComponent, waitSeconds: waitSeconds, create: true, shared: shared)
+            if case .acquired(let lock) = result {
+                lock.verifyName = { [fd = lock.fd] in
+                    var held = stat(), named = stat()
+                    return dir.stillNamed() && fstat(fd, &held) == 0 && held.st_nlink == 1
+                        && fstatat(dir.descriptor, url.lastPathComponent, &named, AT_SYMLINK_NOFOLLOW) == 0
+                        && HostDir.FileIdentity(held) == HostDir.FileIdentity(named)
+                }
+                guard lock.verifyName() else { lock.release(); return .failed("update lock changed") }
+            }
+            return result
+        } catch { return .failed("Cannot open the update folder safely.") }
+    }
+
+    static func remove(_ url: URL) throws {
+        let dir = try folder(url.deletingLastPathComponent(), create: false)
+        try dir.remove(url.lastPathComponent)
+    }
+}
+
+enum SoloPublication {
+    static var path: URL { UpgradeBarrier.Paths.live.root.appendingPathComponent("publication.lock") }
+    nonisolated(unsafe) private static var session: ProfileFileLock?
+
+    static func enter() -> Bool {
+        if let session { return session.verifyName() }
+        guard case .acquired(let lock) = UpgradeFiles.take(path, shared: true) else { return false }
+        session = lock
+        return true
+    }
+
+    /// Convert our own shared admission, never drop the instance lease.
+    /// flock conversion can relinquish SH even on EWOULDBLOCK. Restore
+    /// it before allowing this session to resume.
+    final class Exclusive {
+        let held: ProfileFileLock
+        let convert: Bool
+        init?() {
+            if let session {
+                held = session
+                convert = true
+                guard session.verifyName(), flock(session.fd, LOCK_EX | LOCK_NB) == 0 else {
+                    Self.restore(session)
+                    return nil
+                }
+            } else {
+                guard case .acquired(let lock) = UpgradeFiles.take(path) else { return nil }
+                held = lock
+                convert = false
+            }
+        }
+        static func restore(_ lock: ProfileFileLock) {
+            while flock(lock.fd, LOCK_SH) != 0 {
+                if errno != EINTR { MemberEntry.fail(UpgradeBarrier.updatingMessage, code: 75) }
+            }
+            if !lock.verifyName() { MemberEntry.fail(UpgradeBarrier.updatingMessage, code: 75) }
+        }
+        deinit {
+            if convert { Self.restore(held) } else { held.release() }
+        }
+    }
+
+    static func enrollment() throws -> Exclusive {
+        guard let exclusive = Exclusive() else { throw UpgradeRefusal.busy }
+        switch UpgradeIntentStore.live.read(now: Int(Date().timeIntervalSince1970)) {
+        case .absent: break
+        case .value(let view):
+            if let record = view.active, !record.pending, record.steps.first?.state != .waiting { throw UpgradeRefusal.busy }
+        default: throw UpgradeRefusal.unreadable
+        }
+        return exclusive
+    }
+}

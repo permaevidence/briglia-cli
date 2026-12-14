@@ -63,6 +63,15 @@ briglia daemon     # headless, Telegram only
 
 Update with `briglia upgrade`, or send `/upgrade` from Telegram.
 
+A phone update waits for two minutes without work and survives restarts.
+Use `/upgrade status` to check progress and `/upgrade cancel` to cancel before installation starts.
+
+If an update is interrupted, run `briglia upgrade --recover`. If the executable
+is missing (including on Linux), rerun the installer above in the same location.
+Then run `briglia upgrade --recover --accept-reinstall`. This downloads the
+current signed build to check the replacement before clearing the interrupted
+update. Keep the data and settings folders in place.
+
 More: [Install](https://briglia.dev/install) · [First setup](https://briglia.dev/guides/setup) · [Telegram](https://briglia.dev/guides/telegram) · [Always-on / Linux service](https://briglia.dev/guides/always-on) · [Providers](https://briglia.dev/reference/providers) · [All commands](https://briglia.dev/reference/commands) · [Ubuntu Touch app](https://briglia.dev/ubuntu-touch)
 
 ### From source

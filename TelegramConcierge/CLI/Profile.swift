@@ -250,6 +250,7 @@ enum MachinePaths {
 /// A held, non-blocking or bounded-wait `flock` on a file (FD_CLOEXEC, never
 /// unlinked while held). Released on `release()` or deinit.
 final class ProfileFileLock {
+    var verifyName: () -> Bool = { true }
     private(set) var fd: Int32
     let path: String
 

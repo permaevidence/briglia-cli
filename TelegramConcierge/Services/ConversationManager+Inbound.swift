@@ -270,9 +270,15 @@ extension ConversationManager {
                     // conversation and save it over the restored files.
                     // Channel messages stay queued server-side and are picked
                     // up on the first tick after the restore completes.
-                    // Parked for an update (§6.4): same top-of-loop idle, so a
-                    // pause never splits a fetched batch.
-                    if isRestoringMind || admissionPaused {
+                    if admissionPaused && !isRestoringMind {
+                        if isTelegramConfigured && stalledConfirmUpdateId == nil && !HostQuit.shared.accepted {
+                            let batch = try await telegramService.getUpdates()
+                            try await retainDuringUpgrade(batch)
+                        }
+                        try? await Task.sleep(nanoseconds: 200_000_000)
+                        continue
+                    }
+                    if isRestoringMind {
                         try? await Task.sleep(nanoseconds: 200_000_000)
                         continue
                     }
@@ -280,7 +286,8 @@ extension ConversationManager {
                     // Settings waits for a tick already suspended in a channel
                     // fetch to finish before it can change runtime credentials.
                     browserSettingsPollIngress += 1
-                    defer { browserSettingsPollIngress -= 1 }
+                    upgradePollingProducers = true
+                    defer { browserSettingsPollIngress -= 1; upgradePollingProducers = false }
 
                     // Phone polish §1.3: in setup mode, a look for settings
                     // made ready outside a writer (debounced); the producers
@@ -371,7 +378,20 @@ extension ConversationManager {
                             // land. A crash while stalled re-delivers.
                             await retryDurabilityStall(stalledId)
                         } else {
-                        let polled = try await telegramService.getUpdates()
+                        upgradePollingProducers = false
+                        let polled: [TelegramBotService.PolledUpdate]
+                        let replay = await telegramService.retainedHead()
+                        if let replay {
+                            if admissionPaused { continue }
+                            polled = [.init(updateId: replay.updateId, update: replay)]
+                        } else {
+                            polled = try await telegramService.getUpdates()
+                            if admissionPaused {
+                                try await retainDuringUpgrade(polled)
+                                continue
+                            }
+                        }
+                        upgradePollingProducers = true
 
                         // Confirm PER UPDATE, not per batch: each update is
                         // acknowledged (and the offset persisted) only after
@@ -390,7 +410,11 @@ extension ConversationManager {
                         // memory; the stall id follows to the batch's end so
                         // the eventual confirm covers them all.)
                         var confirmBlocked = false
-                        for item in polled {
+                        for (index, item) in polled.enumerated() {
+                            if admissionPaused, !confirmBlocked, replay == nil {
+                                try await retainDuringUpgrade(Array(polled[index...]))
+                                break
+                            }
                             inboundDurabilityFailure = false
                             if let update = item.update {
                                 processingTelegramUpdateId = item.updateId
@@ -398,7 +422,10 @@ extension ConversationManager {
                                 // link the answers to this update go to
                                 // Telegram while it is handled; without one
                                 // this is the call it always was.)
+                                let work = !Self.upgradeExempt(update.message?.text ?? "")
+                                if work { upgradeIngress += 1 }
                                 await processPolledUpdate(update)
+                                if work { upgradeIngress -= 1 }
                                 processingTelegramUpdateId = nil
                             }
                             if !persistPendingInboundBuffers() {
@@ -430,6 +457,7 @@ extension ConversationManager {
                     lastLoggedPollError = nil
                     await flushParkedOutbound()
 
+                    upgradePollingProducers = false
                     // Poll every 1 second
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
                 } catch {

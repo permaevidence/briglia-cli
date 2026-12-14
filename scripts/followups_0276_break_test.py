@@ -45,8 +45,8 @@ PACKS2 = ["__packs-selftest", "--only", "toolchain status on a platform without 
 # (id label, failing check prefix, [(file, old, new), ...], selftest args, platform or None)
 BREAKS = [
     ("F1 /upgrade refuses at once again while the startup recovery ends", "BK1a", [(S + "ConversationManager+ControlCommands.swift",
-        "            return\n        }\n        guard await awaitStartupArchiveRecovery() else { return }\n        guard activeRunId == nil, activeProcessingTask == nil else {\n            try? await sendText(\"⏳ A turn is running — send /upgrade again",
-        "            return\n        }\n        guard activeRunId == nil, activeProcessingTask == nil else {\n            try? await sendText(\"⏳ A turn is running — send /upgrade again")], ARCHIVE, None),
+        "        guard await awaitStartupArchiveRecovery() else { return }\n        guard activeRunId == nil, activeProcessingTask == nil else {\n            try? await sendText(\"⏳ A turn is running — send /upgrade again",
+        "        guard activeRunId == nil, activeProcessingTask == nil else {\n            try? await sendText(\"⏳ A turn is running — send /upgrade again")], ARCHIVE, None),
     ("F2 /restart refuses at once again while the startup recovery ends", "BK1a", [(S + "ConversationManager+ControlCommands.swift",
         "    private func handleRestartCommand() async {\n        guard await awaitStartupArchiveRecovery() else { return }\n",
         "    private func handleRestartCommand() async {\n")], ARCHIVE, None),

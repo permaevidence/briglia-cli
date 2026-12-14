@@ -67,13 +67,13 @@ extension ConversationManager {
     // MARK: Coordinated /upgrade as its own task (S2-12)
 
     var coordinatedUpgradeLine: String? {
-        guard upgradeCoordinatorTask != nil else { return nil }
+        guard ordinaryUpgradeRunning else { return nil }
         let waiting = upgradeWaitingFor.isEmpty ? "" : " Waiting for \(upgradeWaitingFor.joined(separator: ", "))."
         return "An update is already in progress.\(waiting) Send /upgrade cancel to stop waiting."
     }
 
     func cancelCoordinatedUpgrade() -> String? {
-        guard upgradeCoordinatorTask != nil else { return nil }
+        guard ordinaryUpgradeRunning else { return nil }
         return upgradeCancelFlag.set() ? "The update that was running was cancelled."
             : "Briglia couldn't confirm the running update was cancelled. Check /upgrade status."
     }

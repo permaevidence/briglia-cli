@@ -141,7 +141,10 @@ enum UpgradeService {
     /// where its filesystem has no flock: no writer can lock there, and the
     /// placement goes ahead unlocked, as before. Throws when another writer
     /// holds the lock past `timeout`, or the lock file cannot be opened.
+    nonisolated(unsafe) static var noPlacementLockForTesting = false
+
     static func placementLock(in dir: URL, timeout: TimeInterval = placementLockWait) throws -> InstallPlacementLock? {
+        if adaCLIVersion.hasSuffix("-dev"), noPlacementLockForTesting { return nil }
         do {
             guard let lock = try InstallPlacementLock.acquire(in: dir, timeout: timeout) else {
                 throw UpgradeError(message: placementBusyMessage(dir))
@@ -178,6 +181,7 @@ enum UpgradeService {
             return .failed(error.localizedDescription)
         }
         onManifest(manifest)
+        if let refusal = hostRefusal(manifest) { return .failed(refusal) }
         // Anti-rollback floor for THIS trust domain only (channel + pinned
         // artifact location): a staging or mock channel's sequence is never
         // production's floor, and vice versa.
@@ -331,6 +335,7 @@ enum UpgradeService {
     static func downloadAndInstall(
         _ update: Update,
         allowSudo: Bool,
+        publication: () throws -> Void = {},
         proceed: () throws -> Void = {},
         progress: (String) -> Void
     ) async throws {
@@ -339,6 +344,7 @@ enum UpgradeService {
             // what follows it, for the swap.)
             try await override(update)
             try proceed()
+            try publication()
             if let hook = swapStartedForTesting { await hook() }
             swapsForTesting += 1
             return
@@ -384,7 +390,7 @@ enum UpgradeService {
 
         try installVerified(newBinary: newBinary, newBundle: newBundle, executable: executableURL,
                             installedBundle: installDir.appendingPathComponent(bundleName),
-                            allowSudo: allowSudo, proceed: proceed, progress: progress)
+                            allowSudo: allowSudo, proceed: proceed, publication: publication, progress: progress)
     }
 
     /// The tail of `downloadAndInstall`, after the download and its
@@ -394,13 +400,13 @@ enum UpgradeService {
     /// installation (stage S8, Codex round 3 note); its behaviour is the
     /// previous inline code's.
     static func installVerified(newBinary: URL, newBundle: URL, executable: URL, installedBundle: URL,
-                                allowSudo: Bool, proceed: () throws -> Void, progress: (String) -> Void) throws {
+                                allowSudo: Bool, proceed: () throws -> Void, publication: () throws -> Void = {}, progress: (String) -> Void) throws {
         let dir = executable.deletingLastPathComponent()
         try proceed()
         progress("Installing to \(dir.path)…")
         if FileManager.default.isWritableFile(atPath: dir.path) {
             try atomicSwap(newBinary: newBinary, newBundle: newBundle,
-                           executable: executable, installedBundle: installedBundle, proceed: proceed)
+                           executable: executable, installedBundle: installedBundle, proceed: { try proceed(); try publication() })
         } else if allowSudo {
             progress("(\(dir.path) is not writable — sudo may ask for your password)")
             try sudoSwap(newBinary: newBinary, newBundle: newBundle,
@@ -598,16 +604,18 @@ enum UpgradeService {
         // on, written only when a phone link exists: absent otherwise, and
         // the marker's bytes are then what they always were.
         var channel: ChannelAddress?
+        var intentID: String?
     }
 
     struct RestartInfo {
         let version: String; let kind: RestartKind; let barrierId: String?; let oldLease: String?
         var channel: ChannelAddress? = nil
+        var intentID: String?
     }
 
     static func writeRestartMarker(version: String, kind: RestartKind = .upgrade,
-                                   barrierId: String? = nil, oldLease: String? = nil, channel: ChannelAddress? = nil) {
-        let marker = RestartMarker(version: version, at: Date(), kind: kind, barrierId: barrierId, oldLease: oldLease, channel: channel)
+                                   barrierId: String? = nil, oldLease: String? = nil, channel: ChannelAddress? = nil, intentID: String? = nil) {
+        let marker = RestartMarker(version: version, at: Date(), kind: kind, barrierId: barrierId, oldLease: oldLease, channel: channel, intentID: intentID)
         if let data = try? JSONEncoder().encode(marker) {
             try? PrivateStorage.writeAtomically(data, to: restartMarkerURL)
         }
@@ -629,7 +637,7 @@ enum UpgradeService {
         guard let marker = try? JSONDecoder().decode(RestartMarker.self, from: data),
               Date().timeIntervalSince(marker.at) < 15 * 60 else { return nil }
         return RestartInfo(version: marker.version, kind: marker.kind ?? .upgrade,
-                           barrierId: marker.barrierId, oldLease: marker.oldLease, channel: marker.channel)
+                           barrierId: marker.barrierId, oldLease: marker.oldLease, channel: marker.channel, intentID: marker.intentID)
     }
 
     /// Replace this process with the (just-swapped) installed binary, keeping

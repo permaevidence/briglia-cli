@@ -186,7 +186,6 @@ final class TerminalSession {
         // The settings owner (KEYLESS_WEB_AND_LIVE_MENU plan B.5): crash
         // recovery of interrupted settings commits before ordinary work.
         manager.startSettingsOwner()
-        if let lease { manager.activateUpgradeWorker(lease) }
         await manager.startPolling()
         if let error = manager.error {
             print("✖ \(error)")
@@ -215,6 +214,7 @@ final class TerminalSession {
         }
         // The upgrade barrier's monitor (only while coordination is active).
         manager.startUpgradeMonitor()
+        if let lease { manager.activateUpgradeWorker(lease) }
 
         // Post-exec restart (/upgrade or /restart re-execs in place): close
         // the loop the old process opened with "I'll confirm when I'm back."
@@ -225,6 +225,7 @@ final class TerminalSession {
             }
             switch marker.kind {
             case .upgrade:
+                guard marker.intentID == nil else { break }
                 print("✔ Update \(marker.version) installed — Briglia restarted.")
                 await manager.announceUpgradeCompletion(version: marker.version, channel: marker.channel)
             case .restart:
@@ -506,8 +507,30 @@ final class TerminalSession {
         for await line in Self.stdinLines() {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.isEmpty { prompt(); continue }
+            if await dispatchUpgrade(trimmed) { continue }
             if await handleCommand(trimmed) { break }
         }
+    }
+
+    // Captured replies remain attached to their own command. Keep reading
+    // this same stdin while the update waits for the coordinator.
+    func inputForTesting(_ line: String, on owner: ConversationManager) async {
+        guard adaCLIVersion.hasSuffix("-dev") else { return }
+        manager = owner
+        if !(await dispatchUpgrade(line)) { _ = await handleCommand(line) }
+    }
+
+    func dispatchUpgrade(_ line: String) async -> Bool {
+        guard line.lowercased() == "/upgrade" else { return false }
+        // Give the handler its first main-actor turn before consuming a
+        // second line, even when both were already buffered on stdin.
+        await withCheckedContinuation { (started: CheckedContinuation<Void, Never>) in
+            Task { @MainActor in
+                started.resume()
+                _ = await self.handleCommand(line)
+            }
+        }
+        return true
     }
 
     /// Returns true when the loop should end (user quit / stdin closed).
@@ -542,6 +565,7 @@ final class TerminalSession {
         case line == "/status":
             let state = manager.isTurnActive ? "working" : (manager.isPolling ? "idle, listening" : "stopped")
             print("  status: \(state) — \(manager.statusMessage)")
+            if let progress = manager.coordinatedUpgradeLine { print("  " + progress) }
             if let line = manager.activeUpgradeLine { print("  " + line) }
             if let activity = manager.turnActivity, case .tools(let names) = activity.kind {
                 let seconds = Int(Date().timeIntervalSince(activity.startedAt))

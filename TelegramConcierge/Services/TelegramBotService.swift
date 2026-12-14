@@ -47,7 +47,9 @@ actor TelegramBotService {
     /// to the next process — exactly the intended at-least-once behavior.
     private var fetchedThroughId: Int = 0
 
+    private var retained: [TelegramUpdate] = []
     private struct OffsetState: Codable {
+        var retained: [TelegramUpdate]? = nil
         let lastUpdateId: Int
         let lastUpdateAt: Date?
         /// Fingerprint of the bot token the offsets belong to — a different
@@ -83,17 +85,43 @@ actor TelegramBotService {
             print("[TelegramBotService] Stored offset state belongs to a different bot token — starting fresh")
             return
         }
+        retained = state.retained ?? []
         lastUpdateId = state.lastUpdateId
         lastUpdateAt = state.lastUpdateAt
     }
 
     /// Persist the current offset state to disk.
     func persistOffsetNow() {
-        let state = OffsetState(lastUpdateId: lastUpdateId, lastUpdateAt: lastUpdateAt,
+        loadOffsetStateIfNeeded()
+        let state = OffsetState(retained: retained.isEmpty ? nil : retained, lastUpdateId: lastUpdateId, lastUpdateAt: lastUpdateAt,
                                 tokenHash: currentTokenHash)
         if let data = try? JSONEncoder().encode(state) {
             try? PrivateStorage.writeAtomically(data, to: offsetStateURL)
         }
+    }
+
+    /// One durable replacement covers both the paused backlog and its
+    /// confirmed cursor. Failure leaves the previous offset on the wire.
+    func retainPaused(_ updates: [TelegramUpdate], through id: Int) throws {
+        loadOffsetStateIfNeeded()
+        let next = retained + updates
+        let now = Date()
+        let state = OffsetState(retained: next.isEmpty ? nil : next, lastUpdateId: id,
+                                lastUpdateAt: now, tokenHash: currentTokenHash)
+        do {
+            try PrivateStorage.writeAtomically(try JSONEncoder().encode(state), to: offsetStateURL)
+        } catch {
+            fetchedThroughId = lastUpdateId
+            throw error
+        }
+        lastUpdateId = id
+        lastUpdateAt = now
+        retained = next
+    }
+
+    func retainedHead() -> TelegramUpdate? {
+        loadOffsetStateIfNeeded()
+        return retained.first
     }
 
     /// A managed bot's token rotation (MULTI_ASSISTANT_PLAN §28.6 S4-P4,
@@ -114,7 +142,9 @@ actor TelegramBotService {
     }
 
     nonisolated static func writeOffsetState(forToken token: String, lastUpdateId: Int, lastUpdateAt: Date?) throws {
-        let state = OffsetState(lastUpdateId: max(lastUpdateId, 0), lastUpdateAt: lastUpdateAt, tokenHash: tokenFingerprint(token))
+        let prior = try? Data(contentsOf: StoragePaths.dataRoot.appendingPathComponent("telegram_offset.json"))
+        let kept = prior.flatMap { try? JSONDecoder().decode(OffsetState.self, from: $0) }?.retained
+        let state = OffsetState(retained: kept, lastUpdateId: max(lastUpdateId, 0), lastUpdateAt: lastUpdateAt, tokenHash: tokenFingerprint(token))
         try PrivateStorage.writeAtomically(try JSONEncoder().encode(state),
                                            to: StoragePaths.dataRoot.appendingPathComponent("telegram_offset.json"))
     }
@@ -134,6 +164,12 @@ actor TelegramBotService {
     /// at-least-once, the survivable direction. Updates after N in the same
     /// batch were never confirmed, so Telegram re-serves them too.
     func confirmProcessed(updateId: Int) {
+        loadOffsetStateIfNeeded()
+        if retained.first?.updateId == updateId {
+            retained.removeFirst()
+            persistOffsetNow()
+            return
+        }
         lastUpdateId = updateId
         lastUpdateAt = Date()
         persistOffsetNow()
@@ -152,6 +188,7 @@ actor TelegramBotService {
     /// responsible for having already advanced the NEW bot's server-side
     /// offset past its pre-switch messages (the discovery poll does).
     func adoptNewBot(token: String) {
+        retained.removeAll()
         botToken = token
         lastUpdateId = 0
         fetchedThroughId = 0
@@ -267,7 +304,7 @@ actor TelegramBotService {
 
         var urlComponents = URLComponents(string: "\(baseURL)\(botToken)/getUpdates")!
         urlComponents.queryItems = [
-            URLQueryItem(name: "offset", value: String(max(lastUpdateId, fetchedThroughId) + 1)),
+            URLQueryItem(name: "offset", value: String(lastUpdateId + 1)),
             URLQueryItem(name: "timeout", value: "0"),  // Instant return for 1-second polling
             // callback_query: inline-keyboard taps for the /provider, /model and
             // /effort menus (TelegramCommandMenu). Everything else stays out.
@@ -494,6 +531,13 @@ actor TelegramBotService {
     /// that nothing was sent) and this path has no retry loop of its own.
     /// The generation check happens at credential capture like
     /// `sendNoticeText`.
+    func sendUpgradeNotice(_ text: String, bot: Int64, chat: Int64) async -> OneAttemptOutcome {
+        let generation = NoticeChannelGenerations.current(.telegram)
+        guard botToken.hasPrefix("\(bot):"), UpgradeAuthority.telegram(bot: bot, chat: chat).validity() == .valid
+        else { return .credentialsChanged }
+        return await sendNoticeOnce(chatId: String(chat), text: text, expectedGeneration: generation)
+    }
+
     func sendNoticeOnce(chatId: String, text: String, expectedGeneration: UInt64) async -> OneAttemptOutcome {
         guard NoticeChannelGenerations.current(.telegram) == expectedGeneration else { return .credentialsChanged }
         guard let numericId = Int(chatId) else { return .refused(retryAfterSeconds: nil, reason: "invalid chat id") }

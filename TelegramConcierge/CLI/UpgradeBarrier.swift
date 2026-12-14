@@ -64,6 +64,9 @@ enum UpgradeBarrier {
         var notRestarted: [String]? = nil
         /// When `notRestarted` was recorded.
         var closedAt: Date? = nil
+        var executable: String?
+        var intentID: String?
+        var rolledBack: Identity?
 
         /// A barrier that still holds admission (or blocks sessions).
         var isActive: Bool { state == .open || state == .committed || state == .stuck }
@@ -102,6 +105,9 @@ enum UpgradeBarrier {
         var stagedBinary: String
         var stagedBundle: String
         var bundleExisted: Bool
+        var stagedDevice: UInt64?
+        var stagedInode: UInt64?
+        var intentID: String?
     }
 
     struct Installed: Codable, Equatable {
@@ -130,21 +136,25 @@ enum UpgradeBarrier {
     enum ReadResult<T> { case absent, value(T), malformed(String) }
 
     static func readFile<T: Decodable>(_ url: URL, as type: T.Type) -> ReadResult<T> {
-        var st = stat()
-        if lstat(url.path, &st) != 0 {
-            return errno == ENOENT ? .absent : .malformed("cannot stat \(url.lastPathComponent): \(String(cString: strerror(errno)))")
-        }
-        guard (st.st_mode & S_IFMT) == S_IFREG, st.st_size <= 1024 * 1024 else {
-            return .malformed("\(url.lastPathComponent) is not a regular file or is too large")
-        }
-        guard let data = try? Data(contentsOf: url) else { return .malformed("cannot read \(url.lastPathComponent)") }
+        let data: Data
+        do {
+            let dir = try UpgradeFiles.folder(url.deletingLastPathComponent(), create: false)
+            switch dir.read(url.lastPathComponent) {
+            case .absent: return .absent
+            case .value(let bytes): data = bytes
+            case .notKnown: throw UpgradeRefusal.unreadable
+            }
+            guard dir.stillNamed() else { throw UpgradeRefusal.unreadable }
+        } catch UpgradeFiles.Missing.directory { return .absent }
+        catch { return .malformed("cannot read \(url.lastPathComponent)") }
         guard let value = try? decoder().decode(T.self, from: data) else { return .malformed("\(url.lastPathComponent) is malformed") }
         return .value(value)
     }
 
     static func writeFile<T: Encodable>(_ value: T, to url: URL) throws {
-        try PrivateStorage.ensureDirectory(url.deletingLastPathComponent(), mode: 0o700)
-        _ = try PrivateStorage.writeAtomically(try encoder().encode(value), to: url, mode: 0o600)
+        let dir = try UpgradeFiles.folder(url.deletingLastPathComponent(), create: true)
+        try dir.replace(url.lastPathComponent, with: encoder().encode(value))
+        guard dir.stillNamed() else { throw UpgradeRefusal.unreadable }
     }
 
     /// The current barrier; a malformed file reads as a stuck barrier (fail
@@ -163,17 +173,26 @@ enum UpgradeBarrier {
     static func writeBarrier(_ record: Record, _ paths: Paths = .live) throws { try writeFile(record, to: paths.barrier) }
 
     static func readAck(_ uuid: String, _ paths: Paths = .live) -> Ack? {
+        guard !uuid.contains("/") else { return nil }
         if case .value(let a) = readFile(paths.ack(uuid), as: Ack.self) { return a }
         return nil
     }
 
     static func writeAck(_ ack: Ack, lease: String, _ paths: Paths = .live) {
+        guard !lease.contains("/") else { return }
         try? writeFile(ack, to: paths.ack(lease))
     }
 
     static func clearAcks(_ paths: Paths = .live) {
-        guard let names = try? FileManager.default.contentsOfDirectory(atPath: paths.ackDir.path) else { return }
-        for n in names { unlink(paths.ackDir.appendingPathComponent(n).path) }
+        guard let dir = try? UpgradeFiles.folder(paths.ackDir, create: false),
+              let entries = fdopendir(dup(dir.descriptor)) else { return }
+        defer { closedir(entries) }
+        while let entry = readdir(entries) {
+            let name = withUnsafePointer(to: entry.pointee.d_name) {
+                $0.withMemoryRebound(to: CChar.self, capacity: MemoryLayout.size(ofValue: entry.pointee.d_name)) { String(cString: $0) }
+            }
+            if name.hasSuffix(".json") { try? dir.remove(name) }
+        }
     }
 
     static func journal(_ paths: Paths = .live) -> ReadResult<Journal> { readFile(paths.journal, as: Journal.self) }
@@ -186,7 +205,9 @@ enum UpgradeBarrier {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
         var hasher = SHA256()
-        while let chunk = try? handle.read(upToCount: 1 << 20), !chunk.isEmpty { hasher.update(data: chunk) }
+        do {
+            while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty { hasher.update(data: chunk) }
+        } catch { return nil }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
@@ -283,17 +304,28 @@ enum UpgradeBarrier {
     /// instead of continuing on the old image. Returns only when no re-exec is
     /// needed.
     static func reexecIfOlder(_ paths: Paths = .live, runningSequence: Int = ReleaseSequence.compiled,
+                              executable: URL = UpgradeService.executableURL,
                               exec: (String, [String]) -> Void = { path, args in
                                   var argv: [UnsafeMutablePointer<CChar>?] = args.map { strdup($0) }
                                   argv.append(nil)
                                   fflush(stdout); fflush(stderr)
                                   execv(path, argv)
                               }) {
-        // Cheap first: only a record claiming a newer sequence is worth
-        // hashing the installed pair for.
-        guard case .value(let raw) = readFile(paths.installed, as: Installed.self), raw.sequence > runningSequence,
-              let rec = validatedInstalled(paths, executable: URL(fileURLWithPath: raw.executable)),
-              rec.sequence > runningSequence else { return }
+        let rec: Installed
+        if let barrier = current(paths), let old = barrier.rolledBack,
+           let path = barrier.executable, path == executable.path,
+           identity(binary: executable, bundle: executable.deletingLastPathComponent().appendingPathComponent(BundleCheck.bundleName)) == old {
+            guard let disk = releaseIdentity(of: URL(fileURLWithPath: path)) else { MemberEntry.fail(stuckMessage, code: 75) }
+            guard disk.sequence != runningSequence || disk.version != adaCLIVersion else { return }
+            rec = Installed(version: disk.version, sequence: disk.sequence, executable: path,
+                            binarySHA256: old.binarySHA256, bundleHash: old.bundleHash)
+        } else {
+            guard case .value(let raw) = readFile(paths.installed, as: Installed.self), raw.sequence > runningSequence,
+                  CoordinationMode.active || raw.executable == executable.path,
+                  let installed = validatedInstalled(paths, executable: URL(fileURLWithPath: raw.executable)),
+                  installed.sequence > runningSequence else { return }
+            rec = installed
+        }
         if ProcessInfo.processInfo.environment[reexecGuardKey] == "\(rec.binarySHA256):\(rec.sequence)" {
             // Already re-executed once for this installed identity and still
             // older: the installed record does not match the binary. Refuse.
@@ -341,6 +373,7 @@ enum UpgradeBarrier {
 
     // MARK: Messages (EN/IT)
 
+    static let repairMessage = "If the executable is missing, rerun the Briglia installer, then run briglia upgrade --recover --accept-reinstall."
     static let updatingMessage = "Briglia is updating; try again in a minute. / Briglia si sta aggiornando; riprova tra un minuto."
     static let stuckMessage = "Briglia's update could not be completed or undone automatically; run `briglia upgrade --recover`. / L'aggiornamento di Briglia non si è potuto completare né annullare da solo; esegui `briglia upgrade --recover`."
 }

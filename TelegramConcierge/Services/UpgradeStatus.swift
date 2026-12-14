@@ -26,7 +26,7 @@ struct UpgradeStatus {
         }
         var out: [String: Any] = [
             "id": record.id, "steps": steps, "outcome": record.outcome.map { $0 as Any } ?? NSNull(),
-            "waiting_for": record.active && !record.pending ? "free" as Any : NSNull()
+            "waiting_for": record.steps.first?.state == .waiting ? "free" as Any : NSNull()
         ]
         if !compact {
             out["aliases"] = record.aliases
@@ -90,7 +90,7 @@ struct UpgradeStatus {
             out["settled"] = intent(last, compact: true)
         }
         out["can_update"] = out["upgrade_token"] is String && active == nil && observation.selection.cli != nil
-        out["can_cancel"] = available && active != nil
+        out["can_cancel"] = available && active != nil && active?.decided == false
         guard let data = try? JSONSerialization.data(withJSONObject: out, options: [.sortedKeys]) else { return nil }
         return try? LinkJSON.parse(bytes: Array(data), maximumBytes: 768)
     }

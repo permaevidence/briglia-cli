@@ -682,8 +682,13 @@ extension ProfileHarness {
         try? FileManager.default.removeItem(at: settings.paths.barrier)
         var s2 = settings
         s2.cancelRequested = { true }
+        let beforeReadiness = TransportFlag()
+        s2.ready = { beforeReadiness.turnOff(); return true }
         let early = wait { await UpgradeCoordinator.run(staged: staged, settings: s2, holding: lock) }
-        if case .cancelled(let why) = early { check("S3-6: a cancel already raised wins over 'everyone ready' (nothing installed)", why.contains("cancelled by the user")) }
+        if case .cancelled(let why) = early {
+            check("S3-6: a cancel already raised wins over 'everyone ready' before placement",
+                  beforeReadiness.isOn && why.contains("cancelled by the user"))
+        }
         else { check("S3-6: a cancel already raised wins over 'everyone ready'", false, "\(early)") }
         // A cancel (a phone's authority ending counts) raised while the swap
         // waits for the shared placement lock is honoured once it is held:

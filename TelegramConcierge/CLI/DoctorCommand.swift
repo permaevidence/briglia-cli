@@ -17,7 +17,7 @@ struct Doctor: AsyncParsableCommand {
     /// registry, member leases) and no bundle resource, so it can always
     /// report a stuck update.
     static func readOnlyReport(paths: UpgradeBarrier.Paths = .live, registryPaths: AssistantRegistry.Paths = .live) -> [String] {
-        var lines = ["Assistants and updates (read-only)"]
+        var lines = ["Assistants and updates (read-only)", UpgradeBarrier.repairMessage]
         if let b = UpgradeBarrier.current(paths) {
             lines.append("  · update barrier: \(b.state.rawValue) (target \(b.targetVersion), id \(b.id.prefix(8)))\(b.reason.map { " — \($0)" } ?? "")")
             if b.state == .stuck { lines.append("  ✖ " + UpgradeBarrier.stuckMessage) }
@@ -117,6 +117,7 @@ struct Doctor: AsyncParsableCommand {
             }
         }
         func note(_ label: String) { print("  · \(label)") }
+        note(UpgradeBarrier.repairMessage)
 
         // Identity migration (read-only: doctor reports and points at the
         // recovery command, never mutates — rename plan §4.3).

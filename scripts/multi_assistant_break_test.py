@@ -84,8 +84,8 @@ BREAKS = [
      '        guard !admissionPaused, !isRestoringMind,',
      '        guard !isRestoringMind,'),
     ('M22 parked state admits terminal/app commands', 'upgrade', T + 'Services/ConversationManager+ControlCommands.swift',
-     '        if admissionPaused, text.hasPrefix("/"), token != "/status", !(token == "/upgrade" && upgradeCoordinatorTask != nil) {',
-     '        if false, admissionPaused, text.hasPrefix("/"), token != "/status", !(token == "/upgrade" && upgradeCoordinatorTask != nil) {'),
+     '        if admissionPaused, isCommand, !Self.pausedControl(text) {',
+     '        if false, admissionPaused, isCommand, !Self.pausedControl(text) {'),
     ('M23 old-image re-exec identifies the running image by its pathname (round-1 shape)', 'round2', T + 'CLI/UpgradeBarrier.swift',
      '        if ProcessInfo.processInfo.environment[reexecGuardKey] == ',
      '        if sha256(file: (Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])).resolvingSymlinksInPath()) == rec.binarySHA256 { return }\n        if ProcessInfo.processInfo.environment[reexecGuardKey] == '),
@@ -102,7 +102,7 @@ BREAKS = [
      '                recoverAtStartupIfOrphaned(barrier)\n',
      '                _ = barrier\n'),
     ('M28 a command already inside its handler does not count as busy', 'upgrade', T + 'Services/ConversationManager+UpgradeBarrier.swift',
-     '        if browserSettingsCommandIngress > (ownHandler ? 1 : 0) { return "a command" }',
+     '        if browserSettingsCommandIngress - (free ? upgradeQueryIngress : 0) > (ownHandler && !free ? 1 : 0) { return "a command" }',
      '        _ = ownHandler'),
     # Codex stage-2 round 2, F1–F4 (each restores the round-2 behaviour).
     ('M29 any live assistant lease certifies the instance owner (F1)', 'round3', T + 'CLI/MemberLease.swift',
@@ -196,7 +196,7 @@ BREAKS = [
     ('M63 the tripwire caps all peers at 2,000 files (S3-5)', 'stage3', T + 'Services/FileClaims.swift',
      '        return Snapshot(files: owned.map { ($0, stamp($0.path)) }, jobsBefore: jobs)',
      '        return Snapshot(files: owned.prefix(2000).map { ($0, stamp($0.path)) }, jobsBefore: jobs)'),
-    ('M64 a raised cancel is read only while someone is busy (S3-6)', 'stage3', [
+    ('M64 early cancellation lost before placement (S3-6, final decision covered by HB213)', 'stage3', [
         (T + 'CLI/UpgradeCoordinator.swift',
          '            // Checked before readiness is accepted (S3-6).\n            if settings.cancelRequested() {',
          '            // Checked before readiness is accepted (S3-6).\n            if !busy.isEmpty, settings.cancelRequested() {'),
@@ -321,8 +321,8 @@ BREAKS = [
      '        if droppedAfterReplacement { return }\n', ''),
     # Codex stage-3 round 13 (S3-R13-1): commands under the gate.
     ('M105 commands are not refused under the restore gate (S3-R13-1)', 'stage3e2e', T + 'Services/ConversationManager+ControlCommands.swift',
-     '        if isRestoringMind, text.hasPrefix("/"), !Self.commandsDuringMemoryReplacement.contains(token),',
-     '        if false, text.hasPrefix("/"), !Self.commandsDuringMemoryReplacement.contains(token),'),
+     '        if isRestoringMind, isCommand, !Self.commandsDuringMemoryReplacement.contains(token),',
+     '        if false, isCommand, !Self.commandsDuringMemoryReplacement.contains(token),'),
     ('M106 the busy check does not wait for a command admitted before the gate (S3-R13-1)', 'stage3e2e', T + 'Services/ConversationManager+Persistence.swift',
      ' || browserSettingsAppIngress > 0 || browserSettingsCommandIngress > ownCommand\n', ' || browserSettingsAppIngress > 0\n'),
     ('M107 the wipe waits for its own command handler (S3-R13-1)', 'stage3e2e', T + 'Services/ConversationManager+Persistence.swift',

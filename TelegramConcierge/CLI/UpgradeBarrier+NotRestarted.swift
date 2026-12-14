@@ -75,7 +75,7 @@ extension UpgradeBarrier {
     /// later start cannot repeat the notice).
     static func resolveOwnMissedRestart(profile: String, restartedFromBarrier: String?, paths: Paths = .live) -> Record? {
         guard let peek = current(paths), peek.state == .closed, peek.notRestarted?.contains(profile) == true else { return nil }
-        guard case .acquired(let lock) = ProfileFileLock.take(paths.lock, waitSeconds: 2) else { return nil }
+        guard case .acquired(let lock) = UpgradeFiles.take(paths.lock, waitSeconds: 2) else { return nil }
         defer { lock.release() }
         guard var barrier = current(paths), barrier.id == peek.id, barrier.state == .closed,
               var list = barrier.notRestarted, list.contains(profile) else { return nil }

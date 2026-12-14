@@ -89,6 +89,7 @@ struct AdaCLI: AsyncParsableCommand {
         }
         // Member lease and entry protocol (MULTI_ASSISTANT_PLAN §4.4): before
         // ArgumentParser, before any command touches profile state.
+        _ = UpgradeWork.shared
         MemberEntry.enter(arguments: arguments)
         await main(arguments)
     }

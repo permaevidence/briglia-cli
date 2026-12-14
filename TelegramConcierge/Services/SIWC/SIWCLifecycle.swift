@@ -47,9 +47,9 @@ final class SIWCActivity: @unchecked Sendable {
     static let shared = SIWCActivity()
 
     private let lock = NSLock()
-    private var attempts: [String: (attempt: SIWCAttempt, signIn: SIWCSignIn)] = [:]
-    private var settles = 0
-    private var revokes = 0
+    private var attempts: [String: (attempt: SIWCAttempt, signIn: SIWCSignIn)] = [:] { didSet { UpgradeWork.shared.changed() } }
+    private var settles = 0 { didSet { UpgradeWork.shared.changed() } }
+    private var revokes = 0 { didSet { UpgradeWork.shared.changed() } }
 
     func register(_ attempt: SIWCAttempt, signIn: SIWCSignIn) {
         lock.lock(); attempts[attempt.id] = (attempt, signIn); lock.unlock()

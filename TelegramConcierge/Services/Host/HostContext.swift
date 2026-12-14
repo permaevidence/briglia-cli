@@ -229,6 +229,7 @@ final class HostDir {
     // Nested state directories can also require the opened directory and
     // every ancestor to retain their names through the final entry check.
     let stillNamed: () -> Bool
+    var requireSingleLink = false
     init(descriptor: Int32, stillNamed: @escaping () -> Bool = { true }) {
         self.descriptor = descriptor
         self.stillNamed = stillNamed
@@ -342,7 +343,7 @@ final class HostDir {
         if fd < 0 { return (errno == ENOENT ? .absent : .notKnown, nil) }
         defer { close(fd) }
         var info = stat()
-        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size <= 1 << 20 else { return (.notKnown, nil) }
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, !requireSingleLink || info.st_nlink == 1, info.st_size <= 1 << 20 else { return (.notKnown, nil) }
         var data = Data()
         var buffer = [UInt8](repeating: 0, count: 16_384)
         while true {
@@ -363,7 +364,7 @@ final class HostDir {
             if errno == ENOENT { return }
             throw Refused("host/\(name) cannot be examined (\(String(cString: strerror(errno)))); left alone")
         }
-        guard info.st_mode & S_IFMT == S_IFREG else { throw Refused("host/\(name) is not a plain file (a link, or another kind of entry); left alone") }
+        guard info.st_mode & S_IFMT == S_IFREG, !requireSingleLink || info.st_nlink == 1 else { throw Refused("host/\(name) is not a plain file (a link, or another kind of entry); left alone") }
     }
 
     /// Replaces `name` with `data`: a new owner-only file in this folder,
@@ -478,7 +479,7 @@ final class HostDir {
 
     /// Status reads only open an existing lock. A busy writer is distinct
     /// from a missing, linked or otherwise unusable file.
-    func lockOutcome(_ name: String, waitSeconds: Double, create: Bool) -> ProfileFileLock.Outcome {
+    func lockOutcome(_ name: String, waitSeconds: Double, create: Bool, shared: Bool = false) -> ProfileFileLock.Outcome {
         var fd: Int32 = create ? createLock(name) : -1
         if !create || (fd < 0 && errno == EEXIST) {
             fd = openat(descriptor, name, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
@@ -491,7 +492,7 @@ final class HostDir {
         }
         let deadline = ProcessInfo.processInfo.systemUptime + waitSeconds
         while true {
-            if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+            if flock(fd, (shared ? LOCK_SH : LOCK_EX) | LOCK_NB) == 0 {
                 return .acquired(ProfileFileLock.adopting(fd, path: HostFiles.directory.appendingPathComponent(name).path))
             }
             guard errno == EWOULDBLOCK || errno == EINTR else { close(fd); return .failed("cannot take lock") }

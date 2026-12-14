@@ -91,7 +91,9 @@ actor SubagentBackgroundRegistry {
     }
 
     private var nextId: Int = 1
-    private var running: [String: Handle] = [:]
+    private var running: [String: Handle] = [:] {
+        didSet { if oldValue.keys != running.keys { UpgradeWork.shared.changed() } }
+    }
     private var foreground: [String: ForegroundEntry] = [:]
     private var pendingCompletions: [Completion] = []
     private var tasks: [String: Task<Void, Never>] = [:]

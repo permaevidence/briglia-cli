@@ -190,15 +190,14 @@ extension ConversationManager {
         // never slip a command past the gates below.
         let isCommand = token.hasPrefix("/")
         // Parked for an update (§6.4, Codex stage-2 R2): terminal/app commands
-        // reach this without the poll loop; only read-only /status runs.
+        // reach this without the poll loop. Keep status and cancellation open.
         // A quit was accepted (host contract): this process is closing.
         // No command runs any more, and above all no in-place restart.
         if HostQuit.shared.accepted, isCommand, token != "/status" {
             try? await sendText(HostQuit.closingText)
             return true
         }
-        if admissionPaused, isCommand, token != "/status",
-           !(upgradeCoordinatorTask != nil && (token == "/upgrade" || token == "/stop")) {
+        if admissionPaused, isCommand, !Self.pausedControl(text) {
             try? await sendText(Self.updatingRefusal)
             return true
         }
@@ -284,8 +283,14 @@ extension ConversationManager {
             return true
         }
 
+        let exempt = Self.upgradeExempt(text)
+        if exempt { upgradeQueryIngress += 1 } else { upgradeIngress += 1 }
         browserSettingsCommandIngress += 1
-        defer { browserSettingsCommandIngress -= 1; kickSettingsApply() }
+        defer {
+            if exempt { upgradeQueryIngress -= 1 } else { upgradeIngress -= 1 }
+            browserSettingsCommandIngress -= 1
+            kickSettingsApply()
+        }
         switch token {
         case "/stop":
             let update = cancelUpdates(stopped: true)
@@ -1680,23 +1685,6 @@ extension ConversationManager {
         try? await sendText(text, to: formerlyTelegramNoticeAddress)
     }
 
-    /// XE/XR only. Exercise the original swap guards after a real durable
-    /// admission without teaching the waiting executor to install anything.
-    func driveWaitingUpgradeForTesting() async {
-        guard adaCLIVersion.hasSuffix("-dev"), UpgradeService.checkOverrideForTesting != nil,
-              UpgradeService.installOverrideForTesting != nil, UpgradeService.stageOverrideForTesting != nil,
-              UpgradeCoordinator.runOverrideForTesting != nil || !CoordinationMode.active,
-              UpgradeService.restartInterceptForTesting != nil,
-              let record = UpgradeIntentStore.live.read(now: upgradeClock()).value?.active,
-              record.steps.first?.state == .waiting, upgradeClock() >= record.created + 120,
-              let grant = record.grants.first(where: { $0.steps.contains(.cli) }),
-              grant.authority.validity() == .valid else { return }
-        let capture = CommandResponseCapture()
-        capture.validity = PhoneRequestValidity(upgradeGrantForTesting: grant.authority)
-        await Self.$commandCapture.withValue(capture) { await handleUpgradeCommand() }
-        capture.close()
-    }
-
     /// `/upgrade` — remote self-update: check the release CDN, swap the
     /// installed binary + bundle, and re-exec in place. Refused mid-turn (the
     /// restart would discard the run) and on sudo-owned install dirs (no one
@@ -1708,6 +1696,29 @@ extension ConversationManager {
             try? await sendText("Updates are installed for the whole computer from your default assistant — send /upgrade there.")
             return
         }
+        let lock: ProfileFileLock
+        switch UpgradeCoordinator.acquire() {
+        case .success(let l): lock = l
+        case .failure(let why): try? await sendText("✖ \(why)"); return
+        }
+        var transferred = false
+        defer { if !transferred { lock.release(); upgradeStarting = false } }
+        upgradeStarting = true
+        upgradeCancelFlag.reset()
+        upgradeWaitingFor = []
+        do {
+            guard try UpgradeCoordinator.ordinaryAdmission(now: upgradeClock()) else {
+                upgradeStarting = false
+                lock.release()
+                transferred = true
+                _ = await routeUpgrade("")
+                return
+            }
+        } catch {
+            try? await sendText("Update request refused (\(error)).")
+            return
+        }
+        if adaCLIVersion.hasSuffix("-dev") { await upgradeEventForTesting?("ordinary-starting") }
         guard await awaitStartupArchiveRecovery() else { return }
         guard activeRunId == nil, activeProcessingTask == nil else {
             try? await sendText("⏳ A turn is running — send /upgrade again when Briglia is idle (or /stop first).")
@@ -1723,15 +1734,54 @@ extension ConversationManager {
         // checked after every wait up to the last decision before the swap
         // (nil for the terminal, the app socket and Telegram: unchanged).
         let phoneValidity = Self.commandCapture?.validity
-        if CoordinationMode.active {
-            await handleUpgradeCoordinated(phoneValidity: phoneValidity)
+        let coordinated = CoordinationMode.active
+        guard stalledConfirmUpdateId == nil, !upgradeCancelFlag.value else {
+            try? await sendText("Update cancelled or deferred until storage recovers.")
             return
         }
-        // During a durability stall an earlier update in this very batch is
-        // processed but unconfirmed — the upgrade handler's own
-        // confirmProcessed(higher id) would implicitly confirm it, bypassing
-        // the stall, and the exec-restart's downloads need a working disk
-        // anyway. Refuse until writes recover.
+        let address = replyAddress
+        if coordinated {
+            try? await sendText("🔎 Checking for an update… (/status shows progress; /upgrade cancel stops it before anything is installed)")
+        }
+        transferred = true
+        // (Phone polish Part B, R6 sweep) the coordinator outlives the command
+        // and writes before its barrier rises: it holds the switch's admission
+        // for its whole run (the command holds one now).
+        let admitted = beginSwitchSensitive()
+        let task = Task { @MainActor [weak self] in
+            guard let self else { lock.release(); return }
+            defer { if admitted { self.endSwitchSensitive() } }
+            if self.upgradeCancelFlag.value {
+                try? await self.sendText("Update cancelled; nothing was installed.", to: address)
+            } else if coordinated {
+                await self.runCoordinatedUpgrade(holding: lock, address: address, phoneValidity: phoneValidity)
+            } else if let why = UpgradeCoordinator.settlePrevious(.init()) {
+                try? await self.sendText(why, to: address)
+            } else {
+                await self.standaloneUpgrade(phoneValidity: phoneValidity)
+            }
+            lock.release()
+            self.upgradeCoordinatorTask = nil
+            self.upgradeWaitingFor = []
+            self.upgradeCancelFlag.reset()
+        }
+        upgradeCoordinatorTask = task
+        upgradeStarting = false
+        // A terminal/app command collects its replies in a capture that closes
+        // when the handler returns, and those channels have no later route
+        // (Codex stage-3 S3-7): there the handler waits for the result, while
+        // Telegram and the poll loop return at once (S2-12). Other terminal
+        // commands keep being handled meanwhile (each is its own call).
+        if Self.commandCapture != nil {
+            upgradeHandlerAwaiting = true
+            await task.value
+            upgradeHandlerAwaiting = false
+        }
+    }
+
+    private func standaloneUpgrade(phoneValidity: PhoneRequestValidity?) async {
+        // A restart needs working storage. Only the polling owner advances
+        // the confirmed Telegram cursor.
         guard stalledConfirmUpdateId == nil else {
             try? await sendText("✖ Briglia can't persist state to disk right now (writes failing — check disk space); /upgrade is deferred until storage recovers.")
             return
@@ -1759,6 +1809,7 @@ extension ConversationManager {
         var checkedManifest: ReleaseSigning.Manifest? = nil
         let checkResult = await UpgradeService.check(warn: { trustWarnings.append($0) },
                                                      onManifest: { checkedManifest = $0 })
+        if upgradeCancelFlag.value { try? await sendText("Update cancelled."); return }
         if let phoneValidity, !phoneValidity.isValid { return }
         for warning in trustWarnings {
             try? await sendText(warning)
@@ -1792,8 +1843,21 @@ extension ConversationManager {
                 return
             }
             try? await sendText("⬇ Updating \(adaCLIVersion) → \(update.version)…")
+            guard !HostQuit.shared.accepted, !admissionPaused else { return }
+            pauseAdmission()
+            defer { resumeAdmission() }
+            await drainUpgradeIngress()
+            guard !upgradeCancelFlag.value, !HostQuit.shared.accepted,
+                  await upgradeBusyReason(initiating: true) == nil else {
+                try? await sendText("Update cancelled or busy. Nothing was installed.")
+                return
+            }
             do {
-                try await UpgradeService.downloadAndInstall(update, allowSudo: false, proceed: {
+                let flag = upgradeCancelFlag
+                try await UpgradeService.downloadAndInstall(update, allowSudo: false, publication: {
+                    guard flag.closeCancellation(), !HostExitPlan.closing else { throw UpgradeService.UpgradeError(message: "Update cancelled.") }
+                }, proceed: {
+                    if flag.value { throw UpgradeService.UpgradeError(message: "Update cancelled.") }
                     if let phoneValidity, !phoneValidity.isValid { throw UpgradeService.UpgradeError(message: Self.phoneUpgradeRevokedMessage) }
                 }) { _ in }
                 UpgradeService.writeRestartMarker(version: update.version, channel: restartCommandChannel)
@@ -1805,19 +1869,7 @@ extension ConversationManager {
                 if let capture = Self.commandCapture, !capture.lines.isEmpty {
                     for line in capture.lines { print("  " + line.replacingOccurrences(of: "\n", with: "\n  ")) }
                 }
-                stopPolling()
-                // Confirm ONLY this /upgrade's own update before the exec —
-                // the poll loop's per-update confirm never runs because this
-                // handler doesn't return. Later updates fetched in the same
-                // batch stay unconfirmed, so Telegram re-serves them to the
-                // restarted process instead of skipping them forever.
-                // (Terminal-typed /upgrade has no update id; just persist the
-                // current confirmed state.)
-                if let ownUpdateId = processingTelegramUpdateId {
-                    await telegramService.confirmProcessed(updateId: ownUpdateId)
-                } else {
-                    await telegramService.persistOffsetNow()
-                }
+                await telegramService.persistOffsetNow()
                 await settlePhoneLinkBeforeExec()
                 UpgradeService.restartNow()
             } catch {
@@ -1834,53 +1886,6 @@ extension ConversationManager {
     /// swap (stage S8, Codex round 2, C2): the phone is not told (its
     /// result goes nowhere); the terminal never sees this.
     static let phoneUpgradeRevokedMessage = "the phone that asked for this update was removed or paired again, or its link restarted; nothing was installed"
-
-    private func handleUpgradeCoordinated(phoneValidity: PhoneRequestValidity? = nil) async {
-        guard stalledConfirmUpdateId == nil else {
-            try? await sendText("✖ Briglia can't persist state to disk right now; /upgrade is deferred until storage recovers.")
-            return
-        }
-        // S2-12: the coordinator runs as its own task, so this handler (and
-        // the poll loop that called it) returns at once; /status, /stop and
-        // /upgrade cancel keep answering while the others are asked to pause.
-        if let progress = coordinatedUpgradeLine {
-            try? await sendText(progress)
-            return
-        }
-        let lock: ProfileFileLock
-        switch UpgradeCoordinator.acquire() {
-        case .success(let l): lock = l
-        case .failure(let why): try? await sendText("✖ \(why)"); return
-        }
-        let address = replyAddress
-        upgradeCancelFlag.reset()
-        upgradeWaitingFor = []
-        try? await sendText("🔎 Checking for an update… (/status shows progress; /upgrade cancel stops it before anything is installed)")
-        // (Phone polish Part B, R6 sweep) the coordinator outlives the command
-        // and writes before its barrier rises: it holds the switch's admission
-        // for its whole run (the command holds one now).
-        let admitted = beginSwitchSensitive()
-        let task = Task { @MainActor [weak self] in
-            guard let self else { lock.release(); return }
-            defer { if admitted { self.endSwitchSensitive() } }
-            await self.runCoordinatedUpgrade(holding: lock, address: address, phoneValidity: phoneValidity)
-            lock.release()
-            self.upgradeCoordinatorTask = nil
-            self.upgradeWaitingFor = []
-            self.upgradeCancelFlag.reset()
-        }
-        upgradeCoordinatorTask = task
-        // A terminal/app command collects its replies in a capture that closes
-        // when the handler returns, and those channels have no later route
-        // (Codex stage-3 S3-7): there the handler waits for the result, while
-        // Telegram and the poll loop return at once (S2-12). Other terminal
-        // commands keep being handled meanwhile (each is its own call).
-        if Self.commandCapture != nil {
-            upgradeHandlerAwaiting = true
-            await task.value
-            upgradeHandlerAwaiting = false
-        }
-    }
 
     private func runCoordinatedUpgrade(holding lock: ProfileFileLock, address: ChannelAddress?,
                                        phoneValidity: PhoneRequestValidity? = nil) async {

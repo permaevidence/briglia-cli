@@ -127,14 +127,10 @@ extension PhoneLinkCarriers {
 final class PhoneRequestValidity: @unchecked Sendable {
     private let lock = NSLock()
     private var revoked = false
-    // The XE/XR synthetic install reuses the ordinary path's decision
-    // points after the S8 request itself has finished.
-    private let upgradeGrantForTesting: UpgradeAuthority?
-    init(upgradeGrantForTesting: UpgradeAuthority? = nil) { self.upgradeGrantForTesting = upgradeGrantForTesting }
     func revoke() { lock.lock(); revoked = true; lock.unlock() }
     var isValid: Bool {
         lock.lock(); defer { lock.unlock() }
-        return !revoked && (upgradeGrantForTesting?.validity() ?? .valid) == .valid
+        return !revoked
     }
 
     struct Revoked: Error, CustomStringConvertible {
@@ -564,7 +560,10 @@ final class PhoneLinkService: ChatChannel {
     /// is also true for the moment between a drain being asked for and its
     /// first look: an update's pause asks this at any time and must not be
     /// told "busy" by a drain that finds the intake closed.)
-    private var handing = false
+    private var handing = false { didSet { if oldValue != handing { UpgradeWork.shared.changed() } } }
+    private var requestWork = 0 { didSet { UpgradeWork.shared.changed() } }
+    var upgradeWorkBusy: Bool { started && (requestWork > 0 || !waiting.isEmpty) }
+    var upgradeRequestsBusy: Bool { started && (requestsInFlight > 0 || !waiting.isEmpty) }
     private var relayCount = 0
     private var exitDrained: Bool?
     private var userDataWipes = 0
@@ -1473,6 +1472,8 @@ final class PhoneLinkService: ChatChannel {
     /// erased its chat, so no surface says that one did.
     func reset() -> PhoneLinkOutcome {
         guard started else { return .refused(.stopped) }
+        UpgradeAuthority.publication.lock()
+        defer { UpgradeAuthority.publication.unlock() }
         guard !draining, waiting.isEmpty else { return .refused(.busy) }
         // The link in memory ends here, whatever the files turn out to be.
         retire()
@@ -2068,7 +2069,10 @@ final class PhoneLinkService: ChatChannel {
             let mine = epoch
             let once = RequestOnce()
             requestsInFlight += 1
+            let work = message.type != .command || !ConversationManager.upgradeExempt(message.text("line") ?? "")
+            if work { requestWork += 1 }
             Task { @MainActor [weak self, weak carriers] in
+                defer { if work { self?.requestWork -= 1 } }
                 let early: @MainActor (PhoneRequestResult) -> Void = { [weak self] result in
                     self?.finishRequest(item, result, epoch: mine, once: once, validity: context.validity)
                 }
@@ -2090,7 +2094,9 @@ final class PhoneLinkService: ChatChannel {
             let mine = epoch
             let once = RequestOnce()
             requestsInFlight += 1
+            requestWork += 1
             Task { @MainActor [weak self, weak carriers] in
+                defer { self?.requestWork -= 1 }
                 let result = await carriers?.runPhoneProviderRequest(message, context: context) ?? .refused(Self.unsupportedCode)
                 self?.finishProviderRequest(item, result, epoch: mine, once: once, validity: context.validity)
             }
@@ -2147,7 +2153,9 @@ final class PhoneLinkService: ChatChannel {
                 return []
             }
             let once = RequestOnce()
+            requestWork += 1
             Task { @MainActor [weak self, weak carriers] in
+                defer { self?.requestWork -= 1 }
                 let result = await carriers?.runPhoneProviderRequest(message, context: context) ?? .refused(Self.unsupportedCode)
                 self?.finishProviderRequest(item, result, epoch: mine, once: once, validity: context.validity)
             }

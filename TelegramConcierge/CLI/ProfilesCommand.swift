@@ -344,6 +344,8 @@ enum ProfileProvisioning {
         let defaultName = (KeychainHelper.load(key: KeychainHelper.assistantNameKey) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         do {
+            let enrollment = registryExisted ? nil : try SoloPublication.enrollment()
+            defer { withExtendedLifetime(enrollment) {} }
             try AssistantRegistry.withLock(registryPaths) { doc in
                 var d = doc ?? AssistantRegistry.Document(version: 1, records: [])
                 if d.record(AssistantProfile.defaultName) == nil {

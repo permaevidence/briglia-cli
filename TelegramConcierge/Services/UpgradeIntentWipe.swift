@@ -122,7 +122,7 @@ extension UpgradeIntentStore {
 
     // Phone storage follows the configured path. The intent store continues
     // to use the target resolved at startup, even if a link is retargeted.
-    private var sameDataRoot: Bool {
+    var sameDataRoot: Bool {
         var current = stat(), pinned = stat()
         return stat(location.path, &current) == 0 && lstat(root.path, &pinned) == 0
             && pinned.st_mode & S_IFMT == S_IFDIR && HostDir.FileIdentity(current) == HostDir.FileIdentity(pinned)

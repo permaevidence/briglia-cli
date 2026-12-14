@@ -7,8 +7,8 @@ import NIOPosix
 //
 // `manager-exec-restart`, `manager-exec-upgrade`, `manager-exec-coordinated`
 //   (R1): a phone's `/restart`, `/upgrade` on one assistant and `/upgrade`
-//   coordinated, each up to the exec (intercepted, synthetic update: no
-//   download, no install, no real exec). Each ends its own process, so each
+//   coordinated, each up to the intercepted exec. Updates use a local
+//   feed and private disposable installation. Each ends its own process, so each
 //   runs in its own child.
 // `manager-authority` (R2, and the state answer's generation guards): a
 //   phone request whose authority ended (its phone removed or paired again,
@@ -72,27 +72,13 @@ extension PhoneManagerLab {
         let id = "xe-\(path)"
         let expected = path == "restart" ? "Restarting now" : "waiting"
         let clock = UpgradeIntentSelftest.Clock()
+        var fixture: UpgradeIntentSelftest.Fixture?
         if path != "restart" {
-            clock.prepare(manager)
-            UpgradeService.checkOverrideForTesting = {
-                .available(UpgradeService.Update(version: "9.9.21", sequence: 999, url: "https://invalid.example/briglia.tar.gz", sha256: "00", size: 1))
-            }
-            UpgradeService.installOverrideForTesting = { _ in }
-            UpgradeService.stageOverrideForTesting = { u in
-                StagedUpgrade(version: u.version, sequence: u.sequence, binary: URL(fileURLWithPath: "/nonexistent/briglia"),
-                              bundle: URL(fileURLWithPath: "/nonexistent/bundle"), tempDirectory: nil)
-            }
+            if path == "coordinated" { setenv(AssistantProfile.experimentalKey, "1", 1) }
+            fixture = try? UpgradeIntentSelftest.Fixture(manager, clock: clock, coordinated: path == "coordinated")
+            guard fixture != nil else { log.check("\(label) private install", false); return }
         }
-        if path == "coordinated" {
-            setenv(AssistantProfile.experimentalKey, "1", 1)
-            UpgradeCoordinator.runOverrideForTesting = { staged, _, afterCommit in
-                let record = UpgradeBarrier.Record(id: "s8xe3", state: .committed, targetVersion: staged.version, targetSequence: staged.sequence,
-                                                   openedAt: Date(), coordinator: .init(lease: "s8-xe3", pid: getpid(), processStartTime: ProcessIdentity.selfStartTime),
-                                                   participants: nil, committedBinarySHA256: nil, reason: nil)
-                await afterCommit(record)
-                return .committed(version: staged.version, barrierId: record.id)
-            }
-        }
+        defer { fixture?.finish() }
         let coordinated = CoordinationMode.active
         final class Seen { var outbox = false; var settled = false; var reached = false }
         let seen = Seen()
@@ -131,8 +117,27 @@ extension PhoneManagerLab {
             log.check("\(label) a phone's \(what), up to the exec: its captured result (the reply through \"\(expected)\") is in the outgoing log with its request settled before the phone link's drain, the phone is shown it exactly once, and the process that starts afterwards, with the relay serving every event again, runs nothing of it again",
                       seen.reached && seen.outbox && seen.settled && shownOnce && result?.ok == true && result?.code == "done"
                         && (result?.lines.joined(separator: " ").contains(expected) ?? false) && settled && drained && up && rerun == 0 && count == 1
-                        && coordinated == (path == "coordinated") && (path == "restart" || next.activeUpgradeLine?.contains("waiting") == true),
+                        && coordinated == (path == "coordinated") && (path == "restart" || (UpgradeIntentStore.live.read(now: clock.now).value?.active?.steps.first?.state == .restartPending
+                            && fixture?.installed == UpgradeIntentStore.live.read(now: clock.now).value?.active?.evidence?.pair)),
                       "before drain: reached \(seen.reached) outbox \(seen.outbox) settled \(seen.settled); shown once \(shownOnce) result \(String(describing: result)) settled \(settled) drained \(drained) up \(up) rerun \(rerun) count \(count) coordinated \(coordinated)")
+            if let fixture {
+                // Still inside the intercepted afterCommit, with the
+                // coordinator lease held. Supply the new image's identity.
+                var settings = UpgradeCoordinator.Settings()
+                settings.executable = fixture.executable
+                try? UpgradeCoordinator.reconcileDecision(settings, now: clock.now, running: .init(version: "9.9.21", sequence: 999))
+                next.upgradeClock = { clock.now }
+                next.activateUpgradeWorker(fixture.owner)
+                await next.upgradeDelivery?.value
+                next.resumeUpgradeIntent()
+                await next.upgradeDelivery?.value
+                let result = UpgradeIntentStore.live.read(now: clock.now).value?.records.first { $0.outcome == "done" }
+                let notices = result?.deliveries ?? []
+                log.check("\(label)b one restart and one final notice to the requesting phone, no repeated command result",
+                          notices.map(\.event) == ["restart", "final"]
+                            && notices.allSatisfy { $0.destination == result?.grants.first?.authority && $0.state == .delivered }
+                            && auResults(phone, id).count == 1)
+            }
             fflush(stdout)
             exit(PhoneChannelSelftest.summary(log))
         }
@@ -142,8 +147,7 @@ extension PhoneManagerLab {
                 manager.activeUpgradeLine?.contains("waiting") == true && service.requestsInFlightForTesting == 0
             }
             log.check("\(label)a durable engine-only admission does not execute the command", admitted && !seen.reached)
-            clock.now += 120
-            await manager.driveWaitingUpgradeForTesting()
+            fixture?.start()
         }
         _ = await transportEventually(60) { false }
         // Only reached when the command did not get to the exec.

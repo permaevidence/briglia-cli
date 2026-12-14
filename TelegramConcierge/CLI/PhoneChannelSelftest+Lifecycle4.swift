@@ -52,8 +52,8 @@ extension PhoneManagerLab {
     /// Every place in the product's sources that replaces a process image
     /// or spawns one with the exec family, and every caller of the two
     /// functions that replace an assistant's process. (XL11 reads one
-    /// folder for one spelling: it shows that the four known callers carry
-    /// the hook, not that there is no fifth.)
+    /// folder for one spelling: it shows that the five known callers carry
+    /// the hook, not that there is no sixth.)
     func execSites() {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
         var sources: [(file: String, lines: [String])] = []
@@ -90,10 +90,12 @@ extension PhoneManagerLab {
         // not in the source, fails the check and has to be looked at.
         let declared: [ExecSite: Int] = [
             // Replaces an assistant that runs: `restartNow`. Its callers
-            // are the four exits, each with the phone link's hook.
+            // are the five exits, each with the phone link's hook.
             ExecSite(file: "CLI/UpgradeService.swift", name: "execv"): 1,
             ExecSite(file: "Services/ConversationManager+ControlCommands.swift", name: "restartNow"): 3,
             ExecSite(file: "Services/ConversationManager+UpgradeBarrier.swift", name: "restartNow"): 1,
+            ExecSite(file: "Services/ConversationManager+UpgradeExecution.swift", name: "restartNow"): 1,
+            ExecSite(file: "Services/UpgradeRecovery.swift", name: "reexecIfOlder"): 1,
             // Replaces a process that is starting, before it has made a
             // manager (and so before a phone link can exist):
             // `reexecIfOlder`, called at the process's entry and from the
@@ -138,7 +140,7 @@ extension PhoneManagerLab {
         ]
         let extra = found.filter { declared[$0.key] != $0.value }.map { "\($0.key.file) \($0.key.name) ×\($0.value)" }.sorted()
         let missing = declared.filter { found[$0.key] == nil }.map { "\($0.key.file) \($0.key.name)" }.sorted()
-        log.check("XL12 (read from the source, every product file) the places that replace a process image or spawn one with the exec family are exactly the declared ones, each with what it replaces. Only restartNow replaces an assistant that runs: it is called at the four exits and nowhere else, each time with the phone link's hook on the line before. reexecIfOlder replaces a process that is starting: it is called from the entry code only, and the promotion that can lead to it is called where the menu and the quick setup call it, before they make their session. Every other exec is a helper command or a child",
+        log.check("XL12 (read from the source, every product file) the places that replace a process image or spawn one with the exec family are exactly the declared ones, each with what it replaces. Only restartNow replaces an assistant that runs: it is called at the five exits and nowhere else, each time with the phone link's hook on the line before. reexecIfOlder replaces a process that is starting: it is called from the entry code only, and the promotion that can lead to it is called where the menu and the quick setup call it, before they make their session. Every other exec is a helper command or a child",
                   extra.isEmpty && missing.isEmpty && unhooked.isEmpty,
                   "not as declared \(extra) declared and not found \(missing) restartNow without the hook \(unhooked)")
     }

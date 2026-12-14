@@ -659,6 +659,7 @@ extension ConversationManager {
     /// update outcomes on the same local notice stream as the stop reply.
     @discardableResult
     func stopFromApp() async -> String? {
+        guard !HostQuit.shared.accepted else { return HostQuit.closingText }
         // The intake stop: same rule as the /stop command (S3-R13-1). A stop
         // that passes is counted as a command for its whole run (S3-R14-2):
         // its registry cutoffs suspend before it writes the stop marker, and
@@ -671,6 +672,8 @@ extension ConversationManager {
         // or is marked: refused while it runs, counted otherwise.
         guard beginSwitchSensitive() else { return Self.startingRefusal }
         defer { endSwitchSensitive() }
+        upgradeIngress += 1
+        defer { upgradeIngress -= 1 }
         let update = cancelUpdates(stopped: true)
         browserSettingsCommandIngress += 1
         defer { browserSettingsCommandIngress -= 1 }

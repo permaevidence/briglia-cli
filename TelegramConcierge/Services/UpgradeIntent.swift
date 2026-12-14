@@ -105,7 +105,32 @@ struct UpgradeIntent: Codable {
     enum State: String, Codable {
         case pending = "pending_check"
         case waiting, cancelled, revoked, failed, superseded
-        var terminal: Bool { self != .waiting && self != .pending }
+        case checking, accepted, deciding, installing, done
+        case restartPending = "restart_pending"
+        var terminal: Bool {
+            switch self {
+            case .pending, .waiting, .checking, .accepted, .deciding, .installing, .restartPending: return false
+            default: return true
+            }
+        }
+    }
+    struct Evidence: Codable, Equatable {
+        let target: UpgradeSelection.Target
+        let pair: UpgradeBarrier.Identity
+        let executable: String
+    }
+    struct Delivery: Codable {
+        enum State: String, Codable { case attempted, delivered, uncertain, undelivered }
+        let destination: UpgradeAuthority
+        let event: String
+        var state: State
+    }
+    var deliveries: [Delivery]?
+    var evidence: Evidence?
+    var barrierID: String?
+    var previousPair: UpgradeBarrier.Identity?
+    var decided: Bool {
+        barrierID != nil || [.deciding, .installing, .restartPending].contains(steps.first?.state ?? .waiting)
     }
     struct Step: Codable {
         let kind: Kind
@@ -165,12 +190,16 @@ struct UpgradeIntent: Codable {
         guard step.kind == .cli, step.stepGen == 1 else { return false }
         switch step.state {
         case .pending: return step.outcome == nil && selection.pending && selection.cli == nil
+        case .done: return outcome == "done" && step.outcome == "done"
+        case .checking, .accepted, .deciding, .installing, .restartPending:
+            return step.outcome == nil && !selection.pending
         case .waiting: return step.outcome == nil && !selection.pending && selection.cli != nil
         case .cancelled: return outcome == "cancelled" && (step.outcome == "cancelled_user" || step.outcome == "cancelled_stop")
         case .revoked: return outcome == "revoked" && step.outcome == "revoked"
         case .superseded: return outcome == "failed" && step.outcome == "superseded"
         case .failed:
-            return outcome == "failed" && ["older_feed", "offline", "trust_refused", "manifest_invalid", "no_build"].contains(step.outcome ?? "")
+            return outcome == "failed" && ["older_feed", "offline", "trust_refused", "manifest_invalid", "no_build",
+                "unwritable", "needs_newer_host", "stuck_recovery", "unknown_outcome", "terminal_owner"].contains(step.outcome ?? "")
         }
     }
 
@@ -229,7 +258,7 @@ struct UpgradeIntent: Codable {
     }
 
     mutating func revalidate(_ verified: UpgradeSelection, now: Int) {
-        guard active, !pending else { return }
+        guard active, !pending, !decided else { return }
         if !selection.revalidated(by: verified) { finish(.superseded, code: "superseded", now: now) }
     }
 

@@ -1846,6 +1846,7 @@ actor BackgroundProcessRegistry {
         outReader.start()
         errReader.start()
         entries[id] = entry
+        UpgradeWork.shared.changed()
 
         // Completion detection through the shared exit monitor. The ≤200ms
         // detection latency is absorbed by ConversationManager's own
@@ -1931,6 +1932,7 @@ actor BackgroundProcessRegistry {
         outReader.start()
         errReader.start()
         entries[id] = entry
+        UpgradeWork.shared.changed()
 
         let entryId = entry.id
         Self.startExitMonitor(
@@ -2200,6 +2202,7 @@ actor BackgroundProcessRegistry {
         e.exitCode = Int(exitCode)
         e.completionDelivered = true
         e.lifecycleSettled = true
+        UpgradeWork.shared.changed()
         e.settledAt = Date()
         if e.terminationCause == nil { e.terminationCause = .naturalExit }
         e.executionDeadlineTask?.cancel()

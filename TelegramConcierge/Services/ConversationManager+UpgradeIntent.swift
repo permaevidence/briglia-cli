@@ -6,8 +6,15 @@ extension UpgradeIntent {
             if let target = displayed?.cli { return "Checking for an update… Only engine \(target.version) is selected. (\(id))" }
             return "Checking for an update… I’ll update the engine to what this check finds. (\(id))"
         }
+        if active && decided { return "Engine update \(id) — installation has started." }
+        if active, let state = steps.first?.state, state != .waiting {
+            return "Updating Briglia… \(state.rawValue) (\(id))"
+        }
         if active { return "Engine update \(id) is waiting. Will finish when \(AssistantName.current()) is free. /upgrade cancel \(id)" }
         let result = steps.first?.outcome ?? outcome ?? "unknown"
+        if result == "unknown_outcome" || result == "stuck_recovery" {
+            return "Engine update \(id) — \(result). Run briglia upgrade --recover or reinstall with the installer."
+        }
         if result == "superseded" { return "Briglia’s update changed. Look again. (\(id), superseded)" }
         return "Engine update \(id) — \(result)"
     }
@@ -40,7 +47,7 @@ extension ConversationManager {
         let get = parts.first == "get" && id != nil
         let cancel = arg == "cancel" || (parts.first == "cancel" && id != nil)
         guard arg.isEmpty || arg == "status" || arg == "check" || get || cancel || all else {
-            try? await sendText("Usage: /upgrade [check | status | get <id> | cancel [<id>]]")
+            try? await sendText("Usage: /upgrade [check | status | get <id> | cancel [<id>]]\n" + UpgradeBarrier.repairMessage)
             return true
         }
         if !AssistantProfile.isDefault && arg != "status" && !get {
@@ -54,7 +61,7 @@ extension ConversationManager {
         }
         let phoneAdmission = phone && (arg.isEmpty || all)
         func reply(_ line: String) async {
-            let prefix = phoneAdmission && upgradeCoordinatorTask != nil ? "An update is already running.\n" : ""
+            let prefix = phoneAdmission && ordinaryUpgradeRunning ? "An update is already running.\n" : ""
             try? await sendText(prefix + line)
         }
         let store = UpgradeIntentStore.live
@@ -102,7 +109,7 @@ extension ConversationManager {
             let generation = view.epoch.generation
             if cancel, let id {
                 let record = try store.cancel(now: now, generation: generation, id: id)
-                if view.active?.id == record.id { cancelPendingCheck() }
+                if view.active?.id == record.id && !record.active { cancelPendingCheck(); resumeUpgradeIntent() }
                 try? await sendText(record.line)
                 return true
             }
@@ -170,7 +177,7 @@ extension ConversationManager {
             guard let active = view.active else { return running }
             do {
                 let record = try store.cancel(now: now, generation: active.generation, id: active.id, stopped: stopped)
-                cancelPendingCheck()
+                if !record.active { cancelPendingCheck(); resumeUpgradeIntent() }
                 return combined(stopped && record.outcome == "cancelled" ? "The waiting engine update was cancelled." : record.line)
             } catch is UpgradeIntentStore.Uncertain {
                 resumeUpgradeIntent()

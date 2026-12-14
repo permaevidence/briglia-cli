@@ -19,7 +19,7 @@ import Darwin
 ///
 /// "Publish, then look" (the ordering rule): an upgrader publishes the
 /// barrier then probes leases; a remover publishes `removing` then probes.
-/// Inactive (no registry and no experimental switch) → nothing happens.
+/// Without coordination a session holds only solo publication admission.
 enum MemberEntry {
     enum Role: Equatable {
         case assistant(kind: String)
@@ -45,13 +45,13 @@ enum MemberEntry {
 
     /// Commands that never take a lease (§6.1 exempt list): version/help,
     /// the resource-free release identity, the exec trampolines, installer
-    /// probes carrying the coordinator's barrier token, read-only doctor,
+    /// probes (including bundle-check), read-only doctor,
     /// the supervisor (it holds no profile state) and dev selftests (which
     /// run against temporary roots).
     static func classify(_ arguments: [String], environment: [String: String] = ProcessInfo.processInfo.environment) -> Role? {
         let words = arguments
         if words.contains("--version") || words.contains("--help") || words.contains("-h") { return nil }
-        if let token = environment["BRIGLIA_UPGRADE_PROBE"], !token.isEmpty, UpgradeProbe.valid(token) { return nil }
+        if words == ["bundle-check"] { return nil }
         // No subcommand = chat (the default command).
         guard let first = words.first(where: { !$0.hasPrefix("-") }) else { return .assistant(kind: "chat") }
         switch first {
@@ -117,8 +117,12 @@ enum MemberEntry {
     }
 
     static func enter(arguments: [String]) {
-        guard CoordinationMode.active, let role = classify(arguments) else { return }
-        enter(role: role)
+        guard let role = classify(arguments) else { return }
+        if role != .recovery {
+            guard SoloPublication.enter() else { fail(UpgradeBarrier.updatingMessage, code: 75) }
+            recoverBeforeEntry(role: role)
+        }
+        if CoordinationMode.active { enter(role: role) }
     }
 
     static func enter(role: Role) {
@@ -181,6 +185,11 @@ enum MemberEntry {
         if case .session(let kind) = role, longLivedSessionKinds.contains(kind) {
             startSessionBarrierWatch()
         }
+    }
+
+    static func setTestMember(_ lease: MemberLease?) {
+        guard adaCLIVersion.hasSuffix("-dev") else { return }
+        current = lease
     }
 
     static func releaseAtExit() { current?.release() }
@@ -282,8 +291,13 @@ enum MemberEntry {
     }
 
     static func recoverAtStartupIfOrphaned(_ barrier: UpgradeBarrier.Record, paths: UpgradeBarrier.Paths = .live) {
-        guard case .acquired(let lock) = ProfileFileLock.take(paths.lock) else { return }
+        guard case .acquired(let lock) = UpgradeFiles.take(paths.lock) else { return }
         defer { lock.release() }
+        if barrier.intentID != nil {
+            do {
+                try UpgradeCoordinator.reconcileDecision(.init(paths: paths), now: Int(Date().timeIntervalSince1970), running: nil)
+            } catch { return }
+        }
         guard let again = UpgradeBarrier.current(paths), again.id == barrier.id else { return }
         switch again.state {
         case .open:
@@ -387,8 +401,12 @@ enum MemberEntry {
         // From here on this process is the terminal chat: every self-restart
         // (including the re-exec just below) must start `briglia chat`, never
         // the menu / quick setup it was launched as (RestartArgv).
+        guard SoloPublication.enter() else { return UpgradeBarrier.updatingMessage }
         RestartArgv.switchToChat()
-        guard let lease = current else { return nil }
+        guard let lease = current else {
+            recoverBeforeEntry(role: .assistant(kind: kind))
+            return nil
+        }
         do { try lease.update { $0.role = "assistant"; $0.sessionKind = kind } } catch { return "\(error)" }
         stopSessionBarrierWatch()
         recheckRecord(AssistantProfile.selectedName)

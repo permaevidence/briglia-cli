@@ -14,6 +14,9 @@ import Darwin
 enum UpgradeCoordinator {
     struct Settings {
         var paths: UpgradeBarrier.Paths = .live
+        var publication: IntentPublication?
+        var solo = false
+        var ready: () async -> Bool = { true }
         var registryPaths: AssistantRegistry.Paths = .live
         var executable: URL = UpgradeService.executableURL
         var waitSeconds: TimeInterval = UpgradeCoordinator.defaultWaitSeconds
@@ -76,9 +79,7 @@ enum UpgradeCoordinator {
     // MARK: Lock and the previous barrier
 
     static func acquire(_ paths: UpgradeBarrier.Paths = .live) -> Result<ProfileFileLock, UpgradeJournal.Failure> {
-        do { try PrivateStorage.ensureDirectory(paths.root.deletingLastPathComponent(), mode: 0o700)
-             try PrivateStorage.ensureDirectory(paths.root, mode: 0o700) } catch { return .failure(.init("\(error)")) }
-        switch ProfileFileLock.take(paths.lock) {
+        switch UpgradeFiles.take(paths.lock) {
         case .acquired(let l): return .success(l)
         case .busy: return .failure(.init(alreadyRunning))
         case .failed(let why): return .failure(.init(why))
@@ -88,11 +89,21 @@ enum UpgradeCoordinator {
     /// With `upgrade.lock` held: an earlier barrier must be finished before a
     /// new one opens. nil = clear to proceed.
     static func settlePrevious(_ settings: Settings) -> String? {
-        guard let barrier = UpgradeBarrier.current(settings.paths) else { return nil }
+        let previous = UpgradeBarrier.current(settings.paths)
+        switch UpgradeBarrier.journal(settings.paths) {
+        case .absent: break
+        case .malformed: return UpgradeBarrier.stuckMessage
+        case .value(let journal):
+            guard let previous, UpgradeJournal.valid(journal, for: previous) else { return UpgradeBarrier.stuckMessage }
+        }
+        guard let barrier = previous else { return nil }
         switch barrier.state {
-        case .cancelled: return nil
+        case .cancelled:
+            guard case .absent = UpgradeBarrier.journal(settings.paths) else { return UpgradeBarrier.stuckMessage }
+            return nil
         case .closed:
             UpgradeJournal.cleanup(settings.paths)
+            guard case .absent = UpgradeBarrier.journal(settings.paths) else { return UpgradeBarrier.stuckMessage }
             return nil
         case .stuck:
             return UpgradeBarrier.stuckMessage
@@ -158,10 +169,12 @@ enum UpgradeCoordinator {
         let own = settings.ownLease
         // 3. Publish the barrier (under registry.lock when there is one).
         var barrier = UpgradeBarrier.Record(
-            id: UUID().uuidString.lowercased(), state: .open, targetVersion: staged.version, targetSequence: staged.sequence,
+            id: settings.publication?.barrierID ?? UUID().uuidString.lowercased(), state: .open, targetVersion: staged.version, targetSequence: staged.sequence,
             openedAt: Date(),
             coordinator: .init(lease: own?.uuid ?? "", pid: getpid(), processStartTime: ProcessIdentity.selfStartTime),
             participants: nil, committedBinarySHA256: nil, reason: nil)
+        barrier.executable = settings.executable.path
+        barrier.intentID = settings.publication?.id
         // Every running Briglia must be a member (R1): one without a lease
         // would never park.
         let unleased = settings.unleased()
@@ -201,7 +214,7 @@ enum UpgradeCoordinator {
             return .cancelled(why)
         }
         // Then probe every lease (the ordering rule). Snapshot assistants.
-        let dirs = memberDirectories(settings.registryPaths, defaultDirectory: paths.root.deletingLastPathComponent().appendingPathComponent("members", isDirectory: true))
+        let dirs = settings.solo ? [] : memberDirectories(settings.registryPaths, defaultDirectory: paths.root.deletingLastPathComponent().appendingPathComponent("members", isDirectory: true))
         var participants: [UpgradeBarrier.Participant] = []
         for d in dirs {
             for e in MemberLeases.list(d.directory) where e.probe != .dead {
@@ -260,6 +273,7 @@ enum UpgradeCoordinator {
             if settings.cancelRequested() {
                 return cancel("cancelled by the user before anything was installed")
             }
+            if let publication = settings.publication, !publication.mayContinue { return cancel("busy_return") }
             if busy.isEmpty { break }
             if Date() >= deadline {
                 return cancel("waited \(Int(settings.waitSeconds / 60)) minutes; still busy: \(busy.joined(separator: ", ")). Nothing was changed.")
@@ -271,6 +285,10 @@ enum UpgradeCoordinator {
             try? await Task.sleep(nanoseconds: UInt64(settings.poll * 1_000_000_000))
         }
 
+        guard await settings.ready() else { return cancel("busy_return") }
+        let exclusive = settings.solo ? SoloPublication.Exclusive() : nil
+        defer { withExtendedLifetime(exclusive) {} }
+        if settings.solo && (exclusive == nil || CoordinationMode.active) { return cancel("busy_return") }
         // 6. Pre-publication checks with everyone parked.
         let lateUnleased = settings.unleased()
         if !lateUnleased.isEmpty { return cancel(UnleasedInstances.describe(lateUnleased)) }
@@ -291,14 +309,20 @@ enum UpgradeCoordinator {
                                 installed: settings.installedSequence(settings.executable))
         }
         func publicationRefusal() -> String? {
-            if let refusal = checkCandidate() { return refusal }
+            if let refusal = checkCandidate() { return settings.publication == nil ? refusal : "trust_refused" }
+            guard lock.verifyName(), exclusive?.held.verifyName() != false else { return "trust_refused" }
+            if let publication = settings.publication {
+                return publication.decide(installed: settings.installedSequence(settings.executable), solo: settings.solo)
+            }
             return settings.beginPublication() ? nil : "cancelled by the user before anything was installed"
         }
-        if let refusal = checkCandidate() { return cancel(refusal) }
+        if let refusal = checkCandidate() { return cancel(settings.publication == nil ? refusal : "trust_refused") }
         if settings.cancelRequested() { return cancel("cancelled by the user before anything was installed") }
         // 7–8. Journal, swap, verify, commit.
         do {
             let journal = try UpgradeJournal.swap(staged, barrierId: barrier.id, executable: settings.executable, paths: paths,
+                                                  expected: settings.publication?.evidence,
+                                                  afterJournal: { try settings.publication?.installing() },
                                                   underLock: publicationRefusal)
             try UpgradeJournal.commit(journal, barrier: &barrier, paths: paths)
         } catch let notMoved as UpgradeJournal.NothingMoved {
@@ -307,12 +331,16 @@ enum UpgradeCoordinator {
             // The same table recovery uses (rollback or stuck).
             let current = UpgradeBarrier.current(paths) ?? barrier
             switch UpgradeJournal.recover(current, allowStuck: true, paths: paths) {
-            case .cancelled(let why): _ = cancel("\(error); \(why)"); return .cancelled("install failed (\(error)); the previous version is still installed")
+            case .cancelled(let why):
+                barrier = UpgradeBarrier.current(paths) ?? barrier
+                _ = cancel("\(error); \(why)")
+                return .cancelled("install failed (\(error)); the previous version is still installed")
             case .committed: barrier = UpgradeBarrier.current(paths) ?? barrier
             case .stuck(let why), .malformed(let why): return .stuck(why)
             case .nothing, .closedCleanup: return .stuck("unexpected state after a failed install: \(error)")
             }
         }
+        try? settings.publication?.placed()
         settings.progress("✔ Installed \(staged.version).")
         // 9. Assistants restart (the initiating one through afterCommit).
         await afterCommit(barrier)
@@ -360,7 +388,7 @@ enum UpgradeCoordinator {
     static func closeAttempt(_ settings: Settings, holdingLock: Bool = true) -> CloseResult {
         var held: ProfileFileLock?
         if !holdingLock {
-            guard case .acquired(let l) = ProfileFileLock.take(settings.paths.lock) else { return .waiting }
+            guard case .acquired(let l) = UpgradeFiles.take(settings.paths.lock) else { return .waiting }
             held = l
         }
         defer { held?.release() }
@@ -394,6 +422,7 @@ enum UpgradeCoordinator {
         }
         guard (try? UpgradeBarrier.writeBarrier(barrier, settings.paths)) != nil else { return .waiting }
         UpgradeJournal.cleanup(settings.paths)
+        UpgradeJournal.killPoint("closed")
         UpgradeBarrier.clearAcks(settings.paths)
         return .closed
     }
@@ -429,7 +458,17 @@ enum UpgradeCoordinator {
         case .failure(let why): return (false, why.description)
         }
         defer { lock.release() }
-        guard let barrier = UpgradeBarrier.current(settings.paths) else { return (true, "No update is in progress; nothing to recover.") }
+        let now = Int(Date().timeIntervalSince1970)
+        if settings.paths.root.path == UpgradeBarrier.Paths.live.root.path,
+           UpgradeBarrier.current(settings.paths)?.intentID != nil || UpgradeIntentStore.live.read(now: now).value?.active?.decided == true {
+            do {
+                try reconcileDecision(settings, now: now, running: nil, allowStuck: true)
+            } catch { return (false, UpgradeBarrier.stuckMessage) }
+        }
+        guard let barrier = UpgradeBarrier.current(settings.paths) else {
+            guard case .absent = UpgradeBarrier.journal(settings.paths) else { return (false, UpgradeJournal.evidenceConflict) }
+            return (true, "No update is in progress; nothing to recover.")
+        }
         if barrier.id == "malformed" {
             return (false, "The update record is damaged (\(barrier.reason ?? "?")); nothing was changed. Files: \(settings.paths.barrier.path), \(settings.paths.journal.path)")
         }

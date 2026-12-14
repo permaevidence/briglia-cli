@@ -5,7 +5,7 @@ import Foundation
 /// of it runs.
 @MainActor
 enum UpgradeReadiness {
-    static var convergence = 0
+    static var convergence = 0 { didSet { UpgradeWork.shared.changed() } }
 
     static func tracking(_ body: () async -> Void) async {
         convergence += 1
@@ -23,7 +23,7 @@ extension ConversationManager {
     /// nil = ready to park (§6.2). `initiating`: this process runs the
     /// `/upgrade` that opened the barrier (its handler is not a turn, and its
     /// own poll tick is the handler itself).
-    func upgradeBusyReason(initiating: Bool) async -> String? {
+    func upgradeBusyReason(initiating: Bool, free: Bool = false) async -> String? {
         if activeRunId != nil || activeProcessingTask != nil || isTurnActive { return "a reply in progress" }
         if await BackgroundProcessRegistry.shared.runningBackgroundJobCount() > 0 { return "a background command" }
         if !(await SubagentBackgroundRegistry.shared.activeRunIds()).isEmpty { return "a background agent" }
@@ -48,26 +48,57 @@ extension ConversationManager {
         // handler belongs to it any more.
         // A terminal/app /upgrade waits inside its handler for the coordinator
         // task (S3-7): that one handler is the update itself, not work.
-        let ownHandler = MemberEntry.isCoordinator && (upgradeCoordinatorTask == nil ? initiating : upgradeHandlerAwaiting)
-        if browserSettingsCommandIngress > (ownHandler ? 1 : 0) { return "a command" }
+        let ownHandler = (MemberEntry.isCoordinator || ordinaryUpgradeRunning)
+            && (upgradeCoordinatorTask == nil ? initiating : upgradeHandlerAwaiting)
+        if free {
+            if settingsChangesStaged() || (settingsWriterStorage?.gate.queued ?? 0) > 0 { return "a settings change" }
+            if upgradeIngress > 0 || browserSettingsAppIngress > 0 || ordinaryUpgradeRunning { return "a command" }
+            if !pendingMidTurnMessages.isEmpty || !pendingAmbientTriggers.isEmpty || !pendingWatcherFireMessages.isEmpty
+                || heldQueueFileProblem != nil || backgroundPruneJob != nil { return "queued work" }
+        }
+        if browserSettingsCommandIngress - (free ? upgradeQueryIngress : 0) > (ownHandler && !free ? 1 : 0) { return "a command" }
         if !parkedOutbound.isEmpty || parkedOutbound.isFlushing { return "a message waiting to be sent" }
         // Phone polish §1.3: read after every await above, so nothing parks
         // or execs while `enterFullMode` runs (the monitor parks right after
         // this returns nil, with no await in between).
         if runMode == .starting { return "startup setup" }
         if stalledConfirmUpdateId != nil { return "storage problems" }
-        if !initiating && (browserSettingsPollIngress > 0 || browserSettingsAppIngress > 0) { return "receiving a message" }
+        if admissionPaused && upgradePollingProducers { return "receiving a message" }
+        if !initiating && ((!admissionPaused && browserSettingsPollIngress > 0) || browserSettingsAppIngress > 0) { return "receiving a message" }
         // (Experimental phone channel, stage S7: a phone's text does not
         // pass through the poll loop. One that is inside the assistant is
         // ingress like any other; nil without a phone link.)
-        if phoneLink?.isHandingOver == true { return "receiving a message" }
+        if (free ? phoneLink?.upgradeWorkBusy : phoneLink?.upgradeRequestsBusy) == true || phoneLink?.isHandingOver == true { return "receiving a message" }
         return nil
     }
 
-    /// Stop taking in new work from every source (§6.4): the poll loop idles
-    /// at its top (no getUpdates in flight, the last batch processed and
-    /// confirmed), app/terminal input and email arrivals are refused or kept
-    /// for redelivery. The polling preference is untouched.
+    /// While parked, only paired controls run. Preserve every ordinary
+    /// update in poll order in the same durable record as the cursor.
+    func retainDuringUpgrade(_ batch: [TelegramBotService.PolledUpdate]) async throws {
+        guard let last = batch.last else { return }
+        var keep: [TelegramUpdate] = []
+        for item in batch {
+            guard let update = item.update else { continue }
+            guard update.callbackQuery == nil, let message = update.message,
+                  let line = message.text, Self.pausedControl(line) else {
+                keep.append(update)
+                continue
+            }
+            guard TelegramPairing.acceptsPolledMessage(chatId: message.chat.id, chatType: message.chat.type,
+                    fromId: message.from?.id, pairedChatId: pairedChatId), message.from?.isBot != true else { continue }
+            await inTelegramReplyScope { _ = await self.handleControlCommandIfNeeded(line) }
+        }
+        try await telegramService.retainPaused(keep, through: last.updateId)
+    }
+
+    func drainUpgradeIngress() async {
+        let deadline = ProcessInfo.processInfo.systemUptime + 35
+        while upgradePollingProducers || browserSettingsAppIngress > 0 || phoneLink?.upgradeRequestsBusy == true {
+            guard !Task.isCancelled, ProcessInfo.processInfo.systemUptime < deadline else { return }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+    }
+
     func pauseAdmission() {
         admissionPaused = true
         // Settings admission closes with it (plan B.4b): queued writers are
@@ -77,6 +108,7 @@ extension ConversationManager {
         settingsWriterStorage?.gate.closeAdmission(reason: Self.updatingRefusal)
     }
     func resumeAdmission() {
+        guard !HostQuit.shared.accepted else { return }
         admissionPaused = false
         if settingsWriterStorage?.gate.admissionClosedReason == Self.updatingRefusal { settingsWriterStorage?.gate.reopenAdmission() }
         kickSettingsApply()
@@ -110,8 +142,12 @@ extension ConversationManager {
         // A dead coordinator (open/committed and `upgrade.lock` free): the
         // first assistant to get the lock owns recovery or closure (§6.5).
         if !MemberEntry.isCoordinator, barrier.state == .open || barrier.state == .committed,
-           case .acquired(let lock) = ProfileFileLock.take(paths.lock) {
+           case .acquired(let lock) = UpgradeFiles.take(paths.lock) {
             defer { lock.release() }
+            if barrier.intentID != nil {
+                do { try UpgradeCoordinator.reconcileDecision(.init(paths: paths), now: upgradeClock(), running: nil) }
+                catch { return }
+            }
             if let again = UpgradeBarrier.current(paths), again.id == barrier.id {
                 if again.state == .open {
                     let outcome = UpgradeJournal.recover(again, allowStuck: false, paths: paths)
@@ -138,7 +174,7 @@ extension ConversationManager {
             // S2-12: the coordinating assistant keeps answering (/status,
             // /stop, /upgrade cancel) until every other participant parked;
             // only then does it park itself like a follower.
-            let detachedCoordinator = MemberEntry.isCoordinator && upgradeCoordinatorTask != nil
+            let detachedCoordinator = MemberEntry.isCoordinator && (upgradeCoordinatorTask != nil || barrier.intentID != nil)
             if detachedCoordinator, !Self.othersParked(barrier, lease: lease, paths: paths) { return }
             let initiating = MemberEntry.isCoordinator && !detachedCoordinator
             // Before pausing, a poll tick in progress is normal (the loop is
@@ -150,13 +186,9 @@ extension ConversationManager {
             }
             pauseAdmission()
             if !initiating {
-                // A tick already inside a channel fetch finishes first (its
-                // batch is processed normally — that is work, so re-check).
-                let deadline = ProcessInfo.processInfo.systemUptime + 35
-                while (browserSettingsPollIngress > 0 || browserSettingsAppIngress > 0),
-                      ProcessInfo.processInfo.systemUptime < deadline {
-                    try? await Task.sleep(nanoseconds: 50_000_000)
-                }
+                // Existing producers finish. A returning fetch follows the
+                // paused path, so it need not hold up the park.
+                await drainUpgradeIngress()
             }
             if let reason = await upgradeBusyReason(initiating: initiating) {
                 resumeAdmission()
@@ -167,8 +199,8 @@ extension ConversationManager {
             ackUpgrade(barrier, lease: lease, state: .parked, reason: nil, paths: paths)
             print("[upgrade] parked for the update to \(barrier.targetVersion)")
         case .committed:
-            // The initiating /upgrade execs itself after confirming its own
-            // update; followers restart here (same PID), confirming nothing.
+            // The initiator execs itself. Followers restart here, preserving
+            // only the cursor already confirmed by the polling owner.
             guard !MemberEntry.isCoordinator, upgradeParkedFor == barrier.id
                     || (barrier.participants?.contains { $0.lease == lease.uuid } ?? false) else { return }
             // Exec only into the committed pair (Codex stage-2 R1 Q1): a disk
@@ -179,7 +211,7 @@ extension ConversationManager {
                 return
             }
             UpgradeService.writeRestartMarker(version: barrier.targetVersion, kind: .upgrade,
-                                              barrierId: barrier.id, oldLease: lease.uuid)
+                                              barrierId: barrier.id, oldLease: lease.uuid, intentID: barrier.intentID)
             saveConversation()
             await telegramService.persistOffsetNow()
             print("[upgrade] restarting into \(barrier.targetVersion)")

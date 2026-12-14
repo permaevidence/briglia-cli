@@ -27,7 +27,7 @@ final class SettingsCommitGate {
     enum Phase { case preCommit, interrupting, durable }
 
     private var counter: UInt64 = 0
-    private var holder: Token?
+    private var holder: Token? { didSet { UpgradeWork.shared.changed() } }
     /// The task that acquired `holder` (its identity, never a task-local).
     private var holderTask: Int?
     private var holderPhase: Phase = .preCommit

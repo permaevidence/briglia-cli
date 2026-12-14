@@ -11,7 +11,12 @@ struct UpgradeIntentSelftest: AsyncParsableCommand {
     /// Also used by the paired XE/XR fixtures. Prime the actual observation
     /// so their immediate phone reply is independent of task scheduling.
     final class Clock {
-        var now = UpgradeIntentSelftest.instant
+        private let lock = NSLock()
+        private var value = UpgradeIntentSelftest.instant
+        var now: Int {
+            get { lock.lock(); defer { lock.unlock() }; return value }
+            set { lock.lock(); value = newValue; lock.unlock() }
+        }
         @MainActor func prepare(_ manager: ConversationManager) {
             manager.upgradeClock = { self.now }
             ConversationManager.upgradeFetchForTesting = { UpgradeIntentSelftest.manifest() }
@@ -53,9 +58,12 @@ struct UpgradeIntentSelftest: AsyncParsableCommand {
             var env = HostContractLab.cleanEnvironment(root: root.path)
             env["CFFIXED_USER_HOME"] = root.path
             env[PhoneExperiment.key] = "0"
+            env.removeValue(forKey: AssistantProfile.experimentalKey)
+            env.removeValue(forKey: "BRIGLIA_RELEASE_TRUST_FILE")
             let result = HostContractLab.run([binary.path, "__upgrade-intent-selftest", "--child"],
                                              environment: env, timeout: 100, passThrough: true)
-            TestPrefsDomains.purge(domain)
+            defer { TestPrefsDomains.purge(domain) }
+            try crashMatrix(binary: binary)
             TestPrefsDomains.finalSweep()
             guard result.status == 0, result.output.contains("upgrade intent checks passed") else { throw ExitCode(1) }
             return
@@ -65,6 +73,10 @@ struct UpgradeIntentSelftest: AsyncParsableCommand {
               StoragePaths.dataRoot.path.hasSuffix("/\(domain)/d/briglia"),
               StoragePaths.configRoot.path.hasSuffix("/\(domain)/c/briglia") else { throw ExitCode(1) }
         try StoragePaths.ensureRootsChecked()
+        if let point = ProcessInfo.processInfo.environment["BRIGLIA_INTENT_CRASH_FIXTURE"] {
+            try await crashChild(point)
+            return
+        }
         let log = HostCheckLog()
         try storeChecks(log)
         try wipeChecks(log)
@@ -72,6 +84,7 @@ struct UpgradeIntentSelftest: AsyncParsableCommand {
         try selectionChecks(log)
         try durabilityChecks(log)
         try await workerChecks(log)
+        try await executionChecks(log)
         try await commandChecks(log)
         guard log.failures == 0 else { throw ExitCode(1) }
         print("All \(log.passed) upgrade intent checks passed")

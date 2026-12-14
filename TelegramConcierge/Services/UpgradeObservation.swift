@@ -155,7 +155,7 @@ extension ConversationManager {
         resumeUpgradeIntent()
     }
 
-    private var ownsUpgradeWork: Bool {
+    var ownsUpgradeWork: Bool {
         AssistantProfile.isDefault && upgradeOwner?.held == true && !isRestoringMind
     }
 
@@ -222,8 +222,7 @@ extension ConversationManager {
         if suspended { throw UpgradeRefusal.busy }
     }
 
-    /// The one C1b executor seam. Re-enter on startup, admission and after
-    /// a check or replacement. C1a deliberately parks every waiting step.
+    /// One owner from admission through recovery, including a replacement.
     func resumeUpgradeIntent(after failures: Int = 0) {
         guard ownsUpgradeWork else { return }
         let backoff = [2, 10, 60, 300]
@@ -235,7 +234,10 @@ extension ConversationManager {
             guard let record = view.active, record.pending else {
                 cancelPendingCheck()
                 uncommittedUpgradeCheck = nil
-                return // C1b starts the waiting executor here.
+                if let record = view.active { scheduleUpgradeExecution(record) }
+                else if upgradeExecution == nil { discardUpgradeStaging() }
+                scheduleUpgradeResults(view)
+                return
             }
             // A cancellation can be visible even when the rename's flush
             // failed. Never transfer its sleeping retry to a new intent.

@@ -143,15 +143,16 @@ extension ProfileHarness {
         leaseSettingsAdmission()
     }
 
-    /// Never-multi without the switch: no lease, no machine/ directory.
+    /// Never-multi without the switch: only the solo publication lock, no membership.
     private func leaseInactiveWithoutSwitch() {
         let data = root.appendingPathComponent("inactive-data"), config = root.appendingPathComponent("inactive-config")
         let r = run(["__member-probe"], extraEnv: ["XDG_DATA_HOME": data.path, "XDG_CONFIG_HOME": config.path],
                     removeEnv: [AssistantProfile.experimentalKey])
         let info = r.out.split(separator: "\n").first.flatMap { (try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [String: Any] }
         check("inactive (no switch, no registry): no member lease", r.status == 0 && info?["uuid"] == nil, r.out)
-        check("inactive: no machine/ directory is created",
-              !FileManager.default.fileExists(atPath: data.path + "/briglia/machine"))
+        check("inactive: publication admission does not enable member leases",
+              FileManager.default.fileExists(atPath: data.path + "/briglia/machine/upgrade/publication.lock")
+                && !FileManager.default.fileExists(atPath: data.path + "/briglia/machine/members"))
     }
 
     private func leasePrimitives() {

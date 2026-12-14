@@ -1,0 +1,227 @@
+import Foundation
+
+extension ConversationManager {
+    nonisolated static func upgradeWords(_ line: String) -> [String] {
+        var words = line.lowercased().split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        if let first = words.first { words[0] = String(first.prefix { $0 != "@" }) }
+        return words
+    }
+
+    nonisolated static func pausedControl(_ line: String) -> Bool {
+        let words = upgradeWords(line)
+        return words == ["/status"] || words == ["/stop"] || words == ["/upgrade", "status"]
+            || (words.prefix(2) == ["/upgrade", "cancel"] && words.count <= 3)
+    }
+
+    nonisolated static func upgradeExempt(_ line: String) -> Bool {
+        let words = upgradeWords(line)
+        return words == ["/status"] || words == ["/upgrade"] || words == ["/upgrade", "status"]
+            || words.prefix(2) == ["/upgrade", "get"] || words.prefix(2) == ["/upgrade", "all"]
+    }
+
+    func scheduleUpgradeExecution(_ expected: UpgradeIntent) {
+        guard upgradeExecution == nil else { return }
+        upgradeExecution = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.upgradeExecution = nil
+                self.resumeUpgradeIntent()
+            }
+            do { try await self.executeUpgrade(expected) }
+            catch { /* lock contention or uncertain write: reread under the coordinator lease */ }
+            guard !Task.isCancelled, self.ownsUpgradeWork else { return }
+            if UpgradeIntentStore.live.read(now: self.upgradeClock()).value?.active?.id == expected.id {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+        }
+    }
+
+    private func readyForUpgrade(_ generation: UInt64) async -> Bool {
+        guard ownsUpgradeWork, !HostQuit.shared.accepted, !Task.isCancelled,
+              UpgradeWork.shared.free == generation,
+              await upgradeBusyReason(initiating: true, free: true) == nil else { return false }
+        return UpgradeWork.shared.free == generation && ownsUpgradeWork && !Task.isCancelled && !HostQuit.shared.accepted
+    }
+
+    func discardUpgradeStaging() {
+        if let tmp = upgradeStaging?.1.tempDirectory { try? FileManager.default.removeItem(at: tmp) }
+        upgradeStaging = nil
+    }
+
+    func executeUpgrade(_ expected: UpgradeIntent) async throws {
+        guard ownsUpgradeWork, !ordinaryUpgradeRunning, !HostQuit.shared.accepted,
+              case .success(let lock) = UpgradeCoordinator.acquire() else { return }
+        defer { lock.release() }
+        var settings = UpgradeCoordinator.Settings()
+        if adaCLIVersion.hasSuffix("-dev"), let exe = upgradeExecutableForTesting { settings.executable = exe }
+        let now = upgradeClock()
+        if expected.decided {
+            try UpgradeCoordinator.reconcileDecision(settings, now: now,
+                running: .init(version: adaCLIVersion, sequence: ReleaseSequence.compiled))
+            return
+        }
+        let store = UpgradeIntentStore.live
+        func change(_ body: (inout UpgradeIntent, Int) -> Void) throws -> Bool {
+            let at = upgradeClock()
+            return try store.transaction(now: at) { files, view in
+                guard var current = view.active, current.id == expected.id, current.generation == expected.generation,
+                      !current.pending, !current.decided else { return false }
+                let previous = current.grants.map(\.steps)
+                let valid = current.authorize(now: at)
+                if valid {
+                    body(&current, at)
+                } else if current.active {
+                    current.stopped("busy_return", now: at)
+                }
+                if !current.active || previous != current.grants.map(\.steps) || current.steps[0].state != view.active?.steps.first?.state
+                    || current.retryAt != view.active?.retryAt {
+                    try files.save(current)
+                }
+                return valid && current.active
+            }
+        }
+        func end(_ code: String) throws {
+            _ = try change { $0.stopped(code, now: $1) }
+            if code != "busy_return" { discardUpgradeStaging() }
+        }
+        if expected.steps.first?.state != .waiting { try end("busy_return"); return }
+        guard try change({ _, _ in }), (expected.retryAt ?? 0) <= now else { return }
+        let settled = await Task.detached { [settings] in UpgradeCoordinator.settlePrevious(settings) }.value
+        if let why = settled {
+            if why == UpgradeBarrier.stuckMessage || UpgradeBarrier.current()?.state == .stuck {
+                pauseAdmission()
+                try end("stuck_recovery")
+            }
+            return
+        }
+        let solo = !CoordinationMode.active
+        guard solo || (MemberEntry.current?.held == true && upgradeMonitorTask?.isCancelled == false),
+              !admissionPaused, let work = UpgradeWork.shared.free, await readyForUpgrade(work) else { return }
+        guard try change({ record, at in record.steps[0].state = .checking; record.updated = at }) else { return }
+        UpgradeJournal.killPoint("checking")
+        func checkpoint() async throws -> Bool {
+            guard await readyForUpgrade(work), solo != CoordinationMode.active else {
+                if ownsUpgradeWork { try end("busy_return") }
+                return false
+            }
+            return try change { _, _ in }
+        }
+        let manifest: ReleaseSigning.Manifest
+        do {
+            if adaCLIVersion.hasSuffix("-dev"), let fetch = Self.upgradeFetchForTesting { manifest = try await fetch() }
+            else { manifest = try await UpgradeService.fetchVerifiedManifest() }
+        } catch {
+            if try await checkpoint() { try end(error is ReleaseVerifyError ? "manifest_invalid" : "offline") }
+            return
+        }
+        guard try await checkpoint() else { return }
+        if let reason = UpgradeService.hostRefusal(manifest) { try end(reason); return }
+        let trust = ReleaseTrustStore.floor(at: ReleaseTrustStore.fileURL, for: ReleasePolicy.effective.trustDomain)
+        guard trust.unreadableReason == nil else { try end("trust_refused"); return }
+        let observation = UpgradeObservation.verified(manifest, now: upgradeClock(), floor: trust.sequence)
+        if let failure = observation.failure { try end(failure); return }
+        guard !observation.noBuild, let platform = UpgradeService.platformKey else { try end("no_build"); return }
+        guard let target = observation.selection.cli, expected.selection.revalidated(by: observation.selection),
+              case .available(let update) = UpgradeService.decide(manifest: manifest, installedVersion: adaCLIVersion,
+                ownSequence: adaCLIReleaseSequence, persistedSequence: trust.sequence, platform: platform)
+        else { try end("superseded"); return }
+        guard FileManager.default.isWritableFile(atPath: settings.executable.deletingLastPathComponent().path)
+        else { try end("unwritable"); return }
+        let staged: StagedUpgrade
+        let stagedPair: UpgradeBarrier.Identity
+        if let cached = upgradeStaging, cached.0 == target {
+            staged = cached.1
+            stagedPair = cached.2
+        } else {
+            discardUpgradeStaging()
+            do { (staged, stagedPair) = try await Self.stageCandidate(update) }
+            catch {
+                if try await checkpoint() { try end(error is UpgradeService.UpgradeError ? "manifest_invalid" : "offline") }
+                return
+            }
+            upgradeStaging = (target, staged, stagedPair)
+        }
+        guard try await checkpoint() else { return }
+        if adaCLIVersion.hasSuffix("-dev") { await upgradeEventForTesting?("probe") }
+        let accepted = await Task.detached { () -> UpgradeBarrier.Identity? in
+            guard staged.sequence == target.sequence, staged.version == target.version,
+                  UpgradeBarrier.identity(binary: staged.binary, bundle: staged.bundle) == stagedPair,
+                  let identity = UpgradeBarrier.releaseIdentity(of: staged.binary),
+                  identity.version == target.version, identity.sequence == target.sequence,
+                  UpgradeJournal.probeInstalled(staged.binary, barrierId: ""),
+                  let pair = UpgradeBarrier.identity(binary: staged.binary, bundle: staged.bundle),
+                  pair == stagedPair, pair.bundleHash != "absent" else { return nil }
+            return pair
+        }.value
+        guard try await checkpoint() else { return }
+        guard let accepted else { try end("manifest_invalid"); return }
+        let evidence = UpgradeIntent.Evidence(target: target, pair: accepted, executable: settings.executable.path)
+        guard try change({ record, at in
+            record.evidence = evidence
+            record.steps[0].state = .accepted
+            record.updated = at
+        }) else { return }
+        UpgradeJournal.killPoint("accepted")
+        if adaCLIVersion.hasSuffix("-dev") { await upgradeEventForTesting?("accepted") }
+        guard try await checkpoint() else { return }
+        settings.solo = solo
+        defer {
+            if UpgradeBarrier.current()?.state == .stuck { pauseAdmission() }
+            else if solo || upgradeParkedFor != nil { upgradeParkedFor = nil; resumeAdmission() }
+        }
+        if solo {
+            settings.unleased = { [] }
+            pauseAdmission()
+            await drainUpgradeIngress()
+            guard try await checkpoint() else { return }
+        }
+        let publication = IntentPublication(id: expected.id, generation: expected.generation, work: work,
+                                             evidence: evidence, manifest: manifest, clock: upgradeClock)
+        settings.publication = publication
+        settings.ready = { @MainActor [weak self] in
+            guard let self else { return false }
+            if adaCLIVersion.hasSuffix("-dev") { await self.upgradeEventForTesting?("ready") }
+            guard solo || (MemberEntry.current?.held == true && self.upgradeMonitorTask?.isCancelled == false) else { return false }
+            return await self.readyForUpgrade(work)
+        }
+        settings.progress = { _ in }
+        let outcome = await UpgradeCoordinator.run(staged: staged, settings: settings, holding: lock) { [self] barrier in
+            await restartForIntent(barrier)
+        }
+        switch outcome {
+        case .committed: break
+        case .stuck:
+            if store.read(now: upgradeClock()).value?.active?.decided == true {
+                try UpgradeCoordinator.reconcileDecision(settings, now: upgradeClock(), running: nil)
+            } else { try end("stuck_recovery") }
+        case .cancelled(let why), .refused(let why):
+            if store.read(now: upgradeClock()).value?.active?.decided == true {
+                try UpgradeCoordinator.reconcileDecision(settings, now: upgradeClock(), running: nil)
+            } else if why == "needs_newer_host" || why == "manifest_invalid" { try end(why) }
+            else if why.contains("trust") || why.contains("sequence") || why.contains("installed build") {
+                try end("trust_refused")
+            } else { try end("busy_return") }
+        }
+    }
+
+    /// Hash before handing the downloaded files back to the main actor.
+    /// A busy return may keep this pair, including its original hashes.
+    nonisolated private static func stageCandidate(_ update: UpgradeService.Update) async throws -> (StagedUpgrade, UpgradeBarrier.Identity) {
+        let staged = try await UpgradeService.downloadAndStage(update) { _ in }
+        guard let pair = UpgradeBarrier.identity(binary: staged.binary, bundle: staged.bundle), pair.bundleHash != "absent" else {
+            if let tmp = staged.tempDirectory { try? FileManager.default.removeItem(at: tmp) }
+            throw UpgradeService.UpgradeError(message: "The downloaded pair is unreadable.")
+        }
+        return (staged, pair)
+    }
+
+    private func restartForIntent(_ barrier: UpgradeBarrier.Record) async {
+        discardUpgradeStaging()
+        UpgradeService.writeRestartMarker(version: barrier.targetVersion, barrierId: barrier.id,
+                                          oldLease: MemberEntry.current?.uuid, intentID: barrier.intentID)
+        saveConversation()
+        await telegramService.persistOffsetNow()
+        await settlePhoneLinkBeforeExec()
+        UpgradeService.restartNow()
+    }
+}

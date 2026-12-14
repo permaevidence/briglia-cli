@@ -49,9 +49,9 @@ class ConversationManager: ObservableObject {
     /// Held exclusively by a wipe / Mind import from its first busy check
     /// until the gate drops (MemoryReplacementLock; Codex stage-3 S3-R14-1).
     var memoryReplacementLock: ProfileFileLock?
-    var archiveRecoveryTask: Task<Void, Never>?
-    var activeProcessingTask: Task<Void, Never>?
-    var subscriptionLoginTask: Task<Void, Never>?
+    var archiveRecoveryTask: Task<Void, Never>? { didSet { UpgradeWork.shared.changed() } }
+    var activeProcessingTask: Task<Void, Never>? { didSet { UpgradeWork.shared.changed() } }
+    var subscriptionLoginTask: Task<Void, Never>? { didSet { UpgradeWork.shared.changed() } }
     /// A /subscription login from Telegram is waiting for the user.
     var subscriptionLoginInProgress: Bool { subscriptionLoginTask != nil }
     var subscriptionLoginRunID: UUID?
@@ -69,6 +69,7 @@ class ConversationManager: ObservableObject {
             isTurnActive = activeRunId != nil
             // Multi-assistant claim lifetime (A2): the turn is a claim scope.
             if oldValue != activeRunId {
+                UpgradeWork.shared.changed()
                 if let old = oldValue { ClaimScopes.shared.turnEnded(old) }
                 if let new = activeRunId { ClaimScopes.shared.turnStarted(new) }
             }
@@ -116,7 +117,7 @@ class ConversationManager: ObservableObject {
         let kind: Kind
         let startedAt: Date
     }
-    @Published private(set) var maintenanceActivities: [MaintenanceActivity] = []
+    @Published private(set) var maintenanceActivities: [MaintenanceActivity] = [] { didSet { UpgradeWork.shared.changed() } }
 
     // MARK: /stop visibility (STOP_VISIBILITY_PLAN v3 §3) — in memory only
 
@@ -163,7 +164,7 @@ class ConversationManager: ObservableObject {
     static let backgroundPruneDefaultsKey = "ada.pruneBackground"
     // Background pruning (BACKGROUND_PRUNE_PLAN v4.1 §4.1): manager-owned
     // state with inert initial values; read only behind backgroundPruneEngaged.
-    var backgroundPruneJob: BackgroundPruneJob? = nil
+    var backgroundPruneJob: BackgroundPruneJob? = nil { didSet { UpgradeWork.shared.changed() } }
     var backgroundPruneFallbackDue: Bool = false
     var backgroundPruneGeneration: UInt64 = 0
     var backgroundPrunePendingOff: Bool = false
@@ -342,7 +343,7 @@ class ConversationManager: ObservableObject {
     /// never dropped. Published (read-only) so the app's chat view can render
     /// queued messages immediately — they enter `messages` only when shown to
     /// the model, which can lag the send by a whole tool round.
-    @Published var pendingMidTurnMessages: [Message] = []
+    @Published var pendingMidTurnMessages: [Message] = [] { didSet { if oldValue.count != pendingMidTurnMessages.count { UpgradeWork.shared.changed() } } }
     /// Narrow failure guard for typed mid-turn deliveries (plan §8 step 14):
     /// the drained batch and its delivery nonce are retained here from the
     /// moment the annotation is attached until a successfully transmitted
@@ -365,7 +366,7 @@ class ConversationManager: ObservableObject {
     /// for third-party email bodies, and a [SKIP] decision is only honored when
     /// the turn's trigger message is ambient. These start their own follow-up
     /// turn once the agent goes idle.
-    var pendingAmbientTriggers: [Message] = []
+    var pendingAmbientTriggers: [Message] = [] { didSet { if oldValue.count != pendingAmbientTriggers.count { UpgradeWork.shared.changed() } } }
 
     // MARK: Mid-turn early wake state (plan v7, release 1a)
     //
@@ -493,6 +494,7 @@ class ConversationManager: ObservableObject {
     var runMode: RunMode = .full {
         didSet {
             guard runMode != oldValue else { return }
+            UpgradeWork.shared.changed()
             Self.runModeChangeForTesting?(runMode)
             if runModeFileEnabled { RunModeFile.write(runMode) }
             ProviderReadiness.armAlerts(runMode == .full && runModeDecidedAtStartup)
@@ -1326,13 +1328,13 @@ class ConversationManager: ObservableObject {
     /// assistant for a bot made with /newassistant (a producer the wipe,
     /// settings and upgrade checks wait for), the bot it is for, and the last
     /// known `getMe.can_manage_bots` of this (default) bot.
-    var managedBotCreationTask: Task<Void, Never>?
+    var managedBotCreationTask: Task<Void, Never>? { didSet { UpgradeWork.shared.changed() } }
     var managedBotCreationBotId: Int64?
     var managedBotCapability: Bool?
     /// `/switchbot newtoken` asked; the poll loop runs it at its clean
     /// boundary (§28.6 S4-P4). In progress = the rotation transaction runs.
-    var pendingManagedRotation = false
-    var managedRotationInProgress = false
+    var pendingManagedRotation = false { didSet { if oldValue != pendingManagedRotation { UpgradeWork.shared.changed() } } }
+    var managedRotationInProgress = false { didSet { if oldValue != managedRotationInProgress { UpgradeWork.shared.changed() } } }
     /// A rotation whose new token could not be saved (Codex stage-4
     /// S4-R2-1/R2-2): Telegram intake is held — no polling with either token,
     /// so no progress can be rewound — and the recovery is retried at the
@@ -1353,7 +1355,7 @@ class ConversationManager: ObservableObject {
     /// Assistants-page operations of the live menu in progress (Codex
     /// stage-4 S4-R1-6): admitted only with every gate down, counted by the
     /// wipe/import, settings and upgrade checks for their whole lifetime.
-    var assistantsMenuOperations = 0
+    var assistantsMenuOperations = 0 { didSet { if oldValue != assistantsMenuOperations { UpgradeWork.shared.changed() } } }
     /// Selftests: runs inside the creation task before the profile is made.
     nonisolated(unsafe) static var managedBotCreationHookForTesting: (() async -> Void)?
 
@@ -1422,7 +1424,7 @@ class ConversationManager: ObservableObject {
     /// awaits network sends after committing credentials, and the reentrant
     /// MainActor lets other-surface commands interleave there — this flag
     /// makes every /switchbot variant refuse until the cutover concludes.
-    var botSwitchCutoverInProgress = false
+    var botSwitchCutoverInProgress = false { didSet { if oldValue != botSwitchCutoverInProgress { UpgradeWork.shared.changed() } } }
 
     static let durabilityStallEntryText = "⚠️ I can't save to disk right now, so I've paused reading new Telegram messages. New Telegram messages and commands will wait until saving works again; the terminal and app still accept /stop. I'll tell you when saving works again."
     static let durabilityStallRecoveryText = "✅ Saving works again; I'm reading Telegram messages again."
@@ -1530,13 +1532,13 @@ class ConversationManager: ObservableObject {
     /// reminder id. The row is advanced before dispatch so a re-run can't be
     /// scheduled anyway; this set is a belt-and-braces guard for the window
     /// where a check outlives its polling interval.
-    var watcherChecksInFlight: Set<UUID> = []
+    var watcherChecksInFlight: Set<UUID> = [] { didSet { UpgradeWork.shared.changed() } }
     /// LAST-RESORT fallback only: watcher outcomes whose durable outbox
     /// write FAILED (disk trouble). Normal watcher fires flow through
     /// `FireOutbox`; these in-memory messages exist so a fire still reaches
     /// the agent even when the outbox cannot be written — accepting, for
     /// that degraded case, the old crash-loss window.
-    var pendingWatcherFireMessages: [Message] = []
+    var pendingWatcherFireMessages: [Message] = [] { didSet { if oldValue.count != pendingWatcherFireMessages.count { UpgradeWork.shared.changed() } } }
 
     /// Cap on individually listed events in one external fire message; a
     /// larger batch is summarized with head + tail so a runaway caller can't
@@ -1549,7 +1551,7 @@ class ConversationManager: ObservableObject {
     /// serialization layer one: the dispatcher never starts a second run for
     /// a lane while one is in flight (SubagentSessionLocks additionally
     /// serializes against main-agent resumes of the same session).
-    var triageRunsInFlight: Set<String> = []
+    var triageRunsInFlight: Set<String> = [] { didSet { UpgradeWork.shared.changed() } }
     /// Test seam: shortens the bounded triage-quiescence waits in the wipe
     /// and the Mind-import barrier so their abort paths don't stall the
     /// selftest suite for the real 10s deadline.
@@ -1632,11 +1634,11 @@ class ConversationManager: ObservableObject {
     /// turn is running or memory maintenance is in flight — the caller shows
     /// the user why. On success the poll loop idles and new turns are
     /// refused until `endMindRestore()`.
-    var browserSettingsMutation = false
+    var browserSettingsMutation = false { didSet { UpgradeWork.shared.changed() } }
     /// The single settings writer (KEYLESS_WEB_AND_LIVE_MENU plan B.3) and
     /// its idle scheduler (B.5).
     var settingsWriterStorage: SettingsWriter?
-    var settingsApplyTask: Task<Void, Never>?
+    var settingsApplyTask: Task<Void, Never>? { didSet { UpgradeWork.shared.changed() } }
     var settingsApplyAgain = false
     var settingsRetryScheduled = false
     /// Lets a selftest await the writer spawned by a Telegram command.
@@ -1653,6 +1655,17 @@ class ConversationManager: ObservableObject {
     /// The default's coordinated `/upgrade`, running beside the poll loop
     /// (S2-12): `/status`, `/stop` and `/upgrade cancel` keep working.
     var upgradeCoordinatorTask: Task<Void, Never>?
+    var upgradeStarting = false
+    var ordinaryUpgradeRunning: Bool { upgradeStarting || upgradeCoordinatorTask != nil }
+    var upgradeIngress = 0 { didSet { UpgradeWork.shared.changed() } }
+    var upgradeQueryIngress = 0
+    var upgradePollingProducers = false
+    var upgradeExecution: Task<Void, Never>?
+    var upgradeDelivery: Task<Void, Never>?
+    var upgradeDeliveryAgain = false
+    var upgradeStaging: (UpgradeSelection.Target, StagedUpgrade, UpgradeBarrier.Identity)?
+    var upgradeExecutableForTesting: URL?
+    var upgradeEventForTesting: ((String) async -> Void)?
     weak var upgradeOwner: InstanceLease?
     var pendingUpgradeCheck: Task<Void, Never>?
     var pendingUpgradeCheckID: String?
@@ -1666,7 +1679,7 @@ class ConversationManager: ObservableObject {
     /// A terminal/app `/upgrade` handler is waiting for the coordinator task.
     var upgradeHandlerAwaiting = false
     var browserSettingsPollIngress = 0
-    var browserSettingsAppIngress = 0
+    var browserSettingsAppIngress = 0 { didSet { UpgradeWork.shared.changed() } }
     var browserSettingsCommandIngress = 0
 
     /// The email provider and AgentMail account the running pollers were
