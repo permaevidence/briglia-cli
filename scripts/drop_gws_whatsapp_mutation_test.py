@@ -98,6 +98,47 @@ MUTATIONS = [
     ("B34 the fallback is normalised only when the durable steps run", RI,
      [("        report.lastUserChannelReplacement = pairedTelegramAddress()\n        var state: State", "        var state: State"),
       ("            let telegram = report.lastUserChannelReplacement\n", "            let telegram = pairedTelegramAddress()\n            report.lastUserChannelReplacement = telegram\n")], ["M3"], None),
+
+    # 0.2.82 X1: silent retirement, including startup with old v1 records.
+    ("X82-R1 a local gws executable makes an unset provider legacy and schedules a notice", RI,
+     [('        if raw == "gws" {\n',
+       '        if raw == nil && FileManager.default.isExecutableFile(atPath: env.userBinGws) {\n'
+       '            state.gws = Gws(legacyUnset: true, conversion: .pending, notice: .pending)\n'
+       '        } else if raw == "gws" {\n')], ["G2", "M5.1b"], None),
+    ("X82-R2 silent cleanup writes none on a fresh install", RI,
+     [('if store[KeychainHelper.emailCalendarProviderKey] == "gws" {',
+       'if (store[KeychainHelper.emailCalendarProviderKey] ?? "gws") == "gws" {')], ["M5.1b", "G3"], None),
+    # Both transactions can independently repair an explicit gws selection.
+    ("X82-R3 explicit gws survives conversion and the fallback cleanup", RI,
+     [('if raw == "gws" || (raw == nil && gws.legacyUnset) {', 'if raw == nil && gws.legacyUnset {'),
+      ('                if store[KeychainHelper.emailCalendarProviderKey] == "gws" {\n'
+       '                    store[KeychainHelper.emailCalendarProviderKey] = EmailCalendarProvider.none.rawValue\n'
+       '                }\n', '')], ["G1", "M6b"], None),
+    ("X82-R4 both cleanup paths forget the retired OAuth client secret", RI,
+     [("                    store.removeValue(forKey: KeychainHelper.retiredGwsOAuthClientSecretKey)\n", ""),
+      ("                store.removeValue(forKey: KeychainHelper.retiredGwsOAuthClientSecretKey)\n"
+       "                if store", "                if store")], ["G1"], None),
+    ("X82-R5 WhatsApp cleanup leaves the enabled flag behind", RI,
+     [("            if env.defaults.object(forKey: whatsappEnabledDefaultsKey) != nil {\n"
+       "                env.defaults.removeObject(forKey: whatsappEnabledDefaultsKey)\n"
+       "            }\n", "")], ["W1b", "W4", "W5"], None),
+    ("X82-R6 a newly retired WhatsApp installation schedules a notice", RI,
+     [("folderDetail: nil, notice: .none)", "folderDetail: nil, notice: .pending)")], ["W1", "W3"], None),
+    ("X82-R7 old pending gws notices survive migration", RI,
+     [("if state.gws?.notice == .pending || state.gws?.notice == .attempted {",
+       "if state.gws?.notice == .attempted {")], ["M7b", "N2"], None),
+    ("X82-R8 old attempted WhatsApp notices survive migration", RI,
+     [("if state.whatsapp?.notice == .pending || state.whatsapp?.notice == .attempted {",
+       "if state.whatsapp?.notice == .pending {")], ["M7b", "N2"], None),
+    ("X82-R9 notice cancellation is never saved when cleanup is already complete", RI,
+     [("            if state != loaded { _ = persist(state, env, &report) }\n", "")], ["M8.1b", "M8d"], None),
+    ("X82-R10 startup sends a pending gws notice after a failed state write", S + "ConversationManager+Inbound.swift",
+     [("        startUpdateNoticeService()\n",
+       "        startUpdateNoticeService()\n"
+       "        if case .ok(let state) = RetiredIntegrations.load(RetiredIntegrations.env.stateURL),\n"
+       "           state.gws?.notice == .pending {\n"
+       '            Task { try? await self.sendText("Google Workspace (gws) has been retired.", to: self.ambientAddress) }\n'
+       "        }\n")], ["M8.1", "M8.2"], None),
 ]
 
 

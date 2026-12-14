@@ -845,6 +845,50 @@ BREAKS = [
      '("lab-infra", "infra", "Lab infra pack")', '("lab-infra", "onDemand", "Lab infra pack")', PACKS_SETUP, False),
     ("HB241 setup runs an Apple shim without developer tools", "DT1", "TelegramConcierge/Services/ToolPacks/PackCLT.swift",
      "        return developerTool(name, probe)\n", "        return path\n", group("developer-tools"), True),
+
+    # 0.2.82 X2: activity as observed over the host socket.
+    ("X82-A1 a main turn never increments turns_started", "HA3", STATUS,
+     "            if working { started += 1 }\n", "", group("socket"), False),
+    ("X82-A2 a main turn counts twice", "HA3", STATUS,
+     "            if working { started += 1 }\n", "            if working { started += 2 }\n", group("socket"), False),
+    ("X82-A3 releasing the run leaves activity working", "HA4", "TelegramConcierge/Services/ConversationManager.swift",
+     "            hostActivity.setWorking(activeRunId != nil && runMode != .setup)\n",
+     "            if activeRunId != nil && runMode != .setup { hostActivity.setWorking(true) }\n", group("socket"), False),
+    ("X82-A4 idle keeps the working span's timestamp", "HA4", STATUS,
+     "            since = Int(Date().timeIntervalSince1970)\n",
+     "            if working { since = Int(Date().timeIntervalSince1970) }\n", group("socket"), False),
+    ("X82-A5 a mid-turn progress message ends the working span", "HA3a", [
+        ("TelegramConcierge/Services/ConversationManager.swift",
+         "    private(set) var hostActivity = HostStatus.Activity()\n", "    var hostActivity = HostStatus.Activity()\n"),
+        ("TelegramConcierge/Services/ConversationManager+Channels.swift",
+         "        let target = lastMidTurnUserAddress ?? address\n",
+         "        hostActivity.setWorking(false)\n        let target = lastMidTurnUserAddress ?? address\n"),
+    ], None, None, group("socket"), False),
+    ("X82-A6 a setup exchange counts as a main turn", "HA1", [
+        ("TelegramConcierge/Services/ConversationManager.swift",
+         "    private(set) var hostActivity = HostStatus.Activity()\n", "    var hostActivity = HostStatus.Activity()\n"),
+        ("TelegramConcierge/Services/ConversationManager+SetupMode.swift",
+         "    func answerSetupExchange(to userMessage: Message) {\n",
+         "    func answerSetupExchange(to userMessage: Message) {\n"
+         "        hostActivity.setWorking(true)\n        defer { hostActivity.setWorking(false) }\n"),
+    ], None, None, group("socket"), False),
+    ("X82-A7 a turn waits inline for an unrelated parked retry", "HA11", "TelegramConcierge/Services/ConversationManager+Channels.swift",
+     "                    Task { await flushParkedOutbound() }\n",
+     "                    await flushParkedOutbound()\n", group("socket"), False),
+    ("X82-A8 the turn finishes without waiting for its final Telegram send", "HA10", "TelegramConcierge/Services/ConversationManager+MidTurn.swift",
+     "                            try await sendText(finalResponse, to: replyTo)\n",
+     "                            if replyTo.kind == .telegram {\n"
+     "                                _ = Task { try? await self.sendText(finalResponse, to: replyTo) }\n"
+     "                            } else {\n"
+     "                                try await sendText(finalResponse, to: replyTo)\n"
+     "                            }\n", group("socket"), False),
+    ("X82-A9 the turn finishes without waiting for its queued document", "HA12", "TelegramConcierge/Services/ConversationManager+MidTurn.swift",
+     "                        try await self?.sendDocument(data, filename: filename, caption: caption, mimeType: mimeType, to: replyTo)\n",
+     "                        _ = Task { @MainActor [weak self] in\n"
+     "                            try? await self?.sendDocument(data, filename: filename, caption: caption, mimeType: mimeType, to: replyTo)\n"
+     "                        }\n", group("socket"), False),
+    ("X82-A10 turns_finished is a JSON boolean instead of an integer", "HS1a", STATUS,
+     '"turns_finished": started - (working ? 1 : 0)', '"turns_finished": started > (working ? 1 : 0)', group("socket"), False),
 ]
 
 
