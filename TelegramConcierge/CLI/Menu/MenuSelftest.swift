@@ -342,18 +342,18 @@ final class MenuFakeWorld: @unchecked Sendable {
             }
             if model == "vendor/gone" { return ["ok": false, "reason": "endpoint returned HTTP 410 — ref 403"] }
             if model == "vendor/metadata" {
-                return ["ok": false, "reason": #"endpoint returned HTTP 422 — {"error":{"message":"Model vendor/metadata is unavailable (ref 403)","metadata":{"reason":"authentication"}}}"#]
+                return ["ok": false, "reason": #"endpoint returned HTTP 422 — {"error":{"message":"Model vendor/metadata is not available (ref 403)","metadata":{"reason":"authentication failed"}}}"#]
             }
             if model == "vendor/cut" {
                 let id = String(repeating: "x", count: 60)
-                let body = #"{"error":{"message":"Model vendor/cut is unavailable","metadata":{"reason":"authentication","id":"\#(id)"}}}"#
+                let body = #"{"error":{"message":"Model vendor/cut is no longer available","metadata":{"reason":"authentication","id":"\#(id)"}}}"#
                 return ["ok": false, "reason": "endpoint returned HTTP 400 — \(body.prefix(140))"]
             }
             if model == "vendor/body-auth" {
                 return ["ok": false, "reason": "endpoint returned HTTP 400 — Invalid API key"]
             }
             if model == "vendor/json-auth" {
-                return ["ok": false, "reason": #"endpoint returned HTTP 400 — {"error":{"message":"Invalid API key for model vendor/json-auth","metadata":{"reason":"unknown model"}}}"#]
+                return ["ok": false, "reason": #"endpoint returned HTTP 400 — {"error":{"message":"Invalid API key for model vendor/json-auth","metadata":{"reason":"unknown account"}}}"#]
             }
         }
         if kind == "telegram" {

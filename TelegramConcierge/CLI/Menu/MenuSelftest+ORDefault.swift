@@ -363,7 +363,7 @@ extension MenuSelftestContext {
                 if let userID { response["user_id"] = userID }
                 return json(response)
             }
-            var variants: [(name: String, model: String, body: String, expected: Failure, checkMenu: Bool)] = [
+            var variants: [(name: String, model: String, excerpt: String, expected: Failure, checkMenu: Bool)] = [
                 ("plain", model, body("Invalid request format"), expected, false),
                 ("incidental key", model, body("Unexpected key in request body"), expected, false),
                 ("metadata 401", model, body("Provider returned error", raw: "HTTP 401"), expected, false),
@@ -373,20 +373,42 @@ extension MenuSelftestContext {
                 ("user_id", model, body("Request failed", userID: "user_a401b403"), expected, false)
             ]
             if status == 400 || status == 422 {
+                let retired = "vendor/retired-instruct-70b-2025-01-15"
+                func truncatedBody(_ message: String) -> String {
+                    // Keep code first and cut only the closing quote and brace of user_id.
+                    let full = #"{"error":{"code":\#(status),"message":"\#(message)"},"user_id":"user_abcdefghijklmnopqrstuvwxyz0"}"#
+                    check("or-picker R12 HTTP \(status) 142-character body for \(message)", full.count == 142)
+                    return String(full.prefix(140))
+                }
                 variants += [
                     ("invalid API key", model, body("Invalid API key"), .keyError, false),
                     ("no auth credentials", model, body("No auth credentials found"), .keyError, status == 422),
                     ("invalid model ID", monkey, body("\(monkey) is not a valid model ID"), .modelUnavailable, false),
-                    ("no endpoints", model, body("No endpoints found for \(model)"), .modelUnavailable, status == 422)
+                    ("no endpoints", model, body("No endpoints found for \(model)"), .modelUnavailable, status == 422),
+                    ("truncated model error", retired, truncatedBody("\(retired) is not a valid model ID"), .modelUnavailable, status == 400),
+                    ("truncated auth error", retired, truncatedBody("Missing authentication: \(retired)"), .keyError, false)
                 ]
+            }
+            switch status {
+            case 400:
+                // Include a literal auth match so this fails if model stripping is removed.
+                let echoed = "vendor/authentication-failed-unauthorized"
+                variants.append(("echoed auth wording", echoed, "Request failed for model \(echoed)", .other, false))
+            case 401:
+                variants.append(("model wording", model, body("\(model) is not a valid model"), .keyError, false))
+            case 404:
+                variants.append(("auth wording", model, body("Invalid API key"), .modelUnavailable, false))
+            case 503:
+                variants.append(("no endpoints", model, body("No endpoints found"), .other, false))
+            default: break
             }
             for variant in variants {
                 let label = "or-picker R12 HTTP \(status) \(variant.name)"
-                let reason = "endpoint returned HTTP \(status) — \(variant.body.prefix(140))"
+                let reason = "endpoint returned HTTP \(status) — \(variant.excerpt)"
                 let actual = MenuWorkflow.openRouterProbeFailure(reason, model: variant.model)
                 check("\(label) → \(variant.expected.rawValue)",
-                      (1...140).contains(variant.body.count) && actual == variant.expected,
-                      "got \(actual.rawValue) for \(variant.body)")
+                      (1...140).contains(variant.excerpt.count) && actual == variant.expected,
+                      "got \(actual.rawValue) for \(variant.excerpt)")
 
                 if variant.checkMenu {
                     let w = world()

@@ -1878,30 +1878,16 @@ final class MenuWorkflow {
         default: return .other
         }
 
-        guard parts.count == 2, let message = probeErrorMessage(parts[1]) else { return .other }
-        let lower = message.lowercased().replacingOccurrences(of: model.lowercased(), with: "")
-        let modelErrors = ["not a valid model", "model not found", "no endpoints", "unknown model"]
+        // The probe can cut JSON at 140 characters, even after a complete error phrase.
+        guard parts.count == 2 else { return .other }
+        let lower = parts[1].replacingOccurrences(of: model, with: "").lowercased()
+        let modelErrors = ["not a valid model", "model not found", "no endpoints found",
+                           "unknown model", "is not available", "no longer available"]
         if modelErrors.contains(where: { lower.contains($0) }) { return .modelUnavailable }
-        let authErrors = ["invalid api key", "no auth credentials found", "unauthorized", "authentication"]
+        let authErrors = ["invalid api key", "no auth credentials", "missing authentication",
+                          "unauthorized", "authentication failed"]
         if authErrors.contains(where: { lower.contains($0) }) { return .keyError }
-        if lower.contains("unreachable") { return .other }
-        let failures = ["invalid", "not a valid", "unknown", "not found", "unavailable", "not available",
-                        "no longer", "does not exist", "doesn't exist", "retired"]
-        return lower.contains("model") && failures.contains(where: { lower.contains($0) }) ? .modelUnavailable : .other
-    }
-
-    private static func probeErrorMessage(_ excerpt: Substring) -> String? {
-        let body = excerpt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard body.hasPrefix("{") || body.hasPrefix("[") else { return body }
-        if let object = try? JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String: Any] {
-            let error = object["error"] as? [String: Any] ?? object
-            return error["message"] as? String
-        }
-        // The probe cuts the body at 140 characters. Keep a leading message
-        // from a cut response without searching the remaining metadata.
-        let leadingMessage = #/\{\s*(?:"error"\s*:\s*\{\s*)?"message"\s*:\s*"((?:[^"\\]|\\.)*)/#
-        guard let match = body.prefixMatch(of: leadingMessage) else { return nil }
-        return try? JSONDecoder().decode(String.self, from: Data("\"\(match.1)\"".utf8))
+        return .other
     }
 
     /// A new OpenCode Go or OpenRouter key: checked against the service,
