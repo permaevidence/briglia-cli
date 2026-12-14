@@ -92,6 +92,7 @@ final class MenuFakeWorld: @unchecked Sendable {
     var applied: [[String: Any]] = []
     var probes: [String] = []
     var orProbeModels: [String] = []
+    var orProbeKeys: [String] = []
     var orProbeFailures: [String: String] = [:]
     var scan: MenuTelegramScan = .waiting
     var scanCount = 0
@@ -327,6 +328,7 @@ final class MenuFakeWorld: @unchecked Sendable {
         if kind == "openrouter" {
             let model = req["model"] as? String ?? ""
             orProbeModels.append(model)
+            orProbeKeys.append(req["api_key"] as? String ?? "")
             if let reason = orProbeFailures[model] { return ["ok": false, "reason": reason] }
             if model == "nobody/nothing" { return ["ok": false, "reason": "endpoint returned HTTP 400 — not a valid model ID"] }
             if model == "vendor/monkey" || model == "vendor/keyword" {

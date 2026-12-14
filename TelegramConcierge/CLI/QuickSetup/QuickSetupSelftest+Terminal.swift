@@ -124,6 +124,44 @@ enum QuickSetupTerminalBattery {
         return s
     }
 
+    private static func recoveryChecks(_ t: MenuSelftestContext) async {
+        for fixture in OpenRouterRecoveryFixture.cases {
+            let w = freshWorld(t)
+            fixture.prepare(w)
+            let wf = await workflow(t, w)
+            let script = QuickSetupScript(forbidQuestions: true)
+            let g = Greetings()
+            g.progress = QuickSetupFlow.progressMarker
+            let key = w.good["openrouter"]!
+            // A service error must stop even an interactive resume before another paste.
+            let options = QuickSetupOptions(name: "Dev", yes: fixture.outcome == .rejected)
+            let result = await QuickSetupFlow(menu: wf, options: options, secrets: QuickSetupSecrets(openRouter: key),
+                                              io: script.io, system: system(w, g)).run()
+            let section = t.lastOpenRouterSection(w)
+            let label = "qs J recovery \(fixture.label)"
+            t.check("\(label) stops at OpenRouter after the expected probes",
+                    result == .failed(1) && !script.askedWhenForbidden && !script.has("[3/5]") && !g.complete
+                    && !script.has(key) && fixture.matchesProbes(w), "\(w.orProbeModels)")
+            t.check("\(label) keeps the saved model and vision",
+                    OpenRouterPinMap.effectiveORModel(w.snap.orStore) == fixture.model
+                    && w.snap.orStore[ProviderProfiles.openrouterTextOnlyKey] == "true" && w.orHostAsks.isEmpty)
+            if fixture.outcome == .notice {
+                t.check("\(label) restores the key with a terminal model choice hint",
+                        script.has("Your key works, but \(fixture.model) isn't available any more. Run `briglia setup` to choose another model.")
+                        && section["api_key"] as? String == key && section["model"] as? String == fixture.model
+                        && section["text_only"] as? Bool == true && w.snap.orStore[KeychainHelper.openRouterApiKeyKey] == "set")
+            } else {
+                let rejected = fixture.outcome == .rejected
+                t.check("\(label) reports the last failure without saving",
+                        section.isEmpty && w.snap.orStore[KeychainHelper.openRouterApiKeyKey] == nil
+                        && !script.has("Your key works") && script.has("OpenRouter refused this key.") == rejected
+                        && (rejected || script.has(fixture.lastError))
+                        && (fixture.outcome != .temporary || script.has("Try again later.")))
+            }
+            await wf.shutdown()
+        }
+    }
+
     static func battery(_ t: MenuSelftestContext) async {
         let good = MenuFakeWorld(toolMarker: URL(fileURLWithPath: "/nonexistent")).good
         let chat = "5551234567"
@@ -484,6 +522,8 @@ enum QuickSetupTerminalBattery {
                     && OpenRouterPinMap.effectiveORModel(w.snap.orStore) == model)
             await wf.shutdown()
         }
+
+        await recoveryChecks(t)
 
         // ── K. The greeting can't be sent: setup still done, the user is told.
         do {

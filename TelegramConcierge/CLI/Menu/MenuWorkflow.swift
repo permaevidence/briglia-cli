@@ -177,6 +177,7 @@ final class MenuWorkflow {
         var committed = false
         /// A restored OpenRouter key needs a new model before setup can continue.
         var unavailableModel: String?
+        var retryLater = false
         /// (0.2.80) This request's paste's own final outcome, for its
         /// response (`siwc_outcome`): never a field another request can take.
         var pasteOutcome: SIWCFlow.Status?
@@ -1027,11 +1028,12 @@ final class MenuWorkflow {
             return nil
         }
         var out: [String: Any] = ["ok": result.0, "status": status(generation: g)]
-        if result.0, pending.pending { result.1 = pendingNote }
-        else if result.0, let model = pending.unavailableModel {
+        if pending.retryLater { out["retry_later"] = true }
+        if result.0, let model = pending.unavailableModel {
             out["unavailable_model"] = model
-            result.1 = Self.unavailableModelMessage(model, lang: lang, terminal: false)
-        }
+            let notice = Self.unavailableModelMessage(model, lang: lang, terminal: false)
+            result.1 = pending.pending ? pendingNote + " " + notice : notice
+        } else if result.0, pending.pending { result.1 = pendingNote }
         // (0.2.80) This request's paste's own final outcome, for the page to
         // show when what it renders does not (`pasteOutcomeJSON`).
         if let own = pending.pasteOutcome { out["siwc_outcome"] = pasteOutcomeJSON(own) }
@@ -1860,36 +1862,6 @@ final class MenuWorkflow {
             + (terminal ? "Run `briglia setup` to choose another model." : "Choose another model.")
     }
 
-    enum OpenRouterProbeFailure: String {
-        case keyError = "key_error", modelUnavailable = "model_unavailable", other
-    }
-
-    /// Only 400 and 422 need the provider's explanation. The other statuses
-    /// decide both the fallback and whether to tell the user the key was refused.
-    static func openRouterProbeFailure(_ reason: String, model: String) -> OpenRouterProbeFailure {
-        let prefix = "endpoint returned HTTP "
-        guard reason.hasPrefix(prefix) else { return .other }
-        let parts = reason.dropFirst(prefix.count).split(separator: " — ", maxSplits: 1, omittingEmptySubsequences: false)
-        guard let status = parts.first else { return .other }
-        switch status {
-        case "401", "403": return .keyError
-        case "404", "410": return .modelUnavailable
-        case "400", "422": break
-        default: return .other
-        }
-
-        // The probe can cut JSON at 140 characters, even after a complete error phrase.
-        guard parts.count == 2 else { return .other }
-        let lower = parts[1].replacingOccurrences(of: model, with: "").lowercased()
-        let modelErrors = ["not a valid model", "model not found", "no endpoints found",
-                           "unknown model", "is not available", "no longer available"]
-        if modelErrors.contains(where: { lower.contains($0) }) { return .modelUnavailable }
-        let authErrors = ["invalid api key", "no auth credentials", "missing authentication",
-                          "unauthorized", "authentication failed"]
-        if authErrors.contains(where: { lower.contains($0) }) { return .keyError }
-        return .other
-    }
-
     /// A new OpenCode Go or OpenRouter key: checked against the service,
     /// then saved with the lane's current (or default) model and switched
     /// to. The key never goes back to the page.
@@ -1913,25 +1885,23 @@ final class MenuWorkflow {
         if lane == .openrouter, CredentialCatalog.unsafeModelInput(model, store: env.modelInputStore(), apiKey: key) {
             return (false, modelKeyWarning)
         }
-        let probe = await env.probe(lane == .opencode ? ["kind": "opencode", "api_key": key]
-                                                      : ["kind": "openrouter", "api_key": key, "model": model])
-        try checkpoint()
-        let probeFailed = probe["ok"] as? Bool != true
-        if probeFailed {
-            let reason = Self.probeReason(probe)
-            let failure = lane == .openrouter ? Self.openRouterProbeFailure(reason, model: model) : nil
-            guard savedOR != nil, snapshot.orStore[KeychainHelper.openRouterApiKeyKey] == nil,
-                  failure == .modelUnavailable,
-                  let alternate = OpenRouterPresets.picker.first(where: { $0.id != model }) else {
-                return (false, keyError(service: lane.title(lang), reason, openRouterFailure: failure))
+        var unavailable = false
+        if lane == .openrouter {
+            let restoring = savedOR != nil && snapshot.orStore[KeychainHelper.openRouterApiKeyKey] == nil
+            switch try await OpenRouterKeyRecovery.verify(model: model, key: key, restoring: restoring,
+                                                          probe: env.probe, checkpoint: checkpoint) {
+            case .verified: break
+            case .unavailable: unavailable = true
+            case .failed(let failure):
+                // A service error cannot be fixed by asking for the same key again.
+                Self.requestPending?.retryLater = restoring && failure.decision != .keyRejected
+                return (false, failure.message(lang: lang))
             }
-            // Validate only the key on the default (next preset if the
-            // default itself failed). Never save this probe's model.
-            let fallback = await env.probe(["kind": "openrouter", "api_key": key, "model": alternate.id])
+        } else {
+            let probe = await env.probe(["kind": "opencode", "api_key": key])
             try checkpoint()
-            guard fallback["ok"] as? Bool == true else {
-                let reason = Self.probeReason(fallback)
-                return (false, keyError(service: lane.title(lang), reason, openRouterFailure: Self.openRouterProbeFailure(reason, model: alternate.id)))
+            guard probe["ok"] as? Bool == true else {
+                return (false, keyError(service: lane.title(lang), Self.probeReason(probe)))
             }
         }
         // OpenRouter: the host pin is decided by setup-api's one model/pin
@@ -1950,7 +1920,7 @@ final class MenuWorkflow {
                                             textOnly: keepVision ? stored.textOnly : nil,
                                             effort: stored.effort.isEmpty ? nil : stored.effort,
                                             activate: activatesOnSave(lane, isActive: activeLane == lane), extra: extra, basis: basis, checkpoint: checkpoint)
-        if result.0, probeFailed { Self.requestPending?.unavailableModel = model }
+        if result.0, unavailable { Self.requestPending?.unavailableModel = model }
         return result
     }
 
@@ -2774,7 +2744,7 @@ final class MenuWorkflow {
 
     // MARK: Messages
 
-    static func probeReason(_ payload: [String: Any]) -> String {
+    nonisolated static func probeReason(_ payload: [String: Any]) -> String {
         (payload["reason"] as? String) ?? ((payload["error"] as? [String: Any])?["message"] as? String) ?? "the check failed"
     }
 
@@ -2816,11 +2786,9 @@ final class MenuWorkflow {
         return keyError(service: service, reason)
     }
 
-    func keyError(service: String, _ reason: String, openRouterFailure: OpenRouterProbeFailure? = nil) -> String {
+    func keyError(service: String, _ reason: String) -> String {
         let lower = reason.lowercased()
-        let refused = openRouterFailure.map { $0 == .keyError }
-            ?? (reason.contains("HTTP 401") || reason.contains("HTTP 403") || lower.contains("unauthorized") || lower.contains("invalid"))
-        if refused {
+        if reason.contains("HTTP 401") || reason.contains("HTTP 403") || lower.contains("unauthorized") || lower.contains("invalid") {
             return L("\(service) refused this key. Make sure you copied the whole key, then paste it again.", "\(service) ha rifiutato questa chiave. Controlla di averla copiata tutta, poi incollala di nuovo.")
         }
         if reason.contains("HTTP 429") || lower.contains("quota") || lower.contains("insufficient") {

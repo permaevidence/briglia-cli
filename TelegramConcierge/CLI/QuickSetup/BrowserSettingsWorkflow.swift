@@ -34,7 +34,7 @@ final class BrowserSettingsWorkflow {
     let auth: PageAuthorizer
     var env: Environment
     private var busy = false
-    private var receipt: (digest: Data, generation: Int, time: Date)?
+    private var receipt: (digest: Data, generation: Int, time: Date, unavailableModel: String?)?
     private var pending: String?
     init(auth: PageAuthorizer, env: Environment = Environment()) { self.auth = auth; self.env = env }
     private func failure(_ code: String, _ message: String) -> [String: Any] {
@@ -74,19 +74,36 @@ final class BrowserSettingsWorkflow {
             return (result["ok"] as? Bool == true ? 200 : 400, result)
         }
         guard verb == "verify" || verb == "save" else { return (404, [:]) }
-        let request = try resolve(body)
+        let (request, restore) = try resolve(body)
         let data = try JSONSerialization.data(withJSONObject: request, options: [.sortedKeys])
         let digest = Data(SHA256.hash(data: data))
         if verb == "verify" {
             receipt = nil
             let result: [String: Any]
-            if let provider = request["provider"] as? [String: Any], provider["profile"] as? String == "chatgpt" {
+            var unavailableModel: String?
+            if let restore {
+                switch try await OpenRouterKeyRecovery.verify(model: restore.model, key: restore.key, restoring: true,
+                                                              probe: env.probe, checkpoint: checkpoint) {
+                case .verified: break
+                case .unavailable: unavailableModel = restore.model
+                case .failed(let error):
+                    return (400, failure(error.decision == .keyRejected ? "key_rejected" : "probe_failed",
+                                         error.message(lang: env.language)))
+                }
+                result = ["ok": true]
+            } else if let provider = request["provider"] as? [String: Any], provider["profile"] as? String == "chatgpt" {
                 result = await env.subscription(subscriptionRequest(provider, action: "probe"), checkpoint)
             } else if let probe = probeRequest(request) { result = await env.probe(probe) }
             else { result = ["ok": true] }
             try checkpoint()
             guard result["ok"] as? Bool == true else { return (400, result) }
-            receipt = (digest, g, Date())
+            receipt = (digest, g, Date(), unavailableModel)
+            if unavailableModel != nil {
+                let message = env.language == "it"
+                    ? "La tua chiave funziona. Salvala prima di scegliere un altro modello."
+                    : "Your key works. Save it before choosing another model."
+                return (200, ["ok": true, "message": message])
+            }
             return (200, ["ok": true, "message": "Verified. Save to apply this section."])
         }
         guard let proof = receipt, proof.digest == digest, proof.generation == g,
@@ -102,6 +119,7 @@ final class BrowserSettingsWorkflow {
            provider["profile"] as? String == ProviderProfiles.Profile.openrouter.rawValue,
            let model = provider["model"] as? String, provider["host_listing"] == nil {
             let store = env.loadStore()
+            if proof.unavailableModel != nil, let restore { provider["text_only"] = restore.textOnly }
             let key = (provider["api_key"] as? String) ?? store[KeychainHelper.openRouterApiKeyKey]
             // The basis is read BEFORE the listing and handed over with it:
             // setup-api enforces it under the store lock, so this older
@@ -121,7 +139,7 @@ final class BrowserSettingsWorkflow {
         guard await env.beginMutation() else { return (409, failure("agent_busy", "Briglia is working. Retry Save when the current turn and background work finish.")) }
         defer { env.endMutation() }
         try checkpoint()
-        let current = try JSONSerialization.data(withJSONObject: resolve(body), options: [.sortedKeys])
+        let current = try JSONSerialization.data(withJSONObject: resolve(body).request, options: [.sortedKeys])
         guard Data(SHA256.hash(data: current)) == digest else {
             receipt = nil
             return (409, failure("not_verified", "Stored settings changed. Verify again."))
@@ -135,6 +153,11 @@ final class BrowserSettingsWorkflow {
         await env.reload()
         try checkpoint()
         guard result["ok"] as? Bool == true else { return (400, result) }
+        if let model = proof.unavailableModel {
+            return (200, ["ok": true, "unavailable_model": model,
+                          "message": MenuWorkflow.unavailableModelMessage(model, lang: env.language, terminal: false),
+                          "openrouter_models": OpenRouterPresets.picker.map { ["id": $0.id, "label": $0.label] }])
+        }
         let notice = OpenRouterProviderPin.noticeText(fromReply: result["openrouter_host_pin"] as? [String: Any]).map { " " + $0 } ?? ""
         return (200, ["ok": true, "message": "Saved. Changes apply to the next message." + notice])
     }
@@ -146,7 +169,8 @@ final class BrowserSettingsWorkflow {
         receipt = nil
     }
     struct Invalid: LocalizedError { let text: String; var errorDescription: String? { text } }
-    private func resolve(_ body: [String: Any]) throws -> [String: Any] {
+    private typealias OpenRouterRestore = (model: String, key: String, textOnly: Bool)
+    private func resolve(_ body: [String: Any]) throws -> (request: [String: Any], restore: OpenRouterRestore?) {
         guard Set(body.keys) == ["section", "values"], let section = body["section"] as? String,
               let values = body["values"] as? [String: Any] else { throw Invalid(text: "Choose one settings section.") }
         func text(_ name: String, fallback: String? = nil, required: Bool = true) throws -> String {
@@ -168,7 +192,8 @@ final class BrowserSettingsWorkflow {
             let model = try text("model")
             // Both verify and save resolve the submission, including the
             // final recheck under the mutation gate.
-            if CredentialCatalog.unsafeModelInput(model, store: env.loadStore(),
+            let store = env.loadStore()
+            if CredentialCatalog.unsafeModelInput(model, store: store,
                                                    apiKey: (values["api_key"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)) {
                 throw Invalid(text: env.language == "it" ? "Sembra una chiave, non il nome di un modello."
                                                         : "That looks like a key, not a model name.")
@@ -223,10 +248,20 @@ final class BrowserSettingsWorkflow {
                     provider["native_tool_media"] = try boolean("native_tool_media", default: KeychainHelper.load(key: ProviderProfiles.customNativeMediaKey) != "false")
                 }
             }
-            return ["provider": provider]
+            // Only a missing key with the displayed saved model unchanged
+            // qualifies for recovery. Bind that snapshot to the verification
+            // digest, the recheck under the gate and the locked profile save.
+            var restore: OpenRouterRestore?
+            if profile == .openrouter, let key = provider["api_key"] as? String,
+               OpenRouterPinMap.trimmed(store[KeychainHelper.openRouterApiKeyKey]).isEmpty,
+               OpenRouterPinMap.effectiveORModel(store) == model {
+                restore = (model, key, OpenRouterPinMap.trimmed(store[ProviderProfiles.openrouterTextOnlyKey]) == "true")
+                provider["expected_basis"] = SetupAPICore.basisJSON(.of(store), settings: OpenRouterProviderPin.settingsDigest(store))
+            }
+            return (["provider": provider], restore)
         }
         guard ["openai", "serper", "jina"].contains(section), Set(values.keys) == ["api_key"] else { throw Invalid(text: "Unknown settings section or fields.") }
-        return [section: ["api_key": try text("api_key")]]
+        return ([section: ["api_key": try text("api_key")]], nil)
     }
     /// The custom endpoint's saved key and address, read together from one
     /// snapshot (each trimmed, empty as nil, as the separate reads were).

@@ -8,6 +8,55 @@ import Glibc
 import Darwin
 #endif
 
+/// Independent expected probe sequences for the menu, quick setup and settings.
+struct OpenRouterRecoveryFixture {
+    enum Outcome { case notice, rejected, temporary, error }
+    let steps: [(model: String, status: Int)]
+    let outcome: Outcome
+
+    static var cases: [Self] {
+        let saved = "vendor/previous", setup = "deepseek/deepseek-v4.1-flash-1214"
+        let last = "deepseek/deepseek-v4.1-flash-1017"
+        return [
+            Self(steps: [(saved, 404), (setup, 200)], outcome: .notice),
+            Self(steps: [(saved, 400), (setup, 401)], outcome: .rejected),
+            Self(steps: [(saved, 404), (setup, 404), (last, 200)], outcome: .notice),
+            Self(steps: [(saved, 404), (setup, 404), (last, 404)], outcome: .error),
+            Self(steps: [(last, 404), (setup, 404)], outcome: .error),
+            Self(steps: [(saved, 402)], outcome: .temporary),
+            Self(steps: [(saved, 429)], outcome: .temporary),
+            Self(steps: [(saved, 503)], outcome: .temporary),
+            Self(steps: [(saved, 408)], outcome: .temporary),
+            Self(steps: [(saved, 0)], outcome: .temporary),
+            Self(steps: [(saved, 418), (setup, 410), (last, 403)], outcome: .rejected),
+            Self(steps: [(saved, 410), (setup, 400)], outcome: .error),
+            Self(steps: [(saved, 422), (setup, 503)], outcome: .temporary),
+            Self(steps: [(saved, 404), (setup, 410), (last, 429)], outcome: .temporary)
+        ]
+    }
+
+    var model: String { steps[0].model }
+    var label: String { "\(model) \(steps.map { $0.status })" }
+    var lastError: String { reason(steps.last!.status) }
+    private func reason(_ status: Int) -> String {
+        status == 0 ? "endpoint unreachable: timed out" : "endpoint returned HTTP \(status) — Invalid API key, unknown model"
+    }
+
+    func prepare(_ w: MenuFakeWorld) {
+        w.snap.orStore[KeychainHelper.openRouterModelKey] = model
+        w.snap.orStore[ProviderProfiles.openrouterTextOnlyKey] = "true"
+        w.snap.providers["openrouter"] = MenuSnapshot.Provider(textOnly: true)
+        for (candidate, status) in steps where status != 200 {
+            w.orProbeFailures[candidate] = reason(status)
+        }
+    }
+
+    func matchesProbes(_ w: MenuFakeWorld) -> Bool {
+        w.orProbeModels == steps.map { $0.model }
+            && w.orProbeKeys == Array(repeating: w.good["openrouter"]!, count: steps.count)
+    }
+}
+
 /// Owner request 2026-10-15: new users are steered to OpenRouter (not the
 /// ChatGPT subscription); the setup says the default model is DeepSeek V4.1
 /// Flash 1214 with Cloudflare suggested, and a NEW OpenRouter setup is pinned to
@@ -314,11 +363,22 @@ extension MenuSelftestContext {
     }
 
     private func openRouterKeyRecovery(ds1214: String) async {
-        for (model, lang) in [("nobody/nothing", "en"), ("nobody/nothing", "it"),
-                              ("vendor/monkey", "en"), ("vendor/keyword", "en"),
-                              ("vendor/retired", "en"), ("vendor/gone", "en"),
-                              ("vendor/metadata", "en"), ("vendor/cut", "en")] {
+        let id = String(repeating: "x", count: 60)
+        let body = #"{"error":{"message":"Model vendor/cut is unavailable","metadata":{"reason":"authentication","id":"\#(id)"}}}"#
+        let originals = [
+            "vendor/metadata": #"endpoint returned HTTP 422 — {"error":{"message":"Model vendor/metadata is unavailable (ref 403)","metadata":{"reason":"authentication"}}}"#,
+            "vendor/cut": "endpoint returned HTTP 400 — \(body.prefix(140))",
+            "vendor/json-auth": #"endpoint returned HTTP 400 — {"error":{"message":"Invalid API key for model vendor/json-auth","metadata":{"reason":"unknown model"}}}"#
+        ]
+        let current = [("nobody/nothing", "en"), ("nobody/nothing", "it"),
+                       ("vendor/monkey", "en"), ("vendor/keyword", "en"),
+                       ("vendor/retired", "en"), ("vendor/gone", "en"),
+                       ("vendor/metadata", "en"), ("vendor/cut", "en"), ("vendor/json-auth", "en")]
+        var cases: [(String, String, String?)] = current.map { ($0.0, $0.1, nil) }
+        for model in originals.keys.sorted() { cases.append((model, "en", originals[model])) }
+        for (model, lang, reason) in cases {
             let w = world()
+            w.orProbeFailures[model] = reason
             w.snap.orStore[KeychainHelper.openRouterModelKey] = model
             w.snap.providers["openrouter"] = MenuSnapshot.Provider(textOnly: true)
             w.snap.orStore[ProviderProfiles.openrouterTextOnlyKey] = "true"
@@ -328,7 +388,8 @@ extension MenuSelftestContext {
             let expected = lang == "it" ? "La tua chiave funziona, ma \(model) non è più disponibile. Scegli un altro modello."
                                         : "Your key works, but \(model) isn't available any more. Choose another model."
             let section = lastOpenRouterSection(w)
-            check("or-picker: a retired model leaves the restored key and picker available (\(model), \(lang))",
+            let variant = reason == nil ? "" : " at e461d665"
+            check("or-picker: a retired model leaves the restored key and picker available (\(model), \(lang))\(variant)",
                   ok(r) && msg(r) == expected && r["unavailable_model"] as? String == model
                   && w.orProbeModels == [model, ds1214] && section["api_key"] as? String == w.good["openrouter"]
                   && section["model"] as? String == model && section["text_only"] as? Bool == true
@@ -345,26 +406,69 @@ extension MenuSelftestContext {
             let r = await act(wf, ["action": "provider_key", "profile": "openrouter", "key": "bad-key"])
             check("or-picker: rejection on the saved or fallback model never saves a key (\(model))",
                   !ok(r) && msg(r).contains("refused this key") && r["unavailable_model"] == nil
-                  && w.orProbeModels == (model == "vendor/retired" ? [model, ds1214] : [model])
+                  && w.orProbeModels == (["vendor/retired", "vendor/body-auth", "vendor/json-auth"].contains(model) ? [model, ds1214] : [model])
                   && w.applied.isEmpty && OpenRouterPinMap.effectiveORModel(w.snap.orStore) == model)
+        }
+        do {
+            let model = "vendor/json-auth", w = world()
+            w.snap.orStore[KeychainHelper.openRouterModelKey] = model
+            w.orProbeFailures[model] = originals[model]
+            w.orProbeFailures[ds1214] = "endpoint returned HTTP 401 — Unknown model"
+            let wf = await make(w)
+            let r = await act(wf, ["action": "provider_key", "profile": "openrouter", "key": w.good["openrouter"]!])
+            check("or-picker: original json-auth 400 then default 401 rejects the key",
+                  !ok(r) && msg(r).contains("refused this key") && r["unavailable_model"] == nil
+                  && w.orProbeModels == [model, ds1214] && w.applied.isEmpty)
+            await wf.shutdown()
+        }
+        for fixture in OpenRouterRecoveryFixture.cases {
+            let w = world()
+            fixture.prepare(w)
+            let wf = await make(w)
+            let key = w.good["openrouter"]!
+            let r = await act(wf, ["action": "provider_key", "profile": "openrouter", "key": key])
+            let label = "or-picker recovery \(fixture.label)"
+            check("\(label) uses the same key in exact probe order", fixture.matchesProbes(w), "\(w.orProbeModels)")
+            check("\(label) keeps the model and vision", OpenRouterPinMap.effectiveORModel(w.snap.orStore) == fixture.model
+                  && w.snap.orStore[ProviderProfiles.openrouterTextOnlyKey] == "true" && w.orHostAsks.isEmpty)
+            if fixture.outcome == .notice {
+                let section = lastOpenRouterSection(w)
+                check("\(label) saves only the original choice with the picker",
+                      ok(r) && r["unavailable_model"] as? String == fixture.model && !presetRows(wf).isEmpty
+                      && msg(r) == "Your key works, but \(fixture.model) isn't available any more. Choose another model."
+                      && section["api_key"] as? String == key && section["model"] as? String == fixture.model
+                      && section["text_only"] as? Bool == true && w.snap.orStore[KeychainHelper.openRouterApiKeyKey] == "set")
+            } else {
+                let rejected = fixture.outcome == .rejected
+                check("\(label) shows the last failure and writes nothing",
+                      !ok(r) && r["unavailable_model"] == nil && w.applied.isEmpty
+                      && w.snap.orStore[KeychainHelper.openRouterApiKeyKey] == nil
+                      && msg(r).contains("refused this key") == rejected && (rejected || msg(r).contains(fixture.lastError))
+                      && (fixture.outcome != .temporary || msg(r).contains("Try again later.")), msg(r))
+            }
+            await wf.shutdown()
         }
     }
 
     private func openRouterProbeTable() async {
-        typealias Failure = MenuWorkflow.OpenRouterProbeFailure
-        let statuses: [(Int, Failure)] = [
-            (400, .other), (401, .keyError), (402, .other), (403, .keyError),
-            (404, .modelUnavailable), (408, .other), (410, .modelUnavailable), (422, .other),
-            (429, .other), (500, .other), (502, .other), (503, .other)
+        typealias Decision = OpenRouterKeyRecovery.Decision
+        let statuses: [(Int, Decision)] = [
+            (400, .tryDefault), (401, .keyRejected), (402, .temporary), (403, .keyRejected),
+            (404, .tryDefault), (408, .temporary), (410, .tryDefault), (422, .tryDefault),
+            (429, .temporary), (500, .temporary), (502, .temporary), (503, .temporary),
+            (200, .saved)
         ]
         let model = "vendor/flash", monkey = "vendor/monkey"
+        var cells = 0
         for (status, expected) in statuses {
             let response = HTTPURLResponse(url: URL(string: "https://example.invalid")!, statusCode: status,
                                            httpVersion: nil, headerFields: nil)!
-            func classify(_ prefix: Substring, model: String) -> (String, Failure)? {
-                guard let reason = Probes.httpFailure(data: Data(prefix.utf8), response: response,
-                                                      service: "endpoint", secret: "fixture-key") else { return nil }
-                return (reason, MenuWorkflow.openRouterProbeFailure(reason, model: model))
+            func classify(_ prefix: Substring) -> (String, Decision)? {
+                let reason = Probes.httpFailure(data: Data(prefix.utf8), response: response,
+                                                service: "endpoint", secret: "fixture-key")
+                guard (reason == nil) == (status == 200) else { return nil }
+                let reply: [String: Any] = ["ok": reason == nil, "reason": reason ?? ""]
+                return (reason ?? "", OpenRouterKeyRecovery.Probe(reply).decision)
             }
             func body(_ message: String, raw: String? = nil, userID: String? = nil) -> String {
                 var error: [String: Any] = ["message": message, "code": status]
@@ -373,14 +477,14 @@ extension MenuSelftestContext {
                 if let userID { response["user_id"] = userID }
                 return json(response)
             }
-            var variants: [(name: String, model: String, body: String, expected: Failure, checkMenu: Bool)] = [
-                ("plain", model, body("Invalid request format"), expected, false),
-                ("incidental key", model, body("Unexpected key in request body"), expected, false),
-                ("metadata 401", model, body("Provider returned error", raw: "HTTP 401"), expected, false),
-                ("metadata 403", model, body("Provider returned error", raw: "HTTP 403"), expected, false),
-                ("echoed model", model, body("Request failed for model \(model)"), expected, false),
-                ("echoed model containing key", monkey, body("Request failed for model \(monkey)"), expected, false),
-                ("user_id", model, body("Request failed", userID: "user_a401b403"), expected, false)
+            var variants: [(name: String, model: String, body: String, checkMenu: Bool)] = [
+                ("plain", model, body("Invalid request format"), false),
+                ("incidental key", model, body("Unexpected key in request body"), false),
+                ("metadata 401", model, body("Provider returned error", raw: "HTTP 401"), false),
+                ("metadata 403", model, body("Provider returned error", raw: "HTTP 403"), false),
+                ("echoed model", model, body("Request failed for model \(model)"), false),
+                ("echoed model containing key", monkey, body("Request failed for model \(monkey)"), false),
+                ("user_id", model, body("Request failed", userID: "user_a401b403"), false)
             ]
             if status == 400 || status == 422 {
                 let retired = "vendor/retired-instruct-70b-2025-01-15"
@@ -391,51 +495,50 @@ extension MenuSelftestContext {
                     return full
                 }
                 variants += [
-                    ("invalid API key", model, body("Invalid API key"), .keyError, false),
-                    ("no auth credentials", model, body("No auth credentials found"), .keyError, status == 422),
-                    ("invalid model ID", monkey, body("\(monkey) is not a valid model ID"), .modelUnavailable, false),
-                    ("no endpoints", model, body("No endpoints found for \(model)"), .modelUnavailable, status == 422),
-                    ("truncated model error", retired, longBody("\(retired) is not a valid model ID"), .modelUnavailable, status == 400),
-                    ("truncated auth error", retired, longBody("Missing authentication: \(retired)"), .keyError, false)
+                    ("invalid API key", model, body("Invalid API key"), false),
+                    ("no auth credentials", model, body("No auth credentials found"), status == 422),
+                    ("invalid model ID", monkey, body("\(monkey) is not a valid model ID"), false),
+                    ("no endpoints", model, body("No endpoints found for \(model)"), status == 422),
+                    ("truncated model error", retired, longBody("\(retired) is not a valid model ID"), status == 400),
+                    ("truncated auth error", retired, longBody("Missing authentication: \(retired)"), false)
                 ]
             }
             switch status {
             case 400:
-                // Include a literal auth match so this fails if model stripping is removed.
                 let echoed = "vendor/authentication-failed-unauthorized"
-                variants.append(("echoed auth wording", echoed, "Request failed for model \(echoed)", .other, false))
+                variants.append(("echoed auth wording", echoed, "Request failed for model \(echoed)", false))
+                // Some cuts end at "unauthorized" inside the echoed ID.
+                let partial = "vendor/unauthorized-preview"
+                variants.append(("partial echo", partial, "Request failed for model \(partial)", true))
             case 401:
-                variants.append(("model wording", model, body("\(model) is not a valid model"), .keyError, false))
+                variants.append(("model wording", model, body("\(model) is not a valid model"), false))
             case 404:
-                variants.append(("auth wording", model, body("Invalid API key"), .modelUnavailable, false))
+                variants.append(("auth wording", model, body("Invalid API key"), false))
             case 503:
-                variants.append(("no endpoints", model, body("No endpoints found"), .other, false))
+                variants.append(("no endpoints", model, body("No endpoints found"), false))
             default: break
             }
             for variant in variants {
+                cells += 1
                 let label = "or-picker R12 HTTP \(status) \(variant.name)"
                 let count = variant.body.count
-                guard let (reason, full) = classify(variant.body[...], model: variant.model) else {
-                    check("\(label) length \(count) missing HTTP failure", false)
+                guard let (reason, full) = classify(variant.body[...]) else {
+                    check("\(label) length \(count) unexpected HTTP result", false)
                     continue
                 }
-                check("\(label) → \(variant.expected.rawValue) at length \(count)",
-                      count > 0 && full == variant.expected && reason.hasSuffix(String(variant.body.prefix(140))),
+                check("\(label) → \(expected.rawValue) at length \(count)",
+                      count > 0 && full == expected && (status == 200 || reason.hasSuffix(String(variant.body.prefix(140)))),
                       "got \(full.rawValue) for \(reason)")
 
-                let lengths = Set(stride(from: 0, through: count, by: count > 300 ? 10 : 1)).union([140, count])
-                // Only 400/422 can start with .other before the decisive phrase arrives.
-                var mustMatchFull = status != 400 && status != 422
+                let lengths = Set(0...count).union([140])
                 var failures: [String] = []
                 for length in lengths.sorted() {
-                    guard let (_, result) = classify(variant.body.prefix(length), model: variant.model) else {
-                        failures.append("length \(length) missing HTTP failure")
+                    guard let (_, result) = classify(variant.body.prefix(length)) else {
+                        failures.append("length \(length) unexpected HTTP result")
                         continue
                     }
-                    if result == full {
-                        mustMatchFull = true
-                    } else if mustMatchFull || result != .other {
-                        failures.append("length \(length) got \(result.rawValue), full body \(full.rawValue)")
+                    if result != expected {
+                        failures.append("length \(length) got \(result.rawValue), expected \(expected.rawValue)")
                     }
                 }
                 check("\(label) truncation sweep (\(lengths.count) lengths)", failures.isEmpty,
@@ -448,22 +551,18 @@ extension MenuSelftestContext {
                     let wf = await make(w)
                     let key = w.good["openrouter"]!
                     let r = await act(wf, ["action": "provider_key", "profile": "openrouter", "key": key])
-                    if variant.expected == .modelUnavailable {
-                        check("\(label) probes the default and saves the key for the original model",
-                              ok(r) && r["unavailable_model"] as? String == variant.model
-                              && w.orProbeModels == [variant.model, MenuWorkflow.openRouterDefaultModel]
-                              && lastOpenRouterSection(w)["api_key"] as? String == key
-                              && w.snap.orStore[KeychainHelper.openRouterApiKeyKey] == "set"
-                              && OpenRouterPinMap.effectiveORModel(w.snap.orStore) == variant.model)
-                    } else {
-                        check("\(label) refuses the key without a fallback or a write",
-                              !ok(r) && msg(r).contains("refused this key") && w.orProbeModels == [variant.model]
-                              && w.applied.isEmpty && w.snap.orStore[KeychainHelper.openRouterApiKeyKey] == nil)
-                    }
+                    check("\(label) probes the default and saves the key for the original model",
+                          ok(r) && r["unavailable_model"] as? String == variant.model
+                          && msg(r) == "Your key works, but \(variant.model) isn't available any more. Choose another model."
+                          && w.orProbeModels == [variant.model, MenuWorkflow.openRouterDefaultModel]
+                          && lastOpenRouterSection(w)["api_key"] as? String == key
+                          && w.snap.orStore[KeychainHelper.openRouterApiKeyKey] == "set"
+                          && OpenRouterPinMap.effectiveORModel(w.snap.orStore) == variant.model)
                     await wf.shutdown()
                 }
             }
         }
+        check("or-picker R12: 100 original cells, partial echo and seven successes", cells == 108)
     }
 
     private func typedOpenRouterPresets() async {

@@ -25,7 +25,7 @@ enum OpenRouterPresets {
     /// 2026-10-30 OpenRouter's public endpoint list showed Together serving
     /// it with tools, and a 2026-10-25 probe got 8/8 complete multi-tool
     /// calls there (inference-net dropped tool-call fields).
-    private static let dsflash1017 = Preset(key: "dsflash1017", id: "deepseek/deepseek-v4.1-flash-1017",
+    static let dsflash1017 = Preset(key: "dsflash1017", id: "deepseek/deepseek-v4.1-flash-1017",
         label: "DeepSeek V4.1 Flash 1017", autoHost: "together", autoHostName: "Together")
 
     /// New setup uses the first entry and its suggested host.

@@ -57,6 +57,7 @@
   }
   function renderProvider() {
     invalidate(); selected = $('provider').value;
+    $('replacement-models').replaceChildren();
     var p = state.profiles.find(function (x) { return x.id === selected; });
     $('configured').textContent = p.configured ? 'Configured. Leave the API key blank to keep it.' : 'Add this provider by verifying and saving its settings.';
     $('key').value = ''; $('key-row').hidden = selected === 'chatgpt' || selected === 'local';
@@ -93,7 +94,25 @@
         var current = request.section === 'provider' ? providerRequest() : {section: request.section, values: {api_key: keyInput.value.trim()}};
         if (JSON.stringify(current) !== JSON.stringify(request)) { message('Settings changed during verification. Verify again.', true); return; }
         saveButton.disabled = false;
-      } else { if (keyInput && keyInput.value.trim() === (request.values.api_key || '') && (request.section !== 'provider' || request.values.profile === selected)) keyInput.value = ''; refresh(true).catch(failed); }
+      } else {
+        if (keyInput && keyInput.value.trim() === (request.values.api_key || '') && (request.section !== 'provider' || request.values.profile === selected)) keyInput.value = '';
+        if (request.section === 'provider' && selected === request.values.profile) {
+          $('replacement-models').replaceChildren();
+          if (selected === 'openrouter' && r.data.unavailable_model === $('model').value.trim()) {
+            r.data.openrouter_models.forEach(function (preset) {
+              var button = node('button', preset.label);
+              button.type = 'button';
+              button.addEventListener('click', function () {
+                $('model').value = preset.id;
+                $('vision').checked = true;
+                invalidate();
+              });
+              $('replacement-models').appendChild(button);
+            });
+          }
+        }
+        refresh(true).catch(failed);
+      }
       message(r.data.message || 'Done.');
     }).catch(failed).finally(function () { requestBusy = false; });
   }

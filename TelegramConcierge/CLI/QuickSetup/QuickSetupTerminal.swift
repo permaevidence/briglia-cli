@@ -434,14 +434,14 @@ final class QuickSetupFlow {
         return nil
     }
 
-    private func act(_ body: [String: Any]) async -> (ok: Bool, message: String, unavailableModel: String?) {
+    private func act(_ body: [String: Any]) async -> (ok: Bool, message: String, unavailableModel: String?, retryLater: Bool) {
         // Only a verified hidden read may invite another paste. The menu's
         // validation message assumes a key field is already on screen.
         if body["key"] != nil, !MenuWorkflow.validKeyFormat(menu.str(body, "key")) {
-            return (false, "The key must be a single line of 1 to 4096 characters.", nil)
+            return (false, "The key must be a single line of 1 to 4096 characters.", nil, false)
         }
-        guard let r = await menu.handle(body) else { return (false, "The quick setup was stopped.", nil) }
-        return (r["ok"] as? Bool == true, r["message"] as? String ?? "", r["unavailable_model"] as? String)
+        guard let r = await menu.handle(body) else { return (false, "The quick setup was stopped.", nil, false) }
+        return (r["ok"] as? Bool == true, r["message"] as? String ?? "", r["unavailable_model"] as? String, r["retry_later"] as? Bool == true)
     }
 
     private var status: [String: Any] { menu.status() }
@@ -510,6 +510,7 @@ final class QuickSetupFlow {
                 reportOpenRouter()
                 return true
             }
+            if r.retryLater { io.say("✖ \(r.message)"); return false }
             io.say(r.message.contains("refused this key")
                    ? "✖ OpenRouter refused this key." : "✖ \(r.message)")
             if !interactive { return false }

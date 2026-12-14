@@ -192,6 +192,7 @@ extension SelftestContext {
         check("settings: arbitrary Setup API fields rejected", (await settings.handle("verify", body: unknown, generation: g)).0 == 400)
         var values = req()["values"] as! [String: Any]; values["activate"] = 1
         check("settings: numeric Boolean rejected", (await settings.handle("verify", body: ["section": "provider", "values": values], generation: g)).0 == 400)
+        try await browserRecoveryChecks(settings, generation: g)
         // Revocation while the real workflow awaits a probe must not produce
         // a usable receipt, and rotation must await the operation's unwind.
         var release: CheckedContinuation<Void, Never>?
@@ -224,6 +225,67 @@ extension SelftestContext {
         check("settings: commands cannot race live reload", commands?.joined().contains("Browser settings") == true)
         manager.endBrowserSettingsMutation()
         check("settings: gate released after save", !manager.isRestoringMind)
+    }
+
+    @MainActor
+    private func browserRecoveryChecks(_ settings: BrowserSettingsWorkflow, generation g: Int) async throws {
+        let prior = settings.env
+        defer { settings.env = prior }
+        for fixture in OpenRouterRecoveryFixture.cases {
+            let w = MenuFakeWorld(toolMarker: tempRoot.appendingPathComponent("settings-recovery"))
+            fixture.prepare(w)
+            settings.env.probe = { w.probe($0) }
+            let key = w.good["openrouter"]!
+            let values: [String: Any] = ["profile": "openrouter", "model": fixture.model, "api_key": key,
+                                         "effort": "high", "text_only": false, "activate": false]
+            let body: [String: Any] = ["section": "provider", "values": values]
+            let languages = fixture.outcome == .notice ? ["en", "it"] : ["en"]
+            for lang in languages {
+                settings.env.language = lang
+                w.orProbeModels = []
+                w.orProbeKeys = []
+                try KeychainHelper.saveBatch([KeychainHelper.openRouterModelKey: fixture.model,
+                                              KeychainHelper.openRouterApiKeyKey: nil, ProviderProfiles.openrouterTextOnlyKey: "true"])
+                let before = KeychainHelper.loadSnapshot()
+                let label = "settings recovery \(fixture.label) \(lang)"
+                let verified = await settings.handle("verify", body: body, generation: g)
+                check("\(label) verification leaves the store untouched", KeychainHelper.loadSnapshot() == before)
+                let saved = await settings.handle("save", body: body, generation: g)
+                check("\(label) only probes the expected models with the same key", fixture.matchesProbes(w), "\(w.orProbeModels)")
+                if fixture.outcome == .notice {
+                    let expected = lang == "it"
+                        ? "La tua chiave funziona, ma \(fixture.model) non è più disponibile. Scegli un altro modello."
+                        : "Your key works, but \(fixture.model) isn't available any more. Choose another model."
+                    let rows = saved.1["openrouter_models"] as? [[String: String]]
+                    check("\(label) saves the key and keeps vision with the picker",
+                          verified.0 == 200 && saved.0 == 200 && saved.1["message"] as? String == expected
+                          && saved.1["unavailable_model"] as? String == fixture.model
+                          && rows?.compactMap { $0["id"] } == OpenRouterPresets.picker.map(\.id)
+                          && BrowserSettingsWorkflow.key(.openrouter) == key && ProviderProfiles.configuredModel(.openrouter) == fixture.model
+                          && ProviderProfiles.textOnly(.openrouter) == true)
+                } else {
+                    let message = verified.1["message"] as? String ?? ""
+                    let rejected = fixture.outcome == .rejected
+                    check("\(label) reports the last failure and issues no receipt",
+                          verified.0 == 400 && saved.0 == 409 && KeychainHelper.loadSnapshot() == before
+                          && message.contains("refused this key") == rejected && (rejected || message.contains(fixture.lastError)))
+                }
+            }
+        }
+        let model = "vendor/previous"
+        try KeychainHelper.saveBatch([KeychainHelper.openRouterModelKey: model, KeychainHelper.openRouterApiKeyKey: nil])
+        settings.env.probe = { request in
+            if request["model"] as? String == model { return ["ok": false, "reason": "endpoint returned HTTP 404"] }
+            return ["ok": true]
+        }
+        let request: [String: Any] = ["section": "provider", "values": ["profile": "openrouter", "model": model,
+                                                                      "api_key": "sk-or-restored", "text_only": false]]
+        let verified = await settings.handle("verify", body: request, generation: g)
+        try KeychainHelper.save(key: KeychainHelper.openRouterModelKey, value: "vendor/changed")
+        let stale = await settings.handle("save", body: request, generation: g)
+        check("settings recovery cannot overwrite a model changed after verification",
+              verified.0 == 200 && stale.0 == 409 && BrowserSettingsWorkflow.key(.openrouter) == nil
+              && KeychainHelper.load(key: KeychainHelper.openRouterModelKey) == "vendor/changed")
     }
 }
 
