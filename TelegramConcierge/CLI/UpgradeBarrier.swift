@@ -320,8 +320,10 @@ enum UpgradeBarrier {
             rec = Installed(version: disk.version, sequence: disk.sequence, executable: path,
                             binarySHA256: old.binarySHA256, bundleHash: old.bundleHash)
         } else {
+            // A host can launch the previous image at a different path.
+            // Standalone solo sessions stay with their own installation.
             guard case .value(let raw) = readFile(paths.installed, as: Installed.self), raw.sequence > runningSequence,
-                  CoordinationMode.active || raw.executable == executable.path,
+                  CoordinationMode.active || HostContext.isHosted || raw.executable == executable.path,
                   let installed = validatedInstalled(paths, executable: URL(fileURLWithPath: raw.executable)),
                   installed.sequence > runningSequence else { return }
             rec = installed

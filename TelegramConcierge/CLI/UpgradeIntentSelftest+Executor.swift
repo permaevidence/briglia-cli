@@ -86,6 +86,7 @@ extension UpgradeIntentSelftest {
 
 extension UpgradeIntentSelftest {
     func crashMatrix(binary: URL) throws {
+        var failures: [String] = []
         for point in ["waiting", "checking", "accepted", "decision", "prepared", "installing", "moved-binary-aside",
                       "moved-bundle-aside", "moved-binary-in", "moved-bundle-in", "placed", "verified",
                       "installed", "journal-committed", "barrier-committed", "restart_pending", "closed",
@@ -103,10 +104,14 @@ extension UpgradeIntentSelftest {
             let killed = HostContractLab.run(args, environment: env, timeout: 15)
             env.removeValue(forKey: "BRIGLIA_UPGRADE_KILL")
             let recovered = HostContractLab.run(args, environment: env, timeout: 15)
-            guard killed.status == 91, recovered.status == 0 else {
+            if killed.status != 91 || recovered.status != 0 {
                 print("Failed interrupt \(point): \(killed.status) \(killed.output) recovery \(recovered.status) \(recovered.output)")
-                throw ExitCode(1)
+                failures.append(point)
             }
+        }
+        guard failures.isEmpty else {
+            print("Failed solo update crash checks: \(failures.joined(separator: ", "))")
+            throw ExitCode(1)
         }
         print("Solo update crash checks passed")
     }
@@ -202,7 +207,9 @@ extension UpgradeIntentSelftest {
             guard let barrier = UpgradeBarrier.current() else { throw ExitCode(1) }
             guard case .stuck = UpgradeJournal.recover(barrier, allowStuck: true),
                   UpgradeBarrier.identity(binary: pair.binary, bundle: pair.bundle) == evidence.pair else { throw ExitCode(1) }
-            try UpgradeCoordinator.acceptVerifiedReplacement(evidence.pair, settings: settings, version: "9.9.21", sequence: 999)
+            // Settlement and the subsequent retention check share the fixture clock.
+            try UpgradeCoordinator.acceptVerifiedReplacement(evidence.pair, settings: settings, version: "9.9.21",
+                                                              sequence: 999, clock: { now })
         }
         try UpgradeCoordinator.reconcileDecision(settings, now: now, running: .init(version: "9.9.21", sequence: 999))
         let after = store.read(now: now).value?.find(before.id)

@@ -68,6 +68,9 @@ enum UpgradeFiles {
 
 enum SoloPublication {
     static var path: URL { UpgradeBarrier.Paths.live.root.appendingPathComponent("publication.lock") }
+    // Both first enrollment and publication need exclusive access here.
+    // Only publication also excludes sessions using the installed pair.
+    private static var enrollmentPath: URL { UpgradeBarrier.Paths.live.root.appendingPathComponent("enrollment.lock") }
     nonisolated(unsafe) private static var session: ProfileFileLock?
 
     static func enter() -> Bool {
@@ -81,9 +84,12 @@ enum SoloPublication {
     /// flock conversion can relinquish SH even on EWOULDBLOCK. Restore
     /// it before allowing this session to resume.
     final class Exclusive {
-        let held: ProfileFileLock
-        let convert: Bool
+        private let enrollmentLock: ProfileFileLock
+        private let held: ProfileFileLock
+        private let convert: Bool
         init?() {
+            guard case .acquired(let lock) = UpgradeFiles.take(enrollmentPath) else { return nil }
+            enrollmentLock = lock
             if let session {
                 held = session
                 convert = true
@@ -97,6 +103,7 @@ enum SoloPublication {
                 convert = false
             }
         }
+        func verifyName() -> Bool { enrollmentLock.verifyName() && held.verifyName() }
         static func restore(_ lock: ProfileFileLock) {
             while flock(lock.fd, LOCK_SH) != 0 {
                 if errno != EINTR { MemberEntry.fail(UpgradeBarrier.updatingMessage, code: 75) }
@@ -108,8 +115,8 @@ enum SoloPublication {
         }
     }
 
-    static func enrollment() throws -> Exclusive {
-        guard let exclusive = Exclusive() else { throw UpgradeRefusal.busy }
+    static func enrollment() throws -> ProfileFileLock {
+        guard case .acquired(let exclusive) = UpgradeFiles.take(enrollmentPath) else { throw UpgradeRefusal.busy }
         switch UpgradeIntentStore.live.read(now: Int(Date().timeIntervalSince1970)) {
         case .absent: break
         case .value(let view):

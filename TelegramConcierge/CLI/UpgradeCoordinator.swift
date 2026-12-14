@@ -310,7 +310,7 @@ enum UpgradeCoordinator {
         }
         func publicationRefusal() -> String? {
             if let refusal = checkCandidate() { return settings.publication == nil ? refusal : "trust_refused" }
-            guard lock.verifyName(), exclusive?.held.verifyName() != false else { return "trust_refused" }
+            guard lock.verifyName(), exclusive?.verifyName() != false else { return "trust_refused" }
             if let publication = settings.publication {
                 return publication.decide(installed: settings.installedSequence(settings.executable), solo: settings.solo)
             }

@@ -338,15 +338,19 @@ enum ProfileProvisioning {
         // registry, switch off) would sit outside every barrier (R1).
         let blocking = UnleasedInstances.findings(registryPaths: registryPaths)
         if !blocking.isEmpty { releaseAll(); throw ProvisioningError(UnleasedInstances.describe(blocking)) }
-        let registryExisted = AssistantRegistry.exists(registryPaths)
+        var registryExisted = false
         let defaultBot = KeychainHelper.load(key: KeychainHelper.telegramBotTokenKey)
         let defaultInbox = KeychainHelper.load(key: KeychainHelper.agentMailInboxAddressKey)
         let defaultName = (KeychainHelper.load(key: KeychainHelper.assistantNameKey) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         do {
-            let enrollment = registryExisted ? nil : try SoloPublication.enrollment()
-            defer { withExtendedLifetime(enrollment) {} }
+            // Wait for registry.lock first. withLock writes the provisional
+            // document after the closure returns, so release only after that write.
+            var enrollment: ProfileFileLock?
+            defer { enrollment?.release() }
             try AssistantRegistry.withLock(registryPaths) { doc in
+                registryExisted = doc != nil
+                if !registryExisted { enrollment = try SoloPublication.enrollment() }
                 var d = doc ?? AssistantRegistry.Document(version: 1, records: [])
                 if d.record(AssistantProfile.defaultName) == nil {
                     var seed = AssistantRegistry.newRecord(name: AssistantProfile.defaultName,

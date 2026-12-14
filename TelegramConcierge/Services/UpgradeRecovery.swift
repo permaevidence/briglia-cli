@@ -157,7 +157,8 @@ extension UpgradeCoordinator {
     }
 
     static func acceptVerifiedReplacement(_ verified: UpgradeBarrier.Identity, settings: Settings,
-                                          version: String, sequence: Int) throws {
+                                          version: String, sequence: Int,
+                                          clock: () -> Int = { Int(Date().timeIntervalSince1970) }) throws {
         let exe = settings.executable
         let paths = settings.paths
         let bundle = exe.deletingLastPathComponent().appendingPathComponent(BundleCheck.bundleName)
@@ -187,6 +188,6 @@ extension UpgradeCoordinator {
             try UpgradeBarrier.writeBarrier(barrier, paths)
         }
         try UpgradeFiles.remove(paths.journal)
-        try reconcileDecision(settings, now: Int(Date().timeIntervalSince1970), running: identity)
+        try reconcileDecision(settings, now: clock(), running: identity)
     }
 }
