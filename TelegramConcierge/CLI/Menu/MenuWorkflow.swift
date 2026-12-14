@@ -1860,29 +1860,34 @@ final class MenuWorkflow {
             + (terminal ? "Run `briglia setup` to choose another model." : "Choose another model.")
     }
 
-    /// The chat probe reports the HTTP status followed by a short provider
-    /// explanation. A key, credit or transport failure isn't a model refusal.
-    private static func modelUnavailable(_ reason: String, model: String) -> Bool {
+    enum OpenRouterProbeFailure: String {
+        case keyError = "key_error", modelUnavailable = "model_unavailable", other
+    }
+
+    /// Only 400 and 422 need the provider's explanation. The other statuses
+    /// decide both the fallback and whether to tell the user the key was refused.
+    static func openRouterProbeFailure(_ reason: String, model: String) -> OpenRouterProbeFailure {
         let prefix = "endpoint returned HTTP "
-        guard reason.hasPrefix(prefix) else { return false }
+        guard reason.hasPrefix(prefix) else { return .other }
         let parts = reason.dropFirst(prefix.count).split(separator: " — ", maxSplits: 1, omittingEmptySubsequences: false)
-        guard let status = parts.first else { return false }
+        guard let status = parts.first else { return .other }
         switch status {
-        case "401", "403": return false
-        case "404", "410": return true
+        case "401", "403": return .keyError
+        case "404", "410": return .modelUnavailable
         case "400", "422": break
-        default: return false
+        default: return .other
         }
 
-        guard parts.count == 2, let message = probeErrorMessage(parts[1]) else { return false }
+        guard parts.count == 2, let message = probeErrorMessage(parts[1]) else { return .other }
         let lower = message.lowercased().replacingOccurrences(of: model.lowercased(), with: "")
         let modelErrors = ["not a valid model", "model not found", "no endpoints", "unknown model"]
-        if modelErrors.contains(where: { lower.contains($0) }) { return true }
-        let authErrors = ["invalid api key", "unauthorized", "authentication"]
-        if authErrors.contains(where: { lower.contains($0) }) || lower.contains("unreachable") { return false }
+        if modelErrors.contains(where: { lower.contains($0) }) { return .modelUnavailable }
+        let authErrors = ["invalid api key", "no auth credentials found", "unauthorized", "authentication"]
+        if authErrors.contains(where: { lower.contains($0) }) { return .keyError }
+        if lower.contains("unreachable") { return .other }
         let failures = ["invalid", "not a valid", "unknown", "not found", "unavailable", "not available",
                         "no longer", "does not exist", "doesn't exist", "retired"]
-        return lower.contains("model") && failures.contains { lower.contains($0) }
+        return lower.contains("model") && failures.contains(where: { lower.contains($0) }) ? .modelUnavailable : .other
     }
 
     private static func probeErrorMessage(_ excerpt: Substring) -> String? {
@@ -1928,17 +1933,19 @@ final class MenuWorkflow {
         let probeFailed = probe["ok"] as? Bool != true
         if probeFailed {
             let reason = Self.probeReason(probe)
+            let failure = lane == .openrouter ? Self.openRouterProbeFailure(reason, model: model) : nil
             guard savedOR != nil, snapshot.orStore[KeychainHelper.openRouterApiKeyKey] == nil,
-                  Self.modelUnavailable(reason, model: model),
+                  failure == .modelUnavailable,
                   let alternate = OpenRouterPresets.picker.first(where: { $0.id != model }) else {
-                return (false, keyError(service: lane.title(lang), reason))
+                return (false, keyError(service: lane.title(lang), reason, openRouterFailure: failure))
             }
             // Validate only the key on the default (next preset if the
             // default itself failed). Never save this probe's model.
             let fallback = await env.probe(["kind": "openrouter", "api_key": key, "model": alternate.id])
             try checkpoint()
             guard fallback["ok"] as? Bool == true else {
-                return (false, keyError(service: lane.title(lang), Self.probeReason(fallback)))
+                let reason = Self.probeReason(fallback)
+                return (false, keyError(service: lane.title(lang), reason, openRouterFailure: Self.openRouterProbeFailure(reason, model: alternate.id)))
             }
         }
         // OpenRouter: the host pin is decided by setup-api's one model/pin
@@ -2823,9 +2830,11 @@ final class MenuWorkflow {
         return keyError(service: service, reason)
     }
 
-    func keyError(service: String, _ reason: String) -> String {
+    func keyError(service: String, _ reason: String, openRouterFailure: OpenRouterProbeFailure? = nil) -> String {
         let lower = reason.lowercased()
-        if reason.contains("HTTP 401") || reason.contains("HTTP 403") || lower.contains("unauthorized") || lower.contains("invalid") {
+        let refused = openRouterFailure.map { $0 == .keyError }
+            ?? (reason.contains("HTTP 401") || reason.contains("HTTP 403") || lower.contains("unauthorized") || lower.contains("invalid"))
+        if refused {
             return L("\(service) refused this key. Make sure you copied the whole key, then paste it again.", "\(service) ha rifiutato questa chiave. Controlla di averla copiata tutta, poi incollala di nuovo.")
         }
         if reason.contains("HTTP 429") || lower.contains("quota") || lower.contains("insufficient") {

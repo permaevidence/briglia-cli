@@ -92,6 +92,7 @@ final class MenuFakeWorld: @unchecked Sendable {
     var applied: [[String: Any]] = []
     var probes: [String] = []
     var orProbeModels: [String] = []
+    var orProbeFailures: [String: String] = [:]
     var scan: MenuTelegramScan = .waiting
     var scanCount = 0
     var loginFailure: String?
@@ -326,6 +327,7 @@ final class MenuFakeWorld: @unchecked Sendable {
         if kind == "openrouter" {
             let model = req["model"] as? String ?? ""
             orProbeModels.append(model)
+            if let reason = orProbeFailures[model] { return ["ok": false, "reason": reason] }
             if model == "nobody/nothing" { return ["ok": false, "reason": "endpoint returned HTTP 400 — not a valid model ID"] }
             if model == "vendor/monkey" || model == "vendor/keyword" {
                 if req["api_key"] as? String == "bad-key" {
@@ -360,7 +362,8 @@ final class MenuFakeWorld: @unchecked Sendable {
         if let k = req["api_key"] as? String, let g = good[kind], k == g || k.hasPrefix(g + "-alt") {
             return kind == "agentmail" ? ["ok": true, "inboxes": ["bree@agentmail.to"]] : ["ok": true]
         }
-        return ["ok": false, "reason": "\(kind) returned HTTP 401 — unauthorized"]
+        let service = kind == "openrouter" ? "endpoint" : kind
+        return ["ok": false, "reason": "\(service) returned HTTP 401 — unauthorized"]
     }
 
     func subscription(_ req: [String: Any]) -> [String: Any] {

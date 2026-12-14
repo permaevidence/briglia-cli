@@ -163,40 +163,8 @@ extension MenuSelftestContext {
                   && w.snap.orStore[KeychainHelper.textOnlyModelEnabledKey] == String(textOnly))
         }
 
-        for (model, lang) in [("nobody/nothing", "en"), ("nobody/nothing", "it"),
-                              ("vendor/monkey", "en"), ("vendor/keyword", "en"),
-                              ("vendor/retired", "en"), ("vendor/gone", "en"),
-                              ("vendor/metadata", "en"), ("vendor/cut", "en")] {
-            let w = world()
-            w.snap.orStore[KeychainHelper.openRouterModelKey] = model
-            w.snap.providers["openrouter"] = MenuSnapshot.Provider(textOnly: true)
-            w.snap.orStore[ProviderProfiles.openrouterTextOnlyKey] = "true"
-            let wf = await make(w)
-            await act(wf, ["action": "lang", "lang": lang])
-            let r = await act(wf, ["action": "provider_key", "profile": "openrouter", "key": w.good["openrouter"]!])
-            let expected = lang == "it" ? "La tua chiave funziona, ma \(model) non è più disponibile. Scegli un altro modello."
-                                        : "Your key works, but \(model) isn't available any more. Choose another model."
-            let section = lastOpenRouterSection(w)
-            check("or-picker: a retired model leaves the restored key and picker available (\(model), \(lang))",
-                  ok(r) && msg(r) == expected && r["unavailable_model"] as? String == model
-                  && w.orProbeModels == [model, ds1214] && section["api_key"] as? String == w.good["openrouter"]
-                  && section["model"] as? String == model && section["text_only"] as? Bool == true
-                  && OpenRouterPinMap.effectiveORModel(w.snap.orStore) == model && w.orHostAsks.isEmpty
-                  && aiProvider(wf, "openrouter")["configured"] as? Bool == true && !presetRows(wf).isEmpty)
-            let change = await act(wf, ["action": "provider_model", "profile": "openrouter", "model": ds1214])
-            check("or-picker: an explicit choice after recovery switches models", ok(change) && OpenRouterPinMap.effectiveORModel(w.snap.orStore) == ds1214)
-        }
-        for model in ["vendor/custom", "vendor/monkey", "vendor/keyword", "vendor/retired",
-                      "vendor/body-auth", "vendor/json-auth"] {
-            let w = world()
-            w.snap.orStore[KeychainHelper.openRouterModelKey] = model
-            let wf = await make(w)
-            let r = await act(wf, ["action": "provider_key", "profile": "openrouter", "key": "bad-key"])
-            check("or-picker: rejection on the saved or fallback model never saves a key (\(model))",
-                  !ok(r) && msg(r).contains("refused this key") && r["unavailable_model"] == nil
-                  && w.orProbeModels == (model == "vendor/retired" ? [model, ds1214] : [model])
-                  && w.applied.isEmpty && OpenRouterPinMap.effectiveORModel(w.snap.orStore) == model)
-        }
+        await openRouterKeyRecovery(ds1214: ds1214)
+        await openRouterProbeTable()
 
         // 8. A preset whose host can't be confirmed: automatic, SAID (EN + IT); unreadable list too.
         for (label, configure) in [("Cloudflare no longer serves the model", { (w: MenuFakeWorld) in w.orHosts[MenuWorkflow.openRouterDefaultModel] = ["novita/fp8"] }),
@@ -340,6 +308,109 @@ extension MenuSelftestContext {
         // 9. The real setup-api path (isolated XDG roots set by the battery).
         await typedOpenRouterPresets()
         await setupAPIPinChecks()
+    }
+
+    private func openRouterKeyRecovery(ds1214: String) async {
+        for (model, lang) in [("nobody/nothing", "en"), ("nobody/nothing", "it"),
+                              ("vendor/monkey", "en"), ("vendor/keyword", "en"),
+                              ("vendor/retired", "en"), ("vendor/gone", "en"),
+                              ("vendor/metadata", "en"), ("vendor/cut", "en")] {
+            let w = world()
+            w.snap.orStore[KeychainHelper.openRouterModelKey] = model
+            w.snap.providers["openrouter"] = MenuSnapshot.Provider(textOnly: true)
+            w.snap.orStore[ProviderProfiles.openrouterTextOnlyKey] = "true"
+            let wf = await make(w)
+            await act(wf, ["action": "lang", "lang": lang])
+            let r = await act(wf, ["action": "provider_key", "profile": "openrouter", "key": w.good["openrouter"]!])
+            let expected = lang == "it" ? "La tua chiave funziona, ma \(model) non è più disponibile. Scegli un altro modello."
+                                        : "Your key works, but \(model) isn't available any more. Choose another model."
+            let section = lastOpenRouterSection(w)
+            check("or-picker: a retired model leaves the restored key and picker available (\(model), \(lang))",
+                  ok(r) && msg(r) == expected && r["unavailable_model"] as? String == model
+                  && w.orProbeModels == [model, ds1214] && section["api_key"] as? String == w.good["openrouter"]
+                  && section["model"] as? String == model && section["text_only"] as? Bool == true
+                  && OpenRouterPinMap.effectiveORModel(w.snap.orStore) == model && w.orHostAsks.isEmpty
+                  && aiProvider(wf, "openrouter")["configured"] as? Bool == true && !presetRows(wf).isEmpty)
+            let change = await act(wf, ["action": "provider_model", "profile": "openrouter", "model": ds1214])
+            check("or-picker: an explicit choice after recovery switches models", ok(change) && OpenRouterPinMap.effectiveORModel(w.snap.orStore) == ds1214)
+        }
+        for model in ["vendor/custom", "vendor/monkey", "vendor/keyword", "vendor/retired",
+                      "vendor/body-auth", "vendor/json-auth"] {
+            let w = world()
+            w.snap.orStore[KeychainHelper.openRouterModelKey] = model
+            let wf = await make(w)
+            let r = await act(wf, ["action": "provider_key", "profile": "openrouter", "key": "bad-key"])
+            check("or-picker: rejection on the saved or fallback model never saves a key (\(model))",
+                  !ok(r) && msg(r).contains("refused this key") && r["unavailable_model"] == nil
+                  && w.orProbeModels == (model == "vendor/retired" ? [model, ds1214] : [model])
+                  && w.applied.isEmpty && OpenRouterPinMap.effectiveORModel(w.snap.orStore) == model)
+        }
+    }
+
+    private func openRouterProbeTable() async {
+        typealias Failure = MenuWorkflow.OpenRouterProbeFailure
+        let statuses: [(Int, Failure)] = [
+            (400, .other), (401, .keyError), (402, .other), (403, .keyError),
+            (404, .modelUnavailable), (408, .other), (410, .modelUnavailable), (422, .other),
+            (429, .other), (500, .other), (502, .other), (503, .other)
+        ]
+        let model = "vendor/flash", monkey = "vendor/monkey"
+        for (status, expected) in statuses {
+            func body(_ message: String, raw: String? = nil, userID: String? = nil) -> String {
+                var error: [String: Any] = ["message": message, "code": status]
+                if let raw { error["metadata"] = ["raw": raw] }
+                var response: [String: Any] = ["error": error]
+                if let userID { response["user_id"] = userID }
+                return json(response)
+            }
+            var variants: [(name: String, model: String, body: String, expected: Failure, checkMenu: Bool)] = [
+                ("plain", model, body("Invalid request format"), expected, false),
+                ("incidental key", model, body("Unexpected key in request body"), expected, false),
+                ("metadata 401", model, body("Provider returned error", raw: "HTTP 401"), expected, false),
+                ("metadata 403", model, body("Provider returned error", raw: "HTTP 403"), expected, false),
+                ("echoed model", model, body("Request failed for model \(model)"), expected, false),
+                ("echoed model containing key", monkey, body("Request failed for model \(monkey)"), expected, false),
+                ("user_id", model, body("Request failed", userID: "user_a401b403"), expected, false)
+            ]
+            if status == 400 || status == 422 {
+                variants += [
+                    ("invalid API key", model, body("Invalid API key"), .keyError, false),
+                    ("no auth credentials", model, body("No auth credentials found"), .keyError, status == 422),
+                    ("invalid model ID", monkey, body("\(monkey) is not a valid model ID"), .modelUnavailable, false),
+                    ("no endpoints", model, body("No endpoints found for \(model)"), .modelUnavailable, status == 422)
+                ]
+            }
+            for variant in variants {
+                let label = "or-picker R12 HTTP \(status) \(variant.name)"
+                let reason = "endpoint returned HTTP \(status) — \(variant.body.prefix(140))"
+                let actual = MenuWorkflow.openRouterProbeFailure(reason, model: variant.model)
+                check("\(label) → \(variant.expected.rawValue)",
+                      (1...140).contains(variant.body.count) && actual == variant.expected,
+                      "got \(actual.rawValue) for \(variant.body)")
+
+                if variant.checkMenu {
+                    let w = world()
+                    w.snap.orStore[KeychainHelper.openRouterModelKey] = variant.model
+                    w.orProbeFailures[variant.model] = reason
+                    let wf = await make(w)
+                    let key = w.good["openrouter"]!
+                    let r = await act(wf, ["action": "provider_key", "profile": "openrouter", "key": key])
+                    if variant.expected == .modelUnavailable {
+                        check("\(label) probes the default and saves the key for the original model",
+                              ok(r) && r["unavailable_model"] as? String == variant.model
+                              && w.orProbeModels == [variant.model, MenuWorkflow.openRouterDefaultModel]
+                              && lastOpenRouterSection(w)["api_key"] as? String == key
+                              && w.snap.orStore[KeychainHelper.openRouterApiKeyKey] == "set"
+                              && OpenRouterPinMap.effectiveORModel(w.snap.orStore) == variant.model)
+                    } else {
+                        check("\(label) refuses the key without a fallback or a write",
+                              !ok(r) && msg(r).contains("refused this key") && w.orProbeModels == [variant.model]
+                              && w.applied.isEmpty && w.snap.orStore[KeychainHelper.openRouterApiKeyKey] == nil)
+                    }
+                    await wf.shutdown()
+                }
+            }
+        }
     }
 
     private func typedOpenRouterPresets() async {
