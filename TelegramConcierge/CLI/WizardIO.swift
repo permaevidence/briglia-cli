@@ -409,8 +409,8 @@ enum Probes {
 
     /// The whole body is redacted BEFORE its excerpt is cut, so a key that
     /// crosses the cut never shows in part.
-    private static func httpFailure(data: Data, response: URLResponse, service: String, secret: String?,
-                                    cut: Bool = false) -> String? {
+    static func httpFailure(data: Data, response: URLResponse, service: String, secret: String?,
+                            cut: Bool = false) -> String? {
         guard let http = response as? HTTPURLResponse else { return "no HTTP response" }
         guard http.statusCode == 200 else {
             if cut { return "\(service) returned HTTP \(http.statusCode) — (an answer too long to show)" }

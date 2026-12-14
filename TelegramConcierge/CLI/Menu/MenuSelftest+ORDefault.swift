@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 #if canImport(Glibc)
 import Glibc
 #else
@@ -356,6 +359,13 @@ extension MenuSelftestContext {
         ]
         let model = "vendor/flash", monkey = "vendor/monkey"
         for (status, expected) in statuses {
+            let response = HTTPURLResponse(url: URL(string: "https://example.invalid")!, statusCode: status,
+                                           httpVersion: nil, headerFields: nil)!
+            func classify(_ prefix: Substring, model: String) -> (String, Failure)? {
+                guard let reason = Probes.httpFailure(data: Data(prefix.utf8), response: response,
+                                                      service: "endpoint", secret: "fixture-key") else { return nil }
+                return (reason, MenuWorkflow.openRouterProbeFailure(reason, model: model))
+            }
             func body(_ message: String, raw: String? = nil, userID: String? = nil) -> String {
                 var error: [String: Any] = ["message": message, "code": status]
                 if let raw { error["metadata"] = ["raw": raw] }
@@ -363,7 +373,7 @@ extension MenuSelftestContext {
                 if let userID { response["user_id"] = userID }
                 return json(response)
             }
-            var variants: [(name: String, model: String, excerpt: String, expected: Failure, checkMenu: Bool)] = [
+            var variants: [(name: String, model: String, body: String, expected: Failure, checkMenu: Bool)] = [
                 ("plain", model, body("Invalid request format"), expected, false),
                 ("incidental key", model, body("Unexpected key in request body"), expected, false),
                 ("metadata 401", model, body("Provider returned error", raw: "HTTP 401"), expected, false),
@@ -374,19 +384,19 @@ extension MenuSelftestContext {
             ]
             if status == 400 || status == 422 {
                 let retired = "vendor/retired-instruct-70b-2025-01-15"
-                func truncatedBody(_ message: String) -> String {
-                    // Keep code first and cut only the closing quote and brace of user_id.
+                func longBody(_ message: String) -> String {
+                    // The production excerpt cuts only the closing quote and brace of user_id.
                     let full = #"{"error":{"code":\#(status),"message":"\#(message)"},"user_id":"user_abcdefghijklmnopqrstuvwxyz0"}"#
                     check("or-picker R12 HTTP \(status) 142-character body for \(message)", full.count == 142)
-                    return String(full.prefix(140))
+                    return full
                 }
                 variants += [
                     ("invalid API key", model, body("Invalid API key"), .keyError, false),
                     ("no auth credentials", model, body("No auth credentials found"), .keyError, status == 422),
                     ("invalid model ID", monkey, body("\(monkey) is not a valid model ID"), .modelUnavailable, false),
                     ("no endpoints", model, body("No endpoints found for \(model)"), .modelUnavailable, status == 422),
-                    ("truncated model error", retired, truncatedBody("\(retired) is not a valid model ID"), .modelUnavailable, status == 400),
-                    ("truncated auth error", retired, truncatedBody("Missing authentication: \(retired)"), .keyError, false)
+                    ("truncated model error", retired, longBody("\(retired) is not a valid model ID"), .modelUnavailable, status == 400),
+                    ("truncated auth error", retired, longBody("Missing authentication: \(retired)"), .keyError, false)
                 ]
             }
             switch status {
@@ -404,11 +414,32 @@ extension MenuSelftestContext {
             }
             for variant in variants {
                 let label = "or-picker R12 HTTP \(status) \(variant.name)"
-                let reason = "endpoint returned HTTP \(status) — \(variant.excerpt)"
-                let actual = MenuWorkflow.openRouterProbeFailure(reason, model: variant.model)
-                check("\(label) → \(variant.expected.rawValue)",
-                      (1...140).contains(variant.excerpt.count) && actual == variant.expected,
-                      "got \(actual.rawValue) for \(variant.excerpt)")
+                let count = variant.body.count
+                guard let (reason, full) = classify(variant.body[...], model: variant.model) else {
+                    check("\(label) length \(count) missing HTTP failure", false)
+                    continue
+                }
+                check("\(label) → \(variant.expected.rawValue) at length \(count)",
+                      count > 0 && full == variant.expected && reason.hasSuffix(String(variant.body.prefix(140))),
+                      "got \(full.rawValue) for \(reason)")
+
+                let lengths = Set(stride(from: 0, through: count, by: count > 300 ? 10 : 1)).union([140, count])
+                // Only 400/422 can start with .other before the decisive phrase arrives.
+                var mustMatchFull = status != 400 && status != 422
+                var failures: [String] = []
+                for length in lengths.sorted() {
+                    guard let (_, result) = classify(variant.body.prefix(length), model: variant.model) else {
+                        failures.append("length \(length) missing HTTP failure")
+                        continue
+                    }
+                    if result == full {
+                        mustMatchFull = true
+                    } else if mustMatchFull || result != .other {
+                        failures.append("length \(length) got \(result.rawValue), full body \(full.rawValue)")
+                    }
+                }
+                check("\(label) truncation sweep (\(lengths.count) lengths)", failures.isEmpty,
+                      failures.joined(separator: ", "))
 
                 if variant.checkMenu {
                     let w = world()
