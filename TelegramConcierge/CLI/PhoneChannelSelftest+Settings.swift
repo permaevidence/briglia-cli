@@ -174,6 +174,18 @@ extension PhoneManagerLab {
         log.check("SGU3 spent id returns the cancellation without a new grant",
                   replay?.lines.joined().contains("cancelled") == true && manager.activeUpgradeLine == nil
                     && records?.count == 1 && records?.first?.grants.count == 1)
+        let uncertainID = epoch.issue(now: clock.now)
+        HostDir.failReplaceFlushForTesting = { $0 == uncertainID + ".json" }
+        await sgCommand(phone, uncertainID, "/upgrade all \(token)")
+        let uncertain = await sgAwaitResult(phone, uncertainID)?.lines.joined() ?? ""
+        HostDir.failReplaceFlushForTesting = nil
+        await sgStateGet(phone, "sg-update-recovery", ["status"])
+        let refreshed = await sgAwaitState(phone, "sg-update-recovery")
+        let update = refreshed?.value("sections")?.member("status")?.member("updates")
+        log.check("SGU4 an uncertain write directs the phone to its available Status view",
+                  uncertain.contains("Look at Status › Update in a moment") && !uncertain.contains("/upgrade get")
+                    && update?.member("active")?.member("id") == .string(uncertainID))
+        _ = manager.stopWaitingIntent()
     }
 
     /// SG1–SG3: `state_get` answers with one `state`, read-only.

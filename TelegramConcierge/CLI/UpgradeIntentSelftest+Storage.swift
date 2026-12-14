@@ -13,10 +13,45 @@ extension UpgradeIntentSelftest {
         return UpgradeIntentStore(root: root)
     }
 
+    private func replacementLockChecks(_ log: HostCheckLog, mask: mode_t) throws {
+        // The isolated stores still share the child's real replacement lock.
+        // No transaction is open here. Exercise first creation in both modes.
+        let url = MemoryReplacementLock.url
+        let fm = FileManager.default
+        if fm.fileExists(atPath: url.path) { try fm.removeItem(at: url) }
+        let before = umask(mask)
+        defer { umask(before) }
+        func take(shared: Bool) throws -> stat {
+            let lock: ProfileFileLock
+            if shared {
+                guard case .admitted(let held) = MemoryReplacementLock.shared(waitSeconds: 0) else { throw ExitCode(1) }
+                lock = held
+            } else {
+                guard case .acquired(let held) = MemoryReplacementLock.tryExclusive() else { throw ExitCode(1) }
+                lock = held
+            }
+            defer { lock.release() }
+            var info = stat()
+            guard fstat(lock.fd, &info) == 0 else { throw ExitCode(1) }
+            return info
+        }
+        let first = try take(shared: mask == 0o277)
+        let second = try take(shared: mask != 0o277)
+        try fm.setAttributes([.posixPermissions: 0o640], ofItemAtPath: url.path)
+        let existing = try take(shared: true)
+        let exclusive = try take(shared: false)
+        log.check("replacement lock creation and reopening under \(String(mask, radix: 8))",
+                  first.st_mode & 0o777 == 0o600 && second.st_mode & 0o777 == 0o600
+                    && existing.st_mode & 0o777 == 0o640 && exclusive.st_mode & 0o777 == 0o640
+                    && [second, existing, exclusive].allSatisfy { HostDir.FileIdentity($0) == HostDir.FileIdentity(first) })
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
     func directoryChecks(_ log: HostCheckLog) throws {
         let fm = FileManager.default
         let now = Self.instant
         for mask: mode_t in [0o277, 0o777] {
+            try replacementLockChecks(log, mask: mask)
             let store = try isolatedStore()
             let folder = store.root.appendingPathComponent("upgrade")
             let intents = folder.appendingPathComponent("intents")
@@ -45,7 +80,18 @@ extension UpgradeIntentSelftest {
                     && existing.st_mode & 0o777 == 0o750)
         try fm.removeItem(at: link)
         let other = try isolatedStore()
+        let otherEpoch = try other.startup(now: now).epoch
+        let otherID = otherEpoch.issue(now: now)
+        _ = try other.admit(now: now, generation: otherEpoch.generation, id: otherID, authority: .terminal, token: nil)
         try fm.createSymbolicLink(at: link, withDestinationURL: other.root)
+        var committed = false
+        let changed = store.wipe(isDefault: true) { committed = true; return .done(note: nil) }
+        log.check("retargeted data root refuses the combined wipe before either commit",
+                  changed == .refused("Briglia's data folder changed while it was running. Restart Briglia, then try again.")
+                    && !committed && store.read(now: now).value?.active?.id == id
+                    && other.read(now: now).value?.active?.id == otherID)
+        try fm.removeItem(at: link)
+        try fm.createSymbolicLink(at: link, withDestinationURL: target.root)
         let unknown = intents.appendingPathComponent(".DS_Store")
         let unrelated = intents.appendingPathComponent("unrelated.json")
         let sentinel = Data("leave me alone".utf8)
@@ -57,7 +103,7 @@ extension UpgradeIntentSelftest {
                   decision == .done(note: nil) && (try? Data(contentsOf: unknown)) == sentinel
                     && (try? fm.destinationOfSymbolicLink(atPath: unrelated.path)) != nil
                     && !fm.fileExists(atPath: intents.appendingPathComponent(id + ".json").path)
-                    && !fm.fileExists(atPath: other.root.appendingPathComponent("upgrade").path))
+                    && other.read(now: now).value?.active?.id == otherID)
         try fm.removeItem(at: unrelated)
         try fm.removeItem(at: unknown)
         let advanced = try store.startup(now: now).epoch
@@ -159,11 +205,29 @@ extension UpgradeIntentSelftest {
             let ambiguous = uncertain(operation) {
                 _ = try store.admit(now: now, generation: epoch.generation, id: operation, authority: .terminal, token: nil)
             }
-            log.check("uncertain \(operation == id ? "admission" : "join") is visible by operation id",
-                      ambiguous && store.read(now: now).value?.find(operation)?.id == id)
+            let replay = uncertain(operation) {
+                _ = try store.admit(now: now, generation: epoch.generation, id: operation, authority: .terminal, token: nil)
+            }
+            let lookup = uncertain(operation) { _ = try store.lookup(now: now, id: operation) }
+            log.check("uncertain \(operation == id ? "admission" : "join") remains uncertain on replay and lookup",
+                      ambiguous && replay && lookup && store.read(now: now).value?.find(operation)?.id == id)
         }
         let cancelled = uncertain(alias) { _ = try store.cancel(now: now, generation: epoch.generation, id: alias) }
-        log.check("uncertain cancellation by alias", cancelled && store.read(now: now).value?.find(alias)?.outcome == "cancelled")
+        let repeated = uncertain(alias) { _ = try store.cancel(now: now, generation: epoch.generation, id: alias) }
+        let lookup = uncertain(id) { _ = try store.lookup(now: now, id: id) }
+        log.check("uncertain cancellation by alias stays unconfirmed by either id",
+                  cancelled && repeated && lookup && store.read(now: now).value?.find(alias)?.outcome == "cancelled")
+        var confirmations = 0
+        HostDir.failReplaceFlushForTesting = { name in
+            if name == id + ".json" { confirmations += 1 }
+            return false
+        }
+        let confirmed = try store.lookup(now: now, id: alias)
+        let final = try store.cancel(now: now, generation: epoch.generation, id: id)
+        let replay = try store.admit(now: now, generation: epoch.generation, id: alias, authority: .terminal, token: nil)
+        log.check("lookup, cancel and replay confirm the same mutation once flushing recovers",
+                  confirmations == 3 && confirmed?.intent.outcome == "cancelled" && final.outcome == "cancelled"
+                    && replay?.intent.outcome == "cancelled" && replay?.intent.aliases == [alias])
         HostDir.failReplaceFlushForTesting = { $0 == "generation" }
         let decision = store.wipe(isDefault: true) { .done(note: nil) }
         guard case .notKnown(let why, false) = decision else { throw ExitCode(1) }

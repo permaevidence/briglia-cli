@@ -520,7 +520,7 @@ BREAKS = [
     ("HB140 a `host` made under a strict umask keeps the umask's mode", "HF12", CONTEXT,
      "                guard fchmodat(root, \"host\", 0o700, 0) == 0 else {\n", "                guard true else {\n", group("units"), False),
     ("HB141 the intent's lock made under a strict umask keeps the umask's mode", "HF13", CONTEXT,
-     "            guard fchmod(fd, 0o600) == 0 else { close(fd); return nil }\n", "", group("units"), False),
+     "        if fd >= 0, fchmod(fd, 0o600) != 0 {\n", "        if fd >= 0, false {\n", group("units"), False),
     ("HB142 a held lock sends the pairing session back to a look at the lock by its path", "TP20", PAIR,
      "                if failure.contended { return .running }\n", "", group("telegram-pair"), False),
     ("HB143 another installation's supervisor counts as this one's", "HU38", SCAN,

@@ -89,10 +89,10 @@ extension ConversationManager {
     }
 
     /// `/stop` also stops an update that is still waiting (nothing installed yet).
-    func cancelWaitingUpgradeForStop() async {
-        guard upgradeCoordinatorTask != nil, !upgradeCancelFlag.value else { return }
+    func cancelWaitingUpgradeForStop() -> Bool {
+        guard upgradeCoordinatorTask != nil, !upgradeCancelFlag.value else { return false }
         upgradeCancelFlag.set()
-        try? await sendText("The update that was waiting for the other assistants is cancelled.")
+        return true
     }
 
     /// Settings for the coordinator task: progress to the address that asked,

@@ -22,6 +22,7 @@ extension UpgradeIntentSelftest {
         defer {
             ConversationManager.upgradeFetchForTesting = nil
             UpgradeService.checkOverrideForTesting = nil
+            HostDir.failReplaceFlushForTesting = nil
         }
         func command(_ line: String) async -> String {
             (await manager.handleTerminalCommand(line) ?? []).joined(separator: " ")
@@ -62,18 +63,27 @@ extension UpgradeIntentSelftest {
         log.check("join and both status commands see the durable waiting step without a check",
                   joined.contains("waiting") && get.contains(id) && status.contains(id) && full.contains(id)
                     && fetches == 1 && installs == 0)
+        try surfaceChecks(log, now: now, id: id, token: token)
+        try await contendedCheck(log, manager, now: now)
         HostDir.failReplaceFlushForTesting = { $0 == id + ".json" }
         let uncertain = await command("/upgrade")
-        HostDir.failReplaceFlushForTesting = nil
         guard let alias = store.read(now: now).value?.active?.aliases.last else { throw ExitCode(1) }
+        // A pruning transaction or worker startup would remove this file.
+        let temporary = store.root.appendingPathComponent("upgrade/intents/.\(id).json.tmp-\(UUID().uuidString)")
+        try Data("pending".utf8).write(to: temporary)
+        let visible = await command("/upgrade get \(alias)")
+        HostDir.failReplaceFlushForTesting = nil
         let resolved = await command("/upgrade get \(alias)")
-        log.check("an ambiguous admission reply names the alias and how to look it up",
+        log.check("neither lookup runs store maintenance", FileManager.default.fileExists(atPath: temporary.path))
+        try? FileManager.default.removeItem(at: temporary)
+        log.check("uncertain join recovery preserves the alias exclusion before and after confirmation",
                   uncertain.contains("uncertain") && uncertain.contains("/upgrade get \(alias)") && !uncertain.contains("refused")
-                    && resolved.contains(id))
+                    && visible.contains("saved, but not yet confirmed on disk; ask again shortly")
+                    && visible.contains("cli_step: not_included") && resolved.contains("cli_step: not_included")
+                    && resolved.contains(id) && !resolved.contains("not yet confirmed"))
         let other = String(repeating: "f", count: 32)
         let unknown = await command("/upgrade cancel \(other)")
         log.check("unknown cancel leaves active alone", unknown.contains("unknown") && manager.activeUpgradeLine != nil)
-        try surfaceChecks(log, now: now, id: id, token: token)
         guard manager.beginMindRestore() else { throw ExitCode(1) }
         let blocked = await command("/upgrade cancel")
         let held = await manager.acquireReplacementLockEveryMode()
@@ -104,6 +114,36 @@ extension UpgradeIntentSelftest {
         let stillChecking = await command("/upgrade check")
         log.check("damaged store refuses new requests only", refusal.contains("request_unreadable") && installs == 0
                   && stillChecking.contains("9.9.21") && fetches == 3)
+    }
+
+    @MainActor private func contendedCheck(_ log: HostCheckLog, _ manager: ConversationManager, now: Int) async throws {
+        let previous = ConversationManager.upgradeFetchForTesting
+        defer { ConversationManager.upgradeFetchForTesting = previous }
+        var fetches = 0
+        ConversationManager.upgradeFetchForTesting = {
+            fetches += 1
+            return Self.manifest(version: "9.9.22")
+        }
+        func displayed() -> String? {
+            UpgradeStatus(now: now, blocked: false).phone?.member("cli")?.member("latest")?.member("version")?.stringValue
+        }
+        let lockURL = UpgradeIntentStore.live.root.appendingPathComponent("upgrade/intents.lock")
+        guard case .acquired(let held) = ProfileFileLock.take(lockURL) else { throw ExitCode(1) }
+        let oneOff = await manager.handleTerminalCommand("/upgrade check")?.joined() ?? ""
+        held.release()
+        log.check("sustained contention labels the one-off result and leaves the previous display intact",
+                  fetches == 1 && oneOff.contains("9.9.22") && oneOff.contains("couldn't refresh the displayed")
+                    && displayed() == "9.9.21")
+        guard case .acquired(let brief) = ProfileFileLock.take(lockURL) else { throw ExitCode(1) }
+        let release = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 20_000_000)
+            brief.release()
+        }
+        let refreshed = await manager.handleTerminalCommand("/upgrade check")?.joined() ?? ""
+        await release.value
+        log.check("brief contention refreshes the projected release in one fetch",
+                  fetches == 2 && refreshed.contains("9.9.22") && !refreshed.contains("couldn't refresh")
+                    && displayed() == "9.9.22")
     }
 
     func surfaceChecks(_ log: HostCheckLog, now: Int, id: String, token: String) throws {

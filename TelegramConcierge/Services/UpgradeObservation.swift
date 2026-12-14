@@ -118,15 +118,35 @@ extension ConversationManager {
         return result
     }
 
-    func checkUpgradeNow(generation: Int?) async throws -> UpgradeObservation {
+    func checkUpgradeNow() async throws -> String {
+        let store = UpgradeIntentStore.live
+        // Establish the generation before fetching. Never publish across a
+        // wipe, even if contention clears during a one-off check.
+        var generation: Int?
+        for delay in [0, 50, 150, 300, 500] {
+            if delay > 0 { try await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000) }
+            guard !isRestoringMind, !Task.isCancelled else { throw UpgradeRefusal.busy }
+            let now = upgradeClock()
+            switch store.read(now: now) {
+            case .busy: continue
+            case .absent:
+                do { generation = try store.startup(now: now).epoch.generation }
+                catch UpgradeRefusal.busy { continue }
+            case .value(let view): generation = view.epoch.generation
+            case .notKnown: break
+            }
+            break
+        }
         let result = try await fetchUpgradeObservation()
-        if let generation {
-            try UpgradeIntentStore.live.transaction(now: upgradeClock()) { files, view in
+        let oneOff = result.message + " Briglia couldn't refresh the displayed update status."
+        guard let generation else { return oneOff }
+        do {
+            try store.transaction(now: upgradeClock()) { files, view in
                 guard generation == view.epoch.generation else { throw UpgradeRefusal.stale }
                 try files.write(result, "check.json")
             }
-        }
-        return result
+        } catch UpgradeRefusal.busy { return oneOff }
+        return result.message
     }
 
     func activateUpgradeWorker(_ lease: InstanceLease) {
@@ -205,7 +225,7 @@ extension ConversationManager {
     /// The one C1b executor seam. Re-enter on startup, admission and after
     /// a check or replacement. C1a deliberately parks every waiting step.
     func resumeUpgradeIntent(after failures: Int = 0) {
-        guard ownsUpgradeWork, pendingUpgradeCheck == nil else { return }
+        guard ownsUpgradeWork else { return }
         let backoff = [2, 10, 60, 300]
         let now = upgradeClock()
         let delay: Int
@@ -213,9 +233,13 @@ extension ConversationManager {
         do {
             let view = try UpgradeIntentStore.live.startup(now: now)
             guard let record = view.active, record.pending else {
+                cancelPendingCheck()
                 uncommittedUpgradeCheck = nil
                 return // C1b starts the waiting executor here.
             }
+            // A cancellation can be visible even when the rename's flush
+            // failed. Never transfer its sleeping retry to a new intent.
+            if pendingUpgradeCheck != nil, pendingUpgradeCheckID == record.id { return }
             work = record
             delay = max(0, min(14400, (record.retryAt ?? 0) - now))
         } catch {
@@ -223,11 +247,13 @@ extension ConversationManager {
             work = nil
             delay = backoff[min(failures, backoff.count - 1)]
         }
+        cancelPendingCheck()
+        pendingUpgradeCheckID = work?.id
         pendingUpgradeCheck = Task { @MainActor [weak self] in
             let next = min(failures + 1, backoff.count - 1)
             if delay > 0 { await self?.waitForUpgrade(delay) }
             guard let self, !Task.isCancelled else { return }
-            guard self.ownsUpgradeWork else { self.pendingUpgradeCheck = nil; return }
+            guard self.ownsUpgradeWork else { self.cancelPendingCheck(); return }
             var retry = work == nil ? next : 0
             if let work {
                 do { try await self.runPendingCheck(work) }
@@ -239,6 +265,7 @@ extension ConversationManager {
             }
             guard !Task.isCancelled else { return }
             self.pendingUpgradeCheck = nil
+            self.pendingUpgradeCheckID = nil
             self.resumeUpgradeIntent(after: retry)
         }
     }

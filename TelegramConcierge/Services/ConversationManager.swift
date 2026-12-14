@@ -1655,6 +1655,7 @@ class ConversationManager: ObservableObject {
     var upgradeCoordinatorTask: Task<Void, Never>?
     weak var upgradeOwner: InstanceLease?
     var pendingUpgradeCheck: Task<Void, Never>?
+    var pendingUpgradeCheckID: String?
     var uncommittedUpgradeCheck: (id: String, generation: Int, attempt: Int, result: UpgradeObservation)?
     var upgradeWaitForTesting: ((Int) async -> Void)?
     var upgradeValidityForTesting: ((UpgradeAuthority) -> UpgradeAuthority.Validity)?

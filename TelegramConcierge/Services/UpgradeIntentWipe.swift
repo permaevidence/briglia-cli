@@ -1,5 +1,10 @@
 import BrigliaLink
 import Foundation
+#if canImport(Glibc)
+import Glibc
+#else
+import Darwin
+#endif
 
 /// Written before entering the phone commit. Only the exact prior pairings
 /// document proves no commit across a crash. A different or unreadable
@@ -115,17 +120,27 @@ extension UpgradeIntentStore {
         try? withFiles { try $0.resolveWipe(root: root) }
     }
 
+    // Phone storage follows the configured path. The intent store continues
+    // to use the target resolved at startup, even if a link is retargeted.
+    private var sameDataRoot: Bool {
+        var current = stat(), pinned = stat()
+        return stat(location.path, &current) == 0 && lstat(root.path, &pinned) == 0
+            && pinned.st_mode & S_IFMT == S_IFDIR && HostDir.FileIdentity(current) == HostDir.FileIdentity(pinned)
+    }
+
     /// Called only with the replacement exclusion held, synchronously from
     /// preparation through the durable decision. Do not mask a phone abort.
     func wipe(isDefault: Bool, phone: () -> ConversationManager.PhoneWipeCommit) -> ConversationManager.PhoneWipeCommit {
         guard isDefault else { return phone() }
+        let changed = ConversationManager.PhoneWipeCommit.refused("Briglia's data folder changed while it was running. Restart Briglia, then try again.")
+        guard sameDataRoot else { return changed }
         var result: ConversationManager.PhoneWipeCommit?
         do {
             return try withFiles(create: true, wiping: true) { files in
                 let old = try files.prepareWipe(root: root)
                 var pending = try PendingUpgradeWipe(root: root, old: old.generation)
                 try files.write(pending, "pending-wipe")
-                let decision = phone()
+                let decision = sameDataRoot ? phone() : changed
                 result = decision
                 switch decision {
                 case .refused:

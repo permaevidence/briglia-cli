@@ -288,10 +288,12 @@ extension ConversationManager {
         switch token {
         case "/stop":
             let update = stopWaitingIntent()
+            let coordinated = cancelWaitingUpgradeForStop()
+            // No outbound delivery before the ordinary stop cutoff.
+            await stopActiveExecution()
             if let warning = update.warning { try? await sendText(warning) }
             if update == .cancelled { try? await sendText("The waiting engine update was cancelled.") }
-            await cancelWaitingUpgradeForStop()
-            await stopActiveExecution()
+            if coordinated { try? await sendText("The update that was waiting for the other assistants is cancelled.") }
             return true
         case "/cachestats":
             do { try await sendText(ResponsesUsageStore().summary()) }

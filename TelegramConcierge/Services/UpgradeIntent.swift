@@ -176,14 +176,25 @@ struct UpgradeIntent: Codable {
 
     func matches(_ name: String) -> Bool { id == name || aliases.contains(name) }
 
+    // A check suspended on authority may already have fixed its target.
+    // A conflicting displayed choice will settle as superseded, so there
+    // is no CLI step another request can authorize in that case.
+    var effectiveSelection: UpgradeSelection {
+        guard let initialCheck else { return selection }
+        let verified = initialCheck.selection
+        if let displayed, !displayed.revalidated(by: verified) { return UpgradeSelection() }
+        return displayed ?? verified
+    }
+
     mutating func join(id: String, authority: UpgradeAuthority, wanted: UpgradeSelection, now: Int) -> [Kind] {
+        let effective = effectiveSelection
         let included = wanted.steps.filter { kind in
             guard steps.contains(where: { $0.kind == kind && !$0.state.terminal }) else { return false }
             switch kind {
             case .cli:
-                if wanted.pending || selection.pending { return wanted.pending && selection.pending }
-                return wanted.cli == selection.cli
-            case .app: return wanted.offerID == selection.offerID
+                if wanted.pending || effective.pending { return wanted.pending && effective.pending }
+                return wanted.cli == effective.cli
+            case .app: return wanted.offerID == effective.offerID
             }
         }
         let excluded = wanted.steps.filter { !included.contains($0) }

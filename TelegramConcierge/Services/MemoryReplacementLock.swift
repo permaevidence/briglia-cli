@@ -22,7 +22,7 @@ enum MemoryReplacementLock {
     /// Non-blocking exclusive attempt (the manager polls it on its actor).
     static func tryExclusive() -> ProfileFileLock.Outcome {
         try? PrivateStorage.ensureDirectory(StoragePaths.dataRoot)
-        return ProfileFileLock.take(url, waitSeconds: 0)
+        return ProfileFileLock.take(url, waitSeconds: 0, exactModeOnCreate: true)
     }
 
     enum Admission { case admitted(ProfileFileLock), busy, failed(String) }
@@ -36,7 +36,7 @@ enum MemoryReplacementLock {
     static func shared(waitSeconds: Double = 60) -> Admission {
         do { try PrivateStorage.ensureDirectory(StoragePaths.dataRoot) }
         catch { return .failed("cannot create \(StoragePaths.dataRoot.path): \(error.localizedDescription)") }
-        switch ProfileFileLock.take(url, waitSeconds: waitSeconds, shared: true) {
+        switch ProfileFileLock.take(url, waitSeconds: waitSeconds, shared: true, exactModeOnCreate: true) {
         case .acquired(let lock): return .admitted(lock)
         case .busy: return .busy
         case .failed(let why): return .failed(why)

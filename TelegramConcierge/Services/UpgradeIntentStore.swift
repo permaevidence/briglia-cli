@@ -10,7 +10,11 @@ import Darwin
 /// exclusive replacement lock and enters directly through withFiles.
 struct UpgradeIntentStore {
     let root: URL
-    init(root: URL) { self.root = root.resolvingSymlinksInPath() }
+    let location: URL
+    init(root: URL) {
+        location = root
+        self.root = root.resolvingSymlinksInPath()
+    }
     static let live = UpgradeIntentStore(root: MachinePaths.defaultDataRoot())
 
     enum Read {
@@ -20,6 +24,7 @@ struct UpgradeIntentStore {
 
     struct Uncertain: Error {
         let operationID: String?
+        var visible: Admission?
     }
 
     struct Snapshot {
@@ -83,6 +88,17 @@ struct UpgradeIntentStore {
             let id = operationID ?? intent.id
             guard intent.matches(id) else { throw UpgradeRefusal.unreadable }
             try replace(intents, intent.id + ".json", data: data, operationID: id)
+        }
+
+        // A visible rename may still need a directory sync, even after an
+        // owner change. Confirm the locked snapshot on explicit lookup or
+        // replay without keeping a process-local list of uncertain writes.
+        func confirm(_ record: UpgradeIntent, id: String) throws -> Admission {
+            let reply = Admission(intent: record, excluded: record.exclusions?[id] ?? [], joined: id != record.id)
+            guard intents.flushReplacement(record.id + ".json") else {
+                throw Uncertain(operationID: id, visible: reply)
+            }
+            return reply
         }
 
         func names(cleanTemporary: Bool = false, wiping: Bool = false) throws -> [String] {
@@ -263,13 +279,20 @@ struct UpgradeIntentStore {
         var joined = false
     }
 
+    func lookup(now: Int, id: String) throws -> Admission? {
+        try withFiles { files in
+            guard let record = try files.snapshot(now: now, prune: false).find(id) else { return nil }
+            return try files.confirm(record, id: id)
+        }
+    }
+
     func admit(now: Int, generation: Int, id: String, authority: UpgradeAuthority, token: String?,
                joinOnly: Bool = false) throws -> Admission? {
         try transaction(now: now) { files, view in
             guard view.epoch.generation == generation else { throw UpgradeRefusal.stale }
             guard view.epoch.accepts(id, now: now) else { throw UpgradeRefusal.token }
             if let original = view.find(id) {
-                return Admission(intent: original, excluded: original.exclusions?[id] ?? [], joined: id != original.id)
+                return try files.confirm(original, id: id)
             }
             guard !joinOnly || view.active != nil else { return nil }
             guard authority.validity() == .valid else { throw UpgradeRefusal.revoked }
@@ -280,7 +303,7 @@ struct UpgradeIntentStore {
             if var current = view.active {
                 // A token-bound join never grants an open-ended pending
                 // check. A bare join can join that same one-shot check.
-                let joining = token != nil ? shown : (current.pending || shown.cli == nil ? wanted : shown)
+                let joining = token != nil ? shown : (current.effectiveSelection.pending || shown.cli == nil ? wanted : shown)
                 let excluded = current.join(id: id, authority: authority, wanted: joining, now: now)
                 try files.save(current, operationID: id)
                 return Admission(intent: current, excluded: excluded, joined: true)
@@ -305,6 +328,8 @@ struct UpgradeIntentStore {
             if record.active {
                 record.finish(.cancelled, code: stopped ? "cancelled_stop" : "cancelled_user", now: now)
                 try files.save(record, operationID: id)
+            } else {
+                _ = try files.confirm(record, id: id ?? record.id)
             }
             return record
         }

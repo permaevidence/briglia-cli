@@ -463,6 +463,20 @@ struct AppChatSocketSelftest: AsyncParsableCommand {
         check("second client gets its own hello",
               client2.readEvent(ofType: "hello") != nil)
 
+        // The ack and broadcast can arrive in either order. Read them
+        // independently on the two live clients while the intent lock is held.
+        let store = UpgradeIntentStore.live
+        try store.startup(now: Int(Date().timeIntervalSince1970))
+        let lockURL = store.root.appendingPathComponent("upgrade/intents.lock")
+        guard case .acquired(let intentLock) = ProfileFileLock.take(lockURL) else { throw ExitCode(1) }
+        client.sendLine(["type": "stop", "ref": "st-busy"])
+        let stopped = client.readEvent(ofType: "ack")?["ref"] as? String
+        let warning = client2.readEvent(ofType: "notice") {
+            ($0["message"] as? String)?.contains("couldn't confirm the update was cancelled") == true
+        }
+        intentLock.release()
+        check("executed stop under intent contention gets ack and a local warning", stopped == "st-busy" && warning != nil)
+
         // concurrent commands from two clients: each capture is task-local,
         // so both must receive their own complete response — the old single
         // global capture could hand one client the other's lines (or an
