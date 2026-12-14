@@ -42,16 +42,22 @@ struct RetiredIntegrationsSelftest: AsyncParsableCommand {
     static func reexecIsolated(only: String?) throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent(rootPrefix + UUID().uuidString)
-        for sub in ["home", "home/.config", "home/.local/share", "tmp"] {
+        for sub in ["home", "home/.config", "home/.local/share", "home/.local/state", "home/.cache", "tmp"] {
             try fm.createDirectory(at: root.appendingPathComponent(sub), withIntermediateDirectories: true)
         }
         defer { try? fm.removeItem(at: root) }
         let home = root.appendingPathComponent("home").path
-        var env = ProcessInfo.processInfo.environment
+        // The manager rows start polling. In particular, never inherit an
+        // explicit development update URL, assistant profile or phone switch.
+        var env = ProcessInfo.processInfo.environment.filter { key, _ in
+            !(key.hasPrefix("BRIGLIA_") || key.hasPrefix("ADA_") || key.hasPrefix("SM_"))
+        }
         env["HOME"] = home
         env["CFFIXED_USER_HOME"] = home
         env["XDG_CONFIG_HOME"] = home + "/.config"
         env["XDG_DATA_HOME"] = home + "/.local/share"
+        env["XDG_STATE_HOME"] = home + "/.local/state"
+        env["XDG_CACHE_HOME"] = home + "/.cache"
         env["TMPDIR"] = root.appendingPathComponent("tmp").path + "/"
         let source = URL(fileURLWithPath: ProcessInfo.processInfo.arguments[0]).resolvingSymlinksInPath()
         let linked = root.appendingPathComponent(linkName)
@@ -195,6 +201,8 @@ extension MidturnHarness {
     func runRetiredIntegrations() async throws {
         let data = StoragePaths.dataRoot.path
         guard data.contains(RetiredIntegrationsSelftest.rootPrefix),
+              StoragePaths.configRoot.path.contains(RetiredIntegrationsSelftest.rootPrefix),
+              ProcessInfo.processInfo.environment["BRIGLIA_ENVELOPE_URL"] == nil,
               ProcessInfo.processInfo.processName == RetiredIntegrationsSelftest.linkName else {
             print("✖ refusing to run outside the isolated scratch home / private preference domain (data root \(data))")
             failures += 1; return

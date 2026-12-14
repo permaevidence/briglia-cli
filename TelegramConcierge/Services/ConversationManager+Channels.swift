@@ -151,7 +151,15 @@ extension ConversationManager {
         for attempt in 1...3 {
             do {
                 try await channel.sendText(chatId: address.chatId, text: text)
-                await flushParkedOutbound()
+                // A turn still awaits its own text and queued media. A slow
+                // retry of an older reply must not delay either its media
+                // or its teardown. The queue rechecks eligibility and owns
+                // the single drain even if a poll tick gets there first.
+                if activeRunId == nil || parkedOutbound.isEmpty {
+                    await flushParkedOutbound()
+                } else if !parkedOutbound.isFlushing, parkedOutbound.isDue {
+                    Task { await flushParkedOutbound() }
+                }
                 return
             } catch {
                 lastError = error

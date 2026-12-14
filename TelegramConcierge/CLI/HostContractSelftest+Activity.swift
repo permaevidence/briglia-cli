@@ -172,5 +172,91 @@ extension HostContractSocket {
                   gate && waiting && blocked?.state == "working" && blocked?.started == 6
                     && ConversationManager.turnsDroppedAfterReplacementForTesting == dropped + 1
                     && replaced?.idle(after: 6) == true)
+
+        await finalDeliveryActivity(log, manager: manager, answer: answer, poll: poll)
+    }
+
+    @MainActor
+    private static func finalDeliveryActivity(_ log: HostCheckLog, manager: ConversationManager,
+                                              answer: ConversationManager.ToolAwareResponse,
+                                              poll: () async -> HostActivityReading?) async {
+        let telegram = SVRecordingChannel(kind: .telegram)
+        let address = ChannelAddress(kind: .telegram, chatId: "42")
+        let savedChannels = manager.channels
+        let savedClock = ParkedOutboundQueue.clockOverrideForTesting
+        let clock = ParkedOutboundSelftest.SimClock()
+        ParkedOutboundQueue.clockOverrideForTesting = { clock.t }
+        defer {
+            ParkedOutboundQueue.clockOverrideForTesting = savedClock
+            manager.channels = savedChannels
+        }
+        manager._svRegisterChannel(telegram)
+        telegram.hold(call: 1)
+        manager._testStartTurn(for: Message(role: .user, content: "wire reply", originChannel: address))
+        let wireTask = manager.activeProcessingTask
+        let sending = await HostContractLab.waitUntilAsync(5) { telegram.hasStarted(call: 1) }
+        let onWire = await poll()
+        log.check("HA10 saving the final answer does not finish a suspended wire send",
+                  sending && manager.messages.last?.content == answer.finalText && telegram.delivered.isEmpty
+                    && onWire?.state == "working" && onWire?.started == 7 && onWire?.finished == 6)
+        telegram.release(call: 1)
+        await wireTask?.value
+        let sent = await poll()
+        log.check("HA10a final wire delivery finishes once",
+                  telegram.delivered == [answer.finalText] && sent?.idle(after: 7) == true)
+
+        // The app delivers text through history. Its successful no-op send
+        // must still trigger the due queue, without waiting for Telegram.
+        let media = SVRecordingChannel(kind: .app)
+        manager._svRegisterChannel(AppLocalChannel(
+            onPhoto: { _, _, _ in },
+            onDocument: { _, name, _, _ in try? await media.sendText(chatId: "app", text: name) }))
+        manager.parkedOutbound.park("older", address: address)
+        manager.parkedOutbound.park("later", address: address)
+        clock.t += ParkedOutboundQueue.backoffSchedule[0]
+        telegram.hold(call: 2)
+        _ = await manager.sendFromApp(text: "local reply", attachments: [])
+        // Bound the wait so an inline flush fails the test without deadlocking it.
+        let retrying = await HostContractLab.waitUntilAsync(5) {
+            telegram.hasStarted(call: 2) && manager.activeProcessingTask == nil
+        }
+        let duringRetry = await poll()
+        log.check("HA11 the local reply finishes once while an older Telegram retry is held",
+                  retrying && manager.messages.last?.content == answer.finalText
+                    && manager.parkedOutbound.isFlushing && telegram.callCount == 2
+                    && telegram.delivered == [answer.finalText] && duringRetry?.idle(after: 8) == true)
+        telegram.release(call: 2)
+        let drained = await HostContractLab.waitUntilAsync(5) {
+            !manager.parkedOutbound.isFlushing && manager.parkedOutbound.isEmpty
+        }
+        let afterRetry = await poll()
+        log.check("HA11a the retry drains in order once without another finish",
+                  drained && telegram.delivered == [answer.finalText, "older", "later"]
+                    && afterRetry == duringRetry && afterRetry != nil)
+
+        // Queue a real document through the tool and suspend its app delivery.
+        let file = manager.documentsDirectory.appendingPathComponent("activity.txt")
+        let executor = manager.toolExecutor
+        manager.turnResponseForTesting = {
+            try PrivateStorage.writeAtomically(Data("offline".utf8), to: file)
+            let args = try JSONEncoder().encode(["file_path": file.path])
+            let call = ToolCall(id: "ha-document", type: "function", function: FunctionCall(
+                name: "send_document_to_chat", arguments: String(decoding: args, as: UTF8.self)))
+            _ = try await executor.execute(call)
+            return answer
+        }
+        media.hold(call: 1)
+        _ = await manager.sendFromApp(text: "include a document", attachments: [])
+        let mediaTask = manager.activeProcessingTask
+        let delivering = await HostContractLab.waitUntilAsync(5) { media.hasStarted(call: 1) }
+        let duringMedia = await poll()
+        log.check("HA12 the final text is visible but the turn still owns its document delivery",
+                  delivering && manager.messages.last?.content == answer.finalText && media.delivered.isEmpty
+                    && duringMedia?.state == "working" && duringMedia?.started == 9 && duringMedia?.finished == 8)
+        media.release(call: 1)
+        await mediaTask?.value
+        let afterMedia = await poll()
+        log.check("HA12a completing the document finishes the turn once",
+                  media.delivered == [file.lastPathComponent] && afterMedia?.idle(after: 9) == true)
     }
 }
