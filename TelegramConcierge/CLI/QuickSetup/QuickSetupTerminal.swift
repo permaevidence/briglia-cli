@@ -435,6 +435,11 @@ final class QuickSetupFlow {
     }
 
     private func act(_ body: [String: Any]) async -> (ok: Bool, message: String, unavailableModel: String?) {
+        // Only a verified hidden read may invite another paste. The menu's
+        // validation message assumes a key field is already on screen.
+        if body["key"] != nil, !MenuWorkflow.validKeyFormat(menu.str(body, "key")) {
+            return (false, "The key must be a single line of 1 to 4096 characters.", nil)
+        }
         guard let r = await menu.handle(body) else { return (false, "The quick setup was stopped.", nil) }
         return (r["ok"] as? Bool == true, r["message"] as? String ?? "", r["unavailable_model"] as? String)
     }

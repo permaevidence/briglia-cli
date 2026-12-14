@@ -163,19 +163,19 @@ extension MenuSelftestContext {
                   && w.snap.orStore[KeychainHelper.textOnlyModelEnabledKey] == String(textOnly))
         }
 
-        for lang in ["en", "it"] {
+        for (model, lang) in [("nobody/nothing", "en"), ("nobody/nothing", "it"),
+                              ("vendor/monkey", "en"), ("vendor/keyword", "en")] {
             let w = world()
-            let model = "nobody/nothing"
             w.snap.orStore[KeychainHelper.openRouterModelKey] = model
             w.snap.providers["openrouter"] = MenuSnapshot.Provider(textOnly: true)
             w.snap.orStore[ProviderProfiles.openrouterTextOnlyKey] = "true"
             let wf = await make(w)
             await act(wf, ["action": "lang", "lang": lang])
             let r = await act(wf, ["action": "provider_key", "profile": "openrouter", "key": w.good["openrouter"]!])
-            let expected = lang == "it" ? "La tua chiave funziona, ma nobody/nothing non è più disponibile. Scegli un altro modello."
-                                        : "Your key works, but nobody/nothing isn't available any more. Choose another model."
+            let expected = lang == "it" ? "La tua chiave funziona, ma \(model) non è più disponibile. Scegli un altro modello."
+                                        : "Your key works, but \(model) isn't available any more. Choose another model."
             let section = lastOpenRouterSection(w)
-            check("or-picker: a retired model leaves the restored key and picker available (\(lang))",
+            check("or-picker: a retired model leaves the restored key and picker available (\(model), \(lang))",
                   ok(r) && msg(r) == expected && r["unavailable_model"] as? String == model
                   && w.orProbeModels == [model, ds1214] && section["api_key"] as? String == w.good["openrouter"]
                   && section["model"] as? String == model && section["text_only"] as? Bool == true
@@ -184,14 +184,14 @@ extension MenuSelftestContext {
             let change = await act(wf, ["action": "provider_model", "profile": "openrouter", "model": ds1214])
             check("or-picker: an explicit choice after recovery switches models", ok(change) && OpenRouterPinMap.effectiveORModel(w.snap.orStore) == ds1214)
         }
-        for model in ["vendor/custom", "vendor/retired"] {
+        for model in ["vendor/custom", "vendor/monkey", "vendor/retired"] {
             let w = world()
             w.snap.orStore[KeychainHelper.openRouterModelKey] = model
             let wf = await make(w)
             let r = await act(wf, ["action": "provider_key", "profile": "openrouter", "key": "bad-key"])
-            check("or-picker: rejection on the saved or fallback model never saves a key",
+            check("or-picker: rejection on the saved or fallback model never saves a key (\(model))",
                   !ok(r) && msg(r).contains("refused this key") && r["unavailable_model"] == nil
-                  && w.orProbeModels == (model == "vendor/custom" ? [model] : [model, ds1214])
+                  && w.orProbeModels == (model == "vendor/retired" ? [model, ds1214] : [model])
                   && w.applied.isEmpty && OpenRouterPinMap.effectiveORModel(w.snap.orStore) == model)
         }
 

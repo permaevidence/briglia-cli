@@ -327,6 +327,12 @@ final class MenuFakeWorld: @unchecked Sendable {
             let model = req["model"] as? String ?? ""
             orProbeModels.append(model)
             if model == "nobody/nothing" { return ["ok": false, "reason": "HTTP 400 — not a valid model ID"] }
+            if model == "vendor/monkey" || model == "vendor/keyword" {
+                if req["api_key"] as? String == "bad-key" {
+                    return ["ok": false, "reason": "endpoint returned HTTP 401 — Invalid API key"]
+                }
+                return ["ok": false, "reason": "endpoint returned HTTP 400 — \(model) is not a valid model ID (requested \(model))"]
+            }
             if model == "vendor/retired" { return ["ok": false, "reason": "endpoint returned HTTP 404 — No endpoints found"] }
         }
         if kind == "telegram" {

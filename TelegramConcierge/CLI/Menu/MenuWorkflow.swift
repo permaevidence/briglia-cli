@@ -1515,9 +1515,13 @@ final class MenuWorkflow {
 
     // MARK: Keys
 
+    static func validKeyFormat(_ key: String) -> Bool {
+        !key.isEmpty && key.count <= 4096 && !key.contains(where: { $0.isNewline })
+    }
+
     private func saveKey(kind: String, key: String, checkpoint: @escaping @Sendable () throws -> Void) async throws -> (Bool, String?) {
         guard ["serper", "jina", "openai", "agentmail"].contains(kind) else { return (false, L("Unknown key.", "Chiave sconosciuta.")) }
-        guard !key.isEmpty, key.count <= 4096, !key.contains(where: { $0.isNewline }) else { return (false, L("Paste your key first.", "Incolla prima la chiave.")) }
+        guard Self.validKeyFormat(key) else { return (false, L("Paste your key first.", "Incolla prima la chiave.")) }
         let item: MenuItem = kind == "agentmail" ? .email : MenuItem(rawValue: kind)!
         let probe = await env.probe(["kind": kind, "api_key": key])
         try checkpoint()
@@ -1858,19 +1862,22 @@ final class MenuWorkflow {
 
     /// The chat probe reports the HTTP status followed by a short provider
     /// explanation. A key, credit or transport failure isn't a model refusal.
-    private static func modelUnavailable(_ reason: String) -> Bool {
-        if let status = PhoneKeyReason.httpStatus(reason) {
-            switch status {
-            case 404, 410: return true
-            case 400, 422: break // Check the explanation for a model error.
-            default: return false
-            }
-        }
-        let lower = reason.lowercased()
-        if lower.contains("key") || lower.contains("unauthorized") || lower.contains("unreachable") { return false }
+    private static func modelUnavailable(_ reason: String, model: String) -> Bool {
+        let status = PhoneKeyReason.httpStatus(reason)
+        // HTTP 401/403 always reject the key, regardless of the body.
+        if let status, ![400, 404, 410, 422].contains(status) { return false }
+
+        // The provider may echo the ID several times. Only its explanation
+        // tells us whether the model or the credential was refused.
+        let lower = reason.lowercased().replacingOccurrences(of: model.lowercased(), with: "")
+        let modelErrors = ["not a valid model", "model not found", "no endpoints", "unknown model"]
+        if modelErrors.contains(where: { lower.contains($0) }) { return true }
+        let authErrors = ["invalid api key", "unauthorized", "401", "403", "authentication"]
+        if authErrors.contains(where: { lower.contains($0) }) || lower.contains("unreachable") { return false }
+        if status == 404 || status == 410 { return true }
         let failures = ["invalid", "not a valid", "unknown", "not found", "unavailable", "not available",
                         "no longer", "does not exist", "doesn't exist", "retired"]
-        return lower.contains("no endpoints found") || (lower.contains("model") && failures.contains { lower.contains($0) })
+        return lower.contains("model") && failures.contains { lower.contains($0) }
     }
 
     /// A new OpenCode Go or OpenRouter key: checked against the service,
@@ -1878,7 +1885,7 @@ final class MenuWorkflow {
     /// to. The key never goes back to the page.
     private func saveProviderKey(profile: String, key: String, model requested: String, basis: MenuAIState, checkpoint: @escaping @Sendable () throws -> Void) async throws -> (Bool, String?) {
         guard let lane = MenuLane(rawValue: profile), lane == .opencode || lane == .openrouter else { return (false, L("Unknown provider.", "Fornitore sconosciuto.")) }
-        guard !key.isEmpty, key.count <= 4096, !key.contains(where: { $0.isNewline }) else { return (false, L("Paste your key first.", "Incolla prima la chiave.")) }
+        guard Self.validKeyFormat(key) else { return (false, L("Paste your key first.", "Incolla prima la chiave.")) }
         let stored = stored(lane)
         // Replacing a key (including a resumed quick setup) keeps the
         // effective model. A model change has its own provider_model action.
@@ -1903,7 +1910,7 @@ final class MenuWorkflow {
         if probeFailed {
             let reason = Self.probeReason(probe)
             guard savedOR != nil, snapshot.orStore[KeychainHelper.openRouterApiKeyKey] == nil,
-                  Self.modelUnavailable(reason),
+                  Self.modelUnavailable(reason, model: model),
                   let alternate = OpenRouterPresets.picker.first(where: { $0.id != model }) else {
                 return (false, keyError(service: lane.title(lang), reason))
             }

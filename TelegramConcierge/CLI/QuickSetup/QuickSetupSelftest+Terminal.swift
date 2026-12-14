@@ -352,6 +352,24 @@ enum QuickSetupTerminalBattery {
             await wf.shutdown()
         }
 
+        for (kind, malformed) in [("openrouter", "first\nsecond"), ("agentmail", String(repeating: "x", count: 4097))] {
+            let w = freshWorld(t)
+            let wf = await workflow(t, w)
+            let script = QuickSetupScript()
+            let ops = WizardIO.TerminalOperations(isTTY: { true }, get: { nil }, set: { _ in false })
+            let terminal = WizardIO.Terminal(read: { _ in nil }, write: { script.out += $0 },
+                                             echo: .init(operations: ops, signals: []))
+            var io = script.io
+            io.askSecret = { try terminal.readHidden($0) }
+            let secrets = kind == "openrouter" ? QuickSetupSecrets(openRouter: malformed) : QuickSetupSecrets(agentMail: malformed)
+            let flow = QuickSetupFlow(menu: wf, options: QuickSetupOptions(), secrets: secrets, io: io, system: system(w, Greetings()))
+            let saved = kind == "openrouter" ? await flow.stepOpenRouter() : await flow.stepEmail()
+            t.check("qs H: malformed \(kind) environment key and failed hidden retry print no paste invitation",
+                    !saved && script.has("The key must be a single line") && script.has(WizardIO.Echo.failureMessage)
+                    && !script.out.lowercased().contains("paste") && !script.has(malformed) && w.probes.isEmpty && w.applied.isEmpty)
+            await wf.shutdown()
+        }
+
         for kind in ["openrouter", "agentmail"] {
             let w = freshWorld(t)
             let wf = await workflow(t, w)
