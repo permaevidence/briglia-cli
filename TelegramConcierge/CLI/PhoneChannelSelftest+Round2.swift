@@ -515,7 +515,7 @@ extension PhoneManagerLab {
                         && auResults(phone, id).count == 1,
                       "coordinated \(isCoordinated) held \(held) removed \(removed) downloads \(steps.downloads) stages \(steps.stages) swaps \(swaps) coordinator ran \(coordinator.ran) committed \(coordinator.committed) marker \(markerWritten) execs \(execs) results \(auResults(phone, id))")
         }
-        _ = manager.stopWaitingIntent()
+        _ = manager.cancelUpdates(stopped: true)
         try? FileManager.default.removeItem(at: marker)
     }
 }

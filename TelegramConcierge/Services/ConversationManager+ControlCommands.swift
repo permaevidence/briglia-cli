@@ -197,7 +197,8 @@ extension ConversationManager {
             try? await sendText(HostQuit.closingText)
             return true
         }
-        if admissionPaused, isCommand, token != "/status", !(token == "/upgrade" && upgradeCoordinatorTask != nil) {
+        if admissionPaused, isCommand, token != "/status",
+           !(upgradeCoordinatorTask != nil && (token == "/upgrade" || token == "/stop")) {
             try? await sendText(Self.updatingRefusal)
             return true
         }
@@ -287,13 +288,10 @@ extension ConversationManager {
         defer { browserSettingsCommandIngress -= 1; kickSettingsApply() }
         switch token {
         case "/stop":
-            let update = stopWaitingIntent()
-            let coordinated = cancelWaitingUpgradeForStop()
+            let update = cancelUpdates(stopped: true)
             // No outbound delivery before the ordinary stop cutoff.
             await stopActiveExecution()
-            if let warning = update.warning { try? await sendText(warning) }
-            if update == .cancelled { try? await sendText("The waiting engine update was cancelled.") }
-            if coordinated { try? await sendText("The update that was waiting for the other assistants is cancelled.") }
+            if let update { try? await sendText(update) }
             return true
         case "/cachestats":
             do { try await sendText(ResponsesUsageStore().summary()) }
@@ -1845,8 +1843,8 @@ extension ConversationManager {
         // S2-12: the coordinator runs as its own task, so this handler (and
         // the poll loop that called it) returns at once; /status, /stop and
         // /upgrade cancel keep answering while the others are asked to pause.
-        guard upgradeCoordinatorTask == nil else {
-            _ = await handleUpgradeSubcommand("")
+        if let progress = coordinatedUpgradeLine {
+            try? await sendText(progress)
             return
         }
         let lock: ProfileFileLock

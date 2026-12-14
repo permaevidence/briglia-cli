@@ -656,7 +656,7 @@ extension ConversationManager {
     /// Notification is routed to the app channel (a no-op send): the salvage
     /// path already appends a visible "turn interrupted" message to history.
     /// Only a refusal is returned to the socket. An executed stop carries
-    /// any update warning on the same local notice stream as the stop reply.
+    /// update outcomes on the same local notice stream as the stop reply.
     @discardableResult
     func stopFromApp() async -> String? {
         // The intake stop: same rule as the /stop command (S3-R13-1). A stop
@@ -671,11 +671,11 @@ extension ConversationManager {
         // or is marked: refused while it runs, counted otherwise.
         guard beginSwitchSensitive() else { return Self.startingRefusal }
         defer { endSwitchSensitive() }
-        let warning = stopWaitingIntent().warning
+        let update = cancelUpdates(stopped: true)
         browserSettingsCommandIngress += 1
         defer { browserSettingsCommandIngress -= 1 }
         await stopActiveExecution(notify: Self.appChannelAddress)
-        if let warning { stopNoticeEvents.send(warning) }
+        if let update { stopNoticeEvents.send(update) }
         return nil
     }
 

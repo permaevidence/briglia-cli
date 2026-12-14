@@ -185,7 +185,115 @@ extension PhoneManagerLab {
         log.check("SGU4 an uncertain write directs the phone to its available Status view",
                   uncertain.contains("Look at Status › Update in a moment") && !uncertain.contains("/upgrade get")
                     && update?.member("active")?.member("id") == .string(uncertainID))
-        _ = manager.stopWaitingIntent()
+        _ = manager.cancelUpdates(stopped: true)
+        await sgConcurrentUpgrade(manager, phone, now: clock.now)
+    }
+
+    /// Hold a terminal upgrade at the coordinator's last cancellation point.
+    /// The phone uses the paired request path. No install or restart runs.
+    private func sgConcurrentUpgrade(_ manager: ConversationManager, _ phone: TransportPhone, now: Int) async {
+        let previous = ProcessInfo.processInfo.environment[AssistantProfile.experimentalKey]
+        setenv(AssistantProfile.experimentalKey, "1", 1)
+        defer {
+            if let previous { setenv(AssistantProfile.experimentalKey, previous, 1) }
+            else { unsetenv(AssistantProfile.experimentalKey) }
+            UpgradeService.checkOverrideForTesting = nil
+            UpgradeService.stageOverrideForTesting = nil
+            UpgradeCoordinator.runOverrideForTesting = nil
+        }
+        guard CoordinationMode.active else { log.check("SGU5 coordination enabled", false); return }
+        UpgradeService.checkOverrideForTesting = {
+            .available(.init(version: "9.9.21", sequence: 999, url: "https://invalid.example/test", sha256: "00", size: 1))
+        }
+        UpgradeService.stageOverrideForTesting = { update in
+            StagedUpgrade(version: update.version, sequence: update.sequence, binary: URL(fileURLWithPath: "/nonexistent/briglia"),
+                          bundle: URL(fileURLWithPath: "/nonexistent/bundle"), tempDirectory: nil)
+        }
+        let store = UpgradeIntentStore.live
+        enum Action: String, CaseIterable { case cancel, locked, named, stop, localStop, late }
+        for action in Action.allCases {
+            let gate = LifeGate(), unpublished = TransportFlag()
+            UpgradeCoordinator.runOverrideForTesting = { staged, settings, _ in
+                settings.onWaiting(["Work"])
+                if action != .late { await gate.wait() }
+                guard settings.beginPublication() else { return .cancelled("before publication") }
+                if action == .late { await gate.wait() }
+                unpublished.turnOff()
+                return .committed(version: staged.version, barrierId: "sgu5")
+            }
+            let original = Task { @MainActor in await manager.handleTerminalCommand("/upgrade") }
+            let held = await transportEventually(5) { gate.hasEntered && manager.upgradeWaitingFor == ["Work"] }
+            guard held else {
+                gate.release()
+                let result = await original.value
+                log.check("SGU5 ordinary upgrade reached the publication gate", false, result?.joined() ?? "")
+                return
+            }
+            let request = "sg-coordinator-\(action.rawValue)"
+            await sgCommand(phone, request, "/upgrade")
+            let admission = await sgAwaitResult(phone, request)?.lines.joined() ?? ""
+            guard let intent = store.read(now: now).value?.active, intent.grants.first?.authority.origin == "phone" else {
+                gate.release()
+                _ = await original.value
+                log.check("SGU5 durable phone admission beside an ordinary update", false, admission)
+                return
+            }
+            let status = (await manager.handleTerminalCommand("/upgrade status") ?? []).joined(separator: "\n")
+            log.check("SGU5 \(action) phone sees the running update and status shows both",
+                      admission.contains("already running") && admission.contains(intent.id)
+                        && status.contains("Waiting for Work.") && status.contains("\n" + intent.line), status)
+            let confirmation = "The update that was running was cancelled."
+            var reply = ""
+            switch action {
+            case .locked:
+                guard case .acquired(let lock) = ProfileFileLock.take(store.root.appendingPathComponent("upgrade/intents.lock")) else {
+                    gate.release()
+                    _ = await original.value
+                    log.check("SGU5 hold the intent lock", false)
+                    return
+                }
+                let busy = (await manager.handleTerminalCommand("/upgrade status") ?? []).joined()
+                reply = (await manager.handleTerminalCommand("/upgrade cancel") ?? []).joined()
+                lock.release()
+                log.check("SGU5 contention leaves coordinator progress visible", busy.contains("Waiting for Work."), busy)
+            case .localStop:
+                _ = await manager.stopFromApp()
+            case .stop:
+                manager.pauseAdmission()
+                reply = (await manager.handleTerminalCommand("/stop") ?? []).joined()
+                manager.resumeAdmission()
+            case .named:
+                reply = (await manager.handleTerminalCommand("/upgrade cancel \(intent.id)") ?? []).joined()
+            case .cancel, .late:
+                reply = (await manager.handleTerminalCommand("/upgrade cancel") ?? []).joined()
+            }
+            let flagged = manager.upgradeCancelFlag.value
+            gate.release()
+            let result = (await original.value ?? []).joined()
+            let record = store.read(now: now).value?.find(intent.id)
+            let prevented = flagged && unpublished.isOn && result.contains("before publication")
+            let ok: Bool
+            switch action {
+            case .cancel:
+                ok = prevented && reply.contains(confirmation) && reply.contains(intent.id)
+                    && reply.contains("cancelled_user") && record?.outcome == "cancelled"
+            case .locked:
+                ok = prevented && reply.contains(confirmation) && reply.contains("couldn't confirm the waiting update request")
+                    && record?.active == true
+                _ = manager.cancelUpdates(stopped: true)
+            case .named:
+                ok = !flagged && !unpublished.isOn && !reply.contains(confirmation)
+                    && reply.contains(intent.id) && record?.steps.first?.outcome == "cancelled_user"
+            case .stop, .localStop:
+                ok = prevented && record?.steps.first?.outcome == "cancelled_stop"
+                    && (action == .localStop || (reply.contains(confirmation) && reply.contains("waiting engine update was cancelled")))
+            case .late:
+                ok = flagged && !unpublished.isOn && !reply.contains(confirmation)
+                    && reply.contains("couldn't confirm the running update") && reply.contains(intent.id)
+                    && record?.steps.first?.outcome == "cancelled_user"
+            }
+            log.check("SGU5 \(action) reports each cancellation outcome", ok, "\(reply) / \(result)")
+        }
     }
 
     /// SG1–SG3: `state_get` answers with one `state`, read-only.

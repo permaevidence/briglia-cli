@@ -66,33 +66,16 @@ extension ConversationManager {
 
     // MARK: Coordinated /upgrade as its own task (S2-12)
 
-    /// `/upgrade cancel` (and `/stop`) while this assistant waits for the
-    /// others: the coordinator cancels before anything is installed.
-    func handleUpgradeSubcommand(_ argument: String) async -> Bool {
-        let arg = argument.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard upgradeCoordinatorTask != nil else {
-            if arg == "cancel" || arg == "status" {
-                try? await sendText("No update is in progress.")
-                return true
-            }
-            return false
-        }
-        switch arg {
-        case "cancel":
-            upgradeCancelFlag.set()
-            try? await sendText("Cancelling the update… nothing is installed until every assistant has paused.")
-        default:
-            let waiting = upgradeWaitingFor.isEmpty ? "" : " Waiting for \(upgradeWaitingFor.joined(separator: ", "))."
-            try? await sendText("An update is already in progress.\(waiting) Send /upgrade cancel to stop waiting.")
-        }
-        return true
+    var coordinatedUpgradeLine: String? {
+        guard upgradeCoordinatorTask != nil else { return nil }
+        let waiting = upgradeWaitingFor.isEmpty ? "" : " Waiting for \(upgradeWaitingFor.joined(separator: ", "))."
+        return "An update is already in progress.\(waiting) Send /upgrade cancel to stop waiting."
     }
 
-    /// `/stop` also stops an update that is still waiting (nothing installed yet).
-    func cancelWaitingUpgradeForStop() -> Bool {
-        guard upgradeCoordinatorTask != nil, !upgradeCancelFlag.value else { return false }
-        upgradeCancelFlag.set()
-        return true
+    func cancelCoordinatedUpgrade() -> String? {
+        guard upgradeCoordinatorTask != nil else { return nil }
+        return upgradeCancelFlag.set() ? "The update that was running was cancelled."
+            : "Briglia couldn't confirm the running update was cancelled. Check /upgrade status."
     }
 
     /// Settings for the coordinator task: progress to the address that asked,
@@ -106,6 +89,7 @@ extension ConversationManager {
         // ended counts as a cancel, at the coordinator's own cancel points,
         // which end before the swap.)
         settings.cancelRequested = { flag.value || phoneValidity.map { !$0.isValid } ?? false }
+        settings.closeCancellation = { flag.closeCancellation() }
         return settings
     }
 }
@@ -114,7 +98,22 @@ extension ConversationManager {
 final class UpgradeCancelFlag: @unchecked Sendable {
     private let lock = NSLock()
     private var raised = false
+    private var closed = false
     var value: Bool { lock.lock(); defer { lock.unlock() }; return raised }
-    func set() { lock.lock(); raised = true; lock.unlock() }
-    func reset() { lock.lock(); raised = false; lock.unlock() }
+    @discardableResult
+    func set() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        raised = true
+        return !closed
+    }
+
+    /// Race the final publication decision under the same lock as set().
+    /// A later request still raises the flag but cannot promise cancellation.
+    func closeCancellation() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard !raised else { return false }
+        closed = true
+        return true
+    }
+    func reset() { lock.lock(); raised = false; closed = false; lock.unlock() }
 }

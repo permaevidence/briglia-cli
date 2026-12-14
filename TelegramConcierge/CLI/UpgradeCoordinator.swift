@@ -32,8 +32,15 @@ enum UpgradeCoordinator {
         /// The user asked to stop waiting (`/upgrade cancel`, `/stop`):
         /// honoured only before anything is installed.
         var cancelRequested: () -> Bool = { false }
+        /// Under the placement lock, close the manager's cancellation window
+        /// only if no request arrived since the preceding check.
+        var closeCancellation: () -> Bool = { true }
         /// Running Briglias without a member lease (refused, R1).
         var unleased: () -> [UnleasedInstances.Finding] = { UnleasedInstances.findings() }
+
+        func beginPublication() -> Bool {
+            !cancelRequested() && closeCancellation()
+        }
     }
 
     enum Outcome: Equatable {
@@ -277,17 +284,18 @@ enum UpgradeCoordinator {
         // (S3-6; a phone's authority ending counts): checked now, and again
         // once the shared placement lock is held, since another installer may
         // place a pair, or a cancel arrive, while the swap waits for it.
-        let publicationRefusal: () -> String? = {
+        func checkCandidate() -> String? {
             let floor = settings.trustFloor()
             if let why = floor.unreadableReason { return UpgradeService.unreadableTrustMessage(why) }
-            if let refusal = trustRefusal(candidate: staged.sequence, floor: floor.sequence,
-                                          installed: settings.installedSequence(settings.executable)) {
-                return refusal
-            }
-            if settings.cancelRequested() { return "cancelled by the user before anything was installed" }
-            return nil
+            return trustRefusal(candidate: staged.sequence, floor: floor.sequence,
+                                installed: settings.installedSequence(settings.executable))
         }
-        if let refusal = publicationRefusal() { return cancel(refusal) }
+        func publicationRefusal() -> String? {
+            if let refusal = checkCandidate() { return refusal }
+            return settings.beginPublication() ? nil : "cancelled by the user before anything was installed"
+        }
+        if let refusal = checkCandidate() { return cancel(refusal) }
+        if settings.cancelRequested() { return cancel("cancelled by the user before anything was installed") }
         // 7–8. Journal, swap, verify, commit.
         do {
             let journal = try UpgradeJournal.swap(staged, barrierId: barrier.id, executable: settings.executable, paths: paths,
