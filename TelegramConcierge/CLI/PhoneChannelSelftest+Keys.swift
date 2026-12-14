@@ -256,8 +256,15 @@ extension PhoneManagerLab {
         let manager = await fresh()
         guard let phone = await pair(manager) else { log.check("KR0 a phone paired", false); return }
         let k1 = kpKey("good"), k2 = kpKey("good")
-        await kpSend(phone, kpKeyAdd("kr0", "openrouter", k1))
-        _ = await kpAwait(phone, "kr0")
+        let haiku = "anthropic/claude-haiku-5.5"
+        await kpSend(phone, kpKeyAdd("kr0", "openrouter", k1, model: haiku))
+        let added = await kpAwait(phone, "kr0")
+        // A non-default host and a saved vision override make any reset observable.
+        try? KeychainHelper.save(key: ProviderProfiles.openrouterTextOnlyKey, value: "true")
+        _ = try? OpenRouterProviderPin.commitHostChoice(model: haiku, choice: .pin(["anthropic"]), listing: nil,
+                                                        expected: OpenRouterPinMap.RoutingBasis.of(KeychainHelper.loadSnapshot()))
+        let before = KeychainHelper.loadSnapshot()
+        let pin = OpenRouterPinMap.state(before).map?.models[haiku]
         let state1 = await kpProviderState(phone, "kr0s", "openrouter")
         guard case .string(let r1)? = state1["revision"] else { log.check("KR0 the provider's revision", false, "\(state1)"); return }
         let checks = fake?.requests.count ?? -1
@@ -274,6 +281,13 @@ extension PhoneManagerLab {
                   replaced?.code == "applied" && kpOpenRouter() == k2 && state2["revision"] != state1["revision"]
                     && state2["key_last4"] == .string(String(k2.suffix(4))) && kpSeen(k2).header == 1,
                   "\(String(describing: replaced)) state \(state2)")
+        let after = KeychainHelper.loadSnapshot()
+        log.check("KR2b replacing only the key keeps saved Haiku, its user pin and vision override",
+                  added?.code == "applied" && kpOpenRouter(before) == k1 && replaced?.code == "applied" && kpOpenRouter(after) == k2
+                    && before[KeychainHelper.openRouterModelKey] == haiku && after[KeychainHelper.openRouterModelKey] == haiku
+                    && pin?.by == .user && pin?.hosts == ["anthropic"] && OpenRouterPinMap.state(after).map?.models[haiku] == pin
+                    && before[ProviderProfiles.openrouterTextOnlyKey] == "true" && after[ProviderProfiles.openrouterTextOnlyKey] == "true"
+                    && after[KeychainHelper.textOnlyModelEnabledKey] == before[KeychainHelper.textOnlyModelEnabledKey])
         // KR3: the entry changes between the preparation and the commit.
         guard case .string(let r2)? = state2["revision"] else { log.check("KR3 the revision", false); return }
         let k3 = kpKey("good")

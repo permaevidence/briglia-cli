@@ -41,14 +41,19 @@ struct SetupWizard {
     /// Other accepts retired presets too, with their vision and host rules.
     nonisolated static func typedIsPreset(_ typed: String) -> Bool { OpenRouterPresets.isCatalogModel(typed) }
 
-    /// Keep a saved model outside the picker as the default ID under Other.
+    /// An empty choice means Enter keeps a retired preset directly. The
+    /// numbered Other choice still offers the saved ID as its default.
     static func openRouterSelection(store: [String: String]) -> (presets: [OpenRouterPresets.Preset], current: String?, choice: String, other: String?) {
         let presets = OpenRouterPresets.picker
         guard let current = OpenRouterPinMap.effectiveORModel(store) else { return (presets, nil, "1", nil) }
         if let index = presets.firstIndex(where: { $0.id == current }) {
             return (presets, current, String(index + 1), nil)
         }
-        return (presets, current, String(presets.count + 1), current)
+        let other = String(presets.count + 1)
+        guard OpenRouterPinMap.isValidModelID(current), !CredentialCatalog.looksLikeCredential(current, store: store) else {
+            return (presets, nil, other, nil)
+        }
+        return (presets, current, typedIsPreset(current) ? "" : other, current)
     }
 
     // Setup state lives in the same file-backed store as the values it gates
@@ -440,48 +445,58 @@ struct SetupWizard {
     }
 
     /// Returns true when the profile was saved.
-    private func configureOpenRouter() async -> Bool {
-        print("""
+    func configureOpenRouter(
+        io: WizardIO.Terminal = .init(),
+        probe: (String, String) async -> String? = {
+            await Probes.chatCompletion(baseURL: "https://openrouter.ai/api/v1", apiKey: $0, model: $1)
+        }
+    ) async -> Bool {
+        io.say("""
         OpenRouter routes to any model on openrouter.ai, billed per token.
         Create a key at https://openrouter.ai/keys
         """)
         let snapshot = KeychainHelper.loadSnapshot()
         let selection = Self.openRouterSelection(store: snapshot)
         let presets = selection.presets
-        print("  Model:")
+        io.say("  Model:")
         for (index, preset) in presets.enumerated() {
             let status = OpenRouterPresets.hostStatus(model: preset.id, store: snapshot)
             let current = preset.id == selection.current ? "  ← current" : ""
-            print("   \(index + 1). \(preset.label)\(index == 0 ? " (default)" : "") — \(preset.id)\(current)\n      \(OpenRouterPresets.hostClause(status))")
+            io.say("   \(index + 1). \(preset.label)\(index == 0 && selection.current == nil ? " (default)" : "") — \(preset.id)\(current)\n      \(OpenRouterPresets.hostClause(status))")
         }
-        print("   \(presets.count + 1). Other model… (type any OpenRouter model ID, e.g. moonshotai/kimi-k3). \(OpenRouterPresets.typedModelHelp)")
+        io.say("   \(presets.count + 1). Other model… (type any OpenRouter model ID, e.g. moonshotai/kimi-k3). \(OpenRouterPresets.typedModelHelp)")
+        let hint = selection.choice.isEmpty ? "Enter keeps \(selection.current ?? "")" : selection.choice
         var model = ""
-        var isPreset = false
         while model.isEmpty {
-            let pick = WizardIO.ask("Choose 1–\(presets.count + 1) [\(selection.choice)]", default: selection.choice).trimmingCharacters(in: .whitespaces)
-            if let n = Int(pick), n >= 1, n <= presets.count {
-                model = presets[n - 1].id; isPreset = true
+            let pick = WizardIO.ask("Choose 1–\(presets.count + 1) [\(hint)]", default: selection.choice, io: io)
+            if pick.isEmpty, let current = selection.current {
+                model = current
+            } else if let n = Int(pick), n >= 1, n <= presets.count {
+                model = presets[n - 1].id
             } else if Int(pick) == presets.count + 1 {
-                let prompt = selection.other.map { "Model ID [\($0)]" } ?? "Model ID"
-                let typed = WizardIO.ask(prompt, default: selection.other)
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                if OpenRouterPinMap.isValidModelID(typed) {
-                    model = typed
-                    isPreset = Self.typedIsPreset(typed)
-                } else { print("  ✖ Type an OpenRouter model id such as vendor/model.") }
+                while model.isEmpty {
+                    let typed = WizardIO.askModelID(default: selection.other, io: io)
+                    if typed.contains(where: \.isWhitespace) || CredentialCatalog.looksLikeCredential(typed, store: snapshot) {
+                        io.say("  ✖ That looks like a key, not a model name.")
+                    } else if OpenRouterPinMap.isValidModelID(typed) {
+                        model = typed
+                    } else {
+                        io.say("  ✖ Type an OpenRouter model id such as vendor/model.")
+                    }
+                }
             } else {
-                print("  ✖ Type a number from 1 to \(presets.count + 1).")
+                io.say("  ✖ Type a number from 1 to \(presets.count + 1).")
             }
         }
         let key = await WizardIO.askSecretValidated(
             "OpenRouter API key",
             current: KeychainHelper.load(key: KeychainHelper.openRouterApiKeyKey),
-            probe: { await Probes.chatCompletion(baseURL: "https://openrouter.ai/api/v1", apiKey: $0, model: model) }
+            io: io, probe: { await probe($0, model) }
         )
         // Presets all accept images; another model asks.
-        let textOnly = isPreset ? false : !WizardIO.askYesNo("Can this model see images (vision)?", default: true)
+        let textOnly = Self.typedIsPreset(model) ? false : !WizardIO.askYesNo("Can this model see images (vision)?", default: true, io: io)
         if textOnly {
-            print("""
+            io.say("""
               ⚠ Text-only model: images and scanned PDFs will need the OCR
                 preprocessor, which runs on your OpenAI key or, without one,
                 on your OpenRouter key.
@@ -498,7 +513,7 @@ struct SetupWizard {
             listing = try await OpenRouterProviderPin.listingIfNeeded(store: before, newModel: model,
                                                                       apiKey: key, presetHostPin: true)
         } catch {
-            print("  ✖ Cancelled — nothing saved.")
+            io.say("  ✖ Cancelled — nothing saved.")
             return false
         }
         let outcome: OpenRouterProviderPin.PinOutcome
@@ -507,19 +522,19 @@ struct SetupWizard {
                                                                      listing: listing, presetHostPin: true, activate: false,
                                                                      listingBasis: listingBasis).outcome
         } catch let refusal as OpenRouterProviderPin.PendingLegacyRefusal {
-            print("  ✖ \(refusal.localizedDescription)")
+            io.say("  ✖ \(refusal.localizedDescription)")
             return false
         } catch let stale as OpenRouterProviderPin.StaleBasis {
-            print("  ✖ \(stale.reason) — nothing saved. Run setup again.")
+            io.say("  ✖ \(stale.reason) — nothing saved. Run setup again.")
             return false
         } catch is CancellationError {
-            print("  ✖ Cancelled — nothing saved.")
+            io.say("  ✖ Cancelled — nothing saved.")
             return false
         } catch {
             reportFatalSaveFailure(error)
         }
-        print("  ✔ OpenRouter: \(model)")
-        if let line = outcome.terminalLine { print(line) }
+        io.say("  ✔ OpenRouter: \(model)")
+        if let line = outcome.terminalLine { io.say(line) }
         return true
     }
 

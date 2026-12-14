@@ -1500,9 +1500,20 @@
       h('li', {}, [T('Paste it below.', 'Incollala qui sotto.')]),
     ]));
     // One inline span: .notice is a flex row, so loose text/bold children would become columns.
-    if (!p.configured && !(S.ai.openrouter_pin || []).length) out.push(h('div', { class: 'notice info', id: 'or-default' }, [h('span', {}, [
-      T('Briglia will use ', 'Briglia userà '), h('b', { text: orDefaultLabel() }), T(', running on ', ', in esecuzione su '), h('b', { text: orDefaultHost() }),
-      T(' (with Zero Data Retention: your messages aren’t stored). You can change it later.', ' (con Zero Data Retention: i tuoi messaggi non vengono conservati). Puoi cambiarlo più tardi.')])]));
+    var storedLabel = S.ai.openrouter_stored_label;
+    if (!p.configured && (storedLabel || !(S.ai.openrouter_pin || []).length)) {
+      // https://openrouter.ai/api/v1/endpoints/zdr listed Cloudflare for 1214 on 2026-12-14.
+      // Setup only pins a confirmed host. Automatic routing makes no retention guarantee.
+      var noticeText = storedLabel ? [
+        T('Briglia will keep using ', 'Briglia continuerà a usare '), h('b', { text: storedLabel }), '.'
+      ] : [
+        T('Briglia will use ', 'Briglia userà '), h('b', { text: orDefaultLabel() }),
+        T('. Suggested host: ', '. Host suggerito: '), h('b', { text: orDefaultHost() }),
+        T(", which OpenRouter lists as Zero Data Retention. If it isn't available, OpenRouter picks the host. You can change it later.",
+          ", che OpenRouter indica come Zero Data Retention. Se non è disponibile, è OpenRouter a scegliere l'host. Puoi cambiarlo più tardi.")
+      ];
+      out.push(h('div', { class: 'notice info', id: 'or-default' }, [h('span', {}, noticeText)]));
+    }
     out.push(field('ai', { secret: true, label: T('Your OpenRouter key', 'La tua chiave OpenRouter'), placeholder: 'sk-or-…', checkingText: T('Checking your key…', 'Controllo la chiave…'), onSubmit: function (v, current) {
       return act('provider_key', { profile: 'openrouter', key: v }, 'ai', current).then(afterSave);
     } }));

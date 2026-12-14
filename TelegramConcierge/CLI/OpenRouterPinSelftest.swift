@@ -619,7 +619,98 @@ final class ORPinSuite {
 
     // MARK: 0.2.83 picker, saved models and new setup
 
+    /// One ordered stream, just like piped setup answers. An unexpected
+    /// prompt must fail the check even if the eventual model happens to match.
+    func wizard0283() async {
+        let replacement = "sk-or-v1-SYNTHETIC-replacement-0283"
+        Pin.fetchOverride = { _, _ in self.endpointsJSON(["cloudflare", "openai"]) }
+        defer { Pin.fetchOverride = nil }
+
+        func run(_ label: String, store: [String: String], answers: [String], hidden: [Bool],
+                 expected: String, rejected: [String] = [], textOnly: Bool = false) async {
+            reset(store)
+            var output = "", reads: [Bool] = [], probed: [String] = []
+            let io = WizardIO.Terminal(read: { secret in
+                reads.append(secret)
+                // Finish a broken re-prompt loop without reading real stdin.
+                guard reads.count <= answers.count else { return secret ? "vendor/unexpected" : "" }
+                return answers[reads.count - 1]
+            }, write: { output += $0 })
+            let saved = await SetupWizard().configureOpenRouter(io: io) { key, model in
+                probed.append(key == replacement ? model : "wrong key")
+                return nil
+            }
+            let after = snap()
+            check("P83 wizard \(label) saves the model it probed with the replacement key",
+                  saved && reads == hidden && probed == [expected] && after[KeychainHelper.openRouterModelKey] == expected
+                  && after[KeychainHelper.openRouterApiKeyKey] == replacement
+                  && after[ProviderProfiles.openrouterTextOnlyKey] == (textOnly ? "true" : "false")
+                  && output.contains("✔ OpenRouter: \(expected)"))
+            let privateInputs = rejected + [replacement]
+            let clean = privateInputs.allSatisfy { input in
+                !output.contains(input) && !after.contains { field, value in
+                    field != KeychainHelper.openRouterApiKeyKey && (field.contains(input) || value.contains(input))
+                }
+            }
+            check("P83 wizard \(label) never echoes or stores a key as ordinary text and re-asks for each bad ID",
+                  clean && output.components(separatedBy: "That looks like a key, not a model name.").count == rejected.count + 1)
+        }
+
+        await run("fresh", store: [:], answers: ["", replacement], hidden: [false, true], expected: ds1214)
+        check("P83 wizard first save uses the confirmed host", entry(ds1214)?.hosts == ["cloudflare"])
+        // 0.2.82: Enter, replacement key, blank for the following step.
+        // Only the first two lines belong to the OpenRouter prompts.
+        await run("retired Haiku", store: orStore(model: haiku), answers: ["", replacement, ""],
+                  hidden: [false, true], expected: haiku)
+        await run("saved 1017", store: orStore(model: ds1017), answers: ["", replacement],
+                  hidden: [false, true], expected: ds1017)
+        await run("key-only defaults to Gemini under Other", store: orStore(), answers: ["", "", replacement, "n"],
+                  hidden: [false, true, true, false], expected: gemini, textOnly: true)
+        var previous = orStore(model: haiku)
+        let opaque = "synthetic-opaque-credential-0283"
+        previous[KeychainHelper.openRouterApiKeyKey] = opaque
+        let bad = [opaque, "sk-or-SYNTHETIC-misplaced", "sk-proj-SYNTHETIC", "jina_SYNTHETIC", "am_SYNTHETIC",
+                   "AIzaSYNTHETIC", "oc-SYNTHETIC", "srp-SYNTHETIC", "123456789:AAsyntheticBotToken0283",
+                   "vendor/two words", " vendor/leading", "vendor/trailing\t"]
+        await run("explicit Other from Haiku", store: previous, answers: ["3"] + bad + [luna, replacement],
+                  hidden: [false] + Array(repeating: true, count: bad.count + 2), expected: luna, rejected: bad)
+        check("P83 wizard a typed retired preset gets its own host", entry(luna)?.hosts == ["openai"])
+    }
+
+    func telegram0283() async {
+        reset(orStore(model: ds1017, extra: [ProviderProfiles.opencodeApiKeyKey: "test-oc",
+                                            ProviderProfiles.opencodeModelKey: OpenCodeGo.defaultModel]))
+        let api = S4FakeBotAPI()
+        TelegramBotService.transportOverrideForTesting = { api.handle($0) }
+        Pin.fetchOverride = { _, _ in self.endpointsJSON(["google-vertex"]) }
+        defer { TelegramBotService.transportOverrideForTesting = nil; Pin.fetchOverride = nil }
+        let manager = ConversationManager()
+        manager._svSetPairedChatId(Int(Stage4Harness.ownerId))
+        manager._svSetLastUserAddress(manager.telegramAddress) // keep the test address out of preferences
+        await manager.telegramService.configure(token: S4FakeBotAPI.token(api.managerId))
+        manager._svRegisterChannel(manager.telegramService)
+        let tap = Stage4Harness.callback(83, data: "bm1:r:haiku55")
+        try? ProviderProfiles.activate(.opencode)
+        let before = snap()
+        await manager._testProcessUpdate(tap)
+        let alert = api.sent.first { $0.method == "answerCallbackQuery" }?.body
+        check("P83 a historical Haiku tap on OpenCode is refused in place",
+              ProviderProfiles.activeProfile() == .opencode && alert?["show_alert"] as? Bool == true
+              && (alert?["text"] as? String)?.contains("OpenRouter is no longer the active provider") == true
+              && !api.sent.contains { $0.method == "editMessageText" } && snap() == before)
+        api.clear()
+        try? ProviderProfiles.activate(.openrouter)
+        let original = PM.effectiveORModel(snap())
+        await manager._testProcessUpdate(tap)
+        check("P83 the same historical tap switches to Haiku after returning to OpenRouter",
+              original == ds1017 && ProviderProfiles.activeProfile() == .openrouter && PM.effectiveORModel(snap()) == haiku
+              && entry(haiku)?.hosts == ["google-vertex"]
+              && api.sent.contains { $0.method == "editMessageText" && ($0.body["text"] as? String)?.contains("/model \(haiku)") == true })
+    }
+
     func picker0283() async {
+        await wizard0283()
+        await telegram0283()
         let picker = OpenRouterPresets.picker
         let first = OpenRouterPresets.Preset(key: "dsflash1214", id: ds1214, label: "DeepSeek V4.1 Flash 1214",
                                              autoHost: "cloudflare", autoHostName: "Cloudflare")
@@ -663,8 +754,8 @@ final class ORPinSuite {
             let before = snap()
             PM.ensureMigrated()
             let selection = SetupWizard.openRouterSelection(store: before)
-            check("P83 the wizard keeps \(id) under Other and recognizes it when typed",
-                  selection.presets == picker && selection.other == id && selection.choice == "3"
+            check("P83 Enter keeps \(id) directly and Other still recognizes it when typed",
+                  selection.presets == picker && selection.other == id && selection.choice.isEmpty
                   && SetupWizard.typedIsPreset(id) && OpenRouterPresets.isCatalogModel(id))
             let rows = ConversationManager.openRouterRows(store: before)
             let menu = TelegramCommandMenu.openRouterModelMenu(rows: rows, current: id)

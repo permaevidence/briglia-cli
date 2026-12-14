@@ -147,8 +147,8 @@ final class MenuFakeWorld: @unchecked Sendable {
             snap.orStore[KeychainHelper.openRouterApiKeyKey] = "set"
             if !orp.model.isEmpty { snap.orStore[KeychainHelper.openRouterModelKey] = orp.model }
         } else {
+            // A missing key leaves the raw model intact. Explicit removal clears orStore.
             snap.orStore.removeValue(forKey: KeychainHelper.openRouterApiKeyKey)
-            snap.orStore.removeValue(forKey: KeychainHelper.openRouterModelKey)
         }
     }
 

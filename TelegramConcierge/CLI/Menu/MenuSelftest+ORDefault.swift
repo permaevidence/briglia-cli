@@ -124,6 +124,20 @@ extension MenuSelftestContext {
                   ok(r2) && orEntry(w, plain)?.hosts == ["together"] && orEntry(w, plain)?.by == .preset && (ai(wf)["openrouter_pin"] as? [String]) == ["together"], msg(r2))
         }
 
+        for (model, label) in [(haiku, "Claude Haiku 5.5"), ("vendor/custom", "vendor/custom")] {
+            let w = world()
+            w.snap.orStore[KeychainHelper.openRouterModelKey] = model
+            let wf = await make(w)
+            check("or-picker: a missing key leaves the stored model visible before saving",
+                  aiProvider(wf, "openrouter")["configured"] as? Bool == false
+                  && ai(wf)["openrouter_stored_label"] as? String == label
+                  && w.snap.orStore[KeychainHelper.openRouterModelKey] == model)
+            let r = await act(wf, ["action": "provider_key", "profile": "openrouter", "key": w.good["openrouter"]!])
+            check("or-picker: adding the missing key keeps the advertised model",
+                  ok(r) && lastOpenRouterSection(w)["model"] as? String == model
+                  && w.snap.orStore[KeychainHelper.openRouterModelKey] == model)
+        }
+
         // 8. A preset whose host can't be confirmed: automatic, SAID (EN + IT); unreadable list too.
         for (label, configure) in [("Cloudflare no longer serves the model", { (w: MenuFakeWorld) in w.orHosts[MenuWorkflow.openRouterDefaultModel] = ["novita/fp8"] }),
                                    ("the host list can't be read", { (w: MenuFakeWorld) in w.orHostsFail = true })] {

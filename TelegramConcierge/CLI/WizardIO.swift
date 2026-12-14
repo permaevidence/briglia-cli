@@ -10,6 +10,13 @@ import FoundationNetworking
 /// and no-echo secret entry with a masked preview (`sk-…3k9f`) so the user
 /// can verify what was pasted without it ever appearing on screen.
 enum WizardIO {
+    /// Script the same prompt, default and validation loops in offline tests.
+    struct Terminal {
+        var read: (_ hidden: Bool) -> String = { $0 ? WizardIO.readSecretLine() : WizardIO.readLineOrExit() }
+        var write: (String) -> Void = { print($0, terminator: ""); fflush(stdout) }
+        func say(_ line: String) { write(line + "\n") }
+    }
+
     /// A closed stdin (EOF) means no answer can ever arrive — without this the
     /// re-ask loops (askNonEmpty, askSecretValidated) would spin forever on
     /// nil reads. Finished steps are already persisted, so stop cleanly.
@@ -21,12 +28,19 @@ enum WizardIO {
         return line
     }
 
-    static func ask(_ prompt: String, default defaultValue: String? = nil) -> String {
-        print("\(prompt): ", terminator: "")
-        fflush(stdout)   // a piped stdout is fully buffered; the prompt must be visible before the read
-        let line = readLineOrExit().trimmingCharacters(in: .whitespaces)
+    static func ask(_ prompt: String, default defaultValue: String? = nil, io: Terminal = Terminal()) -> String {
+        io.write("\(prompt): ")
+        let line = io.read(false).trimmingCharacters(in: .whitespaces)
         if line.isEmpty, let defaultValue { return defaultValue }
         return line
+    }
+
+    /// A misplaced key must never be echoed. Preserve whitespace for validation.
+    static func askModelID(default saved: String?, io: Terminal) -> String {
+        let hint = saved.map { " [\($0)]" } ?? ""
+        io.write("Model ID\(hint) (input hidden): ")
+        let raw = io.read(true)
+        return raw.isEmpty ? (saved ?? "") : raw
     }
 
     static func askNonEmpty(_ prompt: String) -> String {
@@ -37,22 +51,22 @@ enum WizardIO {
         }
     }
 
-    static func askYesNo(_ prompt: String, default defaultValue: Bool) -> Bool {
+    static func askYesNo(_ prompt: String, default defaultValue: Bool, io: Terminal = Terminal()) -> Bool {
         let hint = defaultValue ? "[Y/n]" : "[y/N]"
         while true {
-            let answer = ask("\(prompt) \(hint)").lowercased()
+            let answer = ask("\(prompt) \(hint)", io: io).lowercased()
             if answer.isEmpty { return defaultValue }
             if ["y", "yes"].contains(answer) { return true }
             if ["n", "no"].contains(answer) { return false }
-            print("  Please answer y or n.")
+            io.say("  Please answer y or n.")
         }
     }
 
     /// Read a secret without echoing it, then show a masked preview.
-    static func askSecret(_ prompt: String) -> String {
-        print("\(prompt) (input hidden): ", terminator: "")
-        let secret = readSecretLine()
-        print(secret.isEmpty ? "(empty)" : masked(secret))
+    static func askSecret(_ prompt: String, io: Terminal = Terminal()) -> String {
+        io.write("\(prompt) (input hidden): ")
+        let secret = io.read(true)
+        io.say(secret.isEmpty ? "(empty)" : masked(secret))
         return secret.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
@@ -63,9 +77,10 @@ enum WizardIO {
     static func askSecretValidated(
         _ prompt: String,
         current: String? = nil,
+        io: Terminal = Terminal(),
         probe: (String) async -> String?
     ) async -> String {
-        await askSecretValidated(prompt, current: current, optional: false, probe: probe) ?? ""
+        await askSecretValidated(prompt, current: current, optional: false, io: io, probe: probe) ?? ""
     }
 
     /// `optional: true`: Enter with nothing saved skips the step (returns nil).
@@ -73,30 +88,31 @@ enum WizardIO {
         _ prompt: String,
         current: String?,
         optional: Bool,
+        io: Terminal = Terminal(),
         probe: (String) async -> String?
     ) async -> String? {
         let saved = current.flatMap { $0.isEmpty ? nil : $0 }
         if let saved {
-            print("  Saved key \(masked(saved)) found — press Enter to keep it.")
+            io.say("  Saved key \(masked(saved)) found — press Enter to keep it.")
         }
         while true {
-            let secret = askSecret(prompt)
+            let secret = askSecret(prompt, io: io)
             if secret.isEmpty {
                 if let saved {
-                    print("  ✔ keeping the saved key")
+                    io.say("  ✔ keeping the saved key")
                     return saved
                 }
                 if optional { return nil }
-                print("  A key is required here.")
+                io.say("  A key is required here.")
                 continue
             }
-            print("  validating…", terminator: " ")
+            io.write("  validating… ")
             if let failure = await probe(secret) {
-                print("✖ \(failure)")
-                if askYesNo("Keep this key anyway?", default: false) { return secret }
+                io.say("✖ \(failure)")
+                if askYesNo("Keep this key anyway?", default: false, io: io) { return secret }
                 continue
             }
-            print("✔")
+            io.say("✔")
             return secret
         }
     }

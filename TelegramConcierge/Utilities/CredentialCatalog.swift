@@ -273,6 +273,22 @@ enum CredentialCatalog {
         return nil
     }
 
+    /// Catch accidental pastes in the wizard's model field, including a
+    /// saved credential with no distinctive prefix. "sk-" includes "sk-or-".
+    static func looksLikeCredential(_ value: String, store: [String: String]) -> Bool {
+        guard !value.isEmpty else { return false }
+        let lower = value.lowercased()
+        let prefixes = ["sk-", "sk_", "oc-", "jina_", "am_", "srp-", "aiza", "gocspx-", "ya29.",
+                        "gsk_", "xai-", "ghp_", "github_pat_", "hf_", "xoxb-"]
+        if prefixes.contains(where: { lower.hasPrefix($0) }) { return true }
+        if let colon = value.firstIndex(of: ":"), let id = Int64(value[..<colon]),
+           ManagedBots.looksLikeToken(value, botId: id) { return true }
+        return store.contains { key, stored in
+            guard stored == value, let treatment = treatment(forKey: key) else { return false }
+            return treatment != .notSecret
+        }
+    }
+
     /// Keys of the first-class entries tagged `.redact` (the dynamic service-key
     /// family is contributed separately by `KeychainHelper.serviceKeyEnvironment()`).
     static var redactedKeys: [String] {

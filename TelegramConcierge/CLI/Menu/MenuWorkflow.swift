@@ -910,6 +910,11 @@ final class MenuWorkflow {
             "openrouter_current_host": currentORHost(),
             "recommended_lane": MenuLane.openrouter.rawValue,
         ]
+        // A model can outlive its key. Match saveProviderKey's precedence
+        // even when the unconfigured profile has no display model.
+        if !savedOR.configured, let model = OpenRouterPinMap.effectiveORModel(snapshot.orStore) {
+            out["openrouter_stored_label"] = Self.modelLabel(.openrouter, model)
+        }
         if activeLane == nil, let other = snapshot.otherProvider { out["other"] = other }
         if let c = hostCompanies, c.model == OpenRouterPinMap.effectiveORModel(snapshot.orStore) {
             out["openrouter_companies"] = ["model": c.model, "state": c.state, "rows": c.rows.map(OpenRouterHostRows.plain), "total": c.total,

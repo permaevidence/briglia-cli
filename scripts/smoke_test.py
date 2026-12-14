@@ -844,6 +844,10 @@ def _section_provider():
     result = run_selftest([ADA, "__provider-selftest"], capture_output=True, text=True, timeout=120)
     check("provider-selftest", result.returncode == 0,
           (result.stdout + result.stderr)[-1500:])
+    # OpenRouter model picker, per-model host pins and deliberate breaks.
+    result = run_selftest([ADA, "__or-pin-selftest"], capture_output=True, text=True, timeout=600)
+    check("or-pin-selftest", result.returncode == 0,
+          (result.stdout + result.stderr)[-1500:])
 
 
 @section("fstools")

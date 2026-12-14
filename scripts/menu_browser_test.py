@@ -83,6 +83,7 @@ class Fake:
         self.servers = []          # named servers: {id, name, endpoint, model, keyed, key, text_only, effort}
         # OpenRouter picker (v0.2.56): per-model host state, as the real menu words it.
         self.or_states = {}
+        self.or_stored_model = None  # raw model left in the store without a key
         # Host picker: the company list of the model in use (None until asked).
         self.or_companies = None
         self.active_server = None
@@ -164,6 +165,8 @@ class Fake:
               "openrouter_presets": [dict(key=k, id=i, label=l, auto_host=h, host_state=self.or_states.get(i, ("auto_will_pin" if h else "none", [h] if h else []))[0],
                                           hosts=self.or_states.get(i, ("", [h] if h else []))[1]) for k, i, l, h in choices]}
         orm = self.providers["openrouter"]["model"]
+        if not self.providers["openrouter"]["configured"] and self.or_stored_model:
+            ai["openrouter_stored_label"] = {i: label for _, i, label, _ in OR_KNOWN}.get(self.or_stored_model, self.or_stored_model)
         if self.providers["openrouter"]["configured"] and orm:
             ph = dict((i, h) for _, i, _, h in OR_KNOWN).get(orm)
             st = self.or_states.get(orm, ("auto_will_pin" if ph else "none", [ph] if ph else []))
@@ -226,7 +229,7 @@ class Fake:
                 p = self.providers[k]
                 p.update({"configured": True, "key": body["key"][:5] + "…" + body["key"][-4:]})
                 if not p["model"]:
-                    p["model"] = "glm-5.3-flash" if k == "opencode" else OR_PICKER[0][1]
+                    p["model"] = "glm-5.3-flash" if k == "opencode" else (self.or_stored_model or OR_PICKER[0][1])
                 p["model_label"] = {"glm-5.3-flash": "GLM 5.3 Flash"}.get(p["model"], p["model"])
                 if self.active() == k or (self.active() is None and self.may_run(k)):
                     self.use(k)
@@ -741,12 +744,22 @@ def main():
         page.click("text=Let’s start")
         page.wait_for_selector("#f-name"); page.fill("#f-name", "Sofia"); page.click("button:has-text('Save')")
         page.wait_for_selector("text=Connect OpenRouter")
-        check("or: the OpenRouter setup says the default model and the pinned Cloudflare host",
-              page.is_visible("#or-default") and "DeepSeek V4.1 Flash 1214" in page.inner_text("#or-default")
-              and "Cloudflare" in page.inner_text("#or-default") and "Zero Data Retention" in page.inner_text("#or-default")
-              and "fastest" not in page.inner_text("#or-default")
-              and page.eval_on_selector("#or-default", "e => e.children.length") == 1)
+        def check_or_notice(expected, bold):
+            check("or: one inline notice says " + expected,
+                  page.is_visible("#or-default") and page.text_content("#or-default") == expected
+                  and page.eval_on_selector("#or-default", "e => e.childNodes.length === 1 && e.firstChild.tagName === 'SPAN'")
+                  and page.locator("#or-default > span > b").all_text_contents() == bold)
+
+        default_bold = ["DeepSeek V4.1 Flash 1214", "Cloudflare"]
+        check_or_notice("Briglia will use DeepSeek V4.1 Flash 1214. Suggested host: Cloudflare, which OpenRouter lists as Zero Data Retention. "
+                        "If it isn't available, OpenRouter picks the host. You can change it later.", default_bold)
         shot(page, "65-openrouter-default")
+        page.click("#lang-switch [aria-label=Italiano]")
+        page.wait_for_selector("text=Collega OpenRouter")
+        check_or_notice("Briglia userà DeepSeek V4.1 Flash 1214. Host suggerito: Cloudflare, che OpenRouter indica come Zero Data Retention. "
+                        "Se non è disponibile, è OpenRouter a scegliere l'host. Puoi cambiarlo più tardi.", default_bold)
+        page.click("#lang-switch [aria-label=English]")
+        page.wait_for_selector("text=Connect OpenRouter")
         page.fill("#f-ai", GOOD["openrouter"])
         page.wait_for_selector("text=Connect Telegram", timeout=6000)
         page.click("#steps button:has-text('Voice & images')")
@@ -761,6 +774,23 @@ def main():
         page.wait_for_selector("text=Working through OpenRouter")
         check("or: no page errors", not errors, errors)
         ctx.close()
+
+        for model, label in [("anthropic/claude-haiku-5.5", "Claude Haiku 5.5"), ("vendor/custom", "vendor/custom")]:
+            partial = Fake()
+            partial.name = "Sofia"
+            partial.or_stored_model = model
+            ctx, page, errors = session(partial)
+            page.click("button:has-text('Continue')")
+            page.wait_for_selector("#or-default")
+            check_or_notice("Briglia will keep using %s." % label, [label])
+            page.click("#lang-switch [aria-label=Italiano]")
+            page.wait_for_selector("text=Collega OpenRouter")
+            check_or_notice("Briglia continuerà a usare %s." % label, [label])
+            page.fill("#f-ai", GOOD["openrouter"])
+            page.wait_for_selector("text=Collega Telegram", timeout=6000)
+            check("or: the missing key is saved with the advertised model",
+                  partial.providers["openrouter"]["model"] == model and not errors, errors)
+            ctx.close()
 
         # ---- OpenCode lane, then switching and adding providers ----
         o = Fake()
