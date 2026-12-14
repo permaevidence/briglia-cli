@@ -56,8 +56,8 @@ struct UpgradeStatus {
         var result: [String: Any] = ["schema": 1, "token": NSNull(), "generation": NSNull(), "upgrade_token": NSNull()]
         if let epoch = snapshot?.epoch {
             result["generation"] = epoch.generation
-            result["token"] = observation.selection.token(generation: epoch.generation)
-            if available { result["upgrade_token"] = epoch.issue(now: now) }
+            result["token"] = observation.selection.token
+            if available, now > (epoch.expiredThrough ?? -1) { result["upgrade_token"] = epoch.issue(now: now) }
         }
         return result
     }
@@ -89,7 +89,7 @@ struct UpgradeStatus {
            last.updated > now - 7 * 86400 {
             out["settled"] = intent(last, compact: true)
         }
-        out["can_update"] = available && active == nil && observation.selection.cli != nil
+        out["can_update"] = out["upgrade_token"] is String && active == nil && observation.selection.cli != nil
         out["can_cancel"] = available && active != nil
         guard let data = try? JSONSerialization.data(withJSONObject: out, options: [.sortedKeys]) else { return nil }
         return try? LinkJSON.parse(bytes: Array(data), maximumBytes: 768)

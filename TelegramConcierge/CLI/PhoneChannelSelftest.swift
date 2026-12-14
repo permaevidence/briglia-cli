@@ -280,6 +280,9 @@ struct PhoneChannelSelftest: AsyncParsableCommand {
         env["TMPDIR"] = root.appendingPathComponent("tmp").path + "/"
         env.removeValue(forKey: "BRIGLIA_TELEGRAM_API_BASE")
         env.removeValue(forKey: "BRIGLIA_RELEASE_TRUST_FILE")
+        if only.contains("manager-settings") || only.isEmpty {
+            env["BRIGLIA_RELEASE_TRUST_FILE"] = root.appendingPathComponent("sg-trust/release_trust.json").path
+        }
         env.removeValue(forKey: ForceDetach.environmentKey)
         switch phone {
         case true?: env[PhoneExperiment.key] = "1"

@@ -16,17 +16,26 @@ struct UpgradeIntentSelftest: AsyncParsableCommand {
             manager.upgradeClock = { self.now }
             ConversationManager.upgradeFetchForTesting = { UpgradeIntentSelftest.manifest() }
             let check = UpgradeObservation.verified(UpgradeIntentSelftest.manifest(), now: now, floor: nil)
-            try? UpgradeIntentStore.live.transaction(now: now) { files, _ in try files.write(check, "check.json") }
+            try? UpgradeIntentStore.live.transaction(now: now, startup: true) { files, _ in try files.write(check, "check.json") }
         }
     }
 
-    static func manifest(version: String = "9.9.21", sequence: Int = 999, artifact: String = "a") -> ReleaseSigning.Manifest {
-        let d = Date(timeIntervalSince1970: Double(instant))
-        let build = ReleaseSigning.Manifest.Platform(url: "https://invalid.example/test", sha256: String(repeating: artifact, count: 64), size: 1)
-        return ReleaseSigning.Manifest(schema: 1, channel: "test", sequence: sequence, version: version,
-                                       published: d, expires: d.addingTimeInterval(86400),
-                                       platforms: [UpgradeService.platformKey ?? "test": build],
-                                       payload: Data("{\"sequence\":\(sequence),\"artifact\":\"\(artifact)\"}".utf8))
+    static func manifest(version: String = "9.9.21", sequence: Int = 999, artifact: String = "a",
+                         url: String = "https://invalid.example/test", size: Int64 = 1,
+                         renewal: Int = 0, channel: String = "test") -> ReleaseSigning.Manifest {
+        let d = Date(timeIntervalSince1970: Double(instant + renewal))
+        let expires = d.addingTimeInterval(86400)
+        let build = ReleaseSigning.Manifest.Platform(url: url, sha256: String(repeating: artifact, count: 64), size: size)
+        let platform = UpgradeService.platformKey ?? "test"
+        let dates = ISO8601DateFormatter()
+        let fields: [String: Any] = ["url": url, "sha256": build.sha256, "size": size]
+        let payload: [String: Any] = [
+            "schema": 1, "channel": channel, "sequence": sequence, "version": version,
+            "published": dates.string(from: d), "expires": dates.string(from: expires), "platforms": [platform: fields]
+        ]
+        return ReleaseSigning.Manifest(schema: 1, channel: channel, sequence: sequence, version: version,
+                                       published: d, expires: expires, platforms: [platform: build],
+                                       payload: try! JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]))
     }
 
     @MainActor func run() async throws {
@@ -59,6 +68,10 @@ struct UpgradeIntentSelftest: AsyncParsableCommand {
         let log = HostCheckLog()
         try storeChecks(log)
         try wipeChecks(log)
+        try directoryChecks(log)
+        try selectionChecks(log)
+        try durabilityChecks(log)
+        try await workerChecks(log)
         try await commandChecks(log)
         guard log.failures == 0 else { throw ExitCode(1) }
         print("All \(log.passed) upgrade intent checks passed")
@@ -87,9 +100,9 @@ struct UpgradeIntentSelftest: AsyncParsableCommand {
         }
         let pending = try submit(id, now)
         log.check("no observation creates a durable pending_check", pending?.intent.pending == true)
-        let alias = epoch.issue(now: now)
-        let joined = try submit(alias, now)
-        let replay = try submit(alias, now)
+        let alias = epoch.issue(now: now + 1)
+        let joined = try submit(alias, now + 1)
+        let replay = try submit(alias, now + 1)
         let url = intents.appendingPathComponent(id + ".json")
         let saved = try JSONDecoder().decode(UpgradeIntent.self, from: Data(contentsOf: url))
         log.check("single-use id and alias share one atomic record, replay returns it unchanged",
@@ -98,7 +111,7 @@ struct UpgradeIntentSelftest: AsyncParsableCommand {
         log.check("unknown, expired and expired replay refused",
                   refuses(.token) { _ = try submit(String(repeating: "a", count: 32), now) }
                   && refuses(.token) { _ = try submit(epoch.issue(now: now), now + 86400) }
-                  && refuses(.token) { _ = try submit(alias, now + 86400) })
+                  && refuses(.token) { _ = try submit(alias, now + 86401) })
         let offered = UpgradeObservation.verified(Self.manifest(), now: now, floor: nil)
         var record = saved
         record.checked(offered, now: now)
@@ -142,6 +155,10 @@ struct UpgradeIntentSelftest: AsyncParsableCommand {
         log.check("expired record and alias removed, old mutation cannot recreate it",
                   !fm.fileExists(atPath: url.path) && store.read(now: expiry).value?.find(alias) == nil
                     && refuses(.token) { _ = try submit(alias, expiry) })
+        log.check("clock correction cannot resurrect either discarded id",
+                  store.read(now: now + 2).value?.epoch.expiredThrough == now + 1
+                    && refuses(.token) { _ = try submit(id, now + 2) }
+                    && refuses(.token) { _ = try submit(alias, now + 2) })
         try fm.createSymbolicLink(at: url, withDestinationURL: folder.appendingPathComponent("generation"))
         log.check("linked intent refused", store.read(now: now).value == nil)
         try fm.removeItem(at: url)
@@ -172,7 +189,7 @@ struct UpgradeIntentSelftest: AsyncParsableCommand {
 
     func wipeChecks(_ log: HostCheckLog) throws {
         let store = UpgradeIntentStore.live
-        let now = Self.instant
+        let now = Self.instant + 2
         func view() -> UpgradeIntentStore.Snapshot? { store.read(now: now).value }
         guard let epoch = view()?.epoch else { throw ExitCode(1) }
         let id = epoch.issue(now: now)

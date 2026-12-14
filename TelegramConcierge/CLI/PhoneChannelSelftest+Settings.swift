@@ -110,6 +110,12 @@ extension PhoneManagerLab {
 
     func s8Settings() async {
         let manager = await fresh()
+        let store = UpgradeIntentStore.live
+        let at = UpgradeIntentSelftest.instant
+        guard let previous = try? store.startup(now: at).epoch.issue(now: at),
+              case .done = store.wipe(isDefault: true, phone: { .done(note: nil) }) else {
+            log.check("SG0 prepare previous update generation", false); return
+        }
         guard let phone = await pair(manager) else { log.check("SG0 a phone paired", false); return }
         let telegram = addTelegram(manager)
         await sgStateRead(manager, phone, telegram)
@@ -117,41 +123,69 @@ extension PhoneManagerLab {
         await sgRuns(manager, phone)
         await sgLaterStop(manager, phone)
         await sgStopTurn(manager, phone, telegram)
-        await sgUpgrade(manager, phone)
+        await sgUpgrade(manager, phone, prior: previous)
         await sgStopOrder()
         await sgTwoPhones()
     }
 
-    private func sgUpgrade(_ manager: ConversationManager, _ phone: TransportPhone) async {
+    private func sgUpgrade(_ manager: ConversationManager, _ phone: TransportPhone, prior: String) async {
         let clock = UpgradeIntentSelftest.Clock()
         clock.prepare(manager)
         defer { ConversationManager.upgradeFetchForTesting = nil }
         await sgCommand(phone, "sg-update-check", "/upgrade check")
         let check = await sgAwaitResult(phone, "sg-update-check")
-        let card = UpgradeStatus(now: clock.now, blocked: false).phone
-        guard let token = card?.member("token")?.stringValue else { log.check("SGU1 selection token", false); return }
+        await sgStateGet(phone, "sg-update-card", ["status"])
+        let state = await sgAwaitState(phone, "sg-update-card")
+        let card = state?.value("sections")?.member("status")?.member("updates")
+        guard let token = card?.member("token")?.stringValue, let issued = card?.member("upgrade_token")?.stringValue,
+              let epoch = UpgradeIntentStore.live.read(now: clock.now).value?.epoch else {
+            log.check("SGU1 selection and admission tokens", false); return
+        }
         let wrong = token == "aaaaaaaaaaaaaaaa" ? "bbbbbbbbbbbbbbbb" : "aaaaaaaaaaaaaaaa"
-        await sgCommand(phone, "sg-update-stale", "/upgrade all \(wrong)")
-        let stale = await sgAwaitResult(phone, "sg-update-stale")
+        let staleID = epoch.issue(now: clock.now)
+        await sgCommand(phone, staleID, "/upgrade all \(wrong)")
+        let stale = await sgAwaitResult(phone, staleID)
         log.check("SGU1 explicit check and a changed selection refused",
                   check?.lines.joined().contains("9.9.21") == true && stale?.lines.joined().contains("superseded") == true
                     && manager.activeUpgradeLine == nil)
-        await sgCommand(phone, "sg-update-all", "/upgrade all \(token)")
-        let reply = await sgAwaitResult(phone, "sg-update-all")
+        let forged = String(issued.dropLast()) + (issued.last == "a" ? "b" : "a")
+        for (reason, id) in [("invalid", forged), ("expired", epoch.issue(now: clock.now - 86400)), ("previous generation", prior)] {
+            await sgCommand(phone, id, "/upgrade all \(token)")
+            let refused = await sgAwaitResult(phone, id)
+            log.check("SGU1a \(reason) admission id refused through S8",
+                      refused?.lines.joined().contains("invalid_token") == true && manager.activeUpgradeLine == nil)
+        }
+        await sgCommand(phone, issued, "/upgrade all \(token)")
+        let reply = await sgAwaitResult(phone, issued)
         guard let active = UpgradeIntentStore.live.read(now: clock.now).value?.active else {
             log.check("SGU2 phone update admitted", false); return
         }
         await sgCommand(phone, "sg-update-cancel", "/upgrade cancel \(active.id)")
         let cancelled = await sgAwaitResult(phone, "sg-update-cancel")
         log.check("SGU2 displayed engine only, durable phone grant, cancel by displayed id",
-                  reply?.lines.joined().contains("waiting") == true && active.steps.map(\.kind) == [.cli]
+                  active.id == issued && reply?.lines.joined().contains("waiting") == true && active.steps.map(\.kind) == [.cli]
                     && active.grants.first?.authority.origin == "phone" && active.grants.first?.authority.validity() == .valid
                     && cancelled?.lines.joined().contains("cancelled") == true && manager.activeUpgradeLine == nil)
+        // A separate receipt stream forces the spent id through admission.
+        guard let second = await pair(manager) else { log.check("SGU3 second phone", false); return }
+        await sgCommand(second, issued, "/upgrade all \(token)")
+        let replay = await sgAwaitResult(second, issued)
+        let records = UpgradeIntentStore.live.read(now: clock.now).value?.records
+        log.check("SGU3 spent id returns the cancellation without a new grant",
+                  replay?.lines.joined().contains("cancelled") == true && manager.activeUpgradeLine == nil
+                    && records?.count == 1 && records?.first?.grants.count == 1)
     }
 
     /// SG1–SG3: `state_get` answers with one `state`, read-only.
     private func sgStateRead(_ manager: ConversationManager, _ phone: TransportPhone, _ telegram: SVRecordingChannel) async {
         manager.noteUserActivity(on: telegramAddress)
+        let clock = UpgradeIntentSelftest.Clock()
+        clock.prepare(manager)
+        defer { ConversationManager.upgradeFetchForTesting = nil }
+        let fm = FileManager.default
+        let trustFolder = ReleaseTrustStore.fileURL.deletingLastPathComponent()
+        let existed = fm.fileExists(atPath: trustFolder.path)
+        let locked = fm.fileExists(atPath: ReleaseTrustStore.lockURL.path)
         let before = sgFootprint(manager)
         let all = ["status", "settings", "providers", "servers", "models", "hosts", "assistants", "phones"]
         await sgStateGet(phone, "sg1", all)
@@ -164,6 +198,13 @@ extension PhoneManagerLab {
                   state != nil && matching == 1 && state?.number("v") == 1 && names == all,
                   "matching \(matching) state \(state?.encoded().prefix(300) ?? "none")")
         let after = sgFootprint(manager)
+        let host = HostStatus.reply(manager: manager)["updates"] as? [String: Any]
+        let cli = host?["cli"] as? [String: Any]
+        log.check("SG2a populated phone and host observations create neither trust folder nor lock",
+                  cli?["check"] as? String == "ok"
+                    && state?.value("sections")?.member("status")?.member("updates")?.member("cli")?.member("check") == .string("ok")
+                    && !existed && !locked && !fm.fileExists(atPath: trustFolder.path)
+                    && !fm.fileExists(atPath: ReleaseTrustStore.lockURL.path))
         log.check("SG2 `state_get` is read-only: no model request, no turn, nothing in the conversation, the queue, the waiting settings, the secret store or the preferences changed, and the latest channel is still Telegram",
                   state != nil && before == after && !manager._testIsActive && manager.ambientAddress == telegramAddress
                     && telegram.delivered.isEmpty, "before \(before) after \(after) ambient \(manager.ambientAddress as Any)")

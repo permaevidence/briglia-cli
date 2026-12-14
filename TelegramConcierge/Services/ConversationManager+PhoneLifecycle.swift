@@ -153,7 +153,7 @@ extension ConversationManager {
         case refused(String)
         /// The save reported a failure and could not be read back: the
         /// wipe aborts, and says that the phones may be told all the same.
-        case notKnown(String)
+        case notKnown(String, retry: Bool = true)
     }
 
     /// The phone link's part of the wipe: the wipe generation is raised,

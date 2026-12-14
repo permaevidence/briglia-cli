@@ -10,7 +10,17 @@ import Darwin
 /// exclusive replacement lock and enters directly through withFiles.
 struct UpgradeIntentStore {
     let root: URL
-    static var live: Self { Self(root: MachinePaths.defaultDataRoot()) }
+    init(root: URL) { self.root = root.resolvingSymlinksInPath() }
+    static let live = UpgradeIntentStore(root: MachinePaths.defaultDataRoot())
+
+    enum Read {
+        case absent, busy, notKnown, value(Snapshot)
+        var value: Snapshot? { if case .value(let snapshot) = self { return snapshot }; return nil }
+    }
+
+    struct Uncertain: Error {
+        let operationID: String?
+    }
 
     struct Snapshot {
         var epoch: UpgradeGeneration
@@ -20,10 +30,18 @@ struct UpgradeIntentStore {
         func find(_ id: String) -> UpgradeIntent? { records.first { $0.matches(id) } }
     }
 
-    struct Files {
+    final class Files {
         let directory: HostDir
         let intents: HostDir
         let lock: ProfileFileLock
+
+        private(set) var savedID: String?
+
+        init(directory: HostDir, intents: HostDir, lock: ProfileFileLock) {
+            self.directory = directory
+            self.intents = intents
+            self.lock = lock
+        }
 
         func verify() throws {
             var held = stat(), named = stat()
@@ -40,19 +58,34 @@ struct UpgradeIntentStore {
             }
         }
 
-        func write<T: Encodable>(_ value: T, _ name: String) throws {
+        // The lock still spans the retry and read-back. Compare the entire
+        // encoded mutation (including the alias or cancellation), not merely
+        // the existence of the old primary id.
+        private func replace(_ folder: HostDir, _ name: String, data: Data, operationID: String? = nil) throws {
             try verify()
-            try directory.replace(name, with: JSONEncoder().encode(value))
+            do {
+                try folder.replace(name, with: data)
+            } catch let error as HostDir.Refused where error.replacedButNotDurable {
+                let durable = folder.flushReplacement(name)
+                let matches = folder.read(name).value == data
+                guard durable, matches, (try? verify()) != nil else { throw Uncertain(operationID: operationID) }
+            }
+            if let operationID { savedID = operationID }
         }
 
-        func save(_ intent: UpgradeIntent) throws {
-            try verify()
+        func write<T: Encodable>(_ value: T, _ name: String) throws {
+            try replace(directory, name, data: JSONEncoder().encode(value))
+        }
+
+        func save(_ intent: UpgradeIntent, operationID: String? = nil) throws {
             let data = try JSONEncoder().encode(intent)
             guard intent.valid, UpgradeGeneration.hex(intent.id), data.count <= 1 << 20 else { throw UpgradeRefusal.unreadable }
-            try intents.replace(intent.id + ".json", with: data)
+            let id = operationID ?? intent.id
+            guard intent.matches(id) else { throw UpgradeRefusal.unreadable }
+            try replace(intents, intent.id + ".json", data: data, operationID: id)
         }
 
-        func names(cleanTemporary: Bool = false) throws -> [String] {
+        func names(cleanTemporary: Bool = false, wiping: Bool = false) throws -> [String] {
             let fd = openat(intents.descriptor, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
             guard fd >= 0 else { throw UpgradeRefusal.unreadable }
             guard let dir = fdopendir(fd) else { close(fd); throw UpgradeRefusal.unreadable }
@@ -68,23 +101,33 @@ struct UpgradeIntentStore {
                     $0.withMemoryRebound(to: CChar.self, capacity: MemoryLayout.size(ofValue: entry.pointee.d_name)) { String(cString: $0) }
                 }
                 if name == "." || name == ".." { continue }
-                // A crash before rename can leave the private temporary.
-                if name.hasPrefix("."), name.contains(".json.tmp-") {
-                    guard name.utf8.count == 79, UpgradeGeneration.hex(String(name.dropFirst().prefix(32))),
-                          UUID(uuidString: String(name.suffix(36))) != nil, case .value = intents.read(name)
-                    else { throw UpgradeRefusal.unreadable }
+                // Only exact record and private temporary names belong to
+                // the store. A wipe leaves every other entry untouched.
+                let temporary = name.utf8.count == 79 && name.hasPrefix(".")
+                    && UpgradeGeneration.hex(String(name.dropFirst().prefix(32)))
+                    && name.dropFirst(33).hasPrefix(".json.tmp-") && UUID(uuidString: String(name.suffix(36))) != nil
+                let record = name.hasSuffix(".json") && UpgradeGeneration.hex(String(name.dropLast(5)))
+                guard temporary || record else {
+                    if wiping { continue }
+                    throw UpgradeRefusal.unreadable
+                }
+                if wiping {
+                    var entry = stat()
+                    guard fstatat(intents.descriptor, name, &entry, AT_SYMLINK_NOFOLLOW) == 0 else { throw UpgradeRefusal.unreadable }
+                    if entry.st_mode & S_IFMT != S_IFREG { continue }
+                }
+                if temporary {
                     if cleanTemporary { try intents.remove(name) }
+                    else if case .notKnown = intents.read(name) { throw UpgradeRefusal.unreadable }
                     continue
                 }
-                guard name.hasSuffix(".json"), UpgradeGeneration.hex(String(name.dropLast(5))) else { throw UpgradeRefusal.unreadable }
                 result.append(name)
             }
         }
 
         func snapshot(now: Int, prune: Bool) throws -> Snapshot {
             guard try read(PendingUpgradeWipe.self, "pending-wipe") == nil,
-                  let epoch = try read(UpgradeGeneration.self, "generation"),
-                  epoch.generation >= 0, UUID(uuidString: epoch.seed) != nil else { throw UpgradeRefusal.unreadable }
+                  var epoch = try read(UpgradeGeneration.self, "generation"), epoch.valid else { throw UpgradeRefusal.unreadable }
             var ids = Set<String>()
             var records: [UpgradeIntent] = []
             for name in try names(cleanTemporary: prune) {
@@ -96,7 +139,17 @@ struct UpgradeIntentStore {
                       ([record.id] + record.aliases).allSatisfy({ UpgradeGeneration.hex($0) && ids.insert($0).inserted })
                 else { throw UpgradeRefusal.unreadable }
                 if record.generation < epoch.generation || (!record.active && record.updated <= now - 30 * 86_400) {
-                    if prune { try intents.remove(name, ifStill: identity, contents: bytes) }
+                    if prune {
+                        // Persist expiry before unlink. Repeat the write even if
+                        // an earlier rename was visible but not yet durable.
+                        if record.generation == epoch.generation {
+                            let issued = ([record.id] + record.aliases).compactMap { Int($0.prefix(8), radix: 16) }
+                            guard let latest = issued.max() else { throw UpgradeRefusal.unreadable }
+                            epoch.expiredThrough = max(epoch.expiredThrough ?? 0, latest)
+                            try write(epoch, "generation")
+                        }
+                        try intents.remove(name, ifStill: identity, contents: bytes)
+                    }
                 } else {
                     records.append(record)
                 }
@@ -110,8 +163,13 @@ struct UpgradeIntentStore {
         let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
         var fd = openat(parent.descriptor, name, flags)
         if fd < 0, errno == ENOENT, create {
-            guard mkdirat(parent.descriptor, name, 0o700) == 0 || errno == EEXIST,
-                  parent.flush() else { throw UpgradeRefusal.unreadable }
+            guard parent.stillNamed() else { throw UpgradeRefusal.unreadable }
+            if mkdirat(parent.descriptor, name, 0o700) == 0 {
+                // A 0777 umask even prevents reopening. Never follow a
+                // substituted symlink, or chmod an existing child.
+                guard fchmodat(parent.descriptor, name, 0o700, AT_SYMLINK_NOFOLLOW) == 0,
+                      parent.flush() else { throw UpgradeRefusal.unreadable }
+            } else if errno != EEXIST { throw UpgradeRefusal.unreadable }
             fd = openat(parent.descriptor, name, flags)
         }
         guard fd >= 0 else { throw UpgradeRefusal.unreadable }
@@ -125,7 +183,7 @@ struct UpgradeIntentStore {
         }
     }
 
-    func withFiles<T>(create: Bool = false, _ body: (Files) throws -> T) throws -> T {
+    func withFiles<T>(create: Bool = false, wiping: Bool = false, _ body: (Files) throws -> T) throws -> T {
         let fd = open(root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { throw UpgradeRefusal.unreadable }
         let base = HostDir(descriptor: fd) {
@@ -134,28 +192,49 @@ struct UpgradeIntentStore {
                 && HostDir.FileIdentity(held) == HostDir.FileIdentity(named)
         }
         let directory = try child(base, "upgrade", create: create)
-        if !create {
-            guard case .value = directory.read("intents.lock") else { throw UpgradeRefusal.unreadable }
+        let lock: ProfileFileLock
+        switch directory.lockOutcome("intents.lock", waitSeconds: 0, create: create) {
+        case .acquired(let held): lock = held
+        case .busy: throw UpgradeRefusal.busy
+        case .failed:
+            if wiping { throw Repair("intents.lock") }
+            throw UpgradeRefusal.unreadable
         }
-        guard let lock = directory.lock("intents.lock", waitSeconds: 0) else { throw UpgradeRefusal.unreadable }
         defer { lock.release() }
+        let pending: Bool
+        if case .value = directory.read("pending-wipe") { pending = true } else { pending = false }
         let initial: Bool
-        if case .absent = directory.read("generation") { initial = create } else { initial = false }
-        let intents = try child(directory, "intents", create: initial)
+        if case .absent = directory.read("generation") { initial = create && !pending } else { initial = false }
+        let intents: HostDir
+        do { intents = try child(directory, "intents", create: initial || wiping || (pending && create)) }
+        catch {
+            if wiping { throw Repair("intents") }
+            throw error
+        }
         let files = Files(directory: directory, intents: intents, lock: lock)
         try files.verify()
-        if initial {
+        if initial && !wiping {
             guard try files.names().isEmpty, case .absent = directory.read("pending-wipe") else { throw UpgradeRefusal.unreadable }
             try files.write(UpgradeGeneration(), "generation")
         }
-        let result = try body(files)
-        try files.verify()
-        return result
+        do {
+            let result = try body(files)
+            try files.verify()
+            return result
+        } catch {
+            if let id = files.savedID { throw Uncertain(operationID: id) }
+            throw error
+        }
     }
 
     func transaction<T>(now: Int, startup: Bool = false, _ body: (Files, Snapshot) throws -> T) throws -> T {
         guard AssistantProfile.isDefault else { throw UpgradeRefusal.revoked }
-        guard case .admitted(let replacement) = MemoryReplacementLock.shared(waitSeconds: 0) else { throw UpgradeRefusal.busy }
+        let replacement: ProfileFileLock
+        switch MemoryReplacementLock.shared(waitSeconds: 0) {
+        case .admitted(let lock): replacement = lock
+        case .busy: throw UpgradeRefusal.busy
+        case .failed: throw UpgradeRefusal.unreadable
+        }
         defer { replacement.release() }
         return try withFiles(create: startup) { files in
             if startup { try files.resolveWipe(root: root) }
@@ -163,16 +242,18 @@ struct UpgradeIntentStore {
         }
     }
 
-    func startup(now: Int) throws {
-        try transaction(now: now, startup: true) { _, _ in () }
+    @discardableResult
+    func startup(now: Int) throws -> Snapshot {
+        try transaction(now: now, startup: true) { _, view in view }
     }
 
-    func read(now: Int) -> HostStored<Snapshot> {
+    func read(now: Int) -> Read {
         var info = stat()
         if lstat(root.appendingPathComponent("upgrade").path, &info) != 0 {
             return errno == ENOENT ? .absent : .notKnown
         }
         do { return .value(try withFiles { try $0.snapshot(now: now, prune: false) }) }
+        catch UpgradeRefusal.busy { return .busy }
         catch { return .notKnown }
     }
 
@@ -187,19 +268,21 @@ struct UpgradeIntentStore {
         try transaction(now: now) { files, view in
             guard view.epoch.generation == generation else { throw UpgradeRefusal.stale }
             guard view.epoch.accepts(id, now: now) else { throw UpgradeRefusal.token }
-            if let original = view.find(id) { return Admission(intent: original) }
+            if let original = view.find(id) {
+                return Admission(intent: original, excluded: original.exclusions?[id] ?? [], joined: id != original.id)
+            }
             guard !joinOnly || view.active != nil else { return nil }
             guard authority.validity() == .valid else { throw UpgradeRefusal.revoked }
             let check = UpgradeObservation.current(view, now: now)
             let shown = check.selection
-            if let token, token != shown.token(generation: generation) { throw UpgradeRefusal.superseded }
+            if let token, token != shown.token { throw UpgradeRefusal.superseded }
             let wanted = check.fresh(now: now) ? shown : UpgradeSelection(pending: true)
             if var current = view.active {
                 // A token-bound join never grants an open-ended pending
                 // check. A bare join can join that same one-shot check.
                 let joining = token != nil ? shown : (current.pending || shown.cli == nil ? wanted : shown)
                 let excluded = current.join(id: id, authority: authority, wanted: joining, now: now)
-                try files.save(current)
+                try files.save(current, operationID: id)
                 return Admission(intent: current, excluded: excluded, joined: true)
             }
             var record = UpgradeIntent(id: id, generation: generation, now: now, selection: wanted, authority: authority)
@@ -221,7 +304,7 @@ struct UpgradeIntentStore {
             guard var record = selected else { throw UpgradeRefusal.unknown }
             if record.active {
                 record.finish(.cancelled, code: stopped ? "cancelled_stop" : "cancelled_user", now: now)
-                try files.save(record)
+                try files.save(record, operationID: id)
             }
             return record
         }

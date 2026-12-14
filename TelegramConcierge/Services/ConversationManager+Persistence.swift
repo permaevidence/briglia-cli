@@ -651,13 +651,14 @@ extension ConversationManager {
             restampPhoneMediaAfterAbortedReplacement(from: mediaEpoch)
             await restartEmailPollingAfterAbortedWipe()
             return ["ABORTED: \(why) — nothing was deleted"]
-        case .notKnown(let why):
+        case .notKnown(let why, let canRetry):
             // No restamp: the phone wipe may have committed (its save failed
             // and could not be read back), so the waiting files stay of the
             // earlier epoch and never become messages or join a later text
             // (Codex S10 round 2). The safe side; their bytes stay on disk.
             await restartEmailPollingAfterAbortedWipe()
-            return ["ABORTED: \(why). Nothing else was deleted; run /deleteuserdata again"]
+            let retry = canRetry ? "; run /deleteuserdata again" : ""
+            return ["ABORTED: \(why). Nothing else was deleted\(retry)"]
         }
         if let hook = Self.wipeAfterPhoneCommitForTesting { await hook() }
 

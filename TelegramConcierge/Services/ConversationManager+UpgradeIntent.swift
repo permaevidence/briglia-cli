@@ -38,7 +38,12 @@ extension ConversationManager {
         }
         if !AssistantProfile.isDefault {
             if arg == "status" || get {
-                let snapshot = UpgradeIntentStore.live.read(now: upgradeClock()).value
+                let read = UpgradeIntentStore.live.read(now: upgradeClock())
+                if case .busy = read {
+                    try? await sendText("The update store is busy. Please retry shortly.")
+                    return true
+                }
+                let snapshot = read.value
                 if let id { try? await sendText(snapshot?.find(id)?.line ?? "unknown") }
                 else { try? await sendText(snapshot?.active?.line ?? "No update is in progress.") }
             } else {
@@ -51,8 +56,7 @@ extension ConversationManager {
         do {
             var stored = store.read(now: now)
             if case .absent = stored, !get && arg != "status" {
-                try? store.startup(now: now)
-                stored = store.read(now: now)
+                stored = .value(try store.startup(now: now))
             }
             let view = stored.value
             if arg == "check" {
@@ -60,6 +64,7 @@ extension ConversationManager {
                 try? await sendText(check.message)
                 return true
             }
+            if case .busy = stored { throw UpgradeRefusal.busy }
             if upgradeCoordinatorTask != nil, view?.active == nil,
                arg == "cancel" || arg == "status" || (arg.isEmpty && !phone) {
                 return await handleUpgradeSubcommand(arg)
@@ -83,7 +88,14 @@ extension ConversationManager {
             }
             guard phone || view.active != nil else { return false }
             let authority = try upgradeAuthority()
-            guard let admission = try store.admit(now: now, generation: generation, id: view.epoch.issue(now: now),
+            let requestID: String
+            if all {
+                guard let issued = Self.commandCapture?.upgradePhone?.requestID else { throw UpgradeRefusal.token }
+                requestID = issued
+            } else {
+                requestID = view.epoch.issue(now: now)
+            }
+            guard let admission = try store.admit(now: now, generation: generation, id: requestID,
                                                   authority: authority, token: all ? parts[1] : nil, joinOnly: !phone) else {
                 throw UpgradeRefusal.busy
             }
@@ -91,6 +103,17 @@ extension ConversationManager {
             let prefix = admission.joined ? "Joined the waiting update. " : ""
             try? await sendText(([prefix + admission.intent.line] + exclusions).joined(separator: "\n"))
             resumeUpgradeIntent()
+            return true
+        } catch let uncertain as UpgradeIntentStore.Uncertain {
+            if let id = uncertain.operationID {
+                try? await sendText("Update request \(id) is uncertain. Check /upgrade get \(id).")
+            } else {
+                try? await sendText("Briglia couldn't confirm the update store was saved. Check /upgrade status.")
+            }
+            resumeUpgradeIntent()
+            return true
+        } catch UpgradeRefusal.busy {
+            try? await sendText("The update store is busy. Please retry shortly.")
             return true
         } catch {
             let code = (error as? UpgradeRefusal) ?? .unreadable
@@ -104,13 +127,29 @@ extension ConversationManager {
         pendingUpgradeCheck = nil
     }
 
-    func stopWaitingIntent() -> Bool {
-        guard AssistantProfile.isDefault, !isRestoringMind else { return false }
+    enum UpdateStop {
+        case none, cancelled, uncertain
+        var warning: String? {
+            self == .uncertain ? "Briglia couldn't confirm the update was cancelled; check /upgrade status." : nil
+        }
+    }
+
+    func stopWaitingIntent() -> UpdateStop {
+        guard AssistantProfile.isDefault else { return .none }
+        guard !isRestoringMind else { return .uncertain }
         let now = upgradeClock()
         let store = UpgradeIntentStore.live
-        guard let active = store.read(now: now).value?.active,
-              (try? store.cancel(now: now, generation: active.generation, id: active.id, stopped: true)) != nil else { return false }
-        cancelPendingCheck()
-        return true
+        switch store.read(now: now) {
+        case .absent: return .none
+        case .busy, .notKnown: return .uncertain
+        case .value(let view):
+            guard let active = view.active else { return .none }
+            do {
+                let record = try store.cancel(now: now, generation: active.generation, id: active.id, stopped: true)
+                guard record.outcome == "cancelled" else { return .uncertain }
+                cancelPendingCheck()
+                return .cancelled
+            } catch { return .uncertain }
+        }
     }
 }

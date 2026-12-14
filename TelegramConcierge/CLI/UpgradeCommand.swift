@@ -30,7 +30,12 @@ struct Upgrade: AsyncParsableCommand {
             return
         }
         try IdentityMigration.gateMutatingEntry()
-        if case .notKnown = UpgradeIntentStore.live.read(now: Int(Date().timeIntervalSince1970)) {
+        switch UpgradeIntentStore.live.read(now: Int(Date().timeIntervalSince1970)) {
+        case .absent, .value: break
+        case .busy:
+            print("The update store is busy. Please retry shortly.")
+            throw ExitCode(1)
+        case .notKnown:
             print("Update request refused (request_unreadable).")
             throw ExitCode(1)
         }

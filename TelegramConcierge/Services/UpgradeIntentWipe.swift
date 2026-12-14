@@ -37,39 +37,92 @@ struct PendingUpgradeWipe: Codable {
     }
 }
 
+extension UpgradeIntentStore {
+    struct Repair: Error {
+        let entry: String
+        init(_ entry: String) { self.entry = entry }
+    }
+}
+
 extension UpgradeIntentStore.Files {
+    private func validGeneration() throws -> UpgradeGeneration? {
+        switch directory.read("generation") {
+        case .absent: return nil
+        case .notKnown: throw UpgradeIntentStore.Repair("generation")
+        case .value(let data):
+            guard let epoch = try? JSONDecoder().decode(UpgradeGeneration.self, from: data), epoch.valid else { return nil }
+            return epoch
+        }
+    }
+
+    /// Damage recovery is limited to a wipe. Write a witness first so
+    /// interrupted cleanup can never expose old grants under a fresh seed.
+    func prepareWipe(root: URL) throws -> UpgradeGeneration {
+        try resolveWipe(root: root)
+        if let old = try validGeneration() { return old }
+        if case .absent = directory.read("generation"), try names(wiping: true).isEmpty {
+            let initial = UpgradeGeneration()
+            try write(initial, "generation")
+            return initial
+        }
+        let reset = try PendingUpgradeWipe(root: root, old: 0)
+        try write(reset, "pending-wipe")
+        try resolveWipe(root: root)
+        guard let fresh = try validGeneration() else { throw UpgradeRefusal.unreadable }
+        return fresh
+    }
+
     func resolveWipe(root: URL) throws {
-        guard let pending = try read(PendingUpgradeWipe.self, "pending-wipe") else { return }
-        guard let epoch = try read(UpgradeGeneration.self, "generation"),
-              pending.oldGeneration >= 0, pending.oldGeneration < Int.max,
-              pending.newGeneration == pending.oldGeneration + 1,
-              [pending.oldGeneration, pending.newGeneration].contains(epoch.generation) else { throw UpgradeRefusal.unreadable }
-        if epoch.generation == pending.oldGeneration {
+        let pending: PendingUpgradeWipe
+        switch directory.read("pending-wipe") {
+        case .absent: return
+        case .notKnown: throw UpgradeIntentStore.Repair("pending-wipe")
+        case .value(let data):
+            guard let witness = try? JSONDecoder().decode(PendingUpgradeWipe.self, from: data),
+                  witness.oldGeneration >= 0, witness.oldGeneration < Int.max,
+                  witness.newGeneration == witness.oldGeneration + 1 else { throw UpgradeIntentStore.Repair("pending-wipe") }
+            pending = witness
+        }
+        let epoch = try validGeneration()
+        if epoch?.generation == pending.oldGeneration {
             let unchanged = pending.priorPairings != nil && PendingUpgradeWipe.witness(root) == pending.priorPairings
             if pending.phoneCommit == .refused || pending.noPhoneFiles || (pending.phoneCommit == .unknown && unchanged) {
                 try directory.remove("pending-wipe")
                 return
             }
+        }
+        if epoch?.generation != pending.newGeneration {
+            guard epoch == nil || epoch?.generation == pending.oldGeneration else { throw UpgradeIntentStore.Repair("generation") }
             try write(UpgradeGeneration(generation: pending.newGeneration), "generation")
         }
-        // Keep the witness until every old record is gone. Retrying even
-        // after a crash between individual unlinks is safe under the lock.
-        for name in try names(cleanTemporary: true) { try intents.remove(name) }
-        try directory.remove("check.json")
+        // An earlier generation rename might still lack its directory sync.
+        guard directory.flush() else { throw UpgradeIntentStore.Uncertain(operationID: nil) }
+        for name in try names(cleanTemporary: true, wiping: true) { try intents.remove(name) }
+        guard intents.flush() else { throw UpgradeRefusal.unreadable }
+        do { try directory.remove("check.json") }
+        catch { throw UpgradeIntentStore.Repair("check.json") }
         try directory.remove("pending-wipe")
     }
 }
 
 extension UpgradeIntentStore {
+    /// Resolve only a pre-existing witness before phone recovery changes
+    /// the evidence. The owner retries under the same locks at activation.
+    func reconcileBeforePhoneRecovery() {
+        guard AssistantProfile.isDefault,
+              case .admitted(let replacement) = MemoryReplacementLock.shared(waitSeconds: 0) else { return }
+        defer { replacement.release() }
+        try? withFiles { try $0.resolveWipe(root: root) }
+    }
+
     /// Called only with the replacement exclusion held, synchronously from
     /// preparation through the durable decision. Do not mask a phone abort.
     func wipe(isDefault: Bool, phone: () -> ConversationManager.PhoneWipeCommit) -> ConversationManager.PhoneWipeCommit {
         guard isDefault else { return phone() }
         var result: ConversationManager.PhoneWipeCommit?
         do {
-            return try withFiles(create: true) { files in
-                try files.resolveWipe(root: root)
-                guard let old = try files.read(UpgradeGeneration.self, "generation") else { throw UpgradeRefusal.unreadable }
+            return try withFiles(create: true, wiping: true) { files in
+                let old = try files.prepareWipe(root: root)
                 var pending = try PendingUpgradeWipe(root: root, old: old.generation)
                 try files.write(pending, "pending-wipe")
                 let decision = phone()
@@ -89,11 +142,13 @@ extension UpgradeIntentStore {
                 return decision
             }
         } catch {
-            if let result {
-                if case .refused = result { return result }
-                return .notKnown("could not confirm the update generation after the phone wipe")
-            }
-            return .refused("the update wipe record could not be saved")
+            if let result, case .refused = result { return result }
+            if case UpgradeRefusal.busy = error { return .refused("the update store is busy. Please retry shortly") }
+            let folder = root.appendingPathComponent("upgrade")
+            let path = (error as? Repair).map { folder.appendingPathComponent($0.entry).path } ?? folder.path
+            let repair = "Repair the update store at \(path) before deleting again. Its folders must be writable and its records must be valid, plain files without links"
+            if result != nil { return .notKnown("could not confirm the update generation after the phone wipe. " + repair, retry: false) }
+            return .refused("the update wipe record could not be saved. " + repair)
         }
     }
 }

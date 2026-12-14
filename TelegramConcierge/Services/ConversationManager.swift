@@ -964,7 +964,7 @@ class ConversationManager: ObservableObject {
     init() {
         // Resolve an interrupted wipe before link recovery can change the
         // phone evidence. Failure disables intent work only.
-        if AssistantProfile.isDefault { try? UpgradeIntentStore.live.startup(now: Int(Date().timeIntervalSince1970)) }
+        UpgradeIntentStore.live.reconcileBeforePhoneRecovery()
         // Phone polish §1.2: the mode is decided first, from the same
         // readiness rule startup uses, so that job reconciliation below
         // keeps every record of a setup-mode start (§1.2 "job reconciliation").
@@ -1008,7 +1008,6 @@ class ConversationManager: ObservableObject {
         loadContextUsageSnapshot()
         loadLastUserChannelAddress()
         loadPendingContinuation()
-        resumeUpgradeIntent()
 
         // Wire up archive status notifications to the active channel
         let archiveSvc = archiveService
@@ -1654,7 +1653,11 @@ class ConversationManager: ObservableObject {
     /// The default's coordinated `/upgrade`, running beside the poll loop
     /// (S2-12): `/status`, `/stop` and `/upgrade cancel` keep working.
     var upgradeCoordinatorTask: Task<Void, Never>?
+    weak var upgradeOwner: InstanceLease?
     var pendingUpgradeCheck: Task<Void, Never>?
+    var uncommittedUpgradeCheck: (id: String, generation: Int, attempt: Int, result: UpgradeObservation)?
+    var upgradeWaitForTesting: ((Int) async -> Void)?
+    var upgradeValidityForTesting: ((UpgradeAuthority) -> UpgradeAuthority.Validity)?
     var upgradeClock: () -> Int = { Int(Date().timeIntervalSince1970) }
     /// The assistants the coordinator still waits for (for `/status`).
     var upgradeWaitingFor: [String] = []

@@ -520,6 +520,7 @@ final class MenuSelftestContext {
             return p
         }
         env.openURL = { world.urlsOpened.append($0) }
+        env.setUpdateCheck = { _ in }
         env.markComplete = { world.markedComplete = true; return true }
         env.quick.fullDiskAccessGranted = { world.fda }
         env.quick.openSettingsPane = { world.settingsOpened += 1 }
@@ -1134,8 +1135,12 @@ final class MenuSelftestContext {
         check("an unknown finish choice is refused", !ok(r))
         r = await act(wf, ["action": "nonsense"])
         check("an unknown action is refused", !ok(r))
+        r = await act(wf, ["action": "upgradecheck", "on": false])
+        check("Off still permits explicit checks", ok(r) && msg(r).contains("no automatic update requests") && msg(r).contains("/upgrade check"))
         r = await act(wf, ["action": "lang", "lang": "it"])
         check("the page can switch to Italian", ok(r) && (r["status"] as? [String: Any])?["lang"] as? String == "it" && step(wf, "serper")["title"] as? String == "Ricerca web")
+        r = await act(wf, ["action": "upgradecheck", "on": false])
+        check("Off still permits explicit checks in Italian", ok(r) && msg(r).contains("automatici") && msg(r).contains("/upgrade check"))
         r = await act(wf, ["action": "key", "kind": "serper", "key": "srp-wrong-0123456789"])
         check("server messages follow the language", msg(r) == "Serper ha rifiutato questa chiave. Controlla di averla copiata tutta, poi incollala di nuovo.")
         r = await act(wf, ["action": "finish", "what": "start"])

@@ -9,6 +9,9 @@ extension UpgradeIntentSelftest {
         let now = clock.now
         let manager = ConversationManager()
         manager.upgradeClock = { clock.now }
+        let lease = try InstanceLease.acquire(label: "intent-commands").get()
+        defer { manager.cancelPendingCheck(); lease.release() }
+        manager.activateUpgradeWorker(lease)
         var fetches = 0
         ConversationManager.upgradeFetchForTesting = {
             fetches += 1
@@ -59,6 +62,14 @@ extension UpgradeIntentSelftest {
         log.check("join and both status commands see the durable waiting step without a check",
                   joined.contains("waiting") && get.contains(id) && status.contains(id) && full.contains(id)
                     && fetches == 1 && installs == 0)
+        HostDir.failReplaceFlushForTesting = { $0 == id + ".json" }
+        let uncertain = await command("/upgrade")
+        HostDir.failReplaceFlushForTesting = nil
+        guard let alias = store.read(now: now).value?.active?.aliases.last else { throw ExitCode(1) }
+        let resolved = await command("/upgrade get \(alias)")
+        log.check("an ambiguous admission reply names the alias and how to look it up",
+                  uncertain.contains("uncertain") && uncertain.contains("/upgrade get \(alias)") && !uncertain.contains("refused")
+                    && resolved.contains(id))
         let other = String(repeating: "f", count: 32)
         let unknown = await command("/upgrade cancel \(other)")
         log.check("unknown cancel leaves active alone", unknown.contains("unknown") && manager.activeUpgradeLine != nil)

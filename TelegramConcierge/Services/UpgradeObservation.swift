@@ -48,7 +48,9 @@ struct UpgradeObservation: Codable, Equatable {
         result.failure = nil
         result.latest = .init(version: manifest.version, sequence: manifest.sequence,
                               contentDigest: ReleaseSecurity.contentId(payload: manifest.payload) ?? ReleaseSecurity.digest(manifest.payload),
-                              artifactDigest: artifact?.sha256 ?? "")
+                              artifactDigest: artifact.map {
+                                  ReleaseSecurity.digest(Data("\($0.size)|\($0.sha256)|\($0.url)".utf8))
+                              } ?? "")
         result.expires = Int(manifest.expires.timeIntervalSince1970)
         result.eligible = artifact != nil
         return result
@@ -66,8 +68,8 @@ struct UpgradeObservation: Codable, Equatable {
             return Self(checkedAt: 0, check: setting.enabled ? "none" : "off")
         }
         guard observed.check == "ok" else { return Self(checkedAt: observed.checkedAt, check: "failed") }
-        let trust = ReleaseTrustStore.load(domain: ReleasePolicy.effective.trustDomain)
-        guard trust.unreadable == nil, let latest = observed.latest,
+        let trust = ReleaseTrustStore.floor(at: ReleaseTrustStore.fileURL, for: ReleasePolicy.effective.trustDomain)
+        guard trust.unreadableReason == nil, let latest = observed.latest,
               ["critical", "fixes", "none", "unknown"].contains(observed.security),
               !observed.eligible || latest.valid,
               latest.sequence >= max(adaCLIReleaseSequence, trust.sequence ?? 0),
@@ -89,24 +91,8 @@ extension ConversationManager {
 
     /// Explicit and pending checks share verification, not the automatic
     /// check's settings, scheduling or notice consumption.
-    func checkUpgradeNow(generation: Int?, pendingID: String? = nil) async throws -> UpgradeObservation {
-        guard !isRestoringMind else { throw UpgradeRefusal.busy }
-        if let pendingID {
-            let at = upgradeClock()
-            let mayCheck = try UpgradeIntentStore.live.transaction(now: at) { files, view -> Bool in
-                guard view.epoch.generation == generation, var active = view.active,
-                      active.id == pendingID, active.pending else { throw UpgradeRefusal.stale }
-                switch active.validity(for: .cli, read: { $0.validity() }) {
-                case .valid: return true
-                case .unknown: return false
-                case .revoked:
-                    active.finish(.revoked, code: "revoked", now: at)
-                    try files.save(active)
-                    return false
-                }
-            }
-            guard mayCheck else { throw UpgradeRefusal.revoked }
-        }
+    private func fetchUpgradeObservation() async throws -> UpgradeObservation {
+        guard !isRestoringMind, !Task.isCancelled else { throw UpgradeRefusal.busy }
         let manifest: ReleaseSigning.Manifest?
         let failure: String
         do {
@@ -122,58 +108,143 @@ extension ConversationManager {
         }
         let now = upgradeClock()
         guard !isRestoringMind, !Task.isCancelled else { throw UpgradeRefusal.busy }
-        let trust = ReleaseTrustStore.load(domain: ReleasePolicy.effective.trustDomain)
+        let trust = ReleaseTrustStore.floor(at: ReleaseTrustStore.fileURL, for: ReleasePolicy.effective.trustDomain)
         let result: UpgradeObservation
-        if let manifest, trust.unreadable == nil {
+        if let manifest, trust.unreadableReason == nil {
             result = .verified(manifest, now: now, floor: trust.sequence)
         } else {
-            result = UpgradeObservation(checkedAt: now, check: "failed", failure: trust.unreadable == nil ? failure : "trust_refused")
-        }
-        guard let generation else { return result }
-        try UpgradeIntentStore.live.transaction(now: now) { files, view in
-            guard generation == view.epoch.generation else { throw UpgradeRefusal.stale }
-            try files.write(result, "check.json")
-            guard var record = view.active, record.pending, pendingID == record.id else { return }
-            switch record.validity(for: .cli, read: { $0.validity() }) {
-            case .valid: record.checked(result, now: now)
-            case .unknown: return
-            case .revoked: record.finish(.revoked, code: "revoked", now: now)
-            }
-            try files.save(record)
+            result = UpgradeObservation(checkedAt: now, check: "failed", failure: trust.unreadableReason == nil ? failure : "trust_refused")
         }
         return result
     }
 
+    func checkUpgradeNow(generation: Int?) async throws -> UpgradeObservation {
+        let result = try await fetchUpgradeObservation()
+        if let generation {
+            try UpgradeIntentStore.live.transaction(now: upgradeClock()) { files, view in
+                guard generation == view.epoch.generation else { throw UpgradeRefusal.stale }
+                try files.write(result, "check.json")
+            }
+        }
+        return result
+    }
+
+    func activateUpgradeWorker(_ lease: InstanceLease) {
+        guard AssistantProfile.isDefault, lease.held else { return }
+        upgradeOwner = lease
+        resumeUpgradeIntent()
+    }
+
+    private var ownsUpgradeWork: Bool {
+        AssistantProfile.isDefault && upgradeOwner?.held == true && !isRestoringMind
+    }
+
+    private func checkAuthority(_ record: UpgradeIntent) -> UpgradeAuthority.Validity {
+        record.validity(for: .cli) { authority in
+            if adaCLIVersion.hasSuffix("-dev"), let read = upgradeValidityForTesting { return read(authority) }
+            return authority.validity()
+        }
+    }
+
+    private func runPendingCheck(_ expected: UpgradeIntent) async throws {
+        guard ownsUpgradeWork, !Task.isCancelled else { return }
+        let store = UpgradeIntentStore.live
+        let now = upgradeClock()
+        // A failed lock attempt after the fetch retries only the commit.
+        let saved = uncommittedUpgradeCheck
+        let buffered = saved?.id == expected.id && saved?.generation == expected.generation
+            && saved?.attempt == expected.attempts ? saved?.result : nil
+        let prior = expected.initialCheck ?? buffered
+        let proceed = try store.transaction(now: now) { files, view -> Bool in
+            guard var current = view.active, current.id == expected.id, current.pending,
+                  current.generation == expected.generation, current.attempts == expected.attempts else { return false }
+            switch checkAuthority(current) {
+            case .valid: return true
+            case .unknown:
+                // A buffered success must be recorded even if the pairing
+                // became unreadable while the lock was busy.
+                guard buffered != nil, current.initialCheck == nil else { throw UpgradeRefusal.busy }
+                return true
+            case .revoked:
+                current.finish(.revoked, code: "revoked", now: now)
+                try files.save(current)
+                return false
+            }
+        }
+        guard proceed else { return }
+        let result: UpgradeObservation
+        if let prior { result = prior }
+        else { result = try await fetchUpgradeObservation() }
+        guard ownsUpgradeWork, !Task.isCancelled else { return }
+        uncommittedUpgradeCheck = (expected.id, expected.generation, expected.attempts, result)
+        let at = upgradeClock()
+        let suspended = try store.transaction(now: at) { files, view -> Bool in
+            guard var record = view.active, record.id == expected.id, record.pending,
+                  record.generation == expected.generation, record.attempts == expected.attempts else { return false }
+            let authority = checkAuthority(record)
+            switch authority {
+            case .valid: record.checked(result, now: at)
+            case .unknown:
+                guard result.check == "ok" else { throw UpgradeRefusal.busy }
+                record.initialCheck = result
+            case .revoked: record.finish(.revoked, code: "revoked", now: at)
+            }
+            // The intent is the commit point. Neither a lost observation
+            // write nor a restart can cause another selection after this.
+            try files.save(record)
+            if expected.initialCheck == nil, (view.observation?.checkedAt ?? 0) <= result.checkedAt {
+                try files.write(result, "check.json")
+            }
+            return authority == .unknown
+        }
+        uncommittedUpgradeCheck = nil
+        sendPhoneStateChanged()
+        if suspended { throw UpgradeRefusal.busy }
+    }
+
     /// The one C1b executor seam. Re-enter on startup, admission and after
     /// a check or replacement. C1a deliberately parks every waiting step.
-    func resumeUpgradeIntent(after minimumDelay: Int = 0) {
-        guard AssistantProfile.isDefault, !isRestoringMind, pendingUpgradeCheck == nil,
-              let record = UpgradeIntentStore.live.read(now: upgradeClock()).value?.active else { return }
-        guard record.pending else { return } // C1b starts the waiting executor here.
+    func resumeUpgradeIntent(after failures: Int = 0) {
+        guard ownsUpgradeWork, pendingUpgradeCheck == nil else { return }
+        let backoff = [2, 10, 60, 300]
+        let now = upgradeClock()
+        let delay: Int
+        let work: UpgradeIntent?
+        do {
+            let view = try UpgradeIntentStore.live.startup(now: now)
+            guard let record = view.active, record.pending else {
+                uncommittedUpgradeCheck = nil
+                return // C1b starts the waiting executor here.
+            }
+            work = record
+            delay = max(0, min(14400, (record.retryAt ?? 0) - now))
+        } catch {
+            // Includes unresolved wipe, read failure and lock contention.
+            work = nil
+            delay = backoff[min(failures, backoff.count - 1)]
+        }
         pendingUpgradeCheck = Task { @MainActor [weak self] in
-            let delay = max(minimumDelay, min(14400, (record.retryAt ?? 0) - (self?.upgradeClock() ?? 0)))
-            if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000_000) }
+            let next = min(failures + 1, backoff.count - 1)
+            if delay > 0 { await self?.waitForUpgrade(delay) }
             guard let self, !Task.isCancelled else { return }
-            var resumeAfter: Int?
-            defer {
-                if !Task.isCancelled {
-                    self.pendingUpgradeCheck = nil
-                    if let resumeAfter { self.resumeUpgradeIntent(after: resumeAfter) }
+            guard self.ownsUpgradeWork else { self.pendingUpgradeCheck = nil; return }
+            var retry = work == nil ? next : 0
+            if let work {
+                do { try await self.runPendingCheck(work) }
+                catch {
+                    guard !Task.isCancelled, self.ownsUpgradeWork else { return }
+                    await self.waitForUpgrade(backoff[min(failures, backoff.count - 1)])
+                    retry = next
                 }
             }
-            guard !self.isRestoringMind, let current = UpgradeIntentStore.live.read(now: self.upgradeClock()).value?.active,
-                  current.id == record.id, current.pending else { return }
-            do {
-                _ = try await self.checkUpgradeNow(generation: record.generation, pendingID: record.id)
-                self.sendPhoneStateChanged()
-            } catch {
-                // A temporarily unreadable authority or busy replacement
-                // grants nothing. Revisit without consuming a network retry.
-                resumeAfter = 60
-                return
-            }
-            guard let after = UpgradeIntentStore.live.read(now: self.upgradeClock()).value?.active else { return }
-            resumeAfter = after.pending && after.retryAt == current.retryAt ? 60 : 0
+            guard !Task.isCancelled else { return }
+            self.pendingUpgradeCheck = nil
+            self.resumeUpgradeIntent(after: retry)
         }
+    }
+
+    private func waitForUpgrade(_ seconds: Int) async {
+        if adaCLIVersion.hasSuffix("-dev"), let wait = upgradeWaitForTesting { await wait(seconds) }
+        else { try? await Task.sleep(nanoseconds: UInt64(seconds) * 1_000_000_000) }
     }
 }

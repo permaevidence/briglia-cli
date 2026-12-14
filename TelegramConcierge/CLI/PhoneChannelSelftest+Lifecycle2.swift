@@ -198,6 +198,7 @@ extension PhoneManagerLab {
     private func wipeNotKnown() async {
         guard let (manager, _, service) = await pairedWithHistory("WM10") else { return }
         let disk = service.diskForTesting
+        _ = try? UpgradeIntentStore.live.startup(now: manager.upgradeClock())
         let updateEpoch = UpgradeIntentStore.live.read(now: manager.upgradeClock()).value?.epoch.generation
         let epoch = (try? ReplacementEpoch.read()) ?? -1
         let kept = savedHistory().count
@@ -373,6 +374,7 @@ extension PhoneManagerLab {
         await phone.simulator.stop()
         _ = service.post("MI1 only in the outgoing log")
         let key = KeychainHelper.load(key: KeychainHelper.phoneLinkKeyKey) ?? ""
+        _ = try? UpgradeIntentStore.live.startup(now: manager.upgradeClock())
         let archive = scratchFile("s7-export")
         defer { try? FileManager.default.removeItem(at: archive) }
         var exported = true

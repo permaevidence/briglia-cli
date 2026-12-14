@@ -245,6 +245,14 @@ final class HostDir {
         }
     }
 
+    /// Inject a failed directory sync after the rename, including a retry.
+    nonisolated(unsafe) static var failReplaceFlushForTesting: ((String) -> Bool)?
+
+    func flushReplacement(_ name: String) -> Bool {
+        if adaCLIVersion.hasSuffix("-dev"), Self.failReplaceFlushForTesting?(name) == true { return false }
+        return flush()
+    }
+
     /// Development builds only: runs right after the folder was opened
     /// (the selftest replaces `host` by a link there).
     nonisolated(unsafe) static var afterOpenForTesting: (() -> Void)?
@@ -402,7 +410,7 @@ final class HostDir {
             unlinkat(descriptor, temporary, 0)
             throw Refused("host/\(name) was not replaced (\(String(cString: strerror(code))))")
         }
-        guard fsync(descriptor) == 0 else { throw Refused("host was not flushed after host/\(name)", replacedButNotDurable: true) }
+        guard flushReplacement(name) else { throw Refused("host was not flushed after host/\(name)", replacedButNotDurable: true) }
     }
 
     /// Flushes the folder (true: done).
@@ -451,25 +459,43 @@ final class HostDir {
         guard fsync(descriptor) == 0 else { throw Refused("host was not flushed after removing host/\(name)") }
     }
 
-    /// Takes the `flock` of `name` (created 0600 when absent, never through
-    /// a link, a plain file of its own), waiting at most `waitSeconds` on
-    /// the monotonic clock.
+    /// Takes the flock of a single plain file, creating it privately if absent.
     func lock(_ name: String, waitSeconds: Double) -> ProfileFileLock? {
-        // Created here (exclusively, so that it is known to be new): 0600
-        // whatever the umask. Otherwise the existing file, as it is.
+        guard case .acquired(let lock) = lockOutcome(name, waitSeconds: waitSeconds, create: true) else { return nil }
+        return lock
+    }
+
+    private func createLock(_ name: String) -> Int32 {
         var fd = openat(descriptor, name, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
-        if fd >= 0 {
-            guard fchmod(fd, 0o600) == 0 else { close(fd); return nil }
-        } else if errno == EEXIST {
+        if fd >= 0, fchmod(fd, 0o600) != 0 {
+            let code = errno
+            close(fd)
+            fd = -1
+            errno = code
+        }
+        return fd
+    }
+
+    /// Status reads only open an existing lock. A busy writer is distinct
+    /// from a missing, linked or otherwise unusable file.
+    func lockOutcome(_ name: String, waitSeconds: Double, create: Bool) -> ProfileFileLock.Outcome {
+        var fd: Int32 = create ? createLock(name) : -1
+        if !create || (fd < 0 && errno == EEXIST) {
             fd = openat(descriptor, name, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         }
-        guard fd >= 0 else { return nil }
+        guard fd >= 0 else { return .failed("cannot open lock") }
         var info = stat()
-        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1 else { close(fd); return nil }
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1 else {
+            close(fd)
+            return .failed("invalid lock file")
+        }
         let deadline = ProcessInfo.processInfo.systemUptime + waitSeconds
         while true {
-            if flock(fd, LOCK_EX | LOCK_NB) == 0 { return ProfileFileLock.adopting(fd, path: HostFiles.directory.appendingPathComponent(name).path) }
-            guard errno == EWOULDBLOCK || errno == EINTR, ProcessInfo.processInfo.systemUptime < deadline else { close(fd); return nil }
+            if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+                return .acquired(ProfileFileLock.adopting(fd, path: HostFiles.directory.appendingPathComponent(name).path))
+            }
+            guard errno == EWOULDBLOCK || errno == EINTR else { close(fd); return .failed("cannot take lock") }
+            guard ProcessInfo.processInfo.systemUptime < deadline else { close(fd); return .busy }
             usleep(50_000)
         }
     }

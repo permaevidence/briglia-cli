@@ -14,10 +14,16 @@ enum UpgradeRefusal: String, Error {
 
 /// Generation-scoped, stateless issuance lets a read-only status poll issue
 /// a fresh id without a write. The record (including aliases) is the spent
-/// set. Its retention is longer than the entire validity of an id.
+/// set until pruning advances the generation’s expiry watermark.
 struct UpgradeGeneration: Codable {
     var generation = 0
     var seed = UUID().uuidString
+    var expiredThrough: Int?
+
+    var valid: Bool {
+        generation >= 0 && generation < Int.max && UUID(uuidString: seed) != nil
+            && (0...Int(UInt32.max)).contains(expiredThrough ?? 0)
+    }
 
     static func hex(_ value: String, length: Int = 32) -> Bool {
         value.utf8.count == length && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
@@ -35,7 +41,7 @@ struct UpgradeGeneration: Codable {
 
     func accepts(_ id: String, now: Int) -> Bool {
         guard Self.hex(id), let issued = Int(id.prefix(8), radix: 16),
-              issued <= now, now - issued < 86_400 else { return false }
+              issued > (expiredThrough ?? -1), issued <= now, now - issued < 86_400 else { return false }
         return signed(String(id.prefix(16))) == id
     }
 }
@@ -46,6 +52,16 @@ struct UpgradeSelection: Codable, Equatable {
         let sequence: Int
         let contentDigest: String
         let artifactDigest: String
+
+        // The signed content digest is retained as evidence, but unrelated
+        // changes elsewhere in the manifest do not change this target.
+        struct Identity: Encodable, Equatable {
+            let version: String
+            let sequence: Int
+            let artifactDigest: String
+        }
+        var identity: Identity { Identity(version: version, sequence: sequence, artifactDigest: artifactDigest) }
+        static func == (lhs: Self, rhs: Self) -> Bool { lhs.identity == rhs.identity }
 
         var valid: Bool {
             sequence > 0 && version.range(of: #"^[0-9]+\.[0-9]+\.[0-9]+(-dev)?$"#, options: .regularExpression) != nil
@@ -64,20 +80,23 @@ struct UpgradeSelection: Codable, Equatable {
         return result
     }
 
-    func token(generation: Int) -> String {
+    private struct Identity: Encodable, Equatable {
+        let cli: Target.Identity?
+        let offerID: String?
+    }
+    private var identity: Identity { Identity(cli: cli?.identity, offerID: offerID) }
+
+    var token: String {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
-        var data = Data("selection-v1|\(generation)|".utf8)
-        data.append(try! encoder.encode(self))
+        let data = try! encoder.encode(identity)
         return String(ReleaseSecurity.digest(data).prefix(16))
     }
 
     /// The caller supplies a newly verified selection. Renewal can change
     /// signed metadata, never the selected platform's artifact.
     func revalidated(by current: Self) -> Bool {
-        guard !pending, !current.pending, offerID == current.offerID else { return false }
-        return cli?.version == current.cli?.version && cli?.sequence == current.cli?.sequence
-            && cli?.artifactDigest == current.cli?.artifactDigest
+        !pending && !current.pending && self == current
     }
 }
 
@@ -104,6 +123,10 @@ struct UpgradeIntent: Codable {
     let created: Int
     var updated: Int
     var aliases: [String] = []
+    // Per request, independent of the union of an authority’s grants.
+    var exclusions: [String: [Kind]]?
+    // Successful first check retained while authority cannot be read.
+    var initialCheck: UpgradeObservation?
     var selection: UpgradeSelection
     var steps: [Step]
     var grants: [Grant]
@@ -131,6 +154,8 @@ struct UpgradeIntent: Codable {
     // A decodable but inconsistent record also closes admission. In
     // particular, a terminal outcome cannot hide a non-terminal step.
     var valid: Bool {
+        if let exclusions, Set(exclusions.keys) != Set(aliases) { return false }
+        if let initialCheck, !pending || initialCheck.check != "ok" { return false }
         guard generation >= 0, created >= 0, updated >= 0, (retryAt ?? 0) >= 0,
               !grants.isEmpty, (0...3).contains(attempts), steps.count <= 1,
               selection.offerID == nil, displayed?.offerID == nil,
@@ -161,6 +186,9 @@ struct UpgradeIntent: Codable {
             case .app: return wanted.offerID == selection.offerID
             }
         }
+        let excluded = wanted.steps.filter { !included.contains($0) }
+        if exclusions == nil { exclusions = Dictionary(uniqueKeysWithValues: aliases.map { ($0, [Kind]()) }) }
+        exclusions?[id] = excluded
         aliases.append(id)
         if let index = grants.firstIndex(where: { $0.authority == authority }) {
             for kind in included where !grants[index].steps.contains(kind) { grants[index].steps.append(kind) }
@@ -168,7 +196,7 @@ struct UpgradeIntent: Codable {
             grants.append(Grant(authority: authority, steps: included))
         }
         updated = now
-        return wanted.steps.filter { !included.contains($0) }
+        return excluded
     }
 
     func validity(for kind: Kind, read: (UpgradeAuthority) -> UpgradeAuthority.Validity) -> UpgradeAuthority.Validity {
@@ -185,6 +213,7 @@ struct UpgradeIntent: Codable {
         }
         updated = now
         retryAt = nil
+        initialCheck = nil
         outcome = state == .superseded ? "failed" : state.rawValue
     }
 
@@ -195,6 +224,7 @@ struct UpgradeIntent: Codable {
 
     mutating func checked(_ observation: UpgradeObservation, now: Int) {
         guard pending else { return }
+        initialCheck = nil
         updated = now
         if observation.check != "ok" {
             if let code = observation.failure, code != "offline", code != "older_feed" {

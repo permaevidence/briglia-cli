@@ -50,6 +50,10 @@ struct CommandMenuSelftest: ParsableCommand {
 
         // 3. /commands lists every public command exactly once.
         let listing = ChatCommandRegistry.commandsListText()
+        check("update commands explain explicit requests even with automatic checks off",
+              listing.contains("check, status, get <id> or cancel [<id>]")
+                && listing.contains("Off stops automatic requests. /upgrade check")
+                && ChatCommandRegistry.terminalHelpLines().contains { $0.contains("/upgrade [check|status|get <id>|cancel [<id>]]") })
         for name in names {
             check("/commands lists /\(name)", listing.contains("/\(name) — "))
         }

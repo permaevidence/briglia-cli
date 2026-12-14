@@ -287,7 +287,9 @@ extension ConversationManager {
         defer { browserSettingsCommandIngress -= 1; kickSettingsApply() }
         switch token {
         case "/stop":
-            if stopWaitingIntent() { try? await sendText("The waiting engine update was cancelled.") }
+            let update = stopWaitingIntent()
+            if let warning = update.warning { try? await sendText(warning) }
+            if update == .cancelled { try? await sendText("The waiting engine update was cancelled.") }
             await cancelWaitingUpgradeForStop()
             await stopActiveExecution()
             return true

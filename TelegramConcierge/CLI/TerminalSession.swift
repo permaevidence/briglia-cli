@@ -17,7 +17,9 @@ import Glibc
 /// deliberately no-ops; history is the UI).
 @MainActor
 final class TerminalSession {
-    private let manager: ConversationManager
+    // First accessed after acquisition or adoption. A losing startup
+    // never starts a manager, phone recovery or intent work.
+    private lazy var manager = ConversationManager()
 
     /// `sweepLeftoversAtEntry: true` for the entry commands (`chat`,
     /// `daemon`): this image may be the product of an in-place `execv`
@@ -30,7 +32,6 @@ final class TerminalSession {
     /// setup's own journaled children must not be treated as leftovers.
     init(sweepLeftoversAtEntry: Bool) {
         if sweepLeftoversAtEntry { LeftoverChildSweep.run() }
-        manager = ConversationManager()
     }
     private var cancellables = Set<AnyCancellable>()
     private var printedMessageIds = Set<UUID>()
@@ -185,6 +186,7 @@ final class TerminalSession {
         // The settings owner (KEYLESS_WEB_AND_LIVE_MENU plan B.5): crash
         // recovery of interrupted settings commits before ordinary work.
         manager.startSettingsOwner()
+        if let lease { manager.activateUpgradeWorker(lease) }
         await manager.startPolling()
         if let error = manager.error {
             print("✖ \(error)")
@@ -763,6 +765,7 @@ final class TerminalSession {
         await BrowserSettingsHost.stopShared()
         await MenuHost.stopShared()
         AppChatSocketServer.shared.stop()
+        manager.cancelPendingCheck()
         Self.releaseLeaseForShutdown()
         lease = nil
     }
