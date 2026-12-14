@@ -514,7 +514,7 @@ final class MenuWorkflow {
     var lane: MenuLane { plannedLane ?? activeLane ?? fallbackLane }
 
     /// The lane a new user is steered to (owner 2026-10-15): OpenRouter
-    /// (DeepSeek V4.1 Flash 1017, pinned to Together) on a fresh install —
+    /// (DeepSeek V4.1 Flash 1214, pinned to Cloudflare) on a fresh install —
     /// nothing active, no provider set up by `briglia setup`, never signed
     /// in to ChatGPT. Every existing setup keeps the old ChatGPT fallback.
     var fallbackLane: MenuLane {
@@ -871,6 +871,7 @@ final class MenuWorkflow {
             if let k = p.keyMasked { d["key"] = k }
             providers["openai"] = d
         }
+        let savedOR = stored(.openrouter)
         let running = activeServer?.id
         let servers: [[String: Any]] = snapshot.servers.map { s in
             var d: [String: Any] = ["id": s.id, "name": s.name, "endpoint": s.endpoint, "model": s.model, "model_label": s.model,
@@ -896,9 +897,12 @@ final class MenuWorkflow {
             "openrouter_default_label": Self.openRouterDefaultLabel,
             "openrouter_default_host": OpenRouterProviderPin.setupDefaultHostName,
             "openrouter_pin": snapshot.openRouterPin,
-            // The picker (owner request 2026-10-18): presets in order, each
-            // with the host state the page words in EN/IT.
-            "openrouter_presets": OpenRouterPresets.all.map { preset -> [String: Any] in
+            // Recognition includes retired presets, while the buttons include
+            // only the two current presets and a saved retired choice.
+            "openrouter_known": OpenRouterPresets.known.map { preset -> [String: Any] in
+                ["id": preset.id, "label": preset.label, "vision": true, "auto_host": preset.autoHostName ?? NSNull()]
+            },
+            "openrouter_presets": OpenRouterPresets.choices(saved: savedOR.configured ? savedOR.model : nil).map { preset -> [String: Any] in
                 let status = OpenRouterPresets.hostStatus(model: preset.id, store: snapshot.orStore)
                 return ["key": preset.key, "id": preset.id, "label": preset.label, "auto_host": preset.autoHostName ?? NSNull(),
                         "host_state": status.state.rawValue, "hosts": status.hosts.map(OpenRouterPresets.hostName)]
@@ -1835,9 +1839,18 @@ final class MenuWorkflow {
         guard let lane = MenuLane(rawValue: profile), lane == .opencode || lane == .openrouter else { return (false, L("Unknown provider.", "Fornitore sconosciuto.")) }
         guard !key.isEmpty, key.count <= 4096, !key.contains(where: { $0.isNewline }) else { return (false, L("Paste your key first.", "Incolla prima la chiave.")) }
         let stored = stored(lane)
-        let model = !requested.isEmpty ? requested
-            : !stored.model.isEmpty ? stored.model
-            : (lane == .opencode ? OpenCodeGo.defaultModel : Self.openRouterDefaultModel)
+        // Replacing a key (including a resumed quick setup) keeps the
+        // effective model. A model change has its own provider_model action.
+        let model: String
+        if lane == .openrouter, let saved = OpenRouterPinMap.effectiveORModel(snapshot.orStore) {
+            model = saved
+        } else if !requested.isEmpty {
+            model = requested
+        } else if !stored.model.isEmpty {
+            model = stored.model
+        } else {
+            model = lane == .opencode ? OpenCodeGo.defaultModel : Self.openRouterDefaultModel
+        }
         let probe = await env.probe(lane == .opencode ? ["kind": "opencode", "api_key": key]
                                                       : ["kind": "openrouter", "api_key": key, "model": model])
         try checkpoint()
@@ -1845,7 +1858,7 @@ final class MenuWorkflow {
         // OpenRouter: the host pin is decided by setup-api's one model/pin
         // rule (OpenRouterProviderPin.reconcile) inside the same locked
         // write as the profile. A NEW setup on the default model asks for
-        // the default host (Together). The host list is read here, before
+        // the default host (Cloudflare). The host list is read here, before
         // the settings barrier, and handed over.
         var extra: [String: Any] = [:]
         if lane == .openrouter {

@@ -144,8 +144,8 @@ enum QuickSetupTerminalBattery {
                     o.contains("[1/5] Your name\nWhat should Bree call you?\n> ") && o.contains("✔ Hi, Sofia. (Your name is also the confirm word for /deleteuserdata.)"))
             t.check("qs A: [2/5] wrong key → spec refusal, asked again", o.contains("[2/5] OpenRouter\nPaste your OpenRouter API key (hidden): ")
                     && o.contains("Checking… ✖ OpenRouter refused this key. Paste it again, or Ctrl-C to stop.") && o.contains("Checking… ✔ The key works."))
-            t.check("qs A: main model = the shared 1017 default, hosted on Together",
-                    o.contains("✔ Main model: \(MenuWorkflow.openRouterDefaultLabel), hosted on Together. Change it anytime with /model or briglia menu.")
+            t.check("qs A: main model = the shared 1214 default, hosted on Cloudflare",
+                    o.contains("✔ Main model: \(MenuWorkflow.openRouterDefaultLabel), hosted on Cloudflare. Change it anytime with /model or briglia menu.")
                     && MenuWorkflow.openRouterDefaultModel == ProviderProfiles.openRouterSetupDefaultModel, o)
             t.check("qs A: free web lines (Parallel privacy, keyless Jina)",
                     o.contains("✔ Web search: free with Parallel, no account. Searches go to Parallel and may be used to train their models. For more privacy, add a Serper.dev key later in briglia menu.")
@@ -175,7 +175,7 @@ enum QuickSetupTerminalBattery {
             t.check("qs A: finish lines (spec, Mac)",
                     o.contains("Starting Briglia…\n✓ Done! Bree has just written to you on Telegram.\nBriglia is running in this window. Keep it open (you can minimize it). To change settings, open a new terminal window and type briglia menu."))
             t.check("qs A: summary block",
-                    o.contains("Summary:\n  Name: Sofia\n  Model: \(MenuWorkflow.openRouterDefaultLabel) (OpenRouter, Together)\n  Search: free (Parallel) · Page reading: free (Jina)\n  Email: AgentMail (bree@agentmail.to)\n  Telegram: @sofia_test_bot\n  Full Disk Access ✔ · Keep awake ✔ · Media tools ✔\nTo change anything: briglia menu (browser) or briglia setup (terminal)."), o)
+                    o.contains("Summary:\n  Name: Sofia\n  Model: \(MenuWorkflow.openRouterDefaultLabel) (OpenRouter, Cloudflare)\n  Search: free (Parallel) · Page reading: free (Jina)\n  Email: AgentMail (bree@agentmail.to)\n  Telegram: @sofia_test_bot\n  Full Disk Access ✔ · Keep awake ✔ · Media tools ✔\nTo change anything: briglia menu (browser) or briglia setup (terminal)."), o)
             let sections = w.applied.flatMap { Array($0.keys) }
             let provider = w.applied.compactMap { $0["provider"] as? [String: Any] }.first
             t.check("qs A: every save went through the settings writer seam (identity, provider, telegram, email)",
@@ -330,7 +330,7 @@ enum QuickSetupTerminalBattery {
             await wf.shutdown()
         }
 
-        // ── I. Together not available: the host line says OpenRouter chooses.
+        // ── I. Cloudflare not available: the host line says OpenRouter chooses.
         do {
             let w = freshWorld(t)
             w.orHostsFail = true
@@ -341,7 +341,7 @@ enum QuickSetupTerminalBattery {
                                      secrets: QuickSetupSecrets(openRouter: good["openrouter"], telegram: good["telegram"]),
                                      io: script.io, system: system(w, g)).run()
             t.check("qs I: no host listing → no pin claimed, OpenRouter chooses the host",
-                    script.has("✔ Main model: \(MenuWorkflow.openRouterDefaultLabel); OpenRouter chooses the host.") && !script.has("hosted on Together")
+                    script.has("✔ Main model: \(MenuWorkflow.openRouterDefaultLabel); OpenRouter chooses the host.") && !script.has("hosted on Cloudflare")
                     && script.has("  Model: \(MenuWorkflow.openRouterDefaultLabel) (OpenRouter)\n"), script.out)
             await wf.shutdown()
         }
@@ -367,6 +367,30 @@ enum QuickSetupTerminalBattery {
             t.check("qs J: quick setup is OpenRouter-only: the earlier ChatGPT choice is switched to OpenRouter",
                     w.snap.activeProfile == "openrouter" && wf.activeLane == .openrouter)
             t.check("qs J: no key re-sent for the kept OpenRouter key", !w.applied.contains { ($0["provider"] as? [String: Any])?["api_key"] != nil })
+            await wf.shutdown()
+        }
+
+        // A resumed setup can supply the key again through the environment.
+        // Include a legacy profile with a key but no stored model ID.
+        for saved in ["anthropic/claude-haiku-5.5", "deepseek/deepseek-v4.1-flash-1017", ""] {
+            let w = freshWorld(t)
+            t.orLane(w, model: saved)
+            w.snap.telegramConfigured = true
+            w.snap.telegramChatId = chat
+            let expected = saved.isEmpty ? OpenRouterPinMap.implicitDefaultModel : saved
+            let g = Greetings()
+            g.progress = QuickSetupFlow.progressMarker
+            let wf = await workflow(t, w)
+            let script = QuickSetupScript(forbidQuestions: true)
+            setenv(QuickSetupSecrets.openRouterVar, good["openrouter"]!, 1)
+            let secrets = QuickSetupSecrets.takeFromEnvironment()
+            let result = await QuickSetupFlow(menu: wf, options: QuickSetupOptions(name: "Dev", yes: true, noTools: true),
+                                              secrets: secrets, io: script.io, system: system(w, g)).run()
+            let section = t.lastOpenRouterSection(w)
+            t.check("qs J: resuming with an environment key keeps \(expected)",
+                    result == .macStarting && section["api_key"] as? String == good["openrouter"]
+                    && section["model"] as? String == expected && w.snap.providers["openrouter"]?.model == expected
+                    && OpenRouterPinMap.effectiveORModel(w.snap.orStore) == expected && w.orHostAsks.isEmpty, script.out)
             await wf.shutdown()
         }
 

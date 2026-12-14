@@ -33,9 +33,7 @@ extension ConversationManager {
         let isOpenCode = provider == .openAICompatible && SessionAffinity.isOpenCodeBaseURL(baseURL)
 
         guard !argument.isEmpty else {
-            // Telegram gets buttons for the two curated catalogs (OpenCode
-            // Go, ChatGPT subscription); every other provider, and every
-            // other channel, gets the text listing below.
+            // Telegram gets buttons for providers with a curated catalog.
             if replyAddress?.kind == .telegram, Self.commandCapture?.isOpen != true,
                let active = ProviderProfiles.activeProfile() {
                 let catalog: TelegramCommandMenu.ModelCatalog?
@@ -62,7 +60,7 @@ extension ConversationManager {
                 for (index, row) in Self.openRouterRows(store: store).enumerated() {
                     lines.append("• \(row.id) — \(row.label)\(index == 0 ? " (default)" : "")\(row.id == effective ? "  ← active" : "")\n  \(row.hostClause)")
                 }
-                lines.append("Switch with /model <model-id> — any OpenRouter model id works (no host pinned automatically for other models). Takes effect from the next message.")
+                lines.append("Switch with /model <model-id> for any OpenRouter model. \(OpenRouterPresets.typedModelHelp) Takes effect from the next message.")
                 try? await sendText(lines.joined(separator: "\n"))
                 return
             }
@@ -376,7 +374,7 @@ extension ConversationManager {
 
     /// The OpenRouter picker rows (presets + host clause) for one snapshot.
     static func openRouterRows(store: [String: String]) -> [TelegramCommandMenu.OpenRouterRow] {
-        OpenRouterPresets.all.map { preset in
+        OpenRouterPresets.choices(saved: OpenRouterPinMap.effectiveORModel(store)).map { preset in
             TelegramCommandMenu.OpenRouterRow(key: preset.key, id: preset.id, label: preset.label,
                 hostClause: OpenRouterPresets.hostClause(OpenRouterPresets.hostStatus(model: preset.id, store: store)))
         }

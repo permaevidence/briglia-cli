@@ -49,7 +49,8 @@ GOOD = {"serper": "srp-good-0123456789abcdef", "jina": "jina_good_0123456789abcd
         "opencode": "oc-good-0123456789abcdef", "openrouter": "sk-or-good-0123456789abcdef"}
 OC_MODELS = [{"id": "glm-5.3-flash", "label": "GLM 5.3 Flash", "recommended": True}, {"id": "kimi-k3", "label": "Kimi K3"},
              {"id": "qwen3.8-max", "label": "Qwen 3.8 Max"}]
-OR_PRESETS = [("dsflash1017", "deepseek/deepseek-v4.1-flash-1017", "DeepSeek V4.1 Flash 1017", "Together"),
+OR_KNOWN = [("dsflash1214", "deepseek/deepseek-v4.1-flash-1214", "DeepSeek V4.1 Flash 1214", "Cloudflare"),
+              ("dsflash1017", "deepseek/deepseek-v4.1-flash-1017", "DeepSeek V4.1 Flash 1017", "Together"),
               ("default", "deepseek/deepseek-v4.1-flash", "DeepSeek V4.1 Flash", "Together"),
               ("haiku55", "anthropic/claude-haiku-5.5", "Claude Haiku 5.5", "Google Vertex"),
               ("luna", "openai/gpt-6-luna", "GPT-6 Luna", "OpenAI"),
@@ -58,6 +59,7 @@ OR_PRESETS = [("dsflash1017", "deepseek/deepseek-v4.1-flash-1017", "DeepSeek V4.
               ("astra63", "openai/gpt-6.3-astra", "GPT-6.3 Astra", "OpenAI"),
               ("terra61", "openai/gpt-6.1-terra", "GPT-6.1 Terra", "OpenAI"),
               ("glm53flash", "z-ai/glm-5.3-flash", "GLM 5.3 Flash", "Together")]
+OR_PICKER = OR_KNOWN[:2]
 LANE_TITLES = {"chatgpt": "ChatGPT", "opencode": "OpenCode Go", "openrouter": "OpenRouter", "local": "Server (local or online)"}
 
 
@@ -148,19 +150,22 @@ class Fake:
         provs["chatgpt"] = {"configured": self.chatgpt["state"] == "signed_in", "active": self.active() == "chatgpt", "model": self.chatgpt["model"],
                             "model_label": [m["label"] for m in MODELS if m["id"] == self.chatgpt["model"]][0], "effort": self.chatgpt["effort"],
                             "efforts": ["low", "medium", "high", "xhigh"]}
+        saved_or = provs["openrouter"]["model"] if provs["openrouter"]["configured"] else None
+        choices = OR_PICKER + [row for row in OR_KNOWN[2:] if row[1] == saved_or]
         ai = {"lane": self.lane(), "active": self.active(), "planned": self.planned, "ready": self.active() is not None, "openai_required": req, "media_via": self.media_via(),
               "image_via": self.media_via(), "ocr_via": self.media_via(),
-              "providers": provs, "opencode_models": OC_MODELS, "openrouter_default": "deepseek/deepseek-v4.1-flash-1017",
-              "openrouter_default_label": "DeepSeek V4.1 Flash 1017", "openrouter_default_host": "Together", "openrouter_pin": [], "recommended_lane": "openrouter",
+              "providers": provs, "opencode_models": OC_MODELS, "openrouter_default": OR_PICKER[0][1],
+              "openrouter_default_label": OR_PICKER[0][2], "openrouter_default_host": OR_PICKER[0][3], "openrouter_pin": [], "recommended_lane": "openrouter",
               "servers": [dict(x, model_label=x["model"], active=(x["id"] == self.active_server),
                                efforts=(["low", "medium", "high"] if x["keyed"] and x["id"] == self.active_server else [])) for x in self.servers],
               "active_server": self.active_server, "max_servers": 20, "servers_damaged": False,
               "openai_key": bool(self.keys["openai"]), "needs_openai": ["opencode", "local"], "nothing_active": self.active() is None,
+              "openrouter_known": [dict(id=i, label=l, vision=True, auto_host=h) for _, i, l, h in OR_KNOWN],
               "openrouter_presets": [dict(key=k, id=i, label=l, auto_host=h, host_state=self.or_states.get(i, ("auto_will_pin" if h else "none", [h] if h else []))[0],
-                                          hosts=self.or_states.get(i, ("", [h] if h else []))[1]) for k, i, l, h in OR_PRESETS]}
+                                          hosts=self.or_states.get(i, ("", [h] if h else []))[1]) for k, i, l, h in choices]}
         orm = self.providers["openrouter"]["model"]
         if self.providers["openrouter"]["configured"] and orm:
-            ph = dict((i, h) for _, i, _, h in OR_PRESETS).get(orm)
+            ph = dict((i, h) for _, i, _, h in OR_KNOWN).get(orm)
             st = self.or_states.get(orm, ("auto_will_pin" if ph else "none", [ph] if ph else []))
             ai["openrouter_current_host"] = {"model": orm, "host_state": st[0], "hosts": st[1], "preset_host": ph, "label": orm}
             if self.or_companies and self.or_companies["model"] == orm:
@@ -221,7 +226,7 @@ class Fake:
                 p = self.providers[k]
                 p.update({"configured": True, "key": body["key"][:5] + "…" + body["key"][-4:]})
                 if not p["model"]:
-                    p["model"] = "glm-5.3-flash" if k == "opencode" else "deepseek/deepseek-v4.1-flash-1017"
+                    p["model"] = "glm-5.3-flash" if k == "opencode" else OR_PICKER[0][1]
                 p["model_label"] = {"glm-5.3-flash": "GLM 5.3 Flash"}.get(p["model"], p["model"])
                 if self.active() == k or (self.active() is None and self.may_run(k)):
                     self.use(k)
@@ -245,7 +250,7 @@ class Fake:
                 {"slug": "novita", "name": "Novita", "preset": False, "degraded": True, "in_micro": 120000, "out_micro": 400000, "uptime_bp": 9725}]}
         elif a == "provider_host":
             m, choice = body["model"], body["choice"]
-            ph = dict((i, h) for _, i, _, h in OR_PRESETS).get(m)
+            ph = dict((i, h) for _, i, _, h in OR_KNOWN).get(m)
             if choice == "pin":
                 self.or_states[m] = ("user_host", [body["host"]])
                 msg = ("%s now runs on %s (your choice)." % (m, body["host"])) if self.lang == "en" else ("%s ora gira su %s (scelto da te)." % (m, body["host"]))
@@ -402,7 +407,7 @@ def main():
               page.locator(".lanecard").count() == 4 and "sel" in page.get_attribute(".lanecard[data-lane=openrouter]", "class")
               and page.get_attribute(".lanecard >> nth=0", "data-lane") == "openrouter"
               and page.is_visible(".lanecard[data-lane=openrouter] >> text=Recommended")
-              and "DeepSeek V4.1 Flash" in page.inner_text(".lanecard[data-lane=openrouter]") and "Together" in page.inner_text(".lanecard[data-lane=openrouter]")
+              and "DeepSeek V4.1 Flash 1214" in page.inner_text(".lanecard[data-lane=openrouter]") and "Cloudflare" in page.inner_text(".lanecard[data-lane=openrouter]")
               and not page.is_visible(".lanecard[data-lane=chatgpt] >> text=Easiest") and "sel" not in page.get_attribute(".lanecard[data-lane=chatgpt]", "class"))
         shot(page, "00b-lanes")
         # ChatGPT stays available: pick it for the rest of this walk-through.
@@ -596,7 +601,7 @@ def main():
         page.click(".langcard:has-text('Italiano')")
         page.wait_for_selector("text=Come deve ragionare Briglia?")
         check("the AI choice is in Italian too, OpenRouter marked Consigliato",
-              page.is_visible(".lanecard[data-lane=openrouter] >> text=Consigliato") and "ospitato su Together" in page.inner_text(".lanecard[data-lane=openrouter]"))
+              page.is_visible(".lanecard[data-lane=openrouter] >> text=Consigliato") and "ospitato su Cloudflare" in page.inner_text(".lanecard[data-lane=openrouter]"))
         page.click(".lanecard[data-lane=chatgpt]")
         page.click("#lane-continue")
         page.wait_for_selector("text=Configuriamo Briglia")
@@ -736,9 +741,9 @@ def main():
         page.click("text=Let’s start")
         page.wait_for_selector("#f-name"); page.fill("#f-name", "Sofia"); page.click("button:has-text('Save')")
         page.wait_for_selector("text=Connect OpenRouter")
-        check("or: the OpenRouter setup says the default model and the pinned Together host",
-              page.is_visible("#or-default") and "DeepSeek V4.1 Flash" in page.inner_text("#or-default")
-              and "Together" in page.inner_text("#or-default") and "Zero Data Retention" in page.inner_text("#or-default")
+        check("or: the OpenRouter setup says the default model and the pinned Cloudflare host",
+              page.is_visible("#or-default") and "DeepSeek V4.1 Flash 1214" in page.inner_text("#or-default")
+              and "Cloudflare" in page.inner_text("#or-default") and "Zero Data Retention" in page.inner_text("#or-default")
               and "fastest" not in page.inner_text("#or-default")
               and page.eval_on_selector("#or-default", "e => e.children.length") == 1)
         shot(page, "65-openrouter-default")
@@ -820,64 +825,64 @@ def main():
         page.wait_for_selector("#or-presets")
         cards = page.locator("#or-presets .choice[data-model]")
         shown = [(cards.nth(i).get_attribute("data-model"), cards.nth(i).inner_text()) for i in range(cards.count())]
-        check("picker: the nine OpenRouter presets in order, each with its label and host behaviour (its host, pinned automatically); the default is selected",
-              [m for m, _ in shown] == [i for _, i, _, _ in OR_PRESETS]
-              and all(label in text and ("%s, pinned automatically" % host) in text for (m, text), (_, _, label, host) in zip(shown, OR_PRESETS))
+        check("picker: the two OpenRouter presets in order, each with its label and host behaviour (its host, pinned automatically); the default is selected",
+              [m for m, _ in shown] == [i for _, i, _, _ in OR_PICKER]
+              and all(label in text and ("%s, pinned automatically" % host) in text for (m, text), (_, _, label, host) in zip(shown, OR_PICKER))
               and "sel" in (cards.nth(0).get_attribute("class") or "")
               and page.is_visible("#or-other") and not page.is_visible("#f-or-model"), str(shown))
         check("picker: the per-model host toggle offers Briglia's host and Let OpenRouter choose",
-              page.is_visible("#or-host-briglia >> text=Briglia’s host (Together)") and page.is_visible("#or-host-auto"))
-        page.click("#or-presets .choice[data-model='anthropic/claude-haiku-5.5']")
-        page.wait_for_selector("text=Briglia now thinks with anthropic/claude-haiku-5.5 on OpenRouter.")
+              page.is_visible("#or-host-briglia >> text=Briglia’s host (Cloudflare)") and page.is_visible("#or-host-auto"))
+        page.click("#or-presets .choice[data-model='deepseek/deepseek-v4.1-flash-1017']")
+        page.wait_for_selector("text=Briglia now thinks with deepseek/deepseek-v4.1-flash-1017 on OpenRouter.")
         pm = [c for c in o.calls if c.get("action") == "provider_model"][-1]
-        check("picker: a preset tap saves that model as a vision model", pm.get("model") == "anthropic/claude-haiku-5.5" and pm.get("text_only") is False)
+        check("picker: a preset tap saves that model as a vision model", pm.get("model") == "deepseek/deepseek-v4.1-flash-1017" and pm.get("text_only") is False)
         page.click("#or-host-auto")
-        page.wait_for_selector("text=OpenRouter now chooses the host for anthropic/claude-haiku-5.5.")
+        page.wait_for_selector("text=OpenRouter now chooses the host for deepseek/deepseek-v4.1-flash-1017.")
         ph = [c for c in o.calls if c.get("action") == "provider_host"][-1]
         check("picker: the toggle sends the explicit automatic choice for the model in use",
-              ph.get("model") == "anthropic/claude-haiku-5.5" and ph.get("choice") == "automatic" and "your choice" in page.inner_text("#or-host"), str(ph))
+              ph.get("model") == "deepseek/deepseek-v4.1-flash-1017" and ph.get("choice") == "automatic" and "your choice" in page.inner_text("#or-host"), str(ph))
         shot(page, "64a-openrouter-picker")
         # Host picker (§10.3): "Choose another company…" lists the phone's rows; a pick is a named host.
         page.click("#or-host-list")
         page.wait_for_selector("#or-company-deepinfra")
         hl = [c for c in o.calls if c.get("action") == "provider_hosts"][-1]
         check("host picker: “Choose another company…” asks the list for the model in use and shows every company but the preset one, with prices (per 1M tokens), uptime and the slower-than-usual note",
-              hl.get("model") == "anthropic/claude-haiku-5.5" and not page.is_visible("#or-company-together")
+              hl.get("model") == "deepseek/deepseek-v4.1-flash-1017" and not page.is_visible("#or-company-together")
               and "$0.10 in · $0.30 out per 1M tokens" in page.inner_text("#or-companies") and "100.0% up" in page.inner_text("#or-companies")
               and "slower than usual" in page.inner_text("#or-companies"), page.inner_text("#or-companies") if page.is_visible("#or-companies") else str(hl))
         page.click("#or-company-deepinfra")
-        page.wait_for_selector("text=anthropic/claude-haiku-5.5 now runs on deepinfra (your choice).")
+        page.wait_for_selector("text=deepseek/deepseek-v4.1-flash-1017 now runs on deepinfra (your choice).")
         pc = [c for c in o.calls if c.get("action") == "provider_host"][-1]
         check("host picker: a company pick sends the named host for the model in use and the page marks it",
-              pc.get("choice") == "pin" and pc.get("host") == "deepinfra" and pc.get("model") == "anthropic/claude-haiku-5.5"
+              pc.get("choice") == "pin" and pc.get("host") == "deepinfra" and pc.get("model") == "deepseek/deepseek-v4.1-flash-1017"
               and "primary" in (page.get_attribute("#or-company-deepinfra", "class") or ""), str(pc))
         shot(page, "64b-openrouter-companies")
-        # "Other model…": the vision choice follows what is typed, before
-        # anything is sent (a listed model, new or older, sees images as the
-        # list's own choice; a custom id gets the choice).
-        page.click("#or-other")
-        page.wait_for_selector("#f-or-model")
-        page.fill("#f-or-model", "openai/gpt-6.3-astra")
-        new_preset_hidden = not page.is_visible("#or-vision")
-        page.fill("#f-or-model", "moonshotai/kimi-k3")
-        custom_shown = page.is_visible("#or-vision")
-        page.fill("#f-or-model", "openai/gpt-6-luna")
-        older_preset_hidden = not page.is_visible("#or-vision")
-        check("picker: under Other, typing a listed model hides the vision choice (GPT-6.3 Astra, the older GPT-6 Luna); a custom id shows it",
-              new_preset_hidden and custom_shown and older_preset_hidden, "%s %s %s" % (new_preset_hidden, custom_shown, older_preset_hidden))
-        page.fill("#f-or-model", "openai/gpt-6.3-astra")
-        page.click("button:has-text('Use this model')")
-        page.wait_for_selector("text=Briglia now thinks with openai/gpt-6.3-astra on OpenRouter.")
-        pm_typed = [c for c in o.calls if c.get("action") == "provider_model"][-1]
-        page.wait_for_selector("#or-presets .choice.sel[data-model='openai/gpt-6.3-astra']")
-        check("picker: GPT-6.3 Astra typed under Other is sent as a vision model and then shown selected in the list, the Other field closed",
-              pm_typed.get("model") == "openai/gpt-6.3-astra" and pm_typed.get("text_only") is False
-              and not page.is_visible("#f-or-model") and not page.is_visible("#or-vision"), str(pm_typed))
+        # A custom ID may be text-only. Even with that box checked, typing a
+        # retired preset must hide the toggle and submit its vision setting.
+        for _, model_id, label, host in OR_KNOWN[2:]:
+            page.click("#or-other")
+            page.wait_for_selector("#f-or-model")
+            page.fill("#f-or-model", "moonshotai/kimi-k3")
+            page.wait_for_selector("#or-vision")
+            if not page.is_visible("#to-or-model"):
+                page.click("#or-vision summary")
+            page.check("#to-or-model")
+            page.fill("#f-or-model", model_id)
+            check("picker: typing %s hides the vision toggle" % label, not page.is_visible("#or-vision"))
+            page.click("button:has-text('Use this model')")
+            page.wait_for_selector("#or-presets .choice.sel[data-model='%s']" % model_id)
+            pm_typed = [c for c in o.calls if c.get("action") == "provider_model"][-1]
+            check("picker: %s typed under Other is sent with vision and is the only retired choice" % label,
+                  pm_typed.get("model") == model_id and pm_typed.get("text_only") is False
+                  and [cards.nth(i).get_attribute("data-model") for i in range(cards.count())] == [row[1] for row in OR_PICKER] + [model_id]
+                  and label in cards.nth(2).inner_text() and host in cards.nth(2).inner_text()
+                  and not page.is_visible("#f-or-model") and not page.is_visible("#or-vision"), str(pm_typed))
         page.click("#or-other")
         page.wait_for_selector("#f-or-model")
         page.fill("#f-or-model", "moonshotai/kimi-k3")
         page.click("button:has-text('Use this model')")
         page.wait_for_selector("text=Briglia now thinks with moonshotai/kimi-k3 on OpenRouter.")
+        check("picker: a custom model returns to Other", cards.count() == 2 and page.is_visible("#f-or-model"))
         shot(page, "64-openrouter")
         # A server on this computer, named.
         page.click("text=← Your AI lanes")

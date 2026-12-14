@@ -506,8 +506,7 @@ final class QuickSetupFlow {
                 }
             }
             io.write("Checking… ")
-            let r = await act(["action": "provider_key", "profile": "openrouter", "key": key,
-                               "model": MenuWorkflow.openRouterDefaultModel])
+            let r = await act(["action": "provider_key", "profile": "openrouter", "key": key])
             if r.ok {
                 io.say("✔ The key works.")
                 guard await ensureOpenRouterInUse() else { return false }

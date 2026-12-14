@@ -153,7 +153,8 @@ BREAKS = [
     ("B39 an older preset's key changed", "W62 the five older presets keep their keys, ids, labels and hosts", [(S + "OpenRouterPresets.swift",
         '        Preset(key: "luna", id: "openai/gpt-6-luna", label: "GPT-6 Luna",', '        Preset(key: "luna6", id: "openai/gpt-6-luna", label: "GPT-6 Luna",')], PIN),
     ("B40 a GPT-6.2 preset becomes the setup default", "W62 the setup default is still the first preset", [(S + "OpenRouterPresets.swift",
-        '    static let all: [Preset] = [\n', '    static let all: [Preset] = [\n        Preset(key: "sol62first", id: "openai/gpt-6.2-sol-first", label: "GPT-6.2 Sol", autoHost: "openai", autoHostName: "OpenAI"),\n')], PIN),
+        '    static let picker: [Preset] = [dsflash1214, dsflash1017]',
+        '    static let picker: [Preset] = [Preset(key: "sol62first", id: "openai/gpt-6.2-sol-first", label: "GPT-6.2 Sol", autoHost: "openai", autoHostName: "OpenAI"), dsflash1214, dsflash1017]')], PIN),
     # B41/B42: with service-tier metadata present the tier is read from the
     # metadata itself, so dropping an alias only shows on a listing WITHOUT
     # that field (the tag's last segment is then the only tier signal).
@@ -166,8 +167,8 @@ BREAKS = [
     ("B43 an upgrade pins the new presets on existing installs", "W62 openai/gpt-6.2-sol: the frozen upgrade rule gives no upgrade marker", [(S + "OpenRouterPinMap.swift",
         '        "deepseek/deepseek-v4.1-flash", "anthropic/claude-haiku-5.5", "openai/gpt-6-luna", "z-ai/glm-5.3-flash",',
         '        "deepseek/deepseek-v4.1-flash", "anthropic/claude-haiku-5.5", "openai/gpt-6-luna", "z-ai/glm-5.3-flash", "openai/gpt-6.2-sol",')], PIN),
-    ("B44 the Telegram picker drops a preset row", "W62 the OpenRouter menu: nine preset buttons in order + Other", [(S + "ConversationManager+ModelCommands.swift",
-        '        OpenRouterPresets.all.map { preset in', '        OpenRouterPresets.all.dropLast().map { preset in')], PIN),
+    ("B44 the Telegram picker drops a preset row", "W62 the OpenRouter menu: two preset buttons, saved Sol and Other in order", [(S + "ConversationManager+ModelCommands.swift",
+        '        OpenRouterPresets.choices(saved: OpenRouterPinMap.effectiveORModel(store)).map { preset in', '        OpenRouterPresets.choices(saved: OpenRouterPinMap.effectiveORModel(store)).dropLast().map { preset in')], PIN),
 ]
 
 

@@ -12,11 +12,8 @@ import Crypto
 /// ordinary handler, so a tap can never do anything typing couldn't — the
 /// idle guard, validation and profile receipts stay in one place.
 ///
-/// Button policy (owner): provider buttons for every configured profile;
-/// model buttons ONLY for the OpenCode Go catalog (`OpenCodeGo.choices`, so
-/// the buttons follow catalog edits automatically) and for the ChatGPT
-/// subscription (`ResponsesAdapter.subscriptionModelChoices`), each with a
-/// final "type a model name" button; every other provider stays text-only.
+/// Provider buttons cover configured profiles. OpenCode Go, ChatGPT and
+/// OpenRouter offer model buttons plus an option to type a model ID.
 /// Non-Telegram channels always receive the plain text.
 ///
 /// Context binding (Codex R1, 2026-09-07): a keyboard outlives the state it
@@ -240,7 +237,7 @@ enum TelegramCommandMenu {
         if let typed = encode(.modelTyped) {
             buttons.append([Button(label: "Other model… (type /model vendor/model-id)", data: typed)])
         }
-        lines.append("Or /model <vendor/model-id> for any OpenRouter model (a model listed above is handled as listed, its suggested host included; others get no automatic host). Takes effect from the next message.")
+        lines.append("Or /model <vendor/model-id> for any OpenRouter model. \(OpenRouterPresets.typedModelHelp) Takes effect from the next message.")
         return Menu(text: lines.joined(separator: "\n"), rows: buttons)
     }
 

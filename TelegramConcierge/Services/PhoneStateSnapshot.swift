@@ -176,7 +176,9 @@ enum PhoneStateSnapshot {
             let saved = ProviderProfiles.configuredModel(.chatgpt)
             list = entries(ResponsesAdapter.subscriptionPickerChoices(saved: saved).map { ($0.id, $0.label) })
         case "opencode": list = entries(OpenCodeGo.choices.map { ($0.id, $0.label) })
-        case "openrouter": list = entries(OpenRouterPresets.all.map { ($0.id, $0.label) })
+        case "openrouter":
+            let saved = ProviderProfiles.configuredModel(.openrouter)
+            list = entries(OpenRouterPresets.choices(saved: saved).map { ($0.id, $0.label) })
         case "server":
             let id = server ?? route.server
             let saved = id.flatMap { id in ProviderServers.list()?.first { $0.id == id } }

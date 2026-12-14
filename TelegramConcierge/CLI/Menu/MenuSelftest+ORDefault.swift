@@ -7,8 +7,8 @@ import Darwin
 
 /// Owner request 2026-10-15: new users are steered to OpenRouter (not the
 /// ChatGPT subscription); the setup says the default model is DeepSeek V4.1
-/// Flash hosted on Together, and a NEW OpenRouter setup is pinned to
-/// `together` after the `/orprovider` host-list check. Existing installs,
+/// Flash 1214 hosted on Cloudflare, and a NEW OpenRouter setup is pinned to
+/// `cloudflare` after the `/orprovider` host-list check. Existing installs,
 /// their provider, model and any stored pin are never changed blindly.
 /// Round 2 (Codex 2026-10-15): every OpenRouter save goes through ONE
 /// model/pin rule (`OpenRouterProviderPin.reconcile`) committed in the same
@@ -35,7 +35,7 @@ extension MenuSelftestContext {
     }
 
     func openRouterDefault() async {
-        let haiku = "anthropic/claude-haiku-5.5", luna = "openai/gpt-6-luna", glm = "z-ai/glm-5.3-flash", ds1017 = "deepseek/deepseek-v4.1-flash-1017"
+        let haiku = "anthropic/claude-haiku-5.5", luna = "openai/gpt-6-luna", ds1214 = "deepseek/deepseek-v4.1-flash-1214", ds1017 = "deepseek/deepseek-v4.1-flash-1017"
         let plain = "deepseek/deepseek-v4.1-flash"
         // 1. Fresh install: OpenRouter recommended; the picker lists the presets in order with their host state.
         do {
@@ -44,18 +44,21 @@ extension MenuSelftestContext {
             let rows = presetRows(wf)
             check("or-picker: a fresh install recommends OpenRouter and names the default model and host",
                   ai(wf)["lane"] as? String == "openrouter" && ai(wf)["recommended_lane"] as? String == "openrouter"
-                  && ai(wf)["openrouter_default"] as? String == ds1017
-                  && ai(wf)["openrouter_default_label"] as? String == "DeepSeek V4.1 Flash 1017"
-                  && ai(wf)["openrouter_default_host"] as? String == "Together"
+                  && ai(wf)["openrouter_default"] as? String == ds1214
+                  && ai(wf)["openrouter_default_label"] as? String == "DeepSeek V4.1 Flash 1214"
+                  && ai(wf)["openrouter_default_host"] as? String == "Cloudflare"
                   && (ai(wf)["openrouter_pin"] as? [String]) == [])
-            check("or-picker: nine presets in the owner's order (GPT-6.2 Sol and Astra after GPT-6 Luna since 0.2.71, GPT-6.3 Astra and GPT-6.1 Terra after them since 0.2.80), each saying whether/which host is pinned automatically",
-                  rows.map { $0["id"] as? String ?? "" } == [MenuWorkflow.openRouterDefaultModel, plain, haiku, luna, "openai/gpt-6.2-sol", "openai/gpt-6.2-astra",
-                                                              "openai/gpt-6.3-astra", "openai/gpt-6.1-terra", glm]
-                  && MenuWorkflow.openRouterDefaultModel == ds1017
-                  && rows.map { $0["label"] as? String ?? "" }[4...7] == ["GPT-6.2 Sol", "GPT-6.2 Astra", "GPT-6.3 Astra", "GPT-6.1 Terra"]
-                  && rows.map { $0["host_state"] as? String ?? "" } == Array(repeating: "auto_will_pin", count: 9)
-                  && rows.map { ($0["hosts"] as? [String]) ?? [] } == [["Together"], ["Together"], ["Google Vertex"], ["OpenAI"], ["OpenAI"], ["OpenAI"],
-                                                                          ["OpenAI"], ["OpenAI"], ["Together"]], "\(rows)")
+            check("or-picker: only 1214 and 1017 in order, with their own hosts",
+                  rows.compactMap { $0["id"] as? String } == [ds1214, ds1017]
+                  && rows.compactMap { $0["label"] as? String } == ["DeepSeek V4.1 Flash 1214", "DeepSeek V4.1 Flash 1017"]
+                  && rows.compactMap { $0["host_state"] as? String } == ["auto_will_pin", "auto_will_pin"]
+                  && rows.compactMap { $0["hosts"] as? [String] } == [["Cloudflare"], ["Together"]], "\(rows)")
+            let known = ai(wf)["openrouter_known"] as? [[String: Any]] ?? []
+            check("or-picker: the browser recognizes every preset by ID, label, vision and host",
+                  known.count == OpenRouterPresets.known.count && zip(known, OpenRouterPresets.known).allSatisfy { row, preset in
+                      row["id"] as? String == preset.id && row["label"] as? String == preset.label
+                          && row["vision"] as? Bool == true && row["auto_host"] as? String == preset.autoHostName
+                  }, "\(known)")
 
             // 2. First setup → the default preset's host, with the host list and the page's basis.
             let r = await act(wf, ["action": "provider_key", "profile": "openrouter", "key": w.good["openrouter"]!])
@@ -64,9 +67,9 @@ extension MenuSelftestContext {
                   ok(r) && sec["model"] as? String == MenuWorkflow.openRouterDefaultModel && sec["preset_host_pin"] as? Bool == true
                   && (sec["expected_basis"] as? [String: Any])?["map"] as? String == "absent"
                   && (sec["host_listing"] as? [String: Any])?["model"] as? String == MenuWorkflow.openRouterDefaultModel
-                  && orEntry(w, MenuWorkflow.openRouterDefaultModel) == .init(hosts: ["together"], by: .preset, at: orEntry(w, MenuWorkflow.openRouterDefaultModel)?.at ?? "")
-                  && (ai(wf)["openrouter_pin"] as? [String]) == ["together"], "\(sec) \(w.snap.orStore)")
-            check("or-picker: the confirmation says where it runs", msg(r).contains("on Together") && msg(r).contains("pinned automatically"))
+                  && orEntry(w, MenuWorkflow.openRouterDefaultModel) == .init(hosts: ["cloudflare"], by: .preset, at: orEntry(w, MenuWorkflow.openRouterDefaultModel)?.at ?? "")
+                  && (ai(wf)["openrouter_pin"] as? [String]) == ["cloudflare"], "\(sec) \(w.snap.orStore)")
+            check("or-picker: the confirmation says where it runs", msg(r).contains("on Cloudflare") && msg(r).contains("pinned automatically"))
             let orEfforts = (((ai(wf)["providers"] as? [String: Any])?["openrouter"] as? [String: Any])?["efforts"] as? [String]) ?? []
             check("or-picker D11: the menu offers max on OpenRouter", orEfforts == ["low", "medium", "high", "max"], "\(orEfforts)")
 
@@ -77,15 +80,15 @@ extension MenuSelftestContext {
                   ok(r2) && orEntry(w, haiku)?.hosts == ["google-vertex"] && orEntry(w, haiku)?.by == .preset
                   && lastOpenRouterSection(w)["text_only"] as? Bool == false && msg(r2).contains("Google Vertex"), msg(r2))
 
-            // 4. Per-model memory: Haiku → automatic (toggle), switch to DeepSeek (Together kept), back → still automatic.
+            // 4. Per-model memory: Haiku → automatic (toggle), switch to DeepSeek (Cloudflare kept), back → still automatic.
             r2 = await act(wf, ["action": "provider_host", "model": haiku, "choice": "automatic"])
             check("or-picker: the menu toggle records 'let OpenRouter choose' for Haiku",
                   ok(r2) && orEntry(w, haiku)?.hosts == [] && orEntry(w, haiku)?.by == .user
                   && (w.orPinRequests.last?["expected_basis"] as? [String: Any]) != nil, msg(r2))
             w.orHostAsks = []
             r2 = await act(wf, ["action": "provider_model", "profile": "openrouter", "model": MenuWorkflow.openRouterDefaultModel])
-            check("or-picker: back on DeepSeek V4.1 Flash its own host (Together) is restored",
-                  ok(r2) && (ai(wf)["openrouter_pin"] as? [String]) == ["together"], "\(w.snap.orStore)")
+            check("or-picker: back on DeepSeek V4.1 Flash its own host (Cloudflare) is restored",
+                  ok(r2) && (ai(wf)["openrouter_pin"] as? [String]) == ["cloudflare"], "\(w.snap.orStore)")
             w.orHostAsks = []
             r2 = await act(wf, ["action": "provider_model", "profile": "openrouter", "model": haiku])
             check("or-picker: A→B→A — Haiku comes back with its remembered automatic choice, no host list read, no preset override",
@@ -122,16 +125,16 @@ extension MenuSelftestContext {
         }
 
         // 8. A preset whose host can't be confirmed: automatic, SAID (EN + IT); unreadable list too.
-        for (label, configure) in [("Together no longer serves the model", { (w: MenuFakeWorld) in w.orHosts[MenuWorkflow.openRouterDefaultModel] = ["novita/fp8"] }),
+        for (label, configure) in [("Cloudflare no longer serves the model", { (w: MenuFakeWorld) in w.orHosts[MenuWorkflow.openRouterDefaultModel] = ["novita/fp8"] }),
                                    ("the host list can't be read", { (w: MenuFakeWorld) in w.orHostsFail = true })] {
             let w = world()
             configure(w)
             let wf = await make(w)
             let r = await act(wf, ["action": "provider_key", "profile": "openrouter", "key": w.good["openrouter"]!])
-            check("or-picker: no pin when \(label), the confirmation says Together couldn't be selected, retry offered",
+            check("or-picker: no pin when \(label), the confirmation says Cloudflare couldn't be selected, retry offered",
                   ok(r) && ai(wf)["active"] as? String == "openrouter" && w.snap.openRouterPin.isEmpty
                   && orEntry(w, MenuWorkflow.openRouterDefaultModel) == nil
-                  && msg(r).contains("Together couldn\u{2019}t be selected") && msg(r).contains("OpenRouter chooses the host"), msg(r))
+                  && msg(r).contains("Cloudflare couldn\u{2019}t be selected") && msg(r).contains("OpenRouter chooses the host"), msg(r))
         }
         do {
             let w = world()
@@ -139,8 +142,8 @@ extension MenuSelftestContext {
             let wf = await make(w)
             await act(wf, ["action": "lang", "lang": "it"])
             let r = await act(wf, ["action": "provider_key", "profile": "openrouter", "key": w.good["openrouter"]!])
-            check("or-picker: the Italian confirmation says Together couldn't be chosen",
-                  ok(r) && msg(r).contains("Non è stato possibile scegliere Together") && msg(r).contains("lo sceglie OpenRouter"))
+            check("or-picker: the Italian confirmation says Cloudflare couldn't be chosen",
+                  ok(r) && msg(r).contains("Non è stato possibile scegliere Cloudflare") && msg(r).contains("lo sceglie OpenRouter"))
         }
 
         // 9. Stale basis: another writer decides the destination's host while the page reads the list → refused, nothing written.
@@ -200,17 +203,28 @@ extension MenuSelftestContext {
         }
         do {
             let w = world()
-            orLane(w)
+            orLane(w, model: plain)
             w.snap.providers["opencode"] = MenuSnapshot.Provider(configured: true, model: OpenCodeGo.defaultModel, effort: "high", keyMasked: "oc…cdef")
             w.snap.activeProfile = "opencode"
             w.snap.openAIMasked = "sk-…ghij"
             w.syncOR()
             var store = w.snap.orStore
-            _ = try? OpenRouterProviderPin.applyHostChoice(&store, model: MenuWorkflow.openRouterDefaultModel, choice: .pin(["together"]), listing: nil,
+            _ = try? OpenRouterProviderPin.applyHostChoice(&store, model: plain, choice: .pin(["together"]), listing: nil,
                                                            expected: OpenRouterPinMap.RoutingBasis.of(store), now: Date())
             w.snap.orStore = store
             let wf = await make(w)
+            func showsSavedChoice() -> Bool {
+                let rows = presetRows(wf)
+                return rows.compactMap { $0["id"] as? String } == [ds1214, ds1017, plain]
+                    && rows.last?["label"] as? String == "DeepSeek V4.1 Flash"
+                    && rows.last?["hosts"] as? [String] == ["Together"] && rows.last?["host_state"] as? String == "user_host"
+                    && (ai(wf)["openrouter_current_host"] as? [String: Any])?["model"] as? String == plain
+            }
+            check("or-picker: the saved retired model and its host are shown while OpenCode is active",
+                  ai(wf)["active"] as? String == "opencode" && showsSavedChoice())
             let r = await act(wf, ["action": "provider_use", "profile": "openrouter"])
+            check("or-picker: returning to OpenRouter keeps the selected retired model and host",
+                  ai(wf)["active"] as? String == "openrouter" && showsSavedChoice())
             let sec = lastOpenRouterSection(w)
             check("or-picker: switching to the saved OpenRouter lane hands setup-api an explicit skip, the model's host kept",
                   ok(r) && (sec["host_listing"] as? [String: Any])?["skip"] as? Bool == true && w.snap.openRouterPin == ["together"] && w.orHostAsks.isEmpty, "\(sec)")
@@ -226,11 +240,14 @@ extension MenuSelftestContext {
             let before = w.snap.orStore
             let wf = await make(w)
             let opened = w.applied.isEmpty && w.orHostAsks.isEmpty && w.snap.orStore == before
-            let r = await act(wf, ["action": "provider_key", "profile": "openrouter", "key": w.good["openrouter"]! + "-alt"])
+            // Even a client resending the setup default on key replacement
+            // must keep the profile's model.
+            let r = await act(wf, ["action": "provider_key", "profile": "openrouter", "key": w.good["openrouter"]! + "-alt", "model": ds1214])
             let sec = lastOpenRouterSection(w)
             check("or-default 0.2.65: an existing install on the undated V4.1 Flash keeps model and Together pin (menu opened, key replaced)",
                   opened && ok(r) && sec["model"] as? String == plain && w.snap.providers["openrouter"]?.model == plain
-                  && orEntry(w, plain)?.hosts == ["together"] && orEntry(w, ds1017) == nil && (ai(wf)["openrouter_pin"] as? [String]) == ["together"], "\(sec) \(w.snap.orStore)")
+                  && orEntry(w, plain)?.hosts == ["together"] && orEntry(w, ds1017) == nil && orEntry(w, ds1214) == nil
+                  && (ai(wf)["openrouter_pin"] as? [String]) == ["together"], "\(sec) \(w.snap.orStore)")
         }
         // Existing installs on other providers are untouched.
         do {
@@ -247,7 +264,33 @@ extension MenuSelftestContext {
         // __quicksetup-selftest section 19.)
 
         // 9. The real setup-api path (isolated XDG roots set by the battery).
+        await typedOpenRouterPresets()
         await setupAPIPinChecks()
+    }
+
+    private func typedOpenRouterPresets() async {
+        let w = world()
+        orLane(w)
+        let wf = await make(w)
+        let picker = OpenRouterPresets.picker
+        for preset in OpenRouterPresets.known where !picker.contains(preset) {
+            guard let slug = preset.autoHost, let name = preset.autoHostName else {
+                check("or-picker: missing suggested host for \(preset.id)", false)
+                continue
+            }
+            w.orHosts[preset.id] = [slug]
+            let reply = await act(wf, ["action": "provider_model", "profile": "openrouter", "model": preset.id, "text_only": true])
+            let rows = presetRows(wf)
+            let entry = orEntry(w, preset.id)
+            check("or-picker: typing \(preset.id) keeps vision and pins \(name)",
+                  ok(reply) && lastOpenRouterSection(w)["text_only"] as? Bool == false
+                  && entry?.by == .preset && entry?.hosts == [slug], msg(reply))
+            check("or-picker: only the saved retired choice is appended with its host",
+                  rows.compactMap { $0["id"] as? String } == picker.map(\.id) + [preset.id]
+                  && rows.last?["label"] as? String == preset.label && rows.last?["host_state"] as? String == "auto_pinned"
+                  && rows.last?["hosts"] as? [String] == [name], "\(rows)")
+        }
+        await wf.shutdown()
     }
 
     // MARK: setup-api, real store
@@ -271,13 +314,13 @@ extension MenuSelftestContext {
         }
         func basis() -> [String: Any] { SetupAPICore.basisJSON(OpenRouterPinMap.RoutingBasis.of(KeychainHelper.loadSnapshot())) }
         func entry(_ m: String) -> OpenRouterPinMap.Entry? { OpenRouterPinMap.state(KeychainHelper.loadSnapshot()).map?.models[m] }
-        let served: [String: Any] = ["model": model, "endpoints": [["tag": "novita/fp8", "service_tier": NSNull()], ["tag": "together", "service_tier": NSNull()]]]
+        let served: [String: Any] = ["model": model, "endpoints": [["tag": "novita/fp8", "service_tier": NSNull()], ["tag": "cloudflare", "service_tier": NSNull()]]]
 
         // New setup through setup-api (UT app payload: legacy default_host_pin).
         resetOpenRouter()
         var res = await SetupAPICore.apply(provider(model, extra: ["default_host_pin": true, "host_listing": served, "listing_basis": basis()]))
-        check("or-picker api: the UT/Quick Setup payload (default_host_pin) pins Together on a new setup, legacy token kept",
-              res["ok"] as? Bool == true && OpenRouterProviderPin.pinnedSlugs() == ["together"] && hostPin(res)["result"] as? String == "pinned_default"
+        check("or-picker api: the UT/Quick Setup payload (default_host_pin) pins Cloudflare on a new setup, legacy token kept",
+              res["ok"] as? Bool == true && OpenRouterProviderPin.pinnedSlugs() == ["cloudflare"] && hostPin(res)["result"] as? String == "pinned_default"
               && entry(model)?.by == .preset && KeychainHelper.load(key: KeychainHelper.openRouterModelKey) == model, "\(res)")
         resetOpenRouter()
         res = await SetupAPICore.apply(provider(model, extra: ["preset_host_pin": true, "host_listing": ["model": model, "error": "OpenRouter answered HTTP 503"]]))
@@ -289,20 +332,30 @@ extension MenuSelftestContext {
         res = await SetupAPICore.apply(provider(model, extra: ["preset_host_pin": "true"]))
         check("or-picker api: a non-boolean preset_host_pin is refused", code(res) == "invalid_value")
 
+        let ds1017 = "deepseek/deepseek-v4.1-flash-1017"
+        for (tag, result) in [("together", "pinned_preset"), ("novita", "preset_skipped")] {
+            resetOpenRouter()
+            let listing: [String: Any] = ["model": ds1017, "endpoints": [["tag": tag]]]
+            res = await SetupAPICore.apply(provider(ds1017, extra: ["preset_host_pin": true, "host_listing": listing, "listing_basis": basis()]))
+            check("or-picker api: 1017 reports \(result) with \(tag) listed",
+                  res["ok"] as? Bool == true && hostPin(res)["result"] as? String == result
+                  && hostPin(res)["host_name"] as? String == "Together", "\(res)")
+        }
+
         // Per-model memory through setup-api, with the host list read by setup-api itself (seam).
         resetOpenRouter()
         var asked: [String] = []
         OpenRouterProviderPin.fetchOverride = { m, _ in
             asked.append(m)
-            let tags: [[String: Any]] = m == model ? [["tag": "novita/fp8"], ["tag": "together"]]
+            let tags: [[String: Any]] = m == model ? [["tag": "novita/fp8"], ["tag": "cloudflare"]]
                 : m == haiku ? [["tag": "google-vertex/global", "service_tier": NSNull()], ["tag": "anthropic"]] : [["tag": "novita/fp8"]]
             return try JSONSerialization.data(withJSONObject: ["data": ["endpoints": tags.map { $0.merging(["provider_name": $0["tag"]!]) { a, _ in a } }]])
         }
         defer { OpenRouterProviderPin.fetchOverride = nil }
         res = await SetupAPICore.apply(provider(model, extra: ["preset_host_pin": true]))
         res = await SetupAPICore.apply(provider(haiku, key: nil, extra: ["preset_host_pin": true]))
-        check("or-picker api: a model change to a preset with no decision pins its own host (Vertex), the first model keeps Together",
-              res["ok"] as? Bool == true && entry(haiku)?.hosts == ["google-vertex"] && entry(model)?.hosts == ["together"], "\(res)")
+        check("or-picker api: a model change to a preset with no decision pins its own host (Vertex), the first model keeps Cloudflare",
+              res["ok"] as? Bool == true && entry(haiku)?.hosts == ["google-vertex"] && entry(model)?.hosts == ["cloudflare"], "\(res)")
         res = await SetupAPICore.apply(["openrouter_pin": ["model": haiku, "choice": "automatic", "expected_basis": basis()]])
         check("or-picker api: openrouter_pin automatic records the explicit choice for that model",
               res["ok"] as? Bool == true && entry(haiku)?.hosts == [] && entry(haiku)?.by == .user && res["openrouter_pin_written"] as? Bool == true)
@@ -354,7 +407,7 @@ extension MenuSelftestContext {
                                                      "host_listing": served, "listing_basis": basis()]])
         check("or-picker api: first setup with activate omitted activates OpenRouter in the same write as the model and the pin",
               res["ok"] as? Bool == true && ProviderProfiles.activeProfile() == .openrouter
-              && KeychainHelper.load(key: KeychainHelper.llmProviderKey) == LLMProvider.openRouter.rawValue && OpenRouterProviderPin.pinnedSlugs() == ["together"], "\(res)")
+              && KeychainHelper.load(key: KeychainHelper.llmProviderKey) == LLMProvider.openRouter.rawValue && OpenRouterProviderPin.pinnedSlugs() == ["cloudflare"], "\(res)")
         res = await SetupAPICore.apply(["provider": ["profile": "opencode", "api_key": "oc", "model": OpenCodeGo.defaultModel, "preset_host_pin": true, "activate": false]])
         check("or-picker api: preset_host_pin on another profile is refused", res["ok"] as? Bool != true)
         resetOpenRouter()

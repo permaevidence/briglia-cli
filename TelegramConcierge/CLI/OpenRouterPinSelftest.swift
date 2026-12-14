@@ -1,4 +1,5 @@
 import ArgumentParser
+import BrigliaLink
 import Foundation
 #if canImport(Glibc)
 import Glibc
@@ -94,6 +95,7 @@ final class ORPinSuite {
     let quiet: Bool
     init(quiet: Bool = false) { self.quiet = quiet }
 
+    let ds1214 = "deepseek/deepseek-v4.1-flash-1214"
     let dflt = "deepseek/deepseek-v4.1-flash", ds1017 = "deepseek/deepseek-v4.1-flash-1017"
     let haiku = "anthropic/claude-haiku-5.5", luna = "openai/gpt-6-luna", glm = "z-ai/glm-5.3-flash"
     let gemini = "google/gemini-3-flash-preview"
@@ -169,6 +171,8 @@ final class ORPinSuite {
         await reviewRound2()
         setupDefault0265()
         gpt62Presets()
+        // The extra provider hops and phone reads need only the positive run.
+        if !quiet { await picker0283() }
         reset()
     }
 
@@ -176,13 +180,12 @@ final class ORPinSuite {
 
     func setupDefault0265() {
         let together = listing(ds1017, ["together", "inference-net/fp8"])
-        check("Z the setup default is the 1017 snapshot, first preset, auto-pinning Together; key 'default' stays the undated model",
-              ProviderProfiles.openRouterSetupDefaultModel == ds1017 && OpenRouterPresets.all.first?.id == ds1017
-              && OpenRouterPresets.all.first?.autoHost == "together" && OpenRouterPresets.preset(forKey: "default")?.id == dflt
-              && OpenRouterPresets.preset(forModel: dflt)?.autoHost == "together" && MenuWorkflow.openRouterDefaultLabel == "DeepSeek V4.1 Flash 1017")
-        // Fresh store: a first setup on the default model pins Together for 1017.
+        check("Z the two older DeepSeek snapshots keep their keys and Together host",
+              OpenRouterPresets.preset(forKey: "dsflash1017")?.id == ds1017 && OpenRouterPresets.preset(forModel: ds1017)?.autoHost == "together"
+              && OpenRouterPresets.preset(forKey: "default")?.id == dflt && OpenRouterPresets.preset(forModel: dflt)?.autoHost == "together")
+        // A first setup can still choose 1017 explicitly.
         reset([:])
-        let fresh = Result { try Pin.saveOpenRouterProfile(apiKey: "sk-or", model: ProviderProfiles.openRouterSetupDefaultModel, effort: "high", textOnly: false,
+        let fresh = Result { try Pin.saveOpenRouterProfile(apiKey: "sk-or", model: ds1017, effort: "high", textOnly: false,
                                                            listing: together, presetHostPin: true, activate: true, listingBasis: basis(), now: now) }
         check("Z a fresh setup saves the 1017 snapshot pinned to Together",
               (try? fresh.get())?.outcome == .pinnedPreset(model: ds1017, slug: "together")
@@ -605,12 +608,104 @@ final class ORPinSuite {
         check("L unknown keys, extra components and encodings of unknown keys are refused",
               TelegramCommandMenu.decode("bm1:r:nope") == nil && TelegramCommandMenu.decode("bm1:r:haiku55:x") == nil
               && TelegramCommandMenu.encode(.openRouterPreset(key: "nope")) == nil)
-        let rows = ConversationManager.openRouterRows(store: orStore(model: dflt))
-        let menu = TelegramCommandMenu.modelMenu(catalog: .openrouter(rows), profile: "openrouter", current: dflt)
-        check("L the OpenRouter menu: nine preset buttons in order + Other, each naming its host behaviour (five until 0.2.70, seven until 0.2.79)",
-              menu.rows.count == 10 && menu.rows.prefix(9).map { $0[0].data } == OpenRouterPresets.all.map { "bm1:r:\($0.key)" }
-              && menu.rows[9][0].data == "bm1:m:?" && menu.rows[0][0].label.contains("Together") && menu.rows[1][0].label.contains("chosen by OpenRouter")
+        let rows = ConversationManager.openRouterRows(store: orStore(model: ds1017))
+        let menu = TelegramCommandMenu.modelMenu(catalog: .openrouter(rows), profile: "openrouter", current: ds1017)
+        check("L the OpenRouter menu: 1214, 1017 and Other, each preset naming its host behaviour",
+              menu.rows.map { $0.map(\.data) } == [["bm1:r:dsflash1214"], ["bm1:r:dsflash1017"], ["bm1:m:?"]]
+              && menu.rows[0][0].label.contains("Cloudflare") && menu.rows[1][0].label.hasPrefix("✓ DeepSeek V4.1 Flash 1017")
+              && menu.rows[1][0].label.contains("chosen by OpenRouter") && menu.text.contains("older presets")
               && menu.rows.allSatisfy { $0[0].data.utf8.count <= 64 }, "\(menu.rows.map { $0[0].label })")
+    }
+
+    // MARK: 0.2.83 picker, saved models and new setup
+
+    func picker0283() async {
+        let picker = OpenRouterPresets.picker
+        let first = OpenRouterPresets.Preset(key: "dsflash1214", id: ds1214, label: "DeepSeek V4.1 Flash 1214",
+                                             autoHost: "cloudflare", autoHostName: "Cloudflare")
+        check("P83 setup uses the first picker entry and its host",
+              picker.first == first && ProviderProfiles.openRouterSetupDefaultModel == ds1214
+              && Pin.setupDefaultHost == "cloudflare" && Pin.setupDefaultHostName == "Cloudflare"
+              && MenuWorkflow.openRouterDefaultLabel == first.label)
+        let wizard = SetupWizard.openRouterSelection(store: [:])
+        let legacy = SetupWizard.openRouterSelection(store: orStore())
+        check("P83 the wizard offers only 1214 and 1017, defaulting to 1214 on first setup and Gemini for key-only",
+              wizard.presets.map(\.id) == [ds1214, ds1017] && wizard.choice == "1" && wizard.current == nil
+              && legacy.choice == "3" && legacy.other == gemini && legacy.current == gemini)
+        func phoneChoices(_ expected: [OpenRouterPresets.Preset]) -> Bool {
+            let models = PhoneStateSnapshot.models(provider: "openrouter", server: nil)
+            let rows = models.member("list")?.arrayValue ?? []
+            return rows.compactMap { $0.member("id")?.stringValue } == expected.map(\.id)
+                && rows.compactMap { $0.member("label")?.stringValue } == expected.map(\.label)
+                && models.member("other_allowed") == .bool(true)
+        }
+        reset()
+        check("P83 first setup and custom IDs do not append a preset",
+              OpenRouterPresets.choices(saved: nil) == picker && OpenRouterPresets.choices(saved: "x/custom") == picker && phoneChoices(picker))
+        for (index, preset) in picker.enumerated() {
+            reset(orStore(model: preset.id))
+            let selection = SetupWizard.openRouterSelection(store: snap())
+            check("P83 \(preset.id) is selected once in the picker and wizard",
+                  OpenRouterPresets.choices(saved: preset.id) == picker && phoneChoices(picker)
+                  && selection.choice == String(index + 1) && selection.other == nil)
+        }
+
+        for preset in OpenRouterPresets.known {
+            let callback = "bm1:r:\(preset.key)"
+            let action = TelegramCommandMenu.Action.openRouterPreset(key: preset.key)
+            check("P83 \(callback) still runs /model \(preset.id)",
+                  TelegramCommandMenu.decode(callback) == action && TelegramCommandMenu.encode(action) == callback
+                  && TelegramCommandMenu.commandText(for: action) == "/model \(preset.id)")
+            guard !picker.contains(preset) else { continue }
+            let id = preset.id
+            reset(orStore(model: id, extra: [ProviderProfiles.opencodeApiKeyKey: "test-oc", ProviderProfiles.opencodeModelKey: OpenCodeGo.defaultModel]))
+            _ = host(id, .pin(["saved-host"]))
+            let before = snap()
+            PM.ensureMigrated()
+            let selection = SetupWizard.openRouterSelection(store: before)
+            check("P83 the wizard keeps \(id) under Other and recognizes it when typed",
+                  selection.presets == picker && selection.other == id && selection.choice == "3"
+                  && SetupWizard.typedIsPreset(id) && OpenRouterPresets.isCatalogModel(id))
+            let rows = ConversationManager.openRouterRows(store: before)
+            let menu = TelegramCommandMenu.openRouterModelMenu(rows: rows, current: id)
+            let expected = picker + [preset]
+            check("P83 \(id) is the only appended choice, selected with its own host",
+                  OpenRouterPresets.choices(saved: id) == expected && rows.map(\.id) == expected.map(\.id)
+                  && menu.rows[2].first?.label.hasPrefix("✓ \(preset.label)") == true
+                  && rows.last?.hostClause.contains("saved-host") == true && phoneChoices(expected))
+            try? ProviderProfiles.activate(.opencode)
+            let away = ProviderProfiles.activeProfile() == .opencode && phoneChoices(expected)
+            try? ProviderProfiles.activate(.openrouter)
+            let hosts = PhoneStateSnapshot.hosts()
+            check("P83 the phone keeps \(id) across provider switches",
+                  away && phoneChoices(expected) && PhoneRoute.current().model == id
+                  && hosts.member("state")?.stringValue == "user_host" && hosts.member("hosts")?.arrayValue == [.string("saved-host")])
+            let context = await OpenRouterService().executionContext(modelOverride: nil, providerOverride: nil, reasoningEffortOverride: nil,
+                                                                    textOnlyOverride: nil, lane: .main)
+            check("P83 \(id) still sends its own request and user pin",
+                  context.provider == .openRouter && context.model == id && context.providerPreferences?.only == ["saved-host"]
+                  && context.providerPreferences?.allow_fallbacks == false && snap()[PM.storageKey] == before[PM.storageKey])
+        }
+
+        reset(orStore(model: ds1017))
+        let picked = modelChange(ds1214, listing(ds1214, ["parasail", "cloudflare"]))
+        check("P83 a first pick pins Cloudflare when listed",
+              (try? picked.get()) == .pinnedPreset(model: ds1214, slug: "cloudflare")
+              && PM.effectivePin(snap(), model: ds1214) == ["cloudflare"])
+        reset(orStore(model: ds1017))
+        let skipped = modelChange(ds1214, listing(ds1214, ["parasail"]))
+        check("P83 a first pick without Cloudflare saves 1214 unpinned",
+              (try? skipped.get()) != nil && PM.effectiveORModel(snap()) == ds1214 && entry(ds1214) == nil
+              && PM.effectivePin(snap(), model: ds1214) == nil)
+        reset(orStore(model: ds1214))
+        PM.ensureMigrated()
+        check("P83 upgrading with a previously custom 1214 creates no pending pin",
+              !PM.d10UpgradeModels.contains(ds1214) && map()?.upgrade == nil && map()?.models.isEmpty == true
+              && PM.effectivePin(snap(), model: ds1214) == nil)
+        let existing = snap()
+        PM.ensureMigrated()
+        check("P83 a saved 1214 without a host decision stays unpinned with an existing map",
+              snap() == existing && PM.effectivePin(snap(), model: ds1214) == nil)
     }
 
     // MARK: O/P. BYOK accounting and native replay
@@ -693,8 +788,8 @@ final class ORPinSuite {
               [pinA, toB, pinB, backA, off, remembered].joined(separator: " | "))
         let listingMenu = await say("/model")
         check("MF terminal /model on OpenRouter lists the presets with their host behaviour",
-              listingMenu.contains("anthropic/claude-haiku-5.5") && listingMenu.contains("Google Vertex")
-              && listingMenu.contains("deepseek/deepseek-v4.1-flash-1017") && listingMenu.contains("Together"), listingMenu)
+              listingMenu.contains(ds1214) && listingMenu.contains("Cloudflare") && !listingMenu.contains(haiku)
+              && listingMenu.contains(ds1017) && listingMenu.contains("Together") && listingMenu.contains("older presets"), listingMenu)
     }
 
     // MARK: D11. max effort on OpenRouter

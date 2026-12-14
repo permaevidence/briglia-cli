@@ -46,7 +46,7 @@ Briglia is a personal assistant and coding agent with full access to the compute
 
 It acts **without approval prompts**. That's why we recommend installing it on a separate machine, or in a virtual machine, rather than on the computer you use every day. Give it only the keys you're comfortable giving, and read the [terms](https://briglia.dev/terms) before you install.
 
-- **Your model:** OpenRouter (recommended: DeepSeek V4.1 Flash on Together), ChatGPT subscription, OpenCode Go, any OpenAI-compatible endpoint, or a local server. Switch with `/provider`.
+- **Your model:** OpenRouter (recommended: DeepSeek V4.1 Flash 1214 on Cloudflare), ChatGPT subscription, OpenCode Go, any OpenAI-compatible endpoint, or a local server. Switch with `/provider`.
 - **Your data:** everything lives in your home directory as plain files. `/deleteuserdata` removes it all. No telemetry, no accounts with us.
 - **Your line in:** only your paired Telegram chat, your terminal or the phone app can talk to it.
 

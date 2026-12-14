@@ -38,11 +38,18 @@ struct Setup: AsyncParsableCommand {
 /// where it stopped instead of starting over.
 @MainActor
 struct SetupWizard {
-    /// (0.2.80) A model id typed under "Other model…" that Briglia lists as
-    /// a preset (any of them, the older ones included) is handled as that
-    /// preset: no vision question, its suggested host requested under the
-    /// host rules. Anything else is a custom model.
-    nonisolated static func typedIsPreset(_ typed: String) -> Bool { OpenRouterPresets.preset(forModel: typed) != nil }
+    /// Other accepts retired presets too, with their vision and host rules.
+    nonisolated static func typedIsPreset(_ typed: String) -> Bool { OpenRouterPresets.isCatalogModel(typed) }
+
+    /// Keep a saved model outside the picker as the default ID under Other.
+    static func openRouterSelection(store: [String: String]) -> (presets: [OpenRouterPresets.Preset], current: String?, choice: String, other: String?) {
+        let presets = OpenRouterPresets.picker
+        guard let current = OpenRouterPinMap.effectiveORModel(store) else { return (presets, nil, "1", nil) }
+        if let index = presets.firstIndex(where: { $0.id == current }) {
+            return (presets, current, String(index + 1), nil)
+        }
+        return (presets, current, String(presets.count + 1), current)
+    }
 
     // Setup state lives in the same file-backed store as the values it gates
     // (secrets.json, XDG-aware), not UserDefaults: macOS UserDefaults ignores
@@ -316,7 +323,7 @@ struct SetupWizard {
             Briglia's main brain. You can configure SEVERAL providers and hop
             between them anytime with the /provider command. Recommended:
             OpenRouter — pay as you go, one key for everything; it starts on
-            DeepSeek V4.1 Flash 1017, hosted on Together.
+            \(MenuWorkflow.openRouterDefaultLabel), hosted on \(OpenRouterProviderPin.setupDefaultHostName).
             """)
             // OpenRouter first (1, the Enter default), ChatGPT second, then the
             // rest in their usual order (owner decision 2026-10-30).
@@ -438,36 +445,28 @@ struct SetupWizard {
         OpenRouter routes to any model on openrouter.ai, billed per token.
         Create a key at https://openrouter.ai/keys
         """)
-        let currentModel = KeychainHelper.load(key: KeychainHelper.openRouterModelKey)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        // The OpenRouter picker (owner request 2026-10-18): the presets in
-        // order, each saying whether a host is pinned automatically, plus
-        // "type any model id". The host is decided by the one per-model rule
-        // (OpenRouterPinMap.decide) inside the same locked write.
         let snapshot = KeychainHelper.loadSnapshot()
-        let presets = OpenRouterPresets.all
+        let selection = Self.openRouterSelection(store: snapshot)
+        let presets = selection.presets
         print("  Model:")
         for (index, preset) in presets.enumerated() {
             let status = OpenRouterPresets.hostStatus(model: preset.id, store: snapshot)
-            let current = preset.id == currentModel ? "  ← current" : ""
+            let current = preset.id == selection.current ? "  ← current" : ""
             print("   \(index + 1). \(preset.label)\(index == 0 ? " (default)" : "") — \(preset.id)\(current)\n      \(OpenRouterPresets.hostClause(status))")
         }
-        print("   \(presets.count + 1). Other model… (type any OpenRouter model id, e.g. moonshotai/kimi-k3; a model listed above is handled as listed, its suggested host included; others get no automatic host)")
-        let currentIndex = presets.firstIndex { $0.id == currentModel }.map { $0 + 1 }
-        let defaultChoice = currentModel.isEmpty ? "1" : (currentIndex.map(String.init) ?? "\(presets.count + 1)")
+        print("   \(presets.count + 1). Other model… (type any OpenRouter model ID, e.g. moonshotai/kimi-k3). \(OpenRouterPresets.typedModelHelp)")
         var model = ""
         var isPreset = false
         while model.isEmpty {
-            let pick = WizardIO.ask("Choose 1–\(presets.count + 1)", default: defaultChoice).trimmingCharacters(in: .whitespaces)
+            let pick = WizardIO.ask("Choose 1–\(presets.count + 1) [\(selection.choice)]", default: selection.choice).trimmingCharacters(in: .whitespaces)
             if let n = Int(pick), n >= 1, n <= presets.count {
                 model = presets[n - 1].id; isPreset = true
             } else if Int(pick) == presets.count + 1 {
-                let typed = WizardIO.ask("Model ID", default: currentModel.isEmpty || currentIndex != nil ? nil : currentModel)
+                let prompt = selection.other.map { "Model ID [\($0)]" } ?? "Model ID"
+                let typed = WizardIO.ask(prompt, default: selection.other)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 if OpenRouterPinMap.isValidModelID(typed) {
                     model = typed
-                    // (0.2.80) A listed model typed here is that preset: no
-                    // vision question (presets all see images), its host.
                     isPreset = Self.typedIsPreset(typed)
                 } else { print("  ✖ Type an OpenRouter model id such as vendor/model.") }
             } else {

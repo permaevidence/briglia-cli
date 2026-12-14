@@ -69,8 +69,8 @@ extension SelftestContext {
         // legacy pin equal to the old default host migrates as the default
         // model's preset entry (D9) and doesn't follow the switch. A legacy
         // single pin only exists on installs from 0.2.55 or earlier, whose
-        // default was the undated model (D9 is frozen to it); since 0.2.65
-        // the setup default is the 1017 snapshot, so name the old model.
+        // default was the undated model (D9 is frozen to it).
+        // Name the old model explicitly so this stays independent of setup.
         let legacyDefault = "deepseek/deepseek-v4.1-flash"
         try KeychainHelper.saveBatch([KeychainHelper.openRouterApiKeyKey: "sk-or-fixture", KeychainHelper.openRouterModelKey: legacyDefault,
                                       OpenRouterProviderPin.storageKey: "together"])

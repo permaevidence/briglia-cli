@@ -7,7 +7,7 @@ import Foundation
 @MainActor
 extension MenuSelftestContext {
     func hostPicker() async {
-        let ds1017 = MenuWorkflow.openRouterDefaultModel
+        let ds1017 = "deepseek/deepseek-v4.1-flash-1017"
         let w = world()
         orLane(w, model: ds1017)
         w.orHosts[ds1017] = ["together", "deepinfra/fp8", "novita/fp8", "default"]

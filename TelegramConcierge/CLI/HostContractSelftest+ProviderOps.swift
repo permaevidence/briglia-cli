@@ -61,13 +61,13 @@ enum HostContractProviderOps {
         log.check("PO1b `discover` lists the same capabilities",
                   discover?["capabilities"] as? [String] == wanted, "\(String(describing: discover?["capabilities"]))")
         let setupDefault = status?["openrouter_setup_default"] as? [String: Any]
-        log.check("PO1c the OpenRouter setup default: DeepSeek V4.1 Flash 1017 on Together",
-                  setupDefault?["model"] as? String == "deepseek/deepseek-v4.1-flash-1017"
-                    && setupDefault?["host"] as? String == "together" && setupDefault?["host_name"] as? String == "Together",
+        log.check("PO1c the OpenRouter setup default: DeepSeek V4.1 Flash 1214 on Cloudflare",
+                  setupDefault?["model"] as? String == "deepseek/deepseek-v4.1-flash-1214"
+                    && setupDefault?["host"] as? String == "cloudflare" && setupDefault?["host_name"] as? String == "Cloudflare",
                   "\(String(describing: setupDefault))")
-        log.check("PO1d the setup default is the model a new OpenRouter setup gets and a preset that pins Together",
+        log.check("PO1d the setup default is the model a new OpenRouter setup gets and a preset that pins Cloudflare",
                   setupDefault?["model"] as? String == ProviderProfiles.openRouterSetupDefaultModel
-                    && OpenRouterPresets.preset(forModel: ProviderProfiles.openRouterSetupDefaultModel)?.autoHost == "together")
+                    && OpenRouterPresets.preset(forModel: ProviderProfiles.openRouterSetupDefaultModel)?.autoHost == "cloudflare")
         log.check("PO1e `status` states how many results it keeps (64), how long an id is remembered (1024) and lists no waiting change on a fresh install",
                   status?["result_retention"] as? Int == 64 && status?["request_id_window"] as? Int == 1024
                     && (status?["settings_pending"] as? [Any])?.isEmpty == true,
@@ -85,12 +85,12 @@ enum HostContractProviderOps {
         log.check("PO2a no pin saved for the model: automatic",
                   SetupAPICore.openRouterHostStatus(store)?["choice"] as? String == "automatic")
         var map = OpenRouterPinMap.Map.fresh(iid: "po2")
-        map.models[model] = OpenRouterPinMap.Entry(hosts: ["together"], by: .preset, at: "2026-12-09T00:00:00Z")
+        map.models[model] = OpenRouterPinMap.Entry(hosts: ["cloudflare"], by: .preset, at: "2026-12-09T00:00:00Z")
         do { try OpenRouterPinMap.store(map, into: &store) } catch { log.check("PO2 setup: a valid pin map", false, "\(error)") }
         let pinned = SetupAPICore.openRouterHostStatus(store)
         log.check("PO2b a saved pin for the model: pinned, with the host's name",
-                  pinned?["choice"] as? String == "pinned" && pinned?["pins"] as? [String] == ["together"]
-                    && pinned?["names"] as? [String] == ["Together"], "\(String(describing: pinned))")
+                  pinned?["choice"] as? String == "pinned" && pinned?["pins"] as? [String] == ["cloudflare"]
+                    && pinned?["names"] as? [String] == ["Cloudflare"], "\(String(describing: pinned))")
         store[KeychainHelper.openRouterModelKey] = "openai/gpt-6-luna"
         log.check("PO2c a pin for another model is not this model's: automatic",
                   SetupAPICore.openRouterHostStatus(store)?["choice"] as? String == "automatic")
@@ -456,7 +456,7 @@ enum HostContractProviderOps {
         defer { server.stop() }
         server.handler = { request in
             request.target.contains("/endpoints")
-                ? (200, #"{"data":{"endpoints":[{"provider_name":"Together","tag":"together"},{"provider_name":"Other","tag":"other"}]}}"#)
+                ? (200, #"{"data":{"endpoints":[{"provider_name":"Cloudflare","tag":"cloudflare"},{"provider_name":"Other","tag":"other"}]}}"#)
                 : (404, "{}")
         }
         let status = setupAPI("status")
@@ -473,10 +473,10 @@ enum HostContractProviderOps {
         let pin = reply?["openrouter_host_pin"] as? [String: Any]
         let host = ((setupAPI("status")?["providers"] as? [String: Any])?["profiles"] as? [String: Any])?["openrouter"] as? [String: Any]
         let readBack = host?["host"] as? [String: Any]
-        log.check("PO12 the app's first-key request (the default's model plus its apply_fields): Together pinned, and `status` reads it back",
+        log.check("PO12 the app's first-key request (the default's model plus its apply_fields): Cloudflare pinned, and `status` reads it back",
                   reply?["ok"] as? Bool == true && pin?["result"] as? String == "pinned_default"
-                    && readBack?["choice"] as? String == "pinned" && readBack?["pins"] as? [String] == ["together"]
-                    && readBack?["names"] as? [String] == ["Together"] && host?["model"] as? String == model,
+                    && readBack?["choice"] as? String == "pinned" && readBack?["pins"] as? [String] == ["cloudflare"]
+                    && readBack?["names"] as? [String] == ["Cloudflare"] && host?["model"] as? String == model,
                   "\(String(describing: reply)) \(String(describing: readBack))")
     }
 }

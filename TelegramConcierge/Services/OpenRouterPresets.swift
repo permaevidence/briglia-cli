@@ -14,18 +14,27 @@ enum OpenRouterPresets {
         let autoHostName: String?
     }
 
-    /// The first preset is the setup default (`ProviderProfiles.
-    /// openRouterSetupDefaultModel`). Keys are Telegram callback payloads
-    /// already sent in old menus, so each key stays bound to its model id:
-    /// "default" is the undated V4.1 Flash (the setup default until 0.2.64),
-    /// even though the default is now the 1017 snapshot (owner 2026-10-30).
+    /// Owner decision 2026-12-14 (Telegram 9852). Together does not host
+    /// 1214. With Cloudflare pinned that day, two parallel tool calls worked,
+    /// reasoning replay passed with and without reasoning_content, all 3 of 3
+    /// repeated ~5k-token prefixes hit the prompt cache, and image input worked.
+    private static let dsflash1214 = Preset(key: "dsflash1214", id: "deepseek/deepseek-v4.1-flash-1214",
+        label: "DeepSeek V4.1 Flash 1214", autoHost: "cloudflare", autoHostName: "Cloudflare")
+
     /// The 1017 snapshot auto-pins Together like the old default: on
     /// 2026-10-30 OpenRouter's public endpoint list showed Together serving
     /// it with tools, and a 2026-10-25 probe got 8/8 complete multi-tool
     /// calls there (inference-net dropped tool-call fields).
-    static let all: [Preset] = [
-        Preset(key: "dsflash1017", id: "deepseek/deepseek-v4.1-flash-1017", label: "DeepSeek V4.1 Flash 1017",
-               autoHost: "together", autoHostName: "Together"),
+    private static let dsflash1017 = Preset(key: "dsflash1017", id: "deepseek/deepseek-v4.1-flash-1017",
+        label: "DeepSeek V4.1 Flash 1017", autoHost: "together", autoHostName: "Together")
+
+    /// New setup uses the first entry and its suggested host.
+    static let picker: [Preset] = [dsflash1214, dsflash1017]
+
+    /// Keep every shipped key bound to its original ID, including "default"
+    /// for the undated Flash. Old buttons, typed IDs and saved pins use this list.
+    static let known: [Preset] = [
+        dsflash1214, dsflash1017,
         Preset(key: "default", id: "deepseek/deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash",
                autoHost: "together", autoHostName: "Together"),
         Preset(key: "haiku55", id: "anthropic/claude-haiku-5.5", label: "Claude Haiku 5.5",
@@ -55,13 +64,20 @@ enum OpenRouterPresets {
                autoHost: "together", autoHostName: "Together"),
     ]
 
-    static func preset(forKey key: String) -> Preset? { all.first { $0.key == key } }
-    static func preset(forModel id: String) -> Preset? { all.first { $0.id == id } }
+    static let typedModelHelp = "Briglia also recognizes older presets by ID and uses their image and host settings. Other IDs get no automatic host pin."
+
+    static func choices(saved: String?) -> [Preset] {
+        guard let saved, let preset = preset(forModel: saved), !picker.contains(preset) else { return picker }
+        return picker + [preset]
+    }
+
+    static func preset(forKey key: String) -> Preset? { known.first { $0.key == key } }
+    static func preset(forModel id: String) -> Preset? { known.first { $0.id == id } }
     static func isCatalogModel(_ id: String) -> Bool { preset(forModel: id) != nil }
 
     /// Display name of a host slug (preset hosts by name, others verbatim).
     static func hostName(_ slug: String) -> String {
-        all.first { $0.autoHost == slug }?.autoHostName ?? slug
+        known.first { $0.autoHost == slug }?.autoHostName ?? slug
     }
 
     /// Host status of one model for the picker, decided from one store

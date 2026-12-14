@@ -436,8 +436,8 @@ enum OpenRouterProviderPin {
     // MARK: Preset host (0.2.54 default generalized to every preset)
 
     /// The default preset's host, kept for the existing setup texts.
-    static let setupDefaultHost = "together"
-    static let setupDefaultHostName = "Together"
+    static let setupDefaultHost = OpenRouterPresets.picker.first!.autoHost!
+    static let setupDefaultHostName = OpenRouterPresets.picker.first!.autoHostName!
 
     /// Live listing as a Result. Cancellation is NOT a result: callers use
     /// `fetchEndpoints` / `listingIfNeeded`, which rethrow it.

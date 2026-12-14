@@ -1090,8 +1090,8 @@
     { id: 'local', name: T('Server (local or online)', 'Server (locale o online)'), text: T('A model on your own computer or network (LM Studio, Ollama, vLLM), or any other OpenAI-compatible provider with its API key. Give each one a name; add as many as you like. For advanced users.', 'Un modello sul tuo computer o nella tua rete (LM Studio, Ollama, vLLM), oppure un altro fornitore compatibile con OpenAI con la sua chiave API. Dai un nome a ciascuno e aggiungine quanti vuoi. Per utenti esperti.') },
   ]; }
   // The OpenRouter setup default, as the server names it.
-  function orDefaultLabel() { return (S && S.ai && S.ai.openrouter_default_label) || 'DeepSeek V4.1 Flash 1017'; }
-  function orDefaultHost() { return (S && S.ai && S.ai.openrouter_default_host) || 'Together'; }
+  function orDefaultLabel() { return (S && S.ai && S.ai.openrouter_default_label) || 'DeepSeek V4.1 Flash 1214'; }
+  function orDefaultHost() { return (S && S.ai && S.ai.openrouter_default_host) || 'Cloudflare'; }
   function laneName(id) { return (LANES().filter(function (l) { return l.id === id; })[0] || { name: id }).name; }
   function needList(ln) {
     var first = {
@@ -1448,21 +1448,26 @@
       out.push(useButton('openrouter', 'OpenRouter'));
       var ms = local['or-model'] = local['or-model'] || {};
       var presets = S.ai.openrouter_presets || [];
-      var isPreset = presets.some(function (pr) { return pr.id === p.model; });
+      var known = S.ai.openrouter_known || [];
+      function listedId(v) {
+        var id = String(v || '').trim();
+        return known.find(function (pr) { return pr.id === id; });
+      }
+      var isPreset = !!listedId(p.model);
+      function modelFields(id) {
+        var listed = listedId(id);
+        return { profile: 'openrouter', model: listed ? listed.id : id, text_only: listed ? !listed.vision : !!ms.textOnly };
+      }
       if (ms.other === undefined) ms.other = !isPreset;
       if (ms.value === undefined || ms.value === null) ms.value = isPreset ? '' : (p.model || '');
       out.push(h('p', { class: 'small', id: 'or-picker-help', text: T('Model — each one remembers its own host. Change the host below, or with /orprovider on Telegram.', 'Modello: ognuno ricorda il proprio host. Lo cambi qui sotto, oppure con /orprovider su Telegram.') }));
       out.push(h('div', { class: 'choices', id: 'or-presets' }, presets.map(function (pr, i) {
         return h('button', { class: 'choice' + (pr.id === p.model ? ' sel' : ''), type: 'button', disabled: inflight > 0, 'data-model': pr.id,
-          onclick: function () { ms.other = false; if (pr.id !== p.model) act('provider_model', { profile: 'openrouter', model: pr.id, text_only: false }, 'ai'); else render(); } },
+          onclick: function () { ms.other = false; if (pr.id !== p.model) act('provider_model', modelFields(pr.id), 'ai'); else render(); } },
           [h('div', { class: 'n', text: pr.label + (i === 0 ? T(' · default', ' · predefinito') : '') }), h('div', { class: 's', text: orHostText(pr) })]);
       }).concat([h('button', { class: 'choice' + (!isPreset || ms.other ? ' sel' : ''), type: 'button', disabled: inflight > 0, id: 'or-other',
         onclick: function () { ms.other = true; render(); } },
-        [h('div', { class: 'n', text: T('Other model…', 'Altro modello…') }), h('div', { class: 's', text: T('Any OpenRouter model id. A model listed above is handled as listed, its suggested host included; others get no automatic host.', 'Qualsiasi ID di modello OpenRouter. Un modello dell’elenco qui sopra viene trattato come nell’elenco, host suggerito compreso; gli altri non ricevono un host in automatico.') })])])));
-      // (0.2.80) A listed model typed under "Other" is that model: it sees
-      // images, as the list's own choice, so the vision choice is hidden
-      // for it, as the id is typed, not only when the page is drawn.
-      function listedId(v) { return presets.some(function (pr) { return pr.id === String(v || '').trim(); }); }
+        [h('div', { class: 'n', text: T('Other model…', 'Altro modello…') }), h('div', { class: 's', text: T('Any OpenRouter model ID. Briglia recognizes older presets too and uses their image and host settings. Other IDs get no automatic host pin.', 'Qualsiasi ID di modello OpenRouter. Briglia riconosce anche i modelli predefiniti meno recenti e usa le loro impostazioni per immagini e host. Per gli altri ID non fissa un host in automatico.') })])])));
       if (ms.other || !isPreset) {
         out.push(field('or-model', { label: T('Model id', 'ID del modello'), placeholder: 'moonshotai/kimi-k3', auto: false, button: T('Use this model', 'Usa questo modello'),
           onInput: function (v) {
@@ -1472,7 +1477,7 @@
           },
           onSubmit: function (v, current) {
             var listed = listedId(v);
-            return act('provider_model', { profile: 'openrouter', model: v, text_only: listed ? false : !!ms.textOnly }, 'ai', current).then(function (j) {
+            return act('provider_model', modelFields(v), 'ai', current).then(function (j) {
               // A listed model now in use: the picker shows it selected, not the "Other" field.
               if (listed && j && j.ok && !j.stale) ms.other = false;
               return j;

@@ -107,6 +107,8 @@ extension PhoneManagerLab {
         let presetModel = KeychainHelper.load(key: KeychainHelper.openRouterModelKey)
         log.check("KA1b a first OpenRouter key sent with no model is saved with the setup preset model (as Quick Setup and the menu), not the runtime fallback",
                   presetModel == ProviderProfiles.openRouterSetupDefaultModel, presetModel ?? "nil")
+        log.check("KA1b the first OpenRouter key pins Cloudflare for 1214 when listed",
+                  OpenRouterPinMap.effectivePin(KeychainHelper.loadSnapshot(), model: "deepseek/deepseek-v4.1-flash-1214") == ["cloudflare"])
         try? KeychainHelper.delete(key: KeychainHelper.openRouterModelKey)
         let legacyState = await kpProviderState(phone, "ka1s", "openrouter")
         if case .string(let revision)? = legacyState["revision"] {
