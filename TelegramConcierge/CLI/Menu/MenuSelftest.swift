@@ -326,14 +326,33 @@ final class MenuFakeWorld: @unchecked Sendable {
         if kind == "openrouter" {
             let model = req["model"] as? String ?? ""
             orProbeModels.append(model)
-            if model == "nobody/nothing" { return ["ok": false, "reason": "HTTP 400 — not a valid model ID"] }
+            if model == "nobody/nothing" { return ["ok": false, "reason": "endpoint returned HTTP 400 — not a valid model ID"] }
             if model == "vendor/monkey" || model == "vendor/keyword" {
                 if req["api_key"] as? String == "bad-key" {
-                    return ["ok": false, "reason": "endpoint returned HTTP 401 — Invalid API key"]
+                    let reason = model == "vendor/monkey" ? "endpoint returned HTTP 401 — Invalid API key"
+                                                          : "endpoint returned HTTP 403 — Unknown model"
+                    return ["ok": false, "reason": reason]
                 }
                 return ["ok": false, "reason": "endpoint returned HTTP 400 — \(model) is not a valid model ID (requested \(model))"]
             }
-            if model == "vendor/retired" { return ["ok": false, "reason": "endpoint returned HTTP 404 — No endpoints found"] }
+            if model == "vendor/retired" {
+                return ["ok": false, "reason": #"endpoint returned HTTP 404 — {"error":{"message":"Model vendor/retired is no longer available","code":404},"user_id":"user_a401b"}"#]
+            }
+            if model == "vendor/gone" { return ["ok": false, "reason": "endpoint returned HTTP 410 — ref 403"] }
+            if model == "vendor/metadata" {
+                return ["ok": false, "reason": #"endpoint returned HTTP 422 — {"error":{"message":"Model vendor/metadata is unavailable (ref 403)","metadata":{"reason":"authentication"}}}"#]
+            }
+            if model == "vendor/cut" {
+                let id = String(repeating: "x", count: 60)
+                let body = #"{"error":{"message":"Model vendor/cut is unavailable","metadata":{"reason":"authentication","id":"\#(id)"}}}"#
+                return ["ok": false, "reason": "endpoint returned HTTP 400 — \(body.prefix(140))"]
+            }
+            if model == "vendor/body-auth" {
+                return ["ok": false, "reason": "endpoint returned HTTP 400 — Invalid API key"]
+            }
+            if model == "vendor/json-auth" {
+                return ["ok": false, "reason": #"endpoint returned HTTP 400 — {"error":{"message":"Invalid API key for model vendor/json-auth","metadata":{"reason":"unknown model"}}}"#]
+            }
         }
         if kind == "telegram" {
             return req["token"] as? String == good["telegram"] ? ["ok": true, "bot_username": "sofia_test_bot"] : ["ok": false, "reason": "Telegram returned HTTP 401"]

@@ -164,7 +164,9 @@ extension MenuSelftestContext {
         }
 
         for (model, lang) in [("nobody/nothing", "en"), ("nobody/nothing", "it"),
-                              ("vendor/monkey", "en"), ("vendor/keyword", "en")] {
+                              ("vendor/monkey", "en"), ("vendor/keyword", "en"),
+                              ("vendor/retired", "en"), ("vendor/gone", "en"),
+                              ("vendor/metadata", "en"), ("vendor/cut", "en")] {
             let w = world()
             w.snap.orStore[KeychainHelper.openRouterModelKey] = model
             w.snap.providers["openrouter"] = MenuSnapshot.Provider(textOnly: true)
@@ -184,7 +186,8 @@ extension MenuSelftestContext {
             let change = await act(wf, ["action": "provider_model", "profile": "openrouter", "model": ds1214])
             check("or-picker: an explicit choice after recovery switches models", ok(change) && OpenRouterPinMap.effectiveORModel(w.snap.orStore) == ds1214)
         }
-        for model in ["vendor/custom", "vendor/monkey", "vendor/retired"] {
+        for model in ["vendor/custom", "vendor/monkey", "vendor/keyword", "vendor/retired",
+                      "vendor/body-auth", "vendor/json-auth"] {
             let w = world()
             w.snap.orStore[KeychainHelper.openRouterModelKey] = model
             let wf = await make(w)

@@ -1863,21 +1863,40 @@ final class MenuWorkflow {
     /// The chat probe reports the HTTP status followed by a short provider
     /// explanation. A key, credit or transport failure isn't a model refusal.
     private static func modelUnavailable(_ reason: String, model: String) -> Bool {
-        let status = PhoneKeyReason.httpStatus(reason)
-        // HTTP 401/403 always reject the key, regardless of the body.
-        if let status, ![400, 404, 410, 422].contains(status) { return false }
+        let prefix = "endpoint returned HTTP "
+        guard reason.hasPrefix(prefix) else { return false }
+        let parts = reason.dropFirst(prefix.count).split(separator: " — ", maxSplits: 1, omittingEmptySubsequences: false)
+        guard let status = parts.first else { return false }
+        switch status {
+        case "401", "403": return false
+        case "404", "410": return true
+        case "400", "422": break
+        default: return false
+        }
 
-        // The provider may echo the ID several times. Only its explanation
-        // tells us whether the model or the credential was refused.
-        let lower = reason.lowercased().replacingOccurrences(of: model.lowercased(), with: "")
+        guard parts.count == 2, let message = probeErrorMessage(parts[1]) else { return false }
+        let lower = message.lowercased().replacingOccurrences(of: model.lowercased(), with: "")
         let modelErrors = ["not a valid model", "model not found", "no endpoints", "unknown model"]
         if modelErrors.contains(where: { lower.contains($0) }) { return true }
-        let authErrors = ["invalid api key", "unauthorized", "401", "403", "authentication"]
+        let authErrors = ["invalid api key", "unauthorized", "authentication"]
         if authErrors.contains(where: { lower.contains($0) }) || lower.contains("unreachable") { return false }
-        if status == 404 || status == 410 { return true }
         let failures = ["invalid", "not a valid", "unknown", "not found", "unavailable", "not available",
                         "no longer", "does not exist", "doesn't exist", "retired"]
         return lower.contains("model") && failures.contains { lower.contains($0) }
+    }
+
+    private static func probeErrorMessage(_ excerpt: Substring) -> String? {
+        let body = excerpt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard body.hasPrefix("{") || body.hasPrefix("[") else { return body }
+        if let object = try? JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String: Any] {
+            let error = object["error"] as? [String: Any] ?? object
+            return error["message"] as? String
+        }
+        // The probe cuts the body at 140 characters. Keep a leading message
+        // from a cut response without searching the remaining metadata.
+        let leadingMessage = #/\{\s*(?:"error"\s*:\s*\{\s*)?"message"\s*:\s*"((?:[^"\\]|\\.)*)/#
+        guard let match = body.prefixMatch(of: leadingMessage) else { return nil }
+        return try? JSONDecoder().decode(String.self, from: Data("\"\(match.1)\"".utf8))
     }
 
     /// A new OpenCode Go or OpenRouter key: checked against the service,
