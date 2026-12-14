@@ -4,22 +4,21 @@ import Foundation
 /// setting is ever handed to the settings writer.
 enum OpenRouterKeyRecovery {
     enum Decision: String {
-        case saved, keyRejected = "key_rejected", temporary, tryDefault = "try_default"
+        case saved, keyRejected = "key_rejected", temporary, tryCatalog = "try_catalog"
     }
 
     static func decision(ok: Bool, status: Int?) -> Decision {
         if ok { return .saved }
         guard let status else { return .temporary }
         switch status {
-        case 401, 403: return .keyRejected
+        case 401: return .keyRejected
         case 402, 408, 429, 500...599: return .temporary
-        default: return .tryDefault
+        default: return .tryCatalog
         }
     }
 
     struct Probe {
         let decision: Decision
-        let status: Int?
         let reason: String
 
         init(_ reply: [String: Any]) {
@@ -28,6 +27,7 @@ enum OpenRouterKeyRecovery {
             // Probes.httpFailure supplies this header. Read only the leading
             // status token, never the redacted, possibly truncated excerpt.
             let prefix = "endpoint returned HTTP "
+            let status: Int?
             if detail.hasPrefix(prefix) {
                 let code = detail.dropFirst(prefix.count).prefix(while: { $0 != " " })
                 status = code.count == 3 ? Int(code) : nil
@@ -62,16 +62,19 @@ enum OpenRouterKeyRecovery {
             return Probe(reply)
         }
 
-        let first = try await check(model)
-        if first.decision == .saved { return .verified }
-        guard restoring, first.decision == .tryDefault else { return .failed(first) }
+        var result = try await check(model)
+        if result.decision == .saved { return .verified }
+        guard restoring else { return .failed(result) }
 
-        let fallback = try await check(ProviderProfiles.openRouterSetupDefaultModel)
-        if fallback.decision == .saved { return .unavailable }
-        let last = OpenRouterPresets.dsflash1017.id
-        guard fallback.status == 404 || fallback.status == 410, model != last else { return .failed(fallback) }
-
-        let final = try await check(last)
-        return final.decision == .saved ? .unavailable : .failed(final)
+        // A refusal (including 403) can be specific to the model. Only
+        // consult the picker, never the older presets kept for saved IDs.
+        var tried: Set<String> = [model]
+        for preset in OpenRouterPresets.picker {
+            guard result.decision == .tryCatalog, tried.count < 3 else { break }
+            guard tried.insert(preset.id).inserted else { continue }
+            result = try await check(preset.id)
+            if result.decision == .saved { return .unavailable }
+        }
+        return .failed(result)
     }
 }

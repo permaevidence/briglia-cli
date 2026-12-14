@@ -93,6 +93,7 @@ final class MenuFakeWorld: @unchecked Sendable {
     var probes: [String] = []
     var orProbeModels: [String] = []
     var orProbeKeys: [String] = []
+    var orProbeAnswers: [String: [Int]] = [:]
     var orProbeFailures: [String: String] = [:]
     var scan: MenuTelegramScan = .waiting
     var scanCount = 0
@@ -329,6 +330,11 @@ final class MenuFakeWorld: @unchecked Sendable {
             let model = req["model"] as? String ?? ""
             orProbeModels.append(model)
             orProbeKeys.append(req["api_key"] as? String ?? "")
+            if orProbeAnswers[model]?.isEmpty == false {
+                let status = orProbeAnswers[model]!.removeFirst()
+                if status == 200 { return ["ok": true] }
+                return ["ok": false, "reason": OpenRouterRecoveryFixture.reason(status)]
+            }
             if let reason = orProbeFailures[model] { return ["ok": false, "reason": reason] }
             if model == "nobody/nothing" { return ["ok": false, "reason": "endpoint returned HTTP 400 — not a valid model ID"] }
             if model == "vendor/monkey" || model == "vendor/keyword" {

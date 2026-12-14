@@ -13,13 +13,17 @@ struct OpenRouterRecoveryFixture {
     enum Outcome { case notice, rejected, temporary, error }
     let steps: [(model: String, status: Int)]
     let outcome: Outcome
+    // The scripted replies can include a reply that must never be consumed,
+    // or leave a probe to the fake's normal good-key response.
+    var expectedModels: [String]? = nil
+    var terminalYes = false
 
     static var cases: [Self] {
         let saved = "vendor/previous", setup = "deepseek/deepseek-v4.1-flash-1214"
         let last = "deepseek/deepseek-v4.1-flash-1017"
         return [
             Self(steps: [(saved, 404), (setup, 200)], outcome: .notice),
-            Self(steps: [(saved, 400), (setup, 401)], outcome: .rejected),
+            Self(steps: [(saved, 400), (setup, 401)], outcome: .rejected, terminalYes: true),
             Self(steps: [(saved, 404), (setup, 404), (last, 200)], outcome: .notice),
             Self(steps: [(saved, 404), (setup, 404), (last, 404)], outcome: .error),
             Self(steps: [(last, 404), (setup, 404)], outcome: .error),
@@ -28,17 +32,26 @@ struct OpenRouterRecoveryFixture {
             Self(steps: [(saved, 503)], outcome: .temporary),
             Self(steps: [(saved, 408)], outcome: .temporary),
             Self(steps: [(saved, 0)], outcome: .temporary),
-            Self(steps: [(saved, 418), (setup, 410), (last, 403)], outcome: .rejected),
-            Self(steps: [(saved, 410), (setup, 400)], outcome: .error),
+            Self(steps: [(saved, 418), (setup, 410), (last, 403)], outcome: .error, terminalYes: true),
+            Self(steps: [(saved, 410), (setup, 400)], outcome: .notice, expectedModels: [saved, setup, last]),
             Self(steps: [(saved, 422), (setup, 503)], outcome: .temporary),
-            Self(steps: [(saved, 404), (setup, 410), (last, 429)], outcome: .temporary)
+            Self(steps: [(saved, 404), (setup, 410), (last, 429)], outcome: .temporary),
+            // A second 1214 check would succeed spuriously. Only 1017 may follow.
+            Self(steps: [(setup, 400), (setup, 200), (last, 422)], outcome: .error, expectedModels: [setup, last]),
+            Self(steps: [(setup, 400), (last, 200)], outcome: .notice),
+            Self(steps: [(setup, 422), (last, 200)], outcome: .notice),
+            Self(steps: [(saved, 403), (setup, 200)], outcome: .notice),
+            Self(steps: [(saved, 404), (setup, 400), (last, 200)], outcome: .notice),
+            Self(steps: [(saved, 404), (setup, 401)], outcome: .rejected, terminalYes: true),
+            Self(steps: [(saved, 404), (setup, 429)], outcome: .temporary),
+            Self(steps: [(saved, 404), (setup, 403), (last, 422)], outcome: .error)
         ]
     }
 
     var model: String { steps[0].model }
     var label: String { "\(model) \(steps.map { $0.status })" }
-    var lastError: String { reason(steps.last!.status) }
-    private func reason(_ status: Int) -> String {
+    var lastError: String { Self.reason(steps.last!.status) }
+    static func reason(_ status: Int) -> String {
         status == 0 ? "endpoint unreachable: timed out" : "endpoint returned HTTP \(status) — Invalid API key, unknown model"
     }
 
@@ -46,14 +59,16 @@ struct OpenRouterRecoveryFixture {
         w.snap.orStore[KeychainHelper.openRouterModelKey] = model
         w.snap.orStore[ProviderProfiles.openrouterTextOnlyKey] = "true"
         w.snap.providers["openrouter"] = MenuSnapshot.Provider(textOnly: true)
-        for (candidate, status) in steps where status != 200 {
-            w.orProbeFailures[candidate] = reason(status)
+        w.orProbeAnswers = [:]
+        for (candidate, status) in steps {
+            w.orProbeAnswers[candidate, default: []].append(status)
         }
     }
 
     func matchesProbes(_ w: MenuFakeWorld) -> Bool {
-        w.orProbeModels == steps.map { $0.model }
-            && w.orProbeKeys == Array(repeating: w.good["openrouter"]!, count: steps.count)
+        let expected = expectedModels ?? steps.map { $0.model }
+        return w.orProbeModels == expected
+            && w.orProbeKeys == Array(repeating: w.good["openrouter"]!, count: expected.count)
     }
 }
 
@@ -217,6 +232,7 @@ extension MenuSelftestContext {
 
         await openRouterKeyRecovery(ds1214: ds1214)
         await openRouterProbeTable()
+        await openRouterRecoveryInvariant(ds1214: ds1214, ds1017: ds1017, retired: plain)
 
         // 8. A preset whose host can't be confirmed: automatic, SAID (EN + IT); unreadable list too.
         for (label, configure) in [("Cloudflare no longer serves the model", { (w: MenuFakeWorld) in w.orHosts[MenuWorkflow.openRouterDefaultModel] = ["novita/fp8"] }),
@@ -406,7 +422,7 @@ extension MenuSelftestContext {
             let r = await act(wf, ["action": "provider_key", "profile": "openrouter", "key": "bad-key"])
             check("or-picker: rejection on the saved or fallback model never saves a key (\(model))",
                   !ok(r) && msg(r).contains("refused this key") && r["unavailable_model"] == nil
-                  && w.orProbeModels == (["vendor/retired", "vendor/body-auth", "vendor/json-auth"].contains(model) ? [model, ds1214] : [model])
+                  && w.orProbeModels == (["vendor/keyword", "vendor/retired", "vendor/body-auth", "vendor/json-auth"].contains(model) ? [model, ds1214] : [model])
                   && w.applied.isEmpty && OpenRouterPinMap.effectiveORModel(w.snap.orStore) == model)
         }
         do {
@@ -453,8 +469,8 @@ extension MenuSelftestContext {
     private func openRouterProbeTable() async {
         typealias Decision = OpenRouterKeyRecovery.Decision
         let statuses: [(Int, Decision)] = [
-            (400, .tryDefault), (401, .keyRejected), (402, .temporary), (403, .keyRejected),
-            (404, .tryDefault), (408, .temporary), (410, .tryDefault), (422, .tryDefault),
+            (400, .tryCatalog), (401, .keyRejected), (402, .temporary), (403, .tryCatalog),
+            (404, .tryCatalog), (408, .temporary), (410, .tryCatalog), (422, .tryCatalog),
             (429, .temporary), (500, .temporary), (502, .temporary), (503, .temporary),
             (200, .saved)
         ]
@@ -563,6 +579,86 @@ extension MenuSelftestContext {
             }
         }
         check("or-picker R12: 100 original cells, partial echo and seven successes", cells == 108)
+    }
+
+    /// Exercise the actual menu write. The expected order and stopping answers
+    /// are independent of both the production picker and its decision function.
+    private func openRouterRecoveryInvariant(ds1214: String, ds1017: String, retired: String) async {
+        let answers = [200, 400, 401, 403, 404, 410, 422, 402, 429, 503, 0] // 0 = timeout
+        var combinations = 0
+        var failures: [String] = []
+        func describe(_ status: Int) -> String { status == 0 ? "timeout" : String(status) }
+
+        for saved in [ds1214, ds1017, retired, "vendor/custom"] {
+            let order = [saved] + [ds1214, ds1017].filter { $0 != saved }
+            for first in answers {
+                for a in (saved == ds1214 ? [first] : answers) {
+                    for b in (saved == ds1017 ? [first] : answers) {
+                        combinations += 1
+                        var statuses = [ds1214: a, ds1017: b]
+                        statuses[saved] = first
+                        if let failure = await recoveryMismatch(order: order, statuses: statuses) {
+                            failures.append("saved \(saved)=\(describe(first)), 1214=\(describe(a)), 1017=\(describe(b)): \(failure)")
+                        }
+                    }
+                }
+            }
+        }
+        // Two saved picker IDs with two independent answers each, two other IDs with three.
+        check("or-picker recovery invariant: 2904 combinations", combinations == 2904 && failures.isEmpty,
+              "ran \(combinations)\n" + failures.joined(separator: "\n"))
+    }
+
+    private func recoveryMismatch(order: [String], statuses: [String: Int]) async -> String? {
+        let saved = order[0]
+        let temporary: Set<Int> = [402, 429, 503, 0]
+        let stop = order.firstIndex { id in
+            let status = statuses[id]!
+            return status == 200 || status == 401 || temporary.contains(status)
+        } ?? (order.count - 1)
+        let expected = Array(order[...stop])
+        let final = statuses[order[stop]]!
+        let shouldSave = final == 200
+
+        let w = world()
+        w.snap.orStore[KeychainHelper.openRouterModelKey] = saved
+        w.snap.orStore[ProviderProfiles.openrouterTextOnlyKey] = "true"
+        w.snap.providers["openrouter"] = MenuSnapshot.Provider(textOnly: true)
+        w.orProbeAnswers = statuses.mapValues { [$0] }
+        let wf = await make(w)
+        let key = w.good["openrouter"]!
+        let r = await act(wf, ["action": "provider_key", "profile": "openrouter", "key": key])
+        await wf.shutdown()
+
+        let probes = w.orProbeModels
+        guard probes == expected, probes.count <= 3, Set(probes).count == probes.count,
+              w.orProbeKeys == Array(repeating: key, count: expected.count) else {
+            return "expected \(expected) with the same key, got \(probes)"
+        }
+        let store = w.snap.orStore
+        guard store[KeychainHelper.openRouterModelKey] == saved, store[ProviderProfiles.openrouterTextOnlyKey] == "true" else {
+            return "changed model or vision"
+        }
+        let rejected = msg(r).contains("refused this key")
+        let notice: String? = shouldSave && stop > 0 ? saved : nil
+        guard rejected == probes.contains(where: { statuses[$0] == 401 }),
+              msg(r).contains("Try again later.") == temporary.contains(final),
+              ok(r) == shouldSave, r["unavailable_model"] as? String == notice else {
+            return "unexpected response after \(final): \(msg(r))"
+        }
+        let savedKey = store[KeychainHelper.openRouterApiKeyKey]
+        if shouldSave {
+            let section = lastOpenRouterSection(w)
+            guard w.applied.count == 1, savedKey == "set", section["api_key"] as? String == key,
+                  section["model"] as? String == saved, section["text_only"] as? Bool == true else {
+                return "missing or incorrect key restore"
+            }
+        } else if !w.applied.isEmpty || savedKey != nil {
+            return "unexpected write after \(final)"
+        } else if !rejected && !msg(r).contains(OpenRouterRecoveryFixture.reason(final)) {
+            return "missing final error after \(final): \(msg(r))"
+        }
+        return nil
     }
 
     private func typedOpenRouterPresets() async {

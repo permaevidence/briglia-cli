@@ -233,7 +233,6 @@ extension SelftestContext {
         defer { settings.env = prior }
         for fixture in OpenRouterRecoveryFixture.cases {
             let w = MenuFakeWorld(toolMarker: tempRoot.appendingPathComponent("settings-recovery"))
-            fixture.prepare(w)
             settings.env.probe = { w.probe($0) }
             let key = w.good["openrouter"]!
             let values: [String: Any] = ["profile": "openrouter", "model": fixture.model, "api_key": key,
@@ -241,6 +240,7 @@ extension SelftestContext {
             let body: [String: Any] = ["section": "provider", "values": values]
             let languages = fixture.outcome == .notice ? ["en", "it"] : ["en"]
             for lang in languages {
+                fixture.prepare(w)
                 settings.env.language = lang
                 w.orProbeModels = []
                 w.orProbeKeys = []
@@ -268,6 +268,8 @@ extension SelftestContext {
                     let rejected = fixture.outcome == .rejected
                     check("\(label) reports the last failure and issues no receipt",
                           verified.0 == 400 && saved.0 == 409 && KeychainHelper.loadSnapshot() == before
+                          && verified.1["error"] as? String == (rejected ? "key_rejected" : "probe_failed")
+                          && message.contains("Try again later.") == (fixture.outcome == .temporary)
                           && message.contains("refused this key") == rejected && (rejected || message.contains(fixture.lastError)))
                 }
             }

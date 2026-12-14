@@ -134,7 +134,7 @@ enum QuickSetupTerminalBattery {
             g.progress = QuickSetupFlow.progressMarker
             let key = w.good["openrouter"]!
             // A service error must stop even an interactive resume before another paste.
-            let options = QuickSetupOptions(name: "Dev", yes: fixture.outcome == .rejected)
+            let options = QuickSetupOptions(name: "Dev", yes: fixture.terminalYes)
             let result = await QuickSetupFlow(menu: wf, options: options, secrets: QuickSetupSecrets(openRouter: key),
                                               io: script.io, system: system(w, g)).run()
             let section = t.lastOpenRouterSection(w)
