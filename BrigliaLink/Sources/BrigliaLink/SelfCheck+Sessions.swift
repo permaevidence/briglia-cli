@@ -220,9 +220,32 @@ extension BrigliaLinkSelfCheck {
     // MARK: Unnumbered traffic
 
     static func checkUnnumbered(_ log: CheckLog) {
+        updateCapability(log)
         unnumberedEphemeral(log)
         unnumberedMutations(log)
         unnumberedSecrets(log)
+    }
+
+    private static func updateCapability(_ log: CheckLog) {
+        let lab = Lab("update-capability", phones: 3)
+        func inquiry(_ id: String, _ caps: [String]?) -> ControlMessage? {
+            var fields: [LinkJSON.Member] = [.text("id", id), .init("sections", .array([.string("status")]))]
+            if let caps { fields.append(.init("caps", .array(caps.map { .string($0) }))) }
+            return try? ControlMessage(.stateGet, fields)
+        }
+        log.check("updates: pair two old phones", lab.pair() && lab.pair(1, name: "Other"))
+        log.check("updates: no caps, unknown caps", lab.ask(inquiry("old", nil))
+                  && lab.ask(inquiry("future", ["future_ui"])) && lab.assistant.machine.devices.allSatisfy { !$0.updatesUI })
+        log.check("updates: list limit and token byte limit", inquiry("many", Array(repeating: "a", count: 9)) == nil
+                  && inquiry("long", [String(repeating: "x", count: 33)]) == nil)
+        let enabled = lab.ask(inquiry("ui", ["future_ui", "updates_ui"]))
+        lab.restartAssistant()
+        log.check("updates: durable only for the advertising pairing", enabled
+                  && lab.assistant.machine.device(0).updatesUI && !lab.assistant.machine.device(1).updatesUI)
+        _ = try? lab.assistant.machine.unpair(lab.phones[0].key, now: lab.now)
+        lab.restartAssistant()
+        log.check("updates: a new pairing of the same name starts old", lab.pair(2)
+                  && lab.assistant.machine.devices.count == 2 && lab.assistant.machine.devices.allSatisfy { !$0.updatesUI })
     }
 
     private static func unnumberedEphemeral(_ log: CheckLog) {

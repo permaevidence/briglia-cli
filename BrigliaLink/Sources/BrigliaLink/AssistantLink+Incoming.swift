@@ -404,6 +404,16 @@ extension AssistantLink {
             return acknowledge(at: index, upto: upto)
         case .presence:
             return [.notice(opened.signer, message)]
+        case .stateGet:
+            // The authenticated signer owns this single pairing. Remember
+            // only understood flags, even when old inquiries are replayed.
+            if message.value("caps")?.arrayValue?.contains(.string("updates_ui")) == true,
+               let index = pairings.index(of: device), !pairings.devices[index].updatesUI {
+                var next = pairings
+                next.devices[index].updatesUI = true
+                guard save(.pairings, next.encoded()) else { phase = .paused(.pairings); return [] }
+                pairings = next
+            }
         case .pairRequest:
             // A paired phone that did not get its `pair_ok`.
             return pairedAgain(device, now: now)

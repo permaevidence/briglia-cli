@@ -104,12 +104,13 @@ struct UpgradeIntent: Codable {
     enum Kind: String, Codable { case cli, app }
     enum State: String, Codable {
         case pending = "pending_check"
+        case wanted, claimed, authorized
         case waiting, cancelled, revoked, failed, superseded
         case checking, accepted, deciding, installing, done
         case restartPending = "restart_pending"
         var terminal: Bool {
             switch self {
-            case .pending, .waiting, .checking, .accepted, .deciding, .installing, .restartPending: return false
+            case .pending, .wanted, .claimed, .authorized, .waiting, .checking, .accepted, .deciding, .installing, .restartPending: return false
             default: return true
             }
         }
@@ -130,13 +131,21 @@ struct UpgradeIntent: Codable {
     var barrierID: String?
     var previousPair: UpgradeBarrier.Identity?
     var decided: Bool {
-        barrierID != nil || [.deciding, .installing, .restartPending].contains(steps.first?.state ?? .waiting)
+        guard let cli, !cli.state.terminal else { return false }
+        return barrierID != nil || [.deciding, .installing, .restartPending].contains(steps.first?.state ?? .waiting)
     }
-    struct Step: Codable {
+    struct Step: Codable, Equatable {
         let kind: Kind
         var state: State
         var outcome: String?
         var stepGen = 1
+
+        var publicOutcome: String? {
+            if kind == .app, state == .failed, let outcome, !UpgradeIntent.appCodes.contains(outcome) {
+                return "failed"
+            }
+            return outcome
+        }
     }
     struct Grant: Codable {
         let authority: UpgradeAuthority
@@ -152,6 +161,20 @@ struct UpgradeIntent: Codable {
     var exclusions: [String: [Kind]]?
     // Successful first check retained while authority cannot be read.
     var initialCheck: UpgradeObservation?
+    // Keep CLI evidence at index zero for C1 recovery. Public and execution
+    // order both use orderedSteps.
+    var offer: HostReport.Offer?
+    var appFirst: Bool?
+    var claim: String?
+    var transactionID: String?
+    var lastHostAt: Int?
+    var missingSince: Int?
+    var authorizationImage: HostImage?
+    struct HostImage: Codable, Equatable {
+        let instance: String
+        let image: Int
+        static var current: Self { .init(instance: HostContext.instanceID, image: HostContext.image) }
+    }
     var selection: UpgradeSelection
     var steps: [Step]
     var grants: [Grant]
@@ -163,7 +186,7 @@ struct UpgradeIntent: Codable {
     var displayed: UpgradeSelection?
     var active: Bool { steps.contains { !$0.state.terminal } }
     var pending: Bool { steps.contains { $0.state == .pending } }
-    var recipients: Int { Set(grants.map(\.authority).filter { $0 != .terminal }).count }
+    var recipients: Int { Set(grants.map(\.authority).filter { $0.receivesText }).count }
 
     init(id: String, generation: Int, now: Int, selection: UpgradeSelection, authority: UpgradeAuthority) {
         self.id = id
@@ -171,7 +194,7 @@ struct UpgradeIntent: Codable {
         created = now
         updated = now
         self.selection = selection
-        steps = selection.steps.map { Step(kind: $0, state: selection.pending ? .pending : .waiting) }
+        steps = selection.steps.map { Step(kind: $0, state: $0 == .app ? .wanted : (selection.pending ? .pending : .waiting)) }
         grants = [Grant(authority: authority, steps: selection.steps)]
         if steps.isEmpty { outcome = "up_to_date" }
     }
@@ -182,24 +205,49 @@ struct UpgradeIntent: Codable {
         if let exclusions, Set(exclusions.keys) != Set(aliases) { return false }
         if let initialCheck, !pending || initialCheck.check != "ok" { return false }
         guard generation >= 0, created >= 0, updated >= 0, (retryAt ?? 0) >= 0,
-              !grants.isEmpty, (0...3).contains(attempts), steps.count <= 1,
-              selection.offerID == nil, displayed?.offerID == nil,
+              !grants.isEmpty, (0...3).contains(attempts), steps.count <= 2,
               selection.cli?.valid != false, displayed?.cli?.valid != false,
-              active == (outcome == nil), grants.allSatisfy({ !$0.steps.contains(.app) }) else { return false }
-        guard let step = steps.first else { return outcome == "up_to_date" }
-        guard step.kind == .cli, step.stepGen == 1 else { return false }
+              active == (outcome == nil), outcome == aggregate,
+              selection.offerID == offer?.offer_id, offer?.valid != false,
+              (app != nil) == (offer != nil), app == nil || steps.last?.kind == .app,
+              displayed == nil || displayed?.offerID == selection.offerID,
+              app != nil || (claim == nil && transactionID == nil && authorizationImage == nil),
+              (transactionID == nil) == (authorizationImage == nil),
+              steps.count == orderedSteps.count, appFirst != true || (app != nil && cli != nil),
+              claim.map(HostReport.identifier) != false, transactionID.map(HostReport.identifier) != false,
+              transactionID == nil || (claim != nil && app != nil),
+              (app?.state == .authorized) == (transactionID != nil && app?.state.terminal == false)
+        else { return false }
+        if steps.isEmpty { return outcome == "up_to_date" && selection.steps.isEmpty }
+        if let app {
+            guard app.stepGen > 0, app.stepGen < Int.max, lastHostAt != nil,
+                  app.state.terminal == (app.outcome != nil) else { return false }
+            switch app.state {
+            case .wanted: guard claim == nil else { return false }
+            case .claimed, .authorized: guard appReady else { return false }
+            case .done: guard transactionID != nil, app.outcome == "done" else { return false }
+            case .failed:
+                guard let code = app.outcome, HostReport.Receipt.failureCode(code) else { return false }
+            case .cancelled, .revoked, .superseded:
+                guard Self.appCodes.contains(app.outcome ?? "") else { return false }
+            default: return false
+            }
+        } else if grants.contains(where: { $0.steps.contains(.app) }) { return false }
+        guard let step = cli else { return selection.cli == nil && !selection.pending }
+        guard steps.first?.kind == .cli, step.stepGen == 1 else { return false }
         switch step.state {
         case .pending: return step.outcome == nil && selection.pending && selection.cli == nil
-        case .done: return outcome == "done" && step.outcome == "done"
+        case .done: return step.outcome == "done" && (appFirst != true || app?.state == .done)
         case .checking, .accepted, .deciding, .installing, .restartPending:
-            return step.outcome == nil && !selection.pending
+            return step.outcome == nil && !selection.pending && (appFirst != true || app?.state == .done)
         case .waiting: return step.outcome == nil && !selection.pending && selection.cli != nil
-        case .cancelled: return outcome == "cancelled" && (step.outcome == "cancelled_user" || step.outcome == "cancelled_stop")
-        case .revoked: return outcome == "revoked" && step.outcome == "revoked"
-        case .superseded: return outcome == "failed" && step.outcome == "superseded"
+        case .cancelled: return step.outcome == "cancelled_user" || step.outcome == "cancelled_stop"
+        case .revoked: return step.outcome == "revoked"
+        case .superseded: return step.outcome == "superseded"
         case .failed:
-            return outcome == "failed" && ["older_feed", "offline", "trust_refused", "manifest_invalid", "no_build",
+            return ["older_feed", "offline", "trust_refused", "manifest_invalid", "no_build", "prerequisite_failed",
                 "unwritable", "needs_newer_host", "stuck_recovery", "unknown_outcome", "terminal_owner"].contains(step.outcome ?? "")
+        default: return false
         }
     }
 
@@ -210,7 +258,8 @@ struct UpgradeIntent: Codable {
     // is no CLI step another request can authorize in that case.
     var effectiveSelection: UpgradeSelection {
         guard let initialCheck else { return selection }
-        let verified = initialCheck.selection
+        var verified = initialCheck.selection
+        verified.offerID = selection.offerID
         if let displayed, !displayed.revalidated(by: verified) { return UpgradeSelection() }
         return displayed ?? verified
     }
@@ -246,15 +295,15 @@ struct UpgradeIntent: Codable {
     }
 
     mutating func finish(_ state: State, code: String, now: Int) {
-        guard active else { return }
-        for index in steps.indices where !steps[index].state.terminal {
-            steps[index].state = state
-            steps[index].outcome = code
-        }
-        updated = now
+        guard let cli, !cli.state.terminal else { return }
+        steps[0].state = state
+        steps[0].outcome = code
         retryAt = nil
         initialCheck = nil
-        outcome = state == .superseded ? "failed" : state.rawValue
+        if state != .done && appFirst != true && app?.state.terminal == false {
+            endApp(.failed, "not_started", now: now)
+        }
+        settle(now)
     }
 
     mutating func revalidate(_ verified: UpgradeSelection, now: Int) {
@@ -278,15 +327,18 @@ struct UpgradeIntent: Codable {
             return
         }
         retryAt = nil
-        if let displayed, !displayed.revalidated(by: observation.selection) {
+        var verified = observation.selection
+        verified.offerID = selection.offerID
+        if let displayed, !displayed.revalidated(by: verified) {
             finish(.superseded, code: "superseded", now: now)
             return
         }
-        selection = displayed ?? observation.selection
-        steps = selection.steps.map { Step(kind: $0, state: .waiting) }
-        if steps.isEmpty {
-            outcome = observation.noBuild ? "failed" : "up_to_date"
-            if observation.noBuild { steps = [Step(kind: .cli, state: .failed, outcome: "no_build")] }
+        selection = displayed ?? verified
+        steps[0].state = .waiting
+        if selection.cli == nil && (!observation.noBuild || app != nil) {
+            steps.removeFirst()
+            for i in grants.indices { grants[i].steps.removeAll { $0 == .cli } }
         }
+        plan(observation, now: now)
     }
 }

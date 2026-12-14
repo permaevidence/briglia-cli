@@ -298,7 +298,7 @@ struct UpgradeIntentStore {
     }
 
     func admit(now: Int, generation: Int, id: String, authority: UpgradeAuthority, token: String?,
-               joinOnly: Bool = false) throws -> Admission? {
+               joinOnly: Bool = false, offerID: String? = nil, bindCurrent: Bool = true) throws -> Admission? {
         try transaction(now: now) { files, view in
             guard view.epoch.generation == generation else { throw UpgradeRefusal.stale }
             guard view.epoch.accepts(id, now: now) else { throw UpgradeRefusal.token }
@@ -308,9 +308,16 @@ struct UpgradeIntentStore {
             guard !joinOnly || view.active != nil else { return nil }
             guard authority.validity() == .valid else { throw UpgradeRefusal.revoked }
             let check = UpgradeObservation.current(view, now: now)
-            let shown = check.selection
+            let host = HostUpdates.shared.view(generation: generation)
+            if authority == .app && !host.managed { throw UpgradeRefusal.busy }
+            var shown = host.selection(check)
+            if let offerID, offerID != shown.offerID { throw UpgradeRefusal.superseded }
+            if !bindCurrent && offerID == nil {
+                if token != nil && shown.offerID != nil { throw UpgradeRefusal.superseded }
+                shown.offerID = nil
+            }
             if let token, token != shown.token { throw UpgradeRefusal.superseded }
-            let wanted = check.fresh(now: now) ? shown : UpgradeSelection(pending: true)
+            let wanted = check.fresh(now: now) ? shown : UpgradeSelection(offerID: shown.offerID, pending: true)
             if var current = view.active {
                 // A token-bound join never grants an open-ended pending
                 // check. A bare join can join that same one-shot check.
@@ -321,10 +328,11 @@ struct UpgradeIntentStore {
             }
             var record = UpgradeIntent(id: id, generation: generation, now: now, selection: wanted, authority: authority)
             if wanted.pending && token != nil { record.displayed = shown }
-            if !wanted.pending && check.noBuild {
-                record.steps = [.init(kind: .cli, state: .failed, outcome: "no_build")]
-                record.outcome = "failed"
+            if wanted.offerID != nil {
+                record.offer = host.offer
+                record.lastHostAt = host.at
             }
+            record.plan(check, now: now)
             try files.save(record)
             return Admission(intent: record)
         }
@@ -336,8 +344,8 @@ struct UpgradeIntentStore {
             let selected: UpgradeIntent?
             if let id { selected = view.find(id) } else { selected = view.active }
             guard var record = selected else { throw UpgradeRefusal.unknown }
-            if record.active && !record.decided {
-                record.finish(.cancelled, code: stopped ? "cancelled_stop" : "cancelled_user", now: now)
+            if record.cancellable {
+                record.cancel(stopped ? "cancelled_stop" : "cancelled_user", now: now)
                 try files.save(record, operationID: id)
             } else {
                 _ = try files.confirm(record, id: id ?? record.id)

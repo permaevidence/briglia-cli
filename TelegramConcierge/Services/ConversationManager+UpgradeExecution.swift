@@ -49,14 +49,14 @@ extension ConversationManager {
     }
 
     func executeUpgrade(_ expected: UpgradeIntent) async throws {
-        guard ownsUpgradeWork, !ordinaryUpgradeRunning, !HostQuit.shared.accepted else { return }
+        guard expected.cliReady, ownsUpgradeWork, !ordinaryUpgradeRunning, !HostQuit.shared.accepted else { return }
         let lock: ProfileFileLock
         switch UpgradeCoordinator.acquire() {
         case .success(let held): lock = held
         case .failure(let failure):
             guard failure.reason != .busy, !expected.decided else { return }
             try UpgradeIntentStore.live.transaction(now: upgradeClock()) { files, view in
-                guard var current = view.active, current.id == expected.id, !current.decided else { return }
+                guard var current = view.active, current.id == expected.id, current.cliReady, !current.decided else { return }
                 current.stopped(failure.reason.rawValue, now: upgradeClock())
                 try files.save(current)
             }
@@ -92,7 +92,7 @@ extension ConversationManager {
             let at = upgradeClock()
             return try store.transaction(now: at) { files, view in
                 guard var current = view.active, current.id == expected.id, current.generation == expected.generation,
-                      !current.pending, !current.decided else { return false }
+                      current.cliReady, !current.pending, !current.decided else { return false }
                 let previous = current.grants.map(\.steps)
                 let valid = current.authorize(now: at)
                 if valid {
@@ -149,7 +149,7 @@ extension ConversationManager {
         let observation = UpgradeObservation.verified(manifest, now: upgradeClock(), floor: trust.sequence)
         if let failure = observation.failure { try end(failure); return }
         guard !observation.noBuild, let platform = UpgradeService.platformKey else { try end("no_build"); return }
-        guard let target = observation.selection.cli, expected.selection.revalidated(by: observation.selection),
+        guard let target = observation.selection.cli, expected.selection.cli == target,
               case .available(let update) = UpgradeService.decide(manifest: manifest, installedVersion: adaCLIVersion,
                 ownSequence: adaCLIReleaseSequence, persistedSequence: trust.sequence, platform: platform)
         else { try end("superseded"); return }
@@ -217,7 +217,15 @@ extension ConversationManager {
             guard solo || (MemberEntry.current?.held == true && self.upgradeMonitorTask?.isCancelled == false) else { return false }
             return await self.readyForUpgrade(work)
         }
-        settings.progress = { _ in }
+        settings.progress = { [weak self] line in
+            Task { @MainActor in
+                guard let self, self.ownsUpgradeWork, !HostQuit.shared.accepted,
+                      let current = store.read(now: self.upgradeClock()).value?.active,
+                      current.id == expected.id, current.generation == expected.generation,
+                      !current.decided, current.cliReady else { return }
+                await self.sendUpgradeProgress(line, for: current, step: .cli)
+            }
+        }
         let outcome = await UpgradeCoordinator.run(staged: staged, settings: settings, holding: lock) { [self] barrier in
             await restartForIntent(barrier)
         }

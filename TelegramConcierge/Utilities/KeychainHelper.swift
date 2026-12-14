@@ -359,11 +359,18 @@ enum KeychainHelper {
     nonisolated(unsafe) static var preWriteGuard: ((Set<String>, [String: String]) throws -> Void)?
 
     fileprivate static func guardWrite(before: [String: String], after: [String: String]) throws {
-        guard let guardHook = preWriteGuard else { return }
-        var changed = Set<String>()
-        for (k, v) in after where before[k] != v { changed.insert(k) }
-        for k in before.keys where after[k] == nil { changed.insert(k) }
-        if !changed.isEmpty { try guardHook(changed, after) }
+        if let guardHook = preWriteGuard {
+            var changed = Set<String>()
+            for (k, v) in after where before[k] != v { changed.insert(k) }
+            for k in before.keys where after[k] == nil { changed.insert(k) }
+            if !changed.isEmpty { try guardHook(changed, after) }
+        }
+        // Under the same secrets flock as the final upgrade authority read.
+        // Revoke first, including across a crash between the two writes.
+        if before[phoneAppEnabledKey] != after[phoneAppEnabledKey],
+           PhoneAppSwitch.parse(after[phoneAppEnabledKey]) == false {
+            try PhoneGrantEpoch.revoke()
+        }
     }
 
     private static func notifyObserver(before: [String: String], after: [String: String]) {

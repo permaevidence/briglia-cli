@@ -21,7 +21,7 @@ extension SetupAPICore {
         var list = [
             "request_id", "settings_result", "settings_cancel", "settings_pending",
             "key_address_rule", "server_models", "openrouter_setup_default", "packs_setup",
-            "siwc_attempt_ids", "telegram_remove", "unpair_checked",
+            "siwc_attempt_ids", "telegram_remove", "unpair_checked", "unified_updates",
         ]
         if ResponderIdentity.cdhash != nil { list.append("responder_cdhash") }
         return list

@@ -169,6 +169,15 @@ extension ConversationManager {
         case .stop:
             return await runPhoneCommandLine("/stop", context: context, deliver: deliver)
         case .command:
+            if admissionPaused {
+                let line = request.text("line") ?? ""
+                if line == "/stop" || line == "/status" {
+                    return await runPhoneCommandLine(line, context: context, deliver: deliver)
+                }
+                guard case .accepted(let allowed) = PhoneCommandTable.check(line), Self.pausedControl(allowed) else {
+                    return PhoneRequestResult(ok: false, code: "busy", lines: [])
+                }
+            }
             switch PhoneCommandTable.check(request.text("line") ?? "") {
             case .refused(let code):
                 return PhoneRequestResult(ok: false, code: code, lines: [])
@@ -232,13 +241,18 @@ extension ConversationManager {
     private func runPhoneCommandLine(_ line: String, context: PhoneRequestContext,
                                      deliver: @escaping @MainActor (PhoneRequestResult) -> Void) async -> PhoneRequestResult {
         let box = PhoneCaptureBox()
+        // A general command gate may refuse before routeUpgrade runs.
+        if line == "/upgrade" || line == "/upgrade check" || line.hasPrefix("/upgrade all ")
+            || line.hasPrefix("/upgrade cancel ") { box.code = "busy" }
         phoneRequestsRunForTesting += 1
-        await handleTerminalCommand(line, followUps: context.address, validity: context.validity, upgradePhone: context, deliver: { lines in
-            box.lines = lines
-            deliver(Self.phoneResult(lines))
-            if line == "/upgrade" { Self.upgradeDeliveredForTesting?() }
-        })
-        let result = Self.phoneResult(box.lines)
+        await Self.$phoneCapture.withValue(box) {
+            await handleTerminalCommand(line, followUps: context.address, validity: context.validity, upgradePhone: context, deliver: { lines in
+                box.lines = lines
+                deliver(box.result)
+                if line == "/upgrade" { Self.upgradeDeliveredForTesting?() }
+            })
+        }
+        let result = box.result
         sendPhoneStateChanged()
         return result
     }
@@ -249,8 +263,12 @@ extension ConversationManager {
 
     nonisolated(unsafe) static var upgradeDeliveredForTesting: (@MainActor () -> Void)?
 
-    /// What a request that lost its authority answers (nobody is told: the
-    /// host does not give a result to a link or pairing that is gone).
+    /// Scoped to one S8 capture so concurrent commands never share codes.
+    @TaskLocal private static var phoneCapture: PhoneCaptureBox?
+    static func phoneUpgradeCode(_ code: String) {
+        phoneCapture?.code = code
+    }
+
     static let revokedResult = PhoneRequestResult(ok: false, code: "revoked", lines: [])
 
     static func phoneResult(_ lines: [String]?) -> PhoneRequestResult {
@@ -267,4 +285,9 @@ extension ConversationManager {
 @MainActor
 private final class PhoneCaptureBox {
     var lines: [String]?
+    var code = "done"
+    var result: PhoneRequestResult {
+        guard code != "done" else { return ConversationManager.phoneResult(lines) }
+        return PhoneRequestResult(ok: UpgradeRefusal(rawValue: code) == nil, code: code, lines: lines ?? [])
+    }
 }

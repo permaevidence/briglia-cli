@@ -39,6 +39,7 @@ UNREVIEWED = "unreviewed"
 # app) does no I/O and opens no connection; the shared check lives in
 # briglia_link_boundary.py and is not allowlistable.
 import briglia_link_boundary
+import host_identity_scan
 
 
 def source_files():
@@ -247,6 +248,7 @@ def main():
         print(f"STALE       {k[0]}: {k[1]} (allowlisted but no longer an undecorated site)")
     problems += len(stale)
     problems += briglia_link_boundary.report()
+    problems += host_identity_scan.report()
     for line in backstop_problems(affinity_text, readiness_text):
         print(line)
         problems += 1

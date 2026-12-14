@@ -35,7 +35,7 @@ extension ConversationManager {
                 return self.activeRunId == nil && self.activeProcessingTask == nil && !self.isTurnActive
                     && !self.browserSettingsMutation
             },
-            destination: { [weak self] in self?.updateNoticeDestination() ?? UpdateNotice.Destination(channelKind: nil, chatId: nil, channelGeneration: 0) },
+            destination: { [weak self] in self?.releaseDestination() ?? UpdateNotice.Destination(channelKind: nil, chatId: nil, channelGeneration: 0) },
             channelGeneration: { kind in
                 guard let kind, let k = ChannelKind(rawValue: kind) else { return 0 }
                 return NoticeChannelGenerations.current(k)
@@ -128,7 +128,19 @@ extension ConversationManager {
     /// ambiguous; app and terminal a local emit. Never parked, never routed
     /// through `NoticeSeries` (its retries would duplicate these).
     func sendUpdateNoticeOnce(_ record: AttemptRecord) async -> UpdateNotice.SendOutcome {
-        await sendNoticeOnce(channelKind: record.channelKind, chatId: record.chatId,
+        guard !HostUpdates.shared.current.managed, record.channelKind != "host" else { return .dropped }
+        if record.channelKind == ChannelKind.phone.rawValue {
+            guard NoticeChannelGenerations.current(.phone) == record.channelGeneration,
+                  let service = phoneLink, let phones = record.phones else { return .dropped }
+            var result: UpdateNotice.SendOutcome = .accepted
+            for authority in phones {
+                guard let device = service.updateRecipient(authority) else { continue }
+                if case .taken = service.post(record.text, only: device.key, keepUndetermined: false, supervised: false) { continue }
+                result = .ambiguous
+            }
+            return result
+        }
+        return await sendNoticeOnce(channelKind: record.channelKind, chatId: record.chatId,
                              channelGeneration: record.channelGeneration, text: record.text)
     }
 

@@ -175,7 +175,7 @@ enum UpdateNotice {
         }
         // Retries whose window closed end as refused (already recorded).
         s.attempts.removeAll { r in
-            r.state == .refused && (r.attempt >= maxAttempts || env.now >= r.deadline)
+            r.state == .refused && ((r.hostID == nil && r.attempt >= maxAttempts) || env.now >= r.deadline)
         }
     }
 
@@ -349,6 +349,7 @@ enum UpdateNotice {
         var channelKind: String?
         var chatId: String?
         var channelGeneration: UInt64
+        var phones: [UpgradeAuthority]?
     }
 
     /// Applies every state change the proposal makes plus its `in-flight`
@@ -417,7 +418,7 @@ enum UpdateNotice {
             channelKind: destination.channelKind, chatId: destination.chatId,
             channelGeneration: destination.channelGeneration, text: capped(text, bytes: maxTextBytes),
             attempt: 1, firstAttemptAt: env.now, deadline: env.now.addingTimeInterval(retryWindow),
-            state: .inFlight, retryAfter: nil))
+            state: .inFlight, retryAfter: nil, phones: destination.phones))
     }
 
     // MARK: - Outcomes and retries (§5.5 steps 4-5)

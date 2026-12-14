@@ -68,6 +68,8 @@ enum PhoneLinkEpoch {
 
     /// A fresh random epoch, written with the phased atomic writer.
     static func writeFresh(directory: URL = StoragePaths.dataRoot) -> WriteOutcome {
+        UpgradeAuthority.publication.lock()
+        defer { UpgradeAuthority.publication.unlock() }
         var generator = SystemRandomNumberGenerator()
         let value = (0..<16).map { _ in String(format: "%02x", UInt8.random(in: 0...255, using: &generator)) }.joined()
         guard let data = try? JSONEncoder().encode(Document(v: 1, epoch: value)) else { return .notWritten }

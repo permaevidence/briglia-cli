@@ -2,6 +2,18 @@ import Foundation
 
 extension UpgradeIntent {
     var line: String {
+        if app != nil {
+            if pending {
+                if displayed != nil { return "Checking the selected Briglia update… (\(id))" }
+                return "Checking for an engine update… I’ll use what this check finds and the selected Mac app. (\(id))"
+            }
+            let parts = orderedSteps.map { step in
+                let name = step.kind == .cli ? "Engine" : "Briglia for Mac"
+                return "\(name) — \(step.publicOutcome ?? step.state.rawValue)"
+            }
+            let repair = app?.outcome == "damaged" ? " Reinstall Briglia for Mac." : ""
+            return "Briglia update \(id) — \(outcome ?? "in progress")\n" + parts.joined(separator: "\n") + repair
+        }
         if pending {
             if let target = displayed?.cli { return "Checking for an update… Only engine \(target.version) is selected. (\(id))" }
             return "Checking for an update… I’ll update the engine to what this check finds. (\(id))"
@@ -36,9 +48,11 @@ extension ConversationManager {
     /// The sole fall-through is a bare, ordinary upgrade.
     func routeUpgrade(_ argument: String) async -> Bool {
         guard !isRestoringMind else {
+            Self.phoneUpgradeCode("busy")
             try? await sendText(Self.memoryReplacementRefusal)
             return true
         }
+        Self.phoneUpgradeCode("done")
         let arg = argument.lowercased()
         let parts = arg.split(whereSeparator: { $0.isWhitespace }).map(String.init)
         let id = parts.count == 2 && UpgradeGeneration.hex(parts[1]) ? parts[1] : nil
@@ -51,6 +65,7 @@ extension ConversationManager {
             return true
         }
         if !AssistantProfile.isDefault && arg != "status" && !get {
+            Self.phoneUpgradeCode("revoked")
             try? await sendText("Updates are installed for the whole computer from your default assistant — send /upgrade there.")
             return true
         }
@@ -113,7 +128,8 @@ extension ConversationManager {
                 try? await sendText(record.line)
                 return true
             }
-            guard phone || view.active != nil else { return false }
+            let managed = HostUpdates.shared.view(generation: generation).managed
+            guard phone || managed || view.active != nil else { return false }
             let authority = try upgradeAuthority()
             let requestID: String
             if all {
@@ -123,13 +139,15 @@ extension ConversationManager {
                 requestID = view.epoch.issue(now: now)
             }
             guard let admission = try store.admit(now: now, generation: generation, id: requestID,
-                                                  authority: authority, token: all ? parts[1] : nil, joinOnly: !phone) else {
+                                                  authority: authority, token: all ? parts[1] : nil, joinOnly: !phone && !managed) else {
                 throw UpgradeRefusal.busy
             }
             resumeUpgradeIntent()
+            if !admission.excluded.isEmpty { Self.phoneUpgradeCode("not_included") }
             await reply(admission.line)
             return true
         } catch let uncertain as UpgradeIntentStore.Uncertain {
+            Self.phoneUpgradeCode("uncertain")
             if !get { resumeUpgradeIntent() }
             let recovery = phone ? "Look at Status › Update in a moment."
                 : uncertain.operationID.map { "Check /upgrade get \($0)." } ?? "Check /upgrade status."
@@ -142,10 +160,12 @@ extension ConversationManager {
             }
             return true
         } catch UpgradeRefusal.busy {
+            Self.phoneUpgradeCode("busy")
             await reply("The update store is busy. Please retry shortly.")
             return true
         } catch {
             let code = (error as? UpgradeRefusal) ?? .unreadable
+            Self.phoneUpgradeCode(code.rawValue)
             await reply(code == .superseded ? "Briglia’s update changed. Look again. (superseded)" : "Update request refused (\(code.rawValue)).")
             return true
         }

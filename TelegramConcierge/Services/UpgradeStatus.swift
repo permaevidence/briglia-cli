@@ -9,24 +9,27 @@ struct UpgradeStatus {
     let observation: UpgradeObservation
     let isDefault: Bool
     let available: Bool
+    let management: HostUpdates.View
 
-    init(now: Int, blocked: Bool) {
+    init(now: Int, blocked: Bool, store: UpgradeIntentStore = .live) {
         self.now = now
-        let view = UpgradeIntentStore.live.read(now: now).value
+        let view = store.read(now: now).value
         snapshot = view
+        management = view.map { HostUpdates.shared.view(generation: $0.epoch.generation) } ?? HostUpdates.shared.current
         observation = UpgradeObservation.current(view, now: now)
         isDefault = AssistantProfile.isDefault
         available = AssistantProfile.isDefault && !blocked && view != nil
     }
 
-    private func intent(_ record: UpgradeIntent, compact: Bool) -> [String: Any] {
-        let steps: [[String: Any]] = record.steps.map { step in
+    static func intent(_ record: UpgradeIntent, compact: Bool = false) -> [String: Any] {
+        let steps: [[String: Any]] = record.orderedSteps.map { step in
             ["kind": step.kind.rawValue, "state": step.state.rawValue,
-             "outcome": step.outcome.map { $0 as Any } ?? NSNull(), "step_gen": step.stepGen]
+             "outcome": step.publicOutcome.map { $0 as Any } ?? NSNull(), "step_gen": step.stepGen]
         }
         var out: [String: Any] = [
             "id": record.id, "steps": steps, "outcome": record.outcome.map { $0 as Any } ?? NSNull(),
-            "waiting_for": record.steps.first?.state == .waiting ? "free" as Any : NSNull()
+            "waiting_for": record.appReady || (record.appFirst == true && record.cli?.state == .waiting && !record.cliReady)
+                ? "host" as Any : (record.cli?.state == .waiting ? "free" as Any : NSNull())
         ]
         if !compact {
             out["aliases"] = record.aliases
@@ -48,7 +51,7 @@ struct UpgradeStatus {
             if !compact { fields["sequence"] = latest.sequence }
             result["latest"] = fields
         }
-        if compact { result["version"] = adaCLIVersion } else { result["eligible"] = observation.eligible }
+        if compact { result["version"] = adaCLIVersion } else { result["eligible"] = observation.installable }
         return result
     }
 
@@ -56,7 +59,7 @@ struct UpgradeStatus {
         var result: [String: Any] = ["schema": 1, "token": NSNull(), "generation": NSNull(), "upgrade_token": NSNull()]
         if let epoch = snapshot?.epoch {
             result["generation"] = epoch.generation
-            result["token"] = observation.selection.token
+            result["token"] = management.selection(observation).token
             if available, now > (epoch.expiredThrough ?? -1) { result["upgrade_token"] = epoch.issue(now: now) }
         }
         return result
@@ -65,14 +68,19 @@ struct UpgradeStatus {
     var host: [String: Any] {
         var out = common
         let setting = UpdateNoticeStore.readSetting(.live)
-        out["managed"] = false
+        out["managed"] = management.managed
         out["check_enabled"] = setting == .unreadable ? HostStoredState.notKnown as Any : setting.enabled
         out["executable"] = UpgradeService.executableURL.path
         out["cli"] = cli(compact: false)
-        out["active"] = snapshot?.active.map { intent($0, compact: false) as Any } ?? NSNull()
+        out["active"] = snapshot?.active.map { Self.intent($0, compact: false) as Any } ?? NSNull()
         out["app_step_wanted"] = NSNull()
-        out["notices"] = [[String: Any]]()
-        out["host_report_at"] = NSNull()
+        if available, let record = snapshot?.active, record.appReady, let app = record.app,
+           app.state == .wanted, let offer = management.offer, offer == record.offer,
+           record.validity(for: .app, read: { $0.validity() }) == .valid {
+            out["app_step_wanted"] = ["id": record.id, "step_gen": app.stepGen, "offer_id": offer.offer_id] as [String: Any]
+        }
+        out["notices"] = management.managed ? UpdateNoticeService.hostNotices(now: now) : [[String: Any]]()
+        out["host_report_at"] = management.at.map { $0 as Any } ?? NSNull()
         return out
     }
 
@@ -81,16 +89,18 @@ struct UpgradeStatus {
         var out = common
         out["assistant"] = isDefault ? "default" : "other"
         out["cli"] = cli(compact: true)
-        out["app"] = ["kind": "none", "version": NSNull(), "offer": NSNull(),
-                      "check": "none", "checked_at": NSNull()] as [String: Any]
+        let app = management.report?.app
+        out["app"] = ["kind": management.kind, "version": app.map { $0.version as Any } ?? NSNull(),
+                      "offer": management.offer.map { ["version": $0.version] as Any } ?? NSNull(),
+                      "check": app?.check ?? "none", "checked_at": app?.checked_at.map { $0 as Any } ?? NSNull()] as [String: Any]
         let active = snapshot?.active
-        out["active"] = active.map { intent($0, compact: true) as Any } ?? NSNull()
+        out["active"] = active.map { Self.intent($0, compact: true) as Any } ?? NSNull()
         if active == nil, let last = snapshot?.records.max(by: { $0.updated < $1.updated }),
            last.updated > now - 7 * 86400 {
-            out["settled"] = intent(last, compact: true)
+            out["settled"] = Self.intent(last, compact: true)
         }
-        out["can_update"] = out["upgrade_token"] is String && active == nil && observation.selection.cli != nil
-        out["can_cancel"] = available && active != nil && active?.decided == false
+        out["can_update"] = out["upgrade_token"] is String && active == nil && (management.offer != nil || (observation.selection.cli != nil && observation.installable))
+        out["can_cancel"] = available && active?.cancellable == true
         guard let data = try? JSONSerialization.data(withJSONObject: out, options: [.sortedKeys]) else { return nil }
         return try? LinkJSON.parse(bytes: Array(data), maximumBytes: 768)
     }

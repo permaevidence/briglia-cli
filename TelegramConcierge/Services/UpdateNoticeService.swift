@@ -205,6 +205,10 @@ final class UpdateNoticeService {
                 if deps.installed == adaCLIReleaseSequence, deps.installedVersion == adaCLIVersion,
                    domain == Self.noticeDomain(.effective), deps.platform == UpgradeService.platformKey {
                     s.upgradeObservation = UpgradeObservation.verified(manifest, now: Int(env.now.timeIntervalSince1970), floor: floor)
+                    if UpgradeService.minimumHostAPI(manifest) == nil {
+                        s.lastCheckProblem = "manifest_invalid"
+                        return (true, ())
+                    }
                 }
                 if manifest.sequence < floor {
                     // Below max(installed, persisted trust): always a lower
@@ -232,6 +236,7 @@ final class UpdateNoticeService {
         // At most one new notice per kind per tick.
         for _ in 0..<2 {
             guard deps.isIdle(), let record = consumeNext() else { return }
+            if record.hostID != nil { continue }
             let outcome = await deps.send(record)
             settle(record, outcome)
         }
@@ -262,6 +267,11 @@ final class UpdateNoticeService {
                                                     lang: deps.language(), surface: surface)
                 UpdateNotice.consume(&s, p, text: text, env: env, destination: destination,
                                      noticeGeneration: setting.generation, newClassId: deps.newClassId)
+                if destination.channelKind == "host", let i = s.attempts.firstIndex(where: { $0.kind == p.kind }) {
+                    s.attempts[i].hostID = HostContext.newInstanceID()
+                    s.attempts[i].text = ""
+                    Self.awaitAck(&s.attempts[i], now: env.now)
+                }
                 return (true, s.attempt(p.kind))
             }
             if record != nil { saveFailed = false }
@@ -279,7 +289,9 @@ final class UpdateNoticeService {
             try UpdateNoticeStore.transaction(deps.paths, now: env.now) { setting, s in
                 // After /deleteuserdata nothing is written back.
                 guard setting.generation == record.noticeGeneration else { return (false, ()) }
-                UpdateNotice.recordOutcome(&s, kind: record.kind, outcome, env: env)
+                var final = outcome
+                if case .refused = outcome, deps.destination().channelKind == "host" { final = .dropped }
+                UpdateNotice.recordOutcome(&s, kind: record.kind, final, env: env)
                 return (true, ())
             }
         } catch {
@@ -294,6 +306,15 @@ final class UpdateNoticeService {
         do {
             record = try UpdateNoticeStore.transaction(deps.paths, now: env.now) { setting, s in
                 guard setting.enabled else { return (false, nil) }
+                if let attempt = s.attempt(kind), attempt.state == .refused {
+                    if attempt.hostID == nil && deps.destination().channelKind == "host" {
+                        Self.endAttempt(&s, attempt, as: .dropped, now: env.now)
+                        return (true, nil)
+                    }
+                    if attempt.hostID != nil, env.now < attempt.deadline, attempt.attempt >= UpdateNotice.maxAttempts {
+                        return (false, nil)
+                    }
+                }
                 switch UpdateNotice.retryDecision(s, kind: kind, env: env, noticeGeneration: setting.generation,
                                                   channelGeneration: deps.channelGeneration) {
                 case .notYet:
@@ -303,6 +324,10 @@ final class UpdateNoticeService {
                     return (true, nil)
                 case .retry:
                     UpdateNotice.markRetryInFlight(&s, kind: kind)
+                    if let i = s.attempts.firstIndex(where: { $0.kind == kind && $0.hostID != nil }) {
+                        Self.awaitAck(&s.attempts[i], now: env.now)
+                        return (true, nil)
+                    }
                     return (true, s.attempt(kind))
                 }
             }

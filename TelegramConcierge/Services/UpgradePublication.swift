@@ -55,6 +55,11 @@ final class UpgradeWork: @unchecked Sendable {
         increment()
     }
 
+    var revision: UInt64 {
+        lock.lock(); defer { lock.unlock() }
+        return generation
+    }
+
     var free: UInt64? { withFree { $0 } }
 
     func withFree<T>(_ body: (UInt64) throws -> T) rethrows -> T? {
@@ -72,16 +77,17 @@ final class UpgradeWork: @unchecked Sendable {
 }
 
 extension UpgradeService {
-    static func hostRefusal(_ manifest: ReleaseSigning.Manifest) -> String? {
-        guard let object = try? JSONSerialization.jsonObject(with: manifest.payload) as? [String: Any] else { return "manifest_invalid" }
-        guard let field = object["min_host_api"] else { return nil }
+    static func minimumHostAPI(_ manifest: ReleaseSigning.Manifest) -> Int? {
+        guard let object = try? JSONSerialization.jsonObject(with: manifest.payload) as? [String: Any] else { return nil }
+        guard let field = object["min_host_api"] else { return 1 }
         guard let number = field as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
-              let minimum = Int(number.stringValue), minimum > 0 else { return "manifest_invalid" }
-        guard HostContext.isHosted else { return nil }
-        let features = ProcessInfo.processInfo.environment["BRIGLIA_HOST_FEATURES"] ?? ""
-        let values = features.split { $0 == "," || $0.isWhitespace }.filter { $0.hasPrefix("host_api_max=") }
-        let raw = values.count == 1 ? String(values[0].dropFirst("host_api_max=".count)) : ""
-        let maximum = raw.allSatisfy({ $0.isASCII && $0.isNumber }) ? max(1, Int(raw) ?? 1) : 1
+              !["f", "d"].contains(String(cString: number.objCType)),
+              let minimum = Int(number.stringValue), minimum > 0 else { return nil }
+        return minimum
+    }
+
+    static func hostRefusal(_ manifest: ReleaseSigning.Manifest, maximum: Int = HostContext.hostMaximum) -> String? {
+        guard let minimum = minimumHostAPI(manifest) else { return "manifest_invalid" }
         return minimum > maximum ? "needs_newer_host" : nil
     }
 }
@@ -159,28 +165,28 @@ struct IntentPublication {
                           record.steps.first?.state == .accepted, !record.decided, record.evidence == evidence,
                           record.evidence?.target.contentDigest == evidence.target.contentDigest,
                           record.selection.cli == evidence.target else { return .busy }
-                    UpgradeAuthority.publication.lock()
-                    defer { UpgradeAuthority.publication.unlock() }
-                    _ = try files.confirm(record, id: id)
-                    guard record.authorize(now: now) else { try files.save(record); return .busy }
-                    if let why = UpgradeService.hostRefusal(manifest) { return UpgradeCoordinator.Reason(rawValue: why) ?? .invalid }
-                    guard manifest.expires.timeIntervalSince1970 > Double(now) else { return .invalid }
-                    guard !HostExitPlan.closing, !Task.isCancelled,
-                          InstanceLease.isHeldInThisProcess,
-                          solo || MemberEntry.current?.held == true,
-                          solo != CoordinationMode.active else { return .busy }
-                    let saved = try UpgradeWork.shared.withFree { current -> Bool in
-                        guard current == work, cancellation.closeCancellation() else { return false }
-                        record.barrierID = barrierID
-                        record.previousPair = old
-                        record.steps[0].state = .deciding
-                        record.updated = now
-                        try files.save(record)
-                        UpgradeJournal.killPoint("decision")
-                        return true
+                    return try UpgradeAuthority.serialized(record.grants) {
+                        _ = try files.confirm(record, id: id)
+                        guard record.authorize(now: now) else { try files.save(record); return .busy }
+                        if let why = UpgradeService.hostRefusal(manifest) { return UpgradeCoordinator.Reason(rawValue: why) ?? .invalid }
+                        guard manifest.expires.timeIntervalSince1970 > Double(now) else { return .invalid }
+                        guard !HostExitPlan.closing, !Task.isCancelled,
+                              InstanceLease.isHeldInThisProcess,
+                              solo || MemberEntry.current?.held == true,
+                              solo != CoordinationMode.active else { return .busy }
+                        let saved = try UpgradeWork.shared.withFree { current -> Bool in
+                            guard current == work, cancellation.closeCancellation() else { return false }
+                            record.barrierID = barrierID
+                            record.previousPair = old
+                            record.steps[0].state = .deciding
+                            record.updated = now
+                            try files.save(record)
+                            UpgradeJournal.killPoint("decision")
+                            return true
+                        }
+                        guard saved == true else { return .busy }
+                        return nil
                     }
-                    guard saved == true else { return .busy }
-                    return nil
                 }
             }
         } catch UpgradeRefusal.busy { return .busy }

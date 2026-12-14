@@ -8,13 +8,16 @@ enum UpgradeAuthority: Codable, Hashable {
     // the final authorization and decision under intents.lock.
     static let publication = NSRecursiveLock()
     enum Validity { case valid, revoked, unknown }
-    case terminal
+    case terminal, app
     case telegram(bot: Int64, chat: Int64)
-    case phone(device: String, pairing: String, generation: Int64, link: String, wipe: Int64)
+    case phone(device: String, pairing: String, generation: Int64, link: String, wipe: Int64, switchEpoch: String? = nil)
+
+    var receivesText: Bool { self != .terminal && self != .app }
 
     var origin: String {
         switch self {
         case .terminal: return "terminal"
+        case .app: return "app"
         case .telegram: return "telegram"
         case .phone: return "phone"
         }
@@ -30,18 +33,21 @@ enum UpgradeAuthority: Codable, Hashable {
     static func phone(_ device: LinkDevice, link: String, epoch: String, wipe: Int64) -> Self {
         let id = ConversationManager.pairingID(assistant: link, phone: device.key,
                                               generation: device.pairingGeneration, pairedAt: device.pairedAt, resetEpoch: epoch)
-        return .phone(device: device.key.hex, pairing: id, generation: device.pairingGeneration, link: link, wipe: wipe)
+        return .phone(device: device.key.hex, pairing: id, generation: device.pairingGeneration, link: link, wipe: wipe, switchEpoch: PhoneGrantEpoch.read())
     }
 
-    /// C2 adds the durable switch-off revocation here. A recovered link or
+    /// An explicit Off changes the durable epoch. A recovered link or
     /// restarted image does not by itself end this grant.
     func validity() -> Validity {
-        if self == .terminal { return .valid }
+        if !receivesText { return .valid }
         guard let settings = HostStoredState.settings().value else { return .unknown }
         switch self {
-        case .terminal: return .valid
+        case .terminal, .app: return .valid
         case .telegram: return self == Self.telegram(settings) ? .valid : .revoked
-        case .phone(let device, _, _, let identity, let wipe):
+        case .phone(let device, _, _, let identity, let wipe, let recorded):
+            let current = PhoneGrantEpoch.read()
+            guard current != PhoneLinkEpoch.unreadableMarker, recorded != PhoneLinkEpoch.unreadableMarker else { return .unknown }
+            guard current == recorded else { return .revoked }
             if let raw = settings[KeychainHelper.phoneAppEnabledKey] {
                 guard let enabled = PhoneAppSwitch.parse(raw) else { return .unknown }
                 if !enabled { return .revoked }
@@ -84,5 +90,45 @@ extension ConversationManager {
               case .telegram(_, let chat) = authority, replyAddress?.kind == .telegram,
               replyAddress?.chatId == String(chat) else { throw UpgradeRefusal.revoked }
         return authority
+    }
+}
+
+/// Separate from the switch setting and the link's own reset epoch. No
+/// pairing, route, or other phone setting changes when the switch goes Off.
+enum PhoneGrantEpoch {
+    static var url: URL { StoragePaths.configRoot.appendingPathComponent("upgrade-phone-epoch") }
+    static func read() -> String? {
+        switch HostFiles.read(url) {
+        case .absent: return nil
+        case .notKnown: return PhoneLinkEpoch.unreadableMarker
+        case .value(let data):
+            let value = String(decoding: data, as: UTF8.self)
+            return UpgradeGeneration.hex(value) ? value : PhoneLinkEpoch.unreadableMarker
+        }
+    }
+    static func revoke() throws {
+        _ = try PrivateStorage.writeAtomicallyPhased(Data(HostContext.newInstanceID().utf8), to: url, mode: 0o600)
+    }
+}
+
+extension UpgradeAuthority {
+    static func serialized<T>(_ grants: [UpgradeIntent.Grant], _ body: () throws -> T) throws -> T {
+        publication.lock()
+        defer { publication.unlock() }
+        guard grants.contains(where: { $0.authority.origin == "phone" }) else { return try body() }
+        // Initialize the process switch before entering the non-reentrant lock.
+        PhoneAppSwitch.initialize()
+        var entered = false
+        do {
+            return try KeychainHelper.withStoreLock { _ in
+                entered = true
+                return try body()
+            }
+        } catch {
+            // Unreadable settings cannot authorize a publication. Preserve
+            // any uncertainty from a write once the critical section began.
+            guard entered else { throw UpgradeRefusal.busy }
+            throw error
+        }
     }
 }

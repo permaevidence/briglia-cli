@@ -11,7 +11,11 @@ struct UpgradeObservation: Codable, Equatable {
     var baseline = adaCLIReleaseSequence
     var latest: UpgradeSelection.Target?
     var security = "unknown"
+    // Keep platform availability separate from this image's host gate.
     var eligible = false
+    var minimumHostAPI: Int?
+    var needsHost: Bool { (minimumHostAPI ?? 1) > HostContext.hostMaximum }
+    var installable: Bool { eligible && !needsHost }
     var expires: Int?
     var failure: String?
 
@@ -29,6 +33,8 @@ struct UpgradeObservation: Codable, Equatable {
                          platform: String? = UpgradeService.platformKey) -> Self {
         var result = Self(checkedAt: now, check: "failed", failure: "manifest_invalid")
         guard let platform else { result.failure = "no_build"; return result }
+        guard let minimum = UpgradeService.minimumHostAPI(manifest) else { return result }
+        result.minimumHostAPI = minimum
         result.platform = platform
         switch UpgradeService.decide(manifest: manifest, installedVersion: adaCLIVersion,
                                      ownSequence: adaCLIReleaseSequence, persistedSequence: floor, platform: platform) {
@@ -82,6 +88,7 @@ struct UpgradeObservation: Codable, Equatable {
     var message: String {
         guard check == "ok", let latest else { return "Couldn’t check for updates (\(failure ?? "failed"))." }
         if noBuild { return "Briglia \(latest.version) has no compatible build for this computer." }
+        if newer && needsHost { return "Briglia \(latest.version) needs a newer Mac app." }
         return newer ? "Briglia \(latest.version) is available." : "Briglia is up to date (\(latest.version))."
     }
 }
@@ -139,13 +146,18 @@ extension ConversationManager {
         }
         let result = try await fetchUpgradeObservation()
         let oneOff = result.message + " Briglia couldn't refresh the displayed update status."
-        guard let generation else { return oneOff }
+        guard let generation else {
+            if case .busy = store.read(now: upgradeClock()) { Self.phoneUpgradeCode("busy") }
+            else { Self.phoneUpgradeCode("request_unreadable") }
+            return oneOff
+        }
         do {
             try store.transaction(now: upgradeClock()) { files, view in
                 guard generation == view.epoch.generation else { throw UpgradeRefusal.stale }
                 try files.write(result, "check.json")
             }
-        } catch UpgradeRefusal.busy { return oneOff }
+        } catch UpgradeRefusal.busy { Self.phoneUpgradeCode("busy"); return oneOff }
+        sendPhoneStateChanged()
         return result.message
     }
 
@@ -231,10 +243,11 @@ extension ConversationManager {
         let work: UpgradeIntent?
         do {
             let view = try UpgradeIntentStore.live.startup(now: now)
+            if let record = view.active, record.app?.state.terminal == false { scheduleHostWait(record) }
             guard let record = view.active, record.pending else {
                 cancelPendingCheck()
                 uncommittedUpgradeCheck = nil
-                if let record = view.active { scheduleUpgradeExecution(record) }
+                if let record = view.active, record.cliReady { scheduleUpgradeExecution(record) }
                 else if upgradeExecution == nil { discardUpgradeStaging() }
                 scheduleUpgradeResults(view)
                 return

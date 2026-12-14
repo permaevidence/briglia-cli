@@ -172,16 +172,19 @@ struct DeviceRecord: Sendable {
     var cutoff: Int64
     /// The newest wipe generation the device has confirmed.
     var wipeAcknowledged: Int64
+    var updatesUI = false
 
     /// Nothing at or below this number is transmitted to the device again.
     var settledThrough: Int64 { max(acknowledged, max(floor, cutoff)) }
 
     var json: LinkJSON {
-        .object([
+        var fields: [LinkJSON.Member] = [
             .text("key", key), .text("name", name), .number("paired", pairedAt), .number("pairing", pairing),
             .number("counter", counter), .number("acked", acknowledged), .number("floor", floor),
             .number("cutoff", cutoff), .number("wipeAcked", wipeAcknowledged),
-        ])
+        ]
+        if updatesUI { fields.append(.init("caps", .array([.string("updates_ui")]))) }
+        return .object(fields)
     }
 
     init(key: String, name: String, pairedAt: Int64, pairing: Int64, wipeAcknowledged: Int64) {
@@ -197,7 +200,11 @@ struct DeviceRecord: Sendable {
     }
 
     init(_ value: LinkJSON) throws {
-        let record = try LinkRecord(value, ["key", "name", "paired", "pairing", "counter", "acked", "floor", "cutoff", "wipeAcked"])
+        let record = try LinkRecord(value, ["key", "name", "paired", "pairing", "counter", "acked", "floor", "cutoff", "wipeAcked", "caps"])
+        if let caps = record.maybe("caps") {
+            guard caps == .array([.string("updates_ui")]) else { throw LinkRecord.Failure() }
+            updatesUI = true
+        }
         key = try record.key("key")
         name = try record.text("name")
         pairedAt = try record.whole("paired")

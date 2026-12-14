@@ -126,6 +126,7 @@ extension PhoneManagerLab {
         await sgUpgrade(manager, phone, prior: previous)
         await sgStopOrder()
         await sgTwoPhones()
+        await updateRouting()
     }
 
     private func sgUpgrade(_ manager: ConversationManager, _ phone: TransportPhone, prior: String) async {
@@ -148,10 +149,13 @@ extension PhoneManagerLab {
         log.check("SGU1 explicit check and a changed selection refused",
                   check?.lines.joined().contains("9.9.21") == true && stale?.lines.joined().contains("superseded") == true
                     && manager.activeUpgradeLine == nil)
+        log.check("SGU codes: check and superseded", check?.ok == true && check?.code == "done"
+                  && stale?.ok == false && stale?.code == "superseded")
         let forged = String(issued.dropLast()) + (issued.last == "a" ? "b" : "a")
         for (reason, id) in [("invalid", forged), ("expired", epoch.issue(now: clock.now - 86400)), ("previous generation", prior)] {
             await sgCommand(phone, id, "/upgrade all \(token)")
             let refused = await sgAwaitResult(phone, id)
+            log.check("SGU invalid token code", refused?.ok == false && refused?.code == "invalid_token")
             log.check("SGU1a \(reason) admission id refused through S8",
                       refused?.lines.joined().contains("invalid_token") == true && manager.activeUpgradeLine == nil)
         }
@@ -162,6 +166,8 @@ extension PhoneManagerLab {
         }
         await sgCommand(phone, "sg-update-cancel", "/upgrade cancel \(active.id)")
         let cancelled = await sgAwaitResult(phone, "sg-update-cancel")
+        log.check("SGU codes: selected update and cancellation",
+                  reply?.ok == true && reply?.code == "done" && cancelled?.ok == true && cancelled?.code == "done")
         log.check("SGU2 displayed engine only, durable phone grant, cancel by displayed id",
                   active.id == issued && reply?.lines.joined().contains("waiting") == true && active.steps.map(\.kind) == [.cli]
                     && active.grants.first?.authority.origin == "phone" && active.grants.first?.authority.validity() == .valid
@@ -178,6 +184,7 @@ extension PhoneManagerLab {
         HostDir.failReplaceFlushForTesting = { $0 == uncertainID + ".json" }
         await sgCommand(phone, uncertainID, "/upgrade all \(token)")
         let uncertain = await sgAwaitResult(phone, uncertainID)?.lines.joined() ?? ""
+        log.check("SGU uncertain is distinct from refusal", sgResults(phone).contains { $0.id == uncertainID && $0.code == "uncertain" && $0.ok })
         HostDir.failReplaceFlushForTesting = nil
         await sgStateGet(phone, "sg-update-recovery", ["status"])
         let refreshed = await sgAwaitState(phone, "sg-update-recovery")

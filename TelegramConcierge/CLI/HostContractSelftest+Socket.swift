@@ -54,6 +54,7 @@ enum HostContractSocket {
         HostQuit.shutdownHandler = { shutdowns += 1 }
         HostQuit.shared.resetForTesting()
         await activity(log, manager: manager)
+        await updates(log, manager: manager)
         HostContext.setForTesting(nil)
     }
 

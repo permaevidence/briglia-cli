@@ -165,6 +165,8 @@ struct AttemptRecord: Codable, Equatable {
     var deadline: Date
     var state: State
     var retryAfter: Date?
+    var hostID: String?
+    var phones: [UpgradeAuthority]?
 }
 
 /// `~/.config/briglia/update-check.json` (§5.6): the user's setting plus

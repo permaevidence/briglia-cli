@@ -36,6 +36,8 @@ public struct LinkDevice: Sendable {
     public let floor: Int64
     public let cutoff: Int64
     public let wipeAcknowledged: Int64
+    var advertisedUpdatesUI = false
+    public var updatesUI: Bool { advertisedUpdatesUI }
 }
 
 /// `InboundItem` under a name a host can always write: the CLI has a type
@@ -333,7 +335,7 @@ public struct AssistantLink {
             return LinkDevice(
                 key: key, name: record.name, pairedAt: record.pairedAt, pairingGeneration: record.pairing,
                 counter: record.counter, acknowledged: record.acknowledged, floor: record.floor, cutoff: record.cutoff,
-                wipeAcknowledged: record.wipeAcknowledged)
+                wipeAcknowledged: record.wipeAcknowledged, advertisedUpdatesUI: record.updatesUI)
         }
     }
 

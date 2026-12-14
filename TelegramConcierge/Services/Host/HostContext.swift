@@ -32,13 +32,14 @@ import Darwin
 /// these variables.
 enum HostContext {
     static let hostKey = "BRIGLIA_HOST"
+    static let featuresKey = "BRIGLIA_HOST_FEATURES"
     static let nonceKey = "BRIGLIA_HOST_NONCE"
     static let instanceKey = "BRIGLIA_INSTANCE_ID"
     static let imageKey = "BRIGLIA_IMAGE"
     static let inheritedKey = "BRIGLIA_HOST_INHERITED"
 
     /// Every variable an independent Briglia must not inherit.
-    static let allKeys = [hostKey, nonceKey, instanceKey, imageKey, inheritedKey]
+    static let allKeys = [hostKey, nonceKey, instanceKey, imageKey, inheritedKey, featuresKey]
 
     /// The version of this contract (`host_api` in `host_status` and
     /// `setup-api discover`).
@@ -63,6 +64,9 @@ enum HostContext {
         var instanceID = ""
         var image = 1
         var adopted = false
+        var features = Set<String>()
+        var maximum = 1
+        var parent: HostPeer.Parent?
     }
 
     nonisolated(unsafe) private static var state = State()
@@ -75,6 +79,7 @@ enum HostContext {
         lock.lock(); defer { lock.unlock() }
         guard !state.adopted else { return }
         state = read(environment: ProcessInfo.processInfo.environment, pid: getpid(), headless: headless)
+        state.parent = HostPeer.parent()
         // The instance values are for this image only.
         unsetenv(instanceKey)
         unsetenv(imageKey)
@@ -86,6 +91,13 @@ enum HostContext {
         var s = State()
         s.adopted = true
         s.headless = headless
+        let features = (environment[featuresKey] ?? "").split { $0 == "," || $0.isWhitespace }.map(String.init)
+        s.features = Set(features)
+        let maxima = features.filter { $0.hasPrefix("host_api_max=") }
+        if maxima.count == 1 {
+            let digits = maxima[0].dropFirst("host_api_max=".count)
+            if digits.allSatisfy({ $0.isASCII && $0.isNumber }), let n = Int(digits), n > 0 { s.maximum = n }
+        }
         s.hostValue = environment[hostKey].flatMap { $0.isEmpty ? nil : $0 }
         s.nonce = environment[nonceKey].flatMap { $0.isEmpty ? nil : $0 }
         s.inherited = environment[inheritedKey] == "1"
@@ -135,6 +147,16 @@ enum HostContext {
     /// `BRIGLIA_HOST` is in this process's start environment at all: such a
     /// start never records its `PATH` (`LastPath`).
     static var hostVariablePresent: Bool { current().hostValue != nil }
+
+    static var parent: HostPeer.Parent? { current().parent }
+    static var unified: Bool { isHosted && current().features.contains("unified_updates") }
+    static var hostMaximum: Int {
+        #if os(macOS)
+        return isHosted ? current().maximum : Int.max
+        #else
+        return Int.max
+        #endif
+    }
 
     static var nonce: String? { isHosted ? current().nonce : nil }
     static var instanceID: String { current().instanceID }

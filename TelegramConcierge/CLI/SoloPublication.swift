@@ -136,7 +136,7 @@ enum SoloPublication {
         switch UpgradeIntentStore.live.read(now: Int(Date().timeIntervalSince1970)) {
         case .absent: break
         case .value(let view):
-            if let record = view.active, !record.pending, record.steps.first?.state != .waiting { throw UpgradeRefusal.busy }
+            if let record = view.active, record.cliReady, !record.pending, record.steps.first?.state != .waiting { throw UpgradeRefusal.busy }
         default: throw UpgradeRefusal.unreadable
         }
         return exclusive

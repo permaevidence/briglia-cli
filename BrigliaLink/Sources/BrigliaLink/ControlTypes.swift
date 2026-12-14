@@ -105,7 +105,10 @@ extension ControlType {
             return [F.required("id", W.id), F.required("ok", .flag), F.required("code", .token(32)),
                     F.required("lines", .list(.text(4_096), 200))]
         case .stateGet:
+            // Build 7 advertises updates_ui after seeing schema 1. Unknown
+            // capability tokens have no effect. Absence preserves old peers.
             return [F.required("id", W.id), F.required("sections", .list(.choice(W.sections), 8)),
+                    F.possible("caps", .list(.token(32), 8)),
                     F.possible("provider", .token(32)), F.possible("server", .token(64))]
         case .state:
             return [F.required("id", W.id), F.required("v", .integer(1, 1_000)), F.required("sections", .keyed(W.sections))]

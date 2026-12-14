@@ -1,0 +1,181 @@
+import Foundation
+#if os(macOS)
+import Darwin
+import Security
+#endif
+
+enum HostPeer {
+    struct Parent: Equatable {
+        let pid: Int32
+        let seconds: UInt64
+        let micros: UInt64
+    }
+
+    static func parent() -> Parent? {
+        #if os(macOS)
+        let pid = getppid()
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard pid > 1, proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
+              info.pbi_start_tvsec > 0, getppid() == pid else { return nil }
+        return Parent(pid: pid, seconds: info.pbi_start_tvsec, micros: info.pbi_start_tvusec)
+        #else
+        return nil
+        #endif
+    }
+
+    static func matches(_ adopted: Parent?, current: Parent?, pid: Int32, valid: Bool) -> Bool {
+        guard let adopted else { return false }
+        return valid && adopted == current && adopted.pid == pid
+    }
+
+    static var signingRequirement: String {
+        if adaCLIVersion.hasSuffix("-dev") {
+            return #"(identifier "com.permaevidence.briglia.mac.lab.host" or identifier "com.permaevidence.briglia.mac.test.host" or identifier "com.permaevidence.briglia.mac.vm.host")"#
+        }
+        return #"anchor apple generic and identifier "com.permaevidence.briglia.mac.host" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "D3NH2BPWCU""#
+    }
+
+    static func authenticated(_ fd: Int32) -> Bool {
+        #if os(macOS)
+        var token = audit_token_t()
+        var size = socklen_t(MemoryLayout<audit_token_t>.size)
+        guard HostContext.unified, let adopted = HostContext.parent, parent() == adopted,
+              getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &size) == 0,
+              size == MemoryLayout<audit_token_t>.size else { return false }
+        let pid = Int32(bitPattern: token.val.5)
+        guard pid == adopted.pid else { return false }
+        // Bind the guest lookup to this connection's process incarnation.
+        let audit = withUnsafeBytes(of: token) { Data($0) }
+        let attributes = [kSecGuestAttributeAudit as String: audit] as CFDictionary
+        var guest: SecCode?
+        var requirement: SecRequirement?
+        guard SecCodeCopyGuestWithAttributes(nil, attributes, [], &guest) == errSecSuccess, let guest,
+              SecRequirementCreateWithString(signingRequirement as CFString, [], &requirement) == errSecSuccess,
+              let requirement else { return false }
+        let valid = SecCodeCheckValidity(guest, [], requirement) == errSecSuccess
+        return matches(adopted, current: parent(), pid: pid, valid: valid)
+        #else
+        return false
+        #endif
+    }
+}
+
+struct HostReport: Decodable {
+    enum Failure: Error { case staleImage }
+    struct Launch: Decodable, Equatable {
+        let instance_id: String
+        let image: Int
+        static var current: Self { .init(instance_id: HostContext.instanceID, image: HostContext.image) }
+    }
+    struct Offer: Codable, Equatable {
+        let offer_id: String
+        let version: String
+        let sequence: Int
+        let host_api: Int
+        var valid: Bool {
+            HostReport.identifier(offer_id) && HostReport.version(version) && sequence > 0 && host_api > 0
+        }
+    }
+    struct App: Decodable {
+        let version: String
+        let sequence: Int
+        let offer: Offer?
+        let checked_at: Int?
+        let check: String
+    }
+    struct Receipt: Decodable {
+        static let preAuthorizationFailures: Set<String> = ["not_opened", "failed", "superseded"]
+        let id: String
+        let step_gen: Int
+        let state: String
+        let txn: String?
+        let outcome: String?
+        var claim: String? = nil
+
+        static func failureCode(_ value: String) -> Bool {
+            value.utf8.count <= 49
+                && value.range(of: #"^[a-z0-9_]{1,24}(:[a-z0-9_]{1,24})?\z"#, options: .regularExpression) != nil
+        }
+
+        var valid: Bool {
+            guard claim.map(HostReport.identifier) != false else { return false }
+            // Without a separate outcome the state itself is the code.
+            guard let outcome else { return true }
+            return state == "failed" ? Self.failureCode(outcome) : outcome == state
+        }
+    }
+    let generation: Int
+    let launch: Launch
+    let updater: String
+    let host_api_max: Int
+    let app: App
+    let steps: [Receipt]
+    let notices_acked: [String]
+
+    static func identifier(_ value: String) -> Bool {
+        !value.isEmpty && value.utf8.count <= 256 && value.utf8.allSatisfy { (33...126).contains($0) }
+    }
+    static func version(_ value: String) -> Bool {
+        value.utf8.count <= 32 && value.range(of: #"^[0-9][0-9A-Za-z.+-]*$"#, options: .regularExpression) != nil
+    }
+    var valid: Bool {
+        ["ok", "unavailable", "leaving"].contains(updater) && host_api_max > 0
+            && Self.version(app.version) && app.sequence >= 0 && app.offer?.valid != false
+            && (app.checked_at ?? 0) >= 0 && ["ok", "failed", "none", "off"].contains(app.check)
+            && (app.checked_at == nil) == (app.check == "none") && steps.allSatisfy(\.valid)
+    }
+}
+
+/// A report belongs only to the current process image. Never persist the
+/// management bit or derive host capability from the nonce or the report.
+final class HostUpdates: @unchecked Sendable {
+    static let shared = HostUpdates()
+    private let lock = NSLock()
+    private var latest: (HostReport, Int, ContinuousClock.Instant)?
+    struct View {
+        var kind = "none"
+        var report: HostReport?
+        var at: Int?
+        var managed: Bool { kind == "managed" }
+        var offer: HostReport.Offer? { managed ? report?.app.offer : nil }
+        func selection(_ check: UpgradeObservation) -> UpgradeSelection {
+            var choice = check.selection
+            choice.offerID = offer?.offer_id
+            return choice
+        }
+    }
+
+    func record(_ report: HostReport, now: Int, instant: ContinuousClock.Instant = .now) {
+        lock.lock(); defer { lock.unlock() }
+        latest = (report, now, instant)
+    }
+
+    func view(generation: Int?, instant: ContinuousClock.Instant = .now) -> View {
+        #if os(macOS)
+        guard HostContext.isHosted else { return View() }
+        guard HostContext.unified else { return View(kind: "legacy_host") }
+        lock.lock(); defer { lock.unlock() }
+        guard let (report, at, received) = latest, report.generation == generation,
+              report.launch == .current, let parent = HostContext.parent, parent == HostPeer.parent(),
+              instant >= received, instant - received < .seconds(86_400) else {
+            return View(kind: "host_unreported")
+        }
+        return View(kind: report.updater == "ok" ? "managed" : "host_unreported", report: report, at: at)
+        #else
+        return View()
+        #endif
+    }
+
+    func invalidate() {
+        lock.lock(); defer { lock.unlock() }
+        latest = nil
+    }
+
+    var current: View {
+        lock.lock()
+        let generation = latest?.0.generation
+        lock.unlock()
+        return view(generation: generation)
+    }
+}

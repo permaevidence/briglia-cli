@@ -104,6 +104,7 @@ extension UpgradeIntentStore.Files {
             guard epoch == nil || epoch?.generation == pending.oldGeneration else { throw UpgradeIntentStore.Repair("generation") }
             try write(UpgradeGeneration(generation: pending.newGeneration), "generation")
         }
+        HostUpdates.shared.invalidate()
         // An earlier generation rename might still lack its directory sync.
         guard directory.flush() else { throw UpgradeIntentStore.Uncertain(operationID: nil) }
         // Retry on startup while the commit witness still exists.

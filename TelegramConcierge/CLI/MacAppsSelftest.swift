@@ -55,6 +55,7 @@ struct MacAppsSelftest: ParsableCommand {
             return
         }
         #if os(macOS)
+        if !PackSeams.isDev { try MacAppsFixture.checkHostIdentities(development: false) }
         // MF41's CI relaxation is selftest-only and seam-gated: never on in a release version,
         // whatever the environment says (the product's WebKit admission never reads it).
         if MatrixVerdict.ciMode(environment: [MatrixVerdict.key: "1", "GITHUB_ACTIONS": "true"], version: "9.9.9")
@@ -193,6 +194,24 @@ final class MacAppsHarness {
 // MARK: - Fixtures
 
 enum MacAppsFixture {
+    /// Exercise the exact Security requirement used by the socket, including
+    /// in the version-stripped build made by release_config_test.py.
+    static func checkHostIdentities(development: Bool) throws {
+        let accepted = ["lab", "test", "vm"]
+        for variant in accepted + ["tester", ""] {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let identifier = "com.permaevidence.briglia.mac." + (variant.isEmpty ? "" : variant + ".") + "host"
+            let app = try makeApp(in: dir, .chrome, version: "1.0", signing: .unsigned, bundleId: identifier)
+            try sign(app, identifier: identifier)
+            let control = MacCodeCheck.validate(app.path, requirement: "identifier \"\(identifier)\"", depth: .deep)
+            let check = MacCodeCheck.validate(app.path, requirement: HostPeer.signingRequirement, depth: .deep)
+            guard control.ok, check.ok == (development && accepted.contains(variant)) else {
+                throw PackStoreError("Unexpected host identity result for \(identifier) (\(control.status), \(check.status))")
+            }
+        }
+    }
+
     static func fixtureId(_ id: MacAppID) -> String { "org.briglia.fixture.\(id.rawValue)" }
 
     /// The fixture spec: same folder name and bundle id as production, but a

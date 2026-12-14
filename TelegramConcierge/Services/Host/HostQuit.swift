@@ -82,6 +82,8 @@ final class HostQuit {
         var writeStopIntent: @MainActor (_ requestID: String) -> HostIntent.StopWrite
     }
 
+    private var drainingSequence: Int64?
+    private var socketCarried = false
     private(set) var latest: (seq: Int64, attempt: String, decision: Decision)?
     private(set) var acceptedAttempt: String?
     /// What was accepted is a stop (a hand-over accepted first can still
@@ -151,6 +153,7 @@ final class HostQuit {
     // MARK: The decision
 
     func quit(_ request: Request, on surface: Surface) -> Decision {
+        if let drainingSequence, request.seq < drainingSequence { return .superseded }
         if let kept = latest {
             if request.seq < kept.seq { return .superseded }
             if request.seq == kept.seq { return kept.decision }
@@ -222,6 +225,7 @@ final class HostQuit {
     }
 
     func cancel(attempt: String, seq: Int64) -> Decision {
+        if let drainingSequence, seq < drainingSequence { return .superseded }
         if let kept = latest {
             if seq < kept.seq { return .superseded }
             if seq == kept.seq, kept.decision == .accepted { return .accepted }
@@ -260,6 +264,8 @@ final class HostQuit {
     /// Selftests only.
     func resetForTesting() {
         latest = nil
+        socketCarried = false
+        drainingSequence = nil
         acceptedAttempt = nil
         acceptedStop = false
         openDeliveries.removeAll()
@@ -356,11 +362,46 @@ final class HostQuit {
     var carryingForTesting: Int { carrying }
     var savesOpenForTesting: Int { openSaves.count }
 
+    /// Update hand-over alone may suspend. Reserve the sequence while
+    /// draining. A cancellation or newer attempt still wins at the final
+    /// synchronous decision, and an identical retry waits for its answer.
+    func updateHandover(_ request: Request, manager: ConversationManager) async -> Decision {
+        let surface = Surface.live(manager)
+        if request.seq <= (latest?.seq ?? 0) || request.instanceID != surface.instanceID || accepted {
+            return quit(request, on: surface)
+        }
+        if let drainingSequence, request.seq < drainingSequence { return .superseded }
+        func decide(_ blocker: String?) -> Decision {
+            var final = surface
+            final.restartBlocker = { blocker }
+            return quit(request, on: final)
+        }
+        if let blocker = manager.hostRestartBlocker() { return decide(blocker) }
+        guard drainingSequence == nil else { return decide("update") }
+        drainingSequence = request.seq
+        defer { drainingSequence = nil }
+        let work = UpgradeWork.shared.revision
+        if let reason = await manager.upgradeBusyReason(initiating: true, free: true) { return decide(reason) }
+        if let blocker = manager.hostRestartBlocker() { return decide(blocker) }
+        guard !sealed, !accepted, request.seq > (latest?.seq ?? 0) else { return decide("update") }
+        manager.pauseAdmission()
+        defer {
+            if !accepted && manager.upgradeParkedFor == nil { manager.resumeAdmission() }
+        }
+        await manager.drainUpgradeIngress()
+        if let reason = await manager.upgradeBusyReason(initiating: true, free: true) { return decide(reason) }
+        guard !sealed, !Task.isCancelled, manager.admissionPaused,
+              manager.upgradeParkedFor == nil, !manager.upgradePollingProducers,
+              manager.phoneLink?.upgradeRequestsBusy != true,
+              UpgradeWork.shared.revision == work else { return decide("update") }
+        return decide(nil)
+    }
+
     // MARK: The socket requests
 
     /// `quit` and `quit_cancel`, decided and answered here without a
-    /// suspension. A request with a missing or invalid field decides nothing.
-    func handle(type: String, object: [String: Any], ref: String?, manager: ConversationManager, client: ClientHandle) {
+    /// suspension except for update readiness. Invalid fields decide nothing.
+    func handle(type: String, object: [String: Any], ref: String?, manager: ConversationManager, client: ClientHandle) async {
         func invalid(_ what: String) {
             var event: [String: Any] = ["type": "error", "message": "\(type): \(what)"]
             if let ref { event["ref"] = ref }
@@ -394,20 +435,30 @@ final class HostQuit {
 
         guard let instance = object["instance_id"] as? String, !instance.isEmpty else { return invalid("missing instance_id") }
         guard let intent = object["intent"] as? String, intent == "stop" || intent == "handover" else { return invalid("intent must be stop or handover") }
-        guard let condition = object["condition"] as? String, condition == "idle" || condition == "confirmed" else {
+        guard let condition = object["condition"] as? String, condition == "idle" || condition == "confirmed" || (intent == "handover" && condition == "update_ready") else {
             return invalid("condition must be idle or confirmed")
         }
-        // A hand-over is always "if idle".
-        guard intent == "stop" || condition == "idle" else { return invalid("a handover is sent with condition idle") }
+        guard intent == "stop" || condition != "confirmed" else { return invalid("a handover is sent with condition idle") }
 
+        while type == "quit" && drainingSequence == seq {
+            if Task.isCancelled { return }
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        guard !sealed else { return }
         let wasAccepted = accepted
-        let decision = quit(Request(attempt: attempt, seq: seq, instanceID: instance, stop: intent == "stop", confirmed: condition == "confirmed"),
-                            on: .live(manager))
+        let request = Request(attempt: attempt, seq: seq, instanceID: instance, stop: intent == "stop", confirmed: condition == "confirmed")
+        let decision: Decision
+        if condition == "update_ready" {
+            decision = await updateHandover(request, manager: manager)
+        } else {
+            decision = quit(request, on: .live(manager))
+        }
         reply["type"] = "quit_result"
         reply["decision"] = decision.decision
         reply["reason"] = decision.reason ?? NSNull()
         client.send(reply)
-        if !wasAccepted, accepted {
+        if !wasAccepted, decision == .accepted, !socketCarried, acceptedAttempt == attempt {
+            socketCarried = true
             carryOut(manager: manager) { await client.whenWritten(timeout: Self.socketReplySeconds) }
         } else if decision == .accepted {
             // The kept decision, asked again (its first reply was lost,
