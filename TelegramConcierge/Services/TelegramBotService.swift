@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Glibc)
+import Glibc
+#else
+import Darwin
+#endif
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
@@ -7,6 +12,38 @@ import CryptoKit
 #else
 import Crypto
 #endif
+
+/// The service, token rotation, wipe recovery and startup sweep can run in
+/// different processes. Hold the same profile-local lock across every
+/// temporary write through rename, and across enumeration and deletion.
+enum TelegramOffsetFiles {
+    static let name = "telegram_offset.json"
+
+    static func withLock(in root: URL, wait: Double = 5, _ body: (HostDir) throws -> Void) throws {
+        let fd = open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard fd >= 0 else { throw UpgradeRefusal.unreadable }
+        let directory = HostDir(descriptor: fd)
+        directory.requireSingleLink = true
+        guard let lock = directory.lock("telegram_offset.lock", waitSeconds: wait) else { throw UpgradeRefusal.unreadable }
+        defer { lock.release() }
+        try body(directory)
+    }
+
+    static func isTemporary(_ entry: String) -> Bool {
+        let prefix = ".\(name).tmp-"
+        guard entry.hasPrefix(prefix) else { return false }
+        let suffix = String(entry.dropFirst(prefix.count))
+        return UUID(uuidString: suffix)?.uuidString == suffix
+    }
+
+    static func removeInterrupted(in root: URL, directory: HostDir) throws {
+        for entry in try FileManager.default.contentsOfDirectory(atPath: root.path) where isTemporary(entry) {
+            try directory.remove(entry)
+        }
+        // Also cover a previous attempt interrupted after unlink.
+        guard directory.flush() else { throw UpgradeRefusal.unreadable }
+    }
+}
 
 actor TelegramBotService {
     /// Overridable for hermetic poller tests (a mock Bot API server).
@@ -65,7 +102,7 @@ actor TelegramBotService {
     }
 
     private var offsetStateURL: URL {
-        StoragePaths.dataRoot.appendingPathComponent("telegram_offset.json")
+        StoragePaths.dataRoot.appendingPathComponent(TelegramOffsetFiles.name)
     }
 
     private static let resetWindowSeconds: TimeInterval = {
@@ -93,10 +130,13 @@ actor TelegramBotService {
 
     nonisolated static func clearBacklog(in root: URL) throws {
         if adaCLIVersion.hasSuffix("-dev"), failBacklogClearForTesting { throw UpgradeRefusal.unreadable }
-        let url = root.appendingPathComponent("telegram_offset.json")
-        guard var state = try readOffset(url), state.retained != nil else { return }
-        state.retained = nil
-        try PrivateStorage.writeAtomically(try JSONEncoder().encode(state), to: url)
+        try TelegramOffsetFiles.withLock(in: root) { directory in
+            try TelegramOffsetFiles.removeInterrupted(in: root, directory: directory)
+            let url = root.appendingPathComponent(TelegramOffsetFiles.name)
+            guard var state = try readOffset(url), state.retained != nil else { return }
+            state.retained = nil
+            try PrivateStorage.writeAtomically(try JSONEncoder().encode(state), to: url)
+        }
     }
 
     func forgetBacklog() {
@@ -138,8 +178,13 @@ actor TelegramBotService {
         guard !botToken.isEmpty, (try? requireReadableCursor()) != nil else { return }
         let state = OffsetState(retained: retained.isEmpty ? nil : retained, lastUpdateId: lastUpdateId, lastUpdateAt: lastUpdateAt,
                                 tokenHash: currentTokenHash)
-        if let data = try? JSONEncoder().encode(state) {
-            try? PrivateStorage.writeAtomically(data, to: offsetStateURL)
+        try? writeOffset(state)
+    }
+
+    private func writeOffset(_ state: OffsetState) throws {
+        let url = offsetStateURL
+        try TelegramOffsetFiles.withLock(in: url.deletingLastPathComponent()) { _ in
+            try PrivateStorage.writeAtomically(try JSONEncoder().encode(state), to: url)
         }
     }
 
@@ -152,7 +197,7 @@ actor TelegramBotService {
         let state = OffsetState(retained: next.isEmpty ? nil : next, lastUpdateId: id,
                                 lastUpdateAt: now, tokenHash: currentTokenHash)
         do {
-            try PrivateStorage.writeAtomically(try JSONEncoder().encode(state), to: offsetStateURL)
+            try writeOffset(state)
         } catch {
             fetchedThroughId = lastUpdateId
             throw error
@@ -185,12 +230,15 @@ actor TelegramBotService {
     }
 
     nonisolated static func writeOffsetState(forToken token: String, lastUpdateId: Int, lastUpdateAt: Date?) throws {
-        if AssistantProfile.isExtra, ExtraBacklogWipe.pending { throw UpgradeRefusal.unreadable }
-        let prior = try readOffset(StoragePaths.dataRoot.appendingPathComponent("telegram_offset.json"))
-        let kept = prior?.retained
-        let state = OffsetState(retained: kept, lastUpdateId: max(lastUpdateId, 0), lastUpdateAt: lastUpdateAt, tokenHash: tokenFingerprint(token))
-        try PrivateStorage.writeAtomically(try JSONEncoder().encode(state),
-                                           to: StoragePaths.dataRoot.appendingPathComponent("telegram_offset.json"))
+        let root = StoragePaths.dataRoot
+        try TelegramOffsetFiles.withLock(in: root) { _ in
+            if AssistantProfile.isExtra, ExtraBacklogWipe.pending { throw UpgradeRefusal.unreadable }
+            let url = root.appendingPathComponent(TelegramOffsetFiles.name)
+            let prior = try readOffset(url)
+            let state = OffsetState(retained: prior?.retained, lastUpdateId: max(lastUpdateId, 0),
+                                    lastUpdateAt: lastUpdateAt, tokenHash: tokenFingerprint(token))
+            try PrivateStorage.writeAtomically(try JSONEncoder().encode(state), to: url)
+        }
     }
 
     /// The same bot, a new token: the in-memory cursor is kept (never

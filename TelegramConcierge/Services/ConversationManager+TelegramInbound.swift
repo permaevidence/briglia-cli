@@ -131,7 +131,7 @@ extension ConversationManager {
         error = nil
 
         if let query = update.callbackQuery {
-            await processCallbackQuery(query)
+            await processCallbackQuery(query, telegramUpdateId: update.updateId)
             return
         }
         
@@ -186,7 +186,7 @@ extension ConversationManager {
         }
 
         if let text = telegramMessage.text,
-           await handleControlCommandIfNeeded(text) {
+           await handleControlCommandIfNeeded(text, telegramUpdateId: update.updateId) {
             return
         }
         

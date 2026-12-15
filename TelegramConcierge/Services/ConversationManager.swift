@@ -450,12 +450,6 @@ class ConversationManager: ObservableObject {
     /// Sign in with ChatGPT plan notices are being delivered (one pass at a time).
     var siwcNoticeDelivery = false
     var lastSIWCNoticeCheck = Date.distantPast
-    /// The Telegram update_id whose processUpdate call is currently on the
-    /// stack. Lets /upgrade — which exec-restarts and never returns — confirm
-    /// exactly its own update instead of the whole fetched batch (later
-    /// batch updates must re-deliver to the restarted process). nil for
-    /// terminal-typed commands.
-    var processingTelegramUpdateId: Int?
 
     // MARK: - Channel routing
     //

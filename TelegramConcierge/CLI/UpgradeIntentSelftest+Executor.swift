@@ -97,7 +97,9 @@ extension UpgradeIntentSelftest {
         let additional = ["rollback-reinstall", "repair-closed", "repair-unlink", "repair-orphan", "repair-parked",
                           "repair-member", "worker-eof-before", "worker-eof-after", "worker-quit-before", "worker-quit-after",
                           "wipe-retain", "wipe-replay", "wipe-own", "extra-wipe-committed", "extra-wipe-failed",
-                          "cutover", "privacy"]
+                          "cutover", "privacy",
+                          "restart-replay", "restart-telegram", "wipe-offset-temp", "extra-wipe-offset-temp",
+                          "repair-other", "repair-hosted", "wipe-fresh"]
         for point in original + additional {
             let home = binary.deletingLastPathComponent().appendingPathComponent(point).appendingPathComponent(binary.lastPathComponent)
             var env = HostContractLab.cleanEnvironment(root: home.path)
@@ -127,6 +129,12 @@ extension UpgradeIntentSelftest {
                 if interrupted.status != 91 { failures.append(point + "-second-crash") }
             }
             env.removeValue(forKey: "BRIGLIA_UPGRADE_KILL")
+            if point == "wipe-offset-temp" || point == "extra-wipe-offset-temp" {
+                env["BRIGLIA_RECOVERY_PASS"] = "wipe"
+                let wiped = HostContractLab.run(args, environment: env, timeout: 15)
+                if wiped.status != 0 { failures.append(point + "-wipe") }
+                env.removeValue(forKey: "BRIGLIA_RECOVERY_PASS")
+            }
             let recovered = HostContractLab.run(args, environment: env, timeout: 15)
             if killed.status != 91 || recovered.status != 0 {
                 print("Failed interrupt \(point): \(killed.status) \(killed.output) recovery \(recovered.status) \(recovered.output)")
@@ -185,6 +193,16 @@ extension UpgradeIntentSelftest {
         defer { lease.release() }
         let m = ConversationManager()
         m.upgradeClock = { now }
+        if let point = ProcessInfo.processInfo.environment["BRIGLIA_INTENT_CRASH_FIXTURE"] {
+            if point == "extra-wipe-offset-temp" {
+                try await interruptedOffset(m, point: point)
+                return
+            }
+            if point == "repair-other" || point == "repair-hosted" {
+                try await parkedMember(m, member: lease, generation: work.generation, hosted: point == "repair-hosted")
+                return
+            }
+        }
         if let point = ProcessInfo.processInfo.environment["BRIGLIA_INTENT_CRASH_FIXTURE"], point.hasPrefix("extra-wipe-") {
             try await extraWipe(m, point: point)
             return
@@ -222,6 +240,18 @@ extension UpgradeIntentSelftest {
         let now = Self.instant
         let root = store.root.appendingPathComponent("private-pair")
         let killing = ProcessInfo.processInfo.environment["BRIGLIA_UPGRADE_KILL"] != nil
+        if point == "wipe-offset-temp" {
+            try await interruptedOffset(ConversationManager(), point: point)
+            return
+        }
+        if point == "repair-other" || point == "repair-hosted" {
+            try otherInstallation(point, killing: killing)
+            return
+        }
+        if ["restart-replay", "restart-telegram", "wipe-fresh"].contains(point) {
+            try await telegramBoundary(point, killing: killing)
+            return
+        }
         if point.hasPrefix("extra-wipe-") {
             try extraWipeParent(point, killing: killing)
             return

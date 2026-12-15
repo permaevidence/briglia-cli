@@ -274,32 +274,67 @@ extension ConversationManager {
         }
     }
 
-    func observeUpgradeRepair(_ settings: UpgradeCoordinator.Settings, blockedID: String?) async {
+    func observeUpgradeRepair(_ settings: UpgradeCoordinator.Settings, blockedID: String?, member: MemberLease? = nil) async {
         let paths = settings.paths
         guard let current = UpgradeBarrier.current(paths), !current.isActive,
               blockedID == current.id || (blockedID == nil && current.replacement != nil),
-              current.executable == settings.executable.path else { return }
+              current.executable == settings.executable.path || (member != nil && current.replacement != nil) else { return }
         // Paused polling skips its normal automatic retry.
         await flushParkedOutbound()
         guard await upgradeBusyReason(initiating: true) == nil,
               admissionPaused, !upgradeWorkerClosing, !HostQuit.shared.accepted, !Task.isCancelled,
               case .success(let lock) = UpgradeCoordinator.acquire(paths) else { return }
         defer { lock.release() }
-        guard UpgradeBarrier.current(paths) == current, UpgradeCoordinator.settlePrevious(settings) == nil else { return }
-        let exe = settings.executable
+        guard UpgradeBarrier.current(paths) == current else { return }
+        var target = settings
+        let different = current.executable != settings.executable.path
+        if different {
+            // Only our own parked member may follow a signed repair across
+            // installations. A host owns its launch path, even if a repair
+            // journal still awaits cleanup by the shared installation.
+            guard CoordinationMode.active, let member, member === MemberEntry.current, member.held,
+                  member.sidecar.role == "assistant", member.sidecar.profile == AssistantProfile.selectedName,
+                  upgradeParkedFor != nil, current.state == .closed, current.reason == UpgradeJournal.repairReason,
+                  let receipt = current.replacement, current.executable == receipt.executable,
+                  receipt.binarySHA256 == current.committedBinarySHA256, receipt.bundleHash != "absent",
+                  current.rolledBack == nil, case .value(let recorded) = UpgradeBarrier.readFile(paths.installed, as: UpgradeBarrier.Installed.self),
+                  recorded == receipt else { return }
+            if HostContext.isHosted {
+                discardUpgradeStaging()
+                saveConversation()
+                await telegramService.persistOffsetNow()
+                await settlePhoneLinkBeforeExec()
+                TerminalSession.shutdownChildProcesses()
+                let message = "Briglia was repaired in another installation. Select the repaired installation in the app and restart this assistant. / "
+                    + "Briglia è stato riparato in un'altra installazione. Seleziona l'installazione riparata nell'app e riavvia questo assistente."
+                FileHandle.standardError.write(Data(("✖ " + message + "\n").utf8))
+                HostExitRecord.write(.startFailed, detail: message)
+                exit(75)
+            }
+            target.executable = URL(fileURLWithPath: receipt.executable)
+        }
+        guard UpgradeCoordinator.settlePrevious(target) == nil else { return }
+        let exe = target.executable
         let dir = exe.deletingLastPathComponent()
         guard let placement = try? UpgradeService.placementLock(in: dir, timeout: 0) else { return }
         defer { placement.release() }
         guard UpgradeBarrier.current(paths) == current, case .absent = UpgradeBarrier.journal(paths),
-              let pair = UpgradeBarrier.identity(binary: exe, bundle: dir.appendingPathComponent(BundleCheck.bundleName)),
-              let image = UpgradeBarrier.releaseIdentity(of: exe) else { return }
+              let pair = UpgradeBarrier.identity(binary: exe, bundle: dir.appendingPathComponent(BundleCheck.bundleName)) else { return }
+        // Check the shared pair against the receipt before executing even
+        // its release probe. Revalidate installed.json after the probe.
+        if different, let receipt = current.replacement {
+            guard pair.binarySHA256 == receipt.binarySHA256, pair.bundleHash == receipt.bundleHash else { return }
+        }
+        guard let image = UpgradeBarrier.releaseIdentity(of: exe) else { return }
         if current.state == .closed {
             guard let installed = UpgradeBarrier.validatedInstalled(paths, executable: exe),
                   installed.sequence == image.sequence, installed.version == image.version,
                   current.committedBinarySHA256 == pair.binarySHA256,
                   current.replacement == nil || current.replacement == installed else { return }
         } else if current.state != .cancelled || current.rolledBack != pair { return }
-        await restartForIntent(current, repaired: true)
+        await UpgradeService.$sharedRepairExecutable.withValue(different ? exe : nil) {
+            await restartForIntent(current, repaired: true)
+        }
     }
 
     private func restartForIntent(_ barrier: UpgradeBarrier.Record, repaired: Bool = false) async {

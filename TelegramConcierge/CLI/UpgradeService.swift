@@ -648,6 +648,10 @@ enum UpgradeService {
                            barrierId: marker.barrierId, oldLease: marker.oldLease, channel: marker.channel, intentID: marker.intentID)
     }
 
+    /// Only the non-hosted repair observer supplies a different, verified
+    /// executable. Concurrent restart requests keep their own launch path.
+    @TaskLocal static var sharedRepairExecutable: URL?
+
     /// Replace this process with the (just-swapped) installed binary, keeping
     /// PID, terminal, and stdio. Children are shut down first so nothing the
     /// old image spawned outlives its registries; the instance lock's fd is
@@ -700,7 +704,7 @@ enum UpgradeService {
         // close-on-exec flag (the accepting thread holds this lock around
         // `accept` and the flag).
         ExecDescriptors.holdForExec()
-        execv(HostReexecSeam.path(executableURL.path), argv)
+        execv(HostReexecSeam.path((sharedRepairExecutable ?? executableURL).path), argv)
         // Only reached when exec itself failed — the swapped binary exists
         // (bundle-check passed), so this is exotic. Exit loudly; the marker
         // stays for the user's manual relaunch to announce.

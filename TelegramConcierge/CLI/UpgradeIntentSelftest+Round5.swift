@@ -296,6 +296,8 @@ extension UpgradeIntentSelftest {
                      message(3, ["text": "/switchbot confirm"])]
         case "cutover": batch = [message(1, ["text": "/switchbot confirm"]), text, tail]
         case "wipe-own": batch = [message(1, ["text": "/deleteuserdata CONFIRM"]), text, tail]
+        case "wipe-fresh": batch = [message(1, ["text": "/deleteuserdata CONFIRM"]), text, tail]
+        case "restart-telegram": batch = [message(1, ["text": "/restart"]), text, tail]
         case "wipe-retain": batch = [message(1, ["text": "old-owner-text"]), message(2, ["text": "/stop"]), tail]
         default:
             batch = [message(1, ["document": ["file_id": "doc", "file_unique_id": "doc",
@@ -311,6 +313,7 @@ extension UpgradeIntentSelftest {
         var sent: [(old: Bool, chat: Int, text: String)] = []
         var served = false
         var downloaded = false
+        var offsets: [Int] = []
         init(_ point: String, gate: LifeGate) throws {
             self.point = point
             self.gate = gate
@@ -322,12 +325,20 @@ extension UpgradeIntentSelftest {
             var bytes = Data(#"{"ok":true,"result":true}"#.utf8)
             switch url.lastPathComponent {
             case "getUpdates":
+                if point == "wipe-fresh" || point == "restart-replay" {
+                    let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+                    guard let raw = query?.first(where: { $0.name == "offset" })?.value,
+                          let offset = Int(raw) else { throw ExitCode(1) }
+                    offsets.append(offset)
+                    if offset == 4 { served = true }
+                }
                 bytes = served ? Data(#"{"ok":true,"result":[]}"#.utf8) : batch
                 served = true
             case "getFile":
                 bytes = Data(#"{"ok":true,"result":{"file_id":"doc","file_unique_id":"doc","file_path":"old-owner.txt"}}"#.utf8)
             case "old-owner.txt":
                 await gate.wait()
+                if point == "restart-replay" { try Task.checkCancellation() }
                 downloaded = true
                 bytes = Data("old-owner-bytes".utf8)
             case "sendMessage":
@@ -358,6 +369,66 @@ extension UpgradeIntentSelftest {
         m.replayForTesting = { update in
             replayed.append(update.updateId)
             owners.append(m.pairedChatId ?? -1)
+        }
+        if point == "restart-telegram" {
+            if killing {
+                ConversationManager.phoneBeforeExecDrainForTesting = {
+                    let sent = await wire.sent
+                    guard sent.filter({ $0.old && $0.chat == 456 && $0.text == "🔄 Restarting now — I'll confirm when I'm back online." }).count == 1,
+                          await service.confirmedCursor().lastUpdateId == 1 else { Foundation.exit(1) }
+                }
+                UpgradeService.restartInterceptForTesting = { UpgradeJournal.killPoint(point) }
+                await m.startPolling()
+                try await Task.sleep(nanoseconds: 5_000_000_000)
+                throw ExitCode(1)
+            }
+            guard UpgradeService.consumeRestartMarker()?.kind == .restart,
+                  await service.confirmedCursor().lastUpdateId == 1 else { throw ExitCode(1) }
+            return
+        }
+        if point == "restart-replay" {
+            if killing {
+                m.pauseAdmission()
+                let batch = try await service.getUpdates()
+                try await m.retainDuringUpgrade(batch)
+                guard try await service.getUpdates().isEmpty, await wire.offsets == [1, 4] else { throw ExitCode(1) }
+                m.resumeAdmission()
+                await m.startPolling()
+                guard await transportEventually(3, { gate.hasEntered }), replayed == [1], m.pendingDocuments.isEmpty
+                else { throw ExitCode(1) }
+                ConversationManager.phoneBeforeExecDrainForTesting = {
+                    // Also let cancellation reach the poller before exec.
+                    // Neither the command nor the poller may pop the head.
+                    guard await service.retainedHead()?.updateId == 1 else { Foundation.exit(1) }
+                    gate.release()
+                    guard await transportEventually(2, { m.telegramIngress == 0 }), !(await wire.downloaded),
+                          await service.retainedHead()?.updateId == 1 else { Foundation.exit(1) }
+                }
+                UpgradeService.restartInterceptForTesting = { UpgradeJournal.killPoint(point) }
+                await TerminalSession(sweepLeftoversAtEntry: false).inputForTesting("/restart", on: m)
+                throw ExitCode(1)
+            }
+            guard UpgradeService.consumeRestartMarker()?.kind == .restart, await service.retainedHead()?.updateId == 1,
+                  await service.confirmedCursor().lastUpdateId == 3 else { throw ExitCode(1) }
+            gate.release()
+            await m.startPolling()
+            guard await transportEventually(8, { await wire.offsets.first == 4 }) else { throw ExitCode(1) }
+            m.stopPolling()
+            let messages = m.messages.filter { $0.content == "old-owner-text" }
+            guard replayed == [1, 2, 3], await service.retainedHead() == nil, await wire.downloaded,
+                  messages.count == 1, messages[0].documentFileNames.count == 1, let name = messages[0].documentFileName,
+                  try Data(contentsOf: m.documentsDirectory.appendingPathComponent(name)) == Data("old-owner-bytes".utf8)
+            else { throw ExitCode(1) }
+            return
+        }
+        if point == "wipe-fresh", killing {
+            await m.startPolling()
+            guard await transportEventually(8, { await wire.offsets.count >= 2 }),
+                  await wire.offsets.prefix(2) == [1, 4], m.telegramBacklogEpoch == 1, replayed.isEmpty,
+                  !(await wire.sent).contains(where: { $0.text.contains("Briglia commands") }),
+                  !m.messages.contains(where: { $0.content == "old-owner-text" }) else { throw ExitCode(1) }
+            m.stopPolling()
+            UpgradeJournal.killPoint(point)
         }
         if killing {
             m.pauseAdmission()
@@ -436,6 +507,62 @@ extension UpgradeIntentSelftest {
             }
         }
         UpgradeJournal.killPoint(point)
+    }
+
+    /// Three launches per profile: die between fsync and rename, wipe,
+    /// then inspect again before any startup cleanup can hide a missed file.
+    @MainActor func interruptedOffset(_ m: ConversationManager, point: String) async throws {
+        let service = m.telegramService
+        await service.configure(token: Self.oldBot)
+        let root = StoragePaths.dataRoot
+        let prefix = ".telegram_offset.json.tmp-"
+        let keep = root.appendingPathComponent(prefix + "00000000-0000-0000-0000-000000000000.bak")
+        let unrelated = Data("unrelated".utf8)
+        let environment = ProcessInfo.processInfo.environment
+        if environment["BRIGLIA_UPGRADE_KILL"] != nil {
+            let batch = try JSONDecoder().decode(TelegramResponse<[TelegramUpdate]>.self, from: Self.boundaryBatch(point))
+            guard let updates = batch.result, updates.count == 3 else { throw ExitCode(1) }
+            try await service.retainPaused([updates[0]], through: 1)
+            try PrivateStorage.writeAtomically(unrelated, to: keep)
+            PrivateStorage.failRenameForTesting = { target in
+                guard target == root.appendingPathComponent("telegram_offset.json").standardizedFileURL.path else { return false }
+                // A concurrent sweep must leave this writer's sibling alone.
+                PrivateStorage.sweep()
+                UpgradeJournal.killPoint(point)
+                return true
+            }
+            try await service.retainPaused(Array(updates.dropFirst()), through: 3)
+            throw ExitCode(1)
+        }
+        let fm = FileManager.default
+        if environment["BRIGLIA_RECOVERY_PASS"] == "wipe" {
+            let names = try fm.contentsOfDirectory(atPath: root.path).filter { $0.hasPrefix(prefix) && $0 != keep.lastPathComponent }
+            guard names.count == 1, await service.retainedHead()?.updateId == 1,
+                  let copy = HostContractLab.json(root.appendingPathComponent(names[0])),
+                  copy["lastUpdateId"] as? Int == 3, (copy["retained"] as? [Any])?.count == 3 else { throw ExitCode(1) }
+            let result = await m.deleteAllMemory()
+            guard !result.contains(where: { $0.contains("ABORTED") }), m.telegramBacklogEpoch == 1 else { throw ExitCode(1) }
+        }
+        try await service.requireReadableCursor()
+        guard await service.retainedHead() == nil, await service.confirmedCursor().lastUpdateId == 1,
+              try Data(contentsOf: keep) == unrelated else { throw ExitCode(1) }
+        for file in try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) {
+            var info = stat()
+            guard lstat(file.path, &info) == 0 else { throw ExitCode(1) }
+            if info.st_mode & S_IFMT != S_IFREG { continue }
+            let bytes = try Data(contentsOf: file)
+            guard bytes.range(of: Data("old-owner".utf8)) == nil, bytes.range(of: Data("/commands".utf8)) == nil,
+                  !file.lastPathComponent.hasPrefix(prefix) || file.lastPathComponent == keep.lastPathComponent
+            else { throw ExitCode(1) }
+        }
+        if environment["BRIGLIA_RECOVERY_PASS"] == nil {
+            let orphan = root.appendingPathComponent(prefix + UUID().uuidString)
+            try PrivateStorage.writeAtomically(unrelated, to: orphan)
+            PrivateStorage.sweep(apply: false)
+            guard try Data(contentsOf: orphan) == unrelated else { throw ExitCode(1) }
+            PrivateStorage.sweep()
+            guard case .absent = HostFiles.read(orphan), try Data(contentsOf: keep) == unrelated else { throw ExitCode(1) }
+        }
     }
 
     func extraWipeParent(_ point: String, killing: Bool) throws {

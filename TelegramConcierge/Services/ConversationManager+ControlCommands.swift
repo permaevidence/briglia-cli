@@ -45,7 +45,7 @@ extension ConversationManager {
     /// couldn't. While a turn is running the tap is answered with an alert
     /// and the keyboard stays usable; otherwise the menu message is frozen
     /// (buttons removed, choice appended) before the handler's own reply.
-    func processCallbackQuery(_ query: TelegramCallbackQuery) async {
+    func processCallbackQuery(_ query: TelegramCallbackQuery, telegramUpdateId: Int? = nil) async {
         guard let menuMessage = query.message,
               TelegramPairing.acceptsPolledMessage(
                 chatId: menuMessage.chat.id,
@@ -113,7 +113,7 @@ extension ConversationManager {
             return
         }
         print("[ConversationManager] Menu tap → \(commandText)")
-        _ = await handleControlCommandIfNeeded(commandText)
+        _ = await handleControlCommandIfNeeded(commandText, telegramUpdateId: telegramUpdateId)
     }
 
     /// The runtime main-model slot of the active provider (the value /model
@@ -177,7 +177,7 @@ extension ConversationManager {
     static let commandsDuringStarting: Set<String> = commandsDuringMemoryReplacement.union(["/prune", "/pulisci"])
     static let memoryReplacementRefusal = "⏳ A memory operation (/deleteuserdata, /importmind or /exportmind) is in progress; send this again when it finishes. / ⏳ È in corso un'operazione sulla memoria (/deleteuserdata, /importmind o /exportmind); invialo di nuovo quando è finita."
 
-    func handleControlCommandIfNeeded(_ text: String) async -> Bool {
+    func handleControlCommandIfNeeded(_ text: String, telegramUpdateId: Int? = nil) async -> Bool {
         // Stage S8 (Codex round 1, R2): a phone's command whose request lost
         // its authority (its phone removed or paired again, the link
         // stopped or recovered) runs nothing. Checked here, at the entry,
@@ -425,7 +425,7 @@ extension ConversationManager {
             await handleUpgradeCheckCommand(argument: commandArgument(from: text))
             return true
         case "/restart", "/riavvia":
-            await handleRestartCommand()
+            await handleRestartCommand(telegramUpdateId: telegramUpdateId)
             return true
         case "/deleteuserdata":
             await handleDeleteUserDataCommand(argument: commandArgument(from: text))
@@ -1634,7 +1634,7 @@ extension ConversationManager {
         return Self.commandCapture?.validity?.isValid ?? true
     }
 
-    private func handleRestartCommand() async {
+    private func handleRestartCommand(telegramUpdateId: Int?) async {
         guard await awaitStartupArchiveRecovery() else { return }
         guard activeRunId == nil, activeProcessingTask == nil else {
             try? await sendText("⏳ A turn is running — send /restart again when Briglia is idle (or /stop first).")
@@ -1676,10 +1676,9 @@ extension ConversationManager {
             for line in capture.lines { print("  " + line.replacingOccurrences(of: "\n", with: "\n  ")) }
         }
         stopPolling()
-        // Confirm ONLY this /restart's own update before the exec, exactly
-        // like /upgrade: later same-batch updates stay unconfirmed and
-        // re-deliver to the restarted process.
-        if let ownUpdateId = processingTelegramUpdateId {
+        // Only the command's own Telegram update can be confirmed here.
+        // A terminal, app or phone restart can overlap a suspended replay.
+        if let ownUpdateId = telegramUpdateId {
             await telegramService.confirmProcessed(updateId: ownUpdateId)
         } else {
             await telegramService.persistOffsetNow()

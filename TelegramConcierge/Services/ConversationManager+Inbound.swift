@@ -427,7 +427,6 @@ extension ConversationManager {
                             }
                             inboundDurabilityFailure = false
                             if let update = item.update {
-                                processingTelegramUpdateId = item.updateId
                                 // (Experimental phone channel: with a phone
                                 // link the answers to this update go to
                                 // Telegram while it is handled; without one
@@ -439,12 +438,14 @@ extension ConversationManager {
                                     await processPolledUpdate(update)
                                 }
                                 if work { upgradeIngress -= 1 }
-                                processingTelegramUpdateId = nil
+                                // A restart can cancel an unfinished download.
+                                // Leave that retained head for the next image.
+                                if replay != nil && Task.isCancelled { break }
                             }
                             if backlogEpoch != telegramBacklogEpoch {
-                                // A wipe from this very batch drained its own
-                                // retained tail. Never confirm a replay id over
-                                // the already higher durable cursor.
+                                // A Telegram wipe intentionally discards the
+                                // unprocessed tail of its own fresh batch too.
+                                // Replay already has the higher durable cursor.
                                 if replay == nil, let last = polled.last {
                                     await telegramService.confirmProcessed(updateId: last.updateId)
                                 }

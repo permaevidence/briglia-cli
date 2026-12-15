@@ -168,7 +168,8 @@ extension ConversationManager {
                 if settled?.state == .closed {
                     var settings = UpgradeCoordinator.Settings(paths: paths)
                     if adaCLIVersion.hasSuffix("-dev"), let exe = upgradeExecutableForTesting { settings.executable = exe }
-                    await observeUpgradeRepair(settings, blockedID: settled?.replacement == nil ? parked : settled?.id)
+                    await observeUpgradeRepair(settings, blockedID: settled?.replacement == nil ? parked : settled?.id,
+                                               member: lease)
                     return
                 }
                 // A vanished barrier without any journal is a plain

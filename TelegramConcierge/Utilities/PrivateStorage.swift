@@ -585,6 +585,16 @@ enum PrivateStorage {
             report.errors.append("\(dir): unreadable")
             return
         }
+        if apply, isData, depth == 0, names.contains(where: TelegramOffsetFiles.isTemporary) {
+            let root = URL(fileURLWithPath: dir)
+            do {
+                try TelegramOffsetFiles.withLock(in: root, wait: 0) { directory in
+                    try TelegramOffsetFiles.removeInterrupted(in: root, directory: directory)
+                }
+            } catch {
+                report.errors.append("\(dir): Telegram offset cleanup deferred")
+            }
+        }
         for name in names.sorted() {
             if report.scanned >= budget { report.truncated = true; return }
             if depth == 0, isExcludedChild(name, ofDataRoot: isData) { continue }
