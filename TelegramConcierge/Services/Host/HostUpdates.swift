@@ -62,7 +62,7 @@ enum HostPeer {
 }
 
 struct HostReport: Decodable {
-    enum Failure: Error { case staleImage }
+    enum Failure: Error { case staleImage, invalidReport }
     struct Launch: Decodable, Equatable {
         let instance_id: String
         let image: Int
@@ -130,7 +130,19 @@ struct HostReport: Decodable {
 /// A report belongs only to the current process image. Never persist the
 /// management bit or derive host capability from the nonce or the report.
 final class HostUpdates: @unchecked Sendable {
-    static let shared = HostUpdates()
+    #if os(macOS)
+    static let shared = HostUpdates(currentParent: HostPeer.parent)
+    #else
+    static let shared = HostUpdates(currentParent: nil)
+    #endif
+
+    // The contract fixture supplies a parent for its own isolated receiver.
+    // The live Linux receiver has no parent provider and cannot be managed.
+    private let currentParent: (() -> HostPeer.Parent?)?
+    init(currentParent: (() -> HostPeer.Parent?)?) {
+        self.currentParent = currentParent
+    }
+
     private let lock = NSLock()
     private var latest: (HostReport, Int, ContinuousClock.Instant)?
     struct View {
@@ -152,19 +164,15 @@ final class HostUpdates: @unchecked Sendable {
     }
 
     func view(generation: Int?, instant: ContinuousClock.Instant = .now) -> View {
-        #if os(macOS)
-        guard HostContext.isHosted else { return View() }
+        guard let currentParent, HostContext.isHosted else { return View() }
         guard HostContext.unified else { return View(kind: "legacy_host") }
         lock.lock(); defer { lock.unlock() }
         guard let (report, at, received) = latest, report.generation == generation,
-              report.launch == .current, let parent = HostContext.parent, parent == HostPeer.parent(),
+              report.launch == .current, let parent = HostContext.parent, parent == currentParent(),
               instant >= received, instant - received < .seconds(86_400) else {
             return View(kind: "host_unreported")
         }
         return View(kind: report.updater == "ok" ? "managed" : "host_unreported", report: report, at: at)
-        #else
-        return View()
-        #endif
     }
 
     func invalidate() {

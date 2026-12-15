@@ -15,7 +15,7 @@ struct UpgradeStatus {
         self.now = now
         let view = store.read(now: now).value
         snapshot = view
-        management = view.map { HostUpdates.shared.view(generation: $0.epoch.generation) } ?? HostUpdates.shared.current
+        management = view.map { store.hostUpdates.view(generation: $0.epoch.generation) } ?? store.hostUpdates.current
         observation = UpgradeObservation.current(view, now: now)
         isDefault = AssistantProfile.isDefault
         available = AssistantProfile.isDefault && !blocked && view != nil

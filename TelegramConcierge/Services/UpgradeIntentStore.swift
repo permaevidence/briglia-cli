@@ -11,7 +11,9 @@ import Darwin
 struct UpgradeIntentStore {
     let root: URL
     let location: URL
-    init(root: URL) {
+    let hostUpdates: HostUpdates
+    init(root: URL, hostUpdates: HostUpdates = .shared) {
+        self.hostUpdates = hostUpdates
         location = root
         self.root = root.resolvingSymlinksInPath()
     }
@@ -308,7 +310,7 @@ struct UpgradeIntentStore {
             guard !joinOnly || view.active != nil else { return nil }
             guard authority.validity() == .valid else { throw UpgradeRefusal.revoked }
             let check = UpgradeObservation.current(view, now: now)
-            let host = HostUpdates.shared.view(generation: generation)
+            let host = hostUpdates.view(generation: generation)
             if authority == .app && !host.managed { throw UpgradeRefusal.busy }
             var shown = host.selection(check)
             if let offerID, offerID != shown.offerID { throw UpgradeRefusal.superseded }

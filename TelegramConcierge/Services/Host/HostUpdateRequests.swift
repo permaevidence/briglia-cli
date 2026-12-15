@@ -18,20 +18,28 @@ enum HostUpdateRequest {
     /// check "none" (before the first check after install or reinstall),
     /// otherwise an integer. Check presence before optional decoding.
     static func report(_ object: [String: Any]) -> HostReport? {
+        try? checkedReport(object)
+    }
+
+    // Missing wire fields are unreadable, including nullable keys that
+    // Decodable would silently treat as nil. Only a complete report can
+    // fail the domain checks with invalid_report.
+    static func checkedReport(_ object: [String: Any]) throws -> HostReport {
         guard let ref = object["ref"] as? String, !ref.isEmpty,
               let app = object["app"] as? [String: Any], app["offer"] != nil,
-              let checked = app["checked_at"] else { return nil }
+              let checked = app["checked_at"] else { throw UpgradeRefusal.unreadable }
         if !(checked is NSNull) {
             guard let n = checked as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
-                  !["f", "d"].contains(String(cString: n.objCType)) else { return nil }
+                  !["f", "d"].contains(String(cString: n.objCType)) else { throw UpgradeRefusal.unreadable }
         }
-        guard let steps = object["steps"] as? [[String: Any]] else { return nil }
+        guard let steps = object["steps"] as? [[String: Any]] else { throw UpgradeRefusal.unreadable }
         for step in steps {
             if let state = step["state"] as? String, HostReport.Receipt.preAuthorizationFailures.contains(state),
-               step["txn"] == nil { return nil }
+               step["txn"] == nil { throw UpgradeRefusal.unreadable }
         }
-        guard let data = try? JSONSerialization.data(withJSONObject: object),
-              let report = try? JSONDecoder().decode(HostReport.self, from: data), report.valid else { return nil }
+        let data = try JSONSerialization.data(withJSONObject: object)
+        let report = try JSONDecoder().decode(HostReport.self, from: data)
+        guard report.valid else { throw HostReport.Failure.invalidReport }
         return report
     }
 }
@@ -40,14 +48,24 @@ extension ConversationManager {
     /// Called only by the same-uid socket. Authentication uses the accepted
     /// descriptor, never any credential supplied by the request.
     func updateRequest(_ type: String, _ object: [String: Any], fd: Int32) -> [String: Any] {
-        let store = UpgradeIntentStore.live
+        receiveUpdateRequest(type, object, store: .live) { HostPeer.authenticated(fd) }
+    }
+
+    func updateRequestForTesting(_ type: String, _ object: [String: Any], store: UpgradeIntentStore) -> [String: Any] {
+        precondition(adaCLIVersion.hasSuffix("-dev") && store.hostUpdates !== HostUpdates.shared &&
+                     store.root != UpgradeIntentStore.live.root)
+        return receiveUpdateRequest(type, object, store: store) { true }
+    }
+
+    private func receiveUpdateRequest(_ type: String, _ object: [String: Any], store: UpgradeIntentStore,
+                                      authenticated: () -> Bool) -> [String: Any] {
         let now = upgradeClock()
         func refuse(_ code: String) -> [String: Any] { ["ok": false, "refused": code] }
         let origin = object["origin"] as? String
         let fromApp = type == "upgrade_request" && origin == "app"
         let report = type == "host_updates_report"
         if report || type == "upgrade_authorize" || fromApp {
-            guard HostPeer.authenticated(fd) else { return refuse("revoked") }
+            guard authenticated() else { return refuse("revoked") }
         }
         guard let generation = HostUpdateRequest.generation(object, fromApp: fromApp) else {
             return refuse("stale_generation")
@@ -68,7 +86,7 @@ extension ConversationManager {
             }
             guard AssistantProfile.isDefault, !isRestoringMind, !HostQuit.shared.accepted else { throw UpgradeRefusal.busy }
             if report {
-                guard let value = HostUpdateRequest.report(object) else { return refuse("invalid_report") }
+                let value = try HostUpdateRequest.checkedReport(object)
                 if let claimed = try store.accept(value, now: now) {
                     Task { @MainActor [weak self] in
                         await self?.sendUpgradeProgress("Updating Briglia for Mac…", for: claimed, step: .app)
@@ -105,6 +123,8 @@ extension ConversationManager {
             var reply: [String: Any] = ["ok": true, "intent": UpgradeStatus.intent(result.intent)]
             for kind in result.excluded { reply[kind.rawValue + "_step"] = "not_included" }
             return reply
+        } catch HostReport.Failure.invalidReport {
+            return refuse("invalid_report")
         } catch HostReport.Failure.staleImage {
             return refuse("stale_image")
         } catch let refusal as UpgradeRefusal {
@@ -152,12 +172,12 @@ extension UpgradeIntentStore {
         guard report.launch == .current else { throw HostReport.Failure.staleImage }
         // A negative heartbeat ends management even when persistence is
         // temporarily unavailable. Never let a stale generation replace it.
-        if report.updater != "ok", HostUpdates.shared.current.report?.generation == report.generation {
-            HostUpdates.shared.record(report, now: now)
+        if report.updater != "ok", hostUpdates.current.report?.generation == report.generation {
+            hostUpdates.record(report, now: now)
         }
         return try transaction(now: now) { files, view in
             guard view.epoch.generation == report.generation else { throw UpgradeRefusal.stale }
-            HostUpdates.shared.record(report, now: now)
+            hostUpdates.record(report, now: now)
             var claimed: UpgradeIntent?
             if var current = view.active, current.app?.state.terminal == false {
                 let prior = current.app
@@ -176,10 +196,10 @@ extension UpgradeIntentStore {
             guard var record = view.find(request.id) else { throw UpgradeRefusal.unknown }
             _ = try files.confirm(record, id: request.id)
             if record.transactionID != nil {
-                return record.authorizeApp(request, host: HostUpdates.shared.view(generation: request.generation), now: now)
+                return record.authorizeApp(request, host: hostUpdates.view(generation: request.generation), now: now)
             }
             return try UpgradeAuthority.serialized(record.grants) {
-                let result = record.authorizeApp(request, host: HostUpdates.shared.view(generation: request.generation), now: now)
+                let result = record.authorizeApp(request, host: hostUpdates.view(generation: request.generation), now: now)
                 if result == nil || result == .revoked {
                     try files.save(record)
                     _ = try files.confirm(record, id: request.id)
