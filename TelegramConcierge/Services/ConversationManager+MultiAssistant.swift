@@ -8,33 +8,35 @@ extension ConversationManager {
     // MARK: /status (§10.3, §25.7)
 
     /// Extra `/status` lines while several assistants exist; empty otherwise.
-    func multiAssistantStatusLines() -> [String] {
+    func multiAssistantStatusLines(includeUpdates: Bool = true) -> [String] {
         guard CoordinationMode.multi, let doc = (try? AssistantRegistry.read(.live)) ?? nil else { return [] }
         let barrier = UpgradeBarrier.current()
         var lines = Self.multiAssistantStatusLines(
             doc: doc, me: AssistantProfile.selectedName, waitingFor: upgradeWaitingFor,
             barrier: (barrier?.isActive ?? false) ? barrier : nil, ctx: MultiAssistant.context(),
             chatgptScope: ProviderProfiles.activeProfile() == .chatgpt ? SubscriptionSharing.scopeStatus() : nil,
+            includeUpdates: includeUpdates,
             running: { r in
                 guard let dir = MemberLeases.directory(profile: r.name, generation: r.generation) else { return false }
                 return !MemberLeases.users(dir, assistantsOnly: true).isEmpty
             })
         if !lines.isEmpty, let managed = managedBotStatusLine() { lines.append(managed) }
-        if let missed = UpgradeBarrier.notRestartedStatusLine() { lines.append(missed) }
+        if includeUpdates, let missed = UpgradeBarrier.notRestartedStatusLine() { lines.append(missed) }
         return lines
     }
 
     /// Pure renderer (selftests).
     nonisolated static func multiAssistantStatusLines(doc: AssistantRegistry.Document, me: String, waitingFor: [String],
                                                       barrier: UpgradeBarrier.Record?, ctx: MultiAssistant.Context?,
-                                                      chatgptScope: String?, running: (AssistantRegistry.Record) -> Bool) -> [String] {
+                                                      chatgptScope: String?, includeUpdates: Bool = true,
+                                                      running: (AssistantRegistry.Record) -> Bool) -> [String] {
         guard doc.records.filter({ $0.state == "active" }).count >= 2 else { return [] }
         var lines: [String] = []
         let others = doc.records.filter { $0.name != me }.map { r in
             "\(r.displayName) " + (r.state == "active" ? (running(r) ? "running" : "stopped") : r.state)
         }
         lines.append("Assistant: \(doc.record(me)?.displayName ?? me) (profile \(me)) · others: \(others.joined(separator: ", "))")
-        if let barrier {
+        if includeUpdates, let barrier {
             lines.append(waitingFor.isEmpty
                          ? "Updating to \(barrier.targetVersion) (\(barrier.state.rawValue))"
                          : "Updating to \(barrier.targetVersion): waiting for \(waitingFor.joined(separator: ", ")) (/upgrade cancel stops waiting)")
@@ -46,6 +48,7 @@ extension ConversationManager {
                          + (claimed > 0 ? " · you are editing \(claimed) file\(claimed == 1 ? "" : "s")" : "") + " (/board for details)")
         }
         if let chatgptScope { lines.append("ChatGPT: \(chatgptScope)") }
+        guard includeUpdates else { return lines }
         let sender = doc.record(AssistantProfile.defaultName)?.displayName ?? "Bree"
         lines.append(me == AssistantProfile.defaultName
                      ? "Computer-wide update and security notices are sent by this assistant."

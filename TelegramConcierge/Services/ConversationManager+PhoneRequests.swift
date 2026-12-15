@@ -189,7 +189,8 @@ extension ConversationManager {
             upgradeIngress += 1
             defer { upgradeIngress -= 1 }
             phoneRequestsRunForTesting += 1
-            let result = await phoneRoutes.apply(request, validity: context.validity)
+            var result = await phoneRoutes.apply(request, validity: context.validity)
+            result.lines = phoneReplyLines(result.lines, context: context)
             sendPhoneStateChanged()
             return result
         default:
@@ -230,6 +231,30 @@ extension ConversationManager {
         return result
     }
 
+    /// Resolve the requesting pairing when composing the reply. A state_get
+    /// can advertise updates_ui while the command is suspended. The shared
+    /// phone chat address says nothing about this particular device.
+    func phoneShowsUpdates(_ context: PhoneRequestContext) -> Bool {
+        phoneLink?.pairedPhones()?.contains {
+            $0.key.hex == context.device.hex && $0.pairingGeneration == context.pairingGeneration && $0.updatesUI
+        } == true
+    }
+
+    var commandPhoneShowsUpdates: Bool {
+        guard let capture = Self.commandCapture, capture.isOpen, let context = capture.upgradePhone else { return false }
+        return phoneShowsUpdates(context)
+    }
+
+    /// S8 still settles once, with the handler's own ok/code. Stop and
+    /// status omit only their update sections at the point of composition.
+    private func phoneReplyLines(_ lines: [String], context: PhoneRequestContext, updateOnly: Bool = false) -> [String] {
+        guard phoneShowsUpdates(context) else { return lines }
+        if updateOnly { return [] }
+        // Admission can close while a settings command or route change
+        // waits for the writer. Match only the gate's fixed refusal.
+        return lines.filter { $0 != Self.updatingRefusal }
+    }
+
     /// The captured entry of the terminal and the app socket, with the app
     /// chat as the destination of the command's follow-up notices (a
     /// stopped request's "still finishing" and completion) and as the
@@ -247,7 +272,7 @@ extension ConversationManager {
         phoneRequestsRunForTesting += 1
         await Self.$phoneCapture.withValue(box) {
             await handleTerminalCommand(line, followUps: context.address, validity: context.validity, upgradePhone: context, deliver: { lines in
-                box.lines = lines
+                box.lines = lines.map { self.phoneReplyLines($0, context: context, updateOnly: box.updateOnly) }
                 deliver(box.result)
                 if line == "/upgrade" { Self.upgradeDeliveredForTesting?() }
             })
@@ -265,6 +290,10 @@ extension ConversationManager {
 
     /// Scoped to one S8 capture so concurrent commands never share codes.
     @TaskLocal private static var phoneCapture: PhoneCaptureBox?
+    static func markPhoneUpdateReply() {
+        phoneCapture?.updateOnly = true
+    }
+
     static func phoneUpgradeCode(_ code: String) {
         phoneCapture?.code = code
     }
@@ -285,6 +314,7 @@ extension ConversationManager {
 @MainActor
 private final class PhoneCaptureBox {
     var lines: [String]?
+    var updateOnly = false
     var code = "done"
     var result: PhoneRequestResult {
         guard code != "done" else { return ConversationManager.phoneResult(lines) }

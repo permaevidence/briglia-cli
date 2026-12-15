@@ -51,7 +51,9 @@ enum PhoneStateSnapshot {
             case "servers": value = servers()
             case "models": value = models(provider: request.text("provider"), server: request.text("server"))
             case "hosts": value = hosts()
-            case "assistants": value = .object([.init("lines", strings(manager.multiAssistantStatusLines()))])
+            case "assistants":
+                let lines = manager.multiAssistantStatusLines(includeUpdates: !manager.phoneShowsUpdates(context))
+                value = .object([.init("lines", strings(lines))])
             case "phones": value = phones(manager, context: context)
             default: continue
             }

@@ -202,7 +202,7 @@ extension SecurityStatus {
     /// the Briglia app runs (host contract) names no terminal command.
     static func summaryLine(components: [Component], host: HostReport?, now: Date, binary: BinaryInfo? = nil,
                             update: UpdateNoticeText.Status? = nil, tools: LocalToolsText.Status? = nil,
-                            hosted: Bool = HostContext.isHosted) -> String {
+                            hosted: Bool = HostContext.isHosted, includeHostUpdates: Bool = true) -> String {
         let unpinned = components.filter { $0.state == .unpinned }.map(\.name)
         let pinned = components.filter { $0.state == .pinned }.count
         var parts: [String] = []
@@ -213,13 +213,15 @@ extension SecurityStatus {
         }
         parts.append("\(pinned) pinned" + (unpinned.isEmpty ? "" : ", unpinned: \(unpinned.joined(separator: ", "))"))
         if let tools { parts.append(tools.part) }
-        if let host {
-            parts += host.updates.map { describe($0, now: now) }
-        } else {
-            parts.append(hosted ? "OS updates: checking… (ask again in a moment)"
-                                : "OS updates: checking… (ask again in a moment, or run `briglia doctor`)")
+        if includeHostUpdates {
+            if let host {
+                parts += host.updates.map { describe($0, now: now) }
+            } else {
+                parts.append(hosted ? "OS updates: checking… (ask again in a moment)"
+                                    : "OS updates: checking… (ask again in a moment, or run `briglia doctor`)")
+            }
         }
-        let reasons = needsAttention(components, host, binary: binary, update: update, tools: tools)
+        let reasons = needsAttention(components, includeHostUpdates ? host : nil, binary: binary, update: update, tools: tools)
         let head = reasons.isEmpty ? "🛡️ Security" : "🛡️ Security — needs attention (\(reasons.joined(separator: "; ")))"
         return head + ": " + parts.joined(separator: " · ")
     }
@@ -294,8 +296,14 @@ final class SecurityStatusCache: @unchecked Sendable {
         return cached?.report
     }
 
-    func statusLine() -> String {
-        SecurityStatus.summaryLine(components: SecurityStatus.components(probeVersions: false),
+    func statusLine(includeUpdates: Bool = true) -> String {
+        let components = SecurityStatus.components(probeVersions: false)
+        // The release, advisory and OS reports can all carry update text,
+        // including in the attention reasons. Keep component health.
+        guard includeUpdates else {
+            return SecurityStatus.summaryLine(components: components, host: nil, now: Date(), includeHostUpdates: false)
+        }
+        return SecurityStatus.summaryLine(components: components,
                                    host: hostReport(), now: Date(), binary: SecurityStatus.liveBinaryInfo(),
                                    update: UpdateNoticeService.liveStatus(), tools: LocalToolsText.liveStatus())
     }

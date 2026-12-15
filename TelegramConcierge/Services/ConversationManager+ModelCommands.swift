@@ -1218,13 +1218,14 @@ extension ConversationManager {
         contextLine += "\n" + (await archiveModeStatusLine())
         // Security (auto-update plan, Phase 0): read-only; the host check
         // runs in the background at most every 6 h, /status never waits.
-        contextLine += "\n" + SecurityStatusCache.shared.statusLine()
-        if let line = activeUpgradeLine { contextLine += "\n" + line }
+        let includeUpdates = !commandPhoneShowsUpdates
+        contextLine += "\n" + SecurityStatusCache.shared.statusLine(includeUpdates: includeUpdates)
+        if includeUpdates, let line = activeUpgradeLine { contextLine += "\n" + line }
         // Sign in with ChatGPT (SIWC plan §5, §5.1, D2): route, plan state,
         // the invitation, a waiting sign-in. Empty when none applies.
         for line in SIWCSurface.statusLines(waiting: SIWCFlow.shared.isWaiting) { contextLine += "\n" + line }
         // Several assistants (§10.3, §25.7): empty with one.
-        for line in multiAssistantStatusLines() { contextLine += "\n" + line }
+        for line in multiAssistantStatusLines(includeUpdates: includeUpdates) { contextLine += "\n" + line }
         // Settings waiting for an idle point, or a recent one that wasn't
         // applied (KEYLESS_WEB_AND_LIVE_MENU plan B.5): empty otherwise.
         for line in settingsPendingStatusLines() { contextLine += "\n" + line }
@@ -1232,7 +1233,9 @@ extension ConversationManager {
         // off, with no phone link and with nothing paired.
         // Tool packs (toolchain plan §4.1, §6.4): installing, refused,
         // interrupted, old versions above the note. Empty otherwise.
-        for line in PackStatusText.statusLines(table: PackOwner.shared.table, owner: PackOwner.shared) { contextLine += "\n" + line }
+        for line in PackStatusText.statusLines(table: PackOwner.shared.table, owner: PackOwner.shared, includeUpdates: includeUpdates) {
+            contextLine += "\n" + line
+        }
         // The landing folder while it is not available (macOS asking or
         // refusing): empty otherwise.
         for line in LandingAccess.shared.statusLines() { contextLine += "\n" + line }

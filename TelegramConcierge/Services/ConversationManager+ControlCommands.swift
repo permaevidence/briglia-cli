@@ -296,7 +296,7 @@ extension ConversationManager {
             let update = cancelUpdates(stopped: true)
             // No outbound delivery before the ordinary stop cutoff.
             await stopActiveExecution()
-            if let update { try? await sendText(update) }
+            if let update, !commandPhoneShowsUpdates { try? await sendText(update) }
             return true
         case "/cachestats":
             do { try await sendText(ResponsesUsageStore().summary()) }
@@ -417,11 +417,13 @@ extension ConversationManager {
             await handleKeepSummariesCommand(argument: commandArgument(from: text))
             return true
         case "/upgrade":
+            Self.markPhoneUpdateReply()
             let arg = text.trimmingCharacters(in: .whitespacesAndNewlines).drop(while: { !$0.isWhitespace })
             if await routeUpgrade(String(arg).trimmingCharacters(in: .whitespacesAndNewlines)) { return true }
             await handleUpgradeCommand()
             return true
         case "/upgradecheck":
+            Self.markPhoneUpdateReply()
             await handleUpgradeCheckCommand(argument: commandArgument(from: text))
             return true
         case "/restart", "/riavvia":

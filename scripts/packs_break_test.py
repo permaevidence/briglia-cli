@@ -346,7 +346,7 @@ MUTATIONS = [
     ("P113", "/status gains a line with nothing to say", "TU80", "m1c status lines", STX,
      [("        var out: [String] = []\n        for pack in owner.activePacks {", "        var out: [String] = [\"📦 Tool packs: nothing to report\"]\n        for pack in owner.activePacks {")]),
     ("P114", "registered status providers left out", "TU82", "m1c status lines", STX,
-     [("        for p in PackStatusHooks.all { out += p.statusLines() }\n", "")]),
+     [("        for p in PackStatusHooks.all { out += p.lines(includeUpdates: includeUpdates) }\n", "")]),
     ("P115", "briglia-toolchain accepts something other than a pack ID", "TU60", "m1c toolchain verbs", TCL,
      [("        if let p = pack, !PackPin.validID(p) {", "        if let p = pack, !PackPin.validID(p), false {")]),
     ("P116", "the generated table used although its digest differs", "TU4", "m1c compiled pins", PIN,

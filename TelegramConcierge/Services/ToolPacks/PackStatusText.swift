@@ -14,6 +14,12 @@ enum PackStatusHooks {
         var id: String
         var statusLines: @Sendable () -> [String]
         var doctorLines: @Sendable () -> [String]
+        var statusWithoutUpdates: (@Sendable () -> [String])?
+
+        func lines(includeUpdates: Bool) -> [String] {
+            if !includeUpdates, let statusWithoutUpdates { return statusWithoutUpdates() }
+            return statusLines()
+        }
     }
     private static let lock = NSLock()
     nonisolated(unsafe) private static var providers: [Provider] = []
@@ -129,7 +135,7 @@ enum PackStatusText {
 
     /// `/status`: empty when there is nothing to say (no store, nothing
     /// installing, refused, interrupted or above the old-version note).
-    static func statusLines(table: PackPinTable, owner: PackOwner) -> [String] {
+    static func statusLines(table: PackPinTable, owner: PackOwner, includeUpdates: Bool = true) -> [String] {
         owner.refreshLaunchersIfDue()
         // This process's pinned/ record first, so the old-version figures
         // below never keep what another profile's repair replaced (R4).
@@ -158,7 +164,7 @@ enum PackStatusText {
             }
         }
         if PythonPack.applies(table), let line = PythonUserEnv.statusLine() { out.append(line) }
-        for p in PackStatusHooks.all { out += p.statusLines() }
+        for p in PackStatusHooks.all { out += p.lines(includeUpdates: includeUpdates) }
         return out
     }
 

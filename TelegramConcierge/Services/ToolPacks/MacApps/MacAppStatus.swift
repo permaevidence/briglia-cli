@@ -12,23 +12,30 @@ enum MacAppStatus {
 
     /// Idempotent (the hook is replaced by id).
     static func register() {
-        PackStatusHooks.register(.init(id: hookId, statusLines: { statusLines() }, doctorLines: { doctorLines() }))
+        PackStatusHooks.register(.init(id: hookId, statusLines: { statusLines() }, doctorLines: { doctorLines() },
+                                       statusWithoutUpdates: { statusLines(includeUpdates: false) }))
     }
 
     /// `/status`: an install in progress (§26.3: the chat line first, then
     /// progress in `/status`) and the last HTML→PDF engine (§27).
-    static func statusLines() -> [String] {
+    static func statusLines(includeUpdates: Bool = true) -> [String] {
+        func line(_ app: MacAppID, _ block: MacAppOutcome.Blocking) -> String {
+            if !includeUpdates, block.report.cause == .briglia_update_required {
+                return "⚠️ \(MacAppSpec.compiled(app).displayName) could not be installed: the bundled version is below the safe minimum."
+            }
+            return MacAppOutcome.statusLine(app, block)
+        }
         // Owner-only failures first: they may exist before any store does.
         let memory = MacAppID.allCases.compactMap { app in
-            MacAppInstallOwner.memoryFailure(app).map { MacAppOutcome.statusLine(app, .init(report: $0.0, kind: .cooldown, retryAfter: $0.1)) }
+            MacAppInstallOwner.memoryFailure(app).map { line(app, .init(report: $0.0, kind: .cooldown, retryAfter: $0.1)) }
         }
         guard RuntimeFS.kind(PackStorePaths.root.path) != .absent else { return memory }
         var out: [String] = []
         for app in MacAppID.allCases {
             if let what = installing(app) { out.append("📦 Installing \(MacAppSpec.compiled(app).displayName): \(what)") }
-            else if let b = MacAppOutcome.blocking(app, source: MacAppSource.compiled(app)), !verifiedPresent(app) { out.append(MacAppOutcome.statusLine(app, b)) }
+            else if let b = MacAppOutcome.blocking(app, source: MacAppSource.compiled(app)), !verifiedPresent(app) { out.append(line(app, b)) }
             else if let m = MacAppInstallOwner.memoryFailure(app) {
-                out.append(MacAppOutcome.statusLine(app, .init(report: m.0, kind: .cooldown, retryAfter: m.1)))
+                out.append(line(app, .init(report: m.0, kind: .cooldown, retryAfter: m.1)))
             }
             _ = memory
         }
