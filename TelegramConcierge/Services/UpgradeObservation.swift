@@ -99,7 +99,7 @@ extension ConversationManager {
     /// Explicit and pending checks share verification, not the automatic
     /// check's settings, scheduling or notice consumption.
     private func fetchUpgradeObservation() async throws -> UpgradeObservation {
-        guard !isRestoringMind, !Task.isCancelled else { throw UpgradeRefusal.busy }
+        guard !upgradeWorkerClosing, !isRestoringMind, !Task.isCancelled else { throw UpgradeRefusal.busy }
         let manifest: ReleaseSigning.Manifest?
         let failure: String
         do {
@@ -114,7 +114,7 @@ extension ConversationManager {
             failure = error is ReleaseVerifyError ? "manifest_invalid" : "offline"
         }
         let now = upgradeClock()
-        guard !isRestoringMind, !Task.isCancelled else { throw UpgradeRefusal.busy }
+        guard !upgradeWorkerClosing, !isRestoringMind, !Task.isCancelled else { throw UpgradeRefusal.busy }
         let trust = ReleaseTrustStore.floor(at: ReleaseTrustStore.fileURL, for: ReleasePolicy.effective.trustDomain)
         let result: UpgradeObservation
         if let manifest, trust.unreadableReason == nil {
@@ -126,13 +126,19 @@ extension ConversationManager {
     }
 
     func checkUpgradeNow() async throws -> String {
+        guard !upgradeWorkerClosing else { throw UpgradeRefusal.busy }
+        let check = upgradeShutdown.begin()
+        defer {
+            upgradeShutdown.checks[check] = nil
+            upgradeShutdown.finish(check)
+        }
         let store = UpgradeIntentStore.live
         // Establish the generation before fetching. Never publish across a
         // wipe, even if contention clears during a one-off check.
         var generation: Int?
         for delay in [0, 50, 150, 300, 500] {
             if delay > 0 { try await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000) }
-            guard !isRestoringMind, !Task.isCancelled else { throw UpgradeRefusal.busy }
+            guard !upgradeWorkerClosing, !isRestoringMind, !Task.isCancelled else { throw UpgradeRefusal.busy }
             let now = upgradeClock()
             switch store.read(now: now) {
             case .busy: continue
@@ -144,7 +150,15 @@ extension ConversationManager {
             }
             break
         }
-        let result = try await fetchUpgradeObservation()
+        guard !upgradeWorkerClosing else { throw UpgradeRefusal.busy }
+        let fetch = Task { try await self.fetchUpgradeObservation() }
+        upgradeShutdown.checks[check] = fetch
+        let result = try await withTaskCancellationHandler {
+            try await fetch.value
+        } onCancel: {
+            fetch.cancel()
+        }
+        guard !upgradeWorkerClosing else { throw UpgradeRefusal.busy }
         let oneOff = result.message + " Briglia couldn't refresh the displayed update status."
         guard let generation else {
             if case .busy = store.read(now: upgradeClock()) { Self.phoneUpgradeCode("busy") }
@@ -162,7 +176,7 @@ extension ConversationManager {
     }
 
     func activateUpgradeWorker(_ lease: InstanceLease) {
-        guard AssistantProfile.isDefault, lease.held else { return }
+        guard !upgradeWorkerClosing, AssistantProfile.isDefault, lease.held else { return }
         upgradeOwner = lease
         resumeUpgradeIntent()
     }
@@ -264,7 +278,8 @@ extension ConversationManager {
         }
         cancelPendingCheck()
         pendingUpgradeCheckID = work?.id
-        pendingUpgradeCheck = Task { @MainActor [weak self] in
+        pendingUpgradeCheck = upgradeShutdown.task { [weak self] in
+            guard !Task.isCancelled else { return }
             let next = min(failures + 1, backoff.count - 1)
             if delay > 0 { await self?.waitForUpgrade(delay) }
             guard let self, !Task.isCancelled else { return }

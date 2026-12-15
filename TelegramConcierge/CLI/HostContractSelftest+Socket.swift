@@ -73,6 +73,8 @@ enum HostContractSocket {
     @MainActor
     static func reset(_ manager: ConversationManager) {
         HostQuit.shared.resetForTesting()
+        manager.upgradeWorkerClosing = false
+        manager.upgradeShutdown.exiting = false
         manager.resumeAdmission()
         manager.archiveExitPending = false
         manager.phoneExitPending = false

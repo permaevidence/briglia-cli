@@ -79,7 +79,7 @@ struct Upgrade: AsyncParsableCommand {
         case .unsupportedPlatform:
             print("✖ No prebuilt releases exist for this platform.")
             throw ExitCode(1)
-        case .failed(let reason):
+        case .failed(let reason, _):
             print("✖ Could not fetch the release manifest: \(reason)")
             throw ExitCode(1)
         case .upToDate(let version):
@@ -141,7 +141,7 @@ struct Upgrade: AsyncParsableCommand {
                 print("⚠ The release feed serves \(manifest), older than the installed \(current). Not downgrading."); return
             case .unsupportedPlatform: print("✖ No prebuilt releases exist for this platform."); throw ExitCode(1)
             case .noBuildForPlatform(let version, let platform): print("✖ Release \(version) has no build for \(platform) (yet)."); throw ExitCode(1)
-            case .failed(let reason): print("✖ Could not fetch the release manifest: \(reason)"); throw ExitCode(1)
+            case .failed(let reason, _): print("✖ Could not fetch the release manifest: \(reason)"); throw ExitCode(1)
             }
             print("Update available: \(adaCLIVersion) → \(update.version)")
             if !yes {

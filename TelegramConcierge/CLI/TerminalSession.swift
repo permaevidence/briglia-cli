@@ -503,28 +503,9 @@ final class TerminalSession {
 
     // MARK: - Input loop
 
-    private var terminalUpdates: [UUID: Task<Void, Never>] = [:]
-
-    // EOF and /quit join the reader's commands. The same atomic flag
-    // races the last placement check. Once it closes, let the swap finish.
     func finishTerminalUpdates() async {
-        // Seal scheduling before the first suspension. The worker's final
-        // decision and this request use the same cancellation flag. After
-        // that boundary the worker owns placement through commit/recovery.
-        manager.upgradeWorkerClosing = true
-        let hostTasks = Array(manager.upgradeReportTasks.values) + [manager.upgradeHostWait].compactMap { $0 }
-        for task in hostTasks { task.cancel() }
-        manager.cancelPendingCheck()
-        manager.upgradeRepairTask?.cancel()
-        let worker = manager.upgradeExecution
-        if manager.publicationCancellation?.set() != false { worker?.cancel() }
-        let pending = Array(terminalUpdates.values)
-        for task in pending { task.cancel() }
-        if manager.ordinaryUpgradeRunning { manager.upgradeCancelFlag.set() }
-        for task in pending { await task.value }
-        await manager.upgradeCoordinatorTask?.value
-        for task in hostTasks { await task.value }
-        await worker?.value
+        manager.sealUpgradeWork(exiting: false)
+        await manager.joinUpgradeWork()
     }
 
     private func inputLoop() async {
@@ -547,12 +528,14 @@ final class TerminalSession {
 
     func dispatchUpgrade(_ line: String) async -> Bool {
         guard line.lowercased() == "/upgrade" else { return false }
+        guard !manager.upgradeWorkerClosing else { return true }
         // Give the handler its first main-actor turn before consuming a
         // second line, even when both were already buffered on stdin.
         await withCheckedContinuation { (started: CheckedContinuation<Void, Never>) in
             let id = UUID()
-            terminalUpdates[id] = Task { @MainActor in
-                defer { self.terminalUpdates[id] = nil }
+            let shutdown = manager.upgradeShutdown
+            shutdown.readers[id] = shutdown.task {
+                defer { shutdown.readers[id] = nil }
                 started.resume()
                 guard !Task.isCancelled else { return }
                 _ = await self.handleCommand(line)
@@ -735,8 +718,22 @@ final class TerminalSession {
 
     // MARK: - Shutdown
 
+    // Isolated selftest child only. Use the real signal sources, accepted
+    // quit handlers and lease release. Observe only a graceful exit.
+    func installShutdownForTesting(_ owner: ConversationManager, lease: InstanceLease,
+                                   afterRelease: @escaping @MainActor () -> Void) {
+        precondition(adaCLIVersion.hasSuffix("-dev") && Self.leaseForSignalHandler == nil && lease.held)
+        manager = owner
+        Self.leaseForSignalHandler = lease
+        afterReleaseForTesting = afterRelease
+        installSignalHandlers()
+    }
+
+    private var afterReleaseForTesting: (@MainActor () -> Void)?
+
     private func installSignalHandlers() {
         let settingsOwner = manager
+        let afterRelease = afterReleaseForTesting
         let shutdown = ShutdownSignalCoordinator(settle: {
             print("\nShutting down… (press Ctrl-C again to force exit)")
             await TerminalSession.settleBeforeClosing(settingsOwner)
@@ -747,6 +744,7 @@ final class TerminalSession {
             TerminalSession.shutdownChildProcesses(budgetSeconds: HostExitPlan.cleanupBudget(ordinary: TerminalSession.childShutdownBudgetSeconds))
             PrivateRuntimeEngine.stopOwnAttempts(lockTimeout: HostExitPlan.cleanupBudget(ordinary: 1))   // follow-up 14: our own stop is not a failed install
             TerminalSession.releaseLeaseForShutdown()
+            if adaCLIVersion.hasSuffix("-dev") { afterRelease?() }
             // Host contract: why this process ended (an accepted quit's
             // record, else `signal`), flushed before the end.
             HostExitPlan.writeFinalRecord()
@@ -772,11 +770,8 @@ final class TerminalSession {
             signal(sig, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
             source.setEventHandler {
-                Task { @MainActor in
-                    switch Self.signalAction(quitAccepted: HostExitPlan.closing) {
-                    case .joinAcceptedQuit: HostQuit.shared.signalJoined()
-                    case .request: shutdown.request()
-                    }
+                MainActor.assumeIsolated {
+                    Self.handleShutdownSignal(settingsOwner, shutdown: shutdown)
                 }
             }
             source.resume()
@@ -784,17 +779,23 @@ final class TerminalSession {
         }
     }
 
-    /// What a graceful shutdown settles before it closes anything, in this
-    /// order: no new settings commit, and one already past its first
-    /// durable write finishes (plan B.4b shutdown rule); then the page
-    /// servers close; the socket closes after this. That is all of it for a
-    /// shutdown without an accepted quit, as it always was. After an
-    /// accepted quit (host contract) the writer gets the time a writer
-    /// takes, counted from the acceptance, and `seal` waits until every
-    /// answer that is owed is out; from `seal` on no quit is admitted.
+    private static func handleShutdownSignal(_ manager: ConversationManager, shutdown: ShutdownSignalCoordinator) {
+        switch signalAction(quitAccepted: HostExitPlan.closing) {
+        case .joinAcceptedQuit: HostQuit.shared.signalJoined()
+        case .request:
+            manager.sealUpgradeWork(exiting: true)
+            shutdown.request()
+        }
+    }
+
+    /// Cancel updates synchronously. While they unwind or finish a decided
+    /// placement, settle settings and owed quit replies in their existing
+    /// order. Join before closing servers or releasing the instance lease.
     static func settleBeforeClosing(_ manager: ConversationManager) async {
+        manager.sealUpgradeWork(exiting: true)
         await manager.settleSettingsForShutdown(orUntil: { HostQuit.shared.writerDeadline })
         await HostQuit.shared.seal()
+        await manager.joinUpgradeWork()
         await BrowserSettingsHost.stopShared()
         await MenuHost.stopShared()
     }

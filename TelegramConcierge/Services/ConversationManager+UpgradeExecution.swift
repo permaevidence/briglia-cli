@@ -21,7 +21,7 @@ extension ConversationManager {
 
     func scheduleUpgradeExecution(_ expected: UpgradeIntent) {
         guard ownsUpgradeWork, upgradeExecution == nil, upgradeRepairTask == nil else { return }
-        upgradeExecution = Task { @MainActor [weak self] in
+        upgradeExecution = upgradeShutdown.task { [weak self] in
             guard let self else { return }
             defer {
                 self.upgradeExecution = nil
@@ -114,6 +114,7 @@ extension ConversationManager {
         if expected.steps.first?.state != .waiting { try end("busy_return"); return }
         guard try change({ _, _ in }), (expected.retryAt ?? 0) <= now else { return }
         let settled = await Task.detached { [settings] in UpgradeCoordinator.settlePrevious(settings) }.value
+        guard ownsUpgradeWork, !Task.isCancelled else { return }
         if settled != nil {
             // Only a committed barrier can be waiting on restart acknowledgements.
             if UpgradeBarrier.current(settings.paths)?.state != .committed {
@@ -226,6 +227,8 @@ extension ConversationManager {
                       let current = store.read(now: self.upgradeClock()).value?.active,
                       current.id == expected.id, current.generation == expected.generation,
                       !current.decided, current.cliReady else { return }
+                let delivery = self.upgradeShutdown.begin()
+                defer { self.upgradeShutdown.finish(delivery) }
                 await self.sendUpgradeProgress(line, for: current, step: .cli)
             }
         }
@@ -275,7 +278,7 @@ extension ConversationManager {
             return
         }
         guard upgradeRepairTask == nil else { return }
-        upgradeRepairTask = Task { @MainActor [weak self] in
+        upgradeRepairTask = upgradeShutdown.task { [weak self] in
             defer { self?.upgradeRepairTask = nil }
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)

@@ -15,7 +15,9 @@ enum UpgradeCoordinator {
     struct Settings {
         var paths: UpgradeBarrier.Paths = .live
         var publication: IntentPublication?
-        var onRollback: (() -> Void)?
+        // Ordinary callers keep their historical Outcome text. Deliver the
+        // decision alongside it before returning to the command actor.
+        var ordinaryFailure: ((UpgradeService.Failure) -> Void)?
         var solo = false
         var ready: () async -> Bool = { true }
         var registryPaths: AssistantRegistry.Paths = .live
@@ -141,7 +143,9 @@ enum UpgradeCoordinator {
         switch closeAttempt(settings) {
         case .closed: return nil
         case .pairMismatch: return UpgradeBarrier.stuckMessage
-        case .waiting: return "The previous update is still finishing (assistants are restarting); try again in a minute."
+        case .waiting:
+            settings.ordinaryFailure?(.refused(.busy))
+            return "The previous update is still finishing (assistants are restarting); try again in a minute."
         }
     }
 
@@ -205,6 +209,7 @@ enum UpgradeCoordinator {
         // would never park.
         let unleased = settings.unleased()
         if !unleased.isEmpty {
+            settings.ordinaryFailure?(.refused(instanceFailure(unleased)))
             return settings.publication == nil ? .refused(UnleasedInstances.describe(unleased)) : .publicationFailed(instanceFailure(unleased))
         }
         do {
@@ -230,16 +235,18 @@ enum UpgradeCoordinator {
             }
         } catch {
             if settings.publication != nil { return .publicationFailed((error as? UpgradeJournal.Failure)?.reason ?? .unwritable) }
+            settings.ordinaryFailure?(.refused((error as? UpgradeJournal.Failure)?.reason ?? .unwritable))
             return .refused("\(error)")
         }
         MemberEntry.isCoordinator = true
         try? own?.update { $0.coordinator = true }
-        func cancel(_ why: String, _ reason: Reason = .busy) -> Outcome {
+        func cancel(_ why: String, _ reason: Reason = .busy, ordinary: UpgradeService.Failure? = nil) -> Outcome {
             barrier.state = .cancelled
             barrier.reason = why
             try? UpgradeBarrier.writeBarrier(barrier, paths)
             try? own?.update { $0.coordinator = false }
             MemberEntry.isCoordinator = false
+            settings.ordinaryFailure?(ordinary ?? .refused(reason))
             return settings.publication == nil ? .cancelled(why) : .publicationFailed(reason)
         }
         // Then probe every lease (the ordering rule). Snapshot assistants.
@@ -301,7 +308,7 @@ enum UpgradeCoordinator {
             settings.onWaiting(busy)
             // Checked before readiness is accepted (S3-6).
             if settings.cancelRequested() {
-                return cancel("cancelled by the user before anything was installed")
+                return cancel("cancelled by the user before anything was installed", ordinary: .cancelled)
             }
             if let publication = settings.publication, !publication.mayContinue { return cancel("busy_return") }
             if busy.isEmpty { break }
@@ -342,6 +349,7 @@ enum UpgradeCoordinator {
                                 installed: settings.installedSequence(settings.executable))
         }
         var boundaryReason: Reason?
+        var cancelledAtPlacement = false
         func publicationRefusal() -> String? {
             if let refusal = checkCandidate() { return settings.publication == nil ? refusal : "trust_refused" }
             guard lock.verifyName(), exclusive?.verifyName() != false else { return "trust_refused" }
@@ -349,10 +357,11 @@ enum UpgradeCoordinator {
                 boundaryReason = publication.decide(installed: settings.installedSequence(settings.executable), solo: settings.solo)
                 return boundaryReason?.rawValue
             }
-            return settings.beginPublication() ? nil : "cancelled by the user before anything was installed"
+            cancelledAtPlacement = !settings.beginPublication()
+            return cancelledAtPlacement ? "cancelled by the user before anything was installed" : nil
         }
         if let refusal = checkCandidate() { return cancel(settings.publication == nil ? refusal : "trust_refused", .trust) }
-        if settings.cancelRequested() { return cancel("cancelled by the user before anything was installed") }
+        if settings.cancelRequested() { return cancel("cancelled by the user before anything was installed", ordinary: .cancelled) }
         // 7–8. Journal, swap, verify, commit.
         do {
             let journal = try UpgradeJournal.swap(staged, barrierId: barrier.id, executable: settings.executable, paths: paths,
@@ -361,15 +370,15 @@ enum UpgradeCoordinator {
                                                   underLock: publicationRefusal)
             try UpgradeJournal.commit(journal, barrier: &barrier, paths: paths)
         } catch let notMoved as UpgradeJournal.NothingMoved {
-            return cancel(notMoved.description, boundaryReason ?? notMoved.reason)
+            return cancel(notMoved.description, boundaryReason ?? notMoved.reason,
+                          ordinary: cancelledAtPlacement ? .cancelled : nil)
         } catch {
             // The same table recovery uses (rollback or stuck).
             let current = UpgradeBarrier.current(paths) ?? barrier
             switch UpgradeJournal.recover(current, allowStuck: true, paths: paths) {
             case .cancelled(let why):
                 barrier = UpgradeBarrier.current(paths) ?? barrier
-                if barrier.rolledBack != nil { settings.onRollback?() }
-                _ = cancel("\(error); \(why)")
+                _ = cancel("\(error); \(why)", .unwritable, ordinary: barrier.rolledBack == nil ? nil : .rolledBack)
                 return .cancelled("install failed (\(error)); the previous version is still installed")
             case .committed: barrier = UpgradeBarrier.current(paths) ?? barrier
             case .stuck(let why), .malformed(let why): return .stuck(why)

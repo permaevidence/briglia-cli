@@ -68,6 +68,11 @@ extension ConversationManager {
         let phone = Self.commandCapture?.upgradePhone != nil
         let all = phone && parts.count == 2 && parts[0] == "all" && UpgradeGeneration.hex(parts[1], length: 16)
         let get = parts.first == "get" && id != nil
+        if upgradeWorkerClosing && !get && arg != "status" {
+            Self.phoneUpgradeCode("busy")
+            try? await sendText(HostQuit.closingText)
+            return true
+        }
         let cancel = arg == "cancel" || (parts.first == "cancel" && id != nil)
         guard arg.isEmpty || arg == "status" || arg == "check" || get || cancel || all else {
             try? await sendText("Usage: /upgrade [check | status | get <id> | cancel [<id>]]\n" + UpgradeBarrier.repairMessage)

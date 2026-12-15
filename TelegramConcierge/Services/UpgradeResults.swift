@@ -10,7 +10,7 @@ extension UpgradeIntent {
 
 extension ConversationManager {
     func scheduleUpgradeResults(_ view: UpgradeIntentStore.Snapshot) {
-        guard !HostQuit.shared.accepted, view.records.contains(where: {
+        guard !upgradeWorkerClosing, !HostQuit.shared.accepted, view.records.contains(where: {
             let restart = $0.cli?.state == .done ? $0.recipients + $0.ambientRestarts.count : 0
             let settled = $0.deliveries?.filter { $0.state != .attempted }.count ?? 0
             return settled < restart + ($0.active ? 0 : $0.recipients)
@@ -42,7 +42,7 @@ extension ConversationManager {
             } catch { retry = true }
             // A single sleeping owner coalesces new scheduling requests.
             // Resume from the store so a wipe or a completed sibling wins.
-            if retry { await self.waitForUpgrade(2) }
+            if retry && !Task.isCancelled { await self.waitForUpgrade(2) }
             self.upgradeDelivery = nil
             if !Task.isCancelled && (retry || self.upgradeDeliveryAgain) { self.resumeUpgradeIntent() }
         }

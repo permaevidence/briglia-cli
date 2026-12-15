@@ -31,7 +31,9 @@ extension ConversationManager {
         await HostReexecSeam.pauseBeforeExec()   // development builds only
         // Host contract: after an accepted quit no exec follows; the
         // graceful shutdown that quit started is the only way out.
-        await HostQuit.parkIfClosing()
+        // An accepted quit owns the exit even if a signal arrived too.
+        // A signal on its own has no host exit plan.
+        await HostQuit.parkIfClosing(signalExit: upgradeShutdown.exiting && !HostQuit.shared.accepted)
     }
 
     private func settlePhoneLinkBeforeExecBody() async {

@@ -65,6 +65,7 @@ struct UpgradeIntentSelftest: AsyncParsableCommand {
                                              environment: env, timeout: 100, passThrough: true)
             defer { TestPrefsDomains.purge(domain) }
             try crashMatrix(binary: binary)
+            try roundEightBMatrix(binary: binary)
             TestPrefsDomains.finalSweep()
             guard result.status == 0, result.output.contains("upgrade intent checks passed") else { throw ExitCode(1) }
             return
@@ -82,6 +83,10 @@ struct UpgradeIntentSelftest: AsyncParsableCommand {
               StoragePaths.dataRoot.path.hasSuffix("/\(domain)/d/briglia"),
               StoragePaths.configRoot.path.hasSuffix("/\(domain)/c/briglia") else { throw ExitCode(1) }
         try StoragePaths.ensureRootsChecked()
+        if let scenario = ProcessInfo.processInfo.environment["BRIGLIA_INTENT_8B_FIXTURE"] {
+            try await roundEightBChild(scenario)
+            return
+        }
         if let point = ProcessInfo.processInfo.environment["BRIGLIA_INTENT_CRASH_FIXTURE"] {
             try await crashChild(point)
             return

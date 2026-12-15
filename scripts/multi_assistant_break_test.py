@@ -201,7 +201,7 @@ BREAKS = [
          '            // Checked before readiness is accepted (S3-6).\n            if settings.cancelRequested() {',
          '            // Checked before readiness is accepted (S3-6).\n            if !busy.isEmpty, settings.cancelRequested() {'),
         (T + 'CLI/UpgradeCoordinator.swift',
-         '        if settings.cancelRequested() { return cancel("cancelled by the user before anything was installed") }\n        // 7–8.',
+         '        if settings.cancelRequested() { return cancel("cancelled by the user before anything was installed", ordinary: .cancelled) }\n        // 7–8.',
          '        // 7–8.'),
      ]),
     ('M65 a terminal/app /upgrade returns before its result (S3-7)', 'stage3e2e', T + 'Services/ConversationManager+ControlCommands.swift',

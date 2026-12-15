@@ -583,7 +583,9 @@ protocol BoundedHTTPRouting {
 /// budget is exceeded), never after buffering an unbounded response.
 final class BoundedHTTP: NSObject, @unchecked Sendable {
     struct FetchError: LocalizedError {
+        enum Cause { case transport, size, destination }
         let message: String
+        var cause: Cause = .transport
         var errorDescription: String? { message }
     }
 
@@ -615,18 +617,19 @@ final class BoundedHTTP: NSObject, @unchecked Sendable {
     ) async throws -> String {
         FileManager.default.createFile(atPath: file.path, contents: nil)
         guard let handle = FileHandle(forWritingAtPath: file.path) else {
-            throw FetchError(message: "cannot open \(file.path) for writing")
+            throw FetchError(message: "cannot open \(file.path) for writing", cause: .destination)
         }
         defer { try? handle.close() }
         let fetcher = BoundedHTTP(maxBytes: expectedBytes, destination: handle)
         _ = try await fetcher.run(url: url, timeout: timeout)
         guard fetcher.received == expectedBytes else {
-            throw FetchError(message: "download is \(fetcher.received) bytes, expected \(expectedBytes) — refusing")
+            throw FetchError(message: "download is \(fetcher.received) bytes, expected \(expectedBytes) — refusing", cause: .size)
         }
         return fetcher.hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     private func run(url: URL, timeout: TimeInterval) async throws -> Int64 {
+        try Task.checkCancellation()
         var request = URLRequest(url: url)
         request.timeoutInterval = timeout
         let delegate = Delegate(owner: self)
@@ -634,10 +637,7 @@ final class BoundedHTTP: NSObject, @unchecked Sendable {
            let task = routing.routedDataTask(with: request, delegate: delegate) {
             // The host's own session (the CLI's process-wide one on Linux):
             // never torn down here; the request carries the idle timeout.
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                delegate.continuation = continuation
-                task.resume()
-            }
+            try await delegate.run(task)
         } else {
             let config = URLSessionConfiguration.ephemeral
             config.timeoutIntervalForRequest = timeout
@@ -649,10 +649,7 @@ final class BoundedHTTP: NSObject, @unchecked Sendable {
             // lingering keep-alive connection, and on Linux those can hold up
             // teardown of whatever the connection points at.
             defer { session.invalidateAndCancel() }
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                delegate.continuation = continuation
-                session.dataTask(with: request).resume()
-            }
+            try await delegate.run(session.dataTask(with: request))
         }
         if let writeError { throw writeError }
         guard httpStatus == 200 else {
@@ -690,7 +687,7 @@ final class BoundedHTTP: NSObject, @unchecked Sendable {
     fileprivate func finish(error: Error?, continuation: CheckedContinuation<Void, Error>) {
         if overLimit {
             continuation.resume(throwing: FetchError(
-                message: "response exceeded the \(maxBytes)-byte limit — refusing"))
+                message: "response exceeded the \(maxBytes)-byte limit — refusing", cause: .size))
         } else if let writeError {
             continuation.resume(throwing: writeError)
         } else if let error {
@@ -707,6 +704,33 @@ final class BoundedHTTP: NSObject, @unchecked Sendable {
         let owner: BoundedHTTP
         var continuation: CheckedContinuation<Void, Error>?
         init(owner: BoundedHTTP) { self.owner = owner }
+
+        // Cancel only this fetch, including on the shared Linux session.
+        // Don't let cancellation race ahead of continuation registration.
+        // The delegate still owns completion and the last destination write.
+        private let startLock = NSLock()
+        private var started = false
+        private var cancelled = false
+
+        func run(_ task: URLSessionDataTask) async throws {
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    self.continuation = continuation
+                    task.resume()
+                    startLock.lock()
+                    started = true
+                    let cancel = cancelled
+                    startLock.unlock()
+                    if cancel { task.cancel() }
+                }
+            } onCancel: {
+                self.startLock.lock()
+                self.cancelled = true
+                let cancel = self.started
+                self.startLock.unlock()
+                if cancel { task.cancel() }
+            }
+        }
 
         func urlSession(
             _ session: URLSession, dataTask: URLSessionDataTask,

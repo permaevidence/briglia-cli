@@ -87,8 +87,12 @@ extension UpgradeService {
     }
 
     static func hostRefusal(_ manifest: ReleaseSigning.Manifest, maximum: Int = HostContext.hostMaximum) -> String? {
-        guard let minimum = minimumHostAPI(manifest) else { return "manifest_invalid" }
-        return minimum > maximum ? "needs_newer_host" : nil
+        hostFailure(manifest, maximum: maximum)?.rawValue
+    }
+
+    static func hostFailure(_ manifest: ReleaseSigning.Manifest, maximum: Int) -> UpgradeCoordinator.Reason? {
+        guard let minimum = minimumHostAPI(manifest) else { return .invalid }
+        return minimum > maximum ? .host : nil
     }
 }
 

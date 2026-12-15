@@ -1660,6 +1660,7 @@ class ConversationManager: ObservableObject {
     @TaskLocal static var telegramWipeOwner: ObjectIdentifier?
     var upgradeRepairTask: Task<Void, Never>?
     var upgradeWorkerClosing = false
+    let upgradeShutdown = UpgradeShutdown()
     var publicationCancellation: UpgradeCancelFlag?
     var unleasedForTesting: (() -> [UnleasedInstances.Finding])?
     var upgradeHostWait: Task<Void, Never>?

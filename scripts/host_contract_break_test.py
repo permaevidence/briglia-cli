@@ -770,11 +770,11 @@ BREAKS = [
      "", NOTICES, False),
     ("HB215 /upgrade accepts a release over an unreadable trust record (both refusals gone)",
      "[integrated] upgrade: an unreadable release-trust record", [
-         (UPGRADE, "        if let why = trust.unreadable {\n            return .failed(unreadableTrustMessage(why))\n        }\n", ""),
+         (UPGRADE, "        if let why = trust.unreadable {\n            return .failed(unreadableTrustMessage(why), reason: .refused(.trust))\n        }\n", ""),
          (UPGRADE, "                } catch let unreadable as ReleaseTrustStore.UnreadableError {\n"
                    "                    // The record became unreadable since it was read: not\n"
                    "                    // known, so this release is not accepted either.\n"
-                   "                    return .failed(unreadableTrustMessage(unreadable.reason))\n", ""),
+                   "                    return .failed(unreadableTrustMessage(unreadable.reason), reason: .refused(.trust))\n", ""),
      ], None, None, SMOKE_INTEGRATED, False),
     ("HB216 the release fetches are not routed through the CLI's session", "the CLI routes release fetches through its own", RSIGN,
      "extension BoundedHTTP: BoundedHTTPRouting {\n", "extension BoundedHTTP {\n", SIGNING, False),

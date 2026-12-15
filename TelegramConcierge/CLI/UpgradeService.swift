@@ -74,7 +74,47 @@ enum UpgradeService {
         /// sequence). Distinct from manifestOlder: this is the signature-era
         /// refusal and may indicate a rollback/freeze attack on the channel.
         case rollbackRefused(liveSequence: Int, floor: Int)
-        case failed(String)
+        case failed(String, reason: Failure = .unknown)
+    }
+
+    /// Keep the cause independent of the legacy diagnostic. In particular,
+    /// an unclassified installer error provides no proof of non-placement.
+    enum Failure {
+        case refused(UpgradeCoordinator.Reason), offline, cancelled, rolledBack, unknown
+
+        var code: String {
+            switch self {
+            case .refused(let reason): return reason.rawValue
+            case .offline: return "offline"
+            case .cancelled: return "cancelled_user"
+            case .rolledBack: return "rolled_back"
+            case .unknown: return "unknown_outcome"
+            }
+        }
+
+        static func classify(_ error: Error) -> Self {
+            if let failure = error as? UpgradeError { return failure.reason }
+            if let failure = error as? BoundedHTTP.FetchError {
+                switch failure.cause {
+                case .transport: return .offline
+                case .size: return .refused(.invalid)
+                case .destination: return .refused(.unwritable)
+                }
+            }
+            if let failure = error as? ReleaseVerifyError {
+                switch failure {
+                case .noPinnedKeys, .unknownKey, .badSignature: return .refused(.trust)
+                default: return .refused(.invalid)
+                }
+            }
+            if let error = error as? URLError { return error.code == .cancelled ? .cancelled : .offline }
+            if error is CancellationError { return .cancelled }
+            if error is PruneArchiveStore.Failure { return .refused(.recovery) }
+            if error is CocoaError || error is POSIXError || error is InstallPlacementLock.Failure {
+                return .refused(.unwritable)
+            }
+            return .unknown
+        }
     }
 
     /// Numeric core of a version string: "0.1.4" → [0,1,4], "0.1.0-dev" →
@@ -103,7 +143,7 @@ enum UpgradeService {
     struct UpgradeError: LocalizedError {
         let message: String
         var placementBusy = false
-        var rolledBack = false
+        var reason: Failure = .unknown
         var errorDescription: String? { message }
     }
 
@@ -149,7 +189,7 @@ enum UpgradeService {
         if adaCLIVersion.hasSuffix("-dev"), noPlacementLockForTesting { return nil }
         do {
             guard let lock = try InstallPlacementLock.acquire(in: dir, timeout: timeout) else {
-                throw UpgradeError(message: placementBusyMessage(dir), placementBusy: true)
+                throw UpgradeError(message: placementBusyMessage(dir), placementBusy: true, reason: .refused(.busy))
             }
             return lock
         } catch let failure as InstallPlacementLock.Failure where failure.lockingUnsupported {
@@ -168,6 +208,8 @@ enum UpgradeService {
     /// security wording and the "GitHub may still be updating" line).
     /// Selftests (development builds only): replaces the release check.
     nonisolated(unsafe) static var checkOverrideForTesting: (() async -> CheckResult)?
+    nonisolated(unsafe) static var ordinaryFeedForTesting: (() async throws -> ReleaseSigning.Manifest)?
+    nonisolated(unsafe) static var ordinaryHostMaximumForTesting: Int?
 
     static func check(warn: (String) -> Void = { _ in },
                       onManifest: (ReleaseSigning.Manifest) -> Void = { _ in }) async -> CheckResult {
@@ -176,14 +218,21 @@ enum UpgradeService {
         let policy = ReleasePolicy.effective
         let manifest: ReleaseSigning.Manifest
         do {
-            let raw = try await BoundedHTTP.fetchData(
-                url: URL(string: envelopeURL)!, maxBytes: ReleaseSigning.maxEnvelopeBytes)
-            manifest = try ReleaseSigning.verifyEnvelope(raw, policy: policy)
+            if adaCLIVersion.hasSuffix("-dev"), let feed = ordinaryFeedForTesting {
+                manifest = try await feed()
+            } else {
+                let raw = try await BoundedHTTP.fetchData(
+                    url: URL(string: envelopeURL)!, maxBytes: ReleaseSigning.maxEnvelopeBytes)
+                manifest = try ReleaseSigning.verifyEnvelope(raw, policy: policy)
+            }
         } catch {
-            return .failed(error.localizedDescription)
+            return .failed(error.localizedDescription, reason: .classify(error))
         }
         onManifest(manifest)
-        if let refusal = hostRefusal(manifest) { return .failed(refusal) }
+        let maximum = (adaCLIVersion.hasSuffix("-dev") ? ordinaryHostMaximumForTesting : nil) ?? HostContext.hostMaximum
+        if let refusal = hostFailure(manifest, maximum: maximum) {
+            return .failed(refusal.rawValue, reason: .refused(refusal))
+        }
         // Anti-rollback floor for THIS trust domain only (channel + pinned
         // artifact location): a staging or mock channel's sequence is never
         // production's floor, and vice versa.
@@ -191,7 +240,7 @@ enum UpgradeService {
         // Not known (the file exists but cannot be read): no new release
         // metadata is accepted against it, and nothing is written over it.
         if let why = trust.unreadable {
-            return .failed(unreadableTrustMessage(why))
+            return .failed(unreadableTrustMessage(why), reason: .refused(.trust))
         }
         if trust.corrupt {
             warn("⚠ the local release-trust state file is corrupt or in an unrecognized format — rebuilt from this binary's embedded sequence floor (\(adaCLIReleaseSequence))")
@@ -213,7 +262,7 @@ enum UpgradeService {
                 } catch let unreadable as ReleaseTrustStore.UnreadableError {
                     // The record became unreadable since it was read: not
                     // known, so this release is not accepted either.
-                    return .failed(unreadableTrustMessage(unreadable.reason))
+                    return .failed(unreadableTrustMessage(unreadable.reason), reason: .refused(.trust))
                 } catch {
                     warn("⚠ could not persist the anti-rollback sequence (\(error.localizedDescription)) — the embedded floor still applies")
                 }
@@ -251,11 +300,11 @@ enum UpgradeService {
             if isDowngrade(candidate: manifest.version, installed: installedVersion) {
                 return .manifestOlder(current: installedVersion, manifest: manifest.version)
             }
-            return .failed("live release repeats this install's sequence \(ownSequence) with a different version (\(manifest.version) vs \(installedVersion)) — refusing inconsistent metadata")
+            return .failed("live release repeats this install's sequence \(ownSequence) with a different version (\(manifest.version) vs \(installedVersion)) — refusing inconsistent metadata", reason: .refused(.invalid))
         }
         // manifest.sequence > ownSequence (and >= persisted floor)
         if manifest.version == installedVersion {
-            return .failed("live release repeats the installed version \(installedVersion) under a newer sequence \(manifest.sequence) — refusing inconsistent metadata")
+            return .failed("live release repeats the installed version \(installedVersion) under a newer sequence \(manifest.sequence) — refusing inconsistent metadata", reason: .refused(.invalid))
         }
         // Release publishing can race; a newer sequence must also carry a
         // strictly newer version. Applies to source builds too: "0.1.4-dev"
@@ -294,6 +343,12 @@ enum UpgradeService {
 
     static func downloadAndStage(_ update: Update, progress: (String) -> Void) async throws -> StagedUpgrade {
         if adaCLIVersion.hasSuffix("-dev"), let override = stageOverrideForTesting { return try await override(update) }
+        return try await stageDownload(update, progress: progress)
+    }
+
+    nonisolated(unsafe) static var downloadDigestForTesting: (() async throws -> String)?
+
+    private static func stageDownload(_ update: Update, progress: (String) -> Void) async throws -> StagedUpgrade {
         try TurnCheckpointStore.refuseReplacementWithUnfinishedEnvelope()
         progress("Downloading…")
         let fm = FileManager.default
@@ -302,24 +357,33 @@ enum UpgradeService {
         do {
             let tarball = tmp.appendingPathComponent("briglia.tar.gz")
             guard update.size > 0 else {
-                throw UpgradeError(message: "release entry carries no authenticated size — refusing an unbounded download")
+                throw UpgradeError(message: "release entry carries no authenticated size — refusing an unbounded download", reason: .refused(.invalid))
             }
-            let digest = try await BoundedHTTP.downloadFile(
-                url: URL(string: update.url)!, to: tarball, expectedBytes: update.size)
+            let digest: String
+            if adaCLIVersion.hasSuffix("-dev"), let download = downloadDigestForTesting {
+                digest = try await download()
+            } else {
+                digest = try await BoundedHTTP.downloadFile(
+                    url: URL(string: update.url)!, to: tarball, expectedBytes: update.size)
+            }
             guard digest == update.sha256.lowercased() else {
-                throw UpgradeError(message: "checksum mismatch — download corrupted or tampered with; nothing was changed")
+                throw UpgradeError(message: "checksum mismatch — download corrupted or tampered with; nothing was changed", reason: .refused(.invalid))
             }
-            try runOrThrow("/usr/bin/tar", ["-xzf", tarball.path, "-C", tmp.path])
+            try Task.checkCancellation()
+            do { try runOrThrow("/usr/bin/tar", ["-xzf", tarball.path, "-C", tmp.path]) }
+            catch let failure as UpgradeError {
+                throw UpgradeError(message: failure.message, reason: .refused(.invalid))
+            }
             let newBinary = tmp.appendingPathComponent("briglia")
             let newBundle = tmp.appendingPathComponent(BundleCheck.bundleName)
             guard fm.fileExists(atPath: newBinary.path), fm.fileExists(atPath: newBundle.path) else {
-                throw UpgradeError(message: "unexpected tarball layout — expected briglia + \(BundleCheck.bundleName)")
+                throw UpgradeError(message: "unexpected tarball layout — expected briglia + \(BundleCheck.bundleName)", reason: .refused(.invalid))
             }
             try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: newBinary.path)
             do {
                 try runOrThrow(newBinary.path, ["bundle-check"], currentDirectory: "/")
             } catch {
-                throw UpgradeError(message: "the downloaded build failed verification (\(error.localizedDescription)) — nothing was changed, still on \(adaCLIVersion)")
+                throw UpgradeError(message: "the downloaded build failed verification (\(error.localizedDescription)) — nothing was changed, still on \(adaCLIVersion)", reason: .refused(.invalid))
             }
             return StagedUpgrade(version: update.version, sequence: update.sequence, binary: newBinary, bundle: newBundle, tempDirectory: tmp)
         } catch {
@@ -358,47 +422,10 @@ enum UpgradeService {
             swapsForTesting += 1
             return
         }
-        try TurnCheckpointStore.refuseReplacementWithUnfinishedEnvelope()
-        progress("Downloading…")
-        let fm = FileManager.default
-        let tmp = fm.temporaryDirectory.appendingPathComponent("briglia-upgrade-\(UUID().uuidString)")
-        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: tmp) }
-        let tarball = tmp.appendingPathComponent("briglia.tar.gz")
-
-        guard update.size > 0 else {
-            throw UpgradeError(message: "release entry carries no authenticated size — refusing an unbounded download")
-        }
-        // Stream to disk enforcing the AUTHENTICATED exact size while
-        // receiving, hashing incrementally — no unbounded in-memory
-        // buffering of attacker-reachable bytes.
-        let digest = try await BoundedHTTP.downloadFile(
-            url: URL(string: update.url)!, to: tarball, expectedBytes: update.size)
-        guard digest == update.sha256.lowercased() else {
-            throw UpgradeError(message: "checksum mismatch — download corrupted or tampered with; nothing was changed")
-        }
-        try runOrThrow("/usr/bin/tar", ["-xzf", tarball.path, "-C", tmp.path])
-
-        let bundleName = BundleCheck.bundleName
-        let newBinary = tmp.appendingPathComponent("briglia")
-        let newBundle = tmp.appendingPathComponent(bundleName)
-        guard fm.fileExists(atPath: newBinary.path), fm.fileExists(atPath: newBundle.path) else {
-            throw UpgradeError(message: "unexpected tarball layout — expected briglia + \(bundleName)")
-        }
-
-        // Validate the unpacked build BEFORE touching the installation:
-        // bundle-check proves the binary starts and finds its resources.
-        // A corrupted release therefore fails while the current install is
-        // still fully intact.
-        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: newBinary.path)
-        do {
-            try runOrThrow(newBinary.path, ["bundle-check"], currentDirectory: "/")
-        } catch {
-            throw UpgradeError(message: "the downloaded build failed verification (\(error.localizedDescription)) — nothing was changed, still on \(adaCLIVersion)")
-        }
-
-        try installVerified(newBinary: newBinary, newBundle: newBundle, executable: executableURL,
-                            installedBundle: installDir.appendingPathComponent(bundleName),
+        let staged = try await stageDownload(update, progress: progress)
+        defer { if let tmp = staged.tempDirectory { try? FileManager.default.removeItem(at: tmp) } }
+        try installVerified(newBinary: staged.binary, newBundle: staged.bundle, executable: executableURL,
+                            installedBundle: installDir.appendingPathComponent(BundleCheck.bundleName),
                             allowSudo: allowSudo, proceed: proceed, publication: publication, progress: progress)
     }
 
@@ -421,7 +448,7 @@ enum UpgradeService {
             try sudoSwap(newBinary: newBinary, newBundle: newBundle,
                          executable: executable, installedBundle: installedBundle)
         } else {
-            throw UpgradeError(message: "\(dir.path) is not writable and sudo is not available here — nothing was changed")
+            throw UpgradeError(message: "\(dir.path) is not writable and sudo is not available here — nothing was changed", reason: .refused(.unwritable))
         }
     }
 
@@ -430,6 +457,49 @@ enum UpgradeService {
     private static func injectedFault(_ point: String) throws {
         if ProcessInfo.processInfo.environment["BRIGLIA_UPGRADE_FAULT"] == point {
             throw UpgradeError(message: "injected test fault: \(point)")
+        }
+    }
+
+    nonisolated(unsafe) static var standaloneFaultForTesting: ((String) throws -> Void)?
+    private static func standaloneFault(_ point: String) throws {
+        if adaCLIVersion.hasSuffix("-dev") { try standaloneFaultForTesting?(point) }
+    }
+
+    /// Keep pre-move evidence independent of which operations completed.
+    /// A missing original or an unverified return always needs repair.
+    private struct OriginalPair {
+        let executable: URL
+        let bundle: URL
+        let binaryID: HostDir.FileIdentity?
+        let bundleID: HostDir.FileIdentity?
+        let contents: UpgradeBarrier.Identity?
+
+        init(_ executable: URL, _ bundle: URL) {
+            self.executable = executable
+            self.bundle = bundle
+            var binaryInfo = stat(), bundleInfo = stat()
+            binaryID = lstat(executable.path, &binaryInfo) == 0 && binaryInfo.st_mode & S_IFMT == S_IFREG
+                && FileManager.default.isExecutableFile(atPath: executable.path) ? .init(binaryInfo) : nil
+            bundleID = lstat(bundle.path, &bundleInfo) == 0 && bundleInfo.st_mode & S_IFMT == S_IFDIR
+                && FileManager.default.isReadableFile(atPath: bundle.path) ? .init(bundleInfo) : nil
+            contents = binaryID != nil && bundleID != nil
+                ? UpgradeBarrier.identity(binary: executable, bundle: bundle) : nil
+        }
+
+        func failure(_ error: Error, changed: Bool, recovered: Bool) -> UpgradeError {
+            let final = OriginalPair(executable, bundle)
+            let message = "install failed mid-swap (\(error.localizedDescription))"
+            guard recovered, let binaryID, let bundleID, final.binaryID == binaryID, final.bundleID == bundleID,
+                  let contents, contents.bundleHash != "absent", final.contents == contents else {
+                return UpgradeError(message: message + " AND restoring the previous version failed — reinstall with the curl installer",
+                                    reason: .unknown)
+            }
+            if !changed {
+                return UpgradeError(message: message + " — nothing was changed, still on \(adaCLIVersion)",
+                                    reason: .refused(.unwritable))
+            }
+            return UpgradeError(message: message + " — previous version restored, still on \(adaCLIVersion)",
+                                reason: .rolledBack)
         }
     }
 
@@ -464,20 +534,17 @@ enum UpgradeService {
         let placement = try placementLock(in: dir)
         defer { placement?.release() }
         swapHook("locked", newBinary)
+        let original = OriginalPair(executable, installedBundle)
         // The caller's last decision again, now that the lock is held: the
         // wait for it can outlast the authority that asked (a phone's request).
         try proceed()
 
-        // Track every mutation individually: rollback must first REMOVE any
-        // newly placed component (an exists-check can't tell "old still
-        // there" from "new moved in" — the bug Codex caught in the first
-        // version, which left a new binary paired with the old bundle), then
-        // restore both backups unconditionally.
         var movedBinaryAside = false
         var movedBundleAside = false
         var newBinaryPlaced = false
         var newBundlePlaced = false
         do {
+            try standaloneFault("binary-aside")
             try fm.moveItem(at: executable, to: oldBinary)
             movedBinaryAside = true
             if fm.fileExists(atPath: installedBundle.path) {
@@ -488,24 +555,24 @@ enum UpgradeService {
             try fm.moveItem(at: stagedBinary, to: executable)
             newBinaryPlaced = true
             try injectedFault("bundle-move")
+            try standaloneFault("bundle-in")
             try fm.moveItem(at: stagedBundle, to: installedBundle)
             newBundlePlaced = true
-            // Final verification while the backups still exist — a failure
-            // here rolls back instead of stranding an install that can't
-            // start.
+            try standaloneFault("verify")
             try runOrThrow(executable.path, ["bundle-check"], currentDirectory: "/")
         } catch {
-            let binaryRemoved = !newBinaryPlaced || (try? fm.removeItem(at: executable)) != nil
-            let bundleRemoved = !newBundlePlaced || (try? fm.removeItem(at: installedBundle)) != nil
-            let binaryReturned = movedBinaryAside && (try? fm.moveItem(at: oldBinary, to: executable)) != nil
-            let bundleReturned = !movedBundleAside || (try? fm.moveItem(at: oldBundle, to: installedBundle)) != nil
-            let restored = (!movedBinaryAside || !fm.fileExists(atPath: oldBinary.path))
-                && fm.fileExists(atPath: executable.path)
-                && (!movedBundleAside || fm.fileExists(atPath: installedBundle.path))
-            throw UpgradeError(message: restored
-                ? "install failed mid-swap (\(error.localizedDescription)) — previous version restored, still on \(adaCLIVersion)"
-                : "install failed mid-swap (\(error.localizedDescription)) AND restoring the previous version failed — reinstall with the curl installer",
-                rolledBack: binaryRemoved && bundleRemoved && binaryReturned && bundleReturned && restored)
+            // Recover each component independently. Never return an aside
+            // over a replacement whose removal failed.
+            let binaryRemoved = !newBinaryPlaced || ((try? standaloneFault("remove-binary")) != nil
+                && (try? fm.removeItem(at: executable)) != nil)
+            let bundleRemoved = !newBundlePlaced || ((try? standaloneFault("remove-bundle")) != nil
+                && (try? fm.removeItem(at: installedBundle)) != nil)
+            let binaryReturned = !movedBinaryAside || (binaryRemoved && (try? standaloneFault("return-binary")) != nil
+                && (try? fm.moveItem(at: oldBinary, to: executable)) != nil)
+            let bundleReturned = !movedBundleAside || (bundleRemoved && (try? standaloneFault("return-bundle")) != nil
+                && (try? fm.moveItem(at: oldBundle, to: installedBundle)) != nil)
+            throw original.failure(error, changed: movedBinaryAside || movedBundleAside,
+                recovered: binaryRemoved && bundleRemoved && binaryReturned && bundleReturned)
         }
         try? fm.removeItem(at: oldBinary)
         try? fm.removeItem(at: oldBundle)
@@ -548,6 +615,7 @@ enum UpgradeService {
             throw UpgradeError(message: "staging the new files failed (\(error.localizedDescription)) — nothing was changed, still on \(adaCLIVersion)")
         }
 
+        let original = OriginalPair(executable, installedBundle)
         var movedBinaryAside = false
         var movedBundleAside = false
         var newBinaryPlaced = false
@@ -565,25 +633,15 @@ enum UpgradeService {
             newBundlePlaced = true
             try runOrThrow(executable.path, ["bundle-check"], currentDirectory: "/")
         } catch {
-            // Remove whatever new component was placed, then restore both
-            // backups. The rm before each restore is defensive: mv into an
-            // existing directory nests instead of replacing.
-            if newBinaryPlaced { try? sudo(["rm", "-f", executable.path]) }
-            if newBundlePlaced { try? sudo(["rm", "-rf", installedBundle.path]) }
-            if movedBinaryAside { try? sudo(["mv", oldBinary.path, executable.path]) }
-            if movedBundleAside {
-                if fm.fileExists(atPath: installedBundle.path) {
-                    try? sudo(["rm", "-rf", installedBundle.path])
-                }
-                try? sudo(["mv", oldBundle.path, installedBundle.path])
-            }
+            let binaryRemoved = !newBinaryPlaced || (try? sudo(["rm", "-f", executable.path])) != nil
+            let bundleRemoved = !newBundlePlaced || (try? sudo(["rm", "-rf", installedBundle.path])) != nil
+            let binaryReturned = !movedBinaryAside || (binaryRemoved && !fm.fileExists(atPath: executable.path)
+                && (try? sudo(["mv", oldBinary.path, executable.path])) != nil)
+            let bundleReturned = !movedBundleAside || (bundleRemoved && !fm.fileExists(atPath: installedBundle.path)
+                && (try? sudo(["mv", oldBundle.path, installedBundle.path])) != nil)
             try? sudo(["rm", "-rf", stagedBinary.path, stagedBundle.path])
-            let restored = fm.fileExists(atPath: executable.path)
-                && !fm.fileExists(atPath: oldBinary.path)
-                && (!movedBundleAside || fm.fileExists(atPath: installedBundle.path))
-            throw UpgradeError(message: restored
-                ? "install failed mid-swap (\(error.localizedDescription)) — previous version restored, still on \(adaCLIVersion)"
-                : "install failed mid-swap (\(error.localizedDescription)) AND restoring the previous version failed — reinstall with the curl installer")
+            throw original.failure(error, changed: movedBinaryAside || movedBundleAside,
+                recovered: binaryRemoved && bundleRemoved && binaryReturned && bundleReturned)
         }
         try? sudo(["rm", "-rf", oldBinary.path, oldBundle.path,
                                           stagedBinary.path, stagedBundle.path])
@@ -676,7 +734,8 @@ enum UpgradeService {
             // the process. No wait of its own is added.)
             let limit = HostExitPlan.deadline ?? ProcessInfo.processInfo.systemUptime
             while ProcessInfo.processInfo.systemUptime < limit { RunLoop.current.run(until: Date().addingTimeInterval(0.25)) }
-            TerminalSession.releaseLeaseForShutdown()
+            // This fallback reached the deadline without a graceful join.
+            // Keep the instance lease until process teardown, as for force.
             HostExitPlan.writeFinalRecord()
             exit(0)
         }

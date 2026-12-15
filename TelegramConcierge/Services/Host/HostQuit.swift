@@ -515,11 +515,18 @@ final class HostQuit {
     /// the restart only gives way: it never reaches its exec, and it starts
     /// nothing. The shutdown belongs to the accepted request, which first
     /// gets its reply out and lets a settings save finish.
-    static func parkIfClosing() async {
-        guard refusesReexec else { return }
+    static func parkIfClosing(signalExit: Bool = false) async {
+        guard refusesReexec || signalExit else { return }
         parkedForTesting += 1
-        FileHandle.standardError.write(Data("[HostQuit] a quit was accepted: the restart gives way and does not replace this process\n".utf8))
-        while true { try? await Task.sleep(nanoseconds: 3_600_000_000_000) }
+        if refusesReexec {
+            FileHandle.standardError.write(Data("[HostQuit] a quit was accepted: the restart gives way and does not replace this process\n".utf8))
+        }
+        UpgradeShutdown.parked?()
+        // A cancelled monitor or repair task must also stay parked.
+        // Sleeping in that task would throw immediately and spin.
+        await Task.detached {
+            while true { try? await Task.sleep(nanoseconds: 3_600_000_000_000) }
+        }.value
     }
 }
 
@@ -532,6 +539,7 @@ extension HostQuit.Surface {
             taskActive: { manager.hostTaskActive },
             restartBlocker: { manager.hostRestartBlocker() },
             closeAdmission: {
+                manager.sealUpgradeWork(exiting: true)
                 manager.pauseAdmission()
                 manager.archiveExitPending = true
                 manager.phoneExitPending = true

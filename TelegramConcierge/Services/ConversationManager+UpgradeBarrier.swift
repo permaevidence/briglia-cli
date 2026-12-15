@@ -126,7 +126,7 @@ extension ConversationManager {
         let deadline = ProcessInfo.processInfo.systemUptime + 35
         while upgradePollingProducers || browserSettingsAppIngress > 0 || phoneLink?.upgradeRequestsBusy == true
                 || (includingTelegram && telegramIngress > 0) {
-            guard !Task.isCancelled, ProcessInfo.processInfo.systemUptime < deadline else { return }
+            guard !upgradeWorkerClosing, !Task.isCancelled, ProcessInfo.processInfo.systemUptime < deadline else { return }
             try? await Task.sleep(nanoseconds: 50_000_000)
         }
     }
@@ -140,7 +140,7 @@ extension ConversationManager {
         settingsWriterStorage?.gate.closeAdmission(reason: Self.updatingRefusal)
     }
     func resumeAdmission() {
-        guard !HostQuit.shared.accepted else { return }
+        guard !upgradeWorkerClosing, !HostQuit.shared.accepted else { return }
         admissionPaused = false
         if settingsWriterStorage?.gate.admissionClosedReason == Self.updatingRefusal { settingsWriterStorage?.gate.reopenAdmission() }
         kickSettingsApply()
@@ -149,19 +149,20 @@ extension ConversationManager {
     static let updatingRefusal = "Briglia is updating — try again in a minute."
 
     func startUpgradeMonitor(poll: TimeInterval = 2) {
-        guard CoordinationMode.active, let lease = MemberEntry.current, lease.sidecar.role == "assistant",
+        guard !upgradeWorkerClosing, CoordinationMode.active, let lease = MemberEntry.current, lease.sidecar.role == "assistant",
               upgradeMonitorTask == nil else { return }
         UpgradeWork.shared.joinMachine()
-        upgradeMonitorTask = Task { @MainActor [weak self] in
+        upgradeMonitorTask = upgradeShutdown.task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: UInt64(poll * 1_000_000_000))
-                guard let self else { return }
+                guard let self, !self.upgradeWorkerClosing, !Task.isCancelled else { return }
                 await self.upgradeMonitorTick(lease: lease)
             }
         }
     }
 
     func upgradeMonitorTick(lease: MemberLease, paths: UpgradeBarrier.Paths = .live) async {
+        guard !upgradeWorkerClosing else { return }
         guard let barrier = UpgradeBarrier.current(paths), barrier.isActive else {
             if let parked = upgradeParkedFor {
                 let settled = UpgradeBarrier.current(paths)
@@ -240,6 +241,7 @@ extension ConversationManager {
                 ackUpgrade(barrier, lease: lease, state: .busy, reason: reason, paths: paths)
                 return
             }
+            guard !upgradeWorkerClosing else { return }
             pauseAdmission()
             if !initiating {
                 // Existing producers finish. A returning fetch follows the
@@ -251,6 +253,7 @@ extension ConversationManager {
                 ackUpgrade(barrier, lease: lease, state: .busy, reason: reason, paths: paths)
                 return
             }
+            guard !upgradeWorkerClosing else { return }
             upgradeParkedFor = barrier.id
             ackUpgrade(barrier, lease: lease, state: .parked, reason: nil, paths: paths)
             print("[upgrade] parked for the update to \(barrier.targetVersion)")
@@ -295,6 +298,7 @@ extension ConversationManager {
 
     private func ackUpgrade(_ barrier: UpgradeBarrier.Record, lease: MemberLease, state: UpgradeBarrier.AckState,
                             reason: String?, paths: UpgradeBarrier.Paths) {
+        guard !upgradeWorkerClosing else { return }
         UpgradeBarrier.writeAck(.init(barrierId: barrier.id, incarnation: lease.sidecar.incarnation, state: state,
                                       reason: reason, releaseSequence: ReleaseSequence.compiled),
                                 lease: lease.uuid, paths)

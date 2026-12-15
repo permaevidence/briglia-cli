@@ -1715,6 +1715,9 @@ extension ConversationManager {
     /// restart would discard the run) and on sudo-owned install dirs (no one
     /// is at the keyboard to answer a password prompt).
     private func handleUpgradeCommand() async {
+        guard !upgradeWorkerClosing else { return }
+        let startup = upgradeShutdown.begin()
+        defer { upgradeShutdown.finish(startup) }
         // Updates are computer-wide: only the default assistant installs
         // them in this version (MULTI_ASSISTANT_PLAN §6 comes later).
         guard AssistantProfile.isDefault else {
@@ -1775,12 +1778,13 @@ extension ConversationManager {
         if coordinated {
             try? await sendText("🔎 Checking for an update… (/status shows progress; /upgrade cancel stops it before anything is installed)")
         }
+        guard !upgradeWorkerClosing else { result?.code = "cancelled_user"; return }
         transferred = true
         // (Phone polish Part B, R6 sweep) the coordinator outlives the command
         // and writes before its barrier rises: it holds the switch's admission
         // for its whole run (the command holds one now).
         let admitted = beginSwitchSensitive()
-        let task = Task { @MainActor [weak self] in
+        let task = upgradeShutdown.task(joinedByReader: Self.commandCapture != nil) { [weak self] in
             guard let self else { lock.release(); return }
             defer { if admitted { self.endSwitchSensitive() } }
             if self.upgradeCancelFlag.value {
@@ -1788,11 +1792,16 @@ extension ConversationManager {
                 try? await self.sendText("Update cancelled; nothing was installed.", to: address)
             } else if coordinated {
                 await self.runCoordinatedUpgrade(holding: lock, address: address, phoneValidity: phoneValidity, summary: result)
-            } else if let why = UpgradeCoordinator.settlePrevious(.init()) {
-                result?.code = "unknown_outcome"
-                try? await self.sendText(why, to: address)
             } else {
-                await self.standaloneUpgrade(address: address, phoneValidity: phoneValidity, summary: result)
+                var settings = UpgradeCoordinator.Settings()
+                var failure = UpgradeService.Failure.refused(.recovery)
+                settings.ordinaryFailure = { failure = $0 }
+                if let why = UpgradeCoordinator.settlePrevious(settings) {
+                    result?.code = failure.code
+                    try? await self.sendText(why, to: address)
+                } else {
+                    await self.standaloneUpgrade(address: address, phoneValidity: phoneValidity, summary: result)
+                }
             }
             result?.save(now: self.upgradeClock())
             lock.release()
@@ -1802,6 +1811,7 @@ extension ConversationManager {
         }
         upgradeCoordinatorTask = task
         upgradeStarting = false
+        upgradeShutdown.finish(startup)
         // A terminal/app command collects its replies in a capture that closes
         // when the handler returns, and those channels have no later route
         // (Codex stage-3 S3-7): there the handler waits for the result, while
@@ -1862,7 +1872,7 @@ extension ConversationManager {
         switch checkResult {
         case .rollbackRefused(let live, let floor):
             await say("✖ The release channel serves signed metadata with sequence \(live), BELOW this install's trusted floor \(floor). This can be a stale mirror — or a rollback attack. Refusing; if it persists, check https://github.com/permaevidence/briglia-cli/releases directly.")
-        case .failed(let reason):
+        case .failed(let reason, _):
             await say("✖ Update check failed: \(reason)")
         case .unsupportedPlatform:
             await say("✖ No prebuilt releases exist for this platform — update from source with git pull + install.sh.")
@@ -1882,12 +1892,13 @@ extension ConversationManager {
                 return
             }
             await say("⬇ Updating \(adaCLIVersion) → \(update.version)…")
+            guard !upgradeWorkerClosing else { summary?.code = "cancelled_user"; return }
             guard !HostQuit.shared.accepted, !admissionPaused else { summary?.code = "busy_return"; return }
             pauseAdmission()
             defer { resumeAdmission() }
             await drainUpgradeIngress()
             guard !upgradeCancelFlag.value, !HostQuit.shared.accepted,
-                  await upgradeBusyReason(initiating: true) == nil else {
+                  await upgradeBusyReason(initiating: true) == nil, !upgradeWorkerClosing else {
                 summary?.code = upgradeCancelFlag.value ? "cancelled_user" : "busy_return"
                 await say("Update cancelled or busy. Nothing was installed.")
                 return
@@ -1895,10 +1906,10 @@ extension ConversationManager {
             do {
                 let flag = upgradeCancelFlag
                 try await UpgradeService.downloadAndInstall(update, allowSudo: false, publication: {
-                    guard flag.closeCancellation(), !HostExitPlan.closing else { throw UpgradeService.UpgradeError(message: "Update cancelled.") }
+                    guard flag.closeCancellation(), !HostExitPlan.closing else { throw UpgradeService.UpgradeError(message: "Update cancelled.", reason: .cancelled) }
                 }, proceed: {
-                    if flag.value { throw UpgradeService.UpgradeError(message: "Update cancelled.") }
-                    if let phoneValidity, !phoneValidity.isValid { throw UpgradeService.UpgradeError(message: Self.phoneUpgradeRevokedMessage) }
+                    if flag.value { throw UpgradeService.UpgradeError(message: "Update cancelled.", reason: .cancelled) }
+                    if let phoneValidity, !phoneValidity.isValid { throw UpgradeService.UpgradeError(message: Self.phoneUpgradeRevokedMessage, reason: .cancelled) }
                 }) { _ in }
                 summary?.code = "done"
                 summary?.save(now: upgradeClock())
@@ -1915,9 +1926,7 @@ extension ConversationManager {
                 await settlePhoneLinkBeforeExec()
                 UpgradeService.restartNow()
             } catch {
-                if (error as? UpgradeService.UpgradeError)?.rolledBack == true { summary?.code = "rolled_back" }
-                else if (error as? UpgradeService.UpgradeError)?.placementBusy == true { summary?.code = "busy_return" }
-                else if upgradeCancelFlag.value { summary?.code = "cancelled_user" }
+                summary?.code = UpgradeService.Failure.classify(error).code
                 await say("✖ Update failed: \(error.localizedDescription)")
             }
         }
@@ -1937,14 +1946,20 @@ extension ConversationManager {
         func say(_ text: String) async { try? await sendText(text, to: address) }
         let revoked = { phoneValidity.map { !$0.isValid } ?? false }
         var settings = coordinatorSettings(address: address, phoneValidity: phoneValidity)
-        summary?.code = "unknown_outcome"
-        var rolledBack = false
-        settings.onRollback = { rolledBack = true }
-        if let why = UpgradeCoordinator.settlePrevious(settings) { await say("✖ \(why)"); return }
+        if adaCLIVersion.hasSuffix("-dev"), let exe = upgradeExecutableForTesting { settings.executable = exe }
+        var failure = UpgradeService.Failure.refused(.recovery)
+        settings.ordinaryFailure = { failure = $0 }
+        if let why = UpgradeCoordinator.settlePrevious(settings) {
+            summary?.code = failure.code
+            await say("✖ \(why)")
+            return
+        }
+        failure = .unknown
         var checkedManifest: ReleaseSigning.Manifest?
         var warnings: [String] = []
         let result = await UpgradeService.check(warn: { warnings.append($0) }, onManifest: { checkedManifest = $0 })
         summary?.checked(result)
+        guard !upgradeWorkerClosing else { summary?.code = "cancelled_user"; return }
         if revoked() { return }
         for w in warnings { await say(w) }
         if let note = Self.upgradeDisplayNote(manifest: checkedManifest, installed: adaCLIReleaseSequence,
@@ -1961,7 +1976,7 @@ extension ConversationManager {
             await say("⚠ The release feed serves \(manifest), older than the installed \(current). Not downgrading; try again in a few minutes."); return
         case .unsupportedPlatform: await say("✖ No prebuilt releases exist for this platform."); return
         case .noBuildForPlatform(let version, let platform): await say("✖ Release \(version) has no \(platform) build yet."); return
-        case .failed(let reason): await say("✖ Update check failed: \(reason)"); return
+        case .failed(let reason, _): await say("✖ Update check failed: \(reason)"); return
         }
         guard UpgradeService.installDirWritable() else {
             summary?.code = "unwritable"
@@ -1969,8 +1984,10 @@ extension ConversationManager {
             return
         }
         await say("⬇ Updating \(adaCLIVersion) → \(update.version)… every assistant on this computer pauses at a quiet moment first (up to 10 minutes). /status shows who is still busy; /upgrade cancel stops waiting.")
+        guard !upgradeWorkerClosing else { summary?.code = "cancelled_user"; return }
         let staged: StagedUpgrade
         do { staged = try await UpgradeService.downloadAndStage(update) { _ in } } catch {
+            summary?.code = UpgradeService.Failure.classify(error).code
             await say("✖ Update failed: \(error.localizedDescription)"); return
         }
         defer { if let tmp = staged.tempDirectory { try? FileManager.default.removeItem(at: tmp) } }
@@ -2009,10 +2026,9 @@ extension ConversationManager {
             summary?.code = reason.rawValue
             await say("✖ " + reason.rawValue)
         case .cancelled(let why):
-            if rolledBack { summary?.code = "rolled_back" }
-            else if upgradeCancelFlag.value { summary?.code = "cancelled_user" }
+            summary?.code = failure.code
             await say("✖ Update cancelled: \(why)")
-        case .refused(let why): await say("✖ \(why)")
+        case .refused(let why): summary?.code = failure.code; await say("✖ \(why)")
         case .stuck(let why): summary?.code = "stuck_recovery"; await say("✖ \(why)\n\(UpgradeBarrier.stuckMessage)")
         }
     }

@@ -23,7 +23,7 @@ final class OrdinaryUpgradeResult {
         case .noBuildForPlatform, .unsupportedPlatform: code = "no_build"
         case .manifestOlder: code = "older_feed"
         case .rollbackRefused: code = "trust_refused"
-        case .failed: code = "offline"
+        case .failed(_, let reason): code = reason.code
         }
     }
 
