@@ -89,9 +89,30 @@ extension UpgradeIntent {
         }
     }
 
+    func matchesAdoption(_ reported: String?) -> Bool {
+        adoptionID == nil || adoptionID == reported
+    }
+
+    private mutating func releaseApp(at index: Int, now: Int) {
+        guard steps[index].stepGen < Int.max - 1 else { return }
+        claim = nil
+        adoptionID = nil
+        transactionID = nil
+        authorizationImage = nil
+        steps[index].stepGen += 1
+        steps[index].state = .wanted
+        updated = now
+    }
+
     mutating func apply(_ report: HostReport, now: Int) {
         guard report.generation == generation else { return }
-        observeHost(report.updater == "ok", now: now)
+        if adoptionID == nil, app?.state == .claimed || app?.state == .authorized {
+            adoptionID = report.adoption_id
+        }
+        let sameAdoption = matchesAdoption(report.adoption_id)
+        // A replacement adoption can supply transaction evidence, but
+        // cannot renew the absent owner's authorization or its wait.
+        observeHost(report.updater == "ok" && (sameAdoption || transactionID == nil), now: now)
         // The dependent CLI step, if any, has already failed. Correct
         // only the abandoned app outcome, even on the first late report.
         if app?.outcome == "host_gone", let transactionID,
@@ -108,26 +129,27 @@ extension UpgradeIntent {
             return
         }
         guard let i = steps.firstIndex(where: { $0.kind == .app && !$0.state.terminal }) else { return }
+        if !sameAdoption && transactionID == nil {
+            releaseApp(at: i, now: now)
+            return
+        }
         for receipt in report.steps where receipt.id == id && receipt.step_gen == steps[i].stepGen && appReady {
             guard receipt.valid else { continue }
             switch receipt.state {
             case "claimed", "authorizing":
                 guard transactionID == nil, report.updater == "ok",
                       claim == nil || receipt.claim == nil || receipt.claim == claim else { continue }
+                adoptionID = report.adoption_id
                 if let name = receipt.claim { claim = name }
                 steps[i].state = .claimed
             case "released", "expired":
                 // An authenticated expired receipt attests that the deadline
                 // passed without exchange and no journal names this txn.
-                guard receipt.state != "expired" || transactionID != nil,
+                guard sameAdoption, receipt.state != "expired" || transactionID != nil,
                       transactionID == receipt.txn,
-                      receipt.claim == nil || receipt.claim == claim,
-                      steps[i].stepGen < Int.max - 1 else { continue }
-                claim = nil
-                transactionID = nil
-                authorizationImage = nil
-                steps[i].stepGen += 1
-                steps[i].state = .wanted
+                      receipt.claim == nil || receipt.claim == claim else { continue }
+                releaseApp(at: i, now: now)
+                continue
             case "done", "damaged", "rolled_back", "superseded", "not_opened", "failed":
                 guard transactionID == receipt.txn, receipt.claim == nil || receipt.claim == claim,
                       transactionID != nil || HostReport.Receipt.preAuthorizationFailures.contains(receipt.state)
@@ -166,9 +188,18 @@ extension UpgradeIntent {
               HostReport.identifier(request.claim), HostReport.identifier(request.txn),
               claim == nil || claim == request.claim else { return .superseded }
         guard abandoned != true, app?.outcome != "host_gone" else { return .superseded }
-        if let transactionID { return transactionID == request.txn ? nil : .superseded }
+        // Check the reporting adoption even on an identical txn replay.
+        // A negative heartbeat can identify it before management resumes.
+        if let report = host.report, !matchesAdoption(report.adoption_id) { return .superseded }
+        if let transactionID {
+            guard transactionID == request.txn else { return .superseded }
+            // Until this image knows who is reporting, a bound replay
+            // cannot be distinguished from a new adoption.
+            guard adoptionID == nil || host.report != nil else { return .busy }
+            return nil
+        }
         guard app?.state.terminal == false else { return app?.state == .revoked ? .revoked : .superseded }
-        guard host.managed, appReady else { return .busy }
+        guard host.managed, let report = host.report, appReady else { return .busy }
         guard offer == host.offer else { return .superseded }
         for i in grants.indices where grants[i].steps.contains(.app) && read(grants[i].authority) == .revoked {
             grants[i].steps.removeAll { $0 == .app }
@@ -183,6 +214,7 @@ extension UpgradeIntent {
         // §3.3 row 123 permits first binding here for a wanted step.
         // A previously reported claim must already match (guard above).
         // Release retires the claim for this step generation.
+        adoptionID = report.adoption_id
         claim = request.claim
         transactionID = request.txn
         authorizationImage = .current

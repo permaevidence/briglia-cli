@@ -19,7 +19,7 @@ extension UpgradeIntentSelftest {
         manager.upgradeClock = { now }
         let offer = HostReport.Offer(offer_id: "A", version: "2", sequence: 2, host_api: 2)
         func report(_ generation: Int, _ steps: [HostReport.Receipt] = []) -> HostReport {
-            .init(generation: generation, launch: .current, updater: "ok", host_api_max: 1,
+            .init(generation: generation, adoption_id: Self.testAdoptionID, launch: .current, updater: "ok", host_api_max: 1,
                   app: .init(version: "1", sequence: 1, offer: offer, checked_at: now, check: "ok"),
                   steps: steps, notices_acked: [])
         }
@@ -116,6 +116,7 @@ extension UpgradeIntentSelftest {
                                              store: UpgradeIntentStore, record: UpgradeIntent, now: Int) throws {
         let generation = record.generation
         var wire: [String: Any] = ["ref": "r", "generation": generation, "updater": "unavailable",
+            "adoption_id": Self.testAdoptionID,
             "launch": ["instance_id": HostContext.instanceID, "image": HostContext.image] as [String: Any],
             "host_api_max": 1, "notices_acked": [], "steps": [],
             "app": ["version": "1", "sequence": 1, "offer": NSNull(), "check": "none", "checked_at": NSNull()] as [String: Any]]

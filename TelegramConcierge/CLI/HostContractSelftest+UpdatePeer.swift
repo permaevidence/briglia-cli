@@ -64,6 +64,7 @@ extension HostContractSocket {
               let generation = updates["generation"] as? Int, updates["managed"] as? Bool == false else { return false }
         let app: [String: Any] = ["version": "1", "sequence": 1, "offer": NSNull(), "check": "none", "checked_at": NSNull()]
         let report: [String: Any] = ["type": "host_updates_report", "generation": generation, "updater": "ok",
+            "adoption_id": HostContext.newInstanceID(),
             "launch": ["instance_id": instance, "image": image] as [String: Any],
             "host_api_max": 1, "app": app, "steps": [], "notices_acked": []]
         guard HostContractLab.request(report, reply: "host_updates_report_result")?["ok"] as? Bool == true,

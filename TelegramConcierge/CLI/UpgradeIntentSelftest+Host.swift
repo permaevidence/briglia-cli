@@ -40,7 +40,7 @@ extension UpgradeIntentSelftest {
         let id = epoch.issue(now: now)
         let offer = HostReport.Offer(offer_id: "verified", version: "0.1.5", sequence: 5, host_api: 2)
         func report(_ updater: String = "ok", _ receipts: [HostReport.Receipt] = [], ack: [String] = []) -> HostReport {
-            .init(generation: epoch.generation, launch: .current, updater: updater, host_api_max: 1,
+            .init(generation: epoch.generation, adoption_id: Self.testAdoptionID, launch: .current, updater: updater, host_api_max: 1,
                   app: .init(version: "0.1.4", sequence: 4, offer: offer, checked_at: now, check: "ok"),
                   steps: receipts, notices_acked: ack)
         }
@@ -255,6 +255,7 @@ extension UpgradeIntentSelftest {
         let fresh: [String: Any] = ["version": "0.1.4", "sequence": 4, "check": "none",
                                     "checked_at": NSNull(), "offer": NSNull()]
         var wire: [String: Any] = ["type": "host_updates_report", "ref": "r", "generation": 0,
+            "adoption_id": Self.testAdoptionID,
             "launch": ["instance_id": "test", "image": 1] as [String: Any], "updater": "ok",
             "host_api_max": 1, "app": fresh, "steps": [], "notices_acked": []]
         log.check("first heartbeat has no check or offer", HostUpdateRequest.report(wire) != nil)
@@ -300,7 +301,7 @@ extension UpgradeIntentSelftest {
                     outcome: String? = nil, gen: Int = 1) -> HostReport {
             let step = HostReport.Receipt(id: initial.id, step_gen: gen, state: state, txn: txn,
                                           outcome: outcome, claim: claim)
-            return HostReport(generation: source.generation, launch: source.launch, updater: source.updater,
+            return HostReport(generation: source.generation, adoption_id: source.adoption_id, launch: source.launch, updater: source.updater,
                               host_api_max: source.host_api_max, app: source.app, steps: [step], notices_acked: [])
         }
         func request(_ gen: Int) -> UpgradeIntent.Authorization {
@@ -413,7 +414,7 @@ extension UpgradeIntentSelftest {
             UpdateNoticeService.hostNotices(now: at, paths: paths).compactMap { $0["id"] as? String }
         }
         log.check("durable host transport, distinct release and reminder", release.text.isEmpty && notices(now).count == 2)
-        let ack = HostReport(generation: report.generation, launch: report.launch, updater: "ok", host_api_max: 1,
+        let ack = HostReport(generation: report.generation, adoption_id: report.adoption_id, launch: report.launch, updater: "ok", host_api_max: 1,
                              app: report.app, steps: [], notices_acked: [id])
         for _ in 0..<2 { try UpdateNoticeService.receiveHostReport(ack, now: now, paths: paths) }
         log.check("ack replay cannot consume the reminder", notices(now) == [reminder.hostID!]

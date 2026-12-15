@@ -47,6 +47,9 @@ extension UpgradeIntentSelftest {
             throw ContractError.malformed
         }
         let offerID = start["offer_id"] as? String
+        let binding = start["adoption_id"] as? String
+        guard start["adoption_id"] == nil || UpgradeGeneration.hex(binding ?? "") else { throw ContractError.malformed }
+        let seedAdoption = binding ?? Self.testAdoptionID
         let known = start["intent"] as? Bool == true
         let replay = start["replay"] as? Bool == true
         let state = start["state"] as? String ?? (managed ? "claimed" : "wanted")
@@ -76,7 +79,7 @@ extension UpgradeIntentSelftest {
         }
         func report(_ id: String?, updater: String = "ok", steps: [HostReport.Receipt] = []) throws {
             let app = HostReport.App(version: "1", sequence: 1, offer: id.map(offer), checked_at: 10, check: "ok")
-            try store.accept(.init(generation: generation, launch: .current, updater: updater, host_api_max: 1,
+            try store.accept(.init(generation: generation, adoption_id: seedAdoption, launch: .current, updater: updater, host_api_max: 1,
                                    app: app, steps: steps, notices_acked: []), now: now)
         }
         func status() -> UpgradeStatus { UpgradeStatus(now: now, blocked: false, store: store) }
@@ -114,6 +117,15 @@ extension UpgradeIntentSelftest {
                 }
             }
             if !managed { try report(nil, updater: "unavailable") }
+            // Setup reports require an identity even for a pre-binding
+            // record. Restore that exact starting state after seeding.
+            if known, state != "wanted", binding == nil {
+                try store.transaction(now: now) { files, view in
+                    guard var intent = view.find(id) else { throw ContractError.startState }
+                    intent.adoptionID = nil
+                    try files.save(intent)
+                }
+            }
         }
         let before = status()
         let displayed = before.host
@@ -126,6 +138,7 @@ extension UpgradeIntentSelftest {
                   app.state.rawValue == state, app.stepGen == 1, intent.appReady == (state != "cancelled"),
                   app.outcome == (state == "cancelled" ? "cancelled_user" : nil),
                   intent.claim == (state == "wanted" ? nil : "claim"),
+                  intent.adoptionID == (state == "wanted" ? nil : binding),
                   intent.transactionID == (state == "authorized" ? "txn" : nil) else { throw ContractError.startState }
         }
 
@@ -184,7 +197,7 @@ extension UpgradeIntentSelftest {
         func valid(_ updater: String, _ check: String) -> Bool {
             let app = HostReport.App(version: "1", sequence: 1, offer: nil,
                                      checked_at: check == "none" ? nil : 10, check: check)
-            return HostReport(generation: 4, launch: .current, updater: updater, host_api_max: 1,
+            return HostReport(generation: 4, adoption_id: Self.testAdoptionID, launch: .current, updater: updater, host_api_max: 1,
                               app: app, steps: [], notices_acked: []).valid
         }
         for word in updaters + checks + ["", "unknown", "busy", "OK"] {

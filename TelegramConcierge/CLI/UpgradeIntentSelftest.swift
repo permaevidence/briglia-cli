@@ -7,6 +7,7 @@ struct UpgradeIntentSelftest: AsyncParsableCommand {
     @Flag(help: .hidden) var child = false
     static let prefix = "briglia-mw-upgrade-"
     static let instant = 1_800_000_000
+    static let testAdoptionID = String(repeating: "a", count: 32)
 
     /// Also used by the paired XE/XR fixtures. Prime the actual observation
     /// so their immediate phone reply is independent of task scheduling.
@@ -95,6 +96,7 @@ struct UpgradeIntentSelftest: AsyncParsableCommand {
         try await executionChecks(log)
         try await commandChecks(log)
         try await hostUpdateChecks(log)
+        try adoptionChecks(log)
         try receiverContractChecks(log)
         try await roundFiveHostChecks(log)
         try ordinaryResultChecks(log)

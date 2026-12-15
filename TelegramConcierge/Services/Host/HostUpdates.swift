@@ -105,12 +105,14 @@ struct HostReport: Decodable {
         var valid: Bool {
             guard HostReport.identifier(id), step_gen > 0, Self.states.contains(state),
                   txn.map(HostReport.identifier) != false, claim.map(HostReport.identifier) != false else { return false }
-            // Without a separate outcome the state itself is the code.
+            // Internal receipts may use the state as shorthand. The wire
+            // decoder requires an explicit string for every outcome.
             guard let outcome else { return true }
             return state == "failed" ? Self.failureCode(outcome) : outcome == state
         }
     }
     let generation: Int
+    let adoption_id: String
     let launch: Launch
     let updater: String
     let host_api_max: Int
@@ -125,7 +127,7 @@ struct HostReport: Decodable {
         value.utf8.count <= 32 && value.range(of: #"^[0-9][0-9A-Za-z.+-]*$"#, options: .regularExpression) != nil
     }
     var valid: Bool {
-        ["ok", "unavailable", "leaving"].contains(updater) && host_api_max > 0
+        UpgradeGeneration.hex(adoption_id) && ["ok", "unavailable", "leaving"].contains(updater) && host_api_max > 0
             && Self.identifier(launch.instance_id) && launch.image > 0 && notices_acked.allSatisfy(Self.identifier)
             && Self.version(app.version) && app.sequence >= 0 && app.offer?.valid != false
             && (app.checked_at ?? 0) >= 0 && ["ok", "failed", "none", "off"].contains(app.check)

@@ -164,7 +164,8 @@ extension PhoneManagerLab {
         for kind in [AttemptRecord.Kind.release, .reminder] {
             try observeRelease(kind, on: notices, net: net)
             guard let item = notices.consumeNext(), let id = item.hostID else { throw ExitCode(1) }
-            let ack = HostReport(generation: report.generation, launch: .current, updater: "ok", host_api_max: 1,
+            let ack = HostReport(generation: report.generation, adoption_id: report.adoption_id,
+                                 launch: .current, updater: "ok", host_api_max: 1,
                                  app: report.app, steps: [], notices_acked: [id])
             try UpdateNoticeService.receiveHostReport(ack, now: Int(net.now.timeIntervalSince1970), paths: paths)
             log.check("managed \(kind) goes only to the starter", item.kind == kind && item.channelKind == "host"
@@ -231,7 +232,8 @@ extension PhoneManagerLab {
         for managed in [false, true] {
             if managed {
                 let offer = HostReport.Offer(offer_id: "A", version: "2", sequence: 2, host_api: 1)
-                try receiver.accept(.init(generation: epoch.generation, launch: .current, updater: "ok", host_api_max: 1,
+                try receiver.accept(.init(generation: epoch.generation, adoption_id: UpgradeIntentSelftest.testAdoptionID,
+                    launch: .current, updater: "ok", host_api_max: 1,
                     app: .init(version: "1", sequence: 1, offer: offer, checked_at: time.now, check: "ok"),
                     steps: [], notices_acked: []), now: time.now)
             }

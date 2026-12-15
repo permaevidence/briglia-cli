@@ -169,6 +169,8 @@ struct UpgradeIntent: Codable {
     // order both use orderedSteps.
     var offer: HostReport.Offer?
     var appFirst: Bool?
+    // Private to this app step generation. Older records bind on first report.
+    var adoptionID: String?
     var claim: String?
     var transactionID: String?
     // A late receipt can correct the outcome, never reopen authorization.
@@ -208,6 +210,9 @@ struct UpgradeIntent: Codable {
     // A decodable but inconsistent record also closes admission. In
     // particular, a terminal outcome cannot hide a non-terminal step.
     var valid: Bool {
+        if let adoptionID {
+            guard UpgradeGeneration.hex(adoptionID), let app, app.state != .wanted else { return false }
+        }
         if ordinaryOrigin != nil {
             guard generation >= 0, created >= 0, updated >= 0, grants.isEmpty, aliases.isEmpty,
                   exclusions == nil, deliveries == nil, terminalRestartPhones == nil, selection == UpgradeSelection(), displayed == nil,

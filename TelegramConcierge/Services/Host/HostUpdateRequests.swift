@@ -31,6 +31,7 @@ enum HostUpdateRequest {
     // fail the domain checks with invalid_report.
     static func checkedReport(_ object: [String: Any]) throws -> HostReport {
         guard object["ref"] is String,
+              let adoption = object["adoption_id"] as? String, UpgradeGeneration.hex(adoption),
               let app = object["app"] as? [String: Any], app["offer"] != nil,
               let checked = app["checked_at"] else { throw UpgradeRefusal.unreadable }
         guard checked is NSNull || integer(checked), integer(object["host_api_max"]),
@@ -42,8 +43,7 @@ enum HostUpdateRequest {
         }
         guard let steps = object["steps"] as? [[String: Any]] else { throw UpgradeRefusal.unreadable }
         for step in steps {
-            // Row 39 still permits explicit null, never omission.
-            guard step["txn"] != nil, step["outcome"] != nil, integer(step["step_gen"]) else {
+            guard step["txn"] != nil, step["outcome"] is String, integer(step["step_gen"]) else {
                 throw UpgradeRefusal.unreadable
             }
         }
@@ -192,7 +192,9 @@ extension UpgradeIntentStore {
                   current.app?.state.terminal == false else { return false }
             let prior = current.missingSince
             let host = hostUpdates.view(generation: current.generation)
-            if !host.managed { current.observeHost(false, now: now) }
+            if !host.managed || !current.matchesAdoption(host.report?.adoption_id) {
+                current.observeHost(false, now: now)
+            }
             if current.transactionID == nil, current.validity(for: .app, read: { $0.validity() }) == .revoked {
                 current.endApp(.revoked, "revoked", now: now)
             }
