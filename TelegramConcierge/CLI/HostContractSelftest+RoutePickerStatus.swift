@@ -11,14 +11,35 @@ extension HostContractRoutePicker {
         return (providers?["profiles"] as? Object)?[id] as? Object ?? [:]
     }
 
+    static func runStatus(_ log: HostCheckLog) async {
+        guard checkRoots(log) else { return }
+        let enforcement = ProviderReadiness.enforcesRemovalForTesting
+        ProviderReadiness.enforcesRemovalForTesting = true
+        defer { ProviderReadiness.enforcesRemovalForTesting = enforcement }
+        do {
+            // These offline applies leave caller records in the pending document RP61 reads.
+            try await legacyStores(log)
+            try await goEfforts(log)
+
+            let host = FakeSettingsOwner()
+            let writer = SettingsWriter(host: host)
+            let manager = ConversationManager()
+            manager.settingsWriterStorage = writer
+            let socket = AppChatSocketServer()
+            socket.start(manager: manager)
+            defer { socket.stop(); withExtendedLifetime((manager, host)) {} }
+            try await admissionCases(log, writer, host)
+            try await recoveryCases(log, writer)
+            try await displayCases(log, manager)
+        } catch { log.check("RP status fixture and real settings paths", false, "\(error)") }
+    }
+
     static func corrections(_ log: HostCheckLog, store: SIWCStore, client: String) async throws {
         let original = try KeychainHelper.strictSnapshot()
         guard let generation = original[ChatGPTRoute.siwcGenerationKey] else {
             throw SettingsCommitError.refused("missing official binding")
         }
         try SIWCSelftest.rewriteBound(store, client) { $0.requiresLogin = nil; $0.generation = generation }
-        try await legacyStores(log)
-        try await goEfforts(log)
         try install(original)
         try sizeBudget(log)
         try install(original)

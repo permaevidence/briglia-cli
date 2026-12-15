@@ -1,6 +1,6 @@
 import Foundation
 
-/// Runs in the route-picker group's own private child. Use the actual
+/// The route-picker and route-status groups run in separate private children. Use the actual
 /// stdio interface for status, apply and replay. For races, stop between
 /// capture and commit, round-trip the owner's payload and run its real writer.
 @MainActor
@@ -37,13 +37,18 @@ enum HostContractRoutePicker {
         return try PreparedChange.decode(change.encoded())
     }
 
-    static func run(_ log: HostCheckLog) async {
+    static func checkRoots(_ log: HostCheckLog) -> Bool {
         let env = ProcessInfo.processInfo.environment
         guard let home = env["HOME"], home.hasPrefix("/tmp/bhc-"),
               env["XDG_CONFIG_HOME"] == home + "/c", env["XDG_DATA_HOME"] == home + "/d" else {
             log.check("RP isolated roots", false)
-            return
+            return false
         }
+        return true
+    }
+
+    static func run(_ log: HostCheckLog) async {
+        guard checkRoots(log) else { return }
         do {
             try ProviderProfiles.saveProfile(.openrouter, apiKey: "rp-router-secret", baseURL: nil,
                                              model: custom, effort: "max", textOnly: true)

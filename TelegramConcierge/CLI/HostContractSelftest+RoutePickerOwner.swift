@@ -30,11 +30,8 @@ extension HostContractRoutePicker {
         try await competition(log, writer, host)
         try await results(log, writer, host)
         let beforeCorrections = try KeychainHelper.strictSnapshot()
-        try await admissionCases(log, writer, host)
-        try await recoveryCases(log, writer)
         try await downgradeCases(log, legacy, login, writer, host)
         try await migrationCases(log, official, store, writer, host)
-        try await displayCases(log, manager)
         try install(beforeCorrections)
         try await scopes(log, official, legacy, login)
     }
