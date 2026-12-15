@@ -6,7 +6,7 @@ extension UpgradeIntentSelftest {
             .deletingLastPathComponent().deletingLastPathComponent()
         let data = try Data(contentsOf: root.appendingPathComponent("scripts/fixtures/c2-receiver-contract/c2_receiver_contract.json"))
         let digest = ReleaseSecurity.digest(data)
-        guard digest == "f668bc0965a3c3e11f8ed59c9e23c1bf38ae0d788162fda497efde6279d2a3a2" else {
+        guard digest == "275d485cc8895237992849410c24265b53f2c5102a1f69906e9500ec7c887bc7" else {
             return log.check("C2 receiver contract SHA-256", false, digest)
         }
         guard let rows = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
