@@ -10,7 +10,7 @@ extension SetupAPICore {
     /// by `status` and `discover`).
     /// The `apply` sections a request with `request_id` may carry: their
     /// preparation changes nothing durable before the owner admits the id.
-    static let callerIDSections: Set<String> = ["provider", "openrouter_pin", "server", "openai", "serper", "jina", "identity"]
+    static let callerIDSections: Set<String> = ["provider", "openrouter_pin", "server", "openai", "serper", "jina", "identity", "route_picker"]
 
     /// 0.2.80: `siwc_attempt_ids` (the sign-in actions that name an attempt,
     /// and `pending` on every answer about one), `telegram_remove` (the
@@ -24,6 +24,7 @@ extension SetupAPICore {
             "siwc_attempt_ids", "telegram_remove", "unpair_checked", "unified_updates",
         ]
         if ResponderIdentity.cdhash != nil { list.append("responder_cdhash") }
+        list.append("route_picker_v1")
         return list
     }()
 

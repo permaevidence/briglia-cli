@@ -126,6 +126,7 @@ struct SettingsSubscriptionExpectation: Codable, Equatable {
     var generation: String
     var requireUsable: Bool
     var requireNoPending: Bool
+    var accountFingerprint: String?
     /// Recorded automatically from a preparation's read (R1-3).
     var basis: Bool = false
 
@@ -140,6 +141,7 @@ struct SettingsSubscriptionExpectation: Codable, Equatable {
         generation = try c.decode(String.self, forKey: .generation)
         requireUsable = try c.decode(Bool.self, forKey: .requireUsable)
         requireNoPending = try c.decode(Bool.self, forKey: .requireNoPending)
+        accountFingerprint = try c.decodeIfPresent(String.self, forKey: .accountFingerprint)
         basis = try c.decodeIfPresent(Bool.self, forKey: .basis) ?? false
     }
 }
@@ -195,7 +197,7 @@ struct PreparedChange: Codable {
     var requestDigest: String?
 
     var touchedKeys: Set<String> { Set(writes.keys).union(deletes) }
-    var hasAuthEffect: Bool { subscription != nil || siwc != nil }
+    var hasAuthEffect: Bool { subscription != nil || siwc?.kind == .activate }
     var isEmpty: Bool { writes.isEmpty && deletes.isEmpty && identity == nil && subscription == nil && siwc == nil && !wipeAgentMailInstall }
     /// Nothing to write AND nothing to validate: the caller may skip the commit.
     var isNoop: Bool { isEmpty && validateOnly != true }

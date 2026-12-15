@@ -107,8 +107,11 @@ enum ProviderReadiness {
     /// The login facts of this assistant as the store and the auth files
     /// are now (reads only).
     static func currentLoginFacts(stored: [String: String]) -> LoginFacts {
+        // The settings owner can already hold secrets.lock here. An extra
+        // assistant's scope must come from the supplied snapshot too.
+        let directory = SubscriptionSharing.storeDirectory(stored: stored)
         let legacy: Bool
-        if let state = try? SubscriptionAuthStore(directory: SubscriptionSharing.storeDirectory()).read(),
+        if let state = try? SubscriptionAuthStore(directory: directory).read(),
            state.credential != nil, state.requiresLogin != true {
             legacy = true
         } else {
@@ -118,7 +121,7 @@ enum ProviderReadiness {
         // request path makes at operation start, without its rebind (reads only).
         let siwc: Bool
         if case .siwc(let selection) = ChatGPTRoute.resolve(stored: stored),
-           (try? ChatGPTRoute.capture(selection, store: SIWCStore.resolved(), rebind: false)) != nil {
+           (try? ChatGPTRoute.capture(selection, store: SIWCStore(directory: directory), rebind: false)) != nil {
             siwc = true
         } else {
             siwc = false

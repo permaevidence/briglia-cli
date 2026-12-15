@@ -29,6 +29,7 @@ final class SettingsCaptureBox: @unchecked Sendable {
     let readOnly: Bool
     private var identityOp: SettingsIdentityOp?
     private var subscriptionOp: SettingsSubscriptionOp?
+    private var siwcReactivation: SIWCSettingsOp?
     private var expectations: [SettingsSubscriptionExpectation] = []
     private var wipeInstall = false
     private var telegramGuard: TelegramRemoveGuard?
@@ -144,6 +145,11 @@ final class SettingsCaptureBox: @unchecked Sendable {
         if !expectations.contains(expectation) { expectations.append(expectation) }
     }
 
+    func recordReactivation(_ op: SIWCSettingsOp) {
+        lock.lock(); defer { lock.unlock() }
+        siwcReactivation = op
+    }
+
     func recordTelegramRemoveGuard(_ guardValue: TelegramRemoveGuard) {
         lock.lock(); defer { lock.unlock() }
         telegramGuard = guardValue
@@ -180,6 +186,7 @@ final class SettingsCaptureBox: @unchecked Sendable {
         if change.writes.isEmpty, change.deletes.isEmpty, !touched.isEmpty || transactionRead { change.validateOnly = true }
         change.identity = identityOp
         change.subscription = subscriptionOp
+        change.siwc = siwcReactivation
         change.subscriptionExpectations = expectations
         change.wipeAgentMailInstall = wipeInstall
         change.telegramRemoveGuard = telegramGuard

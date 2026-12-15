@@ -9,7 +9,7 @@ import Foundation
 enum MenuSettings {
     /// A short human label for /status and the page ("Search key", …).
     static func label(_ request: [String: Any]) -> String {
-        if request["provider"] != nil || request["server"] != nil || request["openrouter_pin"] != nil { return "AI model" }
+        if request["provider"] != nil || request["server"] != nil || request["openrouter_pin"] != nil || request["route_picker"] != nil { return "AI model" }
         if let s = request["serper"] as? [String: Any] { return s["remove"] as? Bool == true ? "Serper key removal" : "Serper key" }
         if let s = request["jina"] as? [String: Any] { return s["remove"] as? Bool == true ? "Jina key removal" : "Jina key" }
         if request["openai"] != nil { return "OpenAI key" }

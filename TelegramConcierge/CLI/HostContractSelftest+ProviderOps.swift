@@ -42,12 +42,15 @@ enum HostContractProviderOps {
         await offlineCancelRecovery(log)
         concurrentRetries(log)
         setupDefaultEndToEnd(log)
+        await HostContractRoutePicker.run(log)
     }
 
     // MARK: PO1 capabilities and the setup default
 
     private static func capabilitiesAndDefault(_ log: HostCheckLog) {
         let status = setupAPI("status")
+        let picker = status?["route_picker"] as? [String: Any]
+        log.check("RP0 no route on a fresh install", picker?["active"] == nil && (picker?["providers"] as? [Any])?.isEmpty == true)
         // (0.2.80) Three more everywhere, and on macOS `responder_cdhash`.
         var wanted = ["request_id", "settings_result", "settings_cancel", "settings_pending",
                       "key_address_rule", "server_models", "openrouter_setup_default", "packs_setup",
@@ -55,6 +58,7 @@ enum HostContractProviderOps {
         #if os(macOS)
         wanted.append("responder_cdhash")
         #endif
+        wanted.append("route_picker_v1")
         log.check("PO1a `status` lists the capabilities, exactly (twelve, and responder_cdhash on macOS)",
                   status?["capabilities"] as? [String] == wanted, "\(String(describing: status?["capabilities"]))")
         let discover = setupAPI("discover")

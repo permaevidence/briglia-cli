@@ -546,6 +546,9 @@ final class SettingsWriter {
             if let op = change.siwc, op.replacementId != nil {
                 SIWCFence.shared.unfence(SIWCFence.key(store: URL(fileURLWithPath: op.store), clientId: op.clientId))
             }
+            if let op = change.siwc, op.kind == .reactivate {
+                SIWCPlanState.userAction(SIWCStore(directory: URL(fileURLWithPath: op.store)), clientId: op.clientId)
+            }
             if pending == nil, change.hasAuthEffect {
                 Self.finishAttempt(attempt, change: change, pending: nil, state: "applied", message: nil)
             }
@@ -731,6 +734,10 @@ final class SettingsWriter {
                 if expectation.requireNoPending, state.pendingLogin != nil {
                     return .refused("Finish the pending ChatGPT login or cancel it first.", code: "conflict")
                 }
+                if let account = expectation.accountFingerprint,
+                   state.credential.map({ SubscriptionSharing.fingerprint($0.account) }) != account {
+                    return .refused("The ChatGPT account changed. Read settings again.", code: "conflict")
+                }
             }
             var oldAuth: SubscriptionAuthState?
             var newAuth: SubscriptionAuthState?
@@ -776,8 +783,17 @@ final class SettingsWriter {
             var siwcPlan: SIWCActivationPlan?
             if let op = change.siwc {
                 if let why = SIWCTypeBoundary.violation(change) { return .refused(why) }
-                do { siwcPlan = try SIWCActivationPlan.decide(op, attempt: attempt) }
-                catch { return .refused((error as? SIWCError)?.message ?? error.localizedDescription, code: "conflict") }
+                switch op.kind {
+                case .reactivate:
+                    // This is a precondition only. The entire edit is one
+                    // secrets write, with no registration or token write.
+                    guard SIWCSettingsOp.reactivation(stored: current) == op else {
+                        return .refused(ChatGPTRoute.chooseAgainMessage, code: "conflict")
+                    }
+                case .activate:
+                    do { siwcPlan = try SIWCActivationPlan.decide(op, attempt: attempt) }
+                    catch { return .refused((error as? SIWCError)?.message ?? error.localizedDescription, code: "conflict") }
+                }
             }
             // A login published while ChatGPT is the active lane moves the
             // runtime binding with it, in the same secrets mutation: running

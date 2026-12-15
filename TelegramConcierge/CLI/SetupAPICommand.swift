@@ -139,6 +139,10 @@ struct SetupAPI: AsyncParsableCommand {
             // touch the roots.
             if verb == "apply" || verb == "subscription" || verb == "telegram-remove" {
                 if let refusal = SetupAPICore.migrationRefusal() { respond(refusal) }
+                if verb == "apply", object["route_picker"] != nil, !RoutePicker.validEnvelope(object, data: data) {
+                    respond(SetupAPICore.errorResponse(code: "invalid_value",
+                        message: "route_picker requires a standalone request with request_id and accept_pending set to true."))
+                }
                 var request = object
                 // The caller's own request id (Mac app plan H11): validated
                 // and scoped BEFORE anything is dispatched (a sign-in action
@@ -444,6 +448,7 @@ enum SetupAPICore {
         // Named servers: the local-server / custom-endpoint profiles above
         // are the carriers of whichever servers are bound to them.
         let serverStore = KeychainHelper.loadSnapshot()
+        payload["route_picker"] = await RoutePicker.snapshot(serverStore).json
         if let servers = ProviderServers.list(serverStore) {
             let activeServer = ProviderServers.activeServer(serverStore)?.id
             providers["servers"] = servers.map { server -> [String: Any] in
@@ -885,7 +890,8 @@ enum SetupAPICore {
             payload["applied"] = [String]()
             return payload
         }
-        ProviderProfiles.ensureMigrated()
+        // The picker validates the exact saved snapshot before any edit.
+        if request["route_picker"] == nil { ProviderProfiles.ensureMigrated() }
         var applied: [String] = []
         var warnings: [String] = []
         var pinWritten: Bool?
@@ -899,6 +905,11 @@ enum SetupAPICore {
         }
         do {
             try checkpoint()
+            if request["route_picker"] != nil {
+                hostPin = try await RoutePicker.apply(request)
+                try checkpoint()
+                applied.append("route_picker")
+            }
             if let section = request["provider"] as? [String: Any] {
                 // OpenRouter: the new model's host list is read HERE, before
                 // any write and outside the store lock (or taken from the
@@ -909,6 +920,8 @@ enum SetupAPICore {
                 try checkpoint()
                 hostPin = try applyProvider(section, ownsLease: ownsLease, checkpoint: checkpoint, listing: listing, listingBasis: listingBasis)
                 applied.append("provider")
+            }
+            if hostPin != nil {
                 switch hostPin {
                 case .presetSkipped(let model, let reason)?:
                     warnings.append("openrouter host: \(OpenRouterPresets.preset(forModel: model)?.autoHostName ?? "the preset host") couldn't be selected (\(reason)); no pin written, OpenRouter chooses the host")

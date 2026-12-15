@@ -17,7 +17,9 @@ import Foundation
 /// no credential field. Everything that identifies the exact record state the
 /// activation was prepared from is here.
 struct SIWCSettingsOp: Codable, Equatable {
-    enum Kind: String, Codable { case activate }
+    // A reactivation uses the already active registration. Its distinct
+    // kind also makes an older owner refuse to decode it.
+    enum Kind: String, Codable { case activate, reactivate }
     var kind: Kind = .activate
     /// The exact SIWC store directory, resolved at preparation.
     var store: String
@@ -30,6 +32,32 @@ struct SIWCSettingsOp: Codable, Equatable {
     var replacementId: String?
     /// The generation in use after activation (the binding written).
     var projectedGeneration: String
+
+    /// Resolve a saved selection without publishing a login or moving the
+    /// shared pointer. Repeated under both locks by the settings owner.
+    static func reactivation(stored: [String: String]) -> SIWCSettingsOp? {
+        let store = SIWCStore(directory: SubscriptionSharing.storeDirectory(stored: stored))
+        guard !SIWCEndpoint.disabledByEnvironment(),
+              SIWCSelection.reactivationDelta(stored: stored) != nil,
+              let bound = stored[ChatGPTRoute.siwcGenerationKey], UUID(uuidString: bound) != nil,
+              let regs = try? store.readRegistrations(), let active = regs.active,
+              !SIWCFence.shared.isFenced(SIWCFence.key(store: store.directory, clientId: active)),
+              let registration = regs.registration(active),
+              let file = try? store.readTokens(), file.pendingLogin == nil,
+              let record = file.record(active), record.staged == nil,
+              store.usability(record, registration: registration, key: try? store.integrityKey(create: false)) == .usable
+        else { return nil }
+        let registrationFP = SIWCEndpoint.registrationFingerprint(clientId: active)
+        let identityFP = SIWCEndpoint.identityFingerprint(clientId: active, sub: registration.sub)
+        guard stored[ChatGPTRoute.siwcRegistrationKey] == registrationFP,
+              stored[ChatGPTRoute.siwcIdentityKey] == identityFP else { return nil }
+        if ChatGPTRoute.isSIWCSelected(stored: stored) {
+            guard case .siwc = ChatGPTRoute.resolve(stored: stored) else { return nil }
+        }
+        return SIWCSettingsOp(kind: .reactivate, store: store.directory.standardizedFileURL.path, clientId: active,
+                              registrationFingerprint: registrationFP, identityFingerprint: identityFP,
+                              expectGeneration: record.generation, projectedGeneration: record.generation)
+    }
 }
 
 /// The writer refuses to stage, journal or reply with any change that could
