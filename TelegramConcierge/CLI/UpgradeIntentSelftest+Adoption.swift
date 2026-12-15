@@ -120,6 +120,9 @@ extension UpgradeIntentSelftest {
                                                              txn: "reserved", generation: epoch.generation)
                     let refusal = try store.authorize(replay, now: time.now)
                     log.check("bound replay cannot bypass the first \(change) report", refusal != nil)
+                    // §3.3 (coordinator 2026-12-14): an identical replay before the first
+                    // authenticated report answers exactly `busy` on the wire (retry after the next report).
+                    authorize("busy")
                 }
                 report(original)
                 let same = try record()
